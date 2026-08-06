@@ -21,6 +21,11 @@ from torch.distributed.fsdp._flat_param import FlatParameter
 from torch.distributed.fsdp.fully_sharded_data_parallel import FLAT_PARAM
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
+from torch.testing._internal.common_device_type import (
+    Capability,
+    instantiate_device_type_tests,
+    requires_capabilities,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
@@ -30,7 +35,11 @@ from torch.testing._internal.common_fsdp import (
     NestedWrappedModule,
     TransformerWithSharedParams,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
+)
 
 
 device_type = torch.device(get_devtype())
@@ -51,6 +60,8 @@ class TestUnshardParamsBase(FSDPTestContinuous):
     """
     This contains any methods common to both the sharded and non-sharded cases.
     """
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def _test_unshard_params_writeback(
         self,
@@ -208,12 +219,18 @@ class TestUnshardParamsBase(FSDPTestContinuous):
 
 
 class TestUnshardParams(TestUnshardParamsBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_writeback(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_writeback(self, device):
         """Tests the ``writeback`` argument (using default for all others)."""
         self.run_subtests(
             self._get_test_unshard_params_writeback_config(),
@@ -221,7 +238,11 @@ class TestUnshardParams(TestUnshardParamsBase):
         )
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_param_data(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_param_data(self, device):
         """
         Tests that parameters are exposed correctly for ``recurse=True`` and
         all other argument configs for a non-FSDP root module.
@@ -232,7 +253,11 @@ class TestUnshardParams(TestUnshardParamsBase):
         )
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_singleton_param_writeback(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_singleton_param_writeback(self, device):
         """
         Tests ``writeback=True`` for a singleton parameter, which includes
         testing that writing to padding does not persist.
@@ -257,7 +282,11 @@ class TestUnshardParams(TestUnshardParamsBase):
             self.assertEqual(self.rank + 2, flat_param[0])
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_respects_reshard(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_respects_reshard(self, device):
         """
         Tests that unsharding parameters respects the expected reshard behavior
         between forward and backward as well as after backward.
@@ -354,7 +383,11 @@ class TestUnshardParams(TestUnshardParamsBase):
         self.assertEqual(0, _get_unsharded_storage_size(inner_flat_param))
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_recurse(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_recurse(self, device):
         """Tests the ``recurse`` argument (using default for all others)."""
         self.run_subtests(
             {
@@ -423,7 +456,11 @@ class TestUnshardParams(TestUnshardParamsBase):
             self.assertEqual(expected_inner_numel, inner_flat_param.numel())
 
     @skip_if_lt_x_gpu(2)
-    def test_named_parameters_and_buffers(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_named_parameters_and_buffers(self, device):
         """
         Tests that ``named_parameters()`` and ``named_buffers()`` for a
         top-level FSDP-wrapped model matches their behavior for the equivalent
@@ -465,7 +502,11 @@ class TestUnshardParams(TestUnshardParamsBase):
                     self.assertEqual(p1, p2)
 
     @skip_if_lt_x_gpu(2)
-    def test_with_grads_core(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_with_grads_core(self, device):
         """
         Tests the core usage of``with_grads=True`` by comparing against DDP as
         the unsharded equivalent.
@@ -599,7 +640,11 @@ class TestUnshardParams(TestUnshardParamsBase):
             _check_grads(ddp_model, fsdp_model, old_fsdp_grads)
 
     @skip_if_lt_x_gpu(2)
-    def test_with_grads_none_grads(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_with_grads_none_grads(self, device):
         """
         Tests that if all ranks' ``FlatParameter`` has ``None`` gradient, then
         each original parameter sees ``None`` gradient as well.
@@ -636,7 +681,7 @@ class TestUnshardParams(TestUnshardParamsBase):
                 self.assertTrue(param.grad is None)
 
     @skip_if_lt_x_gpu(2)
-    def test_with_grads_frozen_params(self):
+    def test_with_grads_frozen_params(self, device):
         """
         Tests that ``summon_full_params(with_grads=True)`` keeps ``grad`` as
         ``None`` for frozen parameters (including shared ones) while exposing
@@ -653,6 +698,7 @@ class TestUnshardParams(TestUnshardParamsBase):
                 "freeze_idx": [0, 1],
             },
             self._test_with_grads_frozen_params,
+            device=device,
         )
 
     def _test_with_grads_frozen_params(
@@ -660,6 +706,7 @@ class TestUnshardParams(TestUnshardParamsBase):
         sharding_strategy: ShardingStrategy,
         writeback: bool,
         freeze_idx: int,
+        device: str,
     ):
         class TiedFrozenNet(nn.Module):
             def __init__(self, freeze_layer: int) -> None:
@@ -676,8 +723,8 @@ class TestUnshardParams(TestUnshardParamsBase):
                 return self.l2(self.l1(self.l0(x)))
 
         torch.manual_seed(0)
-        base = TiedFrozenNet(freeze_idx).to(device_type)
-        rank_device = torch.device(device_type.type, self.rank)
+        rank_device = torch.device(torch.device(device).type, self.rank)
+        base = TiedFrozenNet(freeze_idx).to(rank_device)
         ddp_model = DDP(copy.deepcopy(base), device_ids=[rank_device])
         fsdp_model = FSDP(
             copy.deepcopy(base),
@@ -686,7 +733,7 @@ class TestUnshardParams(TestUnshardParamsBase):
             device_id=rank_device,
         )
         torch.manual_seed(42 + self.rank)
-        inp = torch.randn(2, 4, device=device_type)
+        inp = torch.randn(2, 4, device=rank_device)
         ddp_model(inp).sum().backward()
         fsdp_model(inp).sum().backward()
 
@@ -740,7 +787,11 @@ class TestUnshardParams(TestUnshardParamsBase):
                         self.assertNotEqual(p, trainable_before[clean_n])
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_submodule(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_submodule(self, device):
         model = nn.Sequential(
             nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16)),
             nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16)),
@@ -754,12 +805,18 @@ class TestUnshardParams(TestUnshardParamsBase):
 
 
 class TestUnshardParamsNoShard(TestUnshardParamsBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 1
 
     @skip_if_lt_x_gpu(1)
-    def test_unshard_params_writeback_no_shard(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_writeback_no_shard(self, device):
         """Tests the ``writeback`` argument (using default for all others)."""
         self.run_subtests(
             self._get_test_unshard_params_writeback_config(),
@@ -767,7 +824,11 @@ class TestUnshardParamsNoShard(TestUnshardParamsBase):
         )
 
     @skip_if_lt_x_gpu(1)
-    def test_unshard_params_param_data_no_shard(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_param_data_no_shard(self, device):
         """
         Tests that parameters are exposed correctly for ``recurse=True`` and
         all other argument configs for a non-FSDP root module.
@@ -783,12 +844,18 @@ class TestUnshardParamsNoShard(TestUnshardParamsBase):
 
 
 class TestUnshardParamsErrors(TestUnshardParamsBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_from_forward_raises(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_from_forward_raises(self, device):
         class MyModule(nn.Module):
             def __init__(self) -> None:
                 super().__init__()
@@ -805,7 +872,11 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
             model(model)
 
     @skip_if_lt_x_gpu(2)
-    def test_unshard_params_from_backward_raises(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_unshard_params_from_backward_raises(self, device):
         model = FSDP(nn.Linear(2, 1, device=device_type.type))
         output = model(torch.ones(2, device=device_type.type))
 
@@ -821,7 +892,11 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
             output.backward()
 
     @skip_if_lt_x_gpu(2)
-    def test_rank0_only_with_writeback_raises(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_rank0_only_with_writeback_raises(self, device):
         nested_wrapped_module = NestedWrappedModule.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
@@ -834,7 +909,11 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
                 pass
 
     @skip_if_lt_x_gpu(2)
-    def test_offload_to_cpu_no_shard_raises(self):
+    @requires_capabilities(
+        Capability.distributed.backend,
+        Capability.distributed.fsdp,
+    )
+    def test_offload_to_cpu_no_shard_raises(self, device):
         nested_wrapped_module = NestedWrappedModule.init(
             self.process_group,
             FSDPInitMode.RECURSIVE,
@@ -848,5 +927,14 @@ class TestUnshardParamsErrors(TestUnshardParamsBase):
                 pass
 
 
+instantiate_device_type_tests(
+    TestUnshardParams, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestUnshardParamsNoShard, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestUnshardParamsErrors, globals(), except_for="cpu", allow_xpu=True
+)
 if __name__ == "__main__":
     run_tests()
