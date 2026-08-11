@@ -10,7 +10,7 @@ from torch.distributed.tensor.parallel.style import (
     ParallelStyle,
     RowwiseParallel,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     NUM_DEVICES,
@@ -54,6 +54,7 @@ class DummyModel(torch.nn.Module):
 
 class TensorParallelTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
+    hw_classification = HardwareClassification.GENERIC
 
     def assert_has_c10d_ops(
         self, gm: torch.fx.GraphModule, expected_ops_count: dict[str, int]
