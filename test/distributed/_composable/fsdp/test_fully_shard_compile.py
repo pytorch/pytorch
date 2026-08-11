@@ -21,10 +21,10 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.parallel import parallelize_module, RowwiseParallel
+from torch.testing._internal.common_device_type import Capability, instantiate_device_type_tests, requires_capabilities
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype, MLP
-from torch.testing._internal.common_utils import run_tests, TestCase
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.common_utils import HardwareClassification, run_tests, TestCase
 
 
 device_type = torch.device(get_devtype())
@@ -45,12 +45,14 @@ class Mod(torch.nn.Module):
 
 
 class TestFullyShardCompileCompute(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device_type).device_count())
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
+    @requires_capabilities(Capability.lib.triton)
     def test_disable_compiling_hooks(self):
         """Verify that dynamo never traces into FSDP hooks in forward or backward."""
         torch._dynamo.reset()
@@ -81,8 +83,8 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
             torch._dynamo.trace_rules.check = orig_trace_rules_check
         self.assertEqual(trace_rules_check_count, 0)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
+    @requires_capabilities(Capability.lib.triton)
     def test_compiled_autograd_fsdp2_backward(self):
         """
         Verify that compiled autograd with FSDP2 backward does not crash and
@@ -130,8 +132,8 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         #   graph break 2: post_backward (from RegisterPostBackwardFunction)
         self.assertEqual(backend_count, 2)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
+    @requires_capabilities(Capability.lib.triton)
     def test_compile_optimizer_uneven_shard(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/176667
         # When a param dim is not divisible by world_size, FSDP2 creates
@@ -164,8 +166,8 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         model(x).sum().backward()
         torch.compile(opt.step)()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(4)
+    @requires_capabilities(Capability.lib.triton)
     def test_tp_mixed_precision_dtensor_spec_dtype(self):
         torch._dynamo.reset()
         if self.world_size % 2 != 0:
@@ -227,8 +229,8 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
             y.sum().backward()
             dist.barrier()
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
+    @requires_capabilities(Capability.lib.triton)
     def test_dynamo_recompiles_on_fsdp_layers(self):
         m = Mod()
         for name, child in m.encoder.named_children():
@@ -240,8 +242,10 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         m(inp)
 
 
-@unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
 class TestFullyShardCompileSingleProcess(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @requires_capabilities(Capability.lib.triton)
     def test_dynamo_trace_use_training_state(self):
         torch._dynamo.reset()
         # Construct a dummy FSDPParamGroup, since we just want to test the `use_training_state` ctx manager.
@@ -279,6 +283,7 @@ class TestFullyShardCompileSingleProcess(TestCase):
         self.assertEqual(cnt.op_count, 1)
         self.assertEqual(len(cnt.graphs), 1)
 
+    @requires_capabilities(Capability.lib.triton)
     def test_trace_fsdp_copy_(self):
         @torch.library.custom_op("mylib::add_one_out", mutates_args={"out"})
         def add_one_out(x: torch.Tensor, out: torch.Tensor) -> None:
@@ -296,6 +301,14 @@ class TestFullyShardCompileSingleProcess(TestCase):
         f(ref_x)
         torch.compile(f, backend="aot_eager")(x)
         self.assertEqual(x, ref_x)
+
+
+instantiate_device_type_tests(
+    TestFullyShardCompileCompute, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestFullyShardCompileSingleProcess, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
