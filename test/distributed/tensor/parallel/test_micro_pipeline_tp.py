@@ -36,22 +36,26 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
-from torch.testing._internal.common_device_type import e4m3_type
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8, SM89OrLater
+from torch.testing._internal.common_device_type import (
+    Capability,
+    e4m3_type,
+    instantiate_device_type_tests,
+    requires_capabilities,
+)
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
     run_tests,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHINDUCTOR,
-    TEST_XPU,
     TestCase,
-    xfailIf,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import MLPModule
 from torch.testing._internal.distributed.fake_pg import FakeStore
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 device_type = (
@@ -79,14 +83,14 @@ def _fp8_all_gather(
     return torch.cat(chunks, dim=gather_dim).view(tensor.dtype)
 
 
-@instantiate_parametrized_tests
-class MicroPipelineTPTest(TestCase):
+class MicroPipelineTPTestBase(TestCase):
+    world_size = 2
+
     def setUp(self):
         super().setUp()
         torch._inductor.config._micro_pipeline_tp = True
 
         self.rank = 0
-        self.world_size = 2
         torch.accelerator.set_device_index(0)
 
         store = FakeStore()
@@ -99,6 +103,11 @@ class MicroPipelineTPTest(TestCase):
 
     def tearDown(self):
         dist.destroy_process_group()
+
+
+@instantiate_parametrized_tests
+class MicroPipelineTPNVFP4Test(MicroPipelineTPTestBase):
+    hw_classification = HardwareClassification.CUDA
 
     def _apply_scaled_mm_output_scale_fold(
         self, gm: torch.fx.GraphModule, expected_folds: int = 0
@@ -135,10 +144,9 @@ class MicroPipelineTPTest(TestCase):
         )
         return A, B, *scales, torch.tensor(2.0, device=device_type)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
     @fresh_cache()
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5966
     @parametrize("with_reshape", (False, True))
     def test_scaled_mm_output_scale_folds_before_unfusible_all_gather(
         self, with_reshape
@@ -172,10 +180,9 @@ class MicroPipelineTPTest(TestCase):
         self.assertNotIn("fused_all_gather_scaled_matmul", str(gm.graph))
         self.assertIn("all_gather_into_tensor", str(gm.graph))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
     @fresh_cache()
-    @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/5966
     def test_scaled_mm_output_scale_folds_before_unmatched_reduce_scatter(self):
         group = dist.group.WORLD
 
@@ -201,9 +208,14 @@ class MicroPipelineTPTest(TestCase):
         self.assertNotIn("fused_scaled_matmul_reduce_scatter", str(gm.graph))
         self.assertIn("reduce_scatter_tensor", str(gm.graph))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+
+class MicroPipelineTPTest(MicroPipelineTPTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_find_all_gather_patterns(self):
+    def test_find_all_gather_patterns(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(
@@ -284,9 +296,10 @@ class MicroPipelineTPTest(TestCase):
             torch.ops.aten.slice.Tensor,
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_find_reduce_scatter_patterns(self):
+    def test_find_reduce_scatter_patterns(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(
@@ -334,9 +347,10 @@ class MicroPipelineTPTest(TestCase):
         self.assertEqual(reduce_scatters[1].reduce_op, "avg")
         self.assertEqual(reduce_scatters[1].scatter_dim, 1)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_get_unexposed_collectives(self):
+    def test_get_unexposed_collectives(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(inp: torch.Tensor) -> torch.Tensor:
@@ -359,12 +373,13 @@ class MicroPipelineTPTest(TestCase):
             ["all_gather_into_tensor", "reduce_scatter_tensor"],
         )
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @parametrize("A_dims", [2, 3])
     @parametrize("gather_dim", [0, 1, 2])
     @parametrize("return_A", [True, False])
     @fresh_cache()
-    def test_fuse_all_gather_matmul(self, A_dims, gather_dim, return_A):
+    def test_fuse_all_gather_matmul(self, device, A_dims, gather_dim, return_A):
+        device_type = torch.device(device).type
         if gather_dim >= A_dims:
             return
 
@@ -404,12 +419,13 @@ class MicroPipelineTPTest(TestCase):
             self.assertNotIn("all_gather_into_tensor", code)
             self.assertEqual("return_A=True" in code, return_A)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_fuse_all_gather_matmul_view_optimization(self):
+    def test_fuse_all_gather_matmul_view_optimization(self, device):
         """When batch=1 and gather_dim=1, _maybe_view_chunk_cat uses a view
         (no data movement), so the all_gather is optimized away entirely and
         there is no all_gather+matmul pattern to fuse."""
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -428,9 +444,10 @@ class MicroPipelineTPTest(TestCase):
 
         self.assertNotIn("fused_all_gather_matmul", code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_fuse_all_gather_matmul_slice_cat(self):
+    def test_fuse_all_gather_matmul_slice_cat(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -458,9 +475,10 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_all_gather_matmul", str(gm.graph))
         self.assertNotIn("all_gather_into_tensor", str(gm.graph))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_fuse_all_gather_matmul_slice_cat_trim(self):
+    def test_fuse_all_gather_matmul_slice_cat_trim(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -488,13 +506,14 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_all_gather_matmul", str(gm.graph))
         self.assertNotIn("all_gather_into_tensor", str(gm.graph))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("A_dims", [2, 3])
     @parametrize("gather_dim", [0, 1, 2])
     @parametrize("return_A", [True, False])
     @fresh_cache()
-    def test_fuse_all_gather_scaled_matmul(self, A_dims, gather_dim, return_A):
+    def test_fuse_all_gather_scaled_matmul(self, device, A_dims, gather_dim, return_A):
+        device_type = torch.device(device).type
         if gather_dim >= A_dims:
             return
 
@@ -560,11 +579,12 @@ class MicroPipelineTPTest(TestCase):
             self.assertIn("fused_all_gather_scaled_matmul", code)
             self.assertNotIn("all_gather_into_tensor", code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @parametrize("A_dims", [2, 3])
     @parametrize("scatter_dim", [0, 1, 2])
     @fresh_cache()
-    def test_fuse_matmul_reduce_scatter(self, A_dims, scatter_dim):
+    def test_fuse_matmul_reduce_scatter(self, device, A_dims, scatter_dim):
+        device_type = torch.device(device).type
         if scatter_dim >= A_dims:
             return
 
@@ -588,9 +608,10 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_matmul_reduce_scatter", code)
         self.assertNotIn("reduce_scatter_tensor", code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_fuse_matmul_reduce_scatter_slice_cat(self):
+    def test_fuse_matmul_reduce_scatter_slice_cat(self, device):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def func(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -616,12 +637,13 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_matmul_reduce_scatter", str(gm.graph))
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("A_dims", [2, 3])
     @parametrize("scatter_dim", [0, 1, 2])
     @fresh_cache()
-    def test_fuse_scaled_matmul_reduce_scatter(self, A_dims, scatter_dim):
+    def test_fuse_scaled_matmul_reduce_scatter(self, device, A_dims, scatter_dim):
+        device_type = torch.device(device).type
         if scatter_dim >= A_dims - 1:
             return
 
@@ -667,13 +689,14 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_scaled_matmul_reduce_scatter", code)
         self.assertNotIn("reduce_scatter_tensor", code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, "Test requires FP8 support")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("scatter_dim", [0, 1])
     @fresh_cache()
     def test_fuse_scaled_matmul_reduce_scatter_rowwise_scales_reshape_mm_reshape(
-        self, scatter_dim
+        self, device, scatter_dim
     ):
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def reshape_mm_reshape(
@@ -719,7 +742,7 @@ class MicroPipelineTPTest(TestCase):
         self.assertIn("fused_scaled_matmul_reduce_scatter", str(gm.graph))
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
-        if device_type == "cuda" and torch.cuda.get_device_capability() < (8, 9):
+        if device_type == "cuda" and not SM89OrLater:
             return
 
         with _test_mode():
@@ -735,10 +758,11 @@ class MicroPipelineTPTest(TestCase):
         "https://github.com/pytorch/pytorch/issues/153223",
     )
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/145924")
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @parametrize("shard_dim", [0, 1])
     @fresh_cache()
-    def test_dtensor_seq_par(self, shard_dim: int):
+    def test_dtensor_seq_par(self, device, shard_dim: int):
+        device_type = torch.device(device).type
         model: torch.nn.Module = MLPModule(device=device_type, bias=False)
         device_mesh = DeviceMesh(
             device_type,
@@ -766,31 +790,15 @@ class MicroPipelineTPTest(TestCase):
         self.assertNotIn("reduce_scatter_tensor", code)
 
 
-@instantiate_parametrized_tests
-class MicroPipelineTP4GPUTest(TestCase):
-    def setUp(self):
-        super().setUp()
-        torch._inductor.config._micro_pipeline_tp = True
+class MicroPipelineTP4GPUTest(MicroPipelineTPTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
+    world_size = 4
 
-        self.rank = 0
-        self.world_size = 4
-        torch.accelerator.set_device_index(0)
-
-        store = FakeStore()
-        dist.init_process_group(
-            backend="fake",
-            world_size=self.world_size,
-            rank=self.rank,
-            store=store,
-        )
-
-    def tearDown(self):
-        dist.destroy_process_group()
-
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
     @torch._inductor.config.patch(shape_padding=False)
-    def test_extra_collectives(self):
+    def test_extra_collectives(self, device):
+        device_type = torch.device(device).type
         device_mesh = DeviceMesh(
             device_type,
             torch.arange(0, self.world_size).view(2, -1),
@@ -817,11 +825,12 @@ class MicroPipelineTP4GPUTest(TestCase):
         self.assertIn("fused_matmul_reduce_scatter", code)
         self.assertIn("reduce_scatter_tensor", code)
 
-    @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @fresh_cache()
-    def test_fusion_without_deprecated_enable(self):
+    def test_fusion_without_deprecated_enable(self, device):
         # Fusion must not require the deprecated enable_symm_mem_for_group
         # (https://github.com/pytorch/pytorch/issues/193027), so no _test_mode here.
+        device_type = torch.device(device).type
         group = dist.group.WORLD
 
         def ag_mm(A_shard: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
@@ -847,6 +856,13 @@ class MicroPipelineTP4GPUTest(TestCase):
         self.assertIn("fused_matmul_reduce_scatter", str(gm.graph))
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
+
+instantiate_device_type_tests(
+    MicroPipelineTPTest, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    MicroPipelineTP4GPUTest, globals(), except_for="cpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
