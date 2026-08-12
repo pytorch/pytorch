@@ -18,6 +18,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     FSDPTestContinuous,
@@ -25,7 +26,7 @@ from torch.testing._internal.common_fsdp import (
     get_devtype,
     MLP,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import HardwareClassification, run_tests, TestCase
 
 
 device_type = torch.device(get_devtype())
@@ -60,6 +61,8 @@ def _tp_shard_fn(param):
 
 
 class TestFullyShardDTensor(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self):
         if torch.accelerator.is_available():
@@ -380,6 +383,8 @@ class TestFullyShardDTensor(FSDPTestContinuous):
 
 
 class TestFullyShardDTensorValidationCPU(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_validation_at_least_one_required(self):
         """Error when neither shard nor replicate is set."""
         with self.assertRaisesRegex(ValueError, "At least one of shard or replicate"):
@@ -387,6 +392,8 @@ class TestFullyShardDTensorValidationCPU(TestCase):
 
 
 class TestFullyShardDTensorValidation(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
@@ -493,6 +500,20 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
                 reshard_after_forward=2,
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
+
+
+instantiate_device_type_tests(
+    TestFullyShardDTensor,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardDTensorValidation,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
