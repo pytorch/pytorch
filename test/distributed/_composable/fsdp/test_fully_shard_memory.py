@@ -20,9 +20,11 @@ from torch.distributed.fsdp import (
 from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultReduceScatter
 from torch.distributed.tensor import DTensor, init_device_mesh, Shard
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     get_cycles_per_ms,
     run_tests,
     TEST_CUDA,
@@ -39,6 +41,8 @@ device_type = torch.device(get_devtype())
 
 
 class TestFullyShardMemory(FSDPTestContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
@@ -920,6 +924,8 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
     materializes a new tensor and makes the original AR buffer refless inside
     `foreach_reduce`.
     """
+    hw_classification = HardwareClassification.CUDA
+
 
     @property
     def world_size(self) -> int:
@@ -1128,6 +1134,8 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
 
 
 class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
+    hw_classification = HardwareClassification.CUDA
+
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
@@ -1172,6 +1180,25 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
         model(inp).sum().backward()
         for param, ref_grad in zip(model.parameters(), ref_grads):
             self.assertEqual(param.grad.to_local(), ref_grad)
+
+
+instantiate_device_type_tests(
+    TestFullyShardMemory,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardHSDPSyncCorrectness,
+    globals(),
+    only_for=["cuda"],
+)
+
+instantiate_device_type_tests(
+    TestFullyShardAllReduceHookSyncCorrectness,
+    globals(),
+    only_for=["cuda"],
+)
 
 
 if __name__ == "__main__":
