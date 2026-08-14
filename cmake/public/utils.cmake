@@ -592,9 +592,7 @@ function(target_link_options_if_supported tgt flag)
 endfunction()
 
 ##############################################################################
-# Apply binary layout optimization to ${tgt}. This includes using an
-# optimized symbol order (USE_PRIORITIZED_TEXT_FOR_LD) and post-link
-# optimization using LLVM BOLT (USE_LLVM_BOLT).
+# Apply binary layout optimization to ${tgt} using llvm-bolt.
 #
 # When USE_LLVM_BOLT is enabled, original libraries are moved to the
 # prebolt/ subdirectory and bolted libraries are written in their place.
@@ -602,16 +600,6 @@ endfunction()
 # torch_optimize_layout_if_enabled(<target> [<profile>...])
 # Falls back to lib<target>.yaml if specified profiles don't exist.
 function(torch_optimize_layout_if_enabled tgt)
-  if(USE_PRIORITIZED_TEXT_FOR_LD)
-    if(CMAKE_LINKER_TYPE STREQUAL "LLD")
-      target_link_options("${tgt}" PRIVATE "LINKER:--no-warn-symbol-ordering")
-      target_link_options("${tgt}" PRIVATE "LINKER:--symbol-ordering-file=${LINKER_SCRIPT_FILE_IN}")
-    else()
-      add_dependencies("${tgt}" generate_linker_script)
-      target_link_options("${tgt}" PRIVATE "LINKER:-T${LINKER_SCRIPT_FILE_OUT}")
-    endif()
-  endif()
-
   if(USE_LLVM_BOLT)
     # BOLT needs --emit-relocs. This flag increases the binary size so we
     # scope it to bolt optimized targets rather than applying globally.
