@@ -45,6 +45,7 @@ class Mod(torch.nn.Module):
         return self.encoder(x)
 
 
+@unittest.skipIf(not has_triton(), "Triton is not available")
 class TestFullyShardCompileCompute(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -53,7 +54,6 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         return min(4, torch.get_device_module(device_type).device_count())
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_disable_compiling_hooks(self):
         """Verify that dynamo never traces into FSDP hooks in forward or backward."""
         torch._dynamo.reset()
@@ -85,7 +85,6 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         self.assertEqual(trace_rules_check_count, 0)
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_compiled_autograd_fsdp2_backward(self):
         """
         Verify that compiled autograd with FSDP2 backward does not crash and
@@ -134,7 +133,6 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         self.assertEqual(backend_count, 2)
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_compile_optimizer_uneven_shard(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/176667
         # When a param dim is not divisible by world_size, FSDP2 creates
@@ -168,7 +166,6 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         torch.compile(opt.step)()
 
     @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_tp_mixed_precision_dtensor_spec_dtype(self):
         torch._dynamo.reset()
         if self.world_size % 2 != 0:
@@ -231,7 +228,6 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
             dist.barrier()
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_dynamo_recompiles_on_fsdp_layers(self):
         m = Mod()
         for name, child in m.encoder.named_children():
@@ -243,10 +239,10 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         m(inp)
 
 
+@unittest.skipIf(not has_triton(), "Triton is not available")
 class TestFullyShardCompileSingleProcess(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_dynamo_trace_use_training_state(self):
         torch._dynamo.reset()
         # Construct a dummy FSDPParamGroup, since we just want to test the `use_training_state` ctx manager.
@@ -284,7 +280,6 @@ class TestFullyShardCompileSingleProcess(TestCase):
         self.assertEqual(cnt.op_count, 1)
         self.assertEqual(len(cnt.graphs), 1)
 
-    @unittest.skipIf(not has_triton(), "Triton is not available")
     def test_trace_fsdp_copy_(self):
         @torch.library.custom_op("mylib::add_one_out", mutates_args={"out"})
         def add_one_out(x: torch.Tensor, out: torch.Tensor) -> None:
