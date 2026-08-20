@@ -105,7 +105,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
             )
 
     @skip_if_lt_x_gpu(2)
-    def test_dtensor_train_parity(self):
+    def test_dtensor_train_parity(self, device):
         """Train parity for FSDP/HSDP/DDP with DTensors on SPMD meshes."""
         ws = self.world_size
         world_mesh = init_device_mesh(
@@ -255,7 +255,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
             dist.barrier()
 
     @skip_if_lt_x_gpu(2)
-    def test_sharded_param_correctness_1d(self):
+    def test_sharded_param_correctness_1d(self, device):
         """Verify sharded param mesh and placements for FSDP on 1D mesh."""
         mesh = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
@@ -276,7 +276,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
             self.assertIsInstance(param.placements[0], Shard)
 
     @skip_if_lt_x_gpu(4)
-    def test_fsdp_tp_dtensor_sharded_params(self):
+    def test_fsdp_tp_dtensor_sharded_params(self, device):
         """Verify sharded param mesh and placements for FSDP+TP on 2D mesh."""
         dp_size = 2
         tp_size = self.world_size // dp_size
@@ -343,7 +343,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 self.assertIsInstance(param.placements[1], Replicate)
 
     @skip_if_lt_x_gpu(4)
-    def test_reduce_scatter_unused_dtensor_param(self):
+    def test_reduce_scatter_unused_dtensor_param(self, device):
         class TwoExpertParams(nn.Module):
             def __init__(self, ep_mesh) -> None:
                 super().__init__()
@@ -405,7 +405,7 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
         _clear_sharding_prop_cache()
 
     @skip_if_lt_x_gpu(1)
-    def test_validation_non_replicate_dp_placement(self):
+    def test_validation_non_replicate_dp_placement(self, device):
         """Error when a param has non-Replicate placement on the DP shard dim."""
         mesh = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
@@ -428,7 +428,7 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_validation_invalid_dim_names(self):
+    def test_validation_invalid_dim_names(self, device):
         """Error when dp_mesh_dims references nonexistent mesh dim names."""
         mesh = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
@@ -443,7 +443,7 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_validation_mesh_mismatch(self):
+    def test_validation_mesh_mismatch(self, device):
         """Error when param DTensor mesh differs from the mesh passed to fully_shard."""
         mesh1 = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
@@ -469,7 +469,7 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_validation_spmd_mesh_non_dtensor_params(self):
+    def test_validation_spmd_mesh_non_dtensor_params(self, device):
         """Error when dp_mesh_dims is provided but params are not DTensors."""
         mesh = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
@@ -484,7 +484,7 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_validation_reshard_after_forward_int_spmd(self):
+    def test_validation_reshard_after_forward_int_spmd(self, device):
         """Error when reshard_after_forward is int with SPMD mesh."""
         mesh = init_device_mesh(
             device_type.type, (self.world_size,), mesh_dim_names=("fsdp",)
