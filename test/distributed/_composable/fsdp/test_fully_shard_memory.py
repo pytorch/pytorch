@@ -49,7 +49,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(TEST_HPU, " 'empty_cache' is not supported on hpu")
-    def test_fully_shard_training_memory(self):
+    def test_fully_shard_training_memory(self, device):
         self.run_subtests(
             {
                 "reshard_after_forward": [True, False],
@@ -248,7 +248,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         self.assertLessEqual(mem_mb - base_mem_mb, expected_mem_mb)
 
     @skip_if_lt_x_gpu(2)
-    def test_fully_shard_training_memory_no_gc(self):
+    def test_fully_shard_training_memory_no_gc(self, device):
         """Memory should not grow across training steps when GC is disabled.
 
         Regression test: reference cycles in FSDP's autograd integration can
@@ -307,7 +307,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             gc.enable()
 
     @skip_if_lt_x_gpu(2)
-    def test_fully_shard_del_memory(self):
+    def test_fully_shard_del_memory(self, device):
         base_mem_mb = self._get_peak_active_memory_mb()
         vocab_size = 32
         model_args = ModelArgs(
@@ -337,7 +337,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         self.assertEqual(mem_mb, base_mem_mb)
 
     @skip_if_lt_x_gpu(2)
-    def test_unsharded_grads_freed_after_copy_in(self):
+    def test_unsharded_grads_freed_after_copy_in(self, device):
         from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 
         model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 32)).to(device_type)
@@ -372,7 +372,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses the CUDA memory snapshot")
-    def test_sharded_grads_on_current_stream(self):
+    def test_sharded_grads_on_current_stream(self, device):
         meshes = {
             "fsdp": init_device_mesh(device_type.type, (2,)),
             "hsdp_1x2": init_device_mesh(
@@ -550,7 +550,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self):
+    def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self, device):
         """Post-accumulate-grad hooks free gradients while a slow reduce-scatter
         still has to use them. With free_own_grad, each hook frees its own
         gradient, which a backward without hooks allocated. With
@@ -726,7 +726,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_hook_exception_with_reduce_buffers_in_current_stream(self):
+    def test_hook_exception_with_reduce_buffers_in_current_stream(self, device):
         """An all-reduce hook or a post-accumulate-grad hook queues a slow
         write to a current-stream buffer on its stream and raises. The buffer
         is the reduce output, or a gradient that a backward without hooks
@@ -792,7 +792,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_slow_reduction_with_reduce_buffers_in_current_stream(self):
+    def test_slow_reduction_with_reduce_buffers_in_current_stream(self, device):
         """The reduce-scatters and the accumulations into the gradients are
         slow, and the current stream fills new allocations while they run. The
         buffers that the option allocates on the current stream must stay held
