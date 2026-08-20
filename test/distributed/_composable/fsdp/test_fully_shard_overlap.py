@@ -91,7 +91,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         "Sleep is not supported on this device",
     )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
-    def test_fully_shard_training_overlap(self):
+    def test_fully_shard_training_overlap(self, device):
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -201,7 +201,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         self.assertLessEqual(fwd_bwd_time, ref_fwd_bwd_time)
 
     @skip_if_lt_x_gpu(2)
-    def test_fully_shard_backward_comm_overlap(self):
+    def test_fully_shard_backward_comm_overlap(self, device):
         """Exercise backward with reduce-scatter sharing the shard process
         group and with reduce-scatter opted in to a dedicated process group via
         set_separate_reduce_scatter_group.
@@ -283,7 +283,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         _time_fn(fsdp_bwd)
 
     @skip_if_lt_x_gpu(2)
-    def test_set_separate_reduce_scatter_group(self):
+    def test_set_separate_reduce_scatter_group(self, device):
         """Reduce-scatter shares the shard PG by default; enabling gives it a
         dedicated PG (one communicator shared across same-rank-set meshes), and
         disabling resets to the shared PG."""
@@ -333,7 +333,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         not hasattr(torch.get_device_module(device), "_sleep"),
         "Sleep is not supported on this device",
     )
-    def test_fully_shard_post_optim_event_overlap(self):
+    def test_fully_shard_post_optim_event_overlap(self, device):
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -502,7 +502,7 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
         "Sleep is not supported on this device",
     )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
-    def test_fully_shard_per_param_mesh_training_overlap(self):
+    def test_fully_shard_per_param_mesh_training_overlap(self, device):
         self._test_per_param_mesh_overlap(simulate_no_grad_input=False)
 
     # Hangs on MI200: RCCL deadlocks when three communicators make
@@ -517,7 +517,7 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
         "Sleep is not supported on this device",
     )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
-    def test_fully_shard_per_param_mesh_no_grad_input_overlap(self):
+    def test_fully_shard_per_param_mesh_no_grad_input_overlap(self, device):
         self._test_per_param_mesh_overlap(simulate_no_grad_input=True)
 
     def _test_per_param_mesh_overlap(self, simulate_no_grad_input: bool):
