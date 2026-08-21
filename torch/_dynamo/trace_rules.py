@@ -3597,6 +3597,7 @@ MOD_INLINELIST = [
     "torch.ao.quantization.fx._decomposed",
     "torch.autograd.function",
     "torch.backends.cuda",
+    "torch.cuda._localized_tensor",
     "torch.cuda.amp.autocast_mode",
     "torch.distributions",
     "torch.export._patches",

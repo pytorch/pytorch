@@ -134,11 +134,13 @@ class _LocalizationPools:
     """Pools shared by parameters localized together on one device."""
 
     def __init__(self, ctx: _LocalizationContext) -> None:
+        from torch._inductor.cudagraph_trees import _CudagraphManagedMemPool
+
         self.ctx = ctx
         # Native pools bind to the current device, independently of the allocator.
         with torch.cuda.device(ctx.device):
             self.mempools = tuple(
-                MemPool(LocalizedAllocator(i, device=ctx.device).allocator())
+                _CudagraphManagedMemPool(LocalizedAllocator(i, device=ctx.device).allocator())
                 for i in range(ctx.num_partitions)
             )
             self.weight_pools = tuple(
@@ -484,9 +486,10 @@ class _LocalizedTensor(torch.Tensor):
                 )
             localized_halves[i] = list(v._halves)
 
-        with torch.cuda.device(primary._ctx.device):
-            _check_cuda_graph_capture()
-            caller_stream = torch.cuda.current_stream()
+        if not torch.compiler.is_compiling():
+            with torch.cuda.device(primary._ctx.device):
+                _check_cuda_graph_capture()
+        caller_stream = torch.cuda.current_stream(primary._ctx.device)
 
         # Mark non-localized inputs as ready on the calling stream so each
         # branch can wait on this event before reading them.
@@ -515,8 +518,11 @@ class _LocalizedTensor(torch.Tensor):
                 with torch.cuda.stream(stream):
                     stream.wait_event(primary._default_event)
                     try:
-                        with torch.cuda.use_mem_pool(
-                            primary._pools.mempools[b], device=primary._ctx.device
+                        with (
+                            torch.fx.traceback.annotate({"localization": True}),
+                            torch.cuda.use_mem_pool(
+                                primary._pools.mempools[b], device=primary._ctx.device
+                            ),
                         ):
                             h = func(*per_branch_args, **per_branch_kwargs)
                     finally:
@@ -710,8 +716,8 @@ def localize(
           threads raise a :class:`RuntimeError`, even on different devices.
           Different caller streams share one branch stream per domain, so
           a slow call can delay later calls.
-        * **Eager only.** Localizing CUDA parameters or running a localized
-          forward during CUDA graph capture raises a :class:`RuntimeError`.
+        * **Manual capture.** Localizing CUDA parameters or running a localized
+          eager forward during manual CUDA graph capture raises a :class:`RuntimeError`.
         * **Read-only parameters.** Finish all weight changes (loading
           checkpoints, initialization, dtype/device conversion) and all saving
           or copying *before* calling :func:`localize`. After localization:
