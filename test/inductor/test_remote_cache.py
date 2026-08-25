@@ -10,6 +10,7 @@ from unittest import mock
 from torch._inductor.remote_cache import (
     create_cache,
     dump_cache_stats,
+    RedisRemoteCacheBackend,
     RemoteCache,
     RemoteCacheBackend,
     RemoteCachePassthroughSerde,
@@ -171,6 +172,27 @@ class TestRemoteCache(TestCase):
             args, _kwargs = write_atomic.call_args
             self.assertEqual(args[0], key)
             self.assertEqual(json.loads(args[1]), expected)
+
+    @mock.patch("torch._inductor.remote_cache.redis")
+    def test_redis_expire_seconds(self, redis_mod) -> None:
+        var = "TORCHINDUCTOR_REDIS_EXPIRE_SECONDS"
+        redis_set = redis_mod.Redis.return_value.set
+        for env, expected in ((None, None), ("", None), ("60", 60)):
+            with mock.patch.dict(os.environ):
+                os.environ.pop(var, None)
+                if env is not None:
+                    os.environ[var] = env
+                backend = RedisRemoteCacheBackend("test")
+            backend._put("key", b"data")
+            redis_set.assert_called_with("key", b"data", ex=expected)
+
+    @mock.patch("torch._inductor.remote_cache.redis")
+    def test_redis_expire_seconds_invalid(self, redis_mod) -> None:
+        var = "TORCHINDUCTOR_REDIS_EXPIRE_SECONDS"
+        for env in ("0", "-5", "1h", "3600.0"):
+            with mock.patch.dict(os.environ, {var: env}):
+                with self.assertRaisesRegex(ValueError, var):
+                    RedisRemoteCacheBackend("test")
 
 
 if __name__ == "__main__":
