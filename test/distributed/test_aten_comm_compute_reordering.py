@@ -30,12 +30,12 @@ from torch.utils import _pytree as pytree
 aten = torch.ops.aten
 import functools
 
-from torch.testing._internal.common_device_type import (
-    Capability,
-    instantiate_device_type_tests,
-    requires_capabilities,
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    skipIfRocm,
+    TestCase,
 )
-from torch.testing._internal.common_utils import HardwareClassification, skipIfRocm
 from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
@@ -101,6 +101,55 @@ def get_patches():
     }
 
 
+class TestComputeCommReorderingGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @torch._inductor.config.patch(get_patches())
+    def test_schedulable_wait(self):
+        """Test that if a wait node is scheduable or not."""
+        from torch._inductor.fx_passes.bucketing import _schedulable_wait_node
+
+        def test_graph():
+            graph = fx.Graph()
+
+            inp = graph.placeholder("inp")
+            group_size = graph.placeholder("group_size")
+            group_name = graph.placeholder("group_name")
+
+            ag_0_out = graph.call_function(
+                torch.ops._c10d_functional.all_gather_into_tensor.default,
+                args=(inp, group_size, group_name),
+            )
+            ag_0_wait = graph.call_function(
+                torch.ops._c10d_functional.wait_tensor.default,
+                args=(ag_0_out,),
+            )
+            ag_1_out = graph.call_function(
+                torch.ops._c10d_functional.all_gather_into_tensor.default,
+                args=(ag_0_wait, group_size, group_name),
+            )
+            ag_1_wait = graph.call_function(
+                torch.ops._c10d_functional.wait_tensor.default,
+                args=(ag_1_out,),
+            )
+            ag_2_wait = graph.call_function(
+                torch.ops._c10d_functional.wait_tensor.default,
+                args=(ag_1_wait,),
+            )
+
+            graph.output(ag_2_wait)
+            return graph
+
+        graph = test_graph()
+        schedulable = {"wait_tensor_default", "wait_tensor_default_1"}
+        for node in list(graph.nodes):
+            expected = node.name in schedulable
+            if _schedulable_wait_node(node) is not expected:
+                raise AssertionError(
+                    f"Expected _schedulable_wait_node({node.name}) is {expected}"
+                )
+
+
 # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
 class _ComputeCommReorderingBase(DynamoDistributedMultiProcTestCase):
     """
@@ -109,6 +158,7 @@ class _ComputeCommReorderingBase(DynamoDistributedMultiProcTestCase):
     Note: these tests are a fork of test/distributed/test_compute_comm_reordering.py
 
     """
+
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
@@ -131,7 +181,6 @@ class _ComputeCommReorderingBase(DynamoDistributedMultiProcTestCase):
 class TestComputeCommReorderingMultiProc(_ComputeCommReorderingBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_sink_waits(self, device):
@@ -167,7 +216,6 @@ class TestComputeCommReorderingMultiProc(_ComputeCommReorderingBase):
             self.assertTrue(same(out, correct))
             self.assertEqual(counters["inductor"]["overlap_scheduling_exposed"], 0)
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_raise_comms(self, device):
@@ -209,7 +257,6 @@ class TestComputeCommReorderingMultiProc(_ComputeCommReorderingBase):
             self.assertTrue(same(out, correct))
             self.assertEqual(counters["inductor"]["overlap_scheduling_exposed"], 0)
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_sink_waits_raise_comms(self, device):
@@ -265,53 +312,6 @@ graph():
             self.assertTrue(same(out, correct))
             self.assertEqual(counters["inductor"]["overlap_scheduling_exposed"], 0)
 
-    @requires_capabilities(Capability.compile.inductor)
-    @torch._inductor.config.patch(get_patches())
-    def test_schedulable_wait(self, device):
-        """Test that if a wait node is scheduable or not."""
-        from torch._inductor.fx_passes.bucketing import _schedulable_wait_node
-
-        def test_graph():
-            graph = fx.Graph()
-
-            inp = graph.placeholder("inp")
-            group_size = graph.placeholder("group_size")
-            group_name = graph.placeholder("group_name")
-
-            ag_0_out = graph.call_function(
-                torch.ops._c10d_functional.all_gather_into_tensor.default,
-                args=(inp, group_size, group_name),
-            )
-            ag_0_wait = graph.call_function(
-                torch.ops._c10d_functional.wait_tensor.default,
-                args=(ag_0_out,),
-            )
-            ag_1_out = graph.call_function(
-                torch.ops._c10d_functional.all_gather_into_tensor.default,
-                args=(ag_0_wait, group_size, group_name),
-            )
-            ag_1_wait = graph.call_function(
-                torch.ops._c10d_functional.wait_tensor.default,
-                args=(ag_1_out,),
-            )
-            ag_2_wait = graph.call_function(
-                torch.ops._c10d_functional.wait_tensor.default,
-                args=(ag_1_wait,),
-            )
-
-            graph.output(ag_2_wait)
-            return graph
-
-        graph = test_graph()
-        schedulable = {"wait_tensor_default", "wait_tensor_default_1"}
-        for node in list(graph.nodes):
-            expected = node.name in schedulable
-            if _schedulable_wait_node(node) is not expected:
-                raise AssertionError(
-                    f"Expected _schedulable_wait_node({node.name}) is {expected}"
-                )
-
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_reorder_compute_for_overlap_mul(self, device):
@@ -358,7 +358,6 @@ graph():
             self.assertEqual(counters["inductor"]["overlap_scheduling_exposed"], 1)
             self.assertTrue(same(out_c, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @skipIfRocm
     # TODO: somehow inductor bg compile threads are causing hangs at exit with distributed work dtor
@@ -401,7 +400,6 @@ graph():
             correct = func(inputs, **self.get_world_trs())
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_inductor_default_comms_ordering(self, device):
@@ -453,7 +451,6 @@ graph():
             # these have no overlap opportunities
             self.assertEqual(counters["inductor"]["overlap_scheduling_bad_exposed"], 0)
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_overlap_scheduling_via_config(self, device):
         """Test overlap scheduling enabled via config in post_grad pass."""
@@ -491,10 +488,10 @@ graph():
                 self.assertTrue(same(out, correct))
                 self.assertEqual(counters["inductor"]["overlap_scheduling_exposed"], 0)
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_overlap_scheduling_flex_attention_backward(self, device):
         device_type = torch.device(device).type
+
         def func(q, k, v, bias):
             ar = _functional_collectives.all_reduce(bias, "sum", "0")
 
@@ -566,7 +563,6 @@ graph():
             self.assertIsNotNone(v.grad)
             self.assertIsNotNone(bias.grad)
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_patches())
     def test_custom_estimator_for_non_compute_nodes(self, device):
@@ -653,7 +649,6 @@ def get_bucket_patches(compute_multiplier=1.0):
 class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_basic_all_gather_bucketing(self, device):
@@ -695,7 +690,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(inputs_a, inputs_b, inputs_c, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_reduce_scatter_bucketing(self, device):
@@ -732,7 +726,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             # correct = func(inputs_a, inputs_b, inputs_c)
             # self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_no_bucketing_with_dependent_hiding_nodes(self, device):
@@ -776,7 +769,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(inputs_a, inputs_b, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_no_bucketing_when_collective_depends_on_hiding_node(self, device):
@@ -816,7 +808,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(inputs, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches(2.0))
     def test_bucketing_wait_sink(self, device):
@@ -877,7 +868,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, d, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches(2.0))
     def test_bucketing_split_for_overlap(self, device):
@@ -949,7 +939,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, d, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_bucket_exposed_with_hidden_single_overlap(self, device):
@@ -1002,7 +991,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches(2.0))
     def test_bucketing_split_for_overlap_blocking_deps_inductor(self, device):
@@ -1084,7 +1072,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, d, ranks=ranks)
             self.assertTrue(same(test_out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_custom_estimation_with_fake_tensor_mode(self, device):
@@ -1144,7 +1131,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(inputs_a, inputs_b, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_collective_benchmarking_with_real_pg(self, device):
         """Test collective benchmarking with real process group (falls back on fake)."""
@@ -1191,7 +1177,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
                 correct = func(inputs)
                 self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {
@@ -1237,7 +1222,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_basic_all_reduce_bucketing(self, device):
@@ -1275,7 +1259,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(get_bucket_patches())
     def test_multiple_hiding_nodes_bucketing(self, device):
@@ -1335,7 +1318,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {
@@ -1394,7 +1376,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, d, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {
@@ -1464,7 +1445,6 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
                 "No-op pad/slice may have been eliminated by remove_noop_ops.",
             )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {
@@ -1608,6 +1588,7 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
     """
     Tests for manual overlap scheduling and subgraph utilities.
     """
+
     hw_classification = HardwareClassification.ACCELERATOR
 
     def _get_all_gather_test_func(self):
@@ -1772,7 +1753,7 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
 
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor)
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_make_graph_view_and_get_subgraph_by_path(self, device):
         device_type = torch.device(device).type
         from torch._inductor.fx_passes.graph_view import (
@@ -1803,8 +1784,10 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
         )
         self.assertEqual([n.name for n in mixed_nodes], ["layers_0_wq"])
 
-    @requires_capabilities(Capability.compile.inductor)
-    def test_make_graph_view_and_get_subgraph_by_path_custom_module_stack_fn(self, device):
+    @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
+    def test_make_graph_view_and_get_subgraph_by_path_custom_module_stack_fn(
+        self, device
+    ):
         device_type = torch.device(device).type
         from torch._dynamo.functional_export import dynamo_graph_capture_for_export
         from torch._inductor.fx_passes.graph_view import (
@@ -1878,7 +1861,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             ],
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops_multidtype"}
@@ -1899,7 +1881,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_manual_bucketing_reordering_pass_all_gather_no_bucket(self, device):
         device_type = torch.device(device).type
@@ -1919,7 +1900,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops_multidtype"}
@@ -1937,13 +1917,13 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops_multidtype"}
     )
     def test_bucketing_reordering_pass_all_gather_single_bucket_custom_module_stack_fn(
-        self, device,
+        self,
+        device,
     ):
         device_type = torch.device(device).type
         module_path_key = "module_path"
@@ -2058,12 +2038,13 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
                     node.meta.get("bucketing_nn_module_stack_sources", None) is not None
                 )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops_multidtype"}
     )
-    def test_manual_bucketing_reordering_pass_reduce_scatter_separate_buckets(self, device):
+    def test_manual_bucketing_reordering_pass_reduce_scatter_separate_buckets(
+        self, device
+    ):
         device_type = torch.device(device).type
         self._run_manual_bucketing_test(
             collective_type="reduce_scatter",
@@ -2079,12 +2060,13 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops_multidtype"}
     )
-    def test_manual_bucketing_reordering_pass_reduce_scatter_single_bucket(self, device):
+    def test_manual_bucketing_reordering_pass_reduce_scatter_single_bucket(
+        self, device
+    ):
         device_type = torch.device(device).type
         self._run_manual_bucketing_test(
             collective_type="reduce_scatter",
@@ -2097,7 +2079,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_manual_bucketing_reordering_pass_reduce_scatter_no_bucket(self, device):
         device_type = torch.device(device).type
@@ -2117,7 +2098,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_manual_bucketing_reordering_pass_all_reduce_separate_buckets(self, device):
         device_type = torch.device(device).type
@@ -2128,7 +2108,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_manual_bucketing_reordering_pass_all_reduce_single_bucket(self, device):
         device_type = torch.device(device).type
@@ -2139,7 +2118,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     def test_manual_bucketing_reordering_pass_all_reduce_no_bucket(self, device):
         device_type = torch.device(device).type
@@ -2150,7 +2128,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             device_type=device_type,
         )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops"}
@@ -2201,7 +2178,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             )
             self.assertTrue(same(out, func(a, b, ranks=ranks)))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops"}
@@ -2321,13 +2297,13 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
                 .run(str(gm.graph))
             )
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops"}
     )
     def test_manual_bucket_insertion_uses_graph_order(self, device):
         device_type = torch.device(device).type
+
         def func(a, b, *, ranks):
             ag1 = _functional_collectives.all_gather_tensor(a, 0, ranks)
             ag2 = _functional_collectives.all_gather_tensor(b, 0, ranks)
@@ -2376,13 +2352,13 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             )
             self.assertTrue(same(out, func(a, b, ranks=ranks)))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops"}
     )
     def test_manual_reduce_scatter_bucket_wait_stays_after_inputs(self, device):
         device_type = torch.device(device).type
+
         def func(a, b):
             rs1 = _functional_collectives.reduce_scatter_tensor(a, "sum", 0, "0")
             b = b + 1
@@ -2432,7 +2408,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             ).run(str(li[0]))
             self.assertTrue(same(out, func(a, b)))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "default"}
@@ -2489,7 +2464,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c, ranks=ranks)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "default"}
@@ -2545,7 +2519,6 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             correct = func(a, b, c)
             self.assertTrue(same(out, correct))
 
-    @requires_capabilities(Capability.compile.inductor, Capability.distributed.backend)
     @unittest.skipIf(not HAS_TRITON, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {"aten_distributed_optimizations.bucket_mode": "custom_ops"}
@@ -2613,9 +2586,15 @@ class TestManualOverlapBucketing(_ComputeCommReorderingBase):
             self.assertTrue(same(out, correct))
 
 
-instantiate_device_type_tests(TestComputeCommReorderingMultiProc, globals(), except_for="cpu", allow_xpu=True)
-instantiate_device_type_tests(TestComputeCommReorderingBucketing, globals(), except_for="cpu", allow_xpu=True)
-instantiate_device_type_tests(TestManualOverlapBucketing, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(
+    TestComputeCommReorderingMultiProc, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestComputeCommReorderingBucketing, globals(), except_for=["cpu"], allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestManualOverlapBucketing, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
