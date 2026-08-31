@@ -48,9 +48,9 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
+    DTensorTestBase,
     LocalDTensorContinuousTestBase,
     NUM_DEVICES,
-    DTensorTestBase,
     with_comms,
 )
 
@@ -927,28 +927,30 @@ class DistMatrixOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected_nz)
 
 
-class DistMatrixOpsSDPATestCUDA(DTensorTestBase):
-    hw_classification = HardwareClassification.CUDA
+class DistMatrixOpsSDPATest(DTensorTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @with_comms
     def test_scaled_dot_product_attention(self, device):
         device_type = torch.device(device).type
         device_mesh = init_device_mesh(device_type, (self.world_size,))
         comm_mode = CommDebugMode()
+        head_dim = 64 if device_type == "xpu" else 8
+        # bsz, n_heads, slen, head_dim
         query = torch.rand(
-            (4, 8, 8, 8),
+            (4, 8, 8, head_dim),
             device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         key = torch.rand(
-            (4, 8, 8, 8),
+            (4, 8, 8, head_dim),
             device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
         )
         value = torch.rand(
-            (4, 8, 8, 8),
+            (4, 8, 8, head_dim),
             device=device_type,
             dtype=torch.bfloat16,
             requires_grad=True,
@@ -956,19 +958,23 @@ class DistMatrixOpsSDPATestCUDA(DTensorTestBase):
 
         from torch.nn.attention import sdpa_kernel, SDPBackend
 
-        dropout_p = 0.0
-        is_causal = True
-        params = torch.backends.cuda.SDPAParams(
-            query, key, value, None, dropout_p, is_causal, False
-        )
         available_backends = []
+        dropout_p = 0.0
+        # TODO: Add test cases where is_causal=False and an attention mask is provided.
+        #       Gaps include missing op support for aten.masked_fill_.Scalar.
+        is_causal = True
+        enable_gqa = False
+        params = torch.backends.cuda.SDPAParams(
+            query, key, value, None, dropout_p, is_causal, enable_gqa
+        )
         if torch.backends.cuda.can_use_flash_attention(params, debug=False):
             available_backends.append(SDPBackend.FLASH_ATTENTION)
         if torch.backends.cuda.can_use_efficient_attention(params, debug=False):
             available_backends.append(SDPBackend.EFFICIENT_ATTENTION)
 
+        placement_specs = [(Replicate(),), (Shard(0),), (Shard(1),)]
         for backend, input_placements in itertools.product(
-            available_backends, [(Replicate(),), (Shard(0),), (Shard(1),)]
+            available_backends, placement_specs
         ):
             dist_query = distribute_tensor(query, device_mesh, input_placements)
             dist_key = distribute_tensor(key, device_mesh, input_placements)
@@ -1004,7 +1010,7 @@ class DistMatrixOpsSDPATestCUDA(DTensorTestBase):
                     value.grad.zero_()
 
 
-class DistMatrixOpsTestCUDA(DTensorTestBase):
+class DistMatrixOpsCudaOnlyTest(DTensorTestBase):
     hw_classification = HardwareClassification.CUDA
 
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180006")
@@ -1200,11 +1206,11 @@ class DistMatrixOpsTestCUDA(DTensorTestBase):
 DistMatrixOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistMatrixOpsTest, base_class=LocalDTensorContinuousTestBase
 )
-DistMatrixOpsTestCUDAWithLocalTensor = create_local_tensor_test_class(
-    DistMatrixOpsTestCUDA,
+DistMatrixOpsCudaOnlyTestWithLocalTensor = create_local_tensor_test_class(
+    DistMatrixOpsCudaOnlyTest,
 )
-DistMatrixOpsSDPATestCUDAWithLocalTensor = create_local_tensor_test_class(
-    DistMatrixOpsSDPATestCUDA,
+DistMatrixOpsSDPATestWithLocalTensor = create_local_tensor_test_class(
+    DistMatrixOpsSDPATest,
 )
 
 instantiate_device_type_tests(
@@ -1220,22 +1226,24 @@ instantiate_device_type_tests(
     allow_xpu=True,
 )
 instantiate_device_type_tests(
-    DistMatrixOpsSDPATestCUDA,
+    DistMatrixOpsSDPATest,
+    globals(),
+    except_for=["cpu", "hpu", "privateuse1", "xla"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    DistMatrixOpsSDPATestWithLocalTensor,
+    globals(),
+    except_for=["cpu", "hpu", "privateuse1", "xla"],
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    DistMatrixOpsCudaOnlyTest,
     globals(),
     only_for=["cuda"],
 )
 instantiate_device_type_tests(
-    DistMatrixOpsSDPATestCUDAWithLocalTensor,
-    globals(),
-    only_for=["cuda"],
-)
-instantiate_device_type_tests(
-    DistMatrixOpsTestCUDA,
-    globals(),
-    only_for=["cuda"],
-)
-instantiate_device_type_tests(
-    DistMatrixOpsTestCUDAWithLocalTensor,
+    DistMatrixOpsCudaOnlyTestWithLocalTensor,
     globals(),
     only_for=["cuda"],
 )
