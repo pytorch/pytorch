@@ -10,6 +10,7 @@ from torch.distributed.tensor.parallel.style import (
     ParallelStyle,
     RowwiseParallel,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
@@ -53,8 +54,8 @@ class DummyModel(torch.nn.Module):
 
 
 class TensorParallelTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
-    hw_classification = HardwareClassification.GENERIC
 
     def assert_has_c10d_ops(
         self, gm: torch.fx.GraphModule, expected_ops_count: dict[str, int]
@@ -67,7 +68,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
         self.assertDictEqual(expected_ops_count, actual_ops_count)
 
     @with_comms
-    def test_tp_transform_with_uncovered_op(self):
+    def test_tp_transform_with_uncovered_op(self, device):
         model = DummyModel().to(device=self.device_type)
         inputs = (torch.randn(7, 3, requires_grad=False).to(device=self.device_type),)
         with torch.no_grad():
@@ -96,7 +97,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_tp_transform_e2e(self):
+    def test_tp_transform_e2e(self, device):
         torch.manual_seed(0)
         model = MLPListModule(2).to(device=self.device_type)
         inputs = (torch.randn((10, 12)).to(device=self.device_type),)
@@ -133,7 +134,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_tp_transform_no_bias(self):
+    def test_tp_transform_no_bias(self, device):
         torch.manual_seed(0)
         model = MLPListModule(1, bias=False).to(device=self.device_type)
         inputs = (torch.randn((10, 12)).to(device=self.device_type),)
@@ -167,7 +168,7 @@ class TensorParallelTest(DTensorContinuousTestBase):
         )
 
     @with_comms
-    def test_tp_transform_list_and_static_args(self):
+    def test_tp_transform_list_and_static_args(self, device):
         # The pass must build OpSchemas with the op's RuntimeSchemaInfo: list
         # args (cat, index.Tensor) need needs_pytree, and ops differing only in
         # non-tensor args (two permutes) must not share a cached sharding. A
@@ -213,6 +214,8 @@ class TensorParallelTest(DTensorContinuousTestBase):
             tp_res = tp_exported_program.module()(*inputs)
         self.assertEqual(res, tp_res)
 
+
+instantiate_device_type_tests(TensorParallelTest, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
