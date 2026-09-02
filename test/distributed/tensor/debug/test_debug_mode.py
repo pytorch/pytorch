@@ -23,13 +23,11 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor._dtensor_spec import ShardOrderEntry
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_device_type import (
-    deviceCountAtLeast,
-    instantiate_device_type_tests,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
     requires_accelerator_dist_backend,
+    skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
@@ -1447,9 +1445,9 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
             pass
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @deviceCountAtLeast(2)
-    def test_allgather_base(self, devices):
-        self._init_process_group(torch.device(devices[0]).type)
+    @skip_if_lt_x_gpu(2)
+    def test_allgather_base(self, device):
+        self._init_process_group(torch.device(device).type)
         tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
         # Output size must be world_size * input_size
         output_tensor = torch.zeros(10 * self.world_size, 10, device=self.device)
@@ -1471,10 +1469,10 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         self._destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @deviceCountAtLeast(2)
-    def test_allgather_base_async_op(self, devices):
+    @skip_if_lt_x_gpu(2)
+    def test_allgather_base_async_op(self, device):
         """Test all_gather_into_tensor with async_op=True."""
-        self._init_process_group(torch.device(devices[0]).type)
+        self._init_process_group(torch.device(device).type)
         tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
         # Output size must be world_size * input_size
         output_tensor = torch.zeros(10 * self.world_size, 10, device=self.device)
@@ -1504,9 +1502,9 @@ class TestDTensorDebugModeNCCLBackend(MultiProcessTestCase):
         self._destroy_process_group()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
-    @deviceCountAtLeast(2)
-    def test_allgather_functional_with_async_collective_tensor(self, devices):
-        self._init_process_group(torch.device(devices[0]).type)
+    @skip_if_lt_x_gpu(2)
+    def test_allgather_functional_with_async_collective_tensor(self, device):
+        self._init_process_group(torch.device(device).type)
         tensor = torch.ones(10, 10, device=self.device) * (self.rank + 1)
 
         # Use functional collectives which return AsyncCollectiveTensor
