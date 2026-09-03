@@ -120,6 +120,11 @@ def _device_memory_capacity(device):
 def _cudnn_supports_d256_attention():
     if not torch.cuda.is_available() or not torch.backends.cudnn.is_available():
         return False
+    if torch.version.hip is not None:
+        # hipDNN caps SDPA head dim at 128. Falling through would compare a
+        # gfx-derived capability tuple and MIOpen's version against cuDNN
+        # numbers, which happen to disagree today but not by design.
+        return False
     cudnn_version = torch.backends.cudnn.version() or 0
     device_capability = torch.cuda.get_device_capability()
     is_unsupported_sm107 = device_capability == (10, 7) and cudnn_version <= 92500
@@ -137,6 +142,8 @@ def _cudnn_d256_mixed_head_dim_bprop_unsupported():
 
 def _cudnn_supports_d192_attention():
     if not torch.cuda.is_available() or not torch.backends.cudnn.is_available():
+        return False
+    if torch.version.hip is not None:
         return False
     cudnn_version = torch.backends.cudnn.version() or 0
     device_capability = torch.cuda.get_device_capability()
@@ -3710,6 +3717,7 @@ class TestSDPAAccelerator(NNTestCase):
             expected = SDPBackend.MATH if unsupported else SDPBackend.CUDNN_ATTENTION
             self.assertEqual(torch._fused_sdp_choice(query, key, value), expected.value)
 
+    @skipIfRocm(msg="NVIDIA Blackwell-specific cuDNN decode disable")
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
     @decorateIf(
         unittest.skip('Requires cuDNN 9.19-9.25.0 (except 9.24.1) on SM 10.x or 11.x'),
