@@ -527,6 +527,7 @@ file(GLOB native_xnnpack CONFIGURE_DEPENDS "native/xnnpack/*.cpp")
 # KLEIDIAI
 file(GLOB native_kleidiai CONFIGURE_DEPENDS "native/kleidiai/*.cpp")
 file(GLOB native_kleidiai_h CONFIGURE_DEPENDS "native/kleidiai/*.h")
+file(GLOB native_torq_tile_h CONFIGURE_DEPENDS "native/torq_tile/*.h")
 
 # Add files needed from jit folders
 append_filelist("jit_core_headers" ATen_CORE_HEADERS)
@@ -549,6 +550,11 @@ if(USE_LIGHTWEIGHT_DISPATCH)
 endif()
 if(AT_MKL_ENABLED)
   set(all_cpu_cpp ${all_cpu_cpp} ${mkl_cpp})
+endif()
+if(AT_TORQ_TILE_ENABLED)
+  list(APPEND all_cpu_cpp
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/torq_tile/TorqTile.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/native/torq_tile/Capabilities.cpp")
 endif()
 if(AT_KLEIDIAI_ENABLED)
   set(all_cpu_cpp ${all_cpu_cpp} ${native_kleidiai})
@@ -1028,7 +1034,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/cmake-exports/ATenConfig.cmake"
   DESTINATION "${AT_INSTALL_SHARE_DIR}/cmake/ATen")
 
 set(INSTALL_HEADERS ${base_h} ${ATen_CORE_HEADERS} ${native_nested_h} ${ATen_TRANSFORMER_HEADERS})
-list(APPEND INSTALL_HEADERS ${native_h} ${native_cpu_h} ${native_ao_sparse_h} ${native_quantized_h} ${cuda_h} ${native_cuda_h} ${native_hip_h} ${cudnn_h} ${hip_h} ${xpu_h} ${native_xpu_h} ${mps_h} ${native_kleidiai_h} ${native_mps_h} ${native_utils_h} ${miopen_h})
+list(APPEND INSTALL_HEADERS ${native_h} ${native_cpu_h} ${native_ao_sparse_h} ${native_quantized_h} ${cuda_h} ${native_cuda_h} ${native_hip_h} ${cudnn_h} ${hip_h} ${xpu_h} ${native_xpu_h} ${mps_h} ${native_kleidiai_h} ${native_torq_tile_h} ${native_mps_h} ${native_utils_h} ${miopen_h})
 list(APPEND INSTALL_HEADERS ${metal_h})
 
 # https://stackoverflow.com/questions/11096471/how-can-i-install-a-hierarchy-of-files-using-cmake

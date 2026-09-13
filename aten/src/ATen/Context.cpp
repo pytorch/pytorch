@@ -35,6 +35,9 @@
 #endif
 
 #include <ATen/cpu/FlushDenormal.h>
+#if AT_TORQ_TILE_ENABLED()
+#include <ATen/native/torq_tile/Capabilities.h>
+#endif
 
 #ifdef USE_FBGEMM
 C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wextra-semi")
@@ -160,7 +163,12 @@ static constexpr const auto rocm_allow_group_gemm_ck = "ROCM_ALLOW_GROUP_GEMM_CK
 static constexpr const auto rocm_allow_group_gemm_ck_tile = "ROCM_ALLOW_GROUP_GEMM_CK_TILE";
 #endif
 
-Context::Context() = default;
+Context::Context() {
+#if AT_TORQ_TILE_ENABLED()
+  // Also initialize the ISA cache for LibTorch callers using at::init().
+  native::torq_tile::initialize_capabilities();
+#endif
+}
 
 // TODO: This could be bad juju if someone calls globalContext() in the
 // destructor of an object with static lifetime.
@@ -851,6 +859,10 @@ bool Context::hasMKLDNN() {
 
 bool Context::hasKleidiAI() {
   return AT_KLEIDIAI_ENABLED();
+}
+
+bool Context::hasTorqTile() {
+  return AT_TORQ_TILE_ENABLED();
 }
 
 bool Context::hasOpenMP() {
