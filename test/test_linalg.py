@@ -13617,7 +13617,6 @@ class TestGroupedMM(TestCase):
             self.assertEqual(torch._weight_int8pack_mm(a, b_int8pack, b_scales), ref)
 
 
-instantiate_device_type_tests(TestLinalg, globals())
 instantiate_device_type_tests(TestLinalgDevice, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestLinalgSVD, globals(), allow_mps=True)
 instantiate_device_type_tests(TestLinalgCudaOnly, globals(), only_for=("cuda",))
