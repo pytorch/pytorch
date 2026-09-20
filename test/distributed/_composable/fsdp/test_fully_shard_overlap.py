@@ -28,8 +28,8 @@ from torch.testing._internal.common_fsdp import (
     patch_reduce_scatter,
 )
 from torch.testing._internal.common_utils import (
-    HardwareClassification,
     get_cycles_per_ms,
+    HardwareClassification,
     IS_LINUX,
     MI200_ARCH,
     run_tests,
@@ -58,7 +58,6 @@ def _time_fn(fn: Callable):
     device_module.synchronize()
     return start_event.elapsed_time(end_event)
 
-
 class TestFullyShardOverlap(FSDPTestContinuous):
     """
     NOTE: Testing stream overlap in PyTorch CI is tricky.
@@ -73,12 +72,12 @@ class TestFullyShardOverlap(FSDPTestContinuous):
     overlapped times are less than a non-overlapped baseline, but we do not
     test that the overlapped time is less than a precisely calculated time.
     """
-    hw_classification = HardwareClassification.ACCELERATOR
 
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
-        return min(2, torch.get_device_module(device).device_count())
+        return min(2, torch.get_device_module(self.device_type).device_count())
 
     # ROCm 10.1 removed the high-priority HW queues, leaving 4. Once earlier tests
     # in this class have created streams in the same FSDPTestContinuous worker,
@@ -92,6 +91,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
     )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
     def test_fully_shard_training_overlap(self, device):
+        device = torch.device(self.device_type)
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -214,6 +214,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
 
         fsdp_bwd: RS on its own communicator (the opt-in), enabling overlap.
         """
+        device = torch.device(self.device_type)
         torch.manual_seed(42)
 
         # No timing is asserted below, so keep layers small to exercise both
@@ -334,6 +335,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         "Sleep is not supported on this device",
     )
     def test_fully_shard_post_optim_event_overlap(self, device):
+        device = torch.device(self.device_type)
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -423,13 +425,12 @@ class LinearWithSleep(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return nn.functional.relu(Matmul.apply(x, self.weight, self.sleep_ms))
 
-
 class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
-        return min(4, torch.get_device_module(device).device_count())
+        return min(4, torch.get_device_module(self.device_type).device_count())
 
     @staticmethod
     @contextlib.contextmanager
@@ -532,6 +533,7 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
 
         from torch.distributed._composable.replicate_with_fsdp import replicate
 
+        device = torch.device(self.device_type)
         ep_degree = 2
         efsdp_size = self.world_size // ep_degree
         comm_sleep_ms = 25
