@@ -28,7 +28,6 @@ from torch.testing._internal.common_utils import HardwareClassification, run_tes
 from torch.testing._internal.inductor_utils import HAS_GPU
 
 
-
 class Mod(torch.nn.Module):
     def __init__(self, device):
         super().__init__()
