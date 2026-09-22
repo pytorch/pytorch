@@ -58,6 +58,7 @@ def _time_fn(fn: Callable):
     device_module.synchronize()
     return start_event.elapsed_time(end_event)
 
+
 class TestFullyShardOverlap(FSDPTestContinuous):
     """
     NOTE: Testing stream overlap in PyTorch CI is tricky.
@@ -424,6 +425,7 @@ class LinearWithSleep(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return nn.functional.relu(Matmul.apply(x, self.weight, self.sleep_ms))
+
 
 class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
