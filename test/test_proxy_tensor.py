@@ -2389,7 +2389,6 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('histogramdd', ''),  # aten._histogramdd_bin_edges.default - couldn't find symbolic meta function/decomposition
     xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
 }
 symbolic_tensor_segfaults = {
@@ -2418,6 +2417,7 @@ out_symbolic_tensor_failures = {
     xfail('argmax', ''),
     xfail('argmin', ''),
     xfail('gather', ''),
+    xfail('histogramdd', ''),
     xfail('take_along_dim', ''),
 
     # SymIntArrayRef expected to contain only concrete
