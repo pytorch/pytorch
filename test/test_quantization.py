@@ -36,6 +36,18 @@ from quantization.core.test_workflow_ops import TestFakeQuantizeOps  # noqa: F40
 from quantization.core.test_workflow_ops import TestFusedObsFakeQuant  # noqa: F401
 # 3. Quantized Tensor
 from quantization.core.test_quantized_tensor import TestQuantizedTensor  # noqa: F401
+try:
+    from quantization.core.test_quantized_tensor import TestQuantizedTensorDeviceCPU  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_tensor import TestQuantizedTensorDeviceCUDA  # noqa: F401
+except ImportError as e:
+    log.warning(e)
+try:
+    from quantization.core.test_quantized_tensor import TestQuantizedTensorDevicePRIVATEUSE1  # noqa: F401
+except ImportError as e:
+    log.warning(e)
 # 4. Modules
 from quantization.core.test_workflow_module import TestFakeQuantize  # noqa: F401
 from quantization.core.test_workflow_module import TestObserver  # noqa: F401
