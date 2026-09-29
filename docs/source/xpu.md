@@ -117,6 +117,24 @@
 ```
 
 ```{eval-rst}
+.. automodule:: torch.xpu.profiler
+```
+```{eval-rst}
+.. currentmodule:: torch.xpu.profiler
+```
+
+## Hardware metrics
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+     available_metrics
+     XpuMetric
+     XpuMetricGroup
+```
+
+```{eval-rst}
 .. toctree::
     :hidden:
 
