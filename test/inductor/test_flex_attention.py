@@ -28,7 +28,6 @@ import torch.nn as nn
 from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
 from torch._inductor import config, metrics
-from torch._inductor.cpu_vec_isa import pick_vec_isa, VecAMX
 from torch._inductor.exc import InductorError
 from torch._inductor.runtime.hints import DeviceProperties, get_warp_size
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
