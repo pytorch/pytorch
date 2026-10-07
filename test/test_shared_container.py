@@ -3,7 +3,7 @@
 
 import torch
 from torch.testing._internal.common_utils import run_tests, TestCase
-from torch.utils.data import SharedDict, SharedList
+from torch.utils.data import SharedList
 from torch.utils.data._shared_container import SharedTensor, to_shared_dataset
 
 
@@ -145,75 +145,6 @@ class TestSharedList(TestCase):
         self.assertEqual(batches[1].tolist(), [3, 4])
 
 
-class TestSharedDict(TestCase):
-    def test_basic(self) -> None:
-        sd = SharedDict({"a": 1, "b": "two", "c": 999})
-        self.assertEqual(len(sd), 3)
-        self.assertEqual(sd["a"], 1)
-        self.assertEqual(sd["b"], "two")
-        self.assertEqual(sd["c"], 999)
-
-    def test_get_default(self) -> None:
-        sd = SharedDict({"a": 1})
-        self.assertEqual(sd.get("a"), 1)
-        self.assertEqual(sd.get("x"), None)
-        self.assertEqual(sd.get("x", "default"), "default")
-
-    def test_contains(self) -> None:
-        sd = SharedDict({"a": 1})
-        self.assertIn("a", sd)
-        self.assertNotIn("b", sd)
-
-    def test_keys_values_items(self) -> None:
-        sd = SharedDict({"a": 1, "b": 2, "c": 3})
-        self.assertEqual(set(sd.keys()), {"a", "b", "c"})
-        self.assertEqual(set(sd.values()), {1, 2, 3})
-        items = list(sd.items())
-        self.assertEqual(len(items), 3)
-
-    def test_iter(self) -> None:
-        sd = SharedDict({"a": 1, "b": 2})
-        self.assertEqual(set(sd), {"a", "b"})
-
-    def test_kwargs_init(self) -> None:
-        sd = SharedDict(x=1, y=2)
-        self.assertEqual(sd["x"], 1)
-        self.assertEqual(sd["y"], 2)
-
-    def test_combined_init(self) -> None:
-        sd = SharedDict({"a": 1}, b=2)
-        self.assertEqual(sd["a"], 1)
-        self.assertEqual(sd["b"], 2)
-
-    def test_empty(self) -> None:
-        sd = SharedDict({})
-        self.assertEqual(len(sd), 0)
-        self.assertEqual(sd.keys(), [])
-        self.assertEqual(sd.values(), [])
-        self.assertEqual(sd.items(), [])
-
-    def test_tuple_keys(self) -> None:
-        sd = SharedDict({(1, 2): "tuple_key"})
-        self.assertEqual(sd[(1, 2)], "tuple_key")
-
-    def test_none_keys(self) -> None:
-        sd = SharedDict({None: "none_value"})
-        self.assertEqual(sd[None], "none_value")
-
-    def test_key_not_found(self) -> None:
-        sd = SharedDict({"a": 1})
-        with self.assertRaises(KeyError):
-            _ = sd["b"]
-
-    def test_large_dict(self) -> None:
-        N = 1000
-        d = {f"key_{i}": f"value_{i}" for i in range(N)}
-        sd = SharedDict(d)
-        self.assertEqual(len(sd), N)
-        self.assertEqual(sd["key_0"], "value_0")
-        self.assertEqual(sd[f"key_{N - 1}"], f"value_{N - 1}")
-
-
 class TestSharedTensor(TestCase):
     def test_basic(self) -> None:
         tensors = [torch.ones(5), torch.zeros(3), torch.randn(4)]
@@ -268,15 +199,6 @@ class TestToSharedDataset(TestCase):
         to_shared_dataset(ds, threshold_bytes=100)
         self.assertIsInstance(ds.data, SharedList)
         self.assertIsInstance(ds.small, list)
-
-    def test_converts_large_dict(self) -> None:
-        class DS:
-            def __init__(self):
-                self.labels = {i: f"v{i}" for i in range(5000)}
-
-        ds = DS()
-        to_shared_dataset(ds, threshold_bytes=100)
-        self.assertIsInstance(ds.labels, SharedDict)
 
     def test_preserves_non_data_attrs(self) -> None:
         class DS:

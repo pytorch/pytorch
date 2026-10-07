@@ -1062,7 +1062,6 @@
   ],
   "torch.utils.data": [
     "_DatasetKind",
-    "SharedDict",
     "SharedList",
     "SharedTensor",
     "argument_validation",

@@ -1,5 +1,4 @@
 from torch.utils.data._shared_container import (
-    SharedDict,
     SharedList,
     SharedTensor,
     to_shared_dataset,
@@ -61,7 +60,6 @@ __all__ = [
     "RandomSampler",
     "Sampler",
     "SequentialSampler",
-    "SharedDict",
     "SharedList",
     "SharedTensor",
     "StackDataset",

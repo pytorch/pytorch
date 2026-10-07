@@ -1,13 +1,11 @@
 import pickle
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any, Generic, TypeVar
 
 import torch
 
 
 T = TypeVar("T")
-K = TypeVar("K")
-V = TypeVar("V")
 
 _ONE_MB = 1 << 20
 
@@ -118,149 +116,23 @@ class SharedList(Sequence, Generic[T]):
         )
 
 
-class SharedDict(Mapping, Generic[K, V]):
-    r"""A dict-like container whose keys and values are stored in shared-memory
-    tensors.
-
-    Like :class:`SharedList`, this avoids copy-on-write memory replication
-    when worker processes access the dictionary via a
-    :class:`~torch.utils.data.DataLoader` with ``num_workers > 0``.
-
-    ``SharedDict`` snapshots the input data at construction time.  Mutations
-    to the original dict after construction are not reflected.
-
-    .. warning::
-        Key lookup is O(n) — each access deserializes every key until a
-        match is found.  ``SharedDict`` is best suited for small mappings
-        (hundreds of entries).  For larger key-value stores, prefer storing
-        the data in a :class:`SharedList` with a separate index.
-
-    Args:
-        mapping (dict-like): A mapping whose keys and values are all picklable.
-    """
-
-    def __init__(self, mapping=None, /, **kwargs) -> None:
-        source: dict[Any, Any] = {}
-        if mapping is not None:
-            source.update(mapping)
-        source.update(kwargs)
-        keys_serialized: list[bytes] = [pickle.dumps(k) for k in source]
-        values_serialized: list[bytes] = [pickle.dumps(v) for v in source.values()]
-        k_offsets = [0]
-        v_offsets = [0]
-        for k, v in zip(keys_serialized, values_serialized):
-            k_offsets.append(k_offsets[-1] + len(k))
-            v_offsets.append(v_offsets[-1] + len(v))
-        k_raw = bytearray(k_offsets[-1])
-        v_raw = bytearray(v_offsets[-1])
-        for i, (k, v) in enumerate(zip(keys_serialized, values_serialized)):
-            k_raw[k_offsets[i] : k_offsets[i + 1]] = k
-            v_raw[v_offsets[i] : v_offsets[i + 1]] = v
-        self._k_index = torch.tensor(k_offsets, dtype=torch.int64)
-        if k_offsets[-1] > 0:
-            self._k_storage = torch.frombuffer(bytearray(k_raw), dtype=torch.uint8)
-        else:
-            self._k_storage = torch.empty(0, dtype=torch.uint8)
-        self._v_index = torch.tensor(v_offsets, dtype=torch.int64)
-        if v_offsets[-1] > 0:
-            self._v_storage = torch.frombuffer(bytearray(v_raw), dtype=torch.uint8)
-        else:
-            self._v_storage = torch.empty(0, dtype=torch.uint8)
-        self._length = len(source)
-
-    def __len__(self) -> int:
-        return self._length
-
-    def __getitem__(self, key: Any) -> Any:
-        for i in range(self._length):
-            k = self._deserialize_key(i)
-            if k == key:
-                return self._deserialize_value(i)
-        raise KeyError(key)
-
-    def __contains__(self, key: Any) -> bool:
-        for i in range(self._length):
-            if self._deserialize_key(i) == key:
-                return True
-        return False
-
-    def __iter__(self) -> Iterator:
-        for i in range(self._length):
-            yield self._deserialize_key(i)
-
-    def __repr__(self) -> str:
-        pairs = ", ".join(f"{repr(k)}: {repr(v)}" for k, v in self.items()[:5])
-        suffix = ", ..." if self._length > 5 else ""
-        return f"SharedDict({{{pairs}{suffix}}})"
-
-    def _deserialize_key(self, idx: int) -> Any:
-        start = int(self._k_index[idx].item())
-        end = int(self._k_index[idx + 1].item())
-        return pickle.loads(_tensor_to_bytes(self._k_storage[start:end]))
-
-    def _deserialize_value(self, idx: int) -> Any:
-        start = int(self._v_index[idx].item())
-        end = int(self._v_index[idx + 1].item())
-        return pickle.loads(_tensor_to_bytes(self._v_storage[start:end]))
-
-    def keys(self) -> list[Any]:  # type: ignore[override]
-        return [self._deserialize_key(i) for i in range(self._length)]
-
-    def values(self) -> list[Any]:  # type: ignore[override]
-        return [self._deserialize_value(i) for i in range(self._length)]
-
-    def items(self) -> list[tuple[Any, Any]]:  # type: ignore[override]
-        return [
-            (self._deserialize_key(i), self._deserialize_value(i))
-            for i in range(self._length)
-        ]
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        for i in range(self._length):
-            if self._deserialize_key(i) == key:
-                return self._deserialize_value(i)
-        return default
-
-    def copy(self) -> "SharedDict":
-        result = object.__new__(SharedDict)
-        result._k_index = self._k_index.clone()
-        result._k_storage = self._k_storage.clone()
-        result._v_index = self._v_index.clone()
-        result._v_storage = self._v_storage.clone()
-        result._length = self._length
-        return result
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, SharedDict):
-            return NotImplemented
-        if self._length != other._length:
-            return False
-        return (
-            torch.equal(self._k_index, other._k_index)
-            and torch.equal(self._k_storage, other._k_storage)
-            and torch.equal(self._v_index, other._v_index)
-            and torch.equal(self._v_storage, other._v_storage)
-        )
-
-
 def to_shared_dataset(dataset, threshold_bytes: int = _ONE_MB):
-    """Convert list/dict attributes of a :class:`~torch.utils.data.Dataset`
-    to :class:`SharedList` / :class:`SharedDict` automatically.
+    """Convert list attributes of a :class:`~torch.utils.data.Dataset`
+    to :class:`SharedList` automatically.
 
-    Walks ``dataset.__dict__``, replacing any ``list`` or ``dict`` attribute
-    whose serialized size exceeds *threshold_bytes* with the corresponding
-    shared-memory container.  Smaller attributes and non-list/dict attributes
-    are left unchanged.
+    Walks ``dataset.__dict__``, replacing any ``list`` attribute whose
+    serialized size exceeds *threshold_bytes* with a shared-memory container.
+    Smaller attributes and non-list attributes are left unchanged.
 
     When used inside a :class:`~torch.utils.data.DataLoader` with
     ``num_workers > 0``, the converted attributes are stored in shared memory
     and shared across worker processes via :mod:`torch.multiprocessing`'s
-    ``ForkingPickler`` — eliminating copy-on-write memory replication.
+    ``ForkingPickler`` - eliminating copy-on-write memory replication.
 
     Args:
         dataset: A :class:`~torch.utils.data.Dataset` instance to inspect.
         threshold_bytes (int): Minimum serialized size (in bytes) required
-            before a list/dict is converted.  Default: 1 MiB.
+            before a list is converted.  Default: 1 MiB.
 
     Returns:
         The same *dataset* instance (modified in-place).
@@ -268,15 +140,14 @@ def to_shared_dataset(dataset, threshold_bytes: int = _ONE_MB):
     Example::
 
         class ImageDataset(Dataset):
-            def __init__(self, paths, labels):
+            def __init__(self, paths):
                 self.paths = paths  # large list
-                self.labels = labels  # large dict
                 self.transform = ...  # non-data, skipped
 
 
-        ds = ImageDataset(paths, labels)
+        ds = ImageDataset(paths)
         ds = to_shared_dataset(ds)
-        # ds.paths is now a SharedList, ds.labels is now a SharedDict
+        # ds.paths is now a SharedList
     """
 
     import logging
@@ -284,7 +155,7 @@ def to_shared_dataset(dataset, threshold_bytes: int = _ONE_MB):
     logger = logging.getLogger(__name__)
 
     for attr, value in list(dataset.__dict__.items()):
-        if isinstance(value, (SharedList, SharedDict)):
+        if isinstance(value, SharedList):
             continue
         if isinstance(value, list):
             try:
@@ -295,18 +166,6 @@ def to_shared_dataset(dataset, threshold_bytes: int = _ONE_MB):
                 dataset.__dict__[attr] = SharedList(value)
                 logger.info(
                     "to_shared_dataset: converted %s (list, %d bytes -> SharedList)",
-                    attr,
-                    len(raw),
-                )
-        elif isinstance(value, dict):
-            try:
-                raw = pickle.dumps(value)
-            except Exception:
-                continue
-            if len(raw) >= threshold_bytes:
-                dataset.__dict__[attr] = SharedDict(value)
-                logger.info(
-                    "to_shared_dataset: converted %s (dict, %d bytes -> SharedDict)",
                     attr,
                     len(raw),
                 )
@@ -368,4 +227,4 @@ class SharedTensor:
         return f"SharedTensor(len={self._length}, dtype={self._dtype})"
 
 
-__all__ = ["SharedList", "SharedDict", "SharedTensor", "to_shared_dataset"]
+__all__ = ["SharedList", "SharedTensor", "to_shared_dataset"]
