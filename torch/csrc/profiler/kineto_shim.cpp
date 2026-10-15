@@ -8,6 +8,10 @@
 #include <libkineto.h>
 #endif
 
+#if defined(USE_KINETO) && defined(HAS_XPUPTI)
+#include <XpuptiMetricQuery.h>
+#endif
+
 #include <ATen/Context.h>
 #include <ATen/detail/HPUHooksInterface.h>
 #include <ATen/detail/MTIAHooksInterface.h>
@@ -634,8 +638,8 @@ void logInvariantViolation(
 }
 
 #if defined(USE_KINETO) && defined(HAS_XPUPTI)
-std::vector<libkineto::XpuMetricGroupNames> xpuAvailableMetrics(
-    const libkineto::XpuDeviceUuid& deviceUuid) {
+std::vector<std::pair<std::string, std::vector<std::string>>>
+xpuAvailableMetrics(const std::array<uint8_t, 16>& deviceUuid) {
   return libkineto::xpuptiAvailableMetrics(deviceUuid);
 }
 #endif
