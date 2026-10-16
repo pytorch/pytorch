@@ -35,6 +35,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorTestBase,
     skip_if_lt_x_gpu,
+    skip_unless_torch_gpu,
     with_comms,
 )
 from torch.utils._typing_utils import not_none
