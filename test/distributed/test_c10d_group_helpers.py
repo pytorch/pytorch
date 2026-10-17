@@ -23,6 +23,7 @@ _WORLD_ATTRS = (
     "pg_to_tag",
     "tags_to_pg",
     "pg_coalesce_state",
+    "hashed_group_counts",
 )
 
 
@@ -78,19 +79,22 @@ class TestGroupNameHashSalt(_WorldStateTestCase):
     def test_two_asymmetric_ranks_agree_on_name(self):
         ranks = [0, 1, 2, 3]
         c10d._world.group_count = 3
+        c10d._world.hashed_group_counts.clear()
         c10d._world.pg_names.clear()
         self._register_dummy_pgs(2)
         name_member = c10d._process_group_name(ranks, use_hashed_name=True)
         c10d._world.group_count = 3
+        c10d._world.hashed_group_counts.clear()
         c10d._world.pg_names.clear()
         name_non_member = c10d._process_group_name(ranks, use_hashed_name=True)
         self.assertEqual(name_member, name_non_member)
 
-    def test_process_group_name_increments_group_count(self):
-        for use_hashed_name in (True, False):
-            c10d._world.group_count = 10
-            c10d._process_group_name([0, 1], use_hashed_name=use_hashed_name)
-            self.assertEqual(c10d._world.group_count, 11)
+    def test_hashed_name_keeps_group_count(self):
+        # Hashed-name callers can be reached by member ranks only, so advancing
+        # group_count here would desync the non-hashed names of later groups.
+        c10d._world.group_count = 10
+        c10d._process_group_name([0, 1], use_hashed_name=True)
+        self.assertEqual(c10d._world.group_count, 10)
 
     def test_nonhashed_name_is_group_count_before_increment(self):
         c10d._world.group_count = 42
