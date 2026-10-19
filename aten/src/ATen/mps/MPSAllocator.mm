@@ -5,12 +5,14 @@
 #include <ATen/mps/MPSAllocator.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/AllocatorConfig.h>
+#include <c10/core/AllocatorSettings.h>
 #include <c10/core/Storage.h>
 #include <c10/util/Logging.h>
 #include <c10/util/env.h>
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <unordered_map>
 
 namespace at::mps {
@@ -34,12 +36,12 @@ class MPSAllocatorConfig {
  public:
   static MPSAllocatorConfig& instance() {
     static MPSAllocatorConfig* s_instance = ([]() {
-      auto* inst = new MPSAllocatorConfig();
+      std::unique_ptr<MPSAllocatorConfig> inst(new MPSAllocatorConfig());
       auto env = c10::utils::get_env("PYTORCH_ALLOC_CONF");
       if (env.has_value()) {
         inst->parseArgs(env.value());
       }
-      return inst;
+      return inst.release();
     })();
     return *s_instance;
   }
@@ -53,6 +55,14 @@ class MPSAllocatorConfig {
     return m_large_alloc_threshold_bytes.load();
   }
 
+  void registerSettings(c10::CachingAllocator::AllocatorSettingsRegistry& registry) {
+    registry.addSize("mps_large_alloc_threshold_mb",
+                     m_large_alloc_threshold_bytes,
+                     MB(1),
+                     /*unlimited=*/false,
+                     [](size_t bytes) { validateLargeAllocThreshold(bytes / MB(1)); });
+  }
+
   void parseArgs(const std::string& env) {
     // Each settings string is a full spec, as in AcceleratorAllocatorConfig.
     m_large_alloc_threshold_bytes.store(0);
@@ -62,12 +72,7 @@ class MPSAllocatorConfig {
       if (key == "mps_large_alloc_threshold_mb") {
         tokenizer.checkToken(++i, ":");
         const size_t threshold_mb = tokenizer.toSizeT(++i);
-        // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
-        TORCH_CHECK_VALUE(MB(threshold_mb) <= kXLargeHeap / 2,
-                          "mps_large_alloc_threshold_mb must be at most ",
-                          kXLargeHeap / 2 / MB(1),
-                          ", got ",
-                          threshold_mb);
+        validateLargeAllocThreshold(threshold_mb);
         m_large_alloc_threshold_bytes.store(MB(threshold_mb));
       } else {
         // PYTORCH_ALLOC_CONF is shared by every backend, so only reject unknown
@@ -86,10 +91,32 @@ class MPSAllocatorConfig {
 
  private:
   MPSAllocatorConfig() = default;
+
+  static void validateLargeAllocThreshold(size_t threshold_mb) {
+    // Allocations of kXLargeHeap / 2 or more already get their own OVERSIZE heap.
+    constexpr size_t max_threshold_mb = kXLargeHeap / 2 / MB(1);
+    TORCH_CHECK_VALUE(threshold_mb <= max_threshold_mb,
+                      "mps_large_alloc_threshold_mb must be at most ",
+                      max_threshold_mb,
+                      ", got ",
+                      threshold_mb);
+  }
+
   std::atomic<size_t> m_large_alloc_threshold_bytes{0};
 };
 
-REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK(MPSAllocatorConfig)
+namespace {
+const bool registered_settings [[maybe_unused]] = [] {
+  c10::CachingAllocator::AcceleratorAllocatorConfig::registerDeviceConfigParserHook(
+      [](const std::string& env) { MPSAllocatorConfig::instance().parseArgs(env); },
+      MPSAllocatorConfig::getKeys(),
+      /*validate_env_keys=*/false);
+  c10::CachingAllocator::registerAllocatorSettings([](c10::CachingAllocator::AllocatorSettingsRegistry& registry) {
+    MPSAllocatorConfig::instance().registerSettings(registry);
+  });
+  return true;
+}();
+} // namespace
 
 void MPSHeapAllocatorImpl::init_allocator() {
   TORCH_CHECK(m_device.hasUnifiedMemory, "MPS backend is only supported on devices with unified memory");

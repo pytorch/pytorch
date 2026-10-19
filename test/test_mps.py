@@ -9172,8 +9172,7 @@ class TestMPS(TestCaseMPS):
         self.assertGreater(max_memory, 0)
 
     def test_large_alloc_threshold(self):
-        def heap_growth(threshold_mb):
-            torch._C._accelerator_setAllocatorSettings(f"mps_large_alloc_threshold_mb:{threshold_mb}")
+        def heap_growth():
             torch.mps.empty_cache()
             baseline = torch.mps.driver_allocated_memory()
             x = torch.ones(50 * 1024 * 1024 // 4, device="mps")
@@ -9185,8 +9184,10 @@ class TestMPS(TestCaseMPS):
         self.addCleanup(torch.mps.empty_cache)
         self.addCleanup(torch._C._accelerator_setAllocatorSettings, "mps_large_alloc_threshold_mb:0")
         # By default a 50 MB tensor is placed in a shared 1 GiB XLARGE heap
-        self.assertGreater(heap_growth(0), 900 * 1024 * 1024)
-        self.assertLess(heap_growth(10), 100 * 1024 * 1024)
+        torch._C._accelerator_setAllocatorSettings("mps_large_alloc_threshold_mb:0")
+        self.assertGreater(heap_growth(), 900 * 1024 * 1024)
+        torch.accelerator.set_allocator_settings({"mps_large_alloc_threshold_mb": 10})
+        self.assertLess(heap_growth(), 100 * 1024 * 1024)
 
     def test_large_alloc_threshold_keeps_heaps_separate(self):
         self.addCleanup(torch.mps.empty_cache)
@@ -9207,12 +9208,37 @@ class TestMPS(TestCaseMPS):
         self.addCleanup(torch._C._accelerator_setAllocatorSettings, "mps_large_alloc_threshold_mb:0")
         with self.assertRaisesRegex(ValueError, "Unrecognized key 'mps_larg_alloc_threshold_mb'"):
             torch._C._accelerator_setAllocatorSettings("mps_larg_alloc_threshold_mb:64")
-        with self.assertRaisesRegex(ValueError, "at most 512"):
-            torch._C._accelerator_setAllocatorSettings("mps_large_alloc_threshold_mb:1024")
+        for threshold in (1024, 1 << 44):
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(ValueError, "at most 512"):
+                torch._C._accelerator_setAllocatorSettings(f"mps_large_alloc_threshold_mb:{threshold}")
         # Keys of other backends in the shared env var must not break MPS
         env = {**os.environ, "PYTORCH_ALLOC_CONF": "backend:native,mps_large_alloc_threshold_mb:64"}
-        cmd = [sys.executable, "-c", "import torch; print(torch.ones(1, device='mps').item())"]
-        self.assertEqual(subprocess.check_output(cmd, env=env, text=True).strip(), "1.0")
+        cmd = [
+            sys.executable,
+            "-c",
+            "import torch; "
+            "print(torch.accelerator.get_allocator_settings()['mps_large_alloc_threshold_mb']); "
+            "print(torch.ones(1, device='mps').item())",
+        ]
+        self.assertEqual(subprocess.check_output(cmd, env=env, text=True).splitlines(), ["64", "1.0"])
+
+    def test_large_alloc_threshold_dict(self):
+        key = "mps_large_alloc_threshold_mb"
+        saved = torch.accelerator.get_allocator_settings()
+        legacy = torch._C._accelerator_getAllocatorSettings()
+        self.addCleanup(torch.accelerator.set_allocator_settings, saved)
+
+        torch.accelerator.set_allocator_settings({key: 512})
+        expected = saved | {key: 512}
+        self.assertEqual(torch.accelerator.get_allocator_settings(), expected)
+        self.assertEqual(torch._C._accelerator_getAllocatorSettings(), legacy)
+        with self.assertRaisesRegex(ValueError, "at most 512"):
+            torch.accelerator.set_allocator_settings(
+                {"garbage_collection_threshold": 0.5, key: 513}
+            )
+        self.assertEqual(torch.accelerator.get_allocator_settings(), expected)
+        torch.accelerator.set_allocator_settings(saved)
+        self.assertEqual(torch.accelerator.get_allocator_settings(), saved)
 
     def test_host_alias_storage(self):
         n = 1024

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <c10/core/AllocatorSettings.h>
 #include <c10/core/DeviceType.h>
 #include <c10/util/Exception.h>
 
@@ -265,7 +266,18 @@ class C10_API AcceleratorAllocatorConfig {
   static void registerDeviceConfigParserHook(
       std::function<void(const std::string&)>&& hook,
       const std::unordered_set<std::string>& keys) {
+    registerDeviceConfigParserHook(std::move(hook), keys, true);
+  }
+
+  // Backends that validate only their own namespace can accept other backend
+  // options in the shared startup environment. Explicit string updates still
+  // validate their keys in the common parser.
+  static void registerDeviceConfigParserHook(
+      std::function<void(const std::string&)>&& hook,
+      const std::unordered_set<std::string>& keys,
+      bool validate_env_keys) {
     getConfigParserHook() = std::move(hook);
+    validateDeviceConfigEnvKeys() = validate_env_keys;
     auto& mutable_keys = getMutableKeys();
     for (auto& key : keys) {
       TORCH_CHECK_VALUE(
@@ -294,8 +306,12 @@ class C10_API AcceleratorAllocatorConfig {
   // "max_split_size_mb:100,max_non_split_rounding_mb:20,garbage_collection_threshold:0.5,roundup_power2_divisions:[64:8,256:4,1024:4,>:1],expandable_segments:true,pinned_use_background_threads:true"
   void parseArgs(const std::string& env);
 
+  void registerSettings(AllocatorSettingsRegistry& registry);
+
  private:
+  static bool& validateDeviceConfigEnvKeys();
   AcceleratorAllocatorConfig();
+  void parseArgsImpl(const std::string& env, bool from_env);
 
   /* Internal functions for device allocator */
 
@@ -368,6 +384,7 @@ class C10_API AcceleratorAllocatorConfig {
 };
 
 C10_API inline void setAllocatorSettings(const std::string& env) {
+  std::lock_guard<std::recursive_mutex> lock(allocatorSettingsMutex());
   AcceleratorAllocatorConfig::instance().parseArgs(env);
   AcceleratorAllocatorConfig::callDeviceConfigParserHook(env);
 }
