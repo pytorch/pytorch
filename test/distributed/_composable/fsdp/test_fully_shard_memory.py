@@ -930,6 +930,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(4)
+    @unittest.skipIf(not TEST_CUDA, "HSDP sync correctness test is CUDA-only")
     def test_ar_buffer_lifetime_mixed_dtype(self, device):
         """Regression guard for PR #140044 (`[FSDP2] Fix CUDA sync for bf16
         HSDP AR, fp32 params`).
@@ -1074,6 +1075,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
                 )
 
     @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "HSDP sync correctness test is CUDA-only")
     def test_partial_repack_after_slow_all_reduce(self, device):
         # No input requires grad, so both post-backwards run in the final
         # callback. layer's finalize_backward releases its fp32 all-reduce
@@ -1137,6 +1139,7 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "all-reduce hook sync test is CUDA-only")
     def test_all_reduce_hook_buffer_lifetime_mixed_dtype(self, device):
         # Without native HSDP, the all-reduce hook and the cast to orig_dtype
         # read the RS output on the hook stream. If nothing holds it past the
