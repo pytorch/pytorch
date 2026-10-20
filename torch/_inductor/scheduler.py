@@ -18,7 +18,7 @@ import traceback
 import typing
 from collections import Counter, defaultdict
 from concurrent.futures import as_completed, Future
-from typing import Any, Generic, Literal, overload, TYPE_CHECKING, TypeAlias, TypeVar
+from typing import Any, Callable, Generic, Literal, overload, TYPE_CHECKING, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
 from torch.utils._ordered_set import OrderedSet
@@ -294,7 +294,8 @@ def _is_gpu_triton_backend(
         return False
     device_type = node1.get_device().type  # type: ignore[union-attr]
     return (
-        device_type in ("cuda", "xpu") and get_current_backend(device_type) == "triton"
+        device_type in ("cuda", "xpu", "npu")
+        and get_current_backend(device_type) == "triton"
     )
 
 
@@ -322,6 +323,14 @@ class MixOrderReduction:
     This class contains utility functions to decide if we should fuse reductions
     reducing across different dimensions of the same input tensor.
     """
+
+    # Out-of-tree device extension points for the npu mix-order gate.
+    # ``npu_width_ok`` receives the contiguous reduction extent and returns
+    # whether the device can run its (possibly r-tiled) mix-order kernel;
+    # None keeps the built-in 4096 cap below. ``npu_min_rnumel`` rejects a
+    # pair whose narrower reduction extent is below it; 0 disables the check.
+    npu_width_ok: Callable[[sympy.Expr], bool] | None = None
+    npu_min_rnumel: int = 0
 
     @staticmethod
     def _split_origins(
@@ -394,7 +403,17 @@ class MixOrderReduction:
         origins = cls._split_origins(node)
         if origins is not None and len(origins) == 1:
             return next(iter(origins))
-        return node.group[1]  # type: ignore[return-value]
+        numel, rnumel = node.group[1]  # type: ignore[index]
+        # torch_npu wraps node groups in NumelList -- a tuple whose dunders all
+        # reduce to the element product. Upstream consumers of this helper need
+        # bare scalars (sympy comparisons sympify the tuple subclass into a
+        # sympy Tuple, not an Expr, and sympy.expand maps over containers
+        # element-wise), so unwrap it here.
+        if hasattr(numel, "numels"):
+            numel = numel.numels()
+        if hasattr(rnumel, "numels"):
+            rnumel = rnumel.numels()
+        return numel, rnumel
 
     @classmethod
     def has_mix_reduction_orders(
@@ -578,6 +597,31 @@ class MixOrderReduction:
             if subnode.is_reduction()
         ):
             return False
+
+        # NPU (torch_npu fork): a mix-order persistent kernel tiles as
+        # [XBLOCK, next_power_of_2(ncol)]. The NPU unified buffer (192KB)
+        # caps that tile at 8192 fp32 elements, and XBLOCK=1 kernels
+        # deadlock the device when two instances are enqueued back-to-back,
+        # so reductions wider than 4096 (which would need XBLOCK < 2)
+        # cannot use mix-order on npu. A backend that re-tiles the reduction
+        # axis (torch_npu's wide mix-order body) installs ``npu_width_ok`` /
+        # ``npu_min_rnumel`` instead of patching this decision.
+        if node1.get_device().type == "npu":
+            if cls.npu_min_rnumel:
+                _, rnumel1 = cls.get_numel_rnumel(node1)
+                _, rnumel2 = cls.get_numel_rnumel(node2)
+                try:
+                    narrow = min(int(rnumel1), int(rnumel2))
+                except (TypeError, ValueError):
+                    # Symbolic extents stay on the upstream decision.
+                    narrow = None
+                if narrow is not None and narrow < cls.npu_min_rnumel:
+                    return False
+            if cls.npu_width_ok is not None:
+                if not cls.npu_width_ok(ncol):
+                    return False
+            elif not V.graph.sizevars.statically_known_leq(ncol, 4096):
+                return False
 
         # rnumel so large that we will not generated persistent reduction
         # We don't see real use cases with dynamic ncol. But if we do,
