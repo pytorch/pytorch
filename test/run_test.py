@@ -357,6 +357,8 @@ XPU_BLOCKLIST = [
     "test_jiterator",
     "test_sparse_semi_structured",
     "test_stateless_rng",
+    # hangs in oneCCL subgroup init
+    "distributed/fsdp/test_fsdp_hybrid_shard",
 ]
 
 XPU_TEST = [
