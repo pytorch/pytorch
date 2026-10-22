@@ -313,7 +313,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
     def world_size(self) -> int:
         return 8
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extensions_end_to_end(self, device):
         with self._patch_two_tensor_fsdp_all_gather(pre_all_gather_version=1):
             self.run_subtests(
@@ -353,7 +352,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             optim.step()
             optim.zero_grad()
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extensions_monkey_patch(self, device):
         tls = threading.local()
         tls.ran_pre_all_gather = False
@@ -430,7 +428,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         if not tls.ran_pre_all_gather:
             raise AssertionError("Expected tls.ran_pre_all_gather to be True")
 
-    @skip_if_lt_x_gpu(1)
     def test_release_all_gather_outputs_after_post_all_gather(self, device):
         self.run_subtests(
             {"reshard_after_forward": [True, False]},
@@ -566,7 +563,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         expected_post_all_gather_calls = 4 if reshard_after_forward else 2
         self.assertEqual(tls.num_post_all_gather_calls, expected_post_all_gather_calls)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_outer_size_stride(self, device):
         """
         NOTE: We cannot easily test the incorrect case where the user-defined
@@ -595,7 +591,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         optim.step()
         optim.zero_grad()
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_hsdp_mesh(self, device):
         tls = threading.local()
         replicate_size = 2
@@ -673,7 +668,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             mesh_dim_names=("replicate", "shard"),
         )
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_single_rank_byte_payload(self, device):
         # A size-1 shard mesh skips the all-gather, so FSDP copies the payload
         # directly, including a byte view into its typed cached output
@@ -725,7 +719,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         model(inp).sum().backward()
         self.assertEqual(model(inp), ref_model(inp))
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_uneven_sharding(self, device):
         # A (9, 16) weight over 8 ranks pads every shard to (2, 16)
         def init_model():
@@ -773,7 +766,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             self.assertEqual(output, ref_model(inp))
             output.sum().backward()
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_uneven_shard_dim1(self, device):
         # A (2, 9) weight over 8 ranks pads every shard to (2, 2): ranks 0-3
         # hold 2 columns, rank 4 holds 1 and ranks 5-7 hold none
@@ -818,7 +810,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
                 ref_output.sum().backward()
                 check_sharded_parity(self, ref_model, model)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_uneven_shard_dim1_keeps_padding(self, device):
         # Rows of the gathered (2, 9) weight hold padding on 8 ranks, which a
         # prefix of the output can't drop, so every rank raises
@@ -844,7 +835,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         ):
             model(torch.randn((2, 9), device=self.device_type))
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_legacy_uneven_shard_dim1(self, device):
         def shard_dim1(in_features: int) -> None:
             model = nn.Linear(in_features, 2, bias=False, device=self.device_type)
@@ -862,7 +852,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         with self._patch_two_tensor_fsdp_all_gather(pre_all_gather_version=2):
             shard_dim1(9)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_layout_cache(self, device):
         # FSDP caches layouts per kind, dim, size and dtype of the inputs. Shard(1)
         # reassembles a plain tensor's rows but concatenates a dim-0 record.
@@ -939,7 +928,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             with self.assertRaisesRegex(ValueError, msg):
                 model(inp)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_post_forward_reshard(self, device):
         # Single payloads that can back the post-forward parameter reshard, but
         # cannot be all-gathered again; others fail before any parameter reshards
@@ -1000,7 +988,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
                 states = [fsdp_param.sharded_state for fsdp_param in fsdp_params]
                 self.assertEqual(states, [ShardedState.UNSHARDED] * 2)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_shard_dim1_byte_views(self, device):
         # Byte views of typed outputs are reassembled in the outputs' layout, and
         # byte views from the first call on as rows of bytes
@@ -1034,7 +1021,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             for byte_shape in byte_shapes:
                 self.assertEqual(model(inp), ref_model(inp))
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_input_layouts(self, device):
         self.run_subtests(
             {"shard_world_size": [2, 1], "native_copy": [False, True]},
@@ -1121,7 +1107,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
             model(inp)
         self.assertEqual(copies.count > 0, native_copy and shard_world_size > 1)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_smaller_payload(self, device):
         self.run_subtests(
             {"shard_world_size": [2, 1], "native_copy": [False, True]},
@@ -1189,7 +1174,6 @@ class TestFullyShardAllGatherExtensionsMultiThread(
         with self.assertRaisesRegex(ValueError, "returned 1 inputs"):
             model(inp)
 
-    @skip_if_lt_x_gpu(1)
     def test_all_gather_extension_single_rank_no_payloads(self, device):
         # A size-1 shard mesh copies no payloads for an extension without any
         mesh = init_device_mesh(
