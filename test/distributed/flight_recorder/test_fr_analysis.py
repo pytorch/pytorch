@@ -22,13 +22,6 @@ from torch.testing._internal.common_utils import (
 
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
-try:
-    backend = torch.distributed.get_default_backend_for_device(device_type)
-except ValueError:
-    backend = "c10d"
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 backend = torch.distributed.get_default_backend_for_device(device_type)
 
 
