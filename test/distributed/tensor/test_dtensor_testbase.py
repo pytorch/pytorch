@@ -32,8 +32,10 @@ class DTensorContinuousTestBaseTest(TestCase):
             patch.object(common_dtensor, "DEVICE_TYPE", "cuda"),
             patch.object(common_dtensor, "DEVICE_COUNT", 1, create=True),
         ):
-            self.assertEqual(CPUTest.backend_str(), "gloo")
-            self.assertEqual(AcceleratorTest.backend_str(), "nccl")
+            self.assertEqual(CPUTest.backend_str(CPUTest.device_type), "gloo")
+            self.assertEqual(
+                AcceleratorTest.backend_str(AcceleratorTest.device_type), "nccl"
+            )
 
     def test_explicit_accelerator_requires_enough_devices(self):
         class AcceleratorTest(DTensorContinuousTestBase):

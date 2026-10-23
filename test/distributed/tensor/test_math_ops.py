@@ -40,7 +40,6 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     subtest,
@@ -2776,19 +2775,6 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
-    def test_inter_area_uint8_partial(self, device):
-        if self.device_type != "cpu":
-            self.skipTest("inter-area is CPU only")
-        mesh = self.build_device_mesh()
-        local = torch.tensor([0, 1], dtype=torch.uint8, device=self.device_type)
-        local = local.reshape(1, 1, 1, 2).repeat(1, 5, 1, 1)
-        partial = DTensor.from_local(local, mesh, [Partial("sum")])
-
-        result = F.interpolate(partial, size=(1, 1), mode="inter-area")
-        expected = F.interpolate(partial.full_tensor(), size=(1, 1), mode="inter-area")
-        self.assertEqual(result.full_tensor(), expected)
-
-    @with_comms
     def test_interpolation_upsample_ops(self, device):
         """Test forward and backward for F.interpolate with DTensor.
 
@@ -3112,6 +3098,22 @@ class TestPointwiseLossRegistration(TestCase):
                 )
 
 
+class DistMathOpsCPURegressionTest(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.CPU
+    world_size = NUM_DEVICES
+
+    @with_comms
+    def test_inter_area_uint8_partial(self, device):
+        mesh = self.build_device_mesh()
+        local = torch.tensor([0, 1], dtype=torch.uint8, device=device)
+        local = local.reshape(1, 1, 1, 2).repeat(1, 5, 1, 1)
+        partial = DTensor.from_local(local, mesh, [Partial("sum")])
+
+        result = F.interpolate(partial, size=(1, 1), mode="inter-area")
+        expected = F.interpolate(partial.full_tensor(), size=(1, 1), mode="inter-area")
+        self.assertEqual(result.full_tensor(), expected)
+
+
 class DistMathOpsRMSNormTest(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
     hw_classification = HardwareClassification.ACCELERATOR
@@ -3130,6 +3132,15 @@ DistMathOpsTestWithLocalTensor = create_local_tensor_test_class(
 )
 DistMathOpsRMSNormTestWithLocalTensor = create_local_tensor_test_class(
     DistMathOpsRMSNormTest, base_class=LocalDTensorContinuousTestBase
+)
+
+DistMathOpsCPURegressionTestWithLocalTensor = create_local_tensor_test_class(
+    DistMathOpsCPURegressionTest, base_class=LocalDTensorContinuousTestBase
+)
+
+instantiate_device_type_tests(DistMathOpsCPURegressionTest, globals(), only_for=["cpu"])
+instantiate_device_type_tests(
+    DistMathOpsCPURegressionTestWithLocalTensor, globals(), only_for=["cpu"]
 )
 
 instantiate_device_type_tests(
