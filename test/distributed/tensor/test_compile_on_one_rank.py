@@ -402,6 +402,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_to_copy_explicit_device_replaced(self, device):
         device_type = torch.device(device).type
+
         # An explicit-device dtype cast (the SimpleFSDP mixed-precision pattern,
         # aten._to_copy with a device= kwarg) also gets its baked device rewired to
         # the current_device() node, alongside the factory-op path.
@@ -418,6 +419,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_unindexed_accelerator_device_replaced(self, device):
         device_type = torch.device(device).type
+
         # A bare device=device_type (index None) matching the current accelerator is also
         # replaced by the current_device() node.
         def f(x):
@@ -432,6 +434,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_cpu_device_left_alone(self, device):
         device_type = torch.device(device).type
+
         # cpu is portable on every rank, so a cpu factory is not rewritten.
         def f(x):
             return torch.zeros(4, x.shape[1], device="cpu")
@@ -507,6 +510,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_factory_without_matching_input_succeeds(self, device):
         device_type = torch.device(device).type
+
         # Unlike provenance-following, matching the current accelerator needs no input
         # on that device: a cuda factory in a cpu-input graph is now rewritten, not
         # rejected.
@@ -521,6 +525,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_wrong_index_raises(self, device):
         device_type = torch.device(device).type
+
         # A cuda index that is not the current device's index cannot be made SPMD, so
         # the rewrite refuses it (raised during tracing before the fake op runs, so
         # this needs only the current device to exist).
@@ -539,6 +544,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_noncurrent_device_tensor_rejected(self, device):
         device_type = torch.device(device).type
+
         # CooR rejects a device *operand* that isn't the current accelerator (see
         # test_wrong_index_raises), but its single-device invariant also requires the
         # graph's *tensors* to be on the current device: the inductor wrapper collapses
@@ -558,6 +564,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_graph_code_identical_across_devices(self, device):
         device_type = torch.device(device).type
+
         # The functional FX graph text (.code) must be byte-identical across ranks: the
         # device operand is the current_device() node, never a baked cuda:N. (.code
         # carries no per-tensor device annotations, so it stays clean while the tensor meta
@@ -601,8 +608,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         a = torch.nn.functional.dropout(x, 0.5, True)
         b = torch.rand_like(x) * torch.randn_like(x)
         return a + b + torch.randint_like(x, 0, 10)
-
-
 
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
@@ -729,7 +734,9 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @unittest.skipIf(not torch.accelerator.is_available(), "requires an accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("other_index", (False, True))
-    def test_current_device_matches_only_this_ranks_pattern_device(self, device, other_index):
+    def test_current_device_matches_only_this_ranks_pattern_device(
+        self, device, other_index
+    ):
         device_type = torch.device(device).type
         from torch._inductor.pattern_matcher import (
             CallFunction,
@@ -814,8 +821,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertEqual(metrics.num_auto_chunking, 1)
         devices = [d for graph_devices in capture.graphs for d in graph_devices]
         self.assertEqual([d for d in devices if d.type == device_type], [])
-
-
 
     @staticmethod
     def _repro_storage_line(dev):
@@ -972,6 +977,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_noncurrent_device_input_refused_under_coor(self, device) -> None:
         device_type = torch.device(device).type
+
         # A graph whose input is on an accelerator other than the current one cannot be
         # made rank-portable, so CooR refuses it while tracing. The make_fx backends
         # already do (_coor_check_current_accelerator); Dynamo has to as well, or an
@@ -1605,6 +1611,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     def test_current_device_context_preserves_type_under_coor(self, device):
         device_type = torch.device(device).type
         device_module = torch.get_device_module(device_type)
+
         def f(x):
             ctx = device_module.device(x.device)
             return x + (1 if isinstance(ctx, device_module.device) else 2)
@@ -1701,6 +1708,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     def test_current_device_context_reconstruct_is_rank_relative(self, device):
         device_type = torch.device(device).type
         device_module = torch.get_device_module(device_type)
+
         # Pinning target_values to the compiling rank (torch.device("cuda:0")) passes
         # every test that only ever resumes on device 0, so resolve the reconstructed
         # context's index on a device that did not compile the frame.
@@ -1931,6 +1939,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_cpu_stream_equality_under_coor(self, device):
         device_type = torch.device(device).type
+
         def f(x, stream):
             return x + (1 if stream == torch.accelerator.current_stream() else 2)
 
@@ -1950,6 +1959,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     ):
         device_type = torch.device(device).type
         device_module = torch.get_device_module(device_type)
+
         class SubStream(torch.Stream):
             pass
 
@@ -1978,6 +1988,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_current_stream_ordering_raises_under_coor(self, device):
         device_type = torch.device(device).type
+
         def f(x, stream):
             try:
                 return x + (1 if stream < torch.accelerator.current_stream() else 2)
@@ -2159,7 +2170,6 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         ]
         self.assertEqual(len(nodes), 1, f"expected one cached node, got {len(nodes)}")
 
-
     @unittest.skipIf(not torch.accelerator.is_available(), "requires accelerator")
     @compiler_config.patch(compile_on_one_rank=True)
     def test_device_index_does_not_graph_break_by_default(self, device):
@@ -2182,6 +2192,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_device_index_predicate_is_data_dependent_under_coor(self, device):
         device_type = torch.device(device).type
+
         def f(x):
             return x + (1 if x.device.index == 0 else 2)
 
@@ -2201,6 +2212,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     @compiler_config.patch(compile_on_one_rank=True)
     def test_get_device_predicate_is_data_dependent_under_coor(self, device):
         device_type = torch.device(device).type
+
         # Branching on the index is the one thing that cannot be honoured. The value
         # is unknown until the artifact runs, so under fullgraph=True there is no
         # answer to fold and the data-dependent error is the correct outcome -- an
@@ -2588,6 +2600,7 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
     def test_current_stream_explicit_index_refused_under_coor(self, device):
         device_type = torch.device(device).type
         device_module = torch.get_device_module(device_type)
+
         def f(x):
             return device_module.current_stream(1), x + 1
 
@@ -2650,10 +2663,12 @@ class TestCompileOnOneRankDeviceAsParameter(TestCase):
         self.assertEqual(out, ref)
 
 
-class TestCompileOnOneRankCUDA(TestCase):
+class TestCompileOnOneRankCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
     _rng_fn = staticmethod(TestCompileOnOneRankDeviceAsParameter._rng_fn)
-    _assert_no_baked_device = TestCompileOnOneRankDeviceAsParameter._assert_no_baked_device
+    _assert_no_baked_device = (
+        TestCompileOnOneRankDeviceAsParameter._assert_no_baked_device
+    )
 
     @unittest.skipIf(not torch.accelerator.is_available(), "requires an accelerator")
     @parametrize("align_random_eager", (False, True))
@@ -2691,7 +2706,9 @@ class TestCompileOnOneRankCUDA(TestCase):
     @requires_multigpu
     @compiler_config.patch(compile_on_one_rank=True)
     @parametrize("align_random_eager", (False, True))
-    def test_rng_replacements_rank_agnostic_before_post_grad(self, device, align_random_eager):
+    def test_rng_replacements_rank_agnostic_before_post_grad(
+        self, device, align_random_eager
+    ):
         # The fx graph cache key hashes the graph before post_grad respecializes
         # current_device(), so a replacement that bakes the compiling rank's device
         # there is invisible in the output code but still splits the cache per rank.
@@ -2819,46 +2836,6 @@ class TestCompileOnOneRankNoVisibleDevice(TestCase):
             0,
             f"CooR compile failed with no visible device:\n{proc.stderr[-3000:]}",
         )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-instantiate_parametrized_tests(TestCompileOnOneRankDeviceAsParameter)
 
 
 def _baked_pg_constants(gm):
@@ -3043,8 +3020,8 @@ class TestCompileOnOneRankLocalShapeAndChunks(TestCase):
 
 @unittest.skipIf(not dist.is_available(), "distributed not available")
 class TestCompileOnOneRankPrecompile(TestCase):
-
     hw_classification = HardwareClassification.GENERIC
+
     def test_dtensor_package_loads_in_fresh_process(self):
         # Rank 0 saves a package and rank 1 serves it without tracing, so only an
         # import can have registered the device_mesh ops the compiled graph calls.
@@ -3108,7 +3085,9 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestCompileOnOneRankDeviceAsParameter, globals(), except_for=["cpu"], allow_xpu=True
 )
-instantiate_device_type_tests(TestCompileOnOneRankCUDA, globals(), only_for=["cuda"])
+instantiate_device_type_tests(
+    TestCompileOnOneRankCudaOnly, globals(), only_for=["cuda"]
+)
 
 
 if __name__ == "__main__":
