@@ -210,7 +210,7 @@ class XpuScopeProfilerTest(TestCase):
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_available_scope_profiler_metrics(self):
-        if not self.required_env_setting():
+        if os.environ.get("ZET_ENABLE_METRICS") != "1":
             self.skipTest("ZET_ENABLE_METRICS not set")
 
         groups = torch.xpu.profiler.available_scope_profiler_metrics()
@@ -230,8 +230,8 @@ class XpuScopeProfilerTest(TestCase):
                 self.assertIsInstance(name, str)
                 self.assertTrue(name)
 
-        with self.assertRaisesRegex(RuntimeError, "does not support metrics"):
-            torch._C._profiler._xpu_available_scope_profiler_metrics(bytes(16))
+        with self.assertRaisesRegex(RuntimeError, "out of range"):
+            torch._C._xpu_availableScopeProfilerMetrics(torch.xpu.device_count())
 
         if not self.required_paranoid_settings():
             self.skipTest("paranoid settings missing")
