@@ -23,7 +23,7 @@ _WORLD_ATTRS = (
     "pg_to_tag",
     "tags_to_pg",
     "pg_coalesce_state",
-    "hashed_group_counts",
+    "_hashed_group_counts",
 )
 
 
@@ -79,12 +79,12 @@ class TestGroupNameHashSalt(_WorldStateTestCase):
     def test_two_asymmetric_ranks_agree_on_name(self):
         ranks = [0, 1, 2, 3]
         c10d._world.group_count = 3
-        c10d._world.hashed_group_counts.clear()
+        c10d._world._hashed_group_counts.clear()
         c10d._world.pg_names.clear()
         self._register_dummy_pgs(2)
         name_member = c10d._process_group_name(ranks, use_hashed_name=True)
         c10d._world.group_count = 3
-        c10d._world.hashed_group_counts.clear()
+        c10d._world._hashed_group_counts.clear()
         c10d._world.pg_names.clear()
         name_non_member = c10d._process_group_name(ranks, use_hashed_name=True)
         self.assertEqual(name_member, name_non_member)
