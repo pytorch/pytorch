@@ -1090,6 +1090,8 @@ Forwarded by prefix (`USE_*` / `BUILD_*`):
 - `USE_MKLDNN=0` -- disables MKLDNN
 - `USE_MKLDNN_ACL` -- enables the Compute Library backend for MKLDNN on Arm (`USE_MKLDNN` must
   be explicitly enabled)
+- `USE_MKLDNN_ZENDNN` -- enables ZenDNN in MKLDNN on Linux x86_64 (downloads ZenDNN and its
+  dependencies unless `ZENDNNROOT` or `zendnnl_DIR` points at a prebuilt ZenDNN)
 - `USE_STATIC_MKL` -- prefer to link MKL statically (Unix only)
 - `USE_FLASH_ATTENTION=0` -- disables flash attention for scaled dot product attention
 - `USE_MEM_EFF_ATTENTION=0` -- disables memory efficient attention for scaled dot product
@@ -1153,6 +1155,9 @@ Passthrough, alias, read from the environment, or CMake-native:
   `cmake/Modules/FindNCCL.cmake`)
 - `ACL_ROOT_DIR` -- Arm Compute Library location (read from the environment in
   `cmake/Modules/FindACL.cmake`)
+- `ZENDNNROOT` / `zendnnl_DIR` -- prebuilt ZenDNN install root / its `lib/cmake` directory;
+  skips downloading ZenDNN and its dependencies (read from the environment in
+  `third_party/oneDNN/cmake/ZenDNN.cmake`)
 - `LIBRARY_PATH` / `LD_LIBRARY_PATH` -- searched for libraries (compiler/linker native)
 - `CAFFE2_CUSTOM_PROTOC_EXECUTABLE` -- host protoc to use instead of the one built from
   `third_party/protobuf` (passthrough). Required when cross-compiling, where the built protoc
