@@ -1452,9 +1452,7 @@ class PointwiseStrictNumericsTest(TestCase):
             # on SM89, matching eager's NaN canonicalization.
             if not getattr(triton.knobs.nvidia, "use_slp_vectorizer", True):
                 xfail = xfail - {("abs", "bfloat16")}
-        self._assert_ledger(
-            mismatches, op, dtype, "forward", xfail, "POINTWISE_XFAIL"
-        )
+        self._assert_ledger(mismatches, op, dtype, "forward", xfail, "POINTWISE_XFAIL")
 
     @decorateIf(
         unittest.skip("uncompilable op under fullgraph"),
