@@ -5,7 +5,9 @@ import pytest
 
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    onlyAccelerator,
     onlyCUDA,
+    onlyXPU,
 )
 from torch.testing._internal.common_utils import (
     add_skip_condition,
@@ -70,8 +72,16 @@ class TestOverriddenSetup(TestCase):
 
 
 class TestPruneFixtureDevice(TestCase):
+    @onlyAccelerator
+    def test_accelerator_only(self, device):
+        pass
+
     @onlyCUDA
     def test_cuda_only(self, device):
+        pass
+
+    @onlyXPU
+    def test_xpu_only(self, device):
         pass
 
     def test_any_device(self, device):
