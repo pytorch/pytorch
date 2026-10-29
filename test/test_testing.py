@@ -49,9 +49,9 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
-     get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
-     deviceCountAtLeast, ops, expectedFailureMeta, OpDTypes, skipCPUIf, skipCUDAIf, skipCUDAIfNoMagma, skipIf,
-     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator)
+     get_device_type_test_bases, instantiate_device_type_tests, onlyAccelerator, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
+     onlyXPU, onlyOn, deviceCountAtLeast, ops, expectedFailureMeta, OpDTypes, skipCPUIf, skipCUDAIf, skipCUDAIfNoMagma, skipXPUIf, skipIf,
+     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase)
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal import common_cuda, opinfo
 from torch.testing._internal.common_dtype import all_types_and_complex_and, floating_types
@@ -230,6 +230,7 @@ class TestTesting(TestCase):
 
         self._isclose_helper(tests, device, dtype, True)
 
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5979")
     @unittest.skipIf(IS_SANDCASTLE, "Skipping because doesn't work on sandcastle")
     @dtypes(torch.complex64, torch.complex128)
     def test_isclose_complex(self, device, dtype):
@@ -376,27 +377,28 @@ class TestTesting(TestCase):
     # when CUDA assert was thrown. Because all subsequent test will fail if that happens.
     # These tests are slow because it spawn another process to run test suite.
     # See: https://github.com/pytorch/pytorch/issues/49019
-    @onlyCUDA
+    @onlyOn(("cuda", "xpu"))
     @slowTest
-    def test_cuda_assert_should_stop_common_utils_test_suite(self, device):
+    def test_cuda_xpu_assert_should_stop_common_utils_test_suite(self, device):
         # test to ensure common_utils.py override has early termination for CUDA.
         stderr = TestCase.runWithPytorchAPIUsageStderr("""\
 #!/usr/bin/env python3
 
 import torch
 from torch.testing._internal.common_utils import (TestCase, run_tests, slowTest)
+from torch.testing._internal.inductor_utils import GPU_TYPE
 
-class TestThatContainsCUDAAssertFailure(TestCase):
+class TestThatContainsCudaXPUAssertFailure(TestCase):
 
     @slowTest
-    def test_throw_unrecoverable_cuda_exception(self):
-        x = torch.rand(10, device='cuda')
-        # cause unrecoverable CUDA exception, recoverable on CPU
+    def test_throw_unrecoverable_cuda_xpu_exception(self):
+        x = torch.rand(10, device=GPU_TYPE)
+        # cause unrecoverable cuda and xpu exception, recoverable on CPU
         y = x[torch.tensor([25])].cpu()
 
     @slowTest
-    def test_trivial_passing_test_case_on_cpu_cuda(self):
-        x1 = torch.tensor([0., 1.], device='cuda')
+    def test_trivial_passing_test_case_on_cpu_cuda_xpu(self):
+        x1 = torch.tensor([0., 1.], device=GPU_TYPE)
         x2 = torch.tensor([0., 1.], device='cpu')
         self.assertEqual(x1, x2)
 
@@ -407,14 +409,16 @@ if __name__ == '__main__':
             has_device_side_assert(stderr),
             lambda msg: f"{msg}\nExpected device assert error in stderr, got: {stderr}",
         )
-        if torch.version.cuda:
+        if torch.cuda.is_available() and torch.version.cuda:
             # should run only 1 test because it throws unrecoverable error.
             self.assertIn('errors=1', stderr)
 
+        if torch.xpu.is_available() and torch.version.xpu:
+            self.assertIn('errors=1', stderr)
 
-    @onlyCUDA
+    @onlyOn(('cuda', 'xpu'))
     @slowTest
-    def test_cuda_assert_should_stop_common_device_type_test_suite(self, device):
+    def test_cuda_xpu_assert_should_stop_common_device_type_test_suite(self, device):
         # test to ensure common_device_type.py override has early termination for CUDA.
         stderr = TestCase.runWithPytorchAPIUsageStderr("""\
 #!/usr/bin/env python3
@@ -423,7 +427,7 @@ import torch
 from torch.testing._internal.common_utils import (TestCase, run_tests, slowTest)
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 
-class TestThatContainsCUDAAssertFailure(TestCase):
+class TestThatContainsCudaXPUAssertFailure(TestCase):
 
     @slowTest
     def test_throw_unrecoverable_cuda_exception(self, device):
@@ -438,9 +442,10 @@ class TestThatContainsCUDAAssertFailure(TestCase):
         self.assertEqual(x1, x2)
 
 instantiate_device_type_tests(
-    TestThatContainsCUDAAssertFailure,
+    TestThatContainsCudaXPUAssertFailure,
     globals(),
-    only_for='cuda'
+    only_for=('cuda', 'xpu'),
+    allow_xpu=True,
 )
 
 if __name__ == '__main__':
@@ -450,15 +455,16 @@ if __name__ == '__main__':
             has_device_side_assert(stderr),
             lambda msg: f"{msg}\nExpected device assert error in stderr, got: {stderr}",
         )
-        if torch.version.cuda:
+        if torch.cuda.is_available() and torch.version.cuda:
             # should run only 1 test because it throws unrecoverable error.
             self.assertIn('errors=1', stderr)
+        if torch.xpu.is_available() and torch.version.xpu:
+            self.assertIn('errors=1', stderr)
 
-
-    @onlyCUDA
+    @onlyOn(("cuda", "xpu"))
     @slowTest
-    def test_cuda_assert_should_not_stop_common_distributed_test_suite(self, device):
-        # test to ensure common_distributed.py override should not early terminate CUDA.
+    def test_cuda_xpu_assert_should_not_stop_common_distributed_test_suite(self, device):
+        # test to ensure common_distributed.py override should not early terminate CUDA/XPU.
         # Run from a real file. python -c cannot be the spawn main module, so
         # the worker would fail to unpickle this test class.
         script = """\
@@ -469,7 +475,7 @@ from torch.testing._internal.common_utils import (run_tests, slowTest)
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import MultiProcessTestCase
 
-class TestThatContainsCUDAAssertFailure(MultiProcessTestCase):
+class TestThatContainsCudaXPUAssertFailure(MultiProcessTestCase):
 
     @property
     def world_size(self):
@@ -495,9 +501,10 @@ class TestThatContainsCUDAAssertFailure(MultiProcessTestCase):
         self.assertEqual(x1, x2)
 
 instantiate_device_type_tests(
-    TestThatContainsCUDAAssertFailure,
+    TestThatContainsCudaXPUAssertFailure,
     globals(),
-    only_for='cuda'
+    only_for=('cuda', 'xpu'),
+    allow_xpu=True,
 )
 
 if __name__ == '__main__':
@@ -527,7 +534,9 @@ if __name__ == '__main__':
             has_device_side_assert(stderr),
             lambda msg: f"{msg}\nExpected device assert error in stderr, got: {stderr}",
         )
-        if torch.version.cuda:
+        if torch.cuda.is_available() and torch.version.cuda:
+            self.assertIn('errors=1', stderr)
+        if torch.xpu.is_available() and torch.version.xpu:
             self.assertIn('errors=1', stderr)
 
     @expectedFailureMeta  # This is only supported for CPU and CUDA
@@ -559,6 +568,8 @@ if __name__ == '__main__':
             if len(
                 op.supported_dtypes("cpu").symmetric_difference(
                     op.supported_dtypes("cuda")
+                ).symmetric_difference(
+                    op.supported_dtypes("xpu")
                 )
             )
             > 0
@@ -566,12 +577,13 @@ if __name__ == '__main__':
         dtypes=OpDTypes.none,
     )
     def test_supported_dtypes(self, device, op):
-        self.assertNotEqual(op.supported_dtypes("cpu"), op.supported_dtypes("cuda"))
-        self.assertEqual(op.supported_dtypes("cuda"), op.supported_dtypes("cuda:0"))
-        self.assertEqual(
-            op.supported_dtypes(torch.device("cuda")),
-            op.supported_dtypes(torch.device("cuda", index=1)),
-        )
+        for device_type in ("cuda", "xpu"):
+            self.assertNotEqual(op.supported_dtypes("cpu"), op.supported_dtypes(device_type))
+            self.assertEqual(op.supported_dtypes(device_type), op.supported_dtypes(f"{device_type}:0"))
+            self.assertEqual(
+                op.supported_dtypes(torch.device(device_type)),
+                op.supported_dtypes(torch.device(device_type, index=1)),
+            )
 
     def test_setup_and_teardown_run_for_device_specific_tests(self, device):
         # TODO: Move this (and other similar text blocks) to some fixtures/ subdir
@@ -597,7 +609,7 @@ class TestFoo(TestCase):
         # make sure the test can access the stored thing
         print(self.stored_thing)
 
-instantiate_device_type_tests(TestFoo, globals(), only_for='{self.device_type}')
+instantiate_device_type_tests(TestFoo, globals(), only_for='{self.device_type}', allow_xpu=True)
 
 if __name__ == '__main__':
     run_tests()
@@ -607,7 +619,7 @@ if __name__ == '__main__':
         self.assertIn(expected_error_text, stderr)
 
 
-instantiate_device_type_tests(TestTesting, globals())
+instantiate_device_type_tests(TestTesting, globals(), allow_xpu=True)
 
 
 class TestFrameworkUtils(TestCase):
@@ -666,6 +678,7 @@ class TestEnvironmentVariable(TestCase):
 instantiate_device_type_tests(
     TestEnvironmentVariable,
     globals(),
+    allow_xpu=True,
 )
 
 if __name__ == '__main__':
@@ -2930,19 +2943,27 @@ class TestSkipReasonAtCollection(TestCase):
             device = "cuda"
             _device_at_collection = "cuda"
 
+        class OtherXPU(Fixed):
+            device = "xpu"
+            _device_at_collection = "xpu"
+
         class Unrecorded(Fixed):
             device = "cuda"
+
+        class UnrecordedXPU(Fixed):
+            device = "xpu"
+            _device_at_collection = "xpu"
 
         enabled[0] = False
         with self._lists():
             self.assertEqual(self._reason(Fixed, "test_runs"), "existing CPU skip")
             with self.assertRaisesRegex(unittest.SkipTest, "existing CPU skip"):
                 Fixed("test_runs").test_runs()
-            for cls in (Other, Unrecorded):
+            for cls in (Other, Unrecorded, OtherXPU, UnrecordedXPU):
                 self.assertIsNone(self._reason(cls, "test_runs"))
                 cls("test_runs").test_runs()
         self.assertEqual(checks, ["checked"])
-        self.assertEqual(calls, ["cuda", "cuda"])
+        self.assertEqual(calls, ["cuda", "cuda", "xpu", "xpu"])
 
     def test_python_version_predicate_stays_lazy(self):
         from torch.testing._internal.common_utils import skipIfPythonVersionMismatch
@@ -2981,8 +3002,22 @@ class TestSkipReasonAtCollection(TestCase):
 
         with self._lists(), unittest.mock.patch(f"{self._CDT}.{internal_mode}", True), \
                 unittest.mock.patch(f"{self._CU}.IS_SANDCASTLE", True):
-            wrappers = {
+            wrappers_cuda = {
                 "device": onlyCUDA,
+                "count": deviceCountAtLeast(2),
+                "sandcastle": skip_but_pass_in_sandcastle("pass internally"),
+                "sandcastle_if": skip_but_pass_in_sandcastle_if(True, "pass internally"),
+            }
+
+            wrappers_xpu = {
+                "device": onlyXPU,
+                "count": deviceCountAtLeast(2),
+                "sandcastle": skip_but_pass_in_sandcastle("pass internally"),
+                "sandcastle_if": skip_but_pass_in_sandcastle_if(True, "pass internally"),
+            }
+
+            wrappers_acc = {
+                "device": onlyAccelerator,
                 "count": deviceCountAtLeast(2),
                 "sandcastle": skip_but_pass_in_sandcastle("pass internally"),
                 "sandcastle_if": skip_but_pass_in_sandcastle_if(True, "pass internally"),
@@ -2991,13 +3026,27 @@ class TestSkipReasonAtCollection(TestCase):
             class Passing(TestCase):
                 device_type = "cpu"
 
-                @wrappers[wrapper_kind]
+                @wrappers_cuda[wrapper_kind]
                 @skipIf(True, "inner skip")
-                def test_runs(self, devices=None):
+                def test_runs_cuda(self, devices=None):
                     self.fail("the outer wrapper must return first")
 
-            self.assertIsNone(self._reason(Passing, "test_runs"))
-            Passing("test_runs").test_runs([])
+                @wrappers_xpu[wrapper_kind]
+                @skipIf(True, "inner skip")
+                def test_runs_xpu(self, devices=None):
+                    self.fail("the outer wrapper must return first")
+
+                @wrappers_acc[wrapper_kind]
+                @skipIf(True, "inner skip")
+                def test_runs_acc(self, devices=None):
+                    self.fail("the outer wrapper must return first")
+
+            self.assertIsNone(self._reason(Passing, "test_runs_cuda"))
+            self.assertIsNone(self._reason(Passing, "test_runs_xpu"))
+            self.assertIsNone(self._reason(Passing, "test_runs_acc"))
+            Passing("test_runs_cuda").test_runs_cuda([])
+            Passing("test_runs_xpu").test_runs_xpu([])
+            Passing("test_runs_acc").test_runs_acc([])
 
     @parametrize("entrypoint", ["init", "run"])
     @parametrize("static", [False, True])
@@ -3047,10 +3096,16 @@ class TestSkipReasonAtCollection(TestCase):
                 def test_runs(self):
                     self.fail("must xfail first")
 
+            class ExpectedXPU(Expected):
+                device_type = "xpu"
+
         with self._lists():
             self.assertIsNone(self._reason(Expected, "test_runs"))
             with self.assertRaises(pytest.xfail.Exception):
                 Expected("test_runs").test_runs()
+            self.assertIsNone(self._reason(ExpectedXPU, "test_runs"))
+            with self.assertRaises(pytest.xfail.Exception):
+                ExpectedXPU("test_runs").test_runs()
 
     @parametrize("decorator_kind", ["only", "skip", "native"])
     def test_mutable_device_selection_stays_at_runtime(self, decorator_kind):
@@ -3135,6 +3190,14 @@ class TestSkipReasonAtCollection(TestCase):
                     super().setUpClass()
                     cls.ready = True
 
+            @onlyAccelerator
+            def test_accelerator_only(self, device):
+                pass
+
+            @onlyXPU
+            def test_xpu_only(self, device):
+                pass
+
             @onlyCUDA
             def test_cuda_only(self, device):
                 pass
@@ -3166,11 +3229,15 @@ class TestSkipReasonAtCollection(TestCase):
         cpu = scope["TestGenericCPU"]
         with self._lists():
             self.assertEqual(self._reason(cpu, "test_cuda_only_cpu"), "Only runs on cuda")
+            self.assertEqual(self._reason(cpu, "test_xpu_only_cpu"), "Only runs on xpu")
+            self.assertEqual(self._reason(cpu, "test_accelerator_only_cpu"), "onlyAccelerator: doesn't run on CPU or meta devices")
             self.assertEqual(self._reason(cpu, "test_cpu_dep_cpu"), "cpu dep")
             self.assertIsNone(self._reason(cpu, "test_magma_cpu"))
             self.assertIsNone(self._reason(cpu, "test_plain_cpu"))
             expected_count = None if custom_setup else "fewer than 2 devices detected"
             self.assertEqual(self._reason(cpu, "test_two_devices_cpu"), expected_count)
+            with self.assertRaisesRegex(unittest.SkipTest, "onlyAccelerator: doesn't run on CPU or meta devices"):
+                cpu("test_accelerator_only_cpu").test_accelerator_only_cpu()
             with self.assertRaisesRegex(unittest.SkipTest, "Only runs on cuda"):
                 cpu("test_cuda_only_cpu").test_cuda_only_cpu()
 
@@ -3183,17 +3250,26 @@ class TestSkipReasonAtCollection(TestCase):
             def test_cuda_only(self, device):
                 self.fail("CPU must retain the existing runtime skip")
 
+            @onlyAccelerator
+            def test_accelerator_only(self, device):
+                self.fail("CPU must retain the existing runtime skip")
+
         scope = {"TestGeneric": TestGeneric}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[CPUTestBase]):
-            instantiate_device_type_tests(TestGeneric, scope)
+            instantiate_device_type_tests(TestGeneric, scope, allow_xpu=True)
         cpu = scope["TestGenericCPU"]
         with self._lists():
+            self.assertIsNone(self._reason(cpu, "test_accelerator_only_cpu"))
+            with self.assertRaisesRegex(unittest.SkipTest, "onlyAccelerator: doesn't run on CPU or meta devices"):
+                cpu("test_accelerator_only_cpu").test_accelerator_only_cpu()
+
             self.assertIsNone(self._reason(cpu, "test_cuda_only_cpu"))
             with self.assertRaisesRegex(unittest.SkipTest, "Only runs on cuda"):
                 cpu("test_cuda_only_cpu").test_cuda_only_cpu()
 
     @parametrize("setup_kind", ["device", "bypass", "wrapped", "inherited"])
-    def test_setup_device_selection_opt_in_is_not_inherited(self, setup_kind):
+    @parametrize("device_type", ["cuda", "xpu"])
+    def test_setup_device_selection_opt_in_is_not_inherited(self, setup_kind, device_type):
         class Audited(TestCase):
             @preserves_device_selection
             def setUp(self):
@@ -3202,9 +3278,32 @@ class TestSkipReasonAtCollection(TestCase):
         calls = []
 
         class Dynamic(Audited):
+            @onlyAccelerator
+            def test_acc_runs(self, device):
+                calls.append("test_acc")
+
             @onlyCUDA
-            def test_runs(self, device):
-                calls.append("test")
+            def test_cuda_runs(self, device):
+                calls.append("test_cuda")
+
+            @onlyXPU
+            def test_xpu_runs(self, device):
+                calls.append("test_xpu")
+
+        def is_skipped(test_name, device_type, setup_kind):
+            if setup_kind == "inherited":
+                return True
+            elif setup_kind == "bypass":
+                return False
+            elif device_type not in ("cuda", "xpu"):
+                return True
+            else:
+                return not ("test_acc_runs" in test_name or device_type in test_name)
+
+        def get_calls(test_name, device_type, setup_kind):
+            if is_skipped(test_name, device_type, setup_kind):
+                return []
+            return [("test_acc", "test_cuda", "test_xpu")[i] for i, name in enumerate(("test_acc_runs_cpu", "test_cuda_runs_cpu", "test_xpu_runs_cpu")) if name == test_name]
 
         if setup_kind != "inherited":
             def setUp(self):
@@ -3212,26 +3311,30 @@ class TestSkipReasonAtCollection(TestCase):
                 if setup_kind == "bypass":
                     self.bypass_device_restrictions = True
                 else:
-                    self.device_type = "cuda"
+                    self.device_type = device_type
 
             Dynamic.setUp = functools.wraps(Audited.setUp)(setUp) if setup_kind == "wrapped" else setUp
 
         scope = {"Dynamic": Dynamic}
         env = {PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY: "", PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY: ""}
         with unittest.mock.patch.dict(os.environ, env):
-            instantiate_device_type_tests(Dynamic, scope, only_for="cpu")
+            instantiate_device_type_tests(Dynamic, scope, only_for="cpu", allow_xpu=True)
         cpu = scope["DynamicCPU"]
         with self._lists():
-            self.assertIsNone(self._reason(cpu, "test_runs_cpu"))
-            result = unittest.TestResult()
-            unittest.TestCase.run(cpu("test_runs_cpu"), result)
-            self.assertEqual(calls, [] if setup_kind == "inherited" else ["test"])
-            self.assertEqual(len(result.skipped), int(setup_kind == "inherited"))
-            self.assertEqual(result.errors, [])
-            self.assertEqual(result.failures, [])
+            self.assertIsNone(self._reason(cpu, "test_acc_runs_cpu"))
+            self.assertIsNone(self._reason(cpu, "test_cuda_runs_cpu"))
+            self.assertIsNone(self._reason(cpu, "test_xpu_runs_cpu"))
+            for i, test_name in enumerate(("test_acc_runs_cpu", "test_cuda_runs_cpu", "test_xpu_runs_cpu")):
+                result = unittest.TestResult()
+                unittest.TestCase.run(cpu(test_name), result)
+                self.assertEqual(calls, get_calls(test_name, device_type, setup_kind))
+                self.assertEqual(len(result.skipped), int(is_skipped(test_name, device_type, setup_kind)))
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.failures, [])
+                calls.clear()
 
     @parametrize("required_devices", [1, 2])
-    @parametrize("decorator", [skipCPUIf(False, "unused"), skipCUDAIf(True, "unused"), onlyNativeDeviceTypes, common_cuda.with_tf32_off])
+    @parametrize("decorator", [skipCPUIf(False, "unused"), skipCUDAIf(True, "unused"), skipXPUIf(True, "unused"), onlyNativeDeviceTypes, common_cuda.with_tf32_off])
     def test_device_count_uses_captured_arguments(self, required_devices, decorator):
         calls = []
         test_op = OpInfo('test_op', op=lambda x: x, dtypes=floating_types(), sample_inputs_func=lambda _: [], decorators=(decorator,))
@@ -3245,7 +3348,7 @@ class TestSkipReasonAtCollection(TestCase):
 
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[MPSTestBase]):
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericMPS"]
         name = "test_runs_test_op_mps"
         with self._lists(), unittest.mock.patch.object(MPSTestBase, "get_all_devices", side_effect=AssertionError("queried again")):
@@ -3292,7 +3395,7 @@ class TestSkipReasonAtCollection(TestCase):
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[MPSTestBase]), \
                 getter_patch if mutation == "getter" else contextlib.nullcontext():
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericMPS"]
         with self._lists():
             self.assertIsNone(self._reason(cls, "test_runs_mps_float32"))
@@ -3306,7 +3409,8 @@ class TestSkipReasonAtCollection(TestCase):
             self.assertEqual(result.failures, [])
 
     @parametrize("wrapped", [False, True])
-    def test_class_setup_device_selection_requires_exact_owner(self, wrapped):
+    @parametrize("device_type", ["cuda", "xpu"])
+    def test_class_setup_device_selection_requires_exact_owner(self, wrapped, device_type):
         class Audited(TestCase):
             @classmethod
             @preserves_device_selection
@@ -3316,30 +3420,42 @@ class TestSkipReasonAtCollection(TestCase):
         calls = []
 
         class Generic(Audited):
+            @onlyAccelerator
+            def test_acc_runs(self, device):
+                calls.append("test_acc")
+
             @onlyCUDA
-            def test_runs(self, device):
-                calls.append("test")
+            def test_cuda_runs(self, device):
+                calls.append("test_cuda")
+
+            @onlyXPU
+            def test_xpu_runs(self, device):
+                calls.append("test_xpu")
+
+        def is_skipped(test_name, wrapped):
+            return not (wrapped and (device_type in test_name or "test_acc" in test_name))
 
         if wrapped:
             @functools.wraps(Audited.setUpClass.__func__)
             def setup(cls):
                 Audited.setUpClass.__func__(cls)
-                cls.device_type = "cuda"
+                cls.device_type = device_type
             Generic.setUpClass = classmethod(setup)
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[CPUTestBase]):
             instantiate_device_type_tests(Generic, scope)
         cls = scope["GenericCPU"]
         with self._lists():
-            self.assertIsNone(self._reason(cls, "test_runs_cpu"))
             cls.setUpClass()
             self.addCleanup(cls.tearDownClass)
-            result = unittest.TestResult()
-            unittest.TestCase.run(cls("test_runs_cpu"), result)
-            self.assertEqual(calls, ["test"] if wrapped else [])
-            self.assertEqual(len(result.skipped), int(not wrapped))
-            self.assertEqual(result.errors, [])
-            self.assertEqual(result.failures, [])
+            for test_name in ("test_acc_runs_cpu", "test_cuda_runs_cpu", "test_xpu_runs_cpu"):
+                self.assertIsNone(self._reason(cls, test_name))
+                result = unittest.TestResult()
+                unittest.TestCase.run(cls(test_name), result)
+                self.assertEqual(len(result.skipped), 1 if is_skipped(test_name, wrapped) else 0)
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.failures, [])
+            self.assertEqual(calls, ["test_acc", f"test_{device_type}"] if wrapped else [])
 
     @parametrize("rewrites_arguments", [False, True])
     def test_device_count_defers_through_unknown_wrappers(self, rewrites_arguments):
@@ -3361,7 +3477,7 @@ class TestSkipReasonAtCollection(TestCase):
 
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[MPSTestBase]):
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericMPS"]
         with self._lists():
             self.assertIsNone(self._reason(cls, "test_runs_mps"))
@@ -3377,17 +3493,31 @@ class TestSkipReasonAtCollection(TestCase):
         class FakeOpenReg(PrivateUse1TestBase):
             device_type = "openreg"
 
+        @onlyAccelerator
+        def test_accelerator_only(self, device):
+            pass
+
         @onlyCUDA
         def test_cuda_only(self, device):
             pass
 
+        @onlyXPU
+        def test_xpu_only(self, device):
+            pass
+
         with self._lists():
+            self.assertIsNone(skip_reason_at_collection(FakeOpenReg, test_accelerator_only, "test_accelerator_only"))
             self.assertIsNone(skip_reason_at_collection(FakeOpenReg, test_cuda_only, "test_cuda_only"))
+            self.assertIsNone(skip_reason_at_collection(FakeOpenReg, test_xpu_only, "test_xpu_only"))
 
     def test_unknown_conditions_keep_the_test(self):
         class FakeCUDA(DeviceTypeTestBase):
             device_type = "cuda"
             _device_type_at_collection = "cuda"
+
+        class FakeXPU(DeviceTypeTestBase):
+            device_type = "xpu"
+            _device_type_at_collection = "xpu"
 
         @skipCUDAIfNoMagma
         def test_magma(self, device):
@@ -3397,11 +3527,17 @@ class TestSkipReasonAtCollection(TestCase):
         def test_dep(self, device):
             pass
 
+        @skipXPUIf(True, "xpu dep")
+        def test_xpu_dep(self, device):
+            pass
+
         # no_magma is a class attribute that setUpClass sets, so it is unknown here.
         self.assertIsNone(skip_reason_at_collection(FakeCUDA, test_magma, "test_magma"))
         self.assertEqual(skip_reason_at_collection(FakeCUDA, test_dep, "test_dep"), "cuda dep")
         # Without a class the device type is unknown.
         self.assertIsNone(skip_reason_at_collection(None, test_dep, "test_dep"))
+        self.assertEqual(skip_reason_at_collection(FakeXPU, test_xpu_dep, "test_xpu_dep"), "xpu dep")
+        self.assertIsNone(skip_reason_at_collection(None, test_xpu_dep, "test_xpu_dep"))
 
     def test_plain_test_cases(self):
         # Device-agnostic skipIf also decorates plain TestCases (dynamo/test_exc.py),
@@ -3424,28 +3560,54 @@ class TestSkipReasonAtCollection(TestCase):
 
     @parametrize("descriptor", [False, True])
     @parametrize("device_base", [False, True])
-    def test_instance_device_type_keeps_runtime_decision(self, descriptor, device_base):
+    @parametrize("device_type", ["cuda", "xpu"])
+    def test_instance_device_type_keeps_runtime_decision(self, descriptor, device_base, device_type):
         base = DeviceTypeTestBase if device_base else TestCase
 
         class Dynamic(base):
-            device_type = property(lambda self: "cuda") if descriptor else "cpu"
+            device_type = property(lambda self: device_type) if descriptor else "cpu"
 
             def setUp(self):
                 super().setUp()
                 if not descriptor:
-                    self.device_type = "cuda"
+                    self.device_type = device_type
+
+            @onlyAccelerator
+            def test_acc_runs(self):
+                self.assertEqual(self.device_type, device_type)
 
             @onlyCUDA
-            def test_runs(self):
-                self.assertEqual(self.device_type, "cuda")
+            def test_cuda_runs(self):
+                self.assertEqual(self.device_type, device_type)
+
+            @onlyXPU
+            def test_xpu_runs(self):
+                self.assertEqual(self.device_type, device_type)
+
+        def is_skipped(test_name, device_type):
+            if device_type not in ("cuda", "xpu"):
+                return True
+            else:
+                return not (test_name == "test_acc_runs" or device_type in test_name)
+
+        def skip_reasons(test_name, device_type):
+            if is_skipped(test_name, device_type):
+                if test_name == "test_acc_runs":
+                    return ["onlyAccelerator: doesn't run on CPU or meta devices"]
+                else:
+                    return [f"Only runs on {'cuda' if device_type == 'xpu' else 'xpu'}"]
+            return []
 
         with self._lists():
-            self.assertIsNone(self._reason(Dynamic, "test_runs"))
-            result = unittest.TestResult()
-            unittest.TestCase.run(Dynamic("test_runs"), result)
-            self.assertEqual(result.skipped, [])
-            self.assertEqual(result.errors, [])
-            self.assertEqual(result.failures, [])
+            self.assertIsNone(self._reason(Dynamic, "test_acc_runs"))
+            self.assertIsNone(self._reason(Dynamic, "test_cuda_runs"))
+            self.assertIsNone(self._reason(Dynamic, "test_xpu_runs"))
+            for test_name in ("test_acc_runs", "test_cuda_runs", "test_xpu_runs"):
+                result = unittest.TestResult()
+                unittest.TestCase.run(Dynamic(test_name), result)
+                self.assertEqual([reason for _, reason in result.skipped], skip_reasons(test_name, device_type)) 
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.failures, [])
 
     def test_slow_list_and_skip_fast(self):
         class TestLists(TestCase):
@@ -3558,7 +3720,7 @@ class TestSkipReasonAtCollection(TestCase):
 
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[CPUTestBase]):
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericCPU"]
         slow = {"test_listed_cpu (__main__.GenericCPU)": 10.0}
         with self._lists(slow=slow, with_slow=False), contextlib.ExitStack() as stack:
@@ -3586,7 +3748,7 @@ class TestSkipReasonAtCollection(TestCase):
 
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[CPUTestBase]):
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericCPU"]
         with self._lists():
             self.assertEqual(self._reason(cls, "test_runs_cpu"), "fewer than 2 devices detected")
@@ -3612,7 +3774,7 @@ class TestSkipReasonAtCollection(TestCase):
         setattr(Generic, hook, fail_teardown)
         scope = {"Generic": Generic}
         with unittest.mock.patch(f"{self._CDT}.get_desired_device_type_test_bases", return_value=[CPUTestBase]):
-            instantiate_device_type_tests(Generic, scope)
+            instantiate_device_type_tests(Generic, scope, allow_xpu=True)
         cls = scope["GenericCPU"]
         with self._lists():
             self.assertIsNone(self._reason(cls, "test_runs_cpu"))
@@ -3697,14 +3859,14 @@ class TestPruneSkipsAtCollection(TestCase):
 
     def test_prunes_only_skips_decided_at_collection(self):
         output = self._run_fixture()
-        self.assertIn("5 deselected", output)
+        self.assertIn("7 deselected", output)
         self.assertIn("2 skipped", output)
         self.assertIn("8 passed", output)
         self.assertIn("2 xfailed", output)
 
     def test_plugin_opt_out_reports_skips(self):
         output = self._run_fixture("-p", "no:prune_skips_plugin")
-        self.assertIn("7 skipped", output)
+        self.assertIn("9 skipped", output)
         self.assertIn("8 passed", output)
         self.assertIn("2 xfailed", output)
         self.assertNotIn("deselected", output)
@@ -3755,8 +3917,8 @@ class TestPruneSkipsAtCollection(TestCase):
         self.assertEqual(len(first["before"]), 11)
         excluded = {
             "TestPruneFixture::test_runs", "TestPruneFixture::test_static_mark",
-            "TestCustomDispatch::test_static_mark",
-            "TestPruneFixtureDeviceCPU::test_cuda_only_cpu", "test_pytest_mark", "test_pytest_static_condition",
+            "TestCustomDispatch::test_static_mark", "TestPruneFixtureDeviceCPU::test_cuda_only_cpu",
+            "TestPruneFixtureDeviceCPU::test_accelerator_only_cpu", "TestPruneFixtureDeviceCPU::test_xpu_only_cpu", "test_pytest_mark", "test_pytest_static_condition",
         }
         shard_inputs = {nodeid.split("::", 1)[1] for nodeid in first["before"]}
         self.assertFalse(shard_inputs & excluded)
@@ -3793,7 +3955,7 @@ class TestPruneSkipsAtCollection(TestCase):
             "-k", "TestOverriddenSetup", env={"PYTORCH_TEST_WITH_SLOW": "1", "PYTORCH_TEST_SKIP_FAST": "1"},
         )
         self.assertIn("1 passed", output)
-        self.assertIn("16 deselected", output)
+        self.assertIn("18 deselected", output)
 
 
 class TestTestParametrizationDeviceType(TestCase):
@@ -3815,7 +3977,7 @@ class TestTestParametrizationDeviceType(TestCase):
         device_type = torch.device(device).type
         locals_dict = dict(locals())
         instantiate_device_type_tests(
-            TestParametrized, locals_dict, only_for=device_type
+            TestParametrized, locals_dict, only_for=device_type, allow_xpu=True
         )
 
         device_cls = locals_dict[f"TestParametrized{device_type.upper()}"]
@@ -3844,7 +4006,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -3865,7 +4027,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         locals_dict = dict(locals())
         with self.assertRaisesRegex(RuntimeError, 'contains a "." character'):
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
     def test_empty_param_names(self, device):
         # If no param names are passed, ensure things still work without parametrization.
@@ -3881,7 +4043,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -3910,7 +4072,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         with self.assertRaisesRegex(ValueError, 'An empty arg_values was passed'):
             locals_dict = dict(locals())
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
     def test_default_names(self, device):
         device = self.device_type
@@ -3926,7 +4088,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -3955,7 +4117,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = sorted(name.format(device_cls.__name__, device) for name in (
@@ -3989,7 +4151,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -4026,7 +4188,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -4081,7 +4243,7 @@ class TestTestParametrizationDeviceType(TestCase):
         locals_dict = dict(locals())
         # Under PYTORCH_TEST_OMIT_SKIPPED=1, cls_name=None skips in op_db omit supported_dtypes() names.
         with unittest.mock.patch("torch.testing._internal.common_utils.OMIT_SKIPPED_TESTS", False):
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = []
@@ -4106,7 +4268,7 @@ class TestTestParametrizationDeviceType(TestCase):
         locals_dict = dict(locals())
         # Likewise guard module_info.dtypes names against cls_name=None skips when omitting.
         with unittest.mock.patch("torch.testing._internal.common_utils.OMIT_SKIPPED_TESTS", False):
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = []
@@ -4167,7 +4329,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         device = self.device_type
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
 
         for test_func, name in _get_test_funcs_for_test_class(device_cls):
@@ -4221,7 +4383,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         device = self.device_type
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
 
         for test_func, name in _get_test_funcs_for_test_class(device_cls):
@@ -4245,7 +4407,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         device = self.device_type
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
 
         for test_func, name in _get_test_funcs_for_test_class(device_cls):
@@ -4265,7 +4427,7 @@ class TestTestParametrizationDeviceType(TestCase):
                 pass
 
         locals_dict = dict(locals())
-        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+        instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f'TestParametrized{device.upper()}']
         expected_test_names = [name.format(device_cls.__name__, device) for name in (
@@ -4293,7 +4455,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "handled multiple times"):
             locals_dict = dict(locals())
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
         # Verify proper error behavior with @ops + @dtypes, as both try to set dtype.
 
@@ -4305,7 +4467,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "handled multiple times"):
             locals_dict = dict(locals())
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
     def test_multiple_handling_of_same_param_error(self, device):
         # Test that multiple decorators handling the same param errors out.
@@ -4319,7 +4481,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "handled multiple times"):
             locals_dict = dict(locals())
-            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestParametrized, locals_dict, only_for=device, allow_xpu=True)
 
     @parametrize("x", [1, subtest(2, decorators=[unittest.expectedFailure]), 3])
     def test_subtest_expected_failure(self, device, x):
@@ -4402,7 +4564,7 @@ class TestTestParametrizationDeviceType(TestCase):
                     pass
 
             locals_dict = dict(locals())
-            instantiate_device_type_tests(TestDeviceKept, locals_dict, only_for=device)
+            instantiate_device_type_tests(TestDeviceKept, locals_dict, only_for=device, allow_xpu=True)
 
         device_cls = locals_dict[f"TestDeviceKept{device.upper()}"]
         self.assertEqual(
@@ -4416,7 +4578,7 @@ class TestTestParametrizationDeviceType(TestCase):
 
 
 instantiate_parametrized_tests(TestTestParametrization)
-instantiate_device_type_tests(TestTestParametrizationDeviceType, globals())
+instantiate_device_type_tests(TestTestParametrizationDeviceType, globals(), allow_xpu=True)
 
 
 class TestImports(TestCase):
