@@ -68,3 +68,18 @@ def delete_flip_value_fn():
 def delete_missing_value_fn():
     global delete_missing_value
     del delete_missing_value
+
+
+def shadow_list(x):
+    global list
+    list = x
+    return torch.conj(list)
+
+
+def builtin_only(x):
+    size = len(range(len(x)))
+
+    if isinstance(x, list):
+        return x[0] + size
+
+    return x + size
