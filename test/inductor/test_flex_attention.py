@@ -1148,6 +1148,7 @@ class TestFlexAttentionROCmOptions(InductorTestCase):
         (
             "ROCM_SEPARATE_DQ",
             "ROCM_EARLY_DP",
+            "NUM_XCCS",
             "XCD_REMAP",
             "BLOCK_M1",
             "BLOCK_N1",
@@ -1774,6 +1775,7 @@ class TestFlexAttentionROCmOptions(InductorTestCase):
         (
             "ROCM_SEPARATE_DQ",
             "ROCM_EARLY_DP",
+            "NUM_XCCS",
             "XCD_REMAP",
             "BLOCK_M1",
             "num_warps",

@@ -435,6 +435,7 @@ def _get_rocm_backward_auto_profile(
             continue
         name = name.removeprefix("bwd_")
         if name.startswith("ROCM_") or name in (
+            "NUM_XCCS",
             "XCD_REMAP",
             "BLOCK_M1",
             "BLOCK_N1",
@@ -707,6 +708,7 @@ def _get_rocm_backward_autotune_options(
             continue
         name = name.removeprefix("bwd_")
         if name.startswith("ROCM_") or name in (
+            "NUM_XCCS",
             "XCD_REMAP",
             "BLOCK_M1",
             "BLOCK_N1",

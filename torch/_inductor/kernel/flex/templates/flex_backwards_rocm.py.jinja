@@ -16,6 +16,10 @@
 {% endmacro -%}
 {% macro backward_program_ids(default) %}
 
+    pid = tl.program_id(0).to(INDEX_DTYPE)
+    NUM_KV_BLOCKS = tl.cdiv(KV_LEN, BLOCK_N1)
+    NUM_Q_BLOCKS = tl.cdiv(Q_LEN, BLOCK_M2)
+
 {%- if ROCM_XCD_SNAKE %}
     tl.static_assert(ROCM_BWD_PHASE == 0 and ROCM_GQA_SPLITS == 1)
     tl.static_assert(BLOCK_M1 == 32 and BLOCK_N1 == 64 and BLOCK_M2 == 64 and BLOCK_N2 == 64)
@@ -28,7 +32,10 @@
     pid = snake_group_base + tl.where(snake_reverse, snake_group_size - 1 - snake_offset, snake_offset)
     {%- endif %}
 
-{{ default() }}
+
+
+    off_zq = tl.program_id(1).to(INDEX_DTYPE) # q batch idx
+    off_hkv = tl.program_id(2).to(INDEX_DTYPE) # kv head idx
     tl.static_assert(ROCM_GQA_SPLITS == 1 or ROCM_GQA_SPLITS == 2 or ROCM_GQA_SPLITS == 4)
     tl.static_assert(ROCM_BWD_PHASE == 1 or ROCM_GQA_SPLITS == 1)
     tl.static_assert(GQA_SHARED_HEADS % ROCM_GQA_SPLITS == 0)
