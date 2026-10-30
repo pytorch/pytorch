@@ -1573,6 +1573,9 @@ class TestTensorCreation(TestCase):
         self.assertEqual(torch.meshgrid(indexing='ij'), ())
         self.assertEqual(torch.meshgrid([], indexing='xy'), ())
         self.assertEqual(torch.meshgrid(*[], indexing='ij'), ())
+        self.assertEqual(torch.meshgrid(), ())
+        self.assertEqual(torch.meshgrid([]), ())
+        self.assertEqual(torch.meshgrid(*[]), ())
         with self.assertRaisesRegex(RuntimeError,
                                     'indexing must be one of "xy" or "ij"'):
             torch.meshgrid(indexing='foo')
@@ -1614,9 +1617,6 @@ class TestTensorCreation(TestCase):
         with self.assertWarnsOnceRegex(
                 UserWarning, '.*will be required to pass the indexing arg.*'):
             torch.meshgrid(torch.tensor([1, 2], device=device))
-        self.assertEqual(torch.meshgrid(), ())
-        self.assertEqual(torch.meshgrid([]), ())
-        self.assertEqual(torch.meshgrid(*[]), ())
 
     def test_meshgrid_default_indexing(self, device):
         a = torch.tensor(1, device=device)
