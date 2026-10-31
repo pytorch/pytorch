@@ -70,9 +70,6 @@ def make_nested_cls(cls, *extra_patches):
 
 
 tests = [
-    getattr(
-        test_activation_checkpointing, "ActivationCheckpointingViaTagsTestsCUDA", None
-    ),
     test_comprehensions.ComprehensionTests,
     test_ctx_manager.CtxManagerTests,
     test_decorators.DecoratorTests,
@@ -89,12 +86,11 @@ tests = [
     test_repros.ReproTests,
     test_subgraphs.SubGraphTests,
 ]
+tests.extend(test_activation_checkpointing.get_via_tags_device_test_classes())
 tests.extend(test_functions.get_function_device_test_classes())
 
 test = None
 for test in tests:
-    if not test:
-        continue
     make_nested_cls(test)
 
 del test
