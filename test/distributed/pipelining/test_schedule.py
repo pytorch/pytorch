@@ -4,6 +4,7 @@ import copy
 import csv
 import logging
 import os
+import re
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -12,8 +13,10 @@ from model_registry import MultiMLP
 import torch
 import torch.distributed.config as dist_config
 from torch._dynamo import OptimizedModule
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.pipelining import (
     analyze_pipeline_activation_liveness,
+    FSDPPolicy,
     PipelineActivationLiveness,
     Schedule1F1B,
     ScheduleDualPipeV,
@@ -3927,6 +3930,164 @@ instantiate_device_type_tests(
     except_for=["cpu"],
     allow_xpu=True,
 )
+
+
+class TestFSDPPolicy(TestCase):
+    def _interleaved_lowering(self, fsdp_policy):
+        stages = [
+            MockPipelineStage(group_size=2, group_rank=0, num_stages=8)
+            for _ in range(4)
+        ]
+        schedule = ScheduleInterleaved1F1B(
+            stages, n_microbatches=8, fsdp_policy=fsdp_policy
+        )
+        return schedule.pipeline_order_with_comms
+
+    def _residency_actions(self, lowering):
+        return {
+            rank: [a for a in actions if a.computation_type in (UNSHARD, RESHARD)]
+            for rank, actions in lowering.items()
+        }
+
+    def test_invalid_policy(self):
+        with self.assertRaisesRegex(ValueError, "reshard must be 'schedule' or"):
+            FSDPPolicy(reshard="stage")
+        with self.assertRaisesRegex(ValueError, "reduce must be 'step' or"):
+            FSDPPolicy(reduce="layer")
+        with self.assertRaisesRegex(TypeError, "must be an FSDPPolicy"):
+            Schedule1F1B(
+                MockPipelineStage(num_stages=1), n_microbatches=1, fsdp_policy="layer"
+            )
+
+    def test_default_policy_keeps_lowering(self):
+        self.assertEqual(
+            self._interleaved_lowering(FSDPPolicy()), self._interleaved_lowering(None)
+        )
+
+    def test_reduce_policy_keeps_residency(self):
+        default = self._interleaved_lowering(None)
+        reduce = self._interleaved_lowering(FSDPPolicy(reduce="microbatch"))
+        self.assertEqual(
+            self._residency_actions(reduce), self._residency_actions(default)
+        )
+
+    def test_layer_policy_lowers_no_unshard_or_reshard(self):
+        default = self._interleaved_lowering(None)
+        layer = self._interleaved_lowering(FSDPPolicy(reshard="layer"))
+        kept_types = {F, B, REDUCE_GRAD, WAIT_REDUCE_GRAD}
+        for rank in default:
+            self.assertNotEqual(self._residency_actions(default)[rank], [])
+            self.assertEqual(self._residency_actions(layer)[rank], [])
+            # Compute and gradient reduction keep their order. P2P actions may
+            # move because UNSHARD actions take lowering rounds.
+            self.assertEqual(
+                [a for a in layer[rank] if a.computation_type in kept_types],
+                [a for a in default[rank] if a.computation_type in kept_types],
+            )
+
+    def test_layer_policy_ignores_unshard_lookahead(self):
+        schedule = _PipelineScheduleRuntime(
+            [MockPipelineStage(num_stages=1)],
+            n_microbatches=1,
+            unshard_lookahead=(1,),
+            fsdp_policy=FSDPPolicy(reshard="layer"),
+        )
+        schedule._prepare_schedule_with_comms(
+            {
+                0: [
+                    _Action(0, F, 0),
+                    _Action(0, B, 0),
+                    _Action(0, REDUCE_GRAD),
+                    _Action(0, WAIT_REDUCE_GRAD),
+                ]
+            },
+            format="compute_comms",
+        )
+
+    def test_split_backward_schedules_reject_policy(self):
+        def make_v_stages():
+            stages = [MockPipelineStage(group_size=2, num_stages=4) for _ in range(2)]
+            stages[0].stage_index = 0
+            stages[1].stage_index = 3
+            return stages
+
+        def make_interleaved_stages():
+            return [
+                MockPipelineStage(group_size=2, group_rank=0, num_stages=4)
+                for _ in range(2)
+            ]
+
+        for schedule_class, make_stages, policy in (
+            (
+                ScheduleInterleavedZeroBubble,
+                make_interleaved_stages,
+                FSDPPolicy(reduce="microbatch"),
+            ),
+            (ScheduleZBVZeroBubble, make_v_stages, FSDPPolicy(reshard="layer")),
+            (
+                ScheduleDualPipeV,
+                make_v_stages,
+                FSDPPolicy(reshard="layer", reduce="microbatch"),
+            ),
+        ):
+            with self.subTest(schedule=schedule_class.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "requires one full backward per microbatch"
+                ):
+                    schedule_class(make_stages(), n_microbatches=4, fsdp_policy=policy)
+
+    def test_layer_policy_rejects_lowered_unshard_or_reshard(self):
+        for residency_type in (UNSHARD, RESHARD):
+            with self.subTest(residency_type=residency_type):
+                schedule = _PipelineScheduleRuntime(
+                    [MockPipelineStage(num_stages=1)],
+                    n_microbatches=1,
+                    fsdp_policy=FSDPPolicy(reshard="layer"),
+                )
+                residency_action = _Action(0, residency_type)
+                with self.assertRaisesRegex(
+                    ValueError, f"schedule contains {re.escape(str(residency_action))}"
+                ):
+                    schedule._prepare_schedule_with_comms(
+                        {
+                            0: [
+                                residency_action,
+                                _Action(0, F, 0),
+                                _Action(0, B, 0),
+                                _Action(0, REDUCE_GRAD),
+                                _Action(0, WAIT_REDUCE_GRAD),
+                            ]
+                        },
+                        format="compute_comms",
+                    )
+
+    def test_compute_only_executor_rejects_policy(self):
+        stage = _make_adjacency_stage(0, 1, 0, {0: tuple()}, {0: []})
+        stage.dw_builder = None
+        schedule = PipelineScheduleMulti(
+            [stage], n_microbatches=1, fsdp_policy=FSDPPolicy(reduce="microbatch")
+        )
+        schedule.pipeline_order = {0: [None]}
+        with self.assertRaisesRegex(ValueError, "without FSDP gradient finalization"):
+            schedule.step()
+        self.assertEqual(stage._fsdp_policy, FSDPPolicy())
+
+    def test_stage_rejects_split_backward_and_dw_builder(self):
+        stage = MockPipelineStage(num_stages=1)
+        stage.stage_index = 0
+        stage.submod = MagicMock(spec=FSDPModule)
+        stage.dw_builder = None
+        policy = FSDPPolicy(reduce="microbatch")
+        with stage._fsdp_policy_scope(policy):
+            for backward_type in ("input", "weight"):
+                with self.assertRaisesRegex(RuntimeError, "full backward"):
+                    stage.backward_maybe_with_nosync(backward_type, {})
+        stage.dw_builder = lambda: lambda: None
+        with self.assertRaisesRegex(ValueError, "has a dw_builder"):
+            with stage._fsdp_policy_scope(policy):
+                pass
+        with stage._fsdp_policy_scope(FSDPPolicy()):
+            pass
 
 
 class TestValidateSchedule(TestCase):

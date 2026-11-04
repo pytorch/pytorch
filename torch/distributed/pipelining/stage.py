@@ -5,8 +5,8 @@ import operator
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,6 +18,7 @@ import torch.nn as nn
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.autograd.graph import get_gradient_edge, GradientEdge
 from torch.distributed.fsdp import FSDPModule, GradientReductionHandle
+from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo
 from torch.distributed.pipelining._utils import (
     _derive_grad_metas,
     _DTensorMeta,
@@ -52,6 +53,7 @@ from ._backward import (
     stage_backward_weight,
 )
 from ._debug import map_debug_info
+from ._fsdp_policy import FSDPPolicy
 from ._p2p import _DirectedRankEdge, _warn_if_eager_nccl
 from ._recv_buffers import (
     _assign_recv_info_buffers,
@@ -229,6 +231,8 @@ class _PipelineStageBase(ABC):
         # Caching chunk outputs for final output merge or reduction
         self.output_chunks: list[Any] = []
         self._gradient_reduction_handle: GradientReductionHandle | None = None
+        # Set by the schedule for the duration of each step.
+        self._fsdp_policy = FSDPPolicy()
 
         # Initialize has_backward to false; this will be set to true if loss
         # function is passed to pipeline schedule
@@ -1064,6 +1068,55 @@ class _PipelineStageBase(ABC):
                 if p.grad is not None:
                     p.grad.div_(grad_scale_factor)
 
+    @contextmanager
+    def _fsdp_policy_scope(self, policy: FSDPPolicy) -> Iterator[None]:
+        """Apply the schedule's FSDP policy to this stage for one ``step()`` call.
+
+        Validates the stage before the step runs any forward or communication.
+        ``reshard="layer"`` overrides ``reshard_after_forward``, and the scope
+        restores each FSDP state's setting on exit, including the root's
+        default of not resharding after forward.
+        """
+        if policy._requires_full_backward and self.dw_builder is not None:
+            raise ValueError(
+                f"{policy} requires FSDP's hooks to see each full backward, but "
+                f"stage {self.stage_index} has a dw_builder whose weight pass "
+                "runs after them. Use FSDPPolicy() with a dw_builder."
+            )
+        saved_forward_settings = {}
+        if policy.reshard == "layer" and isinstance(self.submod, FSDPModule):
+            for module in self.submod.modules():
+                if not isinstance(module, FSDPModule):
+                    continue
+                state = module._get_fsdp_state()
+                if state in saved_forward_settings:
+                    continue
+                groups = state._fsdp_param_groups
+                if not all(isinstance(g.mesh_info, FSDPMeshInfo) for g in groups):
+                    raise ValueError(
+                        "FSDPPolicy(reshard='layer') requires sharded parameters, "
+                        f"but stage {self.stage_index} has an FSDP group that only "
+                        "replicates them, e.g. from replicate(). Use "
+                        "reshard='schedule' for replicated groups."
+                    )
+                saved_forward_settings[state] = (
+                    state._auto_reshard_after_forward,
+                    [g.post_forward_mesh_info for g in groups],
+                )
+            self.submod.set_reshard_after_forward(True)
+        self._fsdp_policy = policy
+        try:
+            yield
+        finally:
+            self._fsdp_policy = FSDPPolicy()
+            for state, (auto, mesh_infos) in saved_forward_settings.items():
+                state._auto_reshard_after_forward = auto
+                # FSDP's lazy init, possibly run in this step, keeps an
+                # automatic root unsharded after forward.
+                keep_unsharded = auto and state._is_root
+                for group, mesh_info in zip(state._fsdp_param_groups, mesh_infos):
+                    group.post_forward_mesh_info = None if keep_unsharded else mesh_info
+
     def backward_maybe_with_nosync(
         self,
         backward_type,
@@ -1128,9 +1181,21 @@ class _PipelineStageBase(ABC):
 
         # If submod is a FSDP or replicate module
         elif isinstance(self.submod, FSDPModule):
-            self.submod.set_reshard_after_backward(False)
-            self.submod.set_requires_gradient_sync(False)
+            policy = self._fsdp_policy
+            if policy._requires_full_backward and backward_type != "full":
+                raise RuntimeError(
+                    f"{policy} requires one full backward per microbatch, but stage "
+                    f"{self.stage_index} ran a {backward_type!r} backward. Use "
+                    "FSDPPolicy() with split-backward schedules."
+                )
+            requires_gradient_sync = policy.reduce == "microbatch"
+            self.submod.set_reshard_after_backward(policy.reshard == "layer")
+            self.submod.set_requires_gradient_sync(requires_gradient_sync)
             result = perform_backward(backward_type)()
+            if requires_gradient_sync:
+                # Reduce groups whose inputs do not require gradients, which
+                # FSDP's post-backward hook does not reach.
+                self.submod._get_fsdp_state()._run_skipped_post_backward()
 
         else:
             # Non-DP submodule, regular backward

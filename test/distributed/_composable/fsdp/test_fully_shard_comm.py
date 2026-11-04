@@ -51,6 +51,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
     AllGatherState,
     FSDPCommContext,
     FSDPParamGroup,
+    ReduceScatterState,
 )
 from torch.distributed.fsdp.experimental import (
     all_gather_output_fn_with_native_copy,
@@ -166,6 +167,24 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_copy_in_stream.wait_event.assert_not_called()
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
+
+    def test_release_reduce_scatter_states_orders_allocation_streams(self):
+        comm_ctx = FSDPCommContext()
+        event = MagicMock()
+        allocation_stream = MagicMock()
+        eventless_allocation_stream = MagicMock()
+        comm_ctx.reduce_scatter_states = [
+            ReduceScatterState(MagicMock(), event, allocation_stream, MagicMock()),
+            ReduceScatterState(
+                MagicMock(), None, eventless_allocation_stream, MagicMock()
+            ),
+        ]
+
+        comm_ctx.release_reduce_scatter_states()
+
+        allocation_stream.wait_event.assert_called_once_with(event)
+        eventless_allocation_stream.wait_event.assert_not_called()
+        self.assertEqual(comm_ctx.reduce_scatter_states, [])
 
 
 class TestFullyShardCollectiveOps(FSDPTestMultiThread):

@@ -169,6 +169,17 @@ class FSDPCommContext:
             self.device_handle.current_stream().wait_event(all_gather_state.event)
         self.all_gather_state = None
 
+    def release_reduce_scatter_states(self) -> None:
+        """Release the retained reduce-scatter input buffers.
+
+        Each buffer's allocation stream, which reuses the memory, waits on the
+        buffer's reduce-scatter before FSDP drops its reference.
+        """
+        for rs_state in self.reduce_scatter_states:
+            if rs_state.event is not None:
+                rs_state.allocation_stream.wait_event(rs_state.event)
+        self.reduce_scatter_states.clear()
+
 
 # See [Note: Overlapping all-gather copy-in and all-gather]
 class AllGatherState(NamedTuple):
@@ -316,6 +327,10 @@ class FSDPParamGroup:
         self._partial_reduce_output: torch.Tensor | None = None
         # Whether post-backward work remains for this group.
         self._post_backward_pending: bool = False
+        # Whether the last backward used this group but its post-backward hook
+        # did not fire, e.g. inputs without gradients, so manual finalization
+        # deferred its post-backward. See FSDPState._run_skipped_post_backward.
+        self._post_backward_skipped: bool = False
         # Parameter order and (offset, padded numel) persist after all-reduce so the
         # next accumulation can reuse the layout without retaining gradient storage.
         self._partial_reduce_output_layout: dict[FSDPParam, tuple[int, int]] = {}
@@ -619,6 +634,7 @@ class FSDPParamGroup:
         self._restore_unsharded_grad_dtypes()
         self._partial_reduce_output = None
         self._post_backward_pending = False
+        self._post_backward_skipped = False
         self._partial_reduce_output_layout.clear()
         self._post_forward_indices.clear()
         self._training_state = TrainingState.IDLE
@@ -701,6 +717,7 @@ class FSDPParamGroup:
                 and self._training_state == TrainingState.FORWARD  # partial path taken
             )
             self._training_state = TrainingState.POST_BACKWARD
+            self._post_backward_skipped = False
             with record_function(self._with_fqn("FSDP::post_backward_reshard")):
                 if not self.reduce_grads:
                     self._post_backward_pending = True

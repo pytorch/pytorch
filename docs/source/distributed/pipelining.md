@@ -579,6 +579,74 @@ They do not change compute order, `RESHARD` placement, residency episodes, or
 collective counts. Applications should benchmark an explicit tuple when stage
 costs differ materially from the balanced model.
 
+### Controlling FSDP Resharding and Gradient Reduction
+
+By default, an FSDP-wrapped stage keeps its parameters unsharded, and its
+gradients unreduced in the reduce dtype, from its first microbatch until its
+final `REDUCE_GRAD`. Runtime schedules can reshard a whole stage earlier when it
+leaves the `max_active_stages` window, and each FSDP module's construction-time
+`reshard_after_forward` still applies to forward. This minimizes FSDP
+communication. But each device then holds the unsharded parameters and
+gradients of every FSDP group on its resident stages, and a larger FSDP degree
+does not reduce that memory. With bf16 parameters and fp32 reduction, this is
+6 bytes per parameter on those stages, divided by the tensor-parallel degree.
+
+Pass a `torch.distributed.pipelining.FSDPPolicy` as `fsdp_policy` to
+trade more FSDP collectives for less memory. Each FSDP parameter group, that
+is, each `fully_shard` call, is one unit of the policy, and a
+`fully_shard([a, b])` group spans both modules. Per group, with `m`
+microbatches:
+
+| `reshard` | `reduce` | Unsharded parameters | Unreduced gradients | All-gathers per step | Reduce-scatters per step |
+| --- | --- | --- | --- | --- | --- |
+| `"schedule"` | `"step"` | All groups of the resident stages | All groups | 1 | 1 |
+| `"schedule"` | `"microbatch"` | All groups of the resident stages | About 2 groups | 1 | `m` |
+| `"layer"` | `"step"` | About 2 groups | All groups | `2m` | 1 |
+| `"layer"` | `"microbatch"` | About 2 groups | About 2 groups | `2m` | `m` |
+
+The "about 2 groups" terms are the group that computes and the group whose
+all-gather or reduce-scatter overlaps with it, with FSDP's default prefetching.
+The counts are for a group that runs one forward and one backward per
+microbatch, with no separate backward inside `loss_fn`. The all-gather counts
+assume `reshard_after_forward=False` for `"schedule"`, and runtime schedules
+whose `max_active_stages` window holds all of the rank's stages. Under
+`"layer"`, runtime schedules emit no `UNSHARD` or `RESHARD` actions, so
+`max_active_stages` and `unshard_lookahead` do not apply.
+
+```python
+from torch.distributed.pipelining import FSDPPolicy, Schedule1F1B
+
+schedule = Schedule1F1B(
+    stage,
+    n_microbatches=8,
+    loss_fn=loss_fn,
+    fsdp_policy=FSDPPolicy(reshard="layer", reduce="microbatch"),
+)
+```
+
+The policy sets the FSDP flags for the stage backward of each microbatch. A
+backward that `loss_fn` runs itself, for example in a chunked loss, manages its
+own FSDP settings.
+
+Start with `reduce="microbatch"`, which frees the gradient accumulators. Add
+`reshard="layer"` for the lowest parameter memory. Non-default policies require
+one full backward per stage and microbatch. Schedules that split the backward
+into input and weight passes (`ScheduleInterleavedZeroBubble`,
+`ScheduleZBVZeroBubble`, and `ScheduleDualPipeV`) and stages with a
+`dw_builder` accept only the default and raise `ValueError` for other policies.
+`reshard="layer"` also requires sharded parameters, so groups that only
+replicate them, such as `replicate()` modules, raise `ValueError`.
+
+`reduce="microbatch"` changes how gradients accumulate. With `reduce="step"`,
+unreduced gradients accumulate unsharded in the reduce dtype
+(`MixedPrecisionPolicy.reduce_dtype` when set). With `reduce="microbatch"`, each
+reduce-scatter runs in the reduce dtype, but the running sum is held in the
+sharded gradient's dtype, so a narrower sharded parameter dtype increases
+rounding error and can overflow. Post-accumulate-grad hooks on the sharded
+parameters, for example an optimizer step in backward, run once per microbatch
+instead of once per step. As with FSDP without pipelining, every data-parallel
+rank must run the backward of the same groups in the same order.
+
 ## Logging
 
 You can turn on additional logging using the `TORCH_LOGS` environment variable from [torch.\_logging](https://pytorch.org/docs/main/logging.html#module-torch._logging):
@@ -748,6 +816,10 @@ pipeline rank.
 ```{eval-rst}
 .. autoclass:: PipelineScheduleMulti
   :members:
+```
+
+```{eval-rst}
+.. autoclass:: torch.distributed.pipelining.FSDPPolicy
 ```
 
 ```{eval-rst}

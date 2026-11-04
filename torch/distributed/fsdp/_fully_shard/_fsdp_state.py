@@ -160,6 +160,15 @@ class FSDPState(_State):
                 current_stream = self._device_handle.current_stream()
                 self._comm_ctx.all_gather_copy_in_stream.wait_stream(current_stream)
                 self._comm_ctx.all_gather_stream.wait_stream(current_stream)
+            if self._is_root:
+                # A backward that reduces gradients without finalizing, e.g. a
+                # pipeline schedule's per-microbatch reduction, retains its
+                # last reduce-scatter input so the reduce-scatter can overlap
+                # a later backward. A new forward does not reduce-scatter, so
+                # release the buffer before the forward allocates. Releasing
+                # after the all-gather streams' ordering above keeps those
+                # streams from waiting on the reduce-scatter.
+                self._comm_ctx.release_reduce_scatter_states()
             if self._device.type in [
                 "cuda",
                 "hpu",
@@ -444,6 +453,15 @@ class FSDPState(_State):
                     if fsdp_param_group._training_state != TrainingState.POST_BACKWARD:
                         if manual_finalization and fsdp_param_group.reduce_grads:
                             fsdp_param_group._post_backward_pending = True
+                            # A split backward's weight pass may still produce
+                            # this group's gradients, so only a caller that
+                            # knows the backward was complete may run it. See
+                            # _run_skipped_post_backward.
+                            if (
+                                fsdp_param_group._training_state
+                                == TrainingState.PRE_BACKWARD
+                            ):
+                                fsdp_param_group._post_backward_skipped = True
                         else:
                             # Run post-backward in case forward inputs did not require
                             # gradient so the autograd backward did not run
@@ -458,6 +476,26 @@ class FSDPState(_State):
                 # gradient accumulation does not retain the buffer.
                 self._comm_ctx.release_all_gather_state_on_current_stream()
             self._state_ctx.post_backward_final_callback_queued = False
+
+    def _run_skipped_post_backward(self) -> None:
+        """Run post-backward for groups whose hook did not fire in the last backward.
+
+        Under manual finalization, such groups, e.g. with inputs that do not
+        require gradients, wait for ``finalize_backward``. Call this after a
+        full backward to reduce and reshard them per their current settings
+        without ending the backward iteration. Groups that the backward did not
+        use are unaffected.
+        """
+        if self._state_ctx.post_backward_final_callback_queued:
+            raise RuntimeError(
+                f"{self._state_name} _run_skipped_post_backward must be called "
+                "after backward completes"
+            )
+        for fsdp_state in reversed(self._state_ctx.all_states):
+            for group in reversed(fsdp_state._fsdp_param_groups):
+                if group._post_backward_skipped:
+                    group.post_backward()
+                    group._training_state = TrainingState.IDLE
 
     def finalize_backward(self, *, wait_for_gradient_reduction: bool = True) -> None:
         if self._is_root is None:
@@ -557,12 +595,8 @@ class FSDPState(_State):
         # Wait on and release any retained reduce-scatter input buffers:
         # the last module's (which no later module's rs_wait clears) and,
         # when set_reduce_scatter_max_input_buffers retains more than
-        # one in flight, the rest. The compute stream (which reuses the
-        # memory) is ordered past each reduce-scatter first.
-        for rs_state in self._comm_ctx.reduce_scatter_states:
-            if rs_state.event is not None:
-                rs_state.allocation_stream.wait_event(rs_state.event)
-        self._comm_ctx.reduce_scatter_states.clear()
+        # one in flight, the rest.
+        self._comm_ctx.release_reduce_scatter_states()
         self._state_ctx.manual_backward_finalization_active = None
 
     def wait_for_gradient_reduction(
@@ -647,10 +681,7 @@ class FSDPState(_State):
             )
         current_stream = self._device_handle.current_stream()
         self._comm_ctx.release_all_gather_state_on_current_stream()
-        for rs_state in self._comm_ctx.reduce_scatter_states:
-            if rs_state.event is not None:
-                rs_state.allocation_stream.wait_event(rs_state.event)
-        self._comm_ctx.reduce_scatter_states.clear()
+        self._comm_ctx.release_reduce_scatter_states()
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()

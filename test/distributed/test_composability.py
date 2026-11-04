@@ -1,14 +1,21 @@
 # Owner(s): ["oncall: distributed"]
 import copy
+from contextlib import ExitStack
 from typing import ClassVar
+from unittest import mock
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy, share_comm_ctx
+from torch.distributed.fsdp import (
+    FSDPModule,
+    fully_shard,
+    MixedPrecisionPolicy,
+    share_comm_ctx,
+)
 from torch.distributed.fsdp._fully_shard._fsdp_param import ShardedState
-from torch.distributed.pipelining import PipelineStage
+from torch.distributed.pipelining import FSDPPolicy, PipelineStage
 from torch.distributed.pipelining.schedules import (
     _Action,
     _ComputationType,
@@ -21,6 +28,7 @@ from torch.distributed.pipelining.schedules import (
     ScheduleLoopedBFS,
 )
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor.debug import CommDebugMode
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing._internal.common_cuda import TEST_MULTIGPU
 from torch.testing._internal.common_distributed import (
@@ -38,6 +46,7 @@ from torch.testing._internal.common_utils import (
 
 
 device_type = "cuda"
+c10d_ops = torch.ops.c10d
 
 
 # MLP Layer
@@ -511,6 +520,194 @@ class ComposabilityTest(MultiProcContinuousTest):
         model.zero_grad(set_to_none=True)
         model(inputs[0]).sum().backward()
         self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(4)
+    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
+    @parametrize(
+        "ScheduleClass,fsdp_policy",
+        [
+            (ScheduleGPipe, FSDPPolicy(reduce="microbatch")),
+            (Schedule1F1B, FSDPPolicy(reshard="layer")),
+            (ScheduleInterleaved1F1B, FSDPPolicy(reshard="layer", reduce="microbatch")),
+            (ScheduleLoopedBFS, FSDPPolicy(reshard="layer", reduce="microbatch")),
+        ],
+    )
+    def test_pp_fsdp_policy(self, ScheduleClass, fsdp_policy):
+        torch.get_device_module(device_type).set_device(self.device)
+        device_mesh = self._get_mesh((self.world_size // 2, 2), ("dp", "pp"))
+        pp_group = device_mesh["pp"].get_group()
+        dp_mesh = device_mesh["dp"]
+        total_layers = 8
+        num_microbatches = 8
+        dim = 10
+        full_model = nn.ModuleList([MLPModule(dim) for _ in range(total_layers)])
+        ref_model = nn.Sequential(*copy.deepcopy(full_model)).to(self.device)
+        # Distinct batches per DP rank. The first stage's input does not
+        # require gradients, so FSDP's post-backward hook does not fire for
+        # its first layer.
+        inputs, input_local, _ = self._rand_microbatches(dp_mesh, num_microbatches, dim)
+        targets, target_local, _ = self._rand_microbatches(
+            dp_mesh, num_microbatches, dim
+        )
+
+        def apply_dp(partial_model):
+            for layer in partial_model.children():
+                fully_shard(layer, mesh=dp_mesh, reshard_after_forward=False)
+            return fully_shard(partial_model, mesh=dp_mesh)
+
+        pipeline_schedule, partial_models, offsets = self._build_pp_schedule(
+            ScheduleClass,
+            num_microbatches,
+            pp_group,
+            full_model,
+            total_layers,
+            apply_dp,
+            loss_fn,
+            schedule_kwargs={"fsdp_policy": fsdp_policy},
+        )
+        stages = (
+            [pipeline_schedule._stage]
+            if isinstance(pipeline_schedule, PipelineScheduleSingle)
+            else pipeline_schedule._stages
+        )
+
+        # Record FSDP group residency and reduce-scatters at each forward and
+        # backward boundary, before the final reduction can hide differences.
+        records = []
+
+        def record_boundary(method, groups):
+            def run(*args, **kwargs):
+                with CommDebugMode() as comm_mode:
+                    result = method(*args, **kwargs)
+                records.append(
+                    (
+                        method.__name__,
+                        [group.is_sharded for group in groups],
+                        [group._post_backward_pending for group in groups],
+                        comm_mode.get_comm_counts()[c10d_ops._reduce_scatter_base_],
+                    )
+                )
+                return result
+
+            return run
+
+        with ExitStack() as patches:
+            for stage in stages:
+                groups = [
+                    group
+                    for module in stage.submod.modules()
+                    if isinstance(module, FSDPModule)
+                    for group in module._get_fsdp_state()._fsdp_param_groups
+                ]
+                for name in ("forward_one_chunk", "backward_one_chunk"):
+                    patched = record_boundary(getattr(stage, name), groups)
+                    patches.enter_context(mock.patch.object(stage, name, patched))
+            if pp_group.rank() == 0:
+                pipeline_schedule.step(input_local)
+            else:
+                pipeline_schedule.step(target=target_local)
+
+        layer = fsdp_policy.reshard == "layer"
+        reduce_each_backward = fsdp_policy.reduce == "microbatch"
+        self.assertEqual(len(records), 2 * num_microbatches * len(stages))
+        for name, sharded, pending, reduce_scatters in records:
+            self.assertEqual(sharded, [layer] * len(sharded), msg=name)
+            if name == "backward_one_chunk":
+                self.assertEqual(pending, [not reduce_each_backward] * len(pending))
+                expected = len(sharded) if reduce_each_backward else 0
+                self.assertEqual(reduce_scatters, expected)
+
+        for sim_dp_rank in range(dp_mesh.size()):
+            loss_fn(ref_model(inputs[sim_dp_rank]), targets[sim_dp_rank]).backward()
+        for p in ref_model.parameters():
+            p.grad /= dp_mesh.size()
+        ref_parameters = dict(ref_model.named_parameters())
+        for partial_model, offset in zip(partial_models, offsets):
+            for name, p in partial_model.named_parameters():
+                parts = name.split(".")
+                parts[0] = str(int(parts[0]) + offset)
+                ref_p = ref_parameters[".".join(parts)]
+                self.assertIsInstance(p.grad, DTensor)
+                torch.testing.assert_close(
+                    p.grad.full_tensor(), ref_p.grad, atol=5e-5, rtol=2e-2
+                )
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(4)
+    @skip_but_pass_in_sandcastle_if(not TEST_MULTIGPU, "Test requires 4+ GPUs")
+    def test_pp_fsdp_policy_outer_gradient_accumulation(self):
+        torch.get_device_module(device_type).set_device(self.device)
+        device_mesh = self._get_mesh((self.world_size, 1), ("dp", "pp"))
+        dp_mesh = device_mesh["dp"]
+        pp_group = device_mesh["pp"].get_group()
+        dim = 10
+        microbatches_per_step = 2
+        model = nn.Sequential(MLPModule(dim), MLPModule(dim)).to(self.device)
+        ref_model = copy.deepcopy(model)
+        inputs, input_local, _ = self._rand_microbatches(
+            dp_mesh, 2 * microbatches_per_step, dim
+        )
+        targets, target_local, _ = self._rand_microbatches(
+            dp_mesh, 2 * microbatches_per_step, dim
+        )
+        for layer in model.children():
+            fully_shard(layer, mesh=dp_mesh, reshard_after_forward=False)
+        fully_shard(model, mesh=dp_mesh)
+        stage = PipelineStage(model, 0, 1, self.device, group=pp_group)
+        schedule = ScheduleGPipe(
+            stage,
+            n_microbatches=microbatches_per_step,
+            loss_fn=loss_fn,
+            fsdp_policy=FSDPPolicy(reduce="microbatch"),
+        )
+
+        def ref_grads(steps):
+            # Sum of each step's batch-mean loss, averaged over DP.
+            ref_model.zero_grad(set_to_none=True)
+            for sim_dp_rank in range(dp_mesh.size()):
+                for step in steps:
+                    step_slice = slice(
+                        step * microbatches_per_step,
+                        (step + 1) * microbatches_per_step,
+                    )
+                    losses = [
+                        loss_fn(ref_model(x.reshape(1, dim)), t.reshape(1, dim))
+                        for x, t in zip(
+                            inputs[sim_dp_rank][step_slice],
+                            targets[sim_dp_rank][step_slice],
+                        )
+                    ]
+                    (sum(losses) / len(losses)).backward()
+            return {
+                name: p.grad / dp_mesh.size()
+                for name, p in ref_model.named_parameters()
+            }
+
+        # The deferred call leaves the module's parameters unsharded, and the
+        # reduced gradients are on the sharded parameters.
+        sharded_params = dict(model.named_parameters())
+        # The deferred call skips the final reduction and scaling, but the
+        # per-microbatch reductions already hold its unscaled partial sum.
+        first = slice(0, microbatches_per_step)
+        schedule.step(
+            input_local[first], target=target_local[first], finalize_gradients=False
+        )
+        # Without finalization, nothing orders the reduce-scatter streams
+        # before the compute stream reads .grad.
+        torch.accelerator.synchronize()
+        expected = ref_grads([0])
+        for name, p in sharded_params.items():
+            self.assertIsInstance(p.grad, DTensor)
+            torch.testing.assert_close(
+                p.grad.full_tensor(), expected[name] * microbatches_per_step
+            )
+
+        second = slice(microbatches_per_step, 2 * microbatches_per_step)
+        schedule.step(input_local[second], target=target_local[second])
+        expected = ref_grads([0, 1])
+        for name, p in sharded_params.items():
+            torch.testing.assert_close(p.grad.full_tensor(), expected[name])
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)

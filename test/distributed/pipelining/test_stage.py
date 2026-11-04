@@ -17,8 +17,12 @@ import torch.distributed.pipelining._p2p as p2p_module
 import torch.distributed.pipelining.stage as stage_module
 from torch._dynamo.testing import CompileCounter
 from torch.autograd.graph import GradientEdge
+from torch.distributed._composable.replicate_with_fsdp import replicate
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.distributed.pipelining import (
     build_stage,
+    FSDPPolicy,
     pipeline,
     PipelineStage,
     PipelineStageInfo,
@@ -1011,6 +1015,183 @@ class StageNegativeTest(MultiProcContinuousTest):
         stage_with_dw_builder._has_backward = True
         with self.assertRaisesRegex(AssertionError, "backward_one_chunk"):
             stage_with_dw_builder.backward_weight_one_chunk(bwd_chunk_id=0)
+
+
+def _fsdp_policy_model() -> torch.nn.Sequential:
+    torch.manual_seed(0)
+    return torch.nn.Sequential(
+        torch.nn.Linear(8, 8),
+        torch.nn.ReLU(),
+        torch.nn.Linear(8, 8),
+        torch.nn.Linear(8, 8),
+    )
+
+
+def _apply_nested_fsdp(model: torch.nn.Sequential, mesh) -> list:
+    """Shard ``model[0]`` and ``model[2]``; the root group holds ``model[3]``."""
+    fully_shard(model[0], mesh=mesh, reshard_after_forward=False)
+    fully_shard(model[2], mesh=mesh)
+    fully_shard(model, mesh=mesh)
+    return [
+        module._get_fsdp_state()
+        for module in model.modules()
+        if isinstance(module, FSDPModule)
+    ]
+
+
+def _forward_settings(states) -> list:
+    return [
+        (
+            state._auto_reshard_after_forward,
+            [g.post_forward_mesh_info is None for g in state._fsdp_param_groups],
+        )
+        for state in states
+    ]
+
+
+class PipelineStageFSDPPolicyTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        self.x = torch.randn(4, 8)
+        self.target = torch.randn(4, 8)
+        self.loss_fn = torch.nn.MSELoss(reduction="sum")
+
+    def _schedule(self, stage, policy, n_microbatches=2):
+        return ScheduleGPipe(
+            stage,
+            n_microbatches=n_microbatches,
+            loss_fn=self.loss_fn,
+            scale_grads=False,
+            fsdp_policy=policy,
+        )
+
+    def test_layer_policy_restores_reshard_after_forward(self):
+        cpu = torch.device("cpu")
+        layer = FSDPPolicy(reshard="layer")
+        with single_rank_process_group():
+            mesh = init_device_mesh("cpu", (1,))
+            ref_model = _fsdp_policy_model()
+            ref_states = _apply_nested_fsdp(ref_model, mesh)
+            self._schedule(PipelineStage(ref_model, 0, 1, cpu), None).step(
+                self.x, target=self.target
+            )
+            expected = _forward_settings(ref_states)
+
+            model = _fsdp_policy_model()
+            states = _apply_nested_fsdp(model, mesh)
+            stage = PipelineStage(model, 0, 1, cpu)
+            # The first step lazily initializes FSDP inside the layer scope.
+            self._schedule(stage, layer).step(self.x, target=self.target)
+            self.assertEqual(_forward_settings(states), expected)
+            self._schedule(stage, None).step(self.x, target=self.target)
+            self.assertEqual(_forward_settings(states), expected)
+
+            # Rejected before the scope, and failed inside it.
+            layer_schedule = self._schedule(stage, layer)
+            with self.assertRaisesRegex(ValueError, "Expecting 2 arg_mbs but got 1"):
+                layer_schedule.step(arg_mbs=[(self.x,)])
+            self.assertEqual(_forward_settings(states), expected)
+            in_scope_settings = []
+
+            def fail(*args, **kwargs):
+                in_scope_settings.extend(_forward_settings(states))
+                raise RuntimeError("step failed")
+
+            with (
+                mock.patch.object(layer_schedule, "_step_microbatches", fail),
+                self.assertRaisesRegex(RuntimeError, "step failed"),
+            ):
+                layer_schedule.step(self.x, target=self.target)
+            self.assertEqual(
+                in_scope_settings, [(False, [False]) for _ in range(len(states))]
+            )
+            self.assertEqual(_forward_settings(states), expected)
+            self.assertEqual(stage._fsdp_policy, FSDPPolicy())
+
+    @parametrize("reshard", ["schedule", "layer"])
+    @parametrize("reduce", ["step", "microbatch"])
+    def test_policy_after_each_backward(self, reshard, reduce):
+        policy = FSDPPolicy(reshard=reshard, reduce=reduce)
+        with single_rank_process_group():
+            mesh = init_device_mesh("cpu", (1,))
+            model = _fsdp_policy_model()
+            ref_model = copy.deepcopy(model)
+            # The input does not require gradients, so FSDP's post-backward
+            # hooks do not fire for model[0] or the root.
+            groups = [
+                group
+                for state in _apply_nested_fsdp(model, mesh)
+                for group in state._fsdp_param_groups
+            ]
+            stage = PipelineStage(model, 0, 1, torch.device("cpu"))
+            residency = []
+            backward = stage.backward_maybe_with_nosync
+
+            def recording_backward(*args, **kwargs):
+                result = backward(*args, **kwargs)
+                residency.append(
+                    [(g.is_sharded, g._post_backward_pending) for g in groups]
+                )
+                return result
+
+            with mock.patch.object(
+                stage, "backward_maybe_with_nosync", recording_backward
+            ):
+                self._schedule(stage, policy).step(self.x, target=self.target)
+
+            expected = (reshard == "layer", reduce == "step")
+            self.assertEqual(residency, [[expected] * len(groups)] * 2)
+            self.loss_fn(ref_model(self.x), self.target).backward()
+            for (name, param), ref_param in zip(
+                model.named_parameters(), ref_model.parameters(), strict=True
+            ):
+                self.assertEqual(param.grad.full_tensor(), ref_param.grad, msg=name)
+
+    def test_layer_policy_rejects_replicate(self):
+        with single_rank_process_group():
+            mesh = init_device_mesh("cpu", (1,))
+            model = replicate(torch.nn.Linear(8, 8), mesh=mesh)
+            stage = PipelineStage(model, 0, 1, torch.device("cpu"))
+            schedule = self._schedule(stage, FSDPPolicy(reshard="layer"))
+            with self.assertRaisesRegex(ValueError, "requires sharded parameters"):
+                schedule.step(self.x, target=self.target)
+
+    def test_policy_rejects_dw_builder_before_forward(self):
+        with single_rank_process_group():
+            module = torch.nn.Linear(8, 8)
+            forwards = []
+            module.register_forward_hook(lambda *args: forwards.append(args))
+            stage = PipelineStage(
+                module, 0, 1, torch.device("cpu"), dw_builder=lambda: lambda: None
+            )
+            schedule = self._schedule(stage, FSDPPolicy(reduce="microbatch"))
+            with self.assertRaisesRegex(ValueError, "has a dw_builder"):
+                schedule.step(self.x, target=self.target)
+            self.assertEqual(forwards, [])
+
+    def test_backward_override_with_original_signature(self):
+        class OverridingStage(PipelineStage):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.backward_types: list[str] = []
+
+            def backward_maybe_with_nosync(
+                self, backward_type, bwd_kwargs, last_backward=False
+            ):
+                self.backward_types.append(backward_type)
+                return super().backward_maybe_with_nosync(
+                    backward_type, bwd_kwargs, last_backward
+                )
+
+        with single_rank_process_group():
+            stage = OverridingStage(
+                torch.nn.Linear(8, 8), 0, 1, torch.device("cpu")
+            )
+            self._schedule(stage, None).step(self.x, target=self.target)
+            self.assertEqual(stage.backward_types, ["full", "full"])
+
+
+instantiate_parametrized_tests(PipelineStageFSDPPolicyTest)
 
 
 if __name__ == "__main__":

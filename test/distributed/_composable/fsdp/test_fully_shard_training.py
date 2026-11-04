@@ -2196,6 +2196,99 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertEqual(ref_param.grad, param.grad)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_root_forward_releases_unfinalized_reduce_scatter_input(self):
+        torch.manual_seed(42)
+        model = nn.Sequential(
+            nn.Linear(8, 8, bias=False),
+            nn.Linear(8, 8, bias=False),
+        ).to(device_type)
+        ref_model = copy.deepcopy(model)
+        fully_shard(model[0])
+        fully_shard(model[1])
+        fully_shard(model)
+        state = model._get_fsdp_state()
+
+        torch.manual_seed(42 + self.rank)
+        inputs = [torch.randn(4, 8, device=device_type.type) for _ in range(2)]
+        # Reduce gradients in every backward and finalize after the last, as
+        # pipeline schedules do with FSDPPolicy(reduce="microbatch").
+        model.set_manual_backward_finalization(True)
+        model(inputs[0]).sum().backward()
+        # The backward keeps its last reduce-scatter input until finalization.
+        self.assertEqual(len(state._comm_ctx.reduce_scatter_states), 1)
+
+        loss = model(inputs[1]).sum()
+        self.assertEqual(state._comm_ctx.reduce_scatter_states, [])
+        loss.backward()
+        model.finalize_backward()
+
+        for input_tensor in inputs:
+            ref_model(input_tensor).sum().backward()
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertIsInstance(param, DTensor)
+            self.assertEqual(ref_param.grad, param.grad.full_tensor())
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
+    def test_run_skipped_post_backward(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Linear(8, 8, bias=False)
+                self.second = nn.Linear(8, 8, bias=False)
+                self.head = nn.Linear(8, 8, bias=False)
+
+            def forward(self, x, use_head):
+                x = self.second(self.first(x))
+                return self.head(x) if use_head else x
+
+        torch.manual_seed(42)
+        model = Model().to(device_type)
+        ref_model = copy.deepcopy(model)
+        for module in (model.first, model.second, model.head):
+            fully_shard(module)
+        fully_shard(model)
+        state = model._get_fsdp_state()
+        first = model.first._get_fsdp_state()._fsdp_param_group
+        head = model.head._get_fsdp_state()._fsdp_param_group
+
+        torch.manual_seed(42 + self.rank)
+        inputs = [torch.randn(4, 8, device=device_type.type) for _ in range(2)]
+        model.set_manual_backward_finalization(True)
+        # Accumulate every group, like a chunked loss's separate backward.
+        model.set_requires_gradient_sync(False)
+        model(inputs[0], use_head=True).sum().backward()
+        # A full backward that skips the head: `first` gets no post-backward
+        # hook because its input does not require gradients.
+        model.set_requires_gradient_sync(True)
+        model(inputs[1], use_head=False).sum().backward()
+        self.assertTrue(first._post_backward_skipped)
+        self.assertFalse(first.is_sharded)
+        self.assertFalse(head._post_backward_skipped)
+
+        with CommDebugMode() as comm_mode:
+            state._run_skipped_post_backward()
+        self.assertEqual(comm_mode.get_comm_counts()[c10d_ops._reduce_scatter_base_], 1)
+        self.assertTrue(first.is_sharded)
+        self.assertFalse(first._post_backward_pending)
+        for fsdp_param in first.fsdp_params:
+            self.assertIsNotNone(fsdp_param.sharded_param.grad)
+        # The head's accumulated gradients wait for finalization.
+        self.assertTrue(head._post_backward_pending)
+        for fsdp_param in head.fsdp_params:
+            self.assertIsNone(fsdp_param.sharded_param.grad)
+
+        with CommDebugMode() as comm_mode:
+            model.finalize_backward()
+        self.assertEqual(comm_mode.get_comm_counts()[c10d_ops._reduce_scatter_base_], 1)
+
+        ref_model(inputs[0], use_head=True).sum().backward()
+        ref_model(inputs[1], use_head=False).sum().backward()
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertEqual(ref_param.grad, param.grad.full_tensor())
+
+    @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_before_first_forward(self):
         model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type))
 

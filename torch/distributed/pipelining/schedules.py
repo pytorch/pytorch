@@ -10,6 +10,7 @@ import re
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict, deque, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache, partial
@@ -25,6 +26,7 @@ from torch.nn.modules.loss import _Loss
 from torch.profiler import record_function
 from torch.utils.hooks import RemovableHandle
 
+from ._fsdp_policy import FSDPPolicy
 from ._p2p import (
     _build_p2p_edge_groups,
     _preconnect_p2p_edge_groups,
@@ -293,6 +295,8 @@ class _PipelineSchedule(ABC):
         kwargs_chunk_spec: dict[str, TensorChunkSpec] | None = None,
         output_merge_spec: dict[str, Any] | tuple[Any] | None = None,
         scale_grads: bool = True,
+        *,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # From arguments
         self._n_microbatches = n_microbatches
@@ -301,6 +305,13 @@ class _PipelineSchedule(ABC):
         # See documentation in `PipelineScheduleSingle` / `PipelineScheduleMulti`
         self.scale_grads = scale_grads
         self._finalize_gradients = True
+        if fsdp_policy is None:
+            fsdp_policy = FSDPPolicy()
+        elif not isinstance(fsdp_policy, FSDPPolicy):
+            raise TypeError(
+                f"fsdp_policy must be an FSDPPolicy, got {type(fsdp_policy).__name__}"
+            )
+        self._fsdp_policy = fsdp_policy
 
         # Chunking specification for positional inputs. (default: `None`)
         self._args_chunk_spec = args_chunk_spec
@@ -1109,6 +1120,10 @@ class PipelineScheduleSingle(_PipelineSchedule):
     Gradients are scaled by num_microbatches depending on the `scale_grads` argument, defaulting to True.  This setting
     should match the configuration of your loss_fn, which may either average losses (scale_grads=True)
     or sum losses (scale_grads=False).
+
+    ``fsdp_policy`` sets when an FSDP-wrapped stage reshards its parameters and
+    reduce-scatters its gradients. See :class:`~torch.distributed.pipelining.FSDPPolicy`. Defaults to
+    ``FSDPPolicy()``.
     """
 
     def __init__(
@@ -1120,6 +1135,8 @@ class PipelineScheduleSingle(_PipelineSchedule):
         kwargs_chunk_spec: dict[str, TensorChunkSpec] | None = None,
         output_merge_spec: dict[str, Any] | tuple[Any] | None = None,
         scale_grads: bool = True,
+        *,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # Init parent
         super().__init__(
@@ -1129,6 +1146,7 @@ class PipelineScheduleSingle(_PipelineSchedule):
             kwargs_chunk_spec=kwargs_chunk_spec,
             output_merge_spec=output_merge_spec,
             scale_grads=scale_grads,
+            fsdp_policy=fsdp_policy,
         )
         # Self attributes
         self._stage = stage
@@ -1207,12 +1225,16 @@ class PipelineScheduleSingle(_PipelineSchedule):
                 this way. Default: ``None``.
             finalize_gradients (bool, optional): Whether to reduce accumulated
                 FSDP gradients and reshard FSDP parameters at the end of this
-                call. If ``False``, FSDP parameters stay unsharded, and a later
-                call with ``True`` is required before reading ``.grad``. With
-                ``scale_grads=True``, the final call divides by
-                ``n_microbatches`` only. Divide by the number of accumulated
-                calls separately if needed. This has no effect on non-FSDP
-                stages. Default: ``True``.
+                call. If ``False``, the call skips the final reduction, its
+                wait, and gradient scaling, and a later call with ``True`` is
+                required before reading ``.grad``. With the default
+                ``fsdp_policy``, FSDP parameters stay unsharded. Otherwise, the
+                reductions and resharding inside each backward still follow the
+                policy, so ``.grad`` may already hold a partial sum and
+                parameters may be sharded. With ``scale_grads=True``, the final
+                call divides by ``n_microbatches`` only. Divide by the number of
+                accumulated calls separately if needed. This has no effect on
+                non-FSDP stages. Default: ``True``.
             \*\*kwargs (Any): Whole-batch keyword inputs for the first pipeline
                 stage. Do not pass keyword inputs with pre-split inputs.
 
@@ -1269,14 +1291,15 @@ class PipelineScheduleSingle(_PipelineSchedule):
         self._loss_kwarg_mbs = loss_kwarg_mbs
         try:
             # Run microbatches
-            self._step_microbatches(
-                args_split,
-                kwargs_split,
-                targets_split,
-                losses,
-                return_outputs,
-                loss_kwargs=loss_kwargs,
-            )
+            with self._stage._fsdp_policy_scope(self._fsdp_policy):
+                self._step_microbatches(
+                    args_split,
+                    kwargs_split,
+                    targets_split,
+                    losses,
+                    return_outputs,
+                    loss_kwargs=loss_kwargs,
+                )
         finally:
             self._loss_kwarg_mbs = None
 
@@ -1511,6 +1534,8 @@ class Schedule1F1B(PipelineScheduleSingle):
         kwargs_chunk_spec: dict[str, TensorChunkSpec] | None = None,
         output_merge_spec: dict[str, Any] | tuple[Any] | None = None,
         scale_grads: bool = True,
+        *,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         super().__init__(
             stage=stage,
@@ -1520,6 +1545,7 @@ class Schedule1F1B(PipelineScheduleSingle):
             kwargs_chunk_spec=kwargs_chunk_spec,
             output_merge_spec=output_merge_spec,
             scale_grads=scale_grads,
+            fsdp_policy=fsdp_policy,
         )
         if n_microbatches < self._num_stages:
             raise ValueError(
@@ -1772,8 +1798,36 @@ def _requires_reduce_grad(action_type: _ComputationType) -> bool:
     return action_type in (W, B)
 
 
+def _validate_fsdp_policy(
+    policy: FSDPPolicy, actions: dict[int, list[_Action | None]]
+) -> None:
+    """Raise if the schedule's actions cannot follow the FSDP policy."""
+    if not policy._requires_full_backward:
+        return
+    for rank_actions in actions.values():
+        for action in rank_actions:
+            if action is None:
+                continue
+            for sub_action in action.sub_actions or (action,):
+                if sub_action.computation_type in (I, W):
+                    raise ValueError(
+                        f"{policy} requires one full backward per microbatch, but "
+                        f"the schedule contains {sub_action}. Use FSDPPolicy() "
+                        "with split-backward schedules."
+                    )
+                if policy.reshard == "layer" and sub_action.computation_type in (
+                    UNSHARD,
+                    RESHARD,
+                ):
+                    raise ValueError(
+                        "reshard='layer' lets FSDP unshard each module, but the "
+                        f"schedule contains {sub_action}. Provide a compute-only "
+                        "schedule."
+                    )
+
+
 def _add_reduce_grad(
-    actions: list[_Action | None],
+    actions: Sequence[_Action | None],
     n_microbatches: int,
     defer_reduce_grad_wait: bool = False,
 ) -> list[_Action | None]:
@@ -2725,6 +2779,10 @@ class PipelineScheduleMulti(_PipelineSchedule):
     Gradients are scaled by num_microbatches depending on the `scale_grads` argument, defaulting to True.  This setting
     should match the configuration of your loss_fn, which may either average losses (scale_grads=True)
     or sum losses (scale_grads=False).
+
+    ``fsdp_policy`` sets when FSDP-wrapped stages reshard their parameters and
+    reduce-scatter their gradients. See :class:`~torch.distributed.pipelining.FSDPPolicy`. Defaults to
+    ``FSDPPolicy()``.
     """
 
     def __init__(
@@ -2738,6 +2796,8 @@ class PipelineScheduleMulti(_PipelineSchedule):
         use_full_backward: bool | None = None,
         scale_grads: bool = True,
         backward_requires_autograd: bool = True,
+        *,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # Init parent
         super().__init__(
@@ -2747,6 +2807,7 @@ class PipelineScheduleMulti(_PipelineSchedule):
             kwargs_chunk_spec=kwargs_chunk_spec,
             output_merge_spec=output_merge_spec,
             scale_grads=scale_grads,
+            fsdp_policy=fsdp_policy,
         )
         # Self attributes
         self._stages = stages
@@ -2865,6 +2926,7 @@ class PipelineScheduleMulti(_PipelineSchedule):
         """
         Allocates the stage index to rank mapping which is needed for communication
         """
+        _validate_fsdp_policy(self._fsdp_policy, actions)
         self.stage_index_to_group_rank = _validate_schedule(
             actions,
             self.pp_group_size,
@@ -2956,12 +3018,16 @@ class PipelineScheduleMulti(_PipelineSchedule):
                 this way. Default: ``None``.
             finalize_gradients (bool, optional): Whether to reduce accumulated
                 FSDP gradients and reshard FSDP parameters at the end of this
-                call. If ``False``, FSDP parameters stay unsharded, and a later
-                call with ``True`` is required before reading ``.grad``. With
-                ``scale_grads=True``, the final call divides by
-                ``n_microbatches`` only. Divide by the number of accumulated
-                calls separately if needed. This has no effect on non-FSDP
-                stages. Default: ``True``.
+                call. If ``False``, the call skips the final reduction, its
+                wait, and gradient scaling, and a later call with ``True`` is
+                required before reading ``.grad``. With the default
+                ``fsdp_policy``, FSDP parameters stay unsharded. Otherwise, the
+                reductions and resharding inside each backward still follow the
+                policy, so ``.grad`` may already hold a partial sum and
+                parameters may be sharded. With ``scale_grads=True``, the final
+                call divides by ``n_microbatches`` only. Divide by the number of
+                accumulated calls separately if needed. This has no effect on
+                non-FSDP stages. Default: ``True``.
             \*\*kwargs (Any): Whole-batch keyword root inputs when this rank owns
                 the first pipeline stage. Do not pass keyword inputs with
                 pre-split inputs.
@@ -3024,15 +3090,20 @@ class PipelineScheduleMulti(_PipelineSchedule):
 
         self._loss_kwarg_mbs = loss_kwarg_mbs
         try:
-            # Run microbatches
-            self._step_microbatches(
-                args_split,
-                kwargs_split,
-                targets_split,
-                losses,
-                return_outputs,
-                loss_kwargs=loss_kwargs,
-            )
+            with ExitStack() as policy_scopes:
+                for stage in self._stages:
+                    policy_scopes.enter_context(
+                        stage._fsdp_policy_scope(self._fsdp_policy)
+                    )
+                # Run microbatches
+                self._step_microbatches(
+                    args_split,
+                    kwargs_split,
+                    targets_split,
+                    losses,
+                    return_outputs,
+                    loss_kwargs=loss_kwargs,
+                )
         finally:
             self._loss_kwarg_mbs = None
 
@@ -3058,6 +3129,15 @@ class PipelineScheduleMulti(_PipelineSchedule):
         TODO: Does not use sorted_batch_isend_irecv(). As a result, this schedule does
         not support models with skip connections.
         """
+        # This executor scales gradients without finalizing FSDP's backward, so
+        # it cannot complete the reductions that a non-default policy starts.
+        if self._fsdp_policy._requires_full_backward:
+            raise ValueError(
+                f"{type(self).__name__} runs a compute-only schedule without FSDP "
+                f"gradient finalization, so it does not support {self._fsdp_policy}. "
+                "Use a runtime schedule such as ScheduleInterleaved1F1B or "
+                "ScheduleLoopedBFS, or _PipelineScheduleRuntime for a custom order."
+            )
         arg_mbs, kwarg_mbs = self._check_inputs(arg_mbs, kwarg_mbs, target_mbs, losses)
         maybe_first_target = target_mbs[0] if target_mbs is not None else None
         self._initialize_stages(
@@ -3379,13 +3459,22 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
         super()._validate_and_set_stage_mapping(actions)
 
         self.pipeline_order_with_comms: dict[int, list[_Action]] = {}
-        unshard_lookahead = _resolve_unshard_lookahead(
-            self._unshard_lookahead,
-            num_pp_ranks=len(actions),
-            max_active_stages=self._max_active_stages,
+        # Under reshard="layer", FSDP's hooks unshard one group at a time and
+        # the schedule has no UNSHARD or RESHARD actions, so the stage-level
+        # residency settings do not apply.
+        schedule_reshards = self._fsdp_policy.reshard == "schedule"
+        unshard_lookahead = (
+            _resolve_unshard_lookahead(
+                self._unshard_lookahead,
+                num_pp_ranks=len(actions),
+                max_active_stages=self._max_active_stages,
+            )
+            if schedule_reshards
+            else ()
         )
         if format == "compute_comms":
-            if unshard_lookahead != (self._max_active_stages,) * len(actions):
+            default_lookahead = (self._max_active_stages,) * len(actions)
+            if schedule_reshards and unshard_lookahead != default_lookahead:
                 raise ValueError(
                     "unshard_lookahead cannot be applied to an already-lowered "
                     "compute_comms schedule; provide a compute-only schedule "
@@ -3448,13 +3537,15 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
                             )
             # Perform schedule lowering
             for rank in actions:
-                self.pipeline_order_with_comms[rank] = _add_unshard_reshard(
-                    actions[rank],
-                    max_active_stages=self._max_active_stages,
-                    unshard_lookahead=unshard_lookahead[rank],
-                )
+                rank_actions: Sequence[_Action | None] = actions[rank]
+                if schedule_reshards:
+                    rank_actions = _add_unshard_reshard(
+                        actions[rank],
+                        max_active_stages=self._max_active_stages,
+                        unshard_lookahead=unshard_lookahead[rank],
+                    )
                 self.pipeline_order_with_comms[rank] = _add_reduce_grad(  # type: ignore[assignment]
-                    self.pipeline_order_with_comms[rank],  # type: ignore[arg-type]
+                    rank_actions,
                     self._n_microbatches,
                     defer_reduce_grad_wait=self._defer_reduce_grad_wait,
                 )
@@ -3547,7 +3638,8 @@ class _PipelineScheduleRuntime(PipelineScheduleMulti):
     def _assert_unsharded(self, stage: _PipelineStageBase):
         """If an unshard is active for `stage_idx`, wait() it and mark `stage_idx` unshared."""
         stage_uses_fsdp = isinstance(stage.submod, FSDPModule)
-        if stage_uses_fsdp:
+        # Under reshard="layer", FSDP's hooks unshard each module before use.
+        if stage_uses_fsdp and self._fsdp_policy.reshard == "schedule":
             stage_idx = stage.stage_index
             if stage_idx in self.unshard_ops:
                 for op in self.unshard_ops[stage_idx]:
@@ -3918,6 +4010,9 @@ class ScheduleLoopedBFS(_PipelineScheduleRuntime):
             reduction may be pending per pipeline rank.
         max_outstanding_sends: Maximum number of pending forward and backward
             send batches on each pipeline rank. ``None`` applies no hard limit.
+        fsdp_policy: When FSDP-wrapped stages reshard parameters and
+            reduce-scatter gradients. See :class:`~torch.distributed.pipelining.FSDPPolicy`. Defaults to
+            ``FSDPPolicy()``.
     """
 
     def __init__(
@@ -3934,6 +4029,7 @@ class ScheduleLoopedBFS(_PipelineScheduleRuntime):
         *,
         defer_reduce_grad_wait: bool = False,
         max_outstanding_sends: int | None = None,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         super().__init__(
             stages=stages,
@@ -3947,6 +4043,7 @@ class ScheduleLoopedBFS(_PipelineScheduleRuntime):
             unshard_lookahead=unshard_lookahead,
             defer_reduce_grad_wait=defer_reduce_grad_wait,
             max_outstanding_sends=max_outstanding_sends,
+            fsdp_policy=fsdp_policy,
         )
 
         # 1. Create the pipeline_order (all ranks do this calculation)
@@ -4181,6 +4278,9 @@ class ScheduleInterleaved1F1B(_PipelineScheduleRuntime):
             to be posted and may stall. Schedule construction raises
             ``ValueError`` when no causally safe wait placement can meet the
             limit.
+        fsdp_policy: When FSDP-wrapped stages reshard parameters and
+            reduce-scatter gradients. See :class:`~torch.distributed.pipelining.FSDPPolicy`. Defaults to
+            ``FSDPPolicy()``.
     """
 
     def __init__(
@@ -4199,6 +4299,7 @@ class ScheduleInterleaved1F1B(_PipelineScheduleRuntime):
         *,
         defer_reduce_grad_wait: bool = False,
         max_outstanding_sends: int | None = None,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         self.pp_group_size = stages[0].group_size
         super().__init__(
@@ -4215,6 +4316,7 @@ class ScheduleInterleaved1F1B(_PipelineScheduleRuntime):
             unshard_lookahead=unshard_lookahead,
             defer_reduce_grad_wait=defer_reduce_grad_wait,
             max_outstanding_sends=max_outstanding_sends,
+            fsdp_policy=fsdp_policy,
         )
         self.n_local_stages = len(stages)
         self.rank = stages[0].group_rank
@@ -4314,6 +4416,9 @@ class ScheduleInterleavedZeroBubble(_PipelineScheduleRuntime):
             reduction may be pending per pipeline rank.
         max_outstanding_sends: Maximum number of pending forward and backward
             send batches on each pipeline rank. ``None`` applies no hard limit.
+        fsdp_policy: Must be ``FSDPPolicy()``, the default. This schedule
+            splits the backward into input and weight passes, so other
+            policies raise ``ValueError``.
     """
 
     def __init__(
@@ -4332,6 +4437,7 @@ class ScheduleInterleavedZeroBubble(_PipelineScheduleRuntime):
         *,
         defer_reduce_grad_wait: bool = False,
         max_outstanding_sends: int | None = None,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # TODO: we don't support input/weight backward split with torch.compile
         _check_torch_compile_compatibility(stages, self.__class__.__name__)
@@ -4350,6 +4456,7 @@ class ScheduleInterleavedZeroBubble(_PipelineScheduleRuntime):
             unshard_lookahead=unshard_lookahead,
             defer_reduce_grad_wait=defer_reduce_grad_wait,
             max_outstanding_sends=max_outstanding_sends,
+            fsdp_policy=fsdp_policy,
         )
         self.n_local_stages = len(stages)
         self.rank = stages[0].group_rank
@@ -4535,6 +4642,9 @@ class ScheduleZBVZeroBubble(_PipelineScheduleRuntime):
             reduction may be pending per pipeline rank.
         max_outstanding_sends: Maximum number of pending forward and backward
             send batches on each pipeline rank. ``None`` applies no hard limit.
+        fsdp_policy: Must be ``FSDPPolicy()``, the default. This schedule
+            splits the backward into input and weight passes, so other
+            policies raise ``ValueError``.
     """
 
     def __init__(
@@ -4553,6 +4663,7 @@ class ScheduleZBVZeroBubble(_PipelineScheduleRuntime):
         *,
         defer_reduce_grad_wait: bool = False,
         max_outstanding_sends: int | None = None,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # TODO: we don't support input/weight backward split with torch.compile
         _check_torch_compile_compatibility(stages, self.__class__.__name__)
@@ -4571,6 +4682,7 @@ class ScheduleZBVZeroBubble(_PipelineScheduleRuntime):
             unshard_lookahead=unshard_lookahead,
             defer_reduce_grad_wait=defer_reduce_grad_wait,
             max_outstanding_sends=max_outstanding_sends,
+            fsdp_policy=fsdp_policy,
         )
         self.stage_index_to_group_rank = generate_stage_to_rank_mapping(
             self.pp_group_size, self._num_stages, style="v"
@@ -4745,6 +4857,9 @@ class ScheduleDualPipeV(_PipelineScheduleRuntime):
             reduction may be pending per pipeline rank.
         max_outstanding_sends: Maximum number of pending forward and backward
             send batches on each pipeline rank. ``None`` applies no hard limit.
+        fsdp_policy: Must be ``FSDPPolicy()``, the default. This schedule
+            splits the backward into input and weight passes, so other
+            policies raise ``ValueError``.
     """
 
     def __init__(
@@ -4763,6 +4878,7 @@ class ScheduleDualPipeV(_PipelineScheduleRuntime):
         *,
         defer_reduce_grad_wait: bool = False,
         max_outstanding_sends: int | None = None,
+        fsdp_policy: FSDPPolicy | None = None,
     ):
         # TODO: we don't support input/weight backward split with torch.compile
         _check_torch_compile_compatibility(stages, self.__class__.__name__)
@@ -4781,6 +4897,7 @@ class ScheduleDualPipeV(_PipelineScheduleRuntime):
             unshard_lookahead=unshard_lookahead,
             defer_reduce_grad_wait=defer_reduce_grad_wait,
             max_outstanding_sends=max_outstanding_sends,
+            fsdp_policy=fsdp_policy,
         )
         self.stage_index_to_group_rank = generate_stage_to_rank_mapping(
             self.pp_group_size, self._num_stages, style="v"
