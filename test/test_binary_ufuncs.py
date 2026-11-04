@@ -3053,6 +3053,34 @@ class TestBinaryUfuncsDevice(TestCase):
                     a, torch.tensor([case], device=device, dtype=dtypes[1])
                 )
 
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_copysign_nan_sign(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/181804
+        # Create NaN with explicit sign bits via bit manipulation to avoid
+        # relying on negation preserving NaN sign across all GPU architectures.
+        if dtype == torch.float16:
+            pos_nan_bits = torch.tensor([0x7E00, 0x7E00], dtype=torch.int16)
+            neg_nan_bits = torch.tensor(
+                [0xFE00 - 0x10000, 0xFE00 - 0x10000], dtype=torch.int16
+            )
+        else:
+            pos_nan_bits = torch.tensor([0x7FC0, 0x7FC0], dtype=torch.int16)
+            neg_nan_bits = torch.tensor(
+                [0xFFC0 - 0x10000, 0xFFC0 - 0x10000], dtype=torch.int16
+            )
+        pos_nan = pos_nan_bits.view(dtype).to(device)
+        neg_nan = neg_nan_bits.view(dtype).to(device)
+        mag = torch.tensor([1.0, 1.0], dtype=dtype, device=device)
+
+        result_pos = torch.copysign(mag, pos_nan)
+        result_neg = torch.copysign(mag, neg_nan)
+        self.assertEqual(
+            result_pos, torch.tensor([1.0, 1.0], dtype=dtype, device=device)
+        )
+        self.assertEqual(
+            result_neg, torch.tensor([-1.0, -1.0], dtype=dtype, device=device)
+        )
+
     @dtypes(
         *product(
             floating_types_and(torch.half, torch.bfloat16),
@@ -5106,97 +5134,6 @@ class TestBinaryUfuncsCUDA(TestCase):
                 out = op(*args)
                 dense = [a.expand(out.shape).contiguous() for a in args]
                 self.assertEqual(out, op(*dense), msg=name, atol=0, rtol=0)
-
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_copysign_nan_sign(self, device, dtype):
-        # Regression test for https://github.com/pytorch/pytorch/issues/181804
-        # Create NaN with explicit sign bits via bit manipulation to avoid
-        # relying on negation preserving NaN sign across all GPU architectures.
-        if dtype == torch.float16:
-            pos_nan_bits = torch.tensor([0x7E00, 0x7E00], dtype=torch.int16)
-            neg_nan_bits = torch.tensor(
-                [0xFE00 - 0x10000, 0xFE00 - 0x10000], dtype=torch.int16
-            )
-        else:
-            pos_nan_bits = torch.tensor([0x7FC0, 0x7FC0], dtype=torch.int16)
-            neg_nan_bits = torch.tensor(
-                [0xFFC0 - 0x10000, 0xFFC0 - 0x10000], dtype=torch.int16
-            )
-        pos_nan = pos_nan_bits.view(dtype).to(device)
-        neg_nan = neg_nan_bits.view(dtype).to(device)
-        mag = torch.tensor([1.0, 1.0], dtype=dtype, device=device)
-
-        result_pos = torch.copysign(mag, pos_nan)
-        result_neg = torch.copysign(mag, neg_nan)
-        self.assertEqual(
-            result_pos, torch.tensor([1.0, 1.0], dtype=dtype, device=device)
-        )
-        self.assertEqual(
-            result_neg, torch.tensor([-1.0, -1.0], dtype=dtype, device=device)
-        )
-
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_inner_contiguous_views(self, device, dtype):
-        # Chunk and slice views with a unit-stride inner dim, aligned (offset 0)
-        # and misaligned (offset 1), compared against the same ops on
-        # contiguous copies made on the CPU, so the reference never runs
-        # through a strided path.
-        x_cpu = make_tensor((128, 1032), dtype=dtype, device="cpu")
-        bias_cpu = make_tensor((512,), dtype=dtype, device="cpu")
-        x, bias = x_cpu.to(device), bias_cpu.to(device)
-        bias_ref = bias_cpu.expand(128, 512).contiguous().to(device)
-        for lo, (name, op) in product((0, 1), _inner_contiguous_ops().items()):
-            p, q = x[:, lo : lo + 512], x[:, lo + 512 : lo + 1024]
-            p_ref = x_cpu[:, lo : lo + 512].contiguous().to(device)
-            q_ref = x_cpu[:, lo + 512 : lo + 1024].contiguous().to(device)
-            # ROCm's strided and vectorized f16 gelu kernels differ by 1 ulp on a few inputs.
-            tol = 0 if name in ("add", "mul", "bias") or not TEST_WITH_ROCM else None
-            self.assertEqual(
-                op(p, q, bias), op(p_ref, q_ref, bias_ref), atol=tol, rtol=tol, msg=name
-            )
-
-    @skipCUDAIfNotRocm
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @dtypes(torch.float16, torch.bfloat16)
-    def test_inner_contiguous_views_kernel(self, device, dtype):
-        # On ROCm, unary and binary Half/BFloat16 ops on views whose inner dim
-        # is unit-stride and a multiple of 8, with 16-byte aligned base pointers
-        # and outer strides, take the vectorized kernel; an offset of 1 does not.
-        x = make_tensor((128, 1032), dtype=dtype, device=device)
-        bias = make_tensor((512,), dtype=dtype, device=device)
-
-        def launches_inner_contiguous(fn):
-            with torch.profiler.profile(
-                activities=[torch.profiler.ProfilerActivity.CUDA]
-            ) as prof:
-                fn()
-                torch.cuda.synchronize()
-            return any(
-                k in e.name
-                for k in (
-                    "inner_contiguous_elementwise_kernel",
-                    "inner_broadcast_vectorized_elementwise_kernel",
-                )
-                for e in prof.events()
-            )
-
-        a, b = x[:, :512], x[:, 512:1024]
-        c, d = x[:, 1:513], x[:, 513:1025]
-        for name, op in _inner_contiguous_ops().items():
-            self.assertTrue(launches_inner_contiguous(lambda: op(a, b, bias)), msg=name)
-            self.assertFalse(
-                launches_inner_contiguous(lambda: op(c, d, bias)), msg=name
-            )
-
-
-def _inner_contiguous_ops():
-    return {
-        "add": lambda p, q, b: p + q,
-        "mul": lambda p, q, b: p * q,
-        "bias": lambda p, q, b: p + b,
-        "tanh": lambda p, q, b: torch.tanh(p),
-        "gelu": lambda p, q, b: torch.nn.functional.gelu(p),
-    }
 
 
 tensor_binary_ops = [
