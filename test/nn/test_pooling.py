@@ -1019,7 +1019,7 @@ class TestPoolingNNDevice(NNTestCase):
                 kernel_size=-1,
             )(samples)
 
-    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @expectedFailureMPS  # MPS reports this int32 overflow with a different message.
     @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
     def test_MaxPool2d_dilation_overflow(self, device):
         samples = torch.randn(1, 3, 10, 10, device=device)
@@ -1555,6 +1555,7 @@ torch.{device_type}.synchronize()
 
     @dtypes(torch.float, torch.double)
     @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float, torch.double)
+    @dtypesIfXPU(torch.half, torch.bfloat16, torch.float, torch.double)
     @parametrize_test(
         "channels_last",
         [
@@ -2759,8 +2760,8 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
 
-class TestPoolingNNCudaOnly(NNTestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestPoolingNNAcceleratorOnly(NNTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @largeTensorTest("18GB", device="cuda")
     def test_avg_pool2d_backward_nonoverlapping_large(self, device):
@@ -2972,7 +2973,9 @@ instantiate_device_type_tests(
     TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
-instantiate_device_type_tests(TestPoolingNNCudaOnly, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestPoolingNNAcceleratorOnly, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+)
 instantiate_device_type_tests(
     TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
 )
