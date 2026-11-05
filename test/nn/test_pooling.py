@@ -994,7 +994,7 @@ class TestPoolingNNDevice(NNTestCase):
             )(samples)
 
     @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
-    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_MaxPool3d_errors(self, device):
         samples = torch.randn(1, 3, 10, 10, 10, device=device)
         with self.assertRaisesRegex(
@@ -1046,7 +1046,7 @@ class TestPoolingNNDevice(NNTestCase):
             )(samples)
 
     @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
-    @skipXPUIf(True, "pooling int overflow check is CPU/CUDA only")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_pooling_backward_overflow(self, device):
         input2d = torch.randn(1, 1, 4, 4, device=device)
         grad2d = torch.randn(1, 1, 2, 2, device=device)
@@ -2759,11 +2759,8 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad[0, 0, -1, -1].item(), 1)
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
-
-class TestPoolingNNAcceleratorOnly(NNTestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @largeTensorTest("18GB", device="cuda")
+    @onlyAccelerator
+    @largeTensorTest("18GB")
     def test_avg_pool2d_backward_nonoverlapping_large(self, device):
         # Exercise the 64-bit index path (numel > INT_MAX) of the
         # non-overlapping backward fast path. grad_output all-ones makes the
@@ -2789,6 +2786,7 @@ class TestPoolingNNAcceleratorOnly(NNTestCase):
         self.assertEqual(grad_input[..., ph * k :, :].count_nonzero().item(), 0)
         self.assertEqual(grad_input[..., :, pw * k :].count_nonzero().item(), 0)
 
+    @onlyAccelerator
     @parametrize_test("channels_last", [False, True])
     @parametrize_test(
         "shape,pool_kwargs",
@@ -2973,9 +2971,6 @@ instantiate_device_type_tests(
     TestPoolingNNDevice, globals(), allow_mps=True, allow_xpu=True
 )
 instantiate_parametrized_tests(TestPoolingNN)
-instantiate_device_type_tests(
-    TestPoolingNNAcceleratorOnly, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
 instantiate_device_type_tests(
     TestPoolingNNMpsOnly, globals(), only_for="mps", allow_mps=True
 )
