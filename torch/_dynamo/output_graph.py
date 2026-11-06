@@ -954,6 +954,9 @@ class OutputGraph(OutputGraphCommon):
         # stream that already has an input mutation (the epilogue copy_()
         # wouldn't be captured).  We key by id() of the underlying
         # torch.Stream so we can peek lazy variables without realizing them.
+        # Mutations seen before the current stream is queried are keyed by
+        # id() of the SymbolicStreamState until rekey_input_mutation_stream
+        # moves them to the real stream.
         self._input_mutation_streams: dict[int, traceback.StackSummary] = {}
         self._last_checked_input_versions: dict[int, int] | None = None
         # Record-after-input-mutation violations for events constructed
@@ -1474,6 +1477,10 @@ class OutputGraph(OutputGraphCommon):
                     )
                 self._last_checked_input_versions[input_idx] = cur_version
             input_idx += 1
+
+    def rekey_input_mutation_stream(self, old_index: int, new_index: int) -> None:
+        if (stack := self._input_mutation_streams.pop(old_index, None)) is not None:
+            self._input_mutation_streams.setdefault(new_index, stack)
 
     _EVENT_INPUT_MUTATION_FIX = (
         "To fix this, either:\n"
