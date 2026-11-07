@@ -38,6 +38,7 @@ class SharedList(Sequence, Generic[T]):
     """
 
     def __init__(self, data: Sequence | Iterator) -> None:
+        self._views: tuple[Any, Any] | None = None
         if isinstance(data, SharedList):
             self._index = data._index.clone()
             self._storage = data._storage.clone()
@@ -52,10 +53,35 @@ class SharedList(Sequence, Generic[T]):
             raw[offsets[i] : offsets[i + 1]] = s
         self._index = torch.tensor(offsets, dtype=torch.int64)
         if offsets[-1] > 0:
-            self._storage = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+            self._storage = torch.frombuffer(raw, dtype=torch.uint8)
         else:
             self._storage = torch.empty(0, dtype=torch.uint8)
         self._length = len(serialized)
+
+    def _get_views(self) -> tuple[Any, Any]:
+        if self._views is None:
+            if self._length == 0 or self._storage.numel() == 0:
+                self._views = (None, None)
+            else:
+                try:
+                    self._views = (
+                        self._index.numpy(),
+                        memoryview(self._storage.numpy()),
+                    )
+                except (RuntimeError, AttributeError):
+                    self._views = (None, None)
+        return self._views
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "_index": self._index,
+            "_storage": self._storage,
+            "_length": self._length,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._views = None
 
     def __len__(self) -> int:
         return self._length
@@ -69,6 +95,11 @@ class SharedList(Sequence, Generic[T]):
             raise IndexError(
                 f"index {idx} is out of bounds for SharedList of len {self._length}"
             )
+        idx_arr, storage_arr = self._get_views()
+        if idx_arr is not None and storage_arr is not None:
+            start = idx_arr[idx]
+            end = idx_arr[idx + 1]
+            return pickle.loads(storage_arr[start:end])
         start = int(self._index[idx].item())
         end = int(self._index[idx + 1].item())
         return pickle.loads(_tensor_to_bytes(self._storage[start:end]))
@@ -104,6 +135,7 @@ class SharedList(Sequence, Generic[T]):
         result._index = self._index.clone()
         result._storage = self._storage.clone()
         result._length = self._length
+        result._views = None
         return result
 
     def __eq__(self, other: object) -> bool:
@@ -158,16 +190,23 @@ def to_shared_dataset(dataset, threshold_bytes: int = _ONE_MB):
         if isinstance(value, SharedList):
             continue
         if isinstance(value, list):
+            if not value:
+                continue
             try:
-                raw = pickle.dumps(value)
+                if len(value) >= 100:
+                    sample = pickle.dumps(value[:100])
+                    estimated_size = int((len(sample) / 100) * len(value))
+                else:
+                    sample = pickle.dumps(value)
+                    estimated_size = len(sample)
             except Exception:
                 continue
-            if len(raw) >= threshold_bytes:
+            if estimated_size >= threshold_bytes:
                 dataset.__dict__[attr] = SharedList(value)
                 logger.info(
-                    "to_shared_dataset: converted %s (list, %d bytes -> SharedList)",
+                    "to_shared_dataset: converted %s (list, ~%d bytes -> SharedList)",
                     attr,
-                    len(raw),
+                    estimated_size,
                 )
     return dataset
 
@@ -187,6 +226,7 @@ class SharedTensor:
     """
 
     def __init__(self, tensors: list[torch.Tensor]) -> None:
+        self._index_view: Any = None
         tensors = list(tensors)
         if not tensors:
             self._length = 0
@@ -205,6 +245,26 @@ class SharedTensor:
         self._length = len(tensors)
         self._dtype = dtype
 
+    def _get_index_view(self) -> Any:
+        if self._index_view is None:
+            try:
+                self._index_view = self._index.numpy()
+            except (RuntimeError, AttributeError):
+                self._index_view = None
+        return self._index_view
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            "_index": self._index,
+            "_storage": self._storage,
+            "_length": self._length,
+            "_dtype": self._dtype,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._index_view = None
+
     def __len__(self) -> int:
         return self._length
 
@@ -215,8 +275,13 @@ class SharedTensor:
             raise IndexError(
                 f"index {idx} out of range for SharedTensor of len {self._length}"
             )
-        start = int(self._index[idx].item())
-        end = int(self._index[idx + 1].item())
+        idx_view = self._get_index_view()
+        if idx_view is not None:
+            start = idx_view[idx]
+            end = idx_view[idx + 1]
+        else:
+            start = int(self._index[idx].item())
+            end = int(self._index[idx + 1].item())
         return self._storage[start:end]
 
     def __iter__(self) -> Iterator[torch.Tensor]:
