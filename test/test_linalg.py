@@ -17,6 +17,7 @@ import math
 from math import inf, nan, isnan
 import re
 import random
+import tempfile
 from random import randrange
 from itertools import product
 from functools import reduce, partial
