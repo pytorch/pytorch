@@ -13,7 +13,6 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     skipCUDAIfNotRocm,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
