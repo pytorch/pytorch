@@ -44,7 +44,10 @@ import torch.nn
 import torch.utils._pytree as _pytree
 from torch._C import DispatchKeySet
 from torch._dynamo.variables.constant import ConstantVariable
-from torch._dynamo.variables.streams import StreamVariable
+from torch._dynamo.variables.streams import (
+    interface_stream_context_type,
+    StreamVariable,
+)
 from torch._dynamo.variables.torch_function import TorchFunctionModeVariable
 from torch._guards import Guard, Source, TracingContext
 from torch._logging import warning_once
@@ -1884,7 +1887,18 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         def handle_device_interface_stream(
             self, tx: "InstructionTranslatorBase", stream: "StreamVariable"
         ) -> StreamContextVariable:
-            return StreamContextVariable.create(tx, stream)
+            # The context object's type follows the interface that owns the
+            # ``stream()`` that was called (its StreamContext slot, or the
+            # device module fallback), not the stream's device: e.g.
+            # ``torch.cuda.stream(cpu_stream)`` returns torch.cuda.StreamContext.
+            ctx_type = None
+            for device, device_interface in get_registered_device_interfaces():
+                if device_interface.stream is self.value:
+                    ctx_type = interface_stream_context_type(device_interface, device)
+                    break
+            return StreamContextVariable.create(
+                tx, stream, stream_context_type=ctx_type
+            )
 
         @register(torch.from_numpy)
         def handle_from_numpy(

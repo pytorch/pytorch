@@ -329,7 +329,12 @@ from .sets import (
     OrderedSetVariable,
     SetVariable,
 )
-from .streams import EventVariable, StreamContextVariable, StreamVariable
+from .streams import (
+    EventVariable,
+    stream_context_device_type,
+    StreamContextVariable,
+    StreamVariable,
+)
 from .tensor import (
     NumpyNdarrayVariable,
     supported_const_comparison_op_values,
@@ -1738,12 +1743,14 @@ class VariableBuilder:
                 )
             self.install_guards(GuardBuilder.TYPE_MATCH)
             return TorchHigherOrderOperatorVariable.make(value, source=self.source)
-        elif isinstance(value, torch.cuda.StreamContext):
+        elif stream_context_device_type(value) is not None:
             self.install_guards(GuardBuilder.ID_MATCH)
             stream_source = AttrSource(self.source, "stream")
             stream_var = VariableBuilder(self.tx, stream_source)(value.stream)
             # type: ignore[arg-type]
-            return StreamContextVariable.create(self.tx, stream_var)
+            return StreamContextVariable.create(
+                self.tx, stream_var, stream_context_type=type(value)
+            )
         elif isinstance(value, torch.Stream):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             if self.source == self.tx.symbolic_stream_state.current_stream_source:
