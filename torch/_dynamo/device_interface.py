@@ -120,6 +120,15 @@ class DeviceInterface:
                 "Stream should be inherited from torch.Stream, otherwise, it couldn't be captured by dynamo."
             )
 
+    # Raw handle attribute on this device's Stream objects (e.g. "cuda_stream").
+    # Read only by the generic registry fallback in
+    # torch/_dynamo/variables/streams.py, when deriving a StreamVariable
+    # subclass for an out-of-tree interface. The in-tree CUDA/XPU variables are
+    # selected by the static map there and keep their own hardcoded attrs, so
+    # those interfaces leave this unset. None means the device exposes no such
+    # attribute and the derived accessor falls back to native_handle.
+    stream_handle_attr: str | None = None
+
     class Worker:
         """
         Worker API to query device properties that will work in multi processing
@@ -251,7 +260,9 @@ class DeviceInterface:
         so stream-capable backends must override it. The override must be a
         real, instantiable torch.Stream subclass: a placeholder that raises on
         construction is still reported as stream-capable here and fails later,
-        at guard time.
+        at guard time. It must also accept being rebuilt from the keyword
+        arguments ``stream_id=``, ``device_index=`` and ``device_type=``:
+        Dynamo reconstructs streams that way when comparing two streams.
         """
         return cls.Stream is not DeviceInterface.Stream
 
@@ -423,6 +434,8 @@ class CudaInterface(DeviceInterface):
     # make sure Event and Stream are implemented and inherited from the torch.Event and torch.Stream
     Event = torch.cuda.Event  # type: ignore[assignment]
     Stream = torch.cuda.Stream  # type: ignore[assignment]
+    # stream_handle_attr is intentionally unset: CUDA is served by the static
+    # map in torch/_dynamo/variables/streams.py, never by the registry fallback.
 
     @staticmethod
     def supports_pad_mm(device: torch.types.Device = None) -> bool:
@@ -698,6 +711,8 @@ class XpuInterface(DeviceInterface):
     device = torch.xpu.device  # type: ignore[assignment]
     Event = torch.xpu.Event  # type: ignore[assignment]
     Stream = torch.xpu.Stream  # type: ignore[assignment]
+    # stream_handle_attr is intentionally unset: XPU is served by the static
+    # map in torch/_dynamo/variables/streams.py, never by the registry fallback.
 
     @staticmethod
     def supports_pad_mm(device: torch.types.Device = None) -> bool:
@@ -971,15 +986,23 @@ def register_interface_for_device(
     itself). Out-of-tree backends register at package import, either
     autoloaded during ``import torch`` (TORCH_DEVICE_BACKEND_AUTOLOAD) or via
     an explicit ``import torch_npu``-style import, both of which precede any
-    import of inductor. Registering later is not supported and will not be
-    reflected in the snapshot.
+    import of inductor. The inductor snapshot is not refreshed afterwards, so
+    registering later is not supported. Dynamo's derived caches (in-graph
+    classes and the torch-function handler table) are invalidated here, so a
+    late registration is picked up by Dynamo even though it misses the
+    inductor snapshot.
     """
     if isinstance(device, torch.device):
         device = device.type
     device_interfaces[device] = device_interface
+
+    # Both modules are fully initialized by the time registration runs: the
+    # package __init__ imports variables/torch, which imports user_defined.
+    from .variables.torch import TorchInGraphFunctionVariable
     from .variables.user_defined import UserDefinedClassVariable
 
     UserDefinedClassVariable._in_graph_classes.cache_clear()
+    TorchInGraphFunctionVariable._get_handlers.cache_clear()
 
 
 def get_interface_for_device(device: str | torch.device) -> type[DeviceInterface]:
