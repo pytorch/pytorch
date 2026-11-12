@@ -1624,14 +1624,19 @@ py::object dispatchDTensorOp(
   }
 
   const auto& operator_name = op.operator_name();
-  const auto& schema_arguments = op.schema().arguments();
-  const bool is_out_variant_op = std::any_of(
-      schema_arguments.begin(),
-      schema_arguments.end(),
-      [](const c10::Argument& argument) { return argument.is_out(); });
+  const auto& schema = op.schema();
+  const auto& schema_arguments = schema.arguments();
+  // Shift dunders end in '_' but do not write to self.
+  // Keep inplace/out precedence in sync with DTensor's Python OpSchema.
   const bool is_inplace_op = !operator_name.name.empty() &&
-      operator_name.name.back() == '_' && op.schema().is_mutable() &&
-      !is_out_variant_op;
+      operator_name.name.back() == '_' && !schema_arguments.empty() &&
+      !schema_arguments.front().kwarg_only() &&
+      schema.is_mutable({c10::SchemaArgType::input, 0});
+  const bool is_out_variant_op = !is_inplace_op &&
+      std::any_of(
+          schema_arguments.begin(),
+          schema_arguments.end(),
+          [](const c10::Argument& argument) { return argument.is_out(); });
 
   // Fast path for default or view ops.
   const auto output_spec =

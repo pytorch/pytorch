@@ -441,6 +441,7 @@ def expand_to_full_mesh_op_strategy(
     args_strategy = op_schema.args_strategy
     kwargs_strategy = op_schema.kwargs_strategy
     input_args_strategy = args_strategy + kwargs_strategy
+    out_arguments = [arg for arg in op_schema.op._schema.arguments if arg.is_out]
 
     # Propagate use_strided_shard_as_shard_order from inputs so that
     # strategy specs with _StridedShard get the correct flag (and thus
@@ -604,14 +605,11 @@ def expand_to_full_mesh_op_strategy(
                 blocking_inplace_input_placements = self_spec.placements
             continue
 
-        # For out= variant ops, output placement must match each out kwarg's
-        # placement. Kwargs are intentionally not redistributed in dispatch.
-        if op_schema.is_out_variant_op():
-            out_arg_idx = 0
+        # Kwargs are not redistributed in dispatch. Keep the existing output
+        # placement check for writable kwargs even when the op returns self.
+        if out_arguments:
             mismatched_out_arg = False
-            for argument in op_schema.op._schema.arguments:
-                if not argument.is_out:
-                    continue
+            for out_arg_idx, argument in enumerate(out_arguments):
                 out_arg = op_schema.kwargs_schema.get(argument.name)
                 if isinstance(out_arg, OpStrategy):
                     output_spec = spec_list[out_arg_idx]
@@ -622,7 +620,6 @@ def expand_to_full_mesh_op_strategy(
                     ):
                         mismatched_out_arg = True
                         break
-                out_arg_idx += 1
             if mismatched_out_arg:
                 continue
 
