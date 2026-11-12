@@ -49,6 +49,7 @@ from torch._inductor.runtime.hints import AutotuneHint, DeviceProperties
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     get_importable_constexpr_types,
+    IndentedBuffer,
     is_triton_fp8_dtype_supported,
     run_and_get_code,
     run_and_get_kernels,
@@ -270,6 +271,140 @@ class TestCodegenTriton(InductorTestCase):
     def tearDown(self):
         self._stack.close()
         super().tearDown()
+
+    @parametrize("field", ("constant_offset", "shape", "strides", "block_shape"))
+    def test_lifted_tensor_descriptor_cache(self, field):
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cpu")))
+        kernel = TritonKernel(
+            {"x": sympy.Integer(512), "r0_": sympy.Integer(1)},
+            features=SIMDKernelFeatures([], sympy.Integer(512), sympy.Integer(1)),
+            override_persistent_reduction=False,
+            override_cooperative_reduction=False,
+        )
+        params = BlockParameters(
+            shape=[sympy.Integer(512), sympy.Integer(256)],
+            strides=[sympy.Integer(512), sympy.Integer(1)],
+            block_shape=[sympy.Integer(64), sympy.Integer(64)],
+            offsets=[sympy.Integer(0), sympy.Integer(0)],
+        )
+        original = TensorDescriptorOptions(
+            params=params,
+            constant_offset=sympy.Integer(0),
+            order=[1, 0],
+            mask_vars=OrderedSet(),
+            broadcast_shape=params.block_shape,
+            broadcasting_dims=[False, False],
+            final_shape=params.block_shape,
+            stride_sorter=BlockParameters.IdentityStrideSorter([512, 1], [0, 1]),
+            _boundary_check=[],
+            can_lift=True,
+        )
+        if field == "constant_offset":
+            changed = dataclasses.replace(original, constant_offset=sympy.Integer(256))
+        else:
+            values = {
+                "shape": [sympy.Integer(256), sympy.Integer(256)],
+                "strides": [sympy.Integer(1024), sympy.Integer(1)],
+                "block_shape": [sympy.Integer(32), sympy.Integer(64)],
+            }
+            changed = dataclasses.replace(
+                original, params=dataclasses.replace(params, **{field: values[field]})
+            )
+
+        with (
+            V.set_kernel_handler(kernel),
+            patch.object(self._graph, "get_dtype", return_value=torch.bfloat16),
+        ):
+            first, _ = kernel.codegen_block_ptr("packed", "in_ptr0", original)
+            second, _ = kernel.codegen_block_ptr("packed", "in_ptr0", changed)
+            self.assertNotEqual(
+                first, second, "Different descriptor constructors must not alias"
+            )
+
+            # Epilogue subgraphs clear ordinary CSE. Lifted descriptors must
+            # remain reusable without being emitted again.
+            kernel.cse.invalidate(OrderedSet())
+            for options, expected in ((original, first), (changed, second)):
+                actual, _ = kernel.codegen_block_ptr("packed", "in_ptr0", options)
+                self.assertEqual(actual, expected)
+
+            # Load coordinates do not change the descriptor constructor.
+            moved = dataclasses.replace(
+                original,
+                params=dataclasses.replace(
+                    params, offsets=[sympy.Integer(64), sympy.Integer(0)]
+                ),
+            )
+            actual, _ = kernel.codegen_block_ptr("packed", "in_ptr0", moved)
+            self.assertEqual(actual, first)
+            self.assertEqual(
+                kernel.prologue.getvalue().count("tl.make_tensor_descriptor("), 2
+            )
+            kernel.codegen_prologue(IndentedBuffer())
+            self.assertFalse(kernel.prologue_cache)
+
+    @parametrize("offset_kind", ("constant", "size", "loop", "precomputed_size"))
+    def test_lifted_tensor_descriptor_loop_indexing(self, offset_kind):
+        self._stack.enter_context(self._graph.set_current_device(torch.device("cpu")))
+        xnumel, rnumel = map(sympy.Integer, (512, 1024))
+        kernel = TritonKernel(
+            {"x": xnumel, "r0_": rnumel},
+            features=SIMDKernelFeatures([], xnumel, rnumel),
+            override_persistent_reduction=False,
+            override_cooperative_reduction=False,
+        )
+        checker = TMACompatibilityChecker(
+            kernel, torch.float32, for_store=False, force=True
+        )
+        with (
+            V.set_kernel_handler(kernel),
+            patch.object(checker, "can_use_tma", return_value=True),
+            patch.object(self._graph, "get_dtype", return_value=torch.float32),
+        ):
+            x_tree, r_tree = kernel.range_trees
+            x_index = x_tree.full_range().symbol()
+            r_index = r_tree.full_range().symbol()
+            if offset_kind == "constant":
+                offset = sympy.Integer(256)
+            elif offset_kind in ("size", "precomputed_size"):
+                offset = 256 * make_symbol(SymT.SIZE, 0, integer=True, positive=True)
+                if offset_kind == "precomputed_size":
+                    offset = self._graph.sizevars.lookup_precomputed_size(offset)
+            else:
+                offset = 256 * r_tree.block_offset()
+
+            options = kernel.indexing(
+                x_index + xnumel * r_index + offset,
+                block_ptr=True,
+                tma_compatibility_checker=checker,
+            )
+            if offset_kind == "loop":
+                self.assertIsInstance(options, IndexingOptions)
+                self.assertIn("r0_offset", options.index_str)
+                self.assertNotIn(
+                    "tl.make_tensor_descriptor", kernel.prologue.getvalue()
+                )
+                self.assertNotIn(offset, self._graph.sizevars.precomputed_replacements)
+                return
+
+            self.assertIsInstance(options, TensorDescriptorOptions)
+            self.assertTrue(options.can_lift)
+            self.assertIn(r_tree.block_offset(), options.offsets)
+            descriptor, _ = kernel.codegen_block_ptr("arg0", "in_ptr0", options)
+            # The reduction loop moves load coordinates, keeping one descriptor.
+            moved = dataclasses.replace(
+                options,
+                params=dataclasses.replace(
+                    options.params,
+                    offsets=[value + 64 for value in options.offsets],
+                ),
+            )
+            kernel.cse.invalidate(OrderedSet())
+            reused, _ = kernel.codegen_block_ptr("arg0", "in_ptr0", moved)
+            self.assertEqual(reused, descriptor)
+            prologue = kernel.prologue.getvalue()
+            self.assertNotIn("r0_offset", prologue)
+            self.assertEqual(prologue.count("tl.make_tensor_descriptor("), 1)
 
     def test_tma_store_can_use_descriptor_local_int32_indexing(self):
         layout = SimpleNamespace(offset=0, stride=[512, 1])

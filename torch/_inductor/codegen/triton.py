@@ -3964,7 +3964,7 @@ class TMACompatibilityChecker:
                 return True
         return False
 
-    def can_lift(self) -> bool:
+    def can_lift(self, constant_offset: sympy.Expr) -> bool:
         """
         Can you lift the make_tensor_descriptor
         call to the top of the kernel? This requires
@@ -3972,9 +3972,14 @@ class TMACompatibilityChecker:
         and block_shape information is handled in arguments
         or top level definitions.
 
-        Right now we assume this is always possible if you force TMA.
+        Forced template accesses provide invariant shape, stride, and block_shape.
+        The base offset must also be invariant, including any precomputed sizes.
         """
-        return self.force
+        offset = V.graph.sizevars.remove_precomputed_replacements(constant_offset)
+        return self.force and all(
+            symbol_is_type(symbol, (SymT.SIZE, SymT.UNBACKED_INT))
+            for symbol in offset.free_symbols
+        )
 
 
 # Reductions that may share a scalar kernel with an online softmax. Alone they
@@ -4043,7 +4048,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.override_host_side_tma = override_host_side_tma
         super().__init__(tiling, **kwargs)
         self.cse = TritonCSE(self.newvar_prefix, self.suffix)
-        # Cache of values that can be reused for the prologue.
+        # Cache prologue values across epilogue subgraphs. Descriptor keys must
+        # include the full constructor expression; template block-size constants
+        # are keyed by their variable names.
         self.prologue_cache: dict[str, str] = {}
         self.prologue: IndentedBuffer = IndentedBuffer()
         self.post_loop_combine: IndentedBuffer = IndentedBuffer()
@@ -5054,7 +5061,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     tma_compatibility_checker = cast(
                         TMACompatibilityChecker, tma_compatibility_checker
                     )
-                    can_lift = tma_compatibility_checker.can_lift()
+                    can_lift = tma_compatibility_checker.can_lift(base_offset)
+                    if tma_compatibility_checker.force and not can_lift:
+                        # Do not precompute a loop-dependent base offset on the host.
+                        return None
 
                     if (
                         self.transpose_discontiguous_tensor_descriptors_override
@@ -5357,12 +5367,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self.range_trees[-1].is_loop
             and indexing.has_rindex()
         ) or indexing.can_lift:
-            if indexing.can_lift and var in self.prologue_cache:
-                # Check for epilogue subtiling to reuse the same
-                # tensor descriptor.
-                block_descriptor = self.prologue_cache[var]
+            block_ptr_line = indexing.format(var, roffset=False)
+            if indexing.can_lift and block_ptr_line in self.prologue_cache:
+                # Reuse lifted descriptors across epilogue subtiles only when
+                # the full constructor matches, including the base offset.
+                block_descriptor = self.prologue_cache[block_ptr_line]
             else:
-                block_ptr_line = indexing.format(var, roffset=False)
                 # Key by `name` too: the definition below is deferred on it, and
                 # in-place aliases share `var`.
                 cache_key = f"{name}:{block_ptr_line}"
@@ -5386,7 +5396,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if indexing.can_lift:
                     self.prologue.writeline(line_body)
                     # Cache the descriptor for epilogue subtiling
-                    self.prologue_cache[var] = block_descriptor
+                    self.prologue_cache[block_ptr_line] = block_descriptor
                 else:
                     self.body.writeline(line_body)
 
