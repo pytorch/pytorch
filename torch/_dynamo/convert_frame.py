@@ -350,8 +350,15 @@ def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
             maybe_disable_inference_mode_for_fake_prop(),
         ):
             prior_inference_mode = torch.is_inference_mode_enabled()
-            prior_deterministic = torch.are_deterministic_algorithms_enabled()
-            prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+            # Save the process default and this thread's override separately:
+            # restoring the resolved value through the global setter would
+            # leak a torch.deterministic_policy scope into the process default.
+            prior_deterministic, prior_warn_only = (
+                torch._C._get_deterministic_algorithms_default()
+            )
+            prior_deterministic_override = (
+                torch._C._get_deterministic_algorithms_override()
+            )
             import torch._inductor.config as inductor_config
 
             prior_inductor_deterministic = inductor_config.deterministic
@@ -385,10 +392,9 @@ def preserve_global_state(fn: Callable[_P, _T]) -> Callable[_P, _T]:
                 torch._C._set_deterministic_algorithms(
                     prior_deterministic, warn_only=prior_warn_only
                 )
-                # Not torch.use_deterministic_algorithms(prior_deterministic): it
-                # would also set Inductor's flag to prior_deterministic, turning
-                # off deterministic mode set through Inductor alone. Restore the
-                # flag to its own prior value instead.
+                torch._C._set_deterministic_algorithms_override(
+                    prior_deterministic_override
+                )
                 if inductor_config.deterministic != prior_inductor_deterministic:
                     inductor_config.deterministic = prior_inductor_deterministic
                 torch.random.set_rng_state(torch_rng_state)

@@ -14310,10 +14310,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
 
     def _restore_deterministic_state(self):
-        # torch.use_deterministic_algorithms would also overwrite Inductor's
-        # flag, so restore the two separately.
-        prior = torch.are_deterministic_algorithms_enabled()
-        prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        prior, prior_warn_only = torch._C._get_deterministic_algorithms_default()
         prior_inductor = torch._inductor.config.deterministic
 
         def restore():
@@ -14353,14 +14350,13 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertGreaterEqual(len(seen), 2)  # forward and backward
         self.assertTrue(all(seen), seen)
 
-    def test_set_deterministic_debug_mode_sets_inductor_flag(self):
-        # An alternative interface to torch.use_deterministic_algorithms, which
-        # also sets Inductor's flag.
+    def test_set_deterministic_debug_mode_controls_inductor_mode(self):
         self._restore_deterministic_state()
-        torch.set_deterministic_debug_mode("warn")
-        self.assertTrue(torch._inductor.config.deterministic)
-        torch.set_deterministic_debug_mode("default")
-        self.assertFalse(torch._inductor.config.deterministic)
+        with torch._inductor.config.patch(deterministic=False):
+            torch.set_deterministic_debug_mode("warn")
+            self.assertTrue(torch._inductor.config.deterministic_mode_enabled())
+            torch.set_deterministic_debug_mode("default")
+            self.assertFalse(torch._inductor.config.deterministic_mode_enabled())
 
     def test_deterministic_algorithms_warn_only_compile_time_value(self):
         prior = torch.are_deterministic_algorithms_enabled()

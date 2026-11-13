@@ -37,10 +37,7 @@ class DeterministicTest(TestCase):
         super().setUp()
         self._exit_stack = contextlib.ExitStack()
         self._exit_stack.enter_context(fresh_cache())
-        # Start each test with deterministic mode off and restore the state
-        # afterwards, so tests that turn it on do not leak into later ones.
-        # The guard's exit sets Inductor's flag to the deterministic-algorithms
-        # state; the config patch, exited after it, then restores the flag.
+        # Start both independent settings disabled and restore them after each test.
         self._exit_stack.enter_context(inductor_config.patch(deterministic=False))
         self._exit_stack.enter_context(DeterministicGuard(False))
 
@@ -53,7 +50,7 @@ class DeterministicTest(TestCase):
         try:
             for new_val in [True, False, True]:
                 torch.use_deterministic_algorithms(new_val, warn_only=True)
-                self.assertEqual(inductor_config.deterministic, new_val)
+                self.assertEqual(inductor_config.deterministic_mode_enabled(), new_val)
         finally:
             torch.use_deterministic_algorithms(old_val, warn_only=True)
 
@@ -71,10 +68,9 @@ class DeterministicTest(TestCase):
         self.assertTrue(inductor_config.deterministic)
 
     def test_compile_does_not_leak_deterministic_mode(self):
-        # Something may turn on deterministic algorithms while compiling a
-        # frame (e.g. numeric_utils); Dynamo undoes it, Inductor's flag too.
         def backend(gm, example_inputs):
             torch.use_deterministic_algorithms(True)
+            inductor_config.deterministic = True
             return gm.forward
 
         torch.compile(lambda x: x + 1, backend=backend)(torch.randn(4))
