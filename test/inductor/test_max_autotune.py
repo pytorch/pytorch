@@ -587,6 +587,113 @@ class TestMaxAutotune(TestCase):
         # Without them, the default pool is untouched and strictly larger.
         self.assertTrue(companion_configs < triton_mm_configs[False])
 
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
+    def test_max_autotune_xpu_addmm_templates(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        # Every other XPU case in this file drives `mm`. addmm resolves its config
+        # heuristic through AddMMConfigMixin, so it needs its own coverage: until it
+        # was offered the XPU templates it autotuned against the generic triton_mm
+        # pool only, which has no 2D block IO.
+        M, N, K = 168, 248, 128
+        a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        bias = torch.randn((M, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        names: list[str] = []
+
+        def record_choices(choices):
+            names.extend(choice.name for choice in choices)
+            return choices
+
+        def addmm(x, y, z):
+            return torch.addmm(z, x, y)
+
+        add_preprocessing_fn(record_choices)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                        "test_configs.autotune_choice_name_regex": template,
+                    }
+                ),
+            ):
+                c_actual, code = run_and_get_code(torch.compile(addmm), a, b, bias)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        # The descriptor template must reach addmm at all.
+        self.assertTrue(names)
+        self.assertTrue(any(f"triton_{template}_" in name for name in names), names)
+        FileCheck().check("triton_tem_fused_addmm").check(
+            "triton.language.make_tensor_descriptor"
+        ).check("tl.load_tensor_descriptor").run(code[0])
+        torch.testing.assert_close(
+            c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
+        )
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("mm_xpu_persistent", "mm_xpu_non_persistent"))
+    def test_max_autotune_xpu_addmm_odd_k_tail(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        # XPU 2D block IO needs an even inner extent, so a descriptor declared over
+        # an odd K cannot keep block loads. The template keeps the descriptor over
+        # K_MAIN = K // 2 * 2 and folds the last column in with one masked pointer
+        # load; drop that and the last column of the product goes missing.
+        #
+        # An odd K only reaches the template once the row pitch is wider than K.
+        # Admission checks each operand's outer extent, and for a contiguous
+        # row-major A that extent is K itself - so an odd K there is either declined
+        # or padded even by pad_mm, and the tail never runs. A is a slice of a wider
+        # buffer, which is what cat plus comprehensive padding produce in a graph.
+        M, N, K, K_STRIDE = 168, 248, 89, 96
+        a = torch.randn((M, K_STRIDE), dtype=torch.bfloat16, device=GPU_TYPE)[:, :K]
+        self.assertEqual(a.stride(), (K_STRIDE, 1))
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        # Make the odd column dominate the result so losing it cannot land inside
+        # the tolerance by accident.
+        b[K - 1].fill_(8.0)
+        bias = torch.randn((M, N), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        def addmm(x, y, z):
+            return torch.addmm(z, x, y)
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(torch.compile(addmm), a, b, bias)
+
+        # `K_MAIN = K` would mean the template gave up on the odd K, and `a_tail`
+        # is the masked load that folds the last column back in.
+        FileCheck().check("triton_tem_fused_addmm").check("K_MAIN = K // 2 * 2").check(
+            "a_tail"
+        ).run(code[0])
+        torch.testing.assert_close(
+            c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
+        )
+
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
 
