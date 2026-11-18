@@ -967,6 +967,12 @@ switches are the exception: if `USE_CUDA`, `USE_ROCM` or `USE_XPU` end up
 contradicting the variant, through an override or because the toolkit was not
 found, the configure fails. For a CPU build, use `PYTORCH_VARIANT=cpu`.
 
+CI and CD use the same presets with two more variables, so a local build can
+take on the settings of a pipeline job, for example
+`PYTORCH_BUILD_PROFILE=cd PYTORCH_TARGET_PLATFORM=linux-x86_64`. See
+[cmake/presets/README.md](cmake/presets/README.md) for these and for how to add
+a variant.
+
 The presets set neither generator, build directory, nor build type. Put
 personal presets in `CMakeUserPresets.json`, which git ignores.
 

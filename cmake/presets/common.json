@@ -1,0 +1,198 @@
+{
+  "version": 7,
+  "configurePresets": [
+    {
+      "name": "ci",
+      "hidden": true,
+      "cacheVariables": {
+        "WERROR": "ON"
+      }
+    },
+    {
+      "name": "cd",
+      "hidden": true,
+      "cacheVariables": {
+        "BUILD_TEST": "OFF"
+      }
+    },
+    {
+      "name": "macos-arm64",
+      "hidden": true,
+      "cacheVariables": {
+        "USE_OPENMP": "ON"
+      }
+    },
+    {
+      "name": "linux-aarch64",
+      "hidden": true,
+      "cacheVariables": {
+        "USE_MKLDNN": "ON",
+        "USE_MKLDNN_ACL": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "hidden": true,
+      "cacheVariables": {
+        "USE_MKLDNN": "OFF"
+      }
+    },
+    {
+      "name": "cd-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ]
+    },
+    {
+      "name": "cd-cpu-linux-aarch64",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "BLAS": "OpenBLAS"
+      }
+    },
+    {
+      "name": "cd-cpu-macos",
+      "hidden": true,
+      "inherits": [
+        "cd",
+        "macos-arm64"
+      ],
+      "cacheVariables": {
+        "USE_DISTRIBUTED": "ON",
+        "USE_MKLDNN": "OFF",
+        "USE_PYTORCH_METAL_EXPORT": "ON",
+        "USE_COREML_DELEGATE": "ON"
+      }
+    },
+    {
+      "name": "cd-cuda-linux",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "USE_STATIC_CUDNN": "OFF",
+        "USE_STATIC_NCCL": "OFF",
+        "USE_CUDA_STATIC_LINK": "OFF",
+        "USE_CUPTI_SO": "ON",
+        "USE_SYSTEM_NCCL": "ON",
+        "USE_CUSPARSELT": "ON",
+        "USE_CUFILE": "ON",
+        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0"
+      }
+    },
+    {
+      "name": "cd-cuda-linux-aarch64",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda-linux"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "8.0;9.0;10.0;11.0;12.0",
+        "USE_MAGMA": "OFF",
+        "BLAS": "NVPL"
+      }
+    },
+    {
+      "name": "cd-cuda-windows",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0"
+      }
+    },
+    {
+      "name": "cd-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "USE_STATIC_CUDNN": "ON",
+        "USE_STATIC_NCCL": "ON",
+        "USE_CUDA_STATIC_LINK": "ON",
+        "BUILD_DEBUG_INFO": "OFF",
+        "FORCE_RPATH": "--force-rpath"
+      }
+    },
+    {
+      "name": "cd-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd"
+      ],
+      "cacheVariables": {
+        "USE_ONEMKL": "ON"
+      }
+    },
+    {
+      "name": "ci-cpu",
+      "hidden": true,
+      "inherits": [
+        "ci"
+      ],
+      "cacheVariables": {
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON"
+      }
+    },
+    {
+      "name": "ci-cpu-macos",
+      "hidden": true,
+      "inherits": [
+        "ci",
+        "macos-arm64"
+      ],
+      "cacheVariables": {
+        "USE_DISTRIBUTED": "ON"
+      }
+    },
+    {
+      "name": "ci-cuda",
+      "hidden": true,
+      "inherits": [
+        "ci"
+      ],
+      "cacheVariables": {
+        "USE_FBGEMM": "OFF"
+      }
+    },
+    {
+      "name": "ci-cuda-windows",
+      "hidden": true,
+      "inherits": [
+        "ci"
+      ],
+      "cacheVariables": {
+        "TORCH_CUDA_ARCH_LIST": "8.6"
+      }
+    },
+    {
+      "name": "ci-rocm",
+      "hidden": true,
+      "inherits": [
+        "ci"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF",
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON"
+      }
+    },
+    {
+      "name": "ci-xpu",
+      "hidden": true,
+      "inherits": [
+        "ci"
+      ],
+      "cacheVariables": {
+        "WERROR": "OFF",
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "ON"
+      }
+    }
+  ]
+}

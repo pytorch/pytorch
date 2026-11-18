@@ -1,0 +1,21 @@
+{
+  "version": 7,
+  "configurePresets": [
+    {
+      "name": "cell-cpu",
+      "hidden": true
+    },
+    {
+      "name": "cell-cuda",
+      "hidden": true
+    },
+    {
+      "name": "cell-rocm",
+      "hidden": true
+    },
+    {
+      "name": "cell-xpu",
+      "hidden": true
+    }
+  ]
+}

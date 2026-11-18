@@ -1,0 +1,39 @@
+{
+  "version": 7,
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cell-cpu",
+      "hidden": true,
+      "inherits": [
+        "ci-cpu-macos"
+      ]
+    },
+    {
+      "name": "cell-cuda",
+      "hidden": true,
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "cell-rocm",
+      "hidden": true,
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "cell-xpu",
+      "hidden": true,
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    }
+  ]
+}
