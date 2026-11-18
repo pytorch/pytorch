@@ -1,6 +1,7 @@
 #include <ATen/core/operator_name.h>
 #include <ATen/cpu/Utils.h>
 #include <ATen/native/CPUBlas.h>
+#include <c10/core/AutogradState.h>
 #include <c10/core/Device.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/Stream.h>
@@ -917,6 +918,14 @@ torch_delete_inference_mode_guard(InferenceModeGuardHandle guard) {
 // This reads a thread-local flag and is not expected to throw.
 AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled() {
   return c10::InferenceMode::is_enabled();
+}
+
+  AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled() {
+  return c10::AutogradState::get_tls_state().get_fw_grad_mode();
+}
+
+AOTI_TORCH_EXPORT void torch_set_fw_grad_mode_enabled(bool enabled) {
+  c10::AutogradState::get_tls_state().set_fw_grad_mode(enabled);
 }
 
 // Python interop conversions. These are the only stable
