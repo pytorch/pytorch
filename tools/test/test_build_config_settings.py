@@ -10,8 +10,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 try:
@@ -125,6 +127,35 @@ class TestVariantToken(unittest.TestCase):
         s = self.resolve(env={ENV_NAME: ""})
         self.assertEqual(s.build_dir, "build")
         self.assertFalse(s.fail)
+
+    def test_variant_selects_its_preset(self) -> None:
+        for v in declared_variants():
+            with self.subTest(variant=v):
+                s = self.resolve(env={ENV_NAME: v})
+                self.assertEqual(s.cmake.args, [f"--preset={v}"])
+                self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], v)
+
+    def test_unset_selects_no_preset(self) -> None:
+        s = self.resolve()
+        self.assertEqual(s.cmake.args, [])
+        self.assertNotIn("PYTORCH_VARIANT", s.cmake.define)
+
+    def test_explicit_cmake_args_replace_the_preset(self) -> None:
+        # CMakeLists.txt turns this into a configure error through PYTORCH_VARIANT.
+        s = self.resolve({SETTING: "cu132", "cmake.args": "-Wdev"})
+        self.assertEqual(s.cmake.args, ["-Wdev"])
+        self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], "cu132")
+
+    def test_defines_add_to_the_variant(self) -> None:
+        s = self.resolve({SETTING: "cu132", "cmake.define.USE_FBGEMM": "ON"})
+        self.assertEqual(s.cmake.args, ["--preset=cu132"])
+        self.assertEqual(s.cmake.define["USE_FBGEMM"], "ON")
+
+    def test_variant_keeps_the_windows_generator(self) -> None:
+        with patch.object(sys, "platform", "win32"):
+            s = self.resolve({SETTING: "cu132"})
+        self.assertEqual(s.cmake.define["CMAKE_GENERATOR"], "Ninja")
+        self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], "cu132")
 
     def test_build_dir_env_still_overrides(self) -> None:
         s = self.resolve(env={ENV_NAME: "cu132", "SKBUILD_BUILD_DIR": "elsewhere"})

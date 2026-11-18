@@ -73,7 +73,8 @@ cmake.define.CMAKE_GENERATOR = "Ninja"
 env.CC = "cl"
 env.CXX = "cl"
 
-# Other than CMAKE_GENERATOR above (win32), cmake.define is intentionally absent
+# Other than CMAKE_GENERATOR above (win32) and PYTORCH_VARIANT below,
+# cmake.define is intentionally absent
 # -- all BUILD_*/USE_* env vars and additional passthrough variables are
 # forwarded by cmake/EnvVarForwarding.cmake so there is a single source of truth.
 
@@ -83,7 +84,13 @@ env.CXX = "cl"
 # checkout never share build/ or build/install/<wheel tag>/. Unset means today's
 # layout. The environment variable wins over -C, like every declared setting.
 # SKBUILD_BUILD_DIR still overrides build-dir; set SKBUILD_EDITABLE_REBUILD_DIR
-# with it. One block per value until scikit-build-core ships declared settings
+# with it. Each value also selects the CMake configure preset of the same name
+# (CMakePresets.json) and tells CMake which one it asked for, so that an explicit
+# cmake.args, which replaces the preset, fails the configure instead of building
+# a different backend into build/<variant>/.
+# inherit keeps the defines of earlier blocks (CMAKE_GENERATOR on Windows): an
+# override that sets one define otherwise replaces the whole cmake.define table.
+# One block per value until scikit-build-core ships declared settings
 # as template keys (scikit-build/scikit-build-core#1607); the test in
 # tools/test/test_build_config_settings.py keeps the blocks and the regex below
 # in step with each other.
@@ -96,51 +103,81 @@ help = "Build variant, keys build/<variant>/: cpu, cu126, cu128, cu132, cu134, c
 if.config-setting."torch.variant" = "cpu"
 build-dir = "build/cpu"
 editable.rebuild-dir = "build/cpu/install/{wheel_tag}"
+cmake.args = ["--preset=cpu"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cpu"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu126"
 build-dir = "build/cu126"
 editable.rebuild-dir = "build/cu126/install/{wheel_tag}"
+cmake.args = ["--preset=cu126"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cu126"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu128"
 build-dir = "build/cu128"
 editable.rebuild-dir = "build/cu128/install/{wheel_tag}"
+cmake.args = ["--preset=cu128"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cu128"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu132"
 build-dir = "build/cu132"
 editable.rebuild-dir = "build/cu132/install/{wheel_tag}"
+cmake.args = ["--preset=cu132"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cu132"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu134"
 build-dir = "build/cu134"
 editable.rebuild-dir = "build/cu134/install/{wheel_tag}"
+cmake.args = ["--preset=cu134"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cu134"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu135"
 build-dir = "build/cu135"
 editable.rebuild-dir = "build/cu135/install/{wheel_tag}"
+cmake.args = ["--preset=cu135"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "cu135"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocm10.1"
 build-dir = "build/rocm10.1"
 editable.rebuild-dir = "build/rocm10.1/install/{wheel_tag}"
+cmake.args = ["--preset=rocm10.1"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "rocm10.1"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocm10.2"
 build-dir = "build/rocm10.2"
 editable.rebuild-dir = "build/rocm10.2/install/{wheel_tag}"
+cmake.args = ["--preset=rocm10.2"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "rocm10.2"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocmpreview"
 build-dir = "build/rocmpreview"
 editable.rebuild-dir = "build/rocmpreview/install/{wheel_tag}"
+cmake.args = ["--preset=rocmpreview"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "rocmpreview"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "xpu"
 build-dir = "build/xpu"
 editable.rebuild-dir = "build/xpu/install/{wheel_tag}"
+cmake.args = ["--preset=xpu"]
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = "xpu"
 
 [[tool.scikit-build.overrides]]
 # Any other value is a typo, not a request to build into build/.

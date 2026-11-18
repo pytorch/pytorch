@@ -63,6 +63,11 @@ def build_libtorch(rerun_cmake: bool, cmake_only: bool) -> None:
         # the headers, libraries, and cmake config at torch/{include,lib,share}.
         install_prefix = REPO_ROOT / "torch"
         install_prefix.mkdir(exist_ok=True)
+        # The variant token names its configure preset, as it does for the
+        # scikit-build-core path via [[tool.scikit-build.overrides]].
+        variant = os.environ.get("PYTORCH_VARIANT")
+        if variant:
+            args += [f"--preset={variant}", f"-DPYTORCH_VARIANT={variant}"]
         args += [
             "-DBUILD_PYTHON=OFF",
             f"-DPython_EXECUTABLE={sys.executable}",
