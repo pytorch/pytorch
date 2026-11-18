@@ -140,7 +140,8 @@
         "USE_FBGEMM": "OFF",
         "USE_DISTRIBUTED": "OFF",
         "BUILD_TEST": "OFF",
-        "PYTORCH_VARIANT_PRESET": "cpu"
+        "PYTORCH_VARIANT_PRESET": "cpu",
+        "BUILD_STATIC_RUNTIME_BENCHMARK": "OFF"
       }
     }
   ]

@@ -70,6 +70,20 @@ group and say why in the commit message.
 The comparison covers the settings that live here. The CI and CD images also
 differ, and some jobs, ASAN for example, add settings of their own.
 
+## Where the pipelines set the inputs
+
+| Pipeline | Script | Derived from |
+|---|---|---|
+| Linux CI | `.ci/pytorch/build-inputs.sh` | `BUILD_ENVIRONMENT` |
+| CD, all platforms | `.ci/pytorch/binary_populate_env.sh` | `DESIRED_CUDA` and the platform of the job |
+
+Both also set `SKBUILD_BUILD_DIR=build`, because packaging, wheel repair and
+the test jobs expect the build tree in `build/`.
+
+Settings that the packaging steps read, such as `USE_CUDA`, library locations
+and `INSTALL_TEST`, are still exported by the CD scripts. Windows and macOS CI
+and the libtorch job do not set the inputs yet.
+
 ## Runtime dependencies
 
 The wheels that CD publishes declare the libraries of their toolkit as
