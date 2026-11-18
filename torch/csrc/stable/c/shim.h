@@ -626,6 +626,12 @@ torch_delete_inference_mode_guard(InferenceModeGuardHandle guard);
 // Calls c10::InferenceMode::is_enabled() to query the current thread's state.
 AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 
+// Gets forward grad mode on the current thread.
+AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled();
+
+// Sets forward grad mode on the current thread.
+AOTI_TORCH_EXPORT void torch_set_fw_grad_mode_enabled(bool enabled);
+
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 #ifdef __cplusplus
