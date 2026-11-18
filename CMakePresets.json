@@ -7,7 +7,8 @@
       "cacheVariables": {
         "USE_CUDA": "ON",
         "USE_ROCM": "OFF",
-        "USE_XPU": "OFF"
+        "USE_XPU": "OFF",
+        "PYTORCH_VARIANT_PRESET": "${presetName}"
       }
     },
     {
@@ -16,7 +17,8 @@
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "ON",
-        "USE_XPU": "OFF"
+        "USE_XPU": "OFF",
+        "PYTORCH_VARIANT_PRESET": "${presetName}"
       }
     },
     {
@@ -26,7 +28,8 @@
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "OFF",
-        "USE_XPU": "OFF"
+        "USE_XPU": "OFF",
+        "PYTORCH_VARIANT_PRESET": "${presetName}"
       }
     },
     {
@@ -87,7 +90,8 @@
         "USE_XPU": "ON",
         "USE_XCCL": "ON",
         "USE_MPI": "OFF",
-        "USE_STATIC_MKL": "ON"
+        "USE_STATIC_MKL": "ON",
+        "PYTORCH_VARIANT_PRESET": "${presetName}"
       }
     }
   ]
