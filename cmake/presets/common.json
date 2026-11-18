@@ -104,7 +104,8 @@
         "cd"
       ],
       "cacheVariables": {
-        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0"
+        "TORCH_CUDA_ARCH_LIST": "7.5;8.0;8.6;9.0;10.0;12.0",
+        "TORCH_BUNDLE_CUDA_DLLS": "OFF"
       }
     },
     {
