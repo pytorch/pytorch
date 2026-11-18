@@ -1,0 +1,36 @@
+{
+  "version": 7,
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cell-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd-cpu"
+      ]
+    },
+    {
+      "name": "cell-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda-linux"
+      ]
+    },
+    {
+      "name": "cell-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd-rocm"
+      ]
+    },
+    {
+      "name": "cell-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd-xpu"
+      ]
+    }
+  ]
+}

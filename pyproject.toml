@@ -78,6 +78,7 @@ env.CXX = "cl"
 # -- all BUILD_*/USE_* env vars and additional passthrough variables are
 # forwarded by cmake/EnvVarForwarding.cmake so there is a single source of truth.
 
+# cmake/presets/README.md describes the variants and how to add one.
 # One build variant token. PYTORCH_VARIANT (or -C torch.variant=...) names the
 # accelerator build in the same spelling CD uses for DESIRED_CUDA, and keys the
 # build tree and the editable install tree on it, so two toolkits built from one
