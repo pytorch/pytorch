@@ -75,105 +75,9 @@ CUDA_AARCH64_ARCHES = [
     "13.5-aarch64",
 ]
 
-# For CUDA, every wheel of a version (Linux x86_64 and aarch64, Windows) declares
-# both the "linux" and the "windows" list; the markers keep each platform to its
-# own packages. uv, Poetry and PDM apply one wheel's dependencies to every wheel
-# of that version, so per-platform lists break their lock files (#207773).
-PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
-    "13.2": {
-        "linux": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusparse,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Linux' | "
-            "nvidia-cublas==13.4.3.11; platform_system == 'Linux' | "
-            "nvidia-cusolver==12.2.0.11; platform_system == 'Linux' | "
-            "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
-            "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
-            "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'"
-        ),
-        "windows": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
-        ),
-    },
-    "13.4": {
-        "linux": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusparse,cufile,nvjitlink,nvtx]==13.4.3; platform_system == 'Linux' | "
-            "nvidia-cublas>=13.7.0.27,<=13.8.1.7; platform_system == 'Linux' | "
-            "nvidia-cusolver==12.3.2.15; platform_system == 'Linux' | "
-            "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
-            "cupti-python==13.4.0; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
-            "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
-            "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'"
-        ),
-        "windows": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.4.3; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
-        ),
-    },
-    "13.5": {
-        "linux": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Linux' | "
-            "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15' | "
-            "cupti-python==13.5.0; platform_system == 'Linux' and python_version < '3.15' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux' | "
-            "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux' | "
-            "nvidia-nvshmem-cu13==3.7.2; platform_system == 'Linux'"
-        ),
-        "windows": (
-            "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-            "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'"
-        ),
-    },
-    # dependency on latest patch version for (major, minor)
-    "10.1": ("rocm[libraries,device-all]==10.1.*"),
-    "10.2": ("rocm[libraries,device-all]==10.2.*"),
-    # binary_populate_env.sh appends ==<pin> at build time, so pin bumps
-    # don't change generated workflows.
-    ROCM_PREVIEW.arch: (
-        "rocm[libraries,"
-        + ",".join(f"device-{gfx}" for gfx in ROCM_PREVIEW_DEVICES.split(";"))
-        + "]"
-    ),
-    # The XPU runtime is on oneAPI 2026.1. The intel-openmp<2026.2.0 caps in
-    # .ci/docker/requirements-ci.txt and .ci/wheel/windows/build_install_deps.py (XPU
-    # builds only) exist because of this pin (#201218); lift them when XPU moves to 2026.2.
-    "xpu": (
-        "intel-cmplr-lib-rt==2026.2.0 | "
-        "intel-cmplr-lib-ur==2026.2.0 | "
-        "intel-cmplr-lic-rt==2026.2.0 | "
-        "intel-sycl-rt==2026.2.0 | "
-        "oneccl-devel==2022.2.1; platform_system == 'Linux' and platform_machine == 'x86_64' | "
-        "oneccl==2022.2.1; platform_system == 'Linux' and platform_machine == 'x86_64' | "
-        "modified-libfabric==2.6.13; platform_system == 'Linux' and platform_machine == 'x86_64' | "
-        # onemkl-license 2026.2.0 ships a win_amd64 wheel only; the Linux mkl
-        # wheel dropped its onemkl-license requirement in 2026.2.
-        "onemkl-license==2026.2.0; platform_system == 'Windows' and platform_machine == 'AMD64' | "
-        "onemkl-sycl-blas==2026.2.0 | "
-        "onemkl-sycl-dft==2026.2.0 | "
-        "onemkl-sycl-lapack==2026.2.0 | "
-        "onemkl-sycl-rng==2026.2.0 | "
-        "onemkl-sycl-sparse==2026.2.0 | "
-        "dpcpp-cpp-rt==2026.2.0 | "
-        "intel-opencl-rt==2026.2.0 | "
-        "mkl==2026.2.0 | "
-        "intel-openmp==2026.2.0 | "
-        "tbb==2023.2.0 | "
-        "tcmlib==1.6.0 | "
-        "umf==1.2.0 | "
-        "intel-pti==1.2.1 | "
-        "pyzes==0.1.3; platform_system == 'Linux' and platform_machine == 'x86_64'"
-    ),
-}
+# The runtime dependencies of the published wheels are not listed here. They are
+# the dependency groups rt-<variant> in pyproject.toml, which
+# tools/metadata/dependencies.py adds to a wheel built with PYTORCH_BUILD_PROFILE=cd.
 
 
 # Used by tools/nightly.py
@@ -227,10 +131,21 @@ NIGHTLY_SOURCE_MATRIX.update(ROCM_NIGHTLY_SOURCE_MATRIX)
 NIGHTLY_SOURCE_MATRIX.update(XPU_NIGHTLY_SOURCE_MATRIX)
 
 
+def runtime_dependency_group(arch_version: str) -> list[str]:
+    """The rt-cu<version> dependency group of pyproject.toml."""
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        import tomli as tomllib  # type: ignore[no-redef]
+
+    with open(REPO_ROOT / "pyproject.toml", "rb") as f:
+        groups = tomllib.load(f)["dependency-groups"]
+    return groups["rt-cu" + arch_version.replace(".", "")]
+
+
 def get_nccl_wheel_version(arch_version: str) -> str:
-    requirements = map(
-        str.strip,
-        re.split("[;|]", PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]),
+    requirements = (
+        r.split(";")[0].strip() for r in runtime_dependency_group(arch_version)
     )
     return next(x for x in requirements if x.startswith("nvidia-nccl")).split("==")[1]
 
@@ -509,21 +424,12 @@ def generate_wheels_matrix(
             ):
                 continue
 
-            # CUDA wheels require PYTORCH_EXTRA_INSTALL_REQUIREMENTS
-            # to install CUDA runtime libraries from PyPI.
-
             if (
                 arch_version in CUDA_ARCHES
                 and os in ("linux", "windows")
                 or arch_version in CUDA_AARCH64_ARCHES
             ):
                 desired_cuda = translate_desired_cuda(gpu_arch_type, gpu_arch_version)
-                cuda_version = (
-                    f"{desired_cuda[2:4]}.{desired_cuda[4:]}"
-                    if os == "linux-aarch64"
-                    else arch_version
-                )
-                cuda_reqs = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[cuda_version]
                 ret.append(
                     {
                         "python_version": python_version,
@@ -537,7 +443,6 @@ def generate_wheels_matrix(
                             arch_version
                         ].split(":")[1],
                         "package_type": package_type,
-                        "pytorch_extra_install_requirements": f"{cuda_reqs['linux']} | {cuda_reqs['windows']}",
                         "build_name": (
                             f"{package_type}-py{python_version}-{gpu_arch_type}"
                             f"{'-' if 'aarch64' in gpu_arch_type else ''}{gpu_arch_version.replace('-aarch64', '')}".replace(
@@ -564,19 +469,6 @@ def generate_wheels_matrix(
                         "package_type": package_type,
                         "build_name": f"{package_type}-py{python_version}-{gpu_arch_type}{gpu_arch_version}".replace(
                             ".", "_"
-                        ),
-                        "pytorch_extra_install_requirements": (
-                            PYTORCH_EXTRA_INSTALL_REQUIREMENTS["xpu"]
-                            if gpu_arch_type == "xpu"
-                            else PYTORCH_EXTRA_INSTALL_REQUIREMENTS.get(
-                                gpu_arch_version, ""
-                            )
-                            if gpu_arch_type == "rocm"
-                            else PYTORCH_EXTRA_INSTALL_REQUIREMENTS[CUDA_STABLE][
-                                "linux"
-                            ]
-                            if gpu_arch_type == "cpu" and os == "macos-arm64"
-                            else ""
                         ),
                     }
                 )

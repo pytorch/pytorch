@@ -161,14 +161,9 @@ class TestRocmPreviewWheels(unittest.TestCase):
             self.assertEqual(config["desired_cuda"], "rocmpreview")
             self.assertEqual(config["upload_subfolder"], "rocm-preview")
             self.assertEqual(config["container_image_tag_prefix"], "rocm-preview")
-            devices = ",".join(
-                f"device-{gfx}" for gfx in matrix.ROCM_PREVIEW_DEVICES.split(";")
-            )
-            # Pinned at build time so pin bumps leave generated YAML alone.
-            self.assertEqual(
-                config["pytorch_extra_install_requirements"],
-                f"rocm[libraries,{devices}]",
-            )
+            # The requirement is derived at build time from the pin file and the
+            # image's PYTORCH_ROCM_ARCH: tools/test/test_runtime_dependencies.py.
+            self.assertNotIn("pytorch_extra_install_requirements", config)
         self.assertEqual(
             [c["python_version"] for c in preview], matrix.ROCM_PREVIEW_PYTHON_VERSIONS
         )
@@ -191,7 +186,7 @@ class TestRocmPreviewWheels(unittest.TestCase):
         )
 
     def populate_env(
-        self, tmp: str, desired_cuda: str, requirement: str
+        self, tmp: str, desired_cuda: str
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         root = Path(tmp) / "pytorch"
         (root / ".git").mkdir(parents=True)
@@ -207,7 +202,6 @@ class TestRocmPreviewWheels(unittest.TestCase):
                 "DESIRED_CUDA": desired_cuda,
                 "GPU_ARCH_TYPE": "rocm",
                 "BINARY_ENV_FILE": str(envfile),
-                "PYTORCH_EXTRA_INSTALL_REQUIREMENTS": requirement,
             },
             capture_output=True,
             text=True,
@@ -215,53 +209,28 @@ class TestRocmPreviewWheels(unittest.TestCase):
         return result, envfile
 
     def test_preview_build_version_records_pin(self) -> None:
-        matrix = load_module(
-            "generate_binary_build_matrix",
-            REPO_ROOT / ".github/scripts/generate_binary_build_matrix.py",
-        )
-        requirements = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS
-        preview_req = requirements["preview"]
-        for desired_cuda, local, requirement, pinned in (
-            (
-                "rocmpreview",
-                f"rocm{PREVIEW_PIN}",
-                preview_req,
-                f"{preview_req}=={PREVIEW_PIN}",
-            ),
-            ("rocm10.1", "rocm10.1", requirements["10.1"], requirements["10.1"]),
+        # The requirement itself is pinned by tools/metadata/dependencies.py from
+        # the variant exported here: tools/test/test_runtime_dependencies.py.
+        for desired_cuda, local in (
+            ("rocmpreview", f"rocm{PREVIEW_PIN}"),
+            ("rocm10.1", "rocm10.1"),
         ):
             with (
                 self.subTest(desired_cuda=desired_cuda),
                 tempfile.TemporaryDirectory() as tmp,
             ):
-                result, envfile = self.populate_env(tmp, desired_cuda, requirement)
+                result, envfile = self.populate_env(tmp, desired_cuda)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                exported = envfile.read_text()
                 (line,) = [
                     env_line
-                    for env_line in envfile.read_text().splitlines()
+                    for env_line in exported.splitlines()
                     if env_line.startswith("export PYTORCH_BUILD_VERSION=")
                 ]
                 self.assertTrue(line.endswith(f'+{local}"'), line)
-                (reqs,) = [
-                    env_line
-                    for env_line in envfile.read_text().splitlines()
-                    if env_line.startswith("export PYTORCH_EXTRA_INSTALL_REQUIREMENTS=")
-                ]
-                self.assertIn(f'="{pinned} | ', reqs)
-
-    def test_preview_build_fails_when_pin_cannot_apply(self) -> None:
-        # A marker or version on the rocm term must not ship an unpinned wheel.
-        for requirement in (
-            "rocm[libraries,device-gfx942]; platform_system == 'Linux'",
-            "rocm[libraries,device-gfx942]==10.2.0a20261014",
-        ):
-            with (
-                self.subTest(requirement=requirement),
-                tempfile.TemporaryDirectory() as tmp,
-            ):
-                result, _ = self.populate_env(tmp, "rocmpreview", requirement)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"could not pin rocm=={PREVIEW_PIN}", result.stderr)
+                self.assertIn(f'export PYTORCH_VARIANT="{desired_cuda}"', exported)
+                self.assertIn("export PYTORCH_BUILD_PROFILE=cd", exported)
+                self.assertIn('export PYTORCH_EXTRA_INSTALL_REQUIREMENTS=""', exported)
 
     def test_workflow_isolates_preview_lane(self) -> None:
         workflow = (

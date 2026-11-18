@@ -386,28 +386,26 @@ def check_cuda_toolkit_version(
 
 
 def get_expected_cudnn_version_linux(cuda_version: str) -> str | None:
-    """Parse expected cuDNN version from generate_binary_build_matrix.py for Linux.
+    """The cuDNN version the Linux wheel of this CUDA version depends on.
 
-    Reads PYTORCH_EXTRA_INSTALL_REQUIREMENTS and extracts the cudnn version
-    for the given CUDA version (e.g. "12.6").
+    Read from the rt-cu<version> dependency group of pyproject.toml for the
+    given CUDA version (e.g. "13.2"), as major.minor.patch.
     """
-    matrix_script = (
-        PYTORCH_ROOT / ".github" / "scripts" / "generate_binary_build_matrix.py"
-    )
-    if not matrix_script.exists():
-        print(f"Warning: {matrix_script} not found, skipping cuDNN version check")
+    pyproject = PYTORCH_ROOT / "pyproject.toml"
+    if not pyproject.exists():
+        print(f"Warning: {pyproject} not found, skipping cuDNN version check")
         return None
 
-    content = matrix_script.read_text()
-    # Match the full cudnn package version like nvidia-cudnn-cu12==9.10.2.21
-    # and extract major.minor.patch (dropping the build number)
-    pattern = (
-        rf'"{re.escape(cuda_version)}":\s*\{{\s*"linux":\s*\(\s*'
-        r"[\s\S]*?nvidia-cudnn-cu\d+==(\d+\.\d+\.\d+)\.\d+"
-    )
-    match = re.search(pattern, content)
-    if match:
-        return match.group(1)
+    import tomllib
+
+    with open(pyproject, "rb") as f:
+        groups = tomllib.load(f).get("dependency-groups", {})
+    for requirement in groups.get("rt-cu" + cuda_version.replace(".", ""), []):
+        match = re.match(
+            r"nvidia-cudnn-cu\d+==(\d+\.\d+\.\d+)\.\d+;.*'Linux'", requirement
+        )
+        if match:
+            return match.group(1)
     return None
 
 
