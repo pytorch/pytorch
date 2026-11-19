@@ -235,6 +235,9 @@ TORCH_META_FUNC(linalg_vector_norm)(const Tensor& self, const Scalar& scalar_ord
   auto options = self.options()
                      .dtype(toRealValueType(opt_dtype.value_or(self.scalar_type())));
 
+  if (const auto& result = maybe_get_output(0); result.defined()) {
+    at::assert_no_overlap(result, self);
+  }
   set_output_raw_strided(0, shape, {}, options);
 }
 

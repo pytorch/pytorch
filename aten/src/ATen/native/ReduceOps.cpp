@@ -386,6 +386,12 @@ TORCH_META_FUNC(aminmax)
             overlap != at::MemOverlapStatus::Full,
         "aminmax(): the `min` and `max` out= tensors must not overlap.");
   }
+  if (min.defined()) {
+    at::assert_no_overlap(min, self);
+  }
+  if (max.defined()) {
+    at::assert_no_overlap(max, self);
+  }
 
   DimVector shape;
   if (dim_opt.has_value()) {
