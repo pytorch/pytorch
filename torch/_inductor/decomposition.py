@@ -990,7 +990,7 @@ def normal(
 @register_decomposition(aten.amax)
 def amax(
     self: torch.Tensor,
-    dim: int | None = None,
+    dim: DimsType | None = None,
     keepdim: bool = False,
 ) -> torch.Tensor:
     if self.dtype == torch.bool:
@@ -1004,7 +1004,7 @@ def amax(
 @register_decomposition(aten.amin)
 def amin(
     self: torch.Tensor,
-    dim: int | None = None,
+    dim: DimsType | None = None,
     keepdim: bool = False,
 ) -> torch.Tensor:
     if self.dtype == torch.bool:
