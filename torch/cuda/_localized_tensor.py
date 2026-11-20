@@ -645,6 +645,7 @@ def localize(
     module: nn.Module,
     *,
     filter_fn: Callable[[nn.Module, str], bool] | None = None,
+    mark_static_halves: bool = True,
 ) -> nn.Module:
     r"""Localize selected layers in ``module``'s tree (recursive, in place).
 
@@ -748,6 +749,14 @@ def localize(
             :meth:`~torch.nn.Module.named_modules` (empty for the root).
             Return ``False`` to skip that layer without skipping its children
             or undoing prior localization. By default all candidates are selected.
+        mark_static_halves: when True (default), each per-domain
+            half of every localized weight/bias is tagged with
+            :func:`torch._dynamo.mark_static_address`.  The halves live
+            in green-context-pinned mempools so their addresses are
+            stable across iterations; marking them static lets
+            cudagraph_trees skip the per-iter ``_foreach_copy_`` it
+            would otherwise emit.  Set to ``False`` to leave the halves
+            unmarked.
 
     Example::
 
@@ -802,6 +811,14 @@ def localize(
         # not about this bookkeeping.
         with torch.inference_mode(False):
             torch.utils.swap_tensors(p, new)
+        # nn.Parameter(_LocalizedTensor) detach()s its input, which rebuilds
+        # the halves as fresh tensors, so a tag set before the wrap would be
+        # lost: mark the final halves.
+        if mark_static_halves:
+            from torch._dynamo.decorators import mark_static_address
+
+            for half in p._halves:  # type: ignore[attr-defined]
+                mark_static_address(half)
 
     # Module types some registered op declared, and the parameters to rewrite
     # on each: the op's localized positions, named.  For F.linear those are
