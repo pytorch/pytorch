@@ -20,7 +20,9 @@ from torch.fx.passes.reinplace import reinplace
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     IS_WINDOWS,
+    parametrize,
     run_tests,
     skipIfTorchDynamo,
     TEST_WITH_TORCHDYNAMO,
@@ -83,6 +85,7 @@ def _functionalize(
 @unittest.skipIf(
     TEST_WITH_TORCHDYNAMO, "https://github.com/pytorch/pytorch/issues/81457"
 )
+@instantiate_parametrized_tests
 class TestFunctionalization(TestCase):
     hw_classification = HardwareClassification.GENERIC
     crossref = False
@@ -492,6 +495,39 @@ def forward(self, arg0_1):
             torch.ones(2, 2)
         )
         self.assertEqual(out, out_functional)
+
+    @parametrize(
+        "fused_op",
+        [torch._fused_adam_, torch._fused_adamw_],
+        name_fn=lambda op: op.__name__,
+    )
+    def test_mutated_empty_tensor_list(self, fused_op):
+        def f(param, grad, exp_avg, exp_avg_sq, step):
+            fused_op(
+                [param],
+                [grad],
+                [exp_avg],
+                [exp_avg_sq],
+                [],
+                [step],
+                lr=1e-3,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=0.01,
+                eps=1e-8,
+                amsgrad=False,
+                maximize=False,
+            )
+            return param + 1
+
+        self.assert_functionalization(
+            f,
+            torch.randn(4),
+            torch.randn(4),
+            torch.zeros(4),
+            torch.zeros(4),
+            torch.ones(()),
+        )
 
     def test_inplace_on_non_view(self):
         def f(x):

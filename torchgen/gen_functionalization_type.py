@@ -661,8 +661,8 @@ def emit_inplace_functionalization_body(
         dispatcher_sig, is_view_op=False
     )
 
-    mutated_names = [
-        a.name
+    mutated_args = [
+        a
         for a in f.func.arguments.flat_all
         if a.type.is_tensor_like() and a.annotation is not None
     ]
@@ -680,8 +680,10 @@ def emit_inplace_functionalization_body(
     check_all_mutated_args_are_functional = " && ".join(
         ["true"]
         + [
-            f"at::functionalization::impl::isFunctionalTensor({a})"
-            for a in mutated_names
+            f"({a.name}.size() == 0 || at::functionalization::impl::isFunctionalTensor({a.name}))"
+            if a.type.is_list_like()
+            else f"at::functionalization::impl::isFunctionalTensor({a.name})"
+            for a in mutated_args
         ]
     )
     check_any_non_mutated_args_are_functional = " || ".join(
