@@ -8,6 +8,9 @@ on:
       - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_huggingface_inference.csv
       - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_timm_inference.csv
       - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_torchbench_inference.csv
+      - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_zen_huggingface_inference.csv
+      - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_zen_timm_inference.csv
+      - benchmarks/dynamo/ci_expected_accuracy/dynamic_cpu_max_autotune_inductor_amp_freezing_zen_torchbench_inference.csv
   workflow_dispatch:
   schedule:
     # Run every day at 7:00 AM UTC
@@ -46,10 +49,15 @@ jobs:
       test-matrix: |
         { include: [
           { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_huggingface", shard: 1, num_shards: 1, runner: "mt-l-x86iamx-32-128" },
+          { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_zen_huggingface", shard: 1, num_shards: 1, runner: "mt-l-x86aavx512-32-160" },
           { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_timm", shard: 1, num_shards: 2, runner: "mt-l-x86iamx-32-128" },
+          { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_zen_timm", shard: 1, num_shards: 2, runner: "mt-l-x86aavx512-32-160" },
           { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_timm", shard: 2, num_shards: 2, runner: "mt-l-x86iamx-32-128" },
+          { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_zen_timm", shard: 2, num_shards: 2, runner: "mt-l-x86aavx512-32-160" },
           { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_torchbench", shard: 1, num_shards: 2, runner: "mt-l-x86iamx-32-128" },
+          { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_zen_torchbench", shard: 1, num_shards: 2, runner: "mt-l-x86aavx512-32-160" },
           { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_torchbench", shard: 2, num_shards: 2, runner: "mt-l-x86iamx-32-128" },
+          { config: "dynamic_cpu_max_autotune_inductor_amp_freezing_zen_torchbench", shard: 2, num_shards: 2, runner: "mt-l-x86aavx512-32-160" },
         ]}
       build-additional-packages: "vision audio torchao"
       python-version: "3.11"

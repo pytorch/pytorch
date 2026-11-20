@@ -87,18 +87,22 @@ jobs:
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
       test-matrix: |
         { include: [
-          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 1, num_shards: 3, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 2, num_shards: 3, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 3, num_shards: 3, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_timm_perf_cpu_x86_zen", shard: 1, num_shards: 5, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_timm_perf_cpu_x86_zen", shard: 2, num_shards: 5, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_timm_perf_cpu_x86_zen", shard: 3, num_shards: 5, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_timm_perf_cpu_x86_zen", shard: 4, num_shards: 5, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_timm_perf_cpu_x86_zen", shard: 5, num_shards: 5, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 1, num_shards: 4, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 2, num_shards: 4, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 3, num_shards: 4, runner: "mt-l-x86aavx512-125-463" },
-          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 4, num_shards: 4, runner: "mt-l-x86aavx512-125-463" },
+          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 1, num_shards: 3, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 2, num_shards: 3, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_huggingface_perf_cpu_x86_zen", shard: 3, num_shards: 3, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_timm_perf_cpu_x86_zen", shard: 1, num_shards: 5, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_timm_perf_cpu_x86_zen", shard: 2, num_shards: 5, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_timm_perf_cpu_x86_zen", shard: 3, num_shards: 5, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_timm_perf_cpu_x86_zen", shard: 4, num_shards: 5, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_timm_perf_cpu_x86_zen", shard: 5, num_shards: 5, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 1, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 2, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 3, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 4, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 5, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 6, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 7, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
+          { config: "inductor_torchbench_perf_cpu_x86_zen", shard: 8, num_shards: 8, runner: "mt-l-x86aavx512-32-160" },
         ]}
       selected-test-configs: ${{ inputs.benchmark_configs }}
       python-version: "3.11"
@@ -128,6 +132,7 @@ jobs:
     name: inductor-test
     uses: ./.github/workflows/_linux-test.yml
     needs: inductor-build
+    if: github.event_name != 'schedule'
     with:
       build-environment: ${{ needs.inductor-build.outputs.build-environment }}
       dashboard-tag: training-${{ inputs.training || 'false' }}-inference-${{ github.event_name != 'workflow_dispatch' || inputs.inference }}-default-${{ github.event_name != 'workflow_dispatch' || inputs.default }}-dynamic-${{ github.event_name != 'workflow_dispatch' || inputs.dynamic }}-cppwrapper-${{ github.event_name != 'workflow_dispatch' || inputs.cppwrapper }}-aotinductor-${{ github.event_name != 'workflow_dispatch' || inputs.aotinductor }}-freezing-${{ github.event_name != 'workflow_dispatch' || inputs.freezing }}
