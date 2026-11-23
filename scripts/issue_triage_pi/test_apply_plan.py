@@ -1,13 +1,16 @@
 """Behavior of the trusted plan-to-effects mapping for pi issue triage."""
 
 import json
+import re
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from apply_plan import (
+    CLOSE_BLOCKERS,
     CLOSING_TEMPLATES,
     LABELING_DECISIONS,
     labels_before_triage,
@@ -15,6 +18,7 @@ from apply_plan import (
     plan_effects,
     publish,
     summary_markdown,
+    triage_labels,
 )
 from labels import (
     DISTRIBUTED_MODULES,
@@ -414,6 +418,177 @@ class LabelsBeforeTriageTest(unittest.TestCase):
             self.event("labeled", "module: dynamo"),
         ]
         self.assertEqual(labels_before_triage(events), {"oncall: pt2"})
+
+
+class NewIssueTest(unittest.TestCase):
+    LABELS = ["oncall: pt2", "module: nn", "high priority"]
+
+    def issue(self, user_type="User", *, labels=LABELS):
+        return {
+            "labels": [{"name": label} for label in labels],
+            "state": "open",
+            "user": {"login": "author", "type": user_type},
+        }
+
+    def test_new_issue_keeps_close_blockers_and_non_pt2_routes(self):
+        self.assertEqual(triage_labels(self.issue(), True), {"high priority"})
+        routed = self.issue(labels=[*self.LABELS, "oncall: distributed"])
+        self.assertEqual(
+            triage_labels(routed, True), {"high priority", "oncall: distributed"}
+        )
+
+    def test_existing_labels_are_visible_for_bot_opened_reopened_and_triaged_issues(
+        self,
+    ):
+        self.assertEqual(triage_labels(self.issue(), False), set(self.LABELS))
+        self.assertEqual(triage_labels(self.issue("Bot"), True), set(self.LABELS))
+        reopened = {**self.issue(), "state_reason": "reopened"}
+        self.assertEqual(triage_labels(reopened, True), set(self.LABELS))
+        triaged = self.issue(labels=[*self.LABELS, "bot-triaged"])
+        self.assertEqual(triage_labels(triaged, True), {*self.LABELS, "bot-triaged"})
+
+    def test_plan_tools_keep_the_same_close_blockers(self):
+        tools = (
+            Path(__file__).resolve().parents[2]
+            / ".github/pi/extensions/github-issue-tools.ts"
+        ).read_text()
+        listed = re.search(
+            r"const CLOSE_BLOCKERS = new Set.*?\(\[(.*?)\]\)", tools, re.DOTALL
+        )
+        self.assertIsNotNone(
+            listed, "CLOSE_BLOCKERS not found in github-issue-tools.ts"
+        )
+        self.assertEqual(set(re.findall(r'"([^"]+)"', listed.group(1))), CLOSE_BLOCKERS)
+
+    def test_template_pt2_label_does_not_skip_triage_of_a_new_issue(self):
+        plan_labels = ["oncall: pt2", "module: inductor"]
+        for flags, added in (
+            ([], "—"),
+            (
+                ["--new-issue"],
+                "`module: inductor`, `triaged`, `bot-triaged`",
+            ),
+        ):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as temp:
+                plan = Path(temp) / "plan.json"
+                plan.write_text(
+                    json.dumps({"decision": "label", "labels": plan_labels})
+                )
+                argv = ["apply_plan", "pytorch/ciforge", "123", str(plan), *flags]
+                with (
+                    patch("sys.argv", argv),
+                    patch("apply_plan.fetch_issue", return_value=(self.issue(), [])),
+                    patch("apply_plan.publish") as publish,
+                ):
+                    self.assertEqual(main(), 0)
+                summary = publish.call_args.args[0]
+                self.assertIn("→ routed (dry run)", summary)
+                self.assertIn(f"**Add labels:** {added}\n", summary)
+
+    def test_issue_open_reruns_do_not_write_even_without_an_oncall_label(self):
+        for labels in (["bot-triaged"], ["bot-triaged", "oncall: pt2", "triaged"]):
+            for proposal in (
+                {"decision": "close_question"},
+                {"decision": "label", "labels": ["oncall: distributed"]},
+            ):
+                with (
+                    self.subTest(labels=labels, proposal=proposal),
+                    tempfile.TemporaryDirectory() as temp,
+                ):
+                    plan = Path(temp) / "plan.json"
+                    plan.write_text(json.dumps(proposal))
+                    argv = [
+                        "apply_plan",
+                        "pytorch/ciforge",
+                        "123",
+                        str(plan),
+                        "--new-issue",
+                        "--apply",
+                    ]
+                    with (
+                        patch("sys.argv", argv),
+                        patch(
+                            "apply_plan.fetch_issue",
+                            return_value=(self.issue(labels=labels), []),
+                        ),
+                        patch("apply_plan.gh_api") as gh_api,
+                        patch("apply_plan.publish") as publish,
+                    ):
+                        self.assertEqual(main(), 0)
+                    gh_api.assert_not_called()
+                    self.assertIn("→ skipped", publish.call_args.args[0])
+
+    def test_issue_open_apply_skips_protected_closures_and_no_longer_newly_open_issues(
+        self,
+    ):
+        cases = [
+            (self.issue(labels=["oncall: pt2", label]), {"decision": "close_question"})
+            for label in CLOSE_BLOCKERS
+        ]
+        labeling = {"decision": "label", "labels": ["module: inductor"]}
+        cases += [
+            ({**self.issue(), "state": "closed"}, labeling),
+            (
+                {**self.issue(labels=[]), "state_reason": "reopened"},
+                {"decision": "close_question"},
+            ),
+        ]
+        for issue, proposal in cases:
+            with (
+                self.subTest(issue=issue, proposal=proposal),
+                tempfile.TemporaryDirectory() as temp,
+            ):
+                plan = Path(temp) / "plan.json"
+                plan.write_text(json.dumps(proposal))
+                argv = [
+                    "apply_plan",
+                    "pytorch/ciforge",
+                    "123",
+                    str(plan),
+                    "--new-issue",
+                    "--apply",
+                ]
+                with (
+                    patch("sys.argv", argv),
+                    patch("apply_plan.fetch_issue", return_value=(issue, [])),
+                    patch("apply_plan.gh_api") as gh_api,
+                    patch("apply_plan.publish") as publish,
+                ):
+                    self.assertEqual(main(), 0)
+                gh_api.assert_not_called()
+                self.assertIn("→ skipped", publish.call_args.args[0])
+
+    def test_replay_and_new_issue_are_mutually_exclusive(self):
+        argv = [
+            "apply_plan",
+            "pytorch/ciforge",
+            "123",
+            "unused.json",
+            "--new-issue",
+            "--replay",
+            "--apply",
+        ]
+        with (
+            patch("sys.argv", argv),
+            redirect_stderr(StringIO()) as stderr,
+            self.assertRaises(SystemExit) as cm,
+        ):
+            main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("not allowed with argument", stderr.getvalue())
+
+    def test_outcome_counts_ignored_labels_still_on_the_issue(self):
+        with tempfile.TemporaryDirectory() as temp:
+            plan = Path(temp) / "plan.json"
+            plan.write_text(json.dumps({"decision": "label", "labels": ["module: nn"]}))
+            argv = ["apply_plan", "pytorch/ciforge", "123", str(plan), "--new-issue"]
+            with (
+                patch("sys.argv", argv),
+                patch("apply_plan.fetch_issue", return_value=(self.issue(), [])),
+                patch("apply_plan.publish") as publish,
+            ):
+                self.assertEqual(main(), 0)
+            self.assertIn("→ routed (dry run)", publish.call_args.args[0])
 
 
 if __name__ == "__main__":

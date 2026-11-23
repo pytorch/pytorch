@@ -112,6 +112,17 @@ through the `model` dispatch input:
    has not already posted, and adds `bot-triaged`. It closes usage questions, expected
    numerical behavior, or covered reports for catalog-enabled closing umbrellas.
 
+On runs triggered by an issue being opened (`TRIAGE_NEW_ISSUE` for the plan,
+`--new-issue` for apply), the bot ignores existing labels other than non-PT2
+`oncall:` labels and close blockers (`triage review`, `high priority`, `needs
+reproduction`). Bot-opened, reopened, and already bot-triaged issues keep their
+normal label view. Apply skips closed or reopened issues. Before closing, the
+bot posts its close receipt and labels, then rechecks live routing and blockers.
+A retry can finish an interrupted close only with its original plan and receipt.
+PT2 umbrella closes also require the PT2 receipt; rerunning the planner can see
+the route and skip instead. Labels are never removed: a PT2 template issue keeps
+`oncall: pt2` even if triage adds another route or marks it `triaged`.
+
 Related-issue discovery uses the existing `search_issues` tool with GitHub search syntax,
 with `get_issue` / `get_issue_comments` for candidate evidence. Triage includes checking for
 duplicates and applicable umbrellas, without a prescribed query strategy or tool-call sequence.

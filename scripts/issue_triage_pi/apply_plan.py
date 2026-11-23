@@ -9,16 +9,19 @@ explicitly close-enabled umbrella policy may close the issue. Labels are only ev
 requests redact download links using a fixed policy, never a model-written body.
 
 Usage:
-  apply_plan.py <owner/repo> <issue> <plan.json> [--apply] [--replay]
+  apply_plan.py <owner/repo> <issue> <plan.json> [--apply] [--replay | --new-issue]
 
 Without --apply nothing is written (dry run). --replay evaluates the plan
 against the issue as it was before the triage bot acted (labels from before its
-first label event) and compares it with the labels added since.
+first label event) and compares it with the labels added since. --new-issue
+uses the issue-open event's label rules: before bot triage, ignore initial labels
+other than close blockers and non-PT2 oncall labels. No labels are removed.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -44,7 +47,11 @@ from labels import (
 
 BOT_TRIAGED = "bot-triaged"
 TRIAGE_REVIEW = "triage review"
+NEEDS_REPRODUCTION = "needs reproduction"
 TRIAGE_BOT = "github-actions[bot]"
+REVIEW_CLOSE_BLOCKERS = frozenset({TRIAGE_REVIEW, "high priority"})
+COMPLETION_BLOCKERS = frozenset({TRIAGE_REVIEW, NEEDS_REPRODUCTION})
+CLOSE_BLOCKERS = REVIEW_CLOSE_BLOCKERS | COMPLETION_BLOCKERS
 LABELING_DECISIONS = {"label", "redirect_oncall", "triage_review"}
 # Decisions that close the issue, and the template each must post.
 CLOSING_TEMPLATES = {
@@ -129,6 +136,8 @@ class Effects:
     umbrella_action: str = ""
     possible_duplicate: int | None = None
     redact_body: bool = False
+    skipped: bool = False
+    close_receipt: str = ""
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -277,6 +286,20 @@ def possible_duplicate_comment(
     return f"{comment}\n\n{marker}", False
 
 
+def issue_open_close_receipt(
+    plan: dict, target_id: int | None, template_pt2: bool
+) -> str:
+    """Bind a close retry to the saved plan, target identity, and source routing."""
+    digest = hashlib.sha256(
+        json.dumps([plan, target_id], sort_keys=True).encode()
+    ).hexdigest()
+    return f"<!-- issue-triage-pi:issue-open-close:{digest}:{int(template_pt2)} -->"
+
+
+def has_receipt(receipt: str, bot_comments: list[str]) -> bool:
+    return any(receipt in body.splitlines() for body in bot_comments)
+
+
 def pt2_close_receipt(repo: str, number: int, target_id: int) -> str:
     return f"<!-- issue-triage-pi:umbrella-pt2-close:{repo}#{number}:{target_id} -->"
 
@@ -301,17 +324,14 @@ def pending_pt2_close(
         and "oncall: pt2" in requested
         and {label for label in labels | requested if label.startswith("oncall:")}
         == {"oncall: pt2"}
-        and not {TRIAGE_REVIEW, "high priority", "needs reproduction"}
-        & (labels | requested)
+        and not CLOSE_BLOCKERS & (labels | requested)
         and not {"request_more_info", "request_self_contained_reproduction"}
         & set(plan.get("templates", []))
         and target
         and type(target.get("id")) is int
         and target["id"] > 0
-        and any(
-            pt2_close_receipt(repo, annotation["issue"], target["id"])
-            in body.splitlines()
-            for body in bot_comments
+        and has_receipt(
+            pt2_close_receipt(repo, annotation["issue"], target["id"]), bot_comments
         )
     )
 
@@ -326,6 +346,8 @@ def umbrella_comment(
     effects: Effects,
     *,
     adding_pt2: bool = False,
+    new_issue: bool = False,
+    retry_close: bool = False,
 ) -> tuple[str, bool]:
     """Resolve scope asserted by the model under the trusted catalog's action."""
     annotation = plan["umbrella"]
@@ -358,9 +380,9 @@ def umbrella_comment(
         return "", False
 
     uncertain = annotation["match"] == "uncertain"
-    blocked = bool({TRIAGE_REVIEW, "high priority"} & labels)
+    blocked = bool(REVIEW_CLOSE_BLOCKERS & labels)
     pending_info = (
-        "needs reproduction" in labels
+        NEEDS_REPRODUCTION in labels
         or plan["decision"] in ("request_info", "request_reproduction")
         or bool(
             {"request_more_info", "request_self_contained_reproduction"}
@@ -388,11 +410,30 @@ def umbrella_comment(
         if effects.close and plan["decision"] == "label" and adding_pt2
         else ""
     )
+    if (
+        retry_close
+        and effects.close
+        and "oncall: pt2" in plan.get("labels", [])
+        and not has_receipt(pt2_close_receipt(repo, number, target["id"]), bot_comments)
+    ):
+        effects.close = False
+        effects.umbrella_action = "skip"
+        effects.skipped = True
+        effects.notes.append("original PT2 close receipt is missing")
+        return "", False
     posted = any(marker in body for body in bot_comments)
     if posted:
         effects.notes.append(f"already posted umbrella reference to #{number}")
-        if receipt and not any(receipt in body.splitlines() for body in bot_comments):
-            return receipt, True
+        if receipt and not has_receipt(receipt, bot_comments):
+            if new_issue:
+                effects.close = False
+                effects.umbrella_action = "skip"
+                effects.skipped = True
+                effects.notes.append(
+                    "existing umbrella reference lacks a PT2 close receipt"
+                )
+            else:
+                return receipt, True
         return "", True
     if effects.close:
         comment = (
@@ -426,6 +467,7 @@ def plan_effects(
     source: dict | None = None,
     umbrella_target: dict | None = None,
     duplicate_target: dict | None = None,
+    new_issue: bool = False,
 ) -> Effects:
     """Map a submitted plan to the effects the trusted step will apply.
 
@@ -435,20 +477,60 @@ def plan_effects(
     effects = Effects()
     decision = plan["decision"]
 
-    # Reopening ends the operation authorized by an old close receipt.
-    if any(label.startswith("oncall:") for label in existing_labels) and not (
-        "oncall: pt2" in valid_labels
-        and (source or {}).get("state_reason") != "reopened"
-        and pending_pt2_close(
-            repo, plan, existing_labels, bot_comments, umbrella_target
-        )
+    if new_issue and (
+        (source or {}).get("state") != "open"
+        or (source or {}).get("state_reason") == "reopened"
     ):
-        effects.notes.append("issue already has an oncall: label; skipping")
+        effects.skipped = True
+        effects.notes.append("source issue is no longer newly open; skipping")
+        return effects
+
+    direct_close = decision in CLOSING_TEMPLATES
+    receipt = ""
+    retry_close = False
+    template_pt2 = False
+    if new_issue and (direct_close or "umbrella" in plan):
+        target_id = (umbrella_target or {}).get("id")
+        for template_pt2 in (False, True):
+            receipt = issue_open_close_receipt(plan, target_id, template_pt2)
+            if has_receipt(receipt, bot_comments):
+                retry_close = True
+                break
+        if not retry_close:
+            template_pt2 = "oncall: pt2" not in existing_labels and any(
+                label["name"] == "oncall: pt2" for label in source["labels"]
+            )
+            receipt = issue_open_close_receipt(plan, target_id, template_pt2)
+
+    oncalls = {label for label in existing_labels if label.startswith("oncall:")}
+    already_triaged = new_issue and BOT_TRIAGED in existing_labels
+    # Reopening ends the operation authorized by an old close receipt.
+    route_blocks_close = oncalls and not (
+        (direct_close and retry_close and template_pt2 and oncalls == {"oncall: pt2"})
+        or (
+            "oncall: pt2" in valid_labels
+            and (source or {}).get("state_reason") != "reopened"
+            and pending_pt2_close(
+                repo, plan, existing_labels, bot_comments, umbrella_target
+            )
+        )
+    )
+    if route_blocks_close or (already_triaged and not retry_close):
+        effects.skipped = already_triaged
+        effects.notes.append(
+            "issue already triaged by the bot; skipping"
+            if already_triaged
+            else "issue already has an oncall: label; skipping"
+        )
         return effects
     if ("umbrella" in plan or "possible_duplicate" in plan) and (
         not is_repo_issue(source, repo, issue) or source.get("state") != "open"
     ):
         effects.notes.append("related-issue source is not an open issue; skipping")
+        return effects
+    if new_issue and direct_close and CLOSE_BLOCKERS & existing_labels:
+        effects.skipped = True
+        effects.notes.append("source has labels blocking automatic closure; skipping")
         return effects
     if decision == "skip_already_routed":
         effects.notes.append("skip has no existing oncall label; flagging for review")
@@ -513,11 +595,22 @@ def plan_effects(
     ):
         effects.notes.append("no distributed module label; flagging for review")
         labels.append(TRIAGE_REVIEW)
+    if (
+        new_issue
+        and direct_close
+        and (
+            CLOSE_BLOCKERS.intersection(labels)
+            or any(label.startswith("oncall:") for label in labels)
+        )
+    ):
+        effects.skipped = True
+        effects.notes.append("plan labels conflict with automatic closure; skipping")
+        return effects
     keys = list(dict.fromkeys(plan.get("templates", [])))
-    effects.close = decision in CLOSING_TEMPLATES
+    effects.close = direct_close
     if (decision == "close_expected_behavior" or "numerical_accuracy" in keys) and (
         decision != "close_expected_behavior"
-        or {TRIAGE_REVIEW, "high priority"} & (existing_labels | set(labels))
+        or REVIEW_CLOSE_BLOCKERS & (existing_labels | set(labels))
     ):
         effects.close = False
         labels.append(TRIAGE_REVIEW)
@@ -544,7 +637,11 @@ def plan_effects(
             bot_comments,
             effects,
             adding_pt2="oncall: pt2" in labels and "oncall: pt2" not in existing_labels,
+            new_issue=new_issue,
+            retry_close=retry_close,
         )
+        if effects.skipped:
+            return effects
         annotation = plan["umbrella"]
         if effects.umbrella_action != "skip" and (
             effects.umbrella_action == "review"
@@ -574,6 +671,34 @@ def plan_effects(
             body for body in (effects.comment, reference_body) if body
         )
     posted = posted or reference_posted
+    if retry_close and not effects.close:
+        if effects.umbrella_action != "review":
+            return Effects(skipped=True, notes=effects.notes)
+        effects.add_labels = (
+            [TRIAGE_REVIEW] if TRIAGE_REVIEW not in existing_labels else []
+        )
+        effects.comment = ""
+        effects.comment_templates = []
+        return effects
+    if new_issue and effects.close:
+        effects.close_receipt = receipt
+        if not retry_close:
+            if (
+                reference_posted
+                or direct_close
+                and CLOSING_TEMPLATES[decision] not in effects.comment_templates
+            ):
+                return Effects(
+                    skipped=True,
+                    notes=["existing close comment lacks the original receipt"],
+                )
+            effects.comment = f"{effects.comment}\n\n{receipt}"
+        elif already_triaged:
+            # The marker and other planned labels are added in one request.
+            # Once that succeeded, the saved attempt may only finish closing.
+            effects.comment = ""
+            effects.comment_templates = []
+            return effects
 
     # PT2 and fully routed distributed issues can complete triage in this pass.
     completing_queues = {"oncall: pt2"}
@@ -581,7 +706,7 @@ def plan_effects(
         completing_queues |= {DISTRIBUTED, sub_queue}
     if (
         decision == "label"
-        and not {TRIAGE_REVIEW, "needs reproduction"} & (existing_labels | set(labels))
+        and not COMPLETION_BLOCKERS & (existing_labels | set(labels))
         and all(
             label in completing_queues
             for label in labels
@@ -591,8 +716,13 @@ def plan_effects(
     ):
         labels.append("triaged")
 
+    live_labels = (
+        {label["name"] for label in source["labels"]}
+        if new_issue and source is not None
+        else existing_labels
+    )
     effects.add_labels = [
-        label for label in dict.fromkeys(labels) if label not in existing_labels
+        label for label in dict.fromkeys(labels) if label not in live_labels
     ]
     if (effects.mutates or posted) and BOT_TRIAGED not in existing_labels:
         effects.add_labels.append(BOT_TRIAGED)
@@ -616,6 +746,29 @@ def labels_before_triage(events: list[dict]) -> set[str]:
             labels.add(name)
         else:
             labels.discard(name)
+    return labels
+
+
+def triage_labels(issue: dict, new_issue: bool) -> set[str]:
+    """The issue labels triage takes into account.
+
+    On an issue-open run before bot triage, hide labels such as the template's
+    `oncall: pt2`, but keep close blockers and all other oncall labels. Bot-opened,
+    reopened, and already bot-triaged issues use their live labels.
+    """
+    labels = {label["name"] for label in issue["labels"]}
+    bot = (issue.get("user") or {}).get("type") == "Bot"
+    if (
+        new_issue
+        and not bot
+        and issue.get("state_reason") != "reopened"
+        and BOT_TRIAGED not in labels
+    ):
+        return (labels & CLOSE_BLOCKERS) | {
+            label
+            for label in labels
+            if label.startswith("oncall:") and label != "oncall: pt2"
+        }
     return labels
 
 
@@ -651,11 +804,23 @@ def redact_external_links(body: str) -> str:
     return redacted.replace("<" + REDACTED_LINK + ">", REDACTED_LINK)
 
 
-def current_reference_effects(repo: str, issue: int, plan: dict) -> Effects:
+def current_plan_effects(
+    repo: str,
+    issue: int,
+    plan: dict,
+    new_issue: bool,
+    *,
+    close_receipt: str = "",
+) -> Effects:
     current, comments = fetch_issue(repo, issue, all_comments=True)
+    if close_receipt:
+        if not has_receipt(close_receipt, comments):
+            return Effects(skipped=True, notes=["original close receipt is missing"])
+        if not any(label["name"] == BOT_TRIAGED for label in current["labels"]):
+            return Effects(skipped=True, notes=["triage marker is missing"])
     return plan_effects(
         plan,
-        {label["name"] for label in current["labels"]},
+        triage_labels(current, new_issue and not close_receipt),
         load_valid_labels(),
         load_templates(TRIAGE_SKILL),
         comments,
@@ -664,6 +829,7 @@ def current_reference_effects(repo: str, issue: int, plan: dict) -> Effects:
         source=current,
         umbrella_target=fetch_umbrella_target(repo, issue, plan),
         duplicate_target=fetch_possible_duplicate(repo, issue, plan),
+        new_issue=new_issue,
     )
 
 
@@ -675,11 +841,24 @@ def post_labels(repo: str, issue: int, labels: list[str]) -> None:
 
 
 def apply_effects(
-    repo: str, issue: int, effects: Effects, *, plan: dict | None = None
+    repo: str,
+    issue: int,
+    effects: Effects,
+    *,
+    plan: dict | None = None,
+    new_issue: bool = False,
 ) -> Effects:
-    """Write only on the source issue; recheck related-issue plans before writes."""
-    if plan is not None and ("umbrella" in plan or "possible_duplicate" in plan):
-        effects = current_reference_effects(repo, issue, plan)
+    """Write only on the source issue; recheck references and issue-open closes."""
+    if plan is not None and (
+        "umbrella" in plan
+        or "possible_duplicate" in plan
+        or new_issue
+        and effects.close
+    ):
+        original_receipt = effects.close_receipt
+        effects = current_plan_effects(repo, issue, plan, new_issue)
+        if effects.close and effects.close_receipt != original_receipt:
+            return Effects(skipped=True, notes=["close context changed before apply"])
     elif effects.umbrella_action or effects.possible_duplicate is not None:
         raise ValueError(
             "related-issue effects require the plan for trusted revalidation"
@@ -711,21 +890,29 @@ def apply_effects(
                 "-f",
                 f"body={effects.comment}",
             ],
-            retry=not bool(effects.umbrella_action or effects.possible_duplicate),
+            retry=not bool(
+                effects.close_receipt
+                or effects.umbrella_action
+                or effects.possible_duplicate
+            ),
         )
     if effects.add_labels:
         post_labels(repo, issue, effects.add_labels)
-    if effects.close and effects.umbrella_action:
+    if effects.close and (effects.umbrella_action or new_issue):
         if plan is None:
-            raise ValueError("umbrella closure requires a plan")
-        checked = current_reference_effects(repo, issue, plan)
+            raise ValueError("rechecking an automatic closure requires a plan")
+        checked = current_plan_effects(
+            repo, issue, plan, new_issue, close_receipt=effects.close_receipt
+        )
         effects.duplicate_issue_id = checked.duplicate_issue_id
-        if not checked.close:
+        if not checked.close or checked.close_receipt != effects.close_receipt:
             effects.close = False
-            effects.umbrella_action = checked.umbrella_action or "review"
-            effects.notes.append("umbrella closure cancelled by final recheck")
+            if effects.umbrella_action:
+                effects.umbrella_action = checked.umbrella_action or "review"
+            effects.notes.extend(["closure cancelled by final recheck", *checked.notes])
             if (
-                TRIAGE_REVIEW in checked.add_labels
+                not checked.skipped
+                and TRIAGE_REVIEW in checked.add_labels
                 and TRIAGE_REVIEW not in effects.add_labels
             ):
                 post_labels(repo, issue, [TRIAGE_REVIEW])
@@ -744,7 +931,7 @@ def apply_effects(
             if effects.duplicate_issue_id is None:
                 raise ValueError("umbrella closure requires the validated target ID")
             args.extend(["-F", f"duplicate_issue_id={effects.duplicate_issue_id}"])
-        gh_api(args, retry=not bool(effects.umbrella_action))
+        gh_api(args, retry=not (new_issue or effects.umbrella_action))
     return effects
 
 
@@ -797,16 +984,27 @@ def main() -> int:
     parser.add_argument(
         "--apply", action="store_true", help="write effects (default: dry run)"
     )
-    parser.add_argument(
+    label_mode = parser.add_mutually_exclusive_group()
+    label_mode.add_argument(
         "--replay",
         action="store_true",
         help="plan was made on the issue as it was before the triage bot acted",
+    )
+    label_mode.add_argument(
+        "--new-issue",
+        action="store_true",
+        help="issue-open event: filter initial labels before bot triage",
     )
     args = parser.parse_args()
 
     plan = json.loads(args.plan.read_text())
     templates = load_templates(TRIAGE_SKILL)
-    if "umbrella" in plan or "possible_duplicate" in plan:
+    if (
+        "umbrella" in plan
+        or "possible_duplicate" in plan
+        or args.new_issue
+        and plan["decision"] in CLOSING_TEMPLATES
+    ):
         issue, bot_comments = fetch_issue(args.repo, args.issue, all_comments=True)
     else:
         issue, bot_comments = fetch_issue(args.repo, args.issue)
@@ -825,7 +1023,7 @@ def main() -> int:
         )
         existing = labels_before_triage([event for page in pages for event in page])
     else:
-        existing = current
+        existing = triage_labels(issue, args.new_issue)
     effects = plan_effects(
         plan,
         existing,
@@ -837,17 +1035,21 @@ def main() -> int:
         source={**issue, "state": "open"} if args.replay else issue,
         umbrella_target=fetch_umbrella_target(args.repo, args.issue, plan),
         duplicate_target=fetch_possible_duplicate(args.repo, args.issue, plan),
+        new_issue=args.new_issue,
     )
     if args.apply:
-        effects = apply_effects(args.repo, args.issue, effects, plan=plan)
+        effects = apply_effects(
+            args.repo, args.issue, effects, plan=plan, new_issue=args.new_issue
+        )
 
-    labels_after = existing | set(effects.add_labels)
+    labels_after = (existing if args.replay else current) | set(effects.add_labels)
     state_after = (
         "closed" if effects.close else ("open" if args.replay else issue["state"])
     )
-    # Only confirmed routing justifies reporting a skipped issue.
-    if plan["decision"] == "skip_already_routed" and any(
-        label.startswith("oncall:") for label in existing
+    if (
+        effects.skipped
+        or plan["decision"] == "skip_already_routed"
+        and any(label.startswith("oncall:") for label in existing)
     ):
         outcome = "skipped"
     else:

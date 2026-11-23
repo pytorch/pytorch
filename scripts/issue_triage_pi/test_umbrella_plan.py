@@ -47,13 +47,18 @@ class GitHub:
         comments: Iterable[dict] = (),
         close_failures: int = 0,
     ) -> None:
-        self.source = issue(SOURCE, labels=labels)
+        self.source = issue(
+            SOURCE, labels=labels, user={"login": "author", "type": "User"}
+        )
         self.target = issue(number)
         self.comments = list(comments)
         self.writes = []
         self.close_failures = close_failures
         self.target_error = False
         self.after_labels = None
+        self.after_comment = None
+        self.after_source_read = None
+        self.label_failures = 0
 
     def __call__(
         self, args: list[str], *, read: bool = False, retry: bool = True
@@ -62,7 +67,10 @@ class GitHub:
         comments = source + "/comments?per_page=100"
         if args[0] != "-X":
             if args[0] == source:
-                return json.dumps(self.source)
+                snapshot = json.dumps(self.source)
+                if self.after_source_read:
+                    self.after_source_read(self)
+                return snapshot
             if args == ["--paginate", "--slurp", comments]:
                 return json.dumps([self.comments[:1], self.comments[1:]])
             if args[0] == comments:
@@ -88,7 +96,12 @@ class GitHub:
                     "user": {"login": apply_plan.TRIAGE_BOT},
                 }
             )
+            if self.after_comment:
+                self.after_comment(self)
         elif args[1:3] == ["POST", source + "/labels"]:
+            if self.label_failures:
+                self.label_failures -= 1
+                raise RuntimeError("label write failed")
             names = {label["name"] for label in self.source["labels"]}
             names.update(arg.removeprefix("labels[]=") for arg in args[4::2])
             self.source["labels"] = [{"name": name} for name in sorted(names)]
@@ -360,6 +373,197 @@ class UmbrellaPlanTest(unittest.TestCase):
                 api.writes.clear()
                 self.assertFalse(self.apply(api, proposal).mutates)
                 self.assertEqual(api.writes, [])
+
+    def apply_new_issue(self, api, proposal):
+        with tempfile.TemporaryDirectory() as temp:
+            filename = Path(temp) / "plan.json"
+            filename.write_text(json.dumps(proposal))
+            argv = [
+                "apply_plan",
+                REPO,
+                str(SOURCE),
+                str(filename),
+                "--apply",
+                "--new-issue",
+            ]
+            with (
+                patch("sys.argv", argv),
+                patch("apply_plan.gh_api", side_effect=api),
+                patch("apply_plan.publish"),
+            ):
+                self.assertEqual(apply_plan.main(), 0)
+
+    def test_new_issue_only_ignores_pt2_routing_not_other_routes_or_close_blockers(
+        self,
+    ):
+        for labels, author_type, close, writes in (
+            (["oncall: pt2"], "User", True, True),
+            (["oncall: distributed"], "User", False, False),
+            (["oncall: pt2", "high priority"], "User", False, True),
+            (["oncall: pt2"], "Bot", False, False),
+            (["oncall: pt2", "bot-triaged"], "User", False, False),
+        ):
+            with self.subTest(labels=labels, author_type=author_type):
+                api = GitHub(labels=labels)
+                api.source["user"]["type"] = author_type
+                self.apply_new_issue(api, plan(labels=["oncall: pt2"]))
+                self.assertEqual(api.source["state"], "closed" if close else "open")
+                self.assertEqual(bool(api.writes), writes)
+
+    def test_new_issue_final_check_respects_late_routing_labels(self):
+        for late_route in ("oncall: pt2", "oncall: distributed"):
+            with self.subTest(late_route=late_route):
+                api = GitHub()
+                api.after_labels = lambda api, label=late_route: api.source[
+                    "labels"
+                ].append({"name": label})
+                self.apply_new_issue(api, plan())
+                self.assertEqual(api.source["state"], "open")
+                self.assertIn({"name": "bot-triaged"}, api.source["labels"])
+                self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+
+    def test_new_issue_final_check_requires_live_pt2_close_receipt(self):
+        api = GitHub(labels=["oncall: pt2"])
+        api.after_labels = lambda api: api.comments.clear()
+        self.apply_new_issue(api, plan(labels=["oncall: pt2"]))
+        self.assertEqual(api.source["state"], "open")
+        self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+
+    def test_new_issue_can_resume_interrupted_umbrella_close(self):
+        for labels in ([], ["oncall: pt2"]):
+            with self.subTest(labels=labels):
+                api = GitHub(labels=labels, close_failures=1)
+                proposal = plan(labels=labels)
+                with self.assertRaisesRegex(RuntimeError, "close failed"):
+                    self.apply_new_issue(api, proposal)
+                self.assertEqual(api.source["state"], "open")
+                self.assertIn({"name": "bot-triaged"}, api.source["labels"])
+                api.writes.clear()
+                self.apply_new_issue(api, proposal)
+                self.assertEqual(api.source["state"], "closed")
+                self.assertIn({"name": "bot-triaged"}, api.source["labels"])
+                self.assertEqual(len(api.comments), 1)
+                self.assertEqual([args[1] for args in api.writes], ["PATCH"])
+
+    def test_new_issue_pt2_retry_cannot_recreate_deleted_receipt(self):
+        api = GitHub(labels=["oncall: pt2"], close_failures=1)
+        proposal = plan(labels=["oncall: pt2"])
+        with self.assertRaisesRegex(RuntimeError, "close failed"):
+            self.apply_new_issue(api, proposal)
+        api.comments[0]["body"] = "\n".join(
+            line
+            for line in api.comments[0]["body"].splitlines()
+            if "umbrella-pt2-close" not in line
+        )
+        api.writes.clear()
+        self.apply_new_issue(api, proposal)
+        self.assertEqual(api.source["state"], "open")
+        self.assertEqual(api.writes, [])
+
+    def test_pt2_retry_with_only_saved_plan_receipt_cannot_close(self):
+        api = GitHub(labels=["oncall: pt2"])
+        api.label_failures = 1
+        proposal = plan(labels=["oncall: pt2"])
+        with self.assertRaisesRegex(RuntimeError, "label write failed"):
+            self.apply_new_issue(api, proposal)
+        api.comments[0]["body"] = next(
+            line
+            for line in api.comments[0]["body"].splitlines()
+            if "issue-open-close" in line
+        )
+        api.writes.clear()
+        self.apply_new_issue(api, proposal)
+        self.assertEqual(api.source["state"], "open")
+        self.assertEqual(api.writes, [])
+
+    def test_new_issue_marks_review_if_umbrella_target_closes_during_apply(self):
+        for labels in ([], ["oncall: pt2"]):
+            with self.subTest(labels=labels):
+                api = GitHub(labels=labels)
+                api.after_labels = lambda api: api.target.update(state="closed")
+                self.apply_new_issue(api, plan(labels=labels))
+                self.assertEqual(api.source["state"], "open")
+                self.assertIn({"name": "triage review"}, api.source["labels"])
+                self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+
+    def test_final_check_requires_bot_triaged_marker(self):
+        for proposal in ({"decision": "close_question"}, plan()):
+            with self.subTest(proposal=proposal):
+                api = GitHub()
+                api.after_labels = lambda api: api.source["labels"].remove(
+                    {"name": "bot-triaged"}
+                )
+                self.apply_new_issue(api, proposal)
+                self.assertEqual(api.source["state"], "open")
+                self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+
+    def test_umbrella_final_skip_makes_no_further_writes(self):
+        for state in ({"state": "closed"}, {"state_reason": "reopened"}):
+            with self.subTest(state=state):
+                api = GitHub(labels=["oncall: pt2"])
+                api.after_labels = lambda api: api.source.update(state)
+                self.apply_new_issue(api, plan(labels=["oncall: pt2"]))
+                self.assertEqual([args[1] for args in api.writes], ["POST", "POST"])
+
+    def test_prewrite_read_does_not_treat_late_pt2_label_as_template_routing(self):
+        api = GitHub()
+
+        def add_pt2_after_first_read(api):
+            api.source["labels"].append({"name": "oncall: pt2"})
+            api.after_source_read = None
+
+        api.after_source_read = add_pt2_after_first_read
+        self.apply_new_issue(api, {"decision": "close_question"})
+        self.assertEqual(api.source["state"], "open")
+        self.assertEqual(api.writes, [])
+
+    def test_direct_close_checks_live_state_routing_and_blockers(self):
+        for state, late_labels in (
+            ({}, ["high priority"]),
+            ({}, ["oncall: distributed"]),
+            ({}, ["oncall: pt2"]),
+            ({"state_reason": "reopened"}, []),
+            ({"state": "closed"}, []),
+        ):
+            with self.subTest(state=state, late_labels=late_labels):
+                api = GitHub()
+
+                def update_source(api):
+                    api.source.update(state)
+                    api.source["labels"].extend(
+                        {"name": label} for label in late_labels
+                    )
+
+                api.after_comment = update_source
+                self.apply_new_issue(api, {"decision": "close_question"})
+                self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+
+    def test_direct_close_writes_marker_before_closing_and_retries_saved_plan(self):
+        api = GitHub(labels=["oncall: pt2"], close_failures=1)
+        api.label_failures = 1
+        proposal = {"decision": "close_question"}
+        with self.assertRaisesRegex(RuntimeError, "label write failed"):
+            self.apply_new_issue(api, proposal)
+        self.assertEqual(api.source["state"], "open")
+        self.assertFalse(any(args[1] == "PATCH" for args in api.writes))
+        with self.assertRaisesRegex(RuntimeError, "close failed"):
+            self.apply_new_issue(api, proposal)
+        self.assertIn({"name": "bot-triaged"}, api.source["labels"])
+        api.writes.clear()
+        self.apply_new_issue(api, {"decision": "close_expected_behavior"})
+        self.assertEqual(api.writes, [])
+        self.apply_new_issue(api, proposal)
+        self.assertEqual(api.source["state"], "closed")
+        self.assertEqual([args[1] for args in api.writes], ["PATCH"])
+        self.assertEqual(len(api.comments), 1)
+
+    def test_direct_close_rejects_plan_with_close_blocker(self):
+        api = GitHub(labels=["oncall: pt2"])
+        self.apply_new_issue(
+            api, {"decision": "close_question", "labels": ["triage review"]}
+        )
+        self.assertEqual(api.source["state"], "open")
+        self.assertEqual(api.writes, [])
 
     def test_completed_pt2_receipt_does_not_close_a_reopened_issue(self):
         proposal, api = plan(labels=["oncall: pt2"]), GitHub()
