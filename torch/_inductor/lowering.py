@@ -5356,6 +5356,8 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
 
 
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Accumulating scatters may lower to the scatter pre-aggregation template
+    (see InductorChoices.should_use_scatter_preagg_template)."""
     if may_realize:
 
         def indice_slice_from_randperm(indice):
@@ -5393,8 +5395,20 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
             mask = unsqueeze(mask, -1)
         return index_put_as_masked_fill(self, [mask], values, accumulate)
 
+    from .kernel.scatter_preagg import (
+        can_bypass_atomic_fallback,
+        maybe_preaggregated_scatter,
+    )
+
+    preagg = accumulate and V.choices.should_use_scatter_preagg_template(
+        self.get_device()
+    )
+    # The template may lift these scatters off the eager fallback below, or off
+    # atomics Triton lacks (8/16-bit ints); a decline emits the eager fallback.
+    preagg_bypass = preagg and can_bypass_atomic_fallback(self.get_dtype())
+
     # Fallback in torch deterministic mode
-    if torch.are_deterministic_algorithms_enabled():
+    if torch.are_deterministic_algorithms_enabled() and not preagg_bypass:
         return index_put_fallback(self, indices, values, accumulate)
 
     # Fallback if there is a boolean index
@@ -5411,6 +5425,7 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
         and device is not None
         and is_gpu(device.type)
         and needs_fallback_due_to_atomic_add_limitations(self.get_dtype())
+        and not preagg_bypass
     ):
         # self is an scalar Tensor
         if x_ndim == 0:
@@ -5420,6 +5435,7 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
             self = view(self, [])
         return self
 
+    orig_indices, orig_values = indices, values
     values = to_dtype(values, self.get_dtype())
 
     try:
@@ -5461,6 +5477,18 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     device = self.get_device()
     if device is None:
         raise AssertionError("expected: device is not None")
+    fallback = functools.partial(
+        index_put_fallback, self, orig_indices, orig_values, accumulate
+    )
+    if preagg and maybe_preaggregated_scatter(
+        self,
+        values.make_loader(),
+        expected_vals_size,
+        inner_fn,
+        [values, *indices],
+        fallback=fallback if preagg_bypass else None,
+    ):
+        return view(self, []) if x_ndim == 0 else self
     scatter = ir.Scatter(
         device=device,
         dtype=self.get_dtype(),
@@ -5618,6 +5646,8 @@ def scatter_reduce(x, dim: int, index, src, reduction_type, **kwargs):
 
 @register_lowering(aten.scatter_reduce_, type_promotion_kind=None)
 def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = True):
+    """Sum reductions may lower to the scatter pre-aggregation template (see
+    InductorChoices.should_use_scatter_preagg_template)."""
     if reduce not in (None, "sum", "prod", "mean", "amax", "amin"):
         raise AssertionError(
             'expected: reduce in (None, "sum", "prod", "mean", "amax", "amin")'
@@ -5629,21 +5659,50 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
         raise AssertionError(
             "aten.scatter_reduce_.two is not the unique overload of aten.scatter_reduce_"
         )
+    from .kernel.scatter_preagg import (
+        can_bypass_atomic_fallback,
+        declines_numel,
+        maybe_preaggregated_scatter,
+        NO_ATOMICS,
+        record_skip,
+    )
 
     if isinstance(src, Number):
         src = full_like(self, src)
+    fallback_args = (aten.scatter_reduce_.two, self, dim, index, src)
+    fallback_kwargs: dict[str, Any] = {"reduce": reduce, "include_self": include_self}
 
-    fallback_result = scatter_fallback(
-        aten.scatter_reduce_.two,
-        self,
-        dim,
-        index,
-        src,
-        reduce=reduce,
-        include_self=include_self,
+    preagg = reduce == "sum" and V.choices.should_use_scatter_preagg_template(
+        self.get_device()
     )
-
-    if fallback_result:
+    # For a same-dtype GPU sum, the template may lift these scatters off the
+    # eager fallback below, or off atomics Triton lacks (8/16-bit ints); a
+    # decline emits the eager fallback.
+    preagg_bypass = (
+        preagg
+        and isinstance(src, TensorBox)
+        and src.get_dtype() == self.get_dtype()
+        and can_bypass_atomic_fallback(self.get_dtype())
+    )
+    if preagg_bypass and index.get_numel() == 0:
+        return self
+    # A decline below would leave the include_self=False zeroing wasted.
+    hint = V.graph.sizevars.optimization_hint
+    if preagg_bypass and (
+        reason := declines_numel(
+            self.get_dtype(), hint(self.get_numel()), hint(index.get_numel())
+        )
+    ):
+        record_skip(reason)
+        preagg = preagg_bypass = False
+        # scatter_fallback takes these only in deterministic mode, and Triton
+        # has no atomics for them.
+        if self.get_dtype() in NO_ATOMICS:
+            ir.ScatterFallback(*fallback_args, **fallback_kwargs)
+            return self
+    if not preagg_bypass and (
+        fallback_result := scatter_fallback(*fallback_args, **fallback_kwargs)
+    ):
         return fallback_result
 
     if not (isinstance(self, TensorBox)):
@@ -5723,6 +5782,16 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
     # self[index[i][j][k]][j][k] += src[i][j][k]  # if dim == 0
     # self[i][index[i][j][k]][k] += src[i][j][k]  # if dim == 1
     # self[i][j][index[i][j][k]] += src[i][j][k]  # if dim == 2
+    fallback = functools.partial(ir.ScatterFallback, *fallback_args, **fallback_kwargs)
+    if preagg and maybe_preaggregated_scatter(
+        self,
+        fn,
+        index.get_size(),
+        output_indexer,
+        [src, index],
+        fallback=fallback if preagg_bypass else None,
+    ):
+        return view(self, []) if ndim == 0 else self
     scatter = ir.Scatter(
         device=device,
         dtype=self.get_dtype(),
