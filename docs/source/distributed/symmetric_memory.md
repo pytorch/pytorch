@@ -410,6 +410,8 @@ import torch
 import torch.distributed as dist
 
 device = torch.device("cuda", rank)
+# MemPool and use_mem_pool use the current device.
+torch.cuda.set_device(device)
 
 # `device_id` eagerly initializes the NCCL communicator. `register_mem_pool`
 # requires a communicator that already exists, and raises otherwise.
@@ -433,12 +435,40 @@ with torch.cuda.use_mem_pool(pool):
 # Dispatches to a NCCL symmetric kernel.
 dist.all_reduce(x, op=dist.ReduceOp.SUM)
 
+# No NCCL operation may still use a window when it is removed.
+torch.cuda.synchronize()
 # De-register before the pool is torn down.
 backend.deregister_mem_pool(pool)
 ```
 
 `register_mem_pool` registers the segments already in the pool *and* installs an
 allocator hook, so later allocations in the pool are registered as well.
+
+The hook registers a new segment's window while it holds the CUDA caching
+allocator's lock, and the registration is collective, so other allocations on
+that device wait until every rank has allocated the segment.
+`dist._new_mem_pool` (experimental) registers the window as the segment is
+allocated, without that lock:
+
+```python
+# Needs no communicator yet; segments allocated before it exists get their
+# windows when it is created.
+pool = dist._new_mem_pool([pg], symmetric=True)
+
+with torch.cuda.use_mem_pool(pool):
+    x = torch.ones(1024 * 1024, dtype=torch.bfloat16, device=device)
+
+dist.all_reduce(x, op=dist.ReduceOp.SUM)
+
+torch.cuda.synchronize()
+# Freeing a segment removes its windows. No deregistration is needed.
+del x, pool
+```
+
+The pool's groups are fixed when it is created. Every rank must create such
+pools in the same order and allocate the same sizes from them in the same
+order. `register_mem_pool` and `deregister_mem_pool` do nothing for the pool's
+groups, and `register_mem_pool` on another group raises.
 
 ### Option 2: allocate through the NCCL symmetric memory backend
 
