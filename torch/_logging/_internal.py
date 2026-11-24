@@ -266,6 +266,7 @@ def set_logs(
     compute_dependencies: bool = False,
     caching: bool = False,
     partitioned_scatter: bool = False,
+    scatter_preagg: bool = False,
 ) -> None:
     """
     Sets the log level for individual components and toggles individual log
@@ -492,6 +493,17 @@ def set_logs(
         caching (:class:`bool`):
             Whether to emit detailed Inductor caching information. Default: ``False``
 
+        partitioned_scatter (:class:`bool`):
+            Logs nothing: partitioned scatter was replaced by the scatter
+            pre-aggregation template. Default: ``False``
+
+            .. deprecated:: 2.17
+                Use ``scatter_preagg`` instead.
+
+        scatter_preagg (:class:`bool`):
+            Whether to emit Inductor scatter pre-aggregation template decisions.
+            Default: ``False``
+
     Example::
 
         >>> # xdoctest: +SKIP
@@ -616,6 +628,7 @@ def set_logs(
         compute_dependencies=compute_dependencies,
         caching=caching,
         partitioned_scatter=partitioned_scatter,
+        scatter_preagg=scatter_preagg,
     )
 
 
