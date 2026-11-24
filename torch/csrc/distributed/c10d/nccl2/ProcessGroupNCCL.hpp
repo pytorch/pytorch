@@ -289,6 +289,13 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
           nullptr) override;
 
   std::shared_ptr<c10::Allocator> getMemAllocator() override;
+  // dist._new_mem_pool windows (see Backend.hpp). The windows of a
+  // WindowAllocator registrations are replayed on communicator creation and
+  // removed on segment free or communicator teardown.
+  void attachWindowAllocator(
+      const std::shared_ptr<::c10d::WindowAllocator>& allocator) override;
+  void registerSegment(void* ptr, size_t size, bool symmetric) override;
+  void deregisterSegment(void* ptr) override;
   at::Tensor allocateTensor(long size, at::TensorOptions options) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
   void setTimeout(std::chrono::milliseconds timeout) override;
@@ -345,7 +352,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // symm -- upgrade the pool's existing segments to collective
   // NCCL_WIN_COLL_SYMMETRIC windows. Segments the pool allocates afterwards are
   // upgraded by register_address. Collective when symm is set: every rank must
-  // call it with the same pool contents, in the same order.
+  // call it with the same pool contents, in the same order. For a pool from
+  // dist._new_mem_pool, which already has its windows, it only checks that
+  // this process group is one of the pool's groups; deregisterMemPool does
+  // nothing.
   void registerMemPool(at::cuda::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::cuda::MemPool* pool);
 
@@ -359,9 +369,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       void* addr,
       size_t len,
       const std::optional<c10::MempoolId_t>& pool = std::nullopt);
-  // from_allocator_hook only controls diagnostics: tearing a symmetric window
-  // down from the hook is the uncollective path worth warning about.
-  void deregister_address(void* addr, bool from_allocator_hook = false);
+  void deregister_address(void* addr);
   // Returns {window handle, byte offset of ptr within the segment}, or
   // {nullptr, 0} if ptr is not inside a window-registered segment.
   std::pair<ncclWindow_t, size_t> lookupSegmentWindow(const void* ptr);
@@ -396,6 +404,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   }
   std::string_view getCommName() const {
     return name_;
+  }
+  // device_ once the communicator exists; before that, the bound device, if
+  // any.
+  std::optional<at::Device> expectedDevice() const {
+    return device_.index() != -1 ? std::optional(device_) : getBoundDeviceId();
   }
   // Underlying host ncclComm_t as an opaque integer pointer.
   int64_t getCommPtr() const;
@@ -513,13 +526,14 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // options_c10d_->config with commName resolved for a new communicator.
   ncclConfig_t commConfig();
   void finalize();
-  void initNcclResources();
+  void initNcclResources(int blocking);
   // Adopt a child communicator and bring this backend to the INITIALIZED state,
   // sharing the parent's NcclApi.
   void initFromComm(
       ncclComm_t comm,
       at::Device device,
-      std::shared_ptr<NcclApi> nccl_api);
+      std::shared_ptr<NcclApi> nccl_api,
+      int blocking);
 
   // Internal NCCL engine helpers (port of TorchCommNCCL). These take c10d
   // option fields directly (c10d::ReduceOp + resolved timeout/root/async),
@@ -653,8 +667,21 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void checkTensorsDevice(const std::vector<at::Tensor>& tensors) const;
   void runAbortHooks();
 
+  // Registers the segments with the communicator, and gives the attached
+  // WindowAllocators' segments windows (collective).
   void attachMemoryHook();
+  // Drops every registration and window. Without a communicator (after an
+  // abort), it makes no NCCL calls.
   void detachMemoryHook();
+  // Aborts nccl_comm_, then drops every registration and window.
+  void abortCommAndDetachMemory(
+      std::chrono::milliseconds timeout,
+      std::string_view operation,
+      bool ignoreErrors);
+  // Caller holds memory_registration_mutex_, including during async
+  // registration.
+  void abortCommLocked(std::chrono::milliseconds timeout);
+  bool hasLiveSymmetricSegments();
 
   // Publish/retire nccl_comm_ to the symmetric-memory registry via the NCCL
   // comm-registration hook (NCCLCommRegistrationHook.hpp), so this class does
@@ -722,6 +749,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Registration handle for a caching-allocator segment (and its symmetric
   // window, once ensureSegmentWindow upgraded it). Sorted by base address so
   // lookupSegmentWindow can find the containing segment via upper_bound.
+  // Segments may have plain registration, a symmetric window, or both.
   struct RegistrationHandle {
     void* regHandle{nullptr};
     ncclWindow_t winHandle{nullptr};
@@ -739,6 +767,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // register/deregister_address run on allocator threads while window ops look
   // segments up on the main thread.
   std::mutex memory_registration_mutex_;
+  std::atomic<bool> registration_abort_requested_{false};
+  bool registration_abort_failed_{false};
+  bool comm_nonblocking_{false};
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address
@@ -747,6 +778,11 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Caller must hold memory_registration_mutex_ and have checked that `addr`
   // is not already registered.
   void registerAddressLocked(void* addr, size_t len);
+  void deregisterAddressLocked(void* addr);
+
+  // WindowAllocators attached to this process group.
+  std::vector<std::weak_ptr<::c10d::WindowAllocator>> windowAllocators_;
+  std::mutex window_allocators_mutex_;
 
   // Abort hooks (c10d::Backend API; storage was in torchcomms' TorchCommBackend
   // base, folded in here). Guarded because the watchdog thread fires them while

@@ -357,6 +357,21 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,
       "ProcessGroupNCCL has been finalized");
+  // Before any teardown or rendezvous, so the old communicator stays usable.
+  // Window registration is collective and a joining rank has no segments, so
+  // the windows cannot be re-created on the new communicator.
+  TORCH_CHECK(
+      !hasLiveSymmetricSegments(),
+      "Cannot reconfigure process group ",
+      name_,
+      " while a symmetric MemPool from dist._new_mem_pool has live segments; "
+      "free the pool's tensors and the pool first");
+  {
+    std::lock_guard lock(memory_registration_mutex_);
+    TORCH_CHECK(
+        !registration_abort_failed_,
+        "Cannot reuse a process group after NCCL registration abort failed");
+  }
   auto handles = getOrderedReconfigureHandles(opts);
   auto localHandle = get_reconfigure_handle();
   auto localIt = std::ranges::find(handles, localHandle);
@@ -560,7 +575,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   // The old comm is aborted, so its kernels no longer use the queued inputs.
   finalizeOnError.release();
   workq_.finalize();
-  initNcclResources();
+  initNcclResources(config.blocking);
   init_state_ = InitializationState::INITIALIZED;
   TORCH_CHECK(
       rank_ == newRank && comm_size_ == newSize,

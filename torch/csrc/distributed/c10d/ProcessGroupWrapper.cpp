@@ -658,6 +658,22 @@ std::shared_ptr<c10::Allocator> ProcessGroupWrapper::getMemAllocator() {
   return backend_->getMemAllocator();
 }
 
+void ProcessGroupWrapper::attachWindowAllocator(
+    const std::shared_ptr<WindowAllocator>& allocator) {
+  backend_->attachWindowAllocator(allocator);
+}
+
+void ProcessGroupWrapper::registerSegment(
+    void* ptr,
+    size_t size,
+    bool symmetric) {
+  backend_->registerSegment(ptr, size, symmetric);
+}
+
+void ProcessGroupWrapper::deregisterSegment(void* ptr) {
+  backend_->deregisterSegment(ptr);
+}
+
 at::Tensor ProcessGroupWrapper::allocateTensor(
     long size,
     at::TensorOptions options) {

@@ -601,7 +601,7 @@ class NcclApi {
 /**
  * Default implementation that calls the underlying NCCL APIs directly.
  */
-class DefaultNcclApi : public NcclApi {
+class TORCH_CUDA_CPP_API DefaultNcclApi : public NcclApi {
  public:
   ~DefaultNcclApi() override = default;
 

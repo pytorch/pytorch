@@ -39,6 +39,8 @@ constexpr auto kBackendDefaultTimeout =
 
 namespace c10d {
 
+class WindowAllocator;
+
 enum class ErrorType {
   SUCCESS = 0,
   TIMEOUT = 1,
@@ -774,6 +776,36 @@ class TORCH_API Backend : public torch::CustomClassHolder {
         false,
         c10::str(
             "Backend ", getBackendName(), " does not support getMemAllocator"));
+  }
+
+  // Registration for dist._new_mem_pool. Attachment checks support and records
+  // the allocator for replay when a communicator is created. Registration is
+  // collective only for symmetric segments; deregistration is local. The
+  // allocator retains its backends; backends must hold allocators weakly.
+  // Rollback also deregisters the segment on a backend whose registration
+  // failed. Deregistration must be safe for an unregistered segment and must
+  // raise if the backend may still use its storage.
+  virtual void attachWindowAllocator(
+      const std::shared_ptr<WindowAllocator>& /*allocator*/) {
+    TORCH_CHECK(
+        false,
+        c10::str("Backend ", getBackendName(), " does not support MemPools"));
+  }
+  virtual void registerSegment(
+      void* /*ptr*/,
+      size_t /*size*/,
+      bool /*symmetric*/) {
+    TORCH_CHECK(
+        false,
+        c10::str(
+            "Backend ",
+            getBackendName(),
+            " does not support MemPool segment registration"));
+  }
+  virtual void deregisterSegment(void* /*ptr*/) {
+    TORCH_CHECK(
+        false,
+        c10::str("Backend ", getBackendName(), " does not support MemPools"));
   }
 
   // Allocate tensor (aten::empty) from backend's communication-optimized memory

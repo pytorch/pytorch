@@ -2216,6 +2216,9 @@ test_distributed() {
     fi
     python test/run_test.py --cpp --verbose -i cpp/ProcessGroupGlooTest
     python test/run_test.py --cpp --verbose -i cpp/NCCLDevCommManagerTest
+    if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+      python test/run_test.py --cpp --verbose -i cpp/NCCLWindowRegistrationTest
+    fi
   fi
 }
 
