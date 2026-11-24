@@ -484,6 +484,112 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         self.assertIs(type(it), type(reversed(collections.deque())))
         self.assertIsNot(type(it), type(iter(collections.deque())))
 
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_return(self, factory):
+        import collections
+
+        def fn(x):
+            d = collections.deque([1, 2, 3, 4])
+            it = factory(d)
+            first = next(it)
+            d[1] = 99
+            d.reverse()
+            return x + first, d, it
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.tensor(0)
+        expected, eager_d, eager_it = fn(x)
+        actual, compiled_d, compiled_it = compiled(x)
+        self.assertEqual(actual, expected)
+        self.assertIs(type(compiled_it), type(eager_it))
+        self.assertEqual(compiled_it.__length_hint__(), eager_it.__length_hint__())
+        eager_d[2] = compiled_d[2] = 42
+        self.assertEqual(list(compiled_it), list(eager_it))
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_modified_input(self, factory):
+        import collections
+
+        def fn(x, d):
+            d[0] = 99
+            return x + 1, factory(d)
+
+        x = torch.tensor(0)
+        d = collections.deque([1, 2, 3])
+        actual, it = torch.compile(fn, backend="eager")(x, d)
+        self.assertEqual(actual, x + 1)
+        self.assertEqual(list(d), [99, 2, 3])
+        self.assertEqual(next(it), next(factory(d)))
+        d.append(4)
+        with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
+            next(it)
+
+    @parametrize("method, expected", [("extend", [1, 2, 1]), ("extendleft", [1, 1, 2])])
+    def test_deque_extend_iterator_alias_transition(self, method, expected):
+        import collections
+
+        def fn(x, a, b):
+            try:
+                getattr(a, method)(iter(b))
+            except RuntimeError:
+                return x - 1
+            return x + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.tensor(0)
+        a = collections.deque([1, 2])
+        b = a.copy()
+        self.assertEqual(compiled(x, a, b), x + 1)
+        self.assertEqual(compiled(x, b, b), x - 1)
+        self.assertEqual(list(b), expected)
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_graph_break(self, factory):
+        import collections
+
+        def fn(x):
+            d = collections.deque([1, 2, 3, 4])
+            it = factory(d)
+            x = x + next(it)
+            d[1] = 99
+            d.reverse()
+            torch._dynamo.graph_break()
+            return x + next(it), list(it)
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    @parametrize("factory", [iter, reversed])
+    @parametrize("consume", [False, True])
+    def test_deque_iterator_reconstruct_invalidated(self, factory, consume):
+        import collections
+
+        def fn(x):
+            d = collections.deque([1, 2, 3])
+            it = factory(d)
+            first = next(it)
+            d.clear()
+            if consume:
+                try:
+                    next(it)
+                except RuntimeError:
+                    pass
+            return x + first, it
+
+        x = torch.tensor(0)
+        expected, eager_it = fn(x)
+        actual, compiled_it = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertIs(type(compiled_it), type(eager_it))
+        self.assertEqual(compiled_it.__length_hint__(), eager_it.__length_hint__())
+        for exception in (
+            RuntimeError if not consume or factory is iter else StopIteration,
+            RuntimeError if factory is iter else StopIteration,
+        ):
+            with self.assertRaises(exception):
+                next(compiled_it)
+            self.assertEqual(compiled_it.__length_hint__(), 0)
+
     def test_tuple_iterator_not_a_list_iterator(self):
         """tuple iterators must not subclass ListIteratorVariable (CPython parity).
 

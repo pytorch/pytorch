@@ -3,6 +3,7 @@
 """Tests for sequence protocol operations (sq_*) in PyTorch Dynamo."""
 
 import collections
+import sys
 
 import torch
 import torch._dynamo.test_case
@@ -750,14 +751,129 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
         d = collections.deque("abcdefg")
         it = iter(d)
         d.reverse()
-        next(it)  # must not raise
+        self.assertEqual(list(it), list("gfedcba"))
 
     @make_dynamo_test
     def test_deque_iter_setitem_does_not_raise(self):
         d = collections.deque("abcdefg")
         it = iter(d)
         d[0] = "Z"
-        next(it)  # must not raise
+        self.assertEqual(next(it), "Z")
+
+    @make_dynamo_test
+    def test_deque_reversed_iter_reads_live_items(self):
+        d = collections.deque([1, 2, 3])
+        it = reversed(d)
+        self.assertEqual(next(it), 3)
+        d[1] = 99
+        self.assertEqual(next(it), 99)
+        d.reverse()
+        self.assertEqual([*it], [3])
+
+    @parametrize("factory", [iter, reversed])
+    @parametrize("consumer", ["list", "tuple", "unpack"])
+    @make_dynamo_test
+    def test_deque_iter_bulk_mutation(self, factory, consumer):
+        d = collections.deque([1, 2, 3])
+        it = factory(d)
+        next(it)
+        d.append(4)
+        self.assertEqual(it.__length_hint__(), 2)
+        with self.assertRaisesRegex(RuntimeError, "deque mutated"):
+            if consumer == "list":
+                list(it)
+            elif consumer == "tuple":
+                tuple(it)
+            else:
+                [*it]
+        self.assertEqual(it.__length_hint__(), 0)
+        with self.assertRaises(RuntimeError if factory is iter else StopIteration):
+            next(it)
+
+    @parametrize("count", [-1, 0, 1, 2])
+    @make_dynamo_test
+    def test_deque_iter_inplace_repeat(self, count):
+        d = collections.deque([1, 2], maxlen=3)
+        it = iter(d)
+        d *= count
+        if count == 1:
+            self.assertEqual(list(it), [1, 2])
+        else:
+            with self.assertRaises(RuntimeError):
+                next(it)
+
+        empty = collections.deque()
+        empty_it = iter(empty)
+        empty *= count
+        with self.assertRaises(StopIteration):
+            next(empty_it)
+
+    @make_dynamo_test
+    def test_deque_iter_inplace_repeat_full(self):
+        d = collections.deque([1, 2], maxlen=2)
+        it = iter(d)
+        d *= 2
+        self.assertEqual(list(it), [1, 2])
+
+        single = collections.deque([1], maxlen=1)
+        single_it = iter(single)
+        single *= 2
+        with self.assertRaises(RuntimeError):
+            next(single_it)
+
+    @make_dynamo_test
+    def test_deque_iter_inplace_repeat_overflow(self):
+        d = collections.deque([1, 2], maxlen=2)
+        it = iter(d)
+        with self.assertRaises(MemoryError):
+            d *= sys.maxsize
+        self.assertEqual(list(it), [1, 2])
+
+    @make_dynamo_test
+    def test_deque_iter_rotate_overflow(self):
+        d = collections.deque([1, 2])
+        it = iter(d)
+        with self.assertRaises(OverflowError):
+            d.rotate(sys.maxsize + 1)
+        self.assertEqual(list(it), [1, 2])
+
+    @parametrize("items", [(), (1,)])
+    @make_dynamo_test
+    def test_deque_iter_clear(self, items):
+        d = collections.deque(items)
+        it = iter(d)
+        d.clear()
+        with self.assertRaises(RuntimeError if items else StopIteration):
+            next(it)
+
+    @make_dynamo_test
+    def test_deque_iter_reinit_empty_with_maxlen(self):
+        d = collections.deque()
+        it = iter(d)
+        d.__init__(maxlen=1)
+        self.assertEqual(d.maxlen, 1)
+        with self.assertRaises(StopIteration):
+            next(it)
+
+    @parametrize("method", ["extend", "extendleft"])
+    @make_dynamo_test
+    def test_deque_iter_extend_maxlen_zero(self, method):
+        d = collections.deque(maxlen=0)
+        it = iter(d)
+        source = iter([1, 2])
+        getattr(d, method)(source)
+        self.assertEqual(list(source), [])
+        with self.assertRaises(StopIteration):
+            next(it)
+
+    @parametrize("method, expected", [("extend", [1, 2, 1]), ("extendleft", [1, 1, 2])])
+    @make_dynamo_test
+    def test_deque_extend_consumes_own_iterator_one_at_a_time(self, method, expected):
+        d = collections.deque([1, 2])
+        it = iter(d)
+        with self.assertRaises(RuntimeError):
+            getattr(d, method)(it)
+        self.assertEqual(list(d), expected)
 
     @make_dynamo_test
     def test_deque_iter_delitem_raises(self):
