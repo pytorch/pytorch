@@ -53,6 +53,25 @@ class DeterministicTestGeneric(TestCase):
         finally:
             torch.use_deterministic_algorithms(old_val, warn_only=True)
 
+    def test_reorder_for_locality_preserves_randint_order(self):
+        with inductor_config.patch(fallback_random=True):
+
+            def fn():
+                torch.manual_seed(0)
+                out = torch.randint(0, 100, (4, 1), dtype=torch.int64)
+                _ = torch.randint(0, 100, (2, 1), dtype=torch.int64)
+                return out
+
+            compiled = torch.compile(fn, backend="inductor")
+
+            torch.manual_seed(0)
+            eager = fn()
+
+            torch.manual_seed(0)
+            compiled_out = compiled()
+
+            torch.testing.assert_close(eager, compiled_out)
+
     def test_compile_does_not_leak_deterministic_mode(self):
         def backend(gm, example_inputs):
             torch.use_deterministic_algorithms(True)
@@ -62,6 +81,82 @@ class DeterministicTestGeneric(TestCase):
         torch.compile(lambda x: x + 1, backend=backend)(torch.randn(4))
         self.assertFalse(torch.are_deterministic_algorithms_enabled())
         self.assertFalse(inductor_config.deterministic)
+
+
+@unittest.skipIf(not HAS_TRITON, "requires triton")
+@instantiate_parametrized_tests
+class DeterministicTestRun2Run(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180681")
+    @unittest.skipIf(IS_FBCODE, "Skipping run2run determinism test in fbcode")
+    @parametrize("model_name", ["GoogleFnet", "BertForMaskedLM", "DistillGPT2"])
+    @parametrize("training_or_inference", ["training", "inference"])
+    @parametrize("precision", ["float32", "bfloat16", "float16", "amp"])
+    def test_run2run_determinism(
+        self, device, model_name, training_or_inference, precision
+    ):
+        """
+        Test run2run determinism for a few huggingface models.
+
+        The test assumes benchmarks/dynamo/huggingface.py can be found from
+        the current working directory.
+        """
+
+        def _setup_env(env):
+            env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"  # disable autotune cache
+            env["TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE"] = "0"
+            env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "0"
+            if enable_determinism:
+                env["TORCHINDUCTOR_DETERMINISTIC"] = "1"
+
+        # set to false if you want to check how the test fails without
+        # the deterministic mode
+        enable_determinism = True
+        with tempfile.TemporaryDirectory() as tmpdir:
+            saved_pkl = os.path.join(tmpdir, "saved.pkl")
+            cmd = (
+                f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
+                + f" --devices {device}"
+                + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
+                + f" --disable-cudagraphs --save-model-outputs-to={saved_pkl}"
+            )
+            print("Command", cmd)
+            env = os.environ.copy()
+            _setup_env(env)
+            out = subprocess.run(cmd.split(), capture_output=True, env=env)
+
+            # We don't check the accuracy against eager here because some
+            # of the combination between model and precision can not
+            # pass that accuracy test. But it's still valuable to make
+            # sure we generate bitwise equivalent result from run to run.
+            # self.assertTrue("pass" in out.stdout.decode())
+
+            cmd = (
+                f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
+                + f" --devices {device}"
+                + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
+                + f" --disable-cudagraphs --compare-model-outputs-with={saved_pkl}"
+            )
+            print("Command", cmd)
+
+            # distort benchmarking results
+            env["TORCHINDUCTOR_DISTORT_BENCHMARKING_RESULT"] = "inverse"
+            out = subprocess.run(cmd.split(), capture_output=True, env=env)
+            self.assertTrue(
+                "The result is bitwise equivalent to the previously saved result"
+                in out.stdout.decode(),
+                lambda msg: (
+                    f"{msg}\nstdout: {out.stdout.decode()}, stderr: {out.stderr.decode()}"
+                ),
+            )
+
+
+instantiate_device_type_tests(
+    DeterministicTestRun2Run,
+    globals(),
+    only_for="cuda",
+)
 
 
 @unittest.skipIf(not HAS_TRITON, "requires triton")
@@ -244,93 +339,6 @@ class DeterministicTestAccelerator(TestCase):
         for _ in range(5):
             self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
         self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
-
-
-class DeterministicTestReorderForLocality(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def test_reorder_for_locality_preserves_randint_order(self):
-        with inductor_config.patch(fallback_random=True):
-
-            def fn():
-                torch.manual_seed(0)
-                out = torch.randint(0, 100, (4, 1), dtype=torch.int64)
-                _ = torch.randint(0, 100, (2, 1), dtype=torch.int64)
-                return out
-
-            compiled = torch.compile(fn, backend="inductor")
-
-            torch.manual_seed(0)
-            eager = fn()
-
-            torch.manual_seed(0)
-            compiled_out = compiled()
-
-            torch.testing.assert_close(eager, compiled_out)
-
-
-@unittest.skipIf(not HAS_TRITON, "requires triton")
-class DeterministicTestRun2Run(TestCase):
-    hw_classification = HardwareClassification.CUDA
-
-    @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180681")
-    @unittest.skipIf(IS_FBCODE, "Skipping run2run determinism test in fbcode")
-    @parametrize("model_name", ["GoogleFnet", "BertForMaskedLM", "DistillGPT2"])
-    @parametrize("training_or_inference", ["training", "inference"])
-    @parametrize("precision", ["float32", "bfloat16", "float16", "amp"])
-    def test_run2run_determinism(self, model_name, training_or_inference, precision):
-        """
-        Test run2run determinism for a few huggingface models.
-
-        The test assumes benchmarks/dynamo/huggingface.py can be found from
-        the current working directory.
-        """
-
-        def _setup_env(env):
-            env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"  # disable autotune cache
-            env["TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE"] = "0"
-            env["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "0"
-            if enable_determinism:
-                env["TORCHINDUCTOR_DETERMINISTIC"] = "1"
-
-        # set to false if you want to check how the test fails without
-        # the deterministic mode
-        enable_determinism = True
-        with tempfile.TemporaryDirectory() as tmpdir:
-            saved_pkl = os.path.join(tmpdir, "saved.pkl")
-            cmd = (
-                f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
-                + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
-                + f" --disable-cudagraphs --save-model-outputs-to={saved_pkl}"
-            )
-            print("Command", cmd)
-            env = os.environ.copy()
-            _setup_env(env)
-            out = subprocess.run(cmd.split(), capture_output=True, env=env)
-
-            # We don't check the accuracy against eager here because some
-            # of the combination between model and precision can not
-            # pass that accuracy test. But it's still valuable to make
-            # sure we generate bitwise equivalent result from run to run.
-            # self.assertTrue("pass" in out.stdout.decode())
-
-            cmd = (
-                f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
-                + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
-                + f" --disable-cudagraphs --compare-model-outputs-with={saved_pkl}"
-            )
-            print("Command", cmd)
-
-            # distort benchmarking results
-            env["TORCHINDUCTOR_DISTORT_BENCHMARKING_RESULT"] = "inverse"
-            out = subprocess.run(cmd.split(), capture_output=True, env=env)
-            self.assertTrue(
-                "The result is bitwise equivalent to the previously saved result"
-                in out.stdout.decode(),
-                lambda msg: (
-                    f"{msg}\nstdout: {out.stdout.decode()}, stderr: {out.stderr.decode()}"
-                ),
-            )
 
 
 instantiate_device_type_tests(
