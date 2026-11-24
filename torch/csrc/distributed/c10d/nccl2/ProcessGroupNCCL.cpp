@@ -350,12 +350,24 @@ void ProcessGroupNCCL::initNcclResources() {
       nccl_api_->commCount(nccl_comm_, &comm_size_),
       "NCCL Count failed");
 
+  // Before the watchdog starts, because init() has not set init_state_ yet, so
+  // after a failure the destructor would neither stop the watchdog nor abort
+  // the communicator. Attaching raises if a MemPool segment cannot get its
+  // symmetric window.
+  try {
+    attachMemoryHook();
+  } catch (...) {
+    abortCommAndDetachMemory(
+        options_c10d_->timeout,
+        "NCCL Abort failed after attaching MemPools failed",
+        /*ignoreErrors=*/true);
+    throw;
+  }
+  publishComm();
+
   if (!blocking_wait_ && !shutdown_) {
     timeout_thread_ = std::thread(&ProcessGroupNCCL::timeoutWatchdog, this);
   }
-
-  attachMemoryHook();
-  publishComm();
 }
 
 void ProcessGroupNCCL::initFromComm(
@@ -680,17 +692,9 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  detachMemoryHook();
   retireComm();
-  if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
-    nccl_comm_ = nullptr;
-  }
+  abortCommAndDetachMemory(
+      options_c10d_->timeout, "NCCL Abort failed", /*ignoreErrors=*/false);
 }
 
 void ProcessGroupNCCL::stopWatchdog() {

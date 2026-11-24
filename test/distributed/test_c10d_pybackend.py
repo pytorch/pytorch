@@ -5,6 +5,7 @@ import gc
 import inspect
 import os
 import types
+import unittest
 import weakref
 from datetime import timedelta
 
@@ -31,6 +32,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    TEST_CUDA,
     TestCase,
 )
 
@@ -392,6 +394,26 @@ def create_process_group(backend):
     group._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
     group._set_group_name("pybackend-test")
     group._set_group_desc("python backend test")
+    return group
+
+
+class WindowBackend(RecordingBackend):
+    def __init__(self):
+        super().__init__(0, 1)
+        self.windows = []
+
+    def register_window(self, ptr, size):
+        self.windows.append(ptr)
+
+    def deregister_window(self, ptr):
+        self.windows.remove(ptr)
+
+
+def create_cuda_process_group(backend):
+    group = create_process_group(backend)
+    group._register_backend(
+        torch.device("cuda"), dist.ProcessGroup.BackendType.CUSTOM, backend
+    )
     return group
 
 
@@ -850,6 +872,27 @@ class TestPyBackend(TestCase):
         group.shutdown()
         self.assertTrue(backend.aborted)
         self.assertTrue(backend.shut_down)
+
+    @unittest.skipUnless(TEST_CUDA and dist.is_nccl_available(), "needs CUDA and NCCL")
+    def test_new_mem_pool_windows(self) -> None:
+        backend = WindowBackend()
+        group = create_cuda_process_group(backend)
+        with self.assertRaisesRegex(RuntimeError, "does not support getMemAllocator"):
+            dist._new_mem_pool([group], symmetric=True)
+        # The memory comes from an nccl2 backend that has no communicator.
+        opts = dist.ProcessGroupNCCL2.Options()
+        opts.lazy_init = True
+        memory = dist.ProcessGroupNCCL2(dist.HashStore(), 0, 1, opts).mem_allocator
+        pool = dist._new_mem_pool([group], allocator=memory, symmetric=True)
+        with torch.cuda.use_mem_pool(pool):
+            tensor = torch.empty(1024, device="cuda")
+        self.assertEqual(len(backend.windows), 1)
+        del tensor, pool
+        self.assertEqual(backend.windows, [])
+        # A backend without register_window cannot back the pool.
+        other = create_cuda_process_group(RecordingBackend(0, 1))
+        with self.assertRaisesRegex(RuntimeError, "does not support MemPools"):
+            dist._new_mem_pool([other], allocator=memory)
 
     @requires_gloo()
     def test_allocate_tensor_from_cpp(self) -> None:

@@ -410,6 +410,38 @@ class PyBackend : public Backend {
         std::shared_ptr<c10::Allocator>, Backend, getMemAllocator);
   }
 
+  // A Python backend supports dist._new_mem_pool windows by defining
+  // register_window(ptr, size) and deregister_window(ptr), with ptr an int.
+  // It has no communicator for the allocator to attach to.
+  void attachWindowAllocator(
+      const std::shared_ptr<WindowAllocator>& allocator) override {
+    pybind11::gil_scoped_acquire gil;
+    if (!pybind11::get_override(
+            static_cast<const Backend*>(this), "register_window")) {
+      Backend::attachWindowAllocator(allocator);
+    }
+  }
+
+  void registerWindow(void* ptr, size_t size) override {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "register_window");
+    if (override) {
+      override(reinterpret_cast<uintptr_t>(ptr), size);
+      return;
+    }
+    Backend::registerWindow(ptr, size);
+  }
+
+  void deregisterWindow(void* ptr) override {
+    pybind11::gil_scoped_acquire gil;
+    pybind11::function override = pybind11::get_override(
+        static_cast<const Backend*>(this), "deregister_window");
+    if (override) {
+      override(reinterpret_cast<uintptr_t>(ptr));
+    }
+  }
+
   at::Tensor allocateTensor(long size, at::TensorOptions options = {})
       override {
     pybind11::gil_scoped_acquire gil;
