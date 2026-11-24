@@ -350,12 +350,15 @@ void ProcessGroupNCCL::initNcclResources() {
       nccl_api_->commCount(nccl_comm_, &comm_size_),
       "NCCL Count failed");
 
+  // Before the watchdog starts: attaching can raise (a symm=True MemPool
+  // segment that cannot get a window), and the destructor of a group that
+  // never finished initializing does not stop the watchdog.
+  attachMemoryHook();
+  publishComm();
+
   if (!blocking_wait_ && !shutdown_) {
     timeout_thread_ = std::thread(&ProcessGroupNCCL::timeoutWatchdog, this);
   }
-
-  attachMemoryHook();
-  publishComm();
 }
 
 void ProcessGroupNCCL::initFromComm(
@@ -644,15 +647,6 @@ void ProcessGroupNCCL::finalize() {
     // to be built first. A check macro would raise before the cleanup ran.
     // @allow-raw-throw: abortNcclComm() nulls the comm it reads
     throw std::move(ncclException);
-  }
-
-  if (memPool_) {
-    try {
-      deregisterMemPool(memPool_.get());
-    } catch (const std::exception& error) {
-      TC_LOG(ERROR, this) << "Failed to deregister tensor allocation pool: "
-                          << error.what();
-    }
   }
 
   event_pool_->clear();
