@@ -88,6 +88,11 @@ def make_cpp_wrapper_test(orig_test, **extra_args):
     return fn
 
 
+# fp32 accumulation-order divergence between the triton template and the vendor GEMM
+# at K=4096: hipblasLt (issue #196494) and oneDNN (intel/torch-xpu-ops#6391).
+GEMM_TOL = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM or GPU_TYPE == "xpu" else {}
+
+
 @config.patch(
     {
         "triton.multi_kernel": int(os.environ.get("TORCHINDUCTOR_MULTI_KERNEL", "1")),
@@ -339,7 +344,6 @@ class MultiKernelTest(TestCase):
 
     @requires_triton()
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    @skipIfXpu(msg="driver issue, torch-xpu-ops: 2295")
     def test_triton_gemm(self):
         def fn(x, y):
             return x @ y
@@ -361,13 +365,10 @@ class MultiKernelTest(TestCase):
         # One for the first pass and one for the second pass.
         # We mainly care about the wrapper for the final pass here.
         wrapper_code = wrapper_code[-1]
-        # fp32 accumulation-order divergence between the triton template and
-        # hipblasLt at K=4096; measured and derived in issue #196494.
-        rocm_tol = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM else {}
-        self.assertEqual(ref, act, **rocm_tol)
+        self.assertEqual(ref, act, **GEMM_TOL)
         self.assertTrue(_contains_size_hint_multi_kernel_code(wrapper_code))
 
-    @skipIfXpu(msg="driver issue, torch-xpu-ops: 2295")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6392")
     @requires_triton()
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_triton_relu_fused_gemm(self):
@@ -391,10 +392,7 @@ class MultiKernelTest(TestCase):
         # One for the first pass and one for the second pass.
         # We mainly care about the wrapper for the final pass here.
         wrapper_code = wrapper_code[-1]
-        # fp32 accumulation-order divergence between the triton template and
-        # hipblasLt at K=4096; measured and derived in issue #196494.
-        rocm_tol = {"atol": 2e-3, "rtol": 1e-3} if TEST_WITH_ROCM else {}
-        self.assertEqual(ref, act, **rocm_tol)
+        self.assertEqual(ref, act, **GEMM_TOL)
         self.assertTrue(_contains_size_hint_multi_kernel_code(wrapper_code))
 
     @parametrize("force_kernel", (0, 1))
