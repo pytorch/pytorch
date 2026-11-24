@@ -84,7 +84,6 @@ class DeterministicTestGeneric(TestCase):
 
 
 @unittest.skipIf(not HAS_TRITON, "requires triton")
-@instantiate_parametrized_tests
 class DeterministicTestRun2Run(TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -150,13 +149,6 @@ class DeterministicTestRun2Run(TestCase):
                     f"{msg}\nstdout: {out.stdout.decode()}, stderr: {out.stderr.decode()}"
                 ),
             )
-
-
-instantiate_device_type_tests(
-    DeterministicTestRun2Run,
-    globals(),
-    only_for="cuda",
-)
 
 
 @unittest.skipIf(not HAS_TRITON, "requires triton")
@@ -342,11 +334,18 @@ class DeterministicTestAccelerator(TestCase):
 
 
 instantiate_device_type_tests(
+    DeterministicTestRun2Run,
+    globals(),
+    only_for="cuda",
+)
+
+instantiate_device_type_tests(
     DeterministicTestAccelerator,
     globals(),
     except_for="cpu",
     allow_xpu=True,
 )
+
 
 if __name__ == "__main__":
     from torch.utils._triton import has_triton
