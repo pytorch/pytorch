@@ -384,8 +384,8 @@ def _assert_bitwise_eq(a: torch.Tensor, b: torch.Tensor) -> None:
     torch.testing.assert_close(a.view(torch.uint8), b.view(torch.uint8), rtol=0, atol=0)
 
 
-class TestMXFPReferenceNumerics(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestMXFPReferenceDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def test_f32_to_e8m0_rceil(self, device):
         # copied from
@@ -395,7 +395,7 @@ class TestMXFPReferenceNumerics(TestCase):
 
     @parametrize("quantize_fn", _MXFP8_IMPLEMENTATIONS)
     @parametrize("input_dtype", (torch.float32, torch.bfloat16))
-    def test_mxfp8_corner_case_bytes(self, quantize_fn, input_dtype, device):
+    def test_mxfp8_corner_case_bytes(self, device, quantize_fn, input_dtype):
         if (
             quantize_fn is not _quantize_mxfp_reference_nd
             and not PLATFORM_SUPPORTS_MXFP8_CAST
@@ -413,7 +413,7 @@ class TestMXFPReferenceNumerics(TestCase):
     @parametrize("quantize_fn", _MXFP4_IMPLEMENTATIONS)
     @parametrize("transposed", (False, True))
     @parametrize("dtype", (torch.float32, torch.bfloat16))
-    def test_mxfp4_corner_case_bytes(self, quantize_fn, transposed, dtype, device):
+    def test_mxfp4_corner_case_bytes(self, device, quantize_fn, transposed, dtype):
         if (
             quantize_fn is not _quantize_mxfp_reference_nd
             and not PLATFORM_SUPPORTS_MXFP8_CAST
@@ -444,6 +444,10 @@ class TestMXFPReferenceNumerics(TestCase):
         assert_mxfp4_semantics(
             qdata[: len(cases.names)], scales[: len(cases.names)], cases
         )
+
+
+class TestMXFPReferenceNumerics(TestCase):
+    hw_classification = HardwareClassification.CUDA
 
     @parametrize("qdata_dtype", (torch.float8_e4m3fn, torch.float4_e2m1fn_x2))
     @parametrize(
@@ -1863,6 +1867,9 @@ class TestQuantizeTensorMeta(TestCase):
             )
 
 
+instantiate_device_type_tests(
+    TestMXFPReferenceDevice, globals(), except_for="cpu", allow_xpu=True
+)
 instantiate_device_type_tests(TestMXFPReferenceNumerics, globals(), only_for="cuda")
 
 if __name__ == "__main__":
