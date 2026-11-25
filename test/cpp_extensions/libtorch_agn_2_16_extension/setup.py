@@ -58,6 +58,7 @@ def get_extension():
         extra_compile_args["cxx"].append("-fdiagnostics-color=always")
 
     mps_available = torch.backends.mps.is_available()
+    xpu_available = torch.xpu.is_available()
 
     sources = [
         s
@@ -65,6 +66,7 @@ def get_extension():
         for s in d.glob("**/*.cpp")
         if s.name != "pyobject_interop_module.cpp"
         and (s.parent.name != "mps" or mps_available)
+        and (s.parent.name != "xpu" or xpu_available)
     ]
 
     extension = CppExtension
@@ -86,6 +88,10 @@ def get_extension():
 
     if mps_available:
         extra_compile_args["cxx"].append("-DUSE_MPS")
+
+    if xpu_available:
+        extra_compile_args["cxx"].append("-DUSE_XPU")
+        libraries.append("torch_xpu")
 
     interop_cxx = ["-DTORCH_TARGET_VERSION=0x0210000000000000"]
     if not IS_WINDOWS:
