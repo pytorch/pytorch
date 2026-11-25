@@ -608,6 +608,7 @@ def _deregister_pytree_node(
             del SERIALIZED_TYPE_TO_PYTHON_TYPE[node_def.serialized_type_name]
         del SUPPORTED_SERIALIZED_TYPES[cls]
         CONSTANT_NODES.discard(cls)
+        treespec_loads.cache_clear()
 
     if not _cxx_pytree_exists:
         return
@@ -702,6 +703,8 @@ def _private_register_pytree_node(
         # cannot name one of them.
         if serialized_type_name != NO_SERIALIZED_TYPE_NAME_FOUND:
             SERIALIZED_TYPE_TO_PYTHON_TYPE[serialized_type_name] = cls
+        # A cached spec holds the type that its names pointed to before.
+        treespec_loads.cache_clear()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1051,6 +1054,19 @@ def _deque_flatten_with_keys(
 
 def _deque_unflatten(values: Iterable[T], context: Context) -> deque[T]:
     return deque(values, maxlen=context)
+
+
+# Defined before the registrations below, which clear its cache.
+@functools.lru_cache
+def treespec_loads(serialized: str) -> "TreeSpec":
+    protocol, json_schema = json.loads(serialized)
+
+    if protocol in _SUPPORTED_PROTOCOLS:
+        return _SUPPORTED_PROTOCOLS[protocol].json_to_treespec(json_schema)
+    raise ValueError(
+        f"Unknown protocol {protocol}. "
+        f"Available protocols: {list(_SUPPORTED_PROTOCOLS.keys())}",
+    )
 
 
 _private_register_pytree_node(
@@ -2157,18 +2173,6 @@ def treespec_dumps(treespec: TreeSpec, protocol: int | None = None) -> str:
 
     str_spec = json.dumps((protocol, dataclasses.asdict(json_spec)), cls=EnumEncoder)
     return str_spec
-
-
-@functools.lru_cache
-def treespec_loads(serialized: str) -> TreeSpec:
-    protocol, json_schema = json.loads(serialized)
-
-    if protocol in _SUPPORTED_PROTOCOLS:
-        return _SUPPORTED_PROTOCOLS[protocol].json_to_treespec(json_schema)
-    raise ValueError(
-        f"Unknown protocol {protocol}. "
-        f"Available protocols: {list(_SUPPORTED_PROTOCOLS.keys())}",
-    )
 
 
 class _Asterisk(str):

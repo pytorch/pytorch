@@ -1211,7 +1211,6 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
             cls, serialized_type_name=f"test_pytree.{cls.__name__}"
         )
         self.addCleanup(python_pytree._deregister_pytree_node, cls)
-        self.addCleanup(python_pytree.treespec_loads.cache_clear)
         spec = python_pytree.tree_structure(tree)
         self.assertEqual(
             python_pytree.treespec_loads(python_pytree.treespec_dumps(spec)), spec
@@ -1528,6 +1527,21 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
         with self.assertWarnsRegex(UserWarning, "Overwriting"):
             register(First, "c")
         self.assertIs(names["test_pytree.register_again.b"], Second)
+
+    def test_treespec_loads_sees_registry_changes(self):
+        # The cache must not return a type after its name moved or went away.
+        name = "test_pytree.treespec_loads_cache"
+        classes = (type("First", (), {}), type("Second", (), {}))
+        for cls in classes:
+            python_pytree._private_register_pytree_node(
+                cls, lambda x: ([], None), lambda *_: None, serialized_type_name=name
+            )
+            spec = python_pytree.treespec_dumps(python_pytree.tree_structure(cls()))
+            self.assertIs(python_pytree.treespec_loads(spec).type, cls)
+        for cls in classes:
+            python_pytree._deregister_pytree_node(cls)
+        with self.assertRaisesRegex(NotImplementedError, "is not registered"):
+            python_pytree.treespec_loads(spec)
 
     @skipIfTorchDynamo(msg="https://github.com/pytorch/pytorch/issues/182645")
     def test_constant(self):
