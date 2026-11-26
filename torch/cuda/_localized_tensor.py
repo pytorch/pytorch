@@ -34,7 +34,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch
 from torch.cuda import green_contexts
-from torch.cuda.memory import LocalizedAllocator, MemPool
+from torch.cuda.memory import _LocalizationMemPool, LocalizedAllocator, MemPool
 
 
 # torch.nn is imported lazily inside the functions that need it; importing it
@@ -134,13 +134,14 @@ class _LocalizationPools:
     """Pools shared by parameters localized together on one device."""
 
     def __init__(self, ctx: _LocalizationContext) -> None:
-        from torch._inductor.cudagraph_trees import _CudagraphManagedMemPool
-
         self.ctx = ctx
         # Native pools bind to the current device, independently of the allocator.
         with torch.cuda.device(ctx.device):
             self.mempools = tuple(
-                _CudagraphManagedMemPool(LocalizedAllocator(i, device=ctx.device).allocator())
+                _LocalizationMemPool(
+                    LocalizedAllocator(i, device=ctx.device).allocator(),
+                    LocalizedAllocator(i, device=ctx.device).allocator(),
+                )
                 for i in range(ctx.num_partitions)
             )
             self.weight_pools = tuple(

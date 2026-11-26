@@ -628,7 +628,7 @@ class GraphLowering(torch.fx.Interpreter):
         # aot_inductor.cudagraphs rejects such graphs.
         self.input_as_strided_node: torch.fx.Node | None = None
         self.kernel_free_cudagraph: bool = False
-        # External object indices of the _CudagraphManagedMemPools the graph uses.
+        # External object indices of the user MemPools the graph allocates from.
         self.cudagraph_mempool_indices: OrderedSet[int] = OrderedSet()
         # How this compile is split into partitions, and what for. Without a
         # plan it follows config.graph_partition, which is patched off during
@@ -2035,20 +2035,6 @@ class GraphLowering(torch.fx.Interpreter):
             return None
         return custom["mempool"], custom["mempool_device"]
 
-    @staticmethod
-    def _mempool_is_cudagraph_managed(node_mempool: tuple[int, int]) -> bool:
-        """True if cudagraph trees can manage the user MemPool of a node.
-
-        ``node_mempool`` is ``(user_object_index, device)``.
-        """
-        from torch._dynamo.graph_bytecode_inputs import get_external_object_by_index
-        from torch._inductor.cudagraph_trees import _CudagraphManagedMemPool
-
-        pool = get_external_object_by_index(node_mempool[0])
-        return config.triton.cudagraph_trees and isinstance(
-            pool, _CudagraphManagedMemPool
-        )
-
     def _realize_inputs_at_context_boundaries(self, n: torch.fx.Node) -> None:
         """Realize IR inputs that are in a different stream or mempool context.
 
@@ -2125,14 +2111,10 @@ class GraphLowering(torch.fx.Interpreter):
             self._realize_inputs_at_context_boundaries(n)
         node_mempool = self._get_node_mempool(n)
         if node_mempool is not None:
-            if self._mempool_is_cudagraph_managed(node_mempool):
-                self.cudagraph_mempool_indices.add(node_mempool[0])
-            elif self.disable_cudagraphs_reason is None:
-                # Capture allocates from the private pool, which breaks routing to
-                # an explicit user pool unless cudagraph trees manage that pool.
-                self.disable_cudagraphs_reason = (
-                    "user CUDA MemPool contexts are not compatible with CUDA graphs"
-                )
+            # Capture allocates from the private pool, which breaks routing to an
+            # explicit user pool unless cudagraph trees manage that pool; see
+            # _get_mempool_cudagraph_fail_reason.
+            self.cudagraph_mempool_indices.add(node_mempool[0])
         # Populate fx_fqn_map for n itself if it has nn_module_stack.
         # Every FX node is processed by run_node exactly once, so iterating
         # over n (not the accumulated origins) gives us a complete map by the
