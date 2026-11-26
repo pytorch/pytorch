@@ -5418,7 +5418,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         ):
             if marked is not None and not all(arg.is_tensor() for arg in marked):
                 unimplemented(
-                    gb_type="autograd.Function context mark with a non-tensor argument",
+                    gb_type="autograd.Function.apply: mark with a non-tensor argument",
                     context=f"{method} {marked}",
                     explanation=f"ctx.{method} only accepts tensors.",
                     hints=[*graph_break_hints.USER_ERROR],
@@ -5444,11 +5444,14 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # If users call ctx.mark_non_differentiable, we should capture these output tensors who
         # are marked as non-differentiable and pass them to ApplyTemplate
         # at torch._functorch.autograd_function.AutogradFunctionApply for reconstruction.
+        def fake_id(vt: VariableTracker) -> int:
+            return id(extract_fake_example_value(vt.as_proxy().node))
+
         # A marked output is matched by fake value, which follows the marked
         # tensor through in-place ops.
         non_differentiable_idx, _ = self.marked_output_indices(
             {id(fake) for fake in fwd_non_differentiable_fakes or ()},
-            lambda vt: id(extract_fake_example_value(vt.as_proxy().node)),
+            fake_id,
             fwd_out,
             fwd_graph_output_vts,
         )
@@ -5464,6 +5467,21 @@ class AutogradFunctionApplyVariable(VariableTracker):
             fwd_graph_output_vts,
         )
         if not all_dirty_returned:
+            _, all_dirty_returned_by_value = self.marked_output_indices(
+                {fake_id(vt) for vt in fwd_dirty or ()},
+                fake_id,
+                fwd_out,
+                fwd_graph_output_vts,
+            )
+            if all_dirty_returned_by_value:
+                unimplemented(
+                    gb_type="autograd.Function.apply: mark_dirty input returned through an in-place op",
+                    context="",
+                    explanation="Dynamo only supports ctx.mark_dirty when each "
+                    "dirty input is returned from forward as is, not as the "
+                    "result of another in-place op on it.",
+                    hints=[*graph_break_hints.SUPPORTABLE],
+                )
             unimplemented(
                 gb_type="autograd.Function.apply: mark_dirty input not returned",
                 context="",

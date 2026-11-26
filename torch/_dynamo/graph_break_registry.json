@@ -2532,7 +2532,7 @@
   ],
   "GB6358": [
     {
-      "Gb_type": "autograd.Function context mark with a non-tensor argument",
+      "Gb_type": "autograd.Function.apply: mark with a non-tensor argument",
       "Context": "{method} {marked}",
       "Explanation": "ctx.{method} only accepts tensors.",
       "Hints": [
@@ -5081,6 +5081,16 @@
       ]
     }
   ],
+  "GB5901": [
+    {
+      "Gb_type": "autograd.Function.apply: mark_dirty input returned through an in-place op",
+      "Context": "",
+      "Explanation": "Dynamo only supports ctx.mark_dirty when each dirty input is returned from forward as is, not as the result of another in-place op on it.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0949": [
     {
       "Gb_type": "Unsupported generator frame attribute",
@@ -5679,16 +5689,6 @@
       "Explanation": "Attempted to generate PUSH_NULL instruction in Python < 3.11; where this instruction does not exist.",
       "Hints": [
         "This is likely to be a Dynamo bug. Please report an issue to PyTorch."
-      ]
-    }
-  ],
-  "GB5739": [
-    {
-      "Gb_type": "Unsupported autograd.Function context `mark_non_differentiable`",
-      "Context": "call_method {self} mark_non_differentiable",
-      "Explanation": "Dynamo only supports tracing ctx.mark_non_differentiable inside autograd.Function.apply.",
-      "Hints": [
-        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ],

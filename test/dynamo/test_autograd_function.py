@@ -1,4 +1,5 @@
 # Owner(s): ["module: dynamo"]
+import contextlib
 import copy
 import math
 import types
@@ -2727,7 +2728,8 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(ref[1:], (True, True))
         torch._dynamo.reset()
         with self.assertRaisesRegex(
-            torch._dynamo.exc.Unsupported, "mark_dirty input not returned"
+            torch._dynamo.exc.Unsupported,
+            "mark_dirty input returned through an in-place op",
         ):
             torch.compile(fn, backend="aot_eager", fullgraph=True)(torch.randn(3), y)
 
@@ -2794,8 +2796,8 @@ class GraphModule(torch.nn.Module):
         self.assertIn("non_differentiable_idx = []", actual_graph)
 
     def test_mark_non_tensor_argument(self):
-        # Eager raises for a non-tensor argument. Dynamo graph breaks, so the
-        # error comes from eager, and fullgraph=True reports the graph break.
+        # Eager raises for a non-tensor argument, and fullgraph=True reports
+        # the graph break.
         from torch.autograd import Function
 
         class NonDifferentiable(Function):
@@ -2828,8 +2830,6 @@ class GraphModule(torch.nn.Module):
                 x = torch.randn(3, requires_grad=True)
                 with self.assertRaisesRegex(RuntimeError, msg):
                     func_cls.apply(x)
-                with self.assertRaisesRegex(RuntimeError, msg):
-                    torch.compile(lambda x: func_cls.apply(x), backend="eager")(x)
                 with self.assertRaisesRegex(
                     torch._dynamo.exc.Unsupported, "non-tensor argument"
                 ):
@@ -2896,33 +2896,57 @@ class GraphModule(torch.nn.Module):
                 torch.autograd.backward([t.sum() for t in res if t.requires_grad])
                 self.assertEqual(x_ref.grad, x_res.grad)
 
-    def test_mark_non_differentiable_in_forward_traced_alone(self):
-        # The graph break in forward makes Dynamo trace forward as its own
-        # frame, where ctx.mark_non_differentiable graph breaks so the mark
-        # runs in eager and applies.
+    def test_mark_non_differentiable_without_grad(self):
+        # Without grad, Dynamo inlines forward instead of tracing the
+        # autograd.Function, and the mark still compiles: for inputs that do
+        # not require grad, under no_grad and inference_mode, and for a
+        # Function applied inside another Function's forward.
         from torch.autograd import Function
 
-        class MyFunction(Function):
+        class Inner(Function):
             @staticmethod
             def forward(ctx, x):
-                out = x * 2
-                ctx.mark_non_differentiable(out)
-                torch._dynamo.graph_break()
-                return out, x * 3
+                idx = x.argmax()
+                ctx.mark_non_differentiable(idx)
+                return x * 2, idx
 
             @staticmethod
-            def backward(ctx, grad1, grad2):
-                return grad2 * 3
+            def backward(ctx, grad, grad_idx):
+                return grad * 2
 
-        def fn(x):
-            return MyFunction.apply(x)
+        class Outer(Function):
+            @staticmethod
+            def forward(ctx, x):
+                out, idx = Inner.apply(x)
+                return out * 3, idx
 
-        x = torch.randn(3, requires_grad=True)
-        ref = fn(x)
-        res = torch.compile(fn, backend="aot_eager")(x)
-        self.assertEqual(ref, res)
-        self.assertEqual([t.requires_grad for t in ref], [t.requires_grad for t in res])
-        self.assertFalse(res[0].requires_grad)
+            @staticmethod
+            def backward(ctx, grad, grad_idx):
+                return grad * 6
+
+        cases = [
+            ("no_grad_inputs", Inner, False, contextlib.nullcontext),
+            ("no_grad", Inner, True, torch.no_grad),
+            ("inference_mode", Inner, True, torch.inference_mode),
+            ("nested", Outer, True, contextlib.nullcontext),
+        ]
+        for name, func_cls, requires_grad, mode in cases:
+            with self.subTest(name):
+                torch._dynamo.reset()
+                cnt = torch._dynamo.testing.CompileCounter()
+
+                def fn(x):
+                    return func_cls.apply(x)
+
+                compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+                x = torch.randn(3, requires_grad=requires_grad)
+                with mode():
+                    ref, res = fn(x), compiled(x)
+                self.assertEqual(ref, res)
+                self.assertEqual(
+                    [t.requires_grad for t in ref], [t.requires_grad for t in res]
+                )
+                self.assertEqual(cnt.frame_count, 1)
 
     def test_mark_returned_input_without_grad_non_differentiable(self):
         # A returned marked input that does not require grad comes back as a

@@ -1377,14 +1377,6 @@ class AutogradFunctionContextVariable(UserDefinedObjectVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         no_keywords(tx, "mark_non_differentiable", kwargs)
-        if getattr(self, "proxy", None) is None:
-            unimplemented(
-                gb_type="Unsupported autograd.Function context `mark_non_differentiable`",
-                context=f"call_method {self} mark_non_differentiable",
-                explanation="Dynamo only supports tracing "
-                "ctx.mark_non_differentiable inside autograd.Function.apply.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
         # Take the fake values now, because a marked intermediate can lose its
         # proxy later (see taint_filtered_vt).
         self.non_differentiable_fakes = [
