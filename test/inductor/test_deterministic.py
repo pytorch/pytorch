@@ -18,7 +18,6 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     HardwareClassification,
-    instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
     skipIfRocm,
@@ -27,6 +26,10 @@ from torch.testing._internal.inductor_utils import HAS_TRITON, HAS_GPU_AND_TRITO
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+
+requires_triton = skipIf(
+    not has_triton(), "requires triton for CUDA or XPU", device_type=("cuda", "xpu")
+)
 
 
 class DeterministicTestGeneric(TestCase):
@@ -151,7 +154,6 @@ class DeterministicTestRun2Run(TestCase):
             )
 
 
-@unittest.skipIf(not HAS_TRITON, "requires triton")
 class DeterministicTestAccelerator(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -159,6 +161,10 @@ class DeterministicTestAccelerator(TestCase):
         super().setUp()
         self._exit_stack = contextlib.ExitStack()
         self._exit_stack.enter_context(fresh_cache())
+        # Keep deterministic state from leaking between tests: some tests turn
+        # deterministic algorithms on without restoring them.
+        self._exit_stack.enter_context(inductor_config.patch(deterministic=False))
+        self._exit_stack.enter_context(DeterministicGuard(False))
 
     def tearDown(self) -> None:
         self._exit_stack.close()
@@ -194,6 +200,7 @@ class DeterministicTestAccelerator(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["pad_mm_bench"] > 0)
 
+    @requires_triton
     @parametrize("deterministic", [False, True])
     @inductor_config.patch(max_autotune=True)
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
@@ -213,6 +220,7 @@ class DeterministicTestAccelerator(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["select_algorithm_autotune"] > 0)
 
+    @requires_triton
     def test_pointwise_coordesc_tuning(self, device):
         @torch.compile(mode="max-autotune")
         def f(x):
@@ -223,6 +231,7 @@ class DeterministicTestAccelerator(TestCase):
 
         self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
 
+    @requires_triton
     @parametrize("deterministic", [False, True])
     def test_reduction_coordesc_tuning(self, device, deterministic):
         with inductor_config.patch(
@@ -243,6 +252,7 @@ class DeterministicTestAccelerator(TestCase):
             else:
                 self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
 
+    @requires_triton
     @parametrize("fp_fusion", [True, False])
     @parametrize("deterministic", [False, True])
     def test_fp_fusion(self, device, deterministic, fp_fusion):
@@ -253,11 +263,17 @@ class DeterministicTestAccelerator(TestCase):
         ):
             x = torch.randn(16, device=device)
             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode alone keeps FMA contraction.
-        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
+        # Deterministic mode also turns off Triton's contraction.
+        triton_fusion = fp_fusion and not deterministic
+        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
 
-    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
-    def test_pointwise_config_numerics(self, device):
+    @requires_triton
+    @parametrize(
+        "deterministic,fp_fusion",
+        [(True, True), (False, False)],
+        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
+    )
+    def test_pointwise_config_numerics(self, device, deterministic, fp_fusion):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
@@ -276,6 +292,12 @@ class DeterministicTestAccelerator(TestCase):
 
             torch._dynamo.reset()
             with (
+                inductor_config.patch(
+                    {
+                        "deterministic": deterministic,
+                        "triton.enable_fp_fusion": fp_fusion,
+                    }
+                ),
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
@@ -332,6 +354,20 @@ class DeterministicTestAccelerator(TestCase):
             self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
         self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
 
+    @requires_triton
+    @inductor_config.patch(deterministic=True)
+    def test_deterministic_flag_survives_compile(self, device):
+        # Dynamo restores the deterministic-algorithms state after each frame;
+        # that must not turn off Inductor's deterministic mode.
+        from torch._inductor.utils import run_and_get_code
+
+        x = torch.randn(16, device=device)
+        for fn in (lambda x: x + 1, lambda x: x * 2):
+            torch._dynamo.reset()
+            _, (code,) = run_and_get_code(torch.compile(fn), x)
+            self.assertIn("'deterministic': True", code)
+        self.assertTrue(inductor_config.deterministic)
+
 
 instantiate_device_type_tests(
     DeterministicTestRun2Run,
@@ -348,7 +384,5 @@ instantiate_device_type_tests(
 
 
 if __name__ == "__main__":
-    from torch.utils._triton import has_triton
-
     if has_triton():
         run_tests()
