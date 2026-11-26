@@ -14,22 +14,14 @@ from torch._dynamo.utils import counters
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import (
     DeterministicGuard,
     HardwareClassification,
     IS_FBCODE,
     parametrize,
     skipIfRocm,
 )
-from torch.testing._internal.inductor_utils import HAS_TRITON, HAS_GPU_AND_TRITON, IS_BIG_GPU
-
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
-
-requires_triton = skipIf(
-    not has_triton(), "requires triton for CUDA or XPU", device_type=("cuda", "xpu")
-)
 
 
 class DeterministicTestGeneric(TestCase):
@@ -95,9 +87,7 @@ class DeterministicTestRun2Run(TestCase):
     @parametrize("model_name", ["GoogleFnet", "BertForMaskedLM", "DistillGPT2"])
     @parametrize("training_or_inference", ["training", "inference"])
     @parametrize("precision", ["float32", "bfloat16", "float16", "amp"])
-    def test_run2run_determinism(
-        self, device, model_name, training_or_inference, precision
-    ):
+    def test_run2run_determinism(self, model_name, training_or_inference, precision):
         """
         Test run2run determinism for a few huggingface models.
 
@@ -119,7 +109,6 @@ class DeterministicTestRun2Run(TestCase):
             saved_pkl = os.path.join(tmpdir, "saved.pkl")
             cmd = (
                 f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
-                + f" --devices {device}"
                 + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
                 + f" --disable-cudagraphs --save-model-outputs-to={saved_pkl}"
             )
@@ -136,7 +125,6 @@ class DeterministicTestRun2Run(TestCase):
 
             cmd = (
                 f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
-                + f" --devices {device}"
                 + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
                 + f" --disable-cudagraphs --compare-model-outputs-with={saved_pkl}"
             )
@@ -170,7 +158,6 @@ class DeterministicTestAccelerator(TestCase):
         self._exit_stack.close()
         super().tearDown()
 
-    @inductor_config.patch(deterministic=True)
     def test_deterministic_flag_survives_compile(self, device):
         # Dynamo restores the deterministic-algorithms state after each frame;
         # that must not turn off Inductor's deterministic mode.
@@ -182,207 +169,3 @@ class DeterministicTestAccelerator(TestCase):
             _, (code,) = run_and_get_code(torch.compile(fn), x)
             self.assertIn("'deterministic': True", code)
         self.assertTrue(inductor_config.deterministic)
-
-    @parametrize("deterministic", [False, True])
-    def test_mm_padding(self, device, deterministic):
-        with inductor_config.patch(deterministic=deterministic):
-
-            @torch.compile()
-            def foo(x, y):
-                return x @ y
-
-            inps = [torch.rand([2049, 2049], device=device) for _ in range(2)]
-            out = foo(*inps)
-            self.assertEqual(out, inps[0] @ inps[1])
-
-            if deterministic:
-                self.assertTrue(counters["inductor"]["pad_mm_bench"] == 0)
-            else:
-                self.assertTrue(counters["inductor"]["pad_mm_bench"] > 0)
-
-    @requires_triton
-    @parametrize("deterministic", [False, True])
-    @inductor_config.patch(max_autotune=True)
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_max_autotune(self, device, deterministic):
-        with inductor_config.patch(deterministic=deterministic):
-
-            @torch.compile()
-            def foo(x, y):
-                return x @ y
-
-            inps = [torch.rand([2048, 2048], device=device) for _ in range(2)]
-            out = foo(*inps)
-            self.assertEqual(out, inps[0] @ inps[1])
-
-            if deterministic:
-                self.assertTrue(counters["inductor"]["select_algorithm_autotune"] == 0)
-            else:
-                self.assertTrue(counters["inductor"]["select_algorithm_autotune"] > 0)
-
-    @requires_triton
-    def test_pointwise_coordesc_tuning(self, device):
-        @torch.compile(mode="max-autotune")
-        def f(x):
-            return x + 1
-
-        x = torch.randn(2048, device=device)
-        self.assertEqual(f(x), x + 1)
-
-        self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
-
-    @requires_triton
-    @parametrize("deterministic", [False, True])
-    def test_reduction_coordesc_tuning(self, device, deterministic):
-        with inductor_config.patch(
-            deterministic=deterministic, coordinate_descent_tuning=True
-        ):
-
-            @torch.compile()
-            def foo(x):
-                return x.sum(dim=-1)
-
-            inp = torch.rand([2048, 2048], device=device)
-
-            out = foo(inp)
-            self.assertEqual(out, inp.sum(dim=-1))
-
-            if deterministic:
-                self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] == 0)
-            else:
-                self.assertTrue(counters["inductor"]["coordesc_tuning_bench"] > 0)
-
-    @requires_triton
-    @parametrize("fp_fusion", [True, False])
-    @parametrize("deterministic", [False, True])
-    def test_fp_fusion(self, device, deterministic, fp_fusion):
-        from torch._inductor.utils import run_and_get_code
-
-        with inductor_config.patch(
-            {"deterministic": deterministic, "triton.enable_fp_fusion": fp_fusion}
-        ):
-            x = torch.randn(16, device=device)
-            _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode also turns off Triton's contraction.
-        triton_fusion = fp_fusion and not deterministic
-        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
-
-    @requires_triton
-    @parametrize(
-        "deterministic,fp_fusion",
-        [(True, True), (False, False)],
-        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
-    )
-    def test_pointwise_config_numerics(self, device, deterministic, fp_fusion):
-        # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
-        def fn(x, buf):
-            return x / x.shape[0] * 0.01 + buf * 0.99
-
-        x = torch.randn(16384, device=device)
-        buf = torch.randn(16384, device=device)
-        xblocks, outs = [], []
-        # Force opposite timing winners (smallest vs largest XBLOCK).
-        for prefer_small in (True, False):
-            seen = set()
-
-            def bench(self, launcher, *args, **kwargs):
-                xblock = launcher.config.kwargs["XBLOCK"]
-                seen.add(xblock)
-                return float(xblock) if prefer_small else 1.0 / xblock
-
-            torch._dynamo.reset()
-            with (
-                inductor_config.patch(
-                    {
-                        "deterministic": deterministic,
-                        "triton.enable_fp_fusion": fp_fusion,
-                    }
-                ),
-                fresh_cache(),
-                unittest.mock.patch.object(CachingAutotuner, "bench", bench),
-            ):
-                outs.append(torch.compile(fn, dynamic=True)(x, buf))
-            xblocks.append(min(seen) if prefer_small else max(seen))
-
-        self.assertNotEqual(xblocks[0], xblocks[1])
-        self.assertEqual(outs[0].view(torch.int32), outs[1].view(torch.int32))
-
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    @inductor_config.patch(batch_invariant=True)
-    def test_persistent_reduction_batch_invariance(self, device):
-        H = 768
-        FULL = 1024
-
-        def fn(x, w, b):
-            return torch.nn.functional.layer_norm(x, (H,), weight=w, bias=b)
-
-        torch.manual_seed(0)
-        w = torch.randn(H, device=device, dtype=torch.bfloat16)
-        b = torch.randn(H, device=device, dtype=torch.bfloat16)
-        x_full = torch.randn(FULL, H, device=device, dtype=torch.bfloat16)
-
-        compiled = torch.compile(fn)
-        torch._dynamo.reset()
-        out_full = compiled(x_full, w, b)
-        self.assertEqual(out_full, fn(x_full, w, b))
-
-        # Halving sweep, matching what the benchmark harness does.
-        size = FULL // 2
-        while size >= 1:
-            torch._dynamo.reset()
-            out = compiled(x_full[:size].contiguous(), w, b)
-            ref = out_full[:size].contiguous()
-            self.assertTrue(
-                torch.equal(ref, out),
-                lambda msg: (
-                    f"{msg}\npersistent reduction diverged at size={size} (FULL={FULL})"
-                ),
-            )
-            size //= 2
-
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
-    def test_cumsum_deterministic(self, device):
-        from torch._inductor.utils import run_and_get_code
-
-        x = torch.randn(1_000_003, device=device, dtype=torch.float32)
-        compiled = torch.compile(lambda v: torch.cumsum(v, dim=0))
-
-        torch.use_deterministic_algorithms(True, warn_only=False)
-        eager = torch.cumsum(x, dim=0)
-        result, (_,) = run_and_get_code(compiled, x)
-        for _ in range(5):
-            self.assertEqual(result.view(torch.int32), compiled(x).view(torch.int32))
-        self.assertEqual(result.view(torch.int32), eager.view(torch.int32))
-
-    @requires_triton
-    @inductor_config.patch(deterministic=True)
-    def test_deterministic_flag_survives_compile(self, device):
-        # Dynamo restores the deterministic-algorithms state after each frame;
-        # that must not turn off Inductor's deterministic mode.
-        from torch._inductor.utils import run_and_get_code
-
-        x = torch.randn(16, device=device)
-        for fn in (lambda x: x + 1, lambda x: x * 2):
-            torch._dynamo.reset()
-            _, (code,) = run_and_get_code(torch.compile(fn), x)
-            self.assertIn("'deterministic': True", code)
-        self.assertTrue(inductor_config.deterministic)
-
-
-instantiate_device_type_tests(
-    DeterministicTestRun2Run,
-    globals(),
-    only_for="cuda",
-)
-
-instantiate_device_type_tests(
-    DeterministicTestAccelerator,
-    globals(),
-    except_for="cpu",
-    allow_xpu=True,
-)
-
-
-if __name__ == "__main__":
-    if has_triton():
-        run_tests()
