@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
     from .codegen.multi_kernel import MultiKernelBase
     from .codegen.simd import MemoryCoalescing
-    from .codegen.wrapper import PythonWrapperCodegen
+    from .codegen.wrapper import KernelCallLine, PythonWrapperCodegen
     from .memory import FreeableInputBuffer
     from .tiling_utils import CoalesceVarAnalysis
 
@@ -13867,6 +13867,12 @@ class BaseScheduling:  # noqa: docstring_linter
         that costs more than a load can lower the limit. 0-d scalars always inline.
         """
         return DEFAULT_MAX_INLINE_CONSTANT_NUMEL
+
+    def get_fx_kernel_mutated_arg_indices(
+        self, line: KernelCallLine
+    ) -> tuple[int, ...]:
+        r"""Return the positions written by a compiled kernel launched from FXIR."""
+        raise NotImplementedError
 
     def has_sub_parent_epilogue(self, nodes: Sequence[BaseSchedulerNode]) -> bool:
         """Whether ``nodes`` codegen through the sub-parent staged emitter.
