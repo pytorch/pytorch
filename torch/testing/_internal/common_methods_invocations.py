@@ -24868,10 +24868,6 @@ python_ref_db = [
                          'test_reference_numerics_extremal',
                          device_type='xpu', dtypes=[torch.cfloat, torch.cdouble],
                          active_if=IS_WINDOWS),
-            # intel/torch-xpu-ops/issues/5552
-            DecorateInfo(unittest.expectedFailure, 'TestUnaryUfuncs',
-                         'test_reference_numerics_extremal',
-                         device_type='xpu', dtypes=[torch.cfloat]),
             DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs',
                          'test_reference_numerics_large',
                          device_type='xpu',
