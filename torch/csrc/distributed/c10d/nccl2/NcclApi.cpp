@@ -1,13 +1,141 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
+#ifdef USE_C10D_NCCL
+
 #include <fmt/core.h>
+#include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/Logging.hpp>
 #include <torch/csrc/distributed/c10d/nccl2/NcclApi.hpp>
+#include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
 
 namespace c10d::nccl2 {
 
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+#define NCCL2_HAS_COLL_CONFIG
+#endif
+
+namespace {
+
+bool isEmptyVendorOptions(const c10::IValue& value) {
+  return (value.isTuple() && value.toTupleRef().elements().empty()) ||
+      (value.isList() && value.toListRef().empty());
+}
+
+// Configs without settings use the plain API on every rank.
+bool hasSettings(const c10::Dict<std::string, c10::IValue>& config) {
+  for (const auto& item : config) {
+    const auto& value = item.value();
+    if (!value.isNone() &&
+        !(item.key() == "vendor_options" && isEmptyVendorOptions(value))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+#ifdef NCCL2_HAS_COLL_CONFIG
+
+struct NativeCollConfig {
+  ncclCollConfig_t config = NCCL_COLLCONFIG_INITIALIZER;
+  std::string algSelection;
+};
+
+int toConfigInt(const std::string& key, const c10::IValue& value) {
+  TORCH_CHECK_TYPE(
+      value.isInt() || value.isBool(),
+      "Collective config '",
+      key,
+      "' must be an int, got ",
+      value.tagKind());
+  auto i =
+      value.isBool() ? static_cast<int64_t>(value.toBool()) : value.toInt();
+  TORCH_CHECK_VALUE(
+      i >= std::numeric_limits<int>::min() &&
+          i <= std::numeric_limits<int>::max(),
+      "Collective config '",
+      key,
+      "' is out of range: ",
+      i);
+  return static_cast<int>(i);
+}
+#endif
+
+} // namespace
+
+MaterializedCollectiveConfig materializeCollConfig(
+    const OptionalCollectiveConfig& config) {
+  if (!config.has_value() || !hasSettings(*config)) {
+    return {};
+  }
+#ifndef NCCL2_HAS_COLL_CONFIG
+  TORCH_CHECK(
+      false, "Per-collective NCCL configuration requires NCCL 2.31 or later");
+#else
+  int version = 0;
+  TORCH_CHECK(
+      ncclGetVersion(&version) == ncclSuccess &&
+          version >= NCCL_VERSION(2, 31, 0),
+      "Per-collective NCCL configuration requires NCCL 2.31 or later at runtime, got ",
+      version);
+  auto native = std::make_shared<NativeCollConfig>();
+  auto& c = native->config;
+  for (const auto& item : *config) {
+    const auto& key = item.key();
+    const auto& value = item.value();
+    if (value.isNone()) {
+      continue;
+    }
+    if (key == "min_ctas") {
+      c.minCTAs = toConfigInt(key, value);
+    } else if (key == "max_ctas") {
+      c.maxCTAs = toConfigInt(key, value);
+    } else if (key == "nvls_ctas") {
+      c.nvlsCTAs = toConfigInt(key, value);
+    } else if (key == "cga_cluster_size") {
+      c.cgaClusterSize = toConfigInt(key, value);
+    } else if (key == "force_alg_selection") {
+      c.forceAlgSelection = toConfigInt(key, value);
+    } else if (key == "cta_policy") {
+      c.CTAPolicy = toConfigInt(key, value);
+    } else if (key == "user_profiler_tag") {
+      TORCH_CHECK_TYPE(
+          value.isInt() && value.toInt() >= 0,
+          "Collective config 'user_profiler_tag' must be a non-negative int");
+      c.userProfilerTag = static_cast<uint64_t>(value.toInt());
+    } else if (key == "alg_selection") {
+      TORCH_CHECK_TYPE(
+          value.isString(), "Collective config 'alg_selection' must be a str");
+      native->algSelection = value.toStringRef();
+      c.algSelection = native->algSelection.c_str();
+    } else if (key == "vendor_options") {
+      TORCH_CHECK(
+          isEmptyVendorOptions(value),
+          "NCCL collective config vendor_options are not supported");
+    } else {
+      TORCH_CHECK_VALUE(false, "Unknown NCCL collective config key: ", key);
+    }
+  }
+  const void* data = &native->config;
+  return {data, std::move(native)};
+#endif
+}
+
+namespace {
+
+#ifdef NCCL2_HAS_COLL_CONFIG
+const ncclCollConfig_t* getCollConfig(
+    const MaterializedCollectiveConfig& config) {
+  return static_cast<const ncclCollConfig_t*>(config.data);
+}
+#endif
+
+} // namespace
+
 // DefaultNcclApi implementation
-const char* DefaultNcclApi::getErrorString(ncclResult_t result) {
+std::string_view DefaultNcclApi::getErrorString(ncclResult_t result) {
   std::lock_guard<std::mutex> lock(api_mutex_);
   return ncclGetErrorString(result);
 }
@@ -18,7 +146,7 @@ std::string DefaultNcclApi::getLastError(ncclComm_t comm) {
   const char* lastError = ncclGetLastError(comm);
   return lastError ? std::string(lastError) : std::string();
 #else
-  (void)comm; // Suppress unused parameter warning
+  std::ignore = comm;
   return std::string();
 #endif
 }
@@ -38,6 +166,17 @@ ncclResult_t DefaultNcclApi::commInitRankConfig(
   return ncclCommInitRankConfig(comm, nranks, commId, rank, config);
 }
 
+ncclResult_t DefaultNcclApi::commInitRankScalable(
+    ncclComm_t* comm,
+    int nranks,
+    int rank,
+    int nId,
+    ncclUniqueId* commIds,
+    ncclConfig_t* config) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  return ncclCommInitRankScalable(comm, nranks, rank, nId, commIds, config);
+}
+
 ncclResult_t DefaultNcclApi::commDestroy(ncclComm_t comm) {
   std::lock_guard<std::mutex> lock(api_mutex_);
   return ncclCommDestroy(comm);
@@ -50,10 +189,10 @@ ncclResult_t DefaultNcclApi::commAbort(ncclComm_t comm) {
 
 ncclResult_t DefaultNcclApi::commRevoke(ncclComm_t comm) {
   std::lock_guard<std::mutex> lock(api_mutex_);
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 0)
+#ifdef NCCL_HAS_COMM_REVOKE
   return ncclCommRevoke(comm, 0);
 #else
-  (void)comm;
+  std::ignore = comm;
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommRevoke API";
   return ncclInvalidUsage;
@@ -89,12 +228,8 @@ ncclResult_t DefaultNcclApi::commShrink(
   return ncclCommShrink(
       comm, excludeRanksList, excludeRanksCount, newcomm, config, shrinkFlags);
 #else
-  (void)comm;
-  (void)excludeRanksList;
-  (void)excludeRanksCount;
-  (void)newcomm;
-  (void)config;
-  (void)shrinkFlags;
+  std::ignore = std::tie(
+      comm, excludeRanksList, excludeRanksCount, newcomm, config, shrinkFlags);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommShrink API";
   return ncclInvalidUsage;
@@ -108,8 +243,7 @@ ncclResult_t DefaultNcclApi::commGetUniqueId(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclCommGetUniqueId(comm, uniqueId);
 #else
-  (void)comm;
-  (void)uniqueId;
+  std::ignore = std::tie(comm, uniqueId);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommGetUniqueId API";
   return ncclInvalidUsage;
@@ -127,12 +261,7 @@ ncclResult_t DefaultNcclApi::commGrow(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclCommGrow(comm, nRanks, uniqueId, rank, newcomm, config);
 #else
-  (void)comm;
-  (void)nRanks;
-  (void)uniqueId;
-  (void)rank;
-  (void)newcomm;
-  (void)config;
+  std::ignore = std::tie(comm, nRanks, uniqueId, rank, newcomm, config);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommGrow API";
   return ncclInvalidUsage;
@@ -148,9 +277,11 @@ ncclResult_t DefaultNcclApi::commRegister(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0)
   return ncclCommRegister(comm, buffer, size, handle);
 #else
-  throw std::runtime_error(fmt::format(
-      "NCCL version {} does not support ncclCommRegister API",
-      NCCL_VERSION_CODE));
+  TORCH_CHECK(
+      false,
+      fmt::format(
+          "NCCL version {} does not support ncclCommRegister API",
+          NCCL_VERSION_CODE));
 #endif
 }
 
@@ -159,9 +290,11 @@ ncclResult_t DefaultNcclApi::commDeregister(ncclComm_t comm, void* handle) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0)
   return ncclCommDeregister(comm, handle);
 #else
-  throw std::runtime_error(fmt::format(
-      "NCCL version {} does not support ncclCommDeregister API",
-      NCCL_VERSION_CODE));
+  TORCH_CHECK(
+      false,
+      fmt::format(
+          "NCCL version {} does not support ncclCommDeregister API",
+          NCCL_VERSION_CODE));
 #endif
 }
 
@@ -194,8 +327,26 @@ ncclResult_t DefaultNcclApi::broadcast(
     ncclDataType_t datatype,
     int root,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclBroadcastConfig(
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        root,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclBroadcast(sendbuff, recvbuff, count, datatype, root, comm, stream);
 }
 
@@ -205,8 +356,19 @@ ncclResult_t DefaultNcclApi::bcast(
     ncclDataType_t datatype,
     int root,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclBroadcastConfig(
+        buff, buff, count, datatype, root, comm, stream, getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclBcast(buff, count, datatype, root, comm, stream);
 }
 
@@ -217,8 +379,26 @@ ncclResult_t DefaultNcclApi::allReduce(
     ncclDataType_t datatype,
     ncclRedOp_t op,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclAllReduceConfig(
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        op,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclAllReduce(sendbuff, recvbuff, count, datatype, op, comm, stream);
 }
 
@@ -230,8 +410,27 @@ ncclResult_t DefaultNcclApi::reduce(
     ncclRedOp_t op,
     int root,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclReduceConfig(
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        op,
+        root,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclReduce(
       sendbuff, recvbuff, count, datatype, op, root, comm, stream);
 }
@@ -242,8 +441,25 @@ ncclResult_t DefaultNcclApi::allGather(
     size_t sendcount,
     ncclDataType_t datatype,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclAllGatherConfig(
+        sendbuff,
+        recvbuff,
+        sendcount,
+        datatype,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclAllGather(sendbuff, recvbuff, sendcount, datatype, comm, stream);
 }
 
@@ -254,8 +470,26 @@ ncclResult_t DefaultNcclApi::reduceScatter(
     ncclDataType_t datatype,
     ncclRedOp_t op,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclReduceScatterConfig(
+        sendbuff,
+        recvbuff,
+        recvcount,
+        datatype,
+        op,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclReduceScatter(
       sendbuff, recvbuff, recvcount, datatype, op, comm, stream);
 }
@@ -266,19 +500,70 @@ ncclResult_t DefaultNcclApi::allToAll(
     size_t count,
     ncclDataType_t datatype,
     ncclComm_t comm,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
   std::lock_guard<std::mutex> lock(api_mutex_);
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 0)
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclAlltoAllConfig(
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
   return ncclAlltoAll(sendbuff, recvbuff, count, datatype, comm, stream);
 #else
-  (void)sendbuff;
-  (void)recvbuff;
-  (void)count;
-  (void)datatype;
-  (void)comm;
-  (void)stream;
+  std::ignore =
+      std::tie(sendbuff, recvbuff, count, datatype, comm, stream, config);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclAlltoAll API";
+  return ncclInvalidUsage;
+#endif
+}
+
+ncclResult_t DefaultNcclApi::gather(
+    const void* sendbuff,
+    void* recvbuff,
+    size_t count,
+    ncclDataType_t datatype,
+    int root,
+    ncclComm_t comm,
+    cudaStream_t stream,
+    const MaterializedCollectiveConfig& config) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 28, 3)
+#ifdef NCCL2_HAS_COLL_CONFIG
+  if (config.data != nullptr) {
+    return ncclGatherConfig(
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        root,
+        comm,
+        stream,
+        getCollConfig(config));
+  }
+#else
+  if (config.data != nullptr) {
+    return ncclInvalidUsage;
+  }
+#endif
+  return ncclGather(sendbuff, recvbuff, count, datatype, root, comm, stream);
+#else
+  std::ignore =
+      std::tie(sendbuff, recvbuff, count, datatype, root, comm, stream, config);
+  TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
+                << " does not support ncclGather API";
   return ncclInvalidUsage;
 #endif
 }
@@ -293,12 +578,19 @@ ncclResult_t DefaultNcclApi::groupEnd() {
   return ncclGroupEnd();
 }
 
-ncclResult_t DefaultNcclApi::commUserRank(const ncclComm_t comm, int* myRank) {
+#ifdef NCCL_SIM_INFO_INITIALIZER
+ncclResult_t DefaultNcclApi::groupSimulateEnd(ncclSimInfo_t* simInfo) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+  return ncclGroupSimulateEnd(simInfo);
+}
+#endif
+
+ncclResult_t DefaultNcclApi::commUserRank(ncclComm_t comm, int* myRank) {
   std::lock_guard<std::mutex> lock(api_mutex_);
   return ncclCommUserRank(comm, myRank);
 }
 
-ncclResult_t DefaultNcclApi::commCount(const ncclComm_t comm, int* count) {
+ncclResult_t DefaultNcclApi::commCount(ncclComm_t comm, int* count) {
   std::lock_guard<std::mutex> lock(api_mutex_);
   return ncclCommCount(comm, count);
 }
@@ -323,8 +615,11 @@ ncclResult_t DefaultNcclApi::memAlloc(void** buff, size_t size) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0)
   return ncclMemAlloc(buff, size);
 #else
-  throw std::runtime_error(fmt::format(
-      "NCCL version {} does not support ncclMemAlloc API", NCCL_VERSION_CODE));
+  TORCH_CHECK(
+      false,
+      fmt::format(
+          "NCCL version {} does not support ncclMemAlloc API",
+          NCCL_VERSION_CODE));
 #endif
 }
 
@@ -333,8 +628,66 @@ ncclResult_t DefaultNcclApi::memFree(void* buff) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 19, 0)
   return ncclMemFree(buff);
 #else
-  throw std::runtime_error(fmt::format(
-      "NCCL version {} does not support ncclMemFree API", NCCL_VERSION_CODE));
+  TORCH_CHECK(
+      false,
+      fmt::format(
+          "NCCL version {} does not support ncclMemFree API",
+          NCCL_VERSION_CODE));
+#endif
+}
+
+ncclResult_t DefaultNcclApi::setEncryptionPsk(const char* psk) {
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 32, 3) && !defined(USE_ROCM)
+  ncclEncryptionConfig_t config = NCCL_ENCRYPTION_CONFIG_INITIALIZER;
+  if (psk != nullptr) {
+    config.mode = NCCL_ENCRYPTION_MODE_PSK;
+    config.psk = psk;
+  }
+  return ncclSetEncryption(&config);
+#else
+  std::ignore = psk;
+  TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
+                << " does not support ncclSetEncryption API";
+  return ncclInvalidUsage;
+#endif
+}
+
+ncclResult_t DefaultNcclApi::commSuspend(ncclComm_t comm, int flags) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 7)
+  return ncclCommSuspend(comm, flags);
+#else
+  std::ignore = std::tie(comm, flags);
+  TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
+                << " does not support ncclCommSuspend API";
+  return ncclInvalidUsage;
+#endif
+}
+
+ncclResult_t DefaultNcclApi::commResume(ncclComm_t comm) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 7)
+  return ncclCommResume(comm);
+#else
+  std::ignore = comm;
+  TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
+                << " does not support ncclCommResume API";
+  return ncclInvalidUsage;
+#endif
+}
+
+ncclResult_t DefaultNcclApi::commMemStats(
+    ncclComm_t comm,
+    int stat,
+    uint64_t* value) {
+  std::lock_guard<std::mutex> lock(api_mutex_);
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 7)
+  return ncclCommMemStats(comm, static_cast<ncclCommMemStat_t>(stat), value);
+#else
+  std::ignore = std::tie(comm, stat, value);
+  TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
+                << " does not support ncclCommMemStats API";
+  return ncclInvalidUsage;
 #endif
 }
 
@@ -348,11 +701,7 @@ ncclResult_t DefaultNcclApi::commWindowRegister(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclCommWindowRegister(comm, buffer, size, win, winFlags);
 #else
-  (void)comm;
-  (void)buffer;
-  (void)size;
-  (void)win;
-  (void)winFlags;
+  std::ignore = std::tie(comm, buffer, size, win, winFlags);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommWindowRegister API";
   return ncclInvalidUsage;
@@ -366,8 +715,7 @@ ncclResult_t DefaultNcclApi::commWindowDeregister(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclCommWindowDeregister(comm, win);
 #else
-  (void)comm;
-  (void)win;
+  std::ignore = std::tie(comm, win);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclCommWindowDeregister API";
   return ncclInvalidUsage;
@@ -382,9 +730,7 @@ ncclResult_t DefaultNcclApi::winGetUserPtr(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclWinGetUserPtr(comm, win, outUserPtr);
 #else
-  (void)comm;
-  (void)win;
-  (void)outUserPtr;
+  std::ignore = std::tie(comm, win, outUserPtr);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclWinGetUserPtr API";
   return ncclInvalidUsage;
@@ -418,17 +764,18 @@ ncclResult_t DefaultNcclApi::putSignal(
       comm,
       stream);
 #else
-  (void)localbuff;
-  (void)count;
-  (void)datatype;
-  (void)peer;
-  (void)peerWin;
-  (void)peerWinOffset;
-  (void)sigIdx;
-  (void)ctx;
-  (void)flags;
-  (void)comm;
-  (void)stream;
+  std::ignore = std::tie(
+      localbuff,
+      count,
+      datatype,
+      peer,
+      peerWin,
+      peerWinOffset,
+      sigIdx,
+      ctx,
+      flags,
+      comm,
+      stream);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclPutSignal API";
   return ncclInvalidUsage;
@@ -446,12 +793,7 @@ ncclResult_t DefaultNcclApi::signal(
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 29, 0)
   return ncclSignal(peer, sigIdx, ctx, flags, comm, stream);
 #else
-  (void)peer;
-  (void)sigIdx;
-  (void)ctx;
-  (void)flags;
-  (void)comm;
-  (void)stream;
+  std::ignore = std::tie(peer, sigIdx, ctx, flags, comm, stream);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclSignal API";
   return ncclInvalidUsage;
@@ -474,12 +816,7 @@ ncclResult_t DefaultNcclApi::waitSignal(
   desc.ctx = ctx;
   return ncclWaitSignal(1, &desc, comm, stream);
 #else
-  (void)peer;
-  (void)sigIdx;
-  (void)ctx;
-  (void)opCnt;
-  (void)comm;
-  (void)stream;
+  std::ignore = std::tie(peer, sigIdx, ctx, opCnt, comm, stream);
   TC_LOG(ERROR) << "NCCL version " << NCCL_VERSION_CODE
                 << " does not support ncclWaitSignal API";
   return ncclInvalidUsage;
@@ -487,3 +824,5 @@ ncclResult_t DefaultNcclApi::waitSignal(
 }
 
 } // namespace c10d::nccl2
+
+#endif // USE_C10D_NCCL
