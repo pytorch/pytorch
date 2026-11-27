@@ -740,6 +740,10 @@ def localize(
           unsupported.
         * **Custom localizable ops** must not retain temporary allocations
           made inside their per-branch execution pools after the call returns.
+        * **CUDA graphs.** Inductor can capture localized modules when CUDA
+          Graph Trees are enabled, for example with
+          ``torch.compile(..., mode="reduce-overhead")``. With
+          ``backend="cudagraphs"``, localized modules run without CUDA graphs.
 
     Args:
         module: the module (or model) to walk. Mutated in place.
