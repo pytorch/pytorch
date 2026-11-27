@@ -466,6 +466,11 @@ endif()
 if(BUILD_PYTHON AND NOT BUILD_LIBTORCH_WHL)
   Python_add_library(_C MODULE WITH_SOABI "${TORCH_SRC_DIR}/csrc/stub.c")
   target_link_libraries(_C PRIVATE torch_python)
+  if(MSVC AND TORCH_PYTHON_IS_DEBUG)
+    # A debug interpreter only imports *_d.<soabi>.pyd, whatever the build type.
+    get_target_property(_c_suffix _C SUFFIX)
+    set_target_properties(_C PROPERTIES SUFFIX "_d${_c_suffix}")
+  endif()
   if(MSVC AND CMAKE_BUILD_TYPE MATCHES Debug)
     # Keep LIBCMTD out of the /MDd link.
     target_link_options(_C PRIVATE "/NODEFAULTLIB:LIBCMTD.LIB")
