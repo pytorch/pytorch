@@ -363,13 +363,10 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     DeterministicTestAccelerator,
     globals(),
-    except_for="cpu",
+    except_for=("cpu", "privateuse1", "hpu"),
     allow_xpu=True,
 )
 
 
 if __name__ == "__main__":
-    from torch.utils._triton import has_triton
-
-    if has_triton():
-        run_tests()
+    run_tests()
