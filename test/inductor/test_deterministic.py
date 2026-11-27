@@ -26,10 +26,11 @@ from torch.testing._internal.common_utils import (
     skipIfRocm,
 )
 from torch.testing._internal.inductor_utils import (
-    HAS_GPU_AND_TRITON,
+    HAS_TRITON,
     IS_BIG_GPU,
     requires_triton,
 )
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
@@ -90,23 +91,20 @@ class DeterministicTestGeneric(TestCase):
 
 @requires_triton()
 class DeterministicTestRun2Run(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
+    hw_classification = HardwareClassification.CUDA
 
     @skipIfRocm(msg="https://github.com/pytorch/pytorch/issues/180681")
     @skipIf(IS_FBCODE, "Skipping run2run determinism test in fbcode")
     @parametrize("model_name", ["GoogleFnet", "BertForMaskedLM", "DistillGPT2"])
     @parametrize("training_or_inference", ["training", "inference"])
     @parametrize("precision", ["float32", "bfloat16", "float16", "amp"])
-    def test_run2run_determinism(
-        self, device, model_name, training_or_inference, precision
-    ):
+    def test_run2run_determinism(self, model_name, training_or_inference, precision):
         """
         Test run2run determinism for a few huggingface models.
 
         The test assumes benchmarks/dynamo/huggingface.py can be found from
         the current working directory.
         """
-        device_type = torch.device(device).type
 
         def _setup_env(env):
             env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"  # disable autotune cache
@@ -123,8 +121,7 @@ class DeterministicTestRun2Run(TestCase):
             cmd = (
                 f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
                 + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
-                + f" --devices {device_type} --disable-cudagraphs"
-                + f" --save-model-outputs-to={saved_pkl}"
+                + f" --disable-cudagraphs --save-model-outputs-to={saved_pkl}"
             )
             print("Command", cmd)
             env = os.environ.copy()
@@ -140,8 +137,7 @@ class DeterministicTestRun2Run(TestCase):
             cmd = (
                 f"{sys.executable} {REPO_ROOT}/benchmarks/dynamo/huggingface.py --inductor"
                 + f" --{precision} --accuracy --only {model_name} --{training_or_inference}"
-                + f" --devices {device_type} --disable-cudagraphs"
-                + f" --compare-model-outputs-with={saved_pkl}"
+                + f" --disable-cudagraphs --compare-model-outputs-with={saved_pkl}"
             )
             print("Command", cmd)
 
@@ -248,16 +244,11 @@ class DeterministicTestAccelerator(TestCase):
         ):
             x = torch.randn(16, device=device)
             _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2 + 1), x)
-        # Deterministic mode also turns off Triton's contraction.
-        triton_fusion = fp_fusion and not deterministic
-        self.assertIn(f"'enable_fp_fusion': {triton_fusion}", code)
+        # Deterministic mode alone keeps FMA contraction.
+        self.assertIn(f"'enable_fp_fusion': {fp_fusion}", code)
 
-    @parametrize(
-        "deterministic,fp_fusion",
-        [(True, True), (False, False)],
-        name_fn=lambda d, f: "deterministic" if d else "fp_fusion_off",
-    )
-    def test_pointwise_config_numerics(self, device, deterministic, fp_fusion):
+    @inductor_config.patch({"deterministic": True, "triton.enable_fp_fusion": False})
+    def test_pointwise_config_numerics(self, device):
         # XBLOCK=128 and XBLOCK=256 contract different products into an FMA here.
         def fn(x, buf):
             return x / x.shape[0] * 0.01 + buf * 0.99
@@ -276,12 +267,6 @@ class DeterministicTestAccelerator(TestCase):
 
             torch._dynamo.reset()
             with (
-                inductor_config.patch(
-                    {
-                        "deterministic": deterministic,
-                        "triton.enable_fp_fusion": fp_fusion,
-                    }
-                ),
                 fresh_cache(),
                 unittest.mock.patch.object(CachingAutotuner, "bench", bench),
             ):
@@ -365,4 +350,5 @@ instantiate_device_type_tests(
 
 
 if __name__ == "__main__":
-    run_tests()
+    if HAS_TRITON:
+        run_tests()
