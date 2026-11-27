@@ -267,9 +267,9 @@ Some optimizers like {class}`Muon` are designed for matrix-shaped hidden-layer
 parameters and typically optimize biases, normalization scales, embeddings, and
 the final LM head with a standard optimizer such as {class}`AdamW`. The helper
 {func}`torch.optim.param_groups_for_muon` splits a {class}`~torch.nn.Module`'s
-parameters into a Muon group and a non-Muon group. Biases and 1D norm scales
-(``ndim < 2``) are always routed to the non-Muon group; to additionally exclude
-embeddings and the final LM head, pass ``exclude_name_patterns`` (typically
+parameters into a Muon group and a non-Muon group. Biases, 1D norm scales
+(``ndim < 2``) and transposed-convolution weights are always routed to the
+non-Muon group; to additionally exclude embeddings and the final LM head, pass ``exclude_name_patterns`` (typically
 ``("embed", "lm_head")``) — since naming conventions vary across models, the
 helper does not apply this exclusion by default:
 

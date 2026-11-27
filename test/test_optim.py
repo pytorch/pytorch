@@ -1599,7 +1599,7 @@ class TestOptimRenewed(TestCase):
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+                # Muon requires parameters with ndim >= 2.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -1664,7 +1664,7 @@ class TestOptimRenewed(TestCase):
 
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
-                # Muon only accepts 2D parameter.
+                # Muon requires parameters with ndim >= 2.
                 model = torch.nn.Linear(10, 4, bias=False)
                 input = torch.rand(10, device=device, dtype=dtype)
             else:
@@ -2326,7 +2326,7 @@ class TestOptimRenewed(TestCase):
     def test_non_empty_state(self, device, dtype, optim_info):
         # There are internal tests that check that the state is not empty
         optim_cls = optim_info.optim_cls
-        # Muon only accepts 2D parameter.
+        # Muon requires parameters with ndim >= 2.
         model = torch.nn.Linear(5, 5, bias=False)
         model.to(dtype=dtype, device=device)
         inpt = torch.rand(2, 5, dtype=dtype, device=device)
@@ -2609,6 +2609,14 @@ class TestParamGroupsForMuon(TestCase):
         self.assertIn(id(model.conv.weight), {id(p) for p in other_params})
         self.assertIn(id(model.linear.weight), {id(p) for p in muon_params})
 
+    def test_transposed_conv_routed_to_other(self):
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 6, 3), torch.nn.ConvTranspose2d(6, 3, 3)
+        )
+        muon_params, other_params = torch.optim.param_groups_for_muon(model)
+        self.assertIn(id(model[0].weight), {id(p) for p in muon_params})
+        self.assertIn(id(model[1].weight), {id(p) for p in other_params})
+
     def test_skips_frozen(self):
         model = _make_mixed_module()
         model.linear.weight.requires_grad_(False)
@@ -2638,7 +2646,8 @@ class TestParamGroupsForMuon(TestCase):
             torch.optim.param_groups_for_muon(model, exclude_name_patterns="embed")
         with self.assertRaisesRegex(TypeError, "must contain only strings"):
             torch.optim.param_groups_for_muon(
-                model, exclude_name_patterns=("embed", 42)  # type: ignore[arg-type]
+                model,
+                exclude_name_patterns=("embed", 42),  # type: ignore[arg-type]
             )
 
 
@@ -2652,48 +2661,56 @@ class TestMuon(TestCase):
         ):
             torch.optim.Muon([p], lr=0.01)
 
-    def test_muon_accepts_conv2d_weight(self, device):
+    @parametrize("shape", [(8, 3, 3, 3), (4, 6, 7)])
+    def test_muon_accepts_nd_param(self, device, shape):
         torch.manual_seed(0)
-        conv = torch.nn.Conv2d(3, 8, 3, bias=False).to(device)
-        original = conv.weight.detach().clone()
-        opt = torch.optim.Muon([conv.weight], lr=0.01)
-
-        x = torch.randn(2, 3, 5, 5, device=device)
-        for _ in range(2):
-            opt.zero_grad()
-            conv(x).sum().backward()
-            opt.step()
-
-        self.assertFalse(torch.equal(conv.weight, original))
-        self.assertEqual(conv.weight.shape, original.shape)
-
-    def test_muon_accepts_3d_param(self, device):
-        torch.manual_seed(0)
-        p = torch.nn.Parameter(torch.randn(4, 6, 7, device=device))
-        p.grad = torch.randn_like(p)
+        p = torch.nn.Parameter(torch.randn(*shape, device=device))
         original = p.detach().clone()
         opt = torch.optim.Muon([p], lr=0.01)
-        opt.step()
+        for _ in range(2):
+            p.grad = torch.randn_like(p)
+            opt.step()
 
         self.assertEqual(p.shape, original.shape)
         self.assertFalse(torch.equal(p, original))
         self.assertEqual(opt.state[p]["momentum_buffer"].shape, original.shape)
 
-    def test_muon_flatten_equivalence(self, device):
+    @parametrize("nesterov", [True, False])
+    @parametrize("adjust_lr_fn", [None, "match_rms_adamw", "spectral_unclamped"])
+    def test_muon_flatten_equivalence(self, device, nesterov, adjust_lr_fn):
         """A 4D update equals the 2D update on the flattened grad, reshaped back."""
         torch.manual_seed(0)
         shape_4d = (4, 3, 5, 5)
         p_nd = torch.nn.Parameter(torch.randn(*shape_4d, device=device))
-        p_nd.grad = torch.randn(*shape_4d, device=device)
         p_2d = torch.nn.Parameter(p_nd.detach().reshape(shape_4d[0], -1).clone())
-        p_2d.grad = p_nd.grad.reshape(shape_4d[0], -1).clone()
-
-        opt_nd = torch.optim.Muon([p_nd], lr=0.02, weight_decay=0.0)
-        opt_2d = torch.optim.Muon([p_2d], lr=0.02, weight_decay=0.0)
-        opt_nd.step()
-        opt_2d.step()
+        kwargs = dict(
+            lr=0.02, weight_decay=0.0, nesterov=nesterov, adjust_lr_fn=adjust_lr_fn
+        )
+        opt_nd = torch.optim.Muon([p_nd], **kwargs)
+        opt_2d = torch.optim.Muon([p_2d], **kwargs)
+        for _ in range(2):
+            p_nd.grad = torch.randn(*shape_4d, device=device)
+            p_2d.grad = p_nd.grad.reshape(shape_4d[0], -1).clone()
+            opt_nd.step()
+            opt_2d.step()
 
         self.assertEqual(p_nd.detach().reshape(shape_4d[0], -1), p_2d.detach())
+
+    @parametrize("shape", [(4, 6), (6, 4), (4, 3, 2, 2)])
+    def test_muon_bf16_momentum_buffer_not_clobbered(self, device, shape):
+        # With nesterov=False the update is the bf16 momentum buffer itself, so
+        # Newton-Schulz must not normalize its (aliased) input in place.
+        torch.manual_seed(0)
+        momentum = 0.9
+        p = torch.nn.Parameter(torch.randn(*shape, device=device, dtype=torch.bfloat16))
+        opt = torch.optim.Muon([p], lr=0.01, momentum=momentum, nesterov=False)
+        expected_buf = torch.zeros_like(p)
+        for _ in range(2):
+            p.grad = torch.randn_like(p)
+            expected_buf.lerp_(p.grad, 1 - momentum)
+            opt.step()
+
+        self.assertEqual(opt.state[p]["momentum_buffer"], expected_buf)
 
     def test_muon_state_dict_round_trip_mixed(self, device):
         torch.manual_seed(0)

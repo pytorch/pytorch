@@ -59,7 +59,8 @@ def _zeropower_via_newtonschulz(
     if grad.size(0) > grad.size(1):
         ortho_grad = ortho_grad.T
     # Ensure spectral norm is at most 1
-    ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
+    # Out of place: for bf16 inputs ``ortho_grad`` may alias the momentum buffer.
+    ortho_grad = ortho_grad / ortho_grad.norm().clamp(min=eps)
     # Perform the NS iterations
     for _ in range(ns_steps):
         gram_matrix = ortho_grad @ ortho_grad.T
@@ -432,14 +433,17 @@ def param_groups_for_muon(
     scales (``ndim < 2``) are always routed to ``other_params``. Token/position
     embeddings and the final LM head, although matrix-shaped, are conventionally
     trained with a standard optimizer such as AdamW (see Keller Jordan's Muon
-    and Microsoft Dion); however, since naming conventions vary across models,
-    this helper does **not** exclude them by default. Callers should pass
-    ``exclude_name_patterns`` (typically ``("embed", "lm_head")``) explicitly to
-    obtain that partition.
+    and `Building Parameter Groups`_ in Microsoft Dion); however, since naming
+    conventions vary across models, this helper does **not** exclude them by
+    default. Callers should pass ``exclude_name_patterns`` (typically
+    ``("embed", "lm_head")``) explicitly to obtain that partition.
 
     A parameter is routed to ``other_params`` if any of the following holds:
 
     * ``p.ndim < 2`` — biases and 1D norm parameters lack matrix structure.
+    * ``p`` is the weight of a transposed convolution, whose
+      ``[Cin, Cout / groups, *kernel]`` layout does not match Muon's
+      ``[fan_out, fan_in]`` flatten rule.
     * ``exclude_name_patterns`` is given and ``name`` contains any substring in it.
     * ``exclude_predicate(name, p)`` returns ``True`` (when provided).
 
@@ -457,9 +461,7 @@ def param_groups_for_muon(
             ``None`` and ``()`` both disable name-based exclusions. (default: None)
         exclude_predicate (Callable[[str, torch.nn.Parameter], bool], optional):
             additional user-supplied predicate. When it returns ``True`` for a
-            parameter, that parameter is routed to ``other_params``. Useful for
-            routing transposed-conv weights (whose ``[Cin, Cout, kH, kW]`` layout
-            is incompatible with Muon's flatten rule) away from Muon.
+            parameter, that parameter is routed to ``other_params``.
             (default: None)
 
     Returns:
@@ -488,12 +490,18 @@ def param_groups_for_muon(
         raise TypeError(
             f"exclude_name_patterns must contain only strings, got {patterns!r}"
         )
+    transposed_conv_weights = {
+        m.weight
+        for m in module.modules()
+        if isinstance(m, torch.nn.modules.conv._ConvTransposeNd)
+    }
     excluded_by_param: dict[torch.nn.Parameter, bool] = {}
     for name, p in module.named_parameters(remove_duplicate=False):
         if not p.requires_grad:
             continue
         excluded_by_param[p] = excluded_by_param.get(p, False) or (
             p.ndim < 2
+            or p in transposed_conv_weights
             or any(pat in name for pat in patterns)
             or (exclude_predicate is not None and exclude_predicate(name, p))
         )

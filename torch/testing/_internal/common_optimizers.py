@@ -246,7 +246,7 @@ class optims(_TestParametrizer):
 # Helper function for generating error inputs for all optimizers, used below.
 def get_error_inputs_for_all_optims(device, dtype):
     if _get_device_type(device) == "cpu":
-        # Creating 2D parameters for compatibility with Muon.
+        # Muon requires parameters with ndim >= 2.
         sample_param = Parameter(torch.randn(1, 1, device=device, dtype=dtype))
         sample_param2 = Parameter(torch.randn(1, 1, device=device, dtype=dtype))
         return [
