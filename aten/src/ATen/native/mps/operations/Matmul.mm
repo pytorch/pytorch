@@ -33,6 +33,7 @@
 #include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <algorithm>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -844,16 +845,19 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
 
-  // Use Metal kernels for integer and complex types
-  if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
+  // Use Metal kernels for integer and complex types, and for non-contiguous outputs
+  // before macOS 26 where MPSGraph matmul mis-writes output strides (matching bmm_out_mps_impl).
+  static const bool is_macos_26_0_or_newer = is_macos_at_least(MacOSVersion::MACOS_26_0);
+  if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type()) ||
+      (!result.is_contiguous() && !is_macos_26_0_or_newer)) {
     return do_metal_addbmm_or_baddbmm(input, batch1, batch2, alpha, beta, result, opType == BADDBMM_OP_TYPE);
   }
 
   auto stream = getCurrentMPSStream();
 
-  const bool is_beta_non_zero = beta.toDouble() != 0.0;
-  const bool is_beta_not_one = is_beta_non_zero && beta.toDouble() != 1.0;
-  const bool is_alpha_not_one = alpha.toDouble() != 1.0;
+  const bool is_beta_zero = beta.toDouble() == 0.0;
+  const bool is_beta_one = beta.toDouble() == 1.0;
+  const bool is_alpha_one = alpha.toDouble() == 1.0;
 
   struct CachedGraph : public mps::MPSCachedGraph {
     CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
@@ -866,9 +870,14 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   };
 
   @autoreleasepool {
-    std::string key = (opType == ADDBMM_OP_TYPE) ? ("addbmm_out_mps_impl") : ("baddbmm_out_mps_impl");
-    key += getTensorsStringKey({batch1, batch2, input}) + ":" + (is_beta_non_zero ? "b1" : "b0") + ":" +
-        (is_beta_not_one ? "bs" : "b1x") + ":" + (is_alpha_not_one ? "as" : "a1x");
+    std::string key;
+    fmt::format_to(
+        std::back_inserter(key),
+        "{}{}:{}:{}",
+        opType == ADDBMM_OP_TYPE ? "addbmm_out_mps_impl" : "baddbmm_out_mps_impl",
+        getTensorsStringKey({batch1, batch2, input}),
+        is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
+        is_alpha_one ? "a_1" : "a_not_1");
 
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
       MPSGraphTensor* batch1Tensor = mps::mpsGraphRankedPlaceHolder(mpsGraph, batch1);
@@ -886,7 +895,7 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
       // Intermediate for multiplying by alpha
       MPSGraphTensor* reductionSumTimesAlphaTensor = reductionSumTensor;
       MPSGraphTensor* alphaTensor = nil;
-      if (is_alpha_not_one) {
+      if (!is_alpha_one) {
         alphaTensor = mps::mpsGraphScalarPlaceHolder(mpsGraph, getMPSScalarType(batch1.scalar_type()));
         reductionSumTimesAlphaTensor = [mpsGraph multiplicationWithPrimaryTensor:reductionSumTensor
                                                                  secondaryTensor:alphaTensor
@@ -897,10 +906,10 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
       MPSGraphTensor* inputTensor = nil;
       MPSGraphTensor* betaTensor = nil;
       MPSGraphTensor* outputTensor = reductionSumTimesAlphaTensor;
-      if (is_beta_non_zero) {
+      if (!is_beta_zero) {
         inputTensor = mps::mpsGraphRankedPlaceHolder(mpsGraph, input);
         MPSGraphTensor* biasTimesBetaTensor = inputTensor;
-        if (is_beta_not_one) {
+        if (!is_beta_one) {
           betaTensor = mps::mpsGraphScalarPlaceHolder(mpsGraph, getMPSScalarType(input.scalar_type()));
           biasTimesBetaTensor = [mpsGraph multiplicationWithPrimaryTensor:inputTensor
                                                           secondaryTensor:betaTensor
@@ -921,23 +930,23 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
 
     Placeholder batch1Placeholder = Placeholder(cachedGraph->batch1Tensor_, batch1);
     Placeholder batch2Placeholder = Placeholder(cachedGraph->batch2Tensor_, batch2);
-    Placeholder inputPlaceholder = is_beta_non_zero ? Placeholder(cachedGraph->inputTensor_, input) : Placeholder();
+    Placeholder inputPlaceholder = !is_beta_zero ? Placeholder(cachedGraph->inputTensor_, input) : Placeholder();
     Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, result);
 
     NSMutableDictionary<MPSGraphTensor*, MPSGraphTensorData*>* feeds = [NSMutableDictionary dictionary];
     feeds[batch1Placeholder.getMPSGraphTensor()] = batch1Placeholder.getMPSGraphTensorData();
     feeds[batch2Placeholder.getMPSGraphTensor()] = batch2Placeholder.getMPSGraphTensorData();
-    if (is_beta_non_zero) {
+    if (!is_beta_zero) {
       feeds[inputPlaceholder.getMPSGraphTensor()] = inputPlaceholder.getMPSGraphTensorData();
     }
     // Keep MPSScalar instances alive across runMPSGraph so their scalar MTLBuffers remain valid.
     MPSScalar alphaScalar;
-    if (is_alpha_not_one) {
+    if (!is_alpha_one) {
       alphaScalar = getMPSScalar(alpha, batch1.scalar_type());
       feeds[cachedGraph->alphaTensor_] = getMPSGraphTensorFromScalar(stream, alphaScalar);
     }
     MPSScalar betaScalar;
-    if (is_beta_not_one) {
+    if (!is_beta_zero && !is_beta_one) {
       betaScalar = getMPSScalar(beta, input.scalar_type());
       feeds[cachedGraph->betaTensor_] = getMPSGraphTensorFromScalar(stream, betaScalar);
     }
@@ -1006,9 +1015,9 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
     return do_metal_addmm(self, other, output, alpha, beta, *bias_);
   }
 
-  const bool is_beta_non_zero = beta.toDouble() != 0.0;
-  const bool is_beta_not_one = is_beta_non_zero && beta.toDouble() != 1.0;
-  const bool is_alpha_not_one = alpha.toDouble() != 1.0;
+  const bool is_beta_zero = beta.toDouble() == 0.0;
+  const bool is_beta_one = beta.toDouble() == 1.0;
+  const bool is_alpha_one = alpha.toDouble() == 1.0;
 
   struct CachedGraph : public mps::MPSCachedGraph {
     CachedGraph(MPSGraph* graph) : MPSCachedGraph(graph) {}
@@ -1022,15 +1031,19 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
 
   @autoreleasepool {
     auto stream = getCurrentMPSStream();
-    std::string key = "addmm_out_mps_impl" + getTensorsStringKey({self, other, *bias_}) + ":" +
-        (is_beta_non_zero ? "b1" : "b0") + ":" + (is_beta_not_one ? "bs" : "b1x") + ":" +
-        (is_alpha_not_one ? "as" : "a1x");
+    std::string key;
+    fmt::format_to(
+        std::back_inserter(key),
+        "addmm_out_mps_impl{}:{}:{}",
+        getTensorsStringKey({self, other, *bias_}),
+        is_beta_zero ? "b_0" : (is_beta_one ? "b_1" : "b_not_0_or_1"),
+        is_alpha_one ? "a_1" : "a_not_1");
     auto cachedGraph = LookUpOrCreateCachedGraph<CachedGraph>(key, [&](auto mpsGraph, auto newCachedGraph) {
       auto [selfTensor, otherTensor, productTensor] = do_mm(mpsGraph, self, other);
 
       auto productTimesAlphaTensor = productTensor;
       MPSGraphTensor* alphaTensor = nil;
-      if (is_alpha_not_one) {
+      if (!is_alpha_one) {
         alphaTensor = mpsGraphScalarPlaceHolder(mpsGraph, getMPSScalarType(self.scalar_type()));
         productTimesAlphaTensor = [mpsGraph multiplicationWithPrimaryTensor:productTensor
                                                             secondaryTensor:alphaTensor
@@ -1040,11 +1053,11 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
       MPSGraphTensor* biasTensor = nil;
       MPSGraphTensor* betaTensor = nil;
       MPSGraphTensor* outputTensor = productTimesAlphaTensor;
-      if (is_beta_non_zero) {
+      if (!is_beta_zero) {
         biasTensor = mpsGraphRankedPlaceHolder(mpsGraph, *bias_);
         auto biasTensor_ = bias_->is_conj() ? [mpsGraph conjugateWithTensor:biasTensor name:nil] : biasTensor;
         auto biasTimesBetaTensor = biasTensor_;
-        if (is_beta_not_one) {
+        if (!is_beta_one) {
           betaTensor = mpsGraphScalarPlaceHolder(mpsGraph, getMPSScalarType((*bias_).scalar_type()));
           biasTimesBetaTensor = [mpsGraph multiplicationWithPrimaryTensor:biasTensor_
                                                           secondaryTensor:betaTensor
@@ -1065,7 +1078,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
 
     Placeholder selfPlaceholder = self.numel() != 0 ? Placeholder(cachedGraph->selfTensor_, self) : Placeholder();
     Placeholder otherPlaceholder = other.numel() != 0 ? Placeholder(cachedGraph->otherTensor_, other) : Placeholder();
-    Placeholder biasPlaceholder = is_beta_non_zero ? Placeholder(cachedGraph->biasTensor_, *bias_) : Placeholder();
+    Placeholder biasPlaceholder = !is_beta_zero ? Placeholder(cachedGraph->biasTensor_, *bias_) : Placeholder();
     Placeholder outputPlaceholder = Placeholder(cachedGraph->outputTensor_, output);
 
     NSMutableDictionary<MPSGraphTensor*, MPSGraphTensorData*>* feeds = [NSMutableDictionary dictionary];
@@ -1073,17 +1086,17 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
       feeds[selfPlaceholder.getMPSGraphTensor()] = selfPlaceholder.getMPSGraphTensorData();
       feeds[otherPlaceholder.getMPSGraphTensor()] = otherPlaceholder.getMPSGraphTensorData();
     }
-    if (is_beta_non_zero) {
+    if (!is_beta_zero) {
       feeds[biasPlaceholder.getMPSGraphTensor()] = biasPlaceholder.getMPSGraphTensorData();
     }
     // Keep MPSScalar instances alive across runMPSGraph so their scalar MTLBuffers remain valid.
     MPSScalar alphaScalar;
-    if (is_alpha_not_one) {
+    if (!is_alpha_one) {
       alphaScalar = getMPSScalar(alpha, self.scalar_type());
       feeds[cachedGraph->alphaTensor_] = getMPSGraphTensorFromScalar(stream, alphaScalar);
     }
     MPSScalar betaScalar;
-    if (is_beta_not_one) {
+    if (!is_beta_zero && !is_beta_one) {
       betaScalar = getMPSScalar(beta, (*bias_).scalar_type());
       feeds[cachedGraph->betaTensor_] = getMPSGraphTensorFromScalar(stream, betaScalar);
     }
