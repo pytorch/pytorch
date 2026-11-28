@@ -90,6 +90,7 @@ tests = [
     test_subgraphs.SubGraphTests,
 ]
 tests.extend(test_functions.get_function_device_test_classes())
+tests.extend(test_ctx_manager.get_ctx_manager_autocast_device_test_classes())
 
 test = None
 for test in tests:
