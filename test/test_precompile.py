@@ -6681,6 +6681,7 @@ class Model(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.lin = torch.nn.Linear(8, 8)
+        # Only bumps_a_buffer writes it.
         self.register_buffer("calls", torch.zeros(8))
 
     def forward(self, x):
@@ -6735,6 +6736,17 @@ def bumps_a_buffer(model, x):
 
 def kernelless_backward(model, x):
     return x.sin().sum() + model.lin.weight.sum()
+
+
+def recorded_cudagraphs():
+    # The number of nodes in this process's CUDA graph tree.
+    from torch._inductor import cudagraph_trees
+
+    manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
+    nodes = [] if manager is None else [n for ns in manager.roots.values() for n in ns]
+    for node in nodes:
+        nodes.extend(child for children in node.children.values() for child in children)
+    return len(nodes)
 """
 
 _CUDAGRAPH_LOADER = """
@@ -6789,11 +6801,8 @@ with contextlib.nullcontext() if training else torch.no_grad():
             y.sum().backward()
             torch.testing.assert_close(model.lin.weight.grad, saved["expected_grad"])
 manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
-nodes = [] if manager is None else [n for ns in manager.roots.values() for n in ns]
-for node in nodes:
-    nodes.extend(child for children in node.children.values() for child in children)
 served = {
-    "recorded": len(nodes),
+    "recorded": mod.recorded_cudagraphs(),
     "captured": captured,
     "trees": manager is not None,
     "skips": counters["inductor"]["cudagraph_skips"],
@@ -7019,8 +7028,6 @@ class TestPrecompileCudagraphs(TestCase):
 
     @torch._dynamo.config.patch(nested_graph_breaks=False)
     def test_an_installed_training_artifact_serves_its_graphs_as_cudagraphs(self):
-        from torch._inductor import cudagraph_trees
-
         fn = self.mod.calls_breaking_helper
         y, meta = self._capture_step(fn, grad=True, mode="reduce-overhead")
         self.assertEqual(meta["SERVING_MODE"], "installed")
@@ -7034,11 +7041,7 @@ class TestPrecompileCudagraphs(TestCase):
             torch.compiler.cudagraph_mark_step_begin()
             self.model.zero_grad(set_to_none=True)
             compiled(self.model, self.x).sum().backward()
-        manager = cudagraph_trees.get_manager(0, create_if_none_exists=False)
-        todo, baseline = [n for ns in manager.roots.values() for n in ns], 0
-        while todo:
-            baseline += 1
-            todo.extend(c for cs in todo.pop().children.values() for c in cs)
+        baseline = self.mod.recorded_cudagraphs()
         self.assertGreater(baseline, 0)
         self.assertEqual(served["recorded"], baseline)
 
@@ -7068,7 +7071,9 @@ class TestPrecompileCudagraphs(TestCase):
         fn = self.mod.kernelless_backward
         y, _ = self._capture_step(fn, grad=True, mode="reduce-overhead")
         served = self._serve_in_fresh_process(y, expected_grad=self._eager_grad(fn))
-        self.assertEqual(served["recorded"], 1)
+        # The forward's graph only. Unlike a backward that an override kept out,
+        # this one is not reported as a skip.
+        self.assertEqual((served["recorded"], served["skips"]), (1, 0))
 
     def test_a_tree_artifact_mutating_a_buffer_serves_cudagraphs_without_trees(self):
         # A buffer is a static input, whose mutation CUDA graph trees allow; the
