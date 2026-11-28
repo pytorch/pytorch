@@ -386,6 +386,8 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+// Python interop below follows the libtorch_python / GIL contract above.
+
 // Read the layout out of a Python torch.layout object. The returned code uses
 // the same encoding as aoti_torch_layout_*().
 AOTI_TORCH_EXPORT AOTITorchError
@@ -450,11 +452,13 @@ AOTI_TORCH_EXPORT AOTITorchError torch_string_to_pyobject(
     size_t length,
     void** ret); // returns new reference
 
-// Whether py_obj is Python None. A null py_obj is an error, not None.
+// Whether borrowed py_obj is Python None. The caller keeps it alive for the
+// call. A null py_obj is an error, not None.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_is_none_pyobject(void* py_obj, bool* ret);
 
-// Return Python None.
+// Return a new owning reference to Python None. The caller releases or
+// transfers the reference.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_new_none_pyobject(void** ret); // returns new reference
 
