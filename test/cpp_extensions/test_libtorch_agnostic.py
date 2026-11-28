@@ -926,13 +926,31 @@ class TestLibtorchAgnostic(TestCase):
             out = interop.double_list_roundtrip(values)
             self.assertIs(type(out), list)
             self.assertEqual(out, [float(v) for v in values])
-        self.assertEqual(interop.int64_arrayref_roundtrip((3, -1)), [3, -1])
+            for actual, expected in zip(out, values):
+                self.assertIs(type(actual), float)
+                if expected == 0:
+                    self.assertEqual(
+                        math.copysign(1.0, actual), math.copysign(1.0, expected)
+                    )
+        out = interop.int64_arrayref_roundtrip((3, -1))
+        self.assertIs(type(out), list)
+        self.assertEqual(out, [3, -1])
+        for value in out:
+            self.assertIs(type(value), int)
         bools = [True, False, True]
-        self.assertEqual(interop.bool_list_roundtrip(bools), bools)
+        out = interop.bool_list_roundtrip(bools)
+        self.assertIs(type(out), list)
+        self.assertEqual(len(out), len(bools))
+        for actual, expected in zip(out, bools):
+            self.assertIs(actual, expected)
         nested = [["a"], [], ("b", "c")]
-        self.assertEqual(
-            interop.string_list_list_roundtrip(nested), [["a"], [], ["b", "c"]]
-        )
+        out = interop.string_list_list_roundtrip(nested)
+        self.assertIs(type(out), list)
+        self.assertEqual(out, [["a"], [], ["b", "c"]])
+        for inner in out:
+            self.assertIs(type(inner), list)
+            for value in inner:
+                self.assertIs(type(value), str)
 
     @onlyCPU
     @skipIfTorchVersionLessThan(2, 16)
@@ -997,7 +1015,7 @@ class TestLibtorchAgnostic(TestCase):
                 return 1.0
 
         values.extend([ClearingInt(1), 2.0])
-        # The item being converted stays alive, and the shrunk list is caught.
+        # Clearing the list during conversion makes the next index out of range.
         with self.assertRaisesRegex(RuntimeError, "out of range"):
             libtorch_agnostic._interop.double_list_roundtrip(values)
 
@@ -1010,10 +1028,15 @@ class TestLibtorchAgnostic(TestCase):
             pass
 
         interop = libtorch_agnostic._interop
-        for g in (torch.Generator(), GeneratorSubclass()):
+        subclass = GeneratorSubclass()
+        tag = object()
+        subclass.tag = tag
+        for g in (torch.Generator(), subclass):
             g.manual_seed(0)
             out = interop.generator_roundtrip(g)
-            self.assertIsInstance(out, torch.Generator)
+            self.assertIs(out, g)
+            if g is subclass:
+                self.assertIs(out.tag, tag)
             # The RNG state is shared, not cloned: drawing from one advances both.
             torch.rand(4, generator=out)
             self.assertEqual(out.get_state(), g.get_state())
