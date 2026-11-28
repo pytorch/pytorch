@@ -115,6 +115,7 @@ def vt_identity_compare(
     # A bound method is materialized afresh by every attribute access, so it
     # behaves the same way: `obj.m is obj.m` is False in CPython. So is a device
     # read off a tensor: `x.device is x.device` is False there too.
+    from .descriptors import PropertyVariable
     from .dicts import ConstDictVariable, DictKeysVariable, MappingProxyVariable
     from .exception import ExceptionVariable, TracebackVariable
     from .functions import (
@@ -148,6 +149,7 @@ def vt_identity_compare(
         OrderedSetVariable,
         TracebackVariable,
         ExceptionVariable,
+        PropertyVariable,
         UserMethodVariable,
         _WrappedSkipFunctionMethodDescriptorCommonVariable,
         CurrentDeviceVariable,
@@ -2380,7 +2382,7 @@ def _resolve_descriptor_set(  # noqa: RVT001
     source: "Source | None",
 ) -> "VariableTracker | None":
     if isinstance(descriptor, property):
-        prop_vt = variables.PropertyVariable(descriptor, source=source)
+        prop_vt = variables.PropertyVariable.create(tx, descriptor, source)
         return prop_vt.tp_descr_set_impl(tx, obj, value)
     if isinstance(descriptor, types.GetSetDescriptorType):
         gs_vt = variables.GetSetDescriptorVariable(descriptor, source=source)
@@ -2427,7 +2429,7 @@ def _is_skipped_constant_property(
         if obj.source
         else None
     )
-    prop_vt = variables.PropertyVariable.create(type_attr, prop_source)
+    prop_vt = variables.PropertyVariable.create(tx, type_attr, prop_source)
     fget_vt = prop_vt.tp_getattro_impl(tx, "fget").realize()
     return isinstance(fget_vt, variables.SkipFunctionVariable)
 
@@ -2460,7 +2462,7 @@ def _resolve_descriptor_get(
             if obj is not None and obj.source
             else None
         )
-        prop_vt = variables.PropertyVariable.create(type_attr, prop_source)
+        prop_vt = variables.PropertyVariable.create(tx, type_attr, prop_source)
         return prop_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, _types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
