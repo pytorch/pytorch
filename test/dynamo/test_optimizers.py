@@ -6,6 +6,7 @@ with test_adam in OptimizerTests)
 
 import functools
 from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 import torch._dynamo
@@ -142,9 +143,16 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     # Warm up eagerly so state["step"] is an int before tracing
                     opt_eager.step()
                     opt_compiled.step()
-                for _ in range(5):
-                    opt_eager.step()
-                    compiled_step()
+
+                with patch.object(
+                    OptimizerVariable,
+                    "create_finalizer",
+                    autospec=True,
+                    side_effect=OptimizerVariable.create_finalizer,
+                ) as mock_finalizer:
+                    for _ in range(5):
+                        opt_eager.step()
+                        compiled_step()
 
                 expected_step = 6 if warm_start else 5
                 self.assertEqual(p_compiled, p_eager)
@@ -154,7 +162,11 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     opt_eager.state[p_eager]["step"],
                 )
                 self.assertEqual(opt_compiled.state[p_compiled]["step"], expected_step)
+                # Frame 1: specializes the initial concrete int step (0 cold, 1 warm).
+                # Frame 2: promotes state["step"] to SymInt on the first miss; steps 3-5 reuse it.
                 self.assertEqual(cnts.frame_count, 2)
+                # Both traced frames complete the OptimizerVariable._init_group fast path.
+                self.assertEqual(mock_finalizer.call_count, 2)
 
     def test_init_group_list_args_with_int_step(self):
         class ListIntStepOptimizer(torch.optim.Optimizer):
@@ -184,8 +196,12 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                         if p.grad is not None:
                             p.data.add_(p.grad, alpha=-group["lr"] * step)
 
-        for mutate_in_init in (False, True):
-            with self.subTest(mutate_in_init=mutate_in_init):
+        for mutate_in_init, warm_start in (
+            (False, False),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(mutate_in_init=mutate_in_init, warm_start=warm_start):
                 torch._dynamo.reset()
                 p_eager = Parameter(torch.ones(4, 4))
                 p_compiled = Parameter(torch.ones(4, 4))
@@ -203,18 +219,39 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     opt_compiled.step, backend=cnts, fullgraph=True
                 )
 
-                for _ in range(5):
+                state_alias = None
+                if warm_start:
                     opt_eager.step()
-                    compiled_step()
+                    opt_compiled.step()
+                    state_alias = opt_compiled.state[p_compiled]
 
+                with patch.object(
+                    OptimizerVariable,
+                    "create_finalizer",
+                    autospec=True,
+                    side_effect=OptimizerVariable.create_finalizer,
+                ) as mock_finalizer:
+                    for _ in range(5):
+                        opt_eager.step()
+                        compiled_step()
+
+                expected_step = 6 if warm_start else 5
+                expected_frames = 2 if warm_start else 3
                 self.assertEqual(p_compiled, p_eager)
                 self.assertIs(type(opt_compiled.state[p_compiled]["step"]), int)
                 self.assertEqual(
                     opt_compiled.state[p_compiled]["step"],
                     opt_eager.state[p_eager]["step"],
                 )
-                self.assertEqual(opt_compiled.state[p_compiled]["step"], 5)
-                self.assertEqual(cnts.frame_count, 3)
+                self.assertEqual(opt_compiled.state[p_compiled]["step"], expected_step)
+                if state_alias is not None:
+                    # _restore_state updates per-param dicts in place instead of replacing them.
+                    self.assertIs(opt_compiled.state[p_compiled], state_alias)
+                # Cold start: Frame 1 traces empty state, Frame 2 specializes step=1,
+                # Frame 3 promotes step to SymInt on step=2. Warm start starts at Frame 2/3.
+                self.assertEqual(cnts.frame_count, expected_frames)
+                # Sourceless non-Tensor list args decline fast path on every traced frame.
+                self.assertEqual(mock_finalizer.call_count, 0)
 
     def test_stock_optimizer_init_group_after_disable_patch(self):
         # TorchPatcher wraps stock Optimizer._init_group with compiler.disable.
@@ -241,6 +278,84 @@ class End2EndTests(torch._dynamo.test_case.TestCase):
                     compiled_step()
                 self.assertFalse(torch.equal(p, before))
                 torch._dynamo.reset()
+
+    def test_stock_and_subclass_optimizers_keep_fast_path(self):
+        torch._dynamo.eval_frame.TorchPatcher.patch()
+
+        class SubclassAdam(torch.optim.Adam):
+            def step(self, closure=None):
+                return torch.optim.Adam.step.__wrapped__(self, closure)
+
+        cases = [
+            ("SGD_momentum", torch.optim.SGD, {"lr": 1e-2, "momentum": 0.9}, (4, 4)),
+            ("Adafactor_2d", torch.optim.Adafactor, {"lr": 1e-2}, (4, 4)),
+            ("Adafactor_1d", torch.optim.Adafactor, {"lr": 1e-2}, (4,)),
+        ]
+        for label, opt_cls, kw, shape in cases:
+            with self.subTest(case=label):
+                torch._dynamo.reset()
+                p_eager = Parameter(torch.ones(shape), requires_grad=True)
+                p_compiled = Parameter(torch.ones(shape), requires_grad=True)
+                opt_eager = opt_cls([p_eager], **kw)
+                opt_compiled = opt_cls([p_compiled], **kw)
+                cnts = torch._dynamo.testing.CompileCounter()
+                step_fn = opt_compiled.step.__wrapped__.__wrapped__
+
+                @torch.compile(backend=cnts, fullgraph=True)
+                def compiled_step(opt=opt_compiled, fn=step_fn):
+                    fn(opt)
+
+                with patch.object(
+                    OptimizerVariable,
+                    "create_finalizer",
+                    autospec=True,
+                    side_effect=OptimizerVariable.create_finalizer,
+                ) as mock_finalizer:
+                    for _ in range(3):
+                        p_eager.grad = torch.ones_like(p_eager)
+                        p_compiled.grad = torch.ones_like(p_compiled)
+                        opt_eager.step()
+                        with torch.no_grad():
+                            compiled_step()
+
+                self.assertEqual(p_compiled, p_eager)
+                self.assertGreaterEqual(mock_finalizer.call_count, 1)
+
+        with self.subTest(case="SubclassAdam_non_tensor_state"):
+            torch._dynamo.reset()
+            p_eager = Parameter(torch.ones(4, 4), requires_grad=True)
+            p_compiled = Parameter(torch.ones(4, 4), requires_grad=True)
+            opt_eager = SubclassAdam([p_eager], lr=1e-2)
+            opt_compiled = SubclassAdam([p_compiled], lr=1e-2)
+            for p, opt in ((p_eager, opt_eager), (p_compiled, opt_compiled)):
+                opt.state[p]["tag"] = 1
+                opt.state[p]["scale"] = 1.5
+                opt.state[p]["optional_buf"] = None
+                opt.state[p]["step"] = torch.tensor(0.0)
+                opt.state[p]["exp_avg"] = torch.zeros_like(p)
+                opt.state[p]["exp_avg_sq"] = torch.zeros_like(p)
+
+            cnts = torch._dynamo.testing.CompileCounter()
+
+            @torch.compile(backend=cnts, fullgraph=True)
+            def compiled_sub_step(opt=opt_compiled):
+                opt.step.__wrapped__(opt)
+
+            with patch.object(
+                OptimizerVariable,
+                "create_finalizer",
+                autospec=True,
+                side_effect=OptimizerVariable.create_finalizer,
+            ) as mock_finalizer:
+                for _ in range(3):
+                    p_eager.grad = torch.ones_like(p_eager)
+                    p_compiled.grad = torch.ones_like(p_compiled)
+                    with torch.no_grad():
+                        opt_eager.step.__wrapped__(opt_eager)
+                        compiled_sub_step()
+
+            self.assertEqual(p_compiled, p_eager)
+            self.assertEqual(mock_finalizer.call_count, 1)
 
     def test_capturable_optim_on_privateuse1(self):
         backend_name = torch._C._get_privateuse1_backend_name()
