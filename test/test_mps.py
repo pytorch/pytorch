@@ -12798,6 +12798,7 @@ class TestSDPA(TestCaseMPS):
                 (rand(2, 4, 8, 577), rand(2, 2, 16, 577)[:, :, ::2], rand(2, 2, 16, 769)[:, :, ::2]),
                 {"attn_mask": masked_row, "enable_gqa": True},
             ),
+            "wide_value_decode_unmasked": ((rand(2, 4, 1, 577), rand(2, 4, 5, 577), rand(2, 4, 5, 769)), {}),
         }
 
     def test_efficient_attention_backend_selected(self):

@@ -361,6 +361,8 @@ static std::tuple<Tensor, Tensor> sdpa_mps(const Tensor& query,
       "scaled_dot_product_attention for MPS expects key to share the head dim with query and the sequence length with value");
   TORCH_CHECK(!(is_causal && attn_mask.has_value()),
               "_scaled_dot_product_attention: Explicit attn_mask should not be set when is_causal=True");
+  TORCH_CHECK_VALUE(std::in_range<int32_t>(std::max({query.size(-2), key_.size(-2), query.size(-1), value_.size(-1)})),
+                    "scaled_dot_product_attention for MPS expects sequence lengths and head dims below 2^31");
   // The kernels broadcast K/V across GQA groups via their gqa_factor parameter,
   // whether or not enable_gqa is set; a non-integral ratio would index past K/V.
   const auto q_heads = query.size(-3), k_heads = key_.size(-3);
