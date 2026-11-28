@@ -1,8 +1,10 @@
 # Records the aten ops run below Autograd, for building joint graphs (see
-# exec/joint.rs). Loaded by the Rust extension as torch._rust._trace.
+# exec/joint.rs). Run by the Rust extension as torch._rust._trace, with
+# torch bound and torch.utils._python_dispatch loaded (exec/interp.rs load:
+# no import statement runs here).
 
-import torch
-from torch.utils._python_dispatch import TorchDispatchMode
+torch = globals()["torch"]  # bound by the executor before this source runs
+TorchDispatchMode = torch.utils._python_dispatch.TorchDispatchMode
 
 
 class Tracer(TorchDispatchMode):

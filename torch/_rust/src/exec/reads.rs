@@ -2536,20 +2536,6 @@ struct Builtins {
     frames: [usize; 2],
 }
 
-// What the expression `code` gives where its names are the builtins' own:
-// never in a namespace of the program (a script that binds `type` or `str`
-// at its top level has them in __main__, where a bare eval looks first).
-// The objects asked for here live as long as the interpreter.
-// The module of the builtins is taken from the loaded modules, not imported:
-// an import asks the `__builtins__` of the frame that is running for
-// `__import__`, and a namedtuple's `__new__` runs with an empty one.
-pub(super) fn among_builtins<'py>(py: Python<'py>, code: &std::ffi::CStr) -> PyResult<Bound<'py, PyAny>> {
-    let names = pyo3::types::PyDict::new(py);
-    let builtins = unsafe { Bound::from_borrowed_ptr_or_err(py, ffi::PyImport_AddModule(c"builtins".as_ptr()))? };
-    names.set_item("__builtins__", builtins)?;
-    py.eval(code, Some(&names), None)
-}
-
 // Makes the tables of this file and of asked.rs: where a function goes
 // onto the executor (and asked for again where a trace begins).
 pub fn ready(py: Python<'_>) -> PyResult<()> {
@@ -2558,10 +2544,11 @@ pub fn ready(py: Python<'_>) -> PyResult<()> {
 }
 
 static B: super::locks::Table<Builtins> = super::locks::Table::new(|py| {
-    let at = |code: &std::ffi::CStr| among_builtins(py, code).map(|o| o.as_ptr() as usize);
+    let at = |code: &std::ffi::CStr| super::interp::at(py, code).map(|o| o.as_ptr() as usize);
     // 0 where the module is not there to import: any other failure is the
     // making's, and nothing is published.
     let absent = |e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyImportError>(py) { Ok(0) } else { Err(e) };
+    let [new, init, dealloc] = super::interp::made_by_type(py)?;
     let uses = |flags: &str| Use { apart: flags.contains('T'), calls: flags.contains('C'), iterates: flags.contains('I'), compares: flags.contains('H'), moves: flags.contains('M'), yields: flags.contains('Y'), pairs: flags.contains('P'), ..Use::default() };
     Ok(Builtins {
         partial: at(c"__import__('functools').partial")?,
@@ -2588,18 +2575,8 @@ static B: super::locks::Table<Builtins> = super::locks::Table::new(|py| {
         defaultdict: at(c"__import__('collections').defaultdict")?,
         default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']")?,
         numbers: [at(c"__import__('numpy').number").or_else(absent)?, at(c"__import__('numpy').bool_").or_else(absent)?],
-        frames: match at(c"type('C', (), {'__new__': lambda cls: None, '__init__': lambda self: None})")? {
-            0 => [0, 0],
-            // (The class is kept: these are read once.)
-            c => unsafe {
-                ffi::Py_INCREF(c as *mut PyObject);
-                [(*(c as *mut ffi::PyTypeObject)).tp_new.map_or(0, |f| f as usize), (*(c as *mut ffi::PyTypeObject)).tp_init.map_or(0, |f| f as usize)]
-            },
-        },
-        dealloc: match at(c"__import__('abc').ABC")? {
-            0 => 0,
-            abc => unsafe { (*(abc as *mut ffi::PyTypeObject)).tp_dealloc.map_or(0, |f| f as usize) },
-        },
+        frames: [new, init],
+        dealloc,
     })
 });
 

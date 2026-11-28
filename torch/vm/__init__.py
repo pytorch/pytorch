@@ -324,6 +324,49 @@ def configure(base: Iterable[Any] = DEFAULT_PASSES, **changes: Any) -> tuple[Any
 _pure_set: tuple[Callable, ...] = ()
 
 
+# Whether the modules the executor names are loaded (torch/vm/_loaded.py).
+_names_loaded = False
+
+
+def _load_names() -> str | None:
+    """Imports the modules the executor names, once: where a function is put
+    on the VM, and before a call or a report of one that was made without
+    its constructor. The executor imports nothing by a program's
+    ``builtins.__import__``; these are import statements of the package.
+    Returns why they could not be imported (the program replaced something
+    their import needs), else None: the caller then leaves the function to
+    CPython, and the import is tried again where the next one is made."""
+    global _names_loaded
+    if not _names_loaded:
+        try:
+            from torch.vm import _loaded
+        except Exception as e:
+            return f"the modules its executor names could not be imported ({type(e).__name__}: {e})"
+        _names_loaded = True
+    return None
+
+
+class _Plain:
+    """A function that could not be put on the VM (``why``): it runs as it
+    is written, and the reports say why."""
+
+    def __init__(self, fn: Callable, why: str) -> None:
+        self.fn = fn
+        self.why = why
+
+    def row(self) -> dict[str, Any]:
+        code = self.fn.__code__
+        name = getattr(self.fn, "__qualname__", code.co_name)
+        return {
+            "where": f"{name} line {code.co_firstlineno}",
+            "function": name,
+            "kind": "function",
+            "lines": (code.co_firstlineno, code.co_firstlineno),
+            "state": "on CPython",
+            "why": self.why,
+        }
+
+
 class _Program:
     """A function on the VM with its passes."""
 
@@ -383,8 +426,9 @@ class _Program:
         self.calls = 0
 
     def run(self, *args, **kwargs):
-        import torch._rust_inductor as ri
-
+        if _load_names() is not None:
+            return self.fn(*args, **kwargs)
+        ri = torch._rust_inductor
         rust = _runtime()
         builtin = self.cfg.builtin
         regions = self.regions
@@ -472,7 +516,26 @@ def vm(
     if fn is None:
         return functools.partial(vm, passes=passes, verify=verify)
     rust = _runtime()
-    program = _Program(fn, DEFAULT_PASSES if passes is None else passes, verify)
+    # Where the engine cannot take what it needs (the modules it names, a
+    # class or a function of the interpreter's that the program replaced)
+    # the function is not put on the VM: it runs as written, and the
+    # reports say why. Nothing is raised into the program for it.
+    why = _load_names()
+    if why is None:
+        try:
+            program = _Program(fn, DEFAULT_PASSES if passes is None else passes, verify)
+        except RuntimeError as e:
+            if not str(e).startswith("torch.vm: "):
+                raise
+            why = str(e)[len("torch.vm: ") :]
+    if why is not None:
+
+        @functools.wraps(fn)
+        def plain(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        plain.__vm_program__ = _Plain(fn, f"torch.vm did not take it: {why}")  # type: ignore[attr-defined]
+        return plain
     rust._set_cfg_reoptimize_after(2**31)
     for f in program.cfg.skipped:
         rust._cfg_skip(f)
@@ -485,7 +548,7 @@ def vm(
     return run
 
 
-def _program(fn: Callable) -> _Program:
+def _program(fn: Callable) -> _Program | _Plain:
     program = getattr(fn, "__vm_program__", None)
     if program is None:
         raise TypeError(f"{fn!r} isn't a function from torch.vm")
@@ -498,6 +561,8 @@ def explain(fn: Callable, *, block: int | None = None, view: str = "cfg") -> str
     hits, and passes that were dropped and why. ``block`` selects one block's
     regions; ``view="fx"`` adds each version's graph."""
     program = _program(fn)
+    if isinstance(program, _Plain):
+        return f"not on the VM: {program.why}\n"
     text = _pipeline.explain(program.pipeline.reports, block, view)
     if program.cfg_notes and block is None:
         text = "cfg passes:\n" + "".join(f"  {n}\n" for n in program.cfg_notes) + text
@@ -584,10 +649,13 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
     The executor's switches are process-wide (one function on the VM per
     process), and so is this report: it covers every function the VM ran.
     """
-    import torch._rust_inductor as ri
-
-    rust = _runtime()
     program = _program(fn)
+    if isinstance(program, _Plain):
+        return [program.row()]
+    if (why := _load_names()) is not None:
+        return [_Plain(program.fn, f"torch.vm did not take it: {why}").row()]
+    ri = torch._rust_inductor
+    rust = _runtime()
     places: dict[str, dict[str, Any]] = {}
     for t in ri.traces:
         function, _, rest = t.name.partition(":")
@@ -721,7 +789,10 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
 
 def versions(fn: Callable, block: int | None = None) -> list[VersionInfo]:
     """The versions of ``fn``'s regions (of one block's, with ``block``)."""
-    return _pipeline.versions(_program(fn).pipeline.reports, block)
+    program = _program(fn)
+    if isinstance(program, _Plain):
+        return []
+    return _pipeline.versions(program.pipeline.reports, block)
 
 
 def compile_now(fn: Callable, *, types: dict[str, Type]) -> None:

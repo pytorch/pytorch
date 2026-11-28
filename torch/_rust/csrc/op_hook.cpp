@@ -1,4 +1,5 @@
 #include <torch/_rust/csrc/op_hook.h>
+#include <torch/_rust/csrc/oplog.h>
 #include <torch/_rust/csrc/tensor_ffi.h>
 
 #include <ATen/core/PythonFallbackKernel.h>
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -40,6 +42,13 @@ struct HookState {
   // Whether the witness wants ops now, and whether one is open (paused or not).
   bool witness = false;
   bool open = false;
+  // The operator log: whether its window is open, whether it wants ops now
+  // (not paused), how many reported ops were in flight when it opened (an
+  // op with as many above it is logged), and the logged op in flight.
+  bool log_open = false;
+  bool log = false;
+  std::uint32_t log_base = 0;
+  OpLogged* logging = nullptr;
   // Reported ops in flight on this thread, the count of ops reported so far
   // (an op's serial), and the serial of the innermost one in flight (0: none).
   std::uint32_t below = 0;
@@ -270,7 +279,7 @@ void note_made(
 // Installs the hook while anybody is enabled and includes the key while
 // anybody wants ops.
 void sync() {
-  const bool on = state.depth > 0 || state.witness;
+  const bool on = state.depth > 0 || state.witness || state.log_open;
   if (on && !state.installed) {
     state.was_included =
         c10::impl::tls_is_dispatch_key_included(c10::DispatchKey::PreDispatch);
@@ -279,7 +288,8 @@ void sync() {
   if (on || state.installed) {
     c10::impl::tls_set_dispatch_key_included(
         c10::DispatchKey::PreDispatch,
-        (on && (state.text || state.witness)) || state.was_included);
+        (on && (state.text || state.witness || state.log)) ||
+            state.was_included);
   }
   if (!on && state.installed) {
     at::impl::set_pre_dispatch_hook(state.prev);
@@ -324,6 +334,15 @@ void hook(
     torch::jit::Stack* stack) {
   const std::uint32_t depth = state.below;
   const std::uint64_t serial = ++state.serial;
+  // Reads the arguments now: the kernel takes them off the stack.
+  std::optional<OpLogged> logged;
+  if (state.log) {
+    if (depth == state.log_base) {
+      logged.emplace(op, *stack, serial);
+    } else if (state.logging != nullptr) {
+      state.logging->below(op);
+    }
+  }
   Storages held;
   const bool judged = state.witness && report(op, *stack, depth, serial, held);
   if (depth == 0 && state.text) {
@@ -359,7 +378,18 @@ void hook(
     }
     std::uint64_t outer;
   } below(serial);
-  if (state.witness) {
+  struct Logging {
+    explicit Logging(OpLogged* now) : outer(state.logging) {
+      if (now != nullptr) {
+        state.logging = now;
+      }
+    }
+    ~Logging() {
+      state.logging = outer;
+    }
+    OpLogged* outer;
+  } logging(logged ? &*logged : nullptr);
+  if (state.witness || state.log) {
     // The key stays included: an op inside this one comes back here, one
     // level down, and continues at the same kernel (`keys` holds nothing at
     // or above PreDispatch).
@@ -376,6 +406,9 @@ void hook(
     // Ops inside this op aren't reported.
     c10::impl::ExcludeDispatchKeyGuard nested(c10::DispatchKey::PreDispatch);
     op.redispatchBoxed(keys, stack);
+  }
+  if (logged) {
+    logged->returned(*stack);
   }
 }
 
@@ -411,6 +444,19 @@ bool op_hook_witness(bool wanted, bool open) {
   }
   sync();
   return op_hook_seeing();
+}
+
+bool op_hook_log(bool open) {
+  state.log_open = open;
+  state.log = open;
+  state.log_base = state.below;
+  sync();
+  return op_hook_seeing();
+}
+
+void op_hook_log_pause(bool paused) {
+  state.log = state.log_open && !paused;
+  sync();
 }
 
 bool op_hook_seeing() {

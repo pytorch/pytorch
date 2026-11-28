@@ -62,7 +62,7 @@ unsafe impl pyo3::PyTypeCheck for Tensor {
     }
 
     fn classinfo_object(py: Python<'_>) -> Bound<'_, PyAny> {
-        py.import("torch")
+        crate::exec::interp::module(py, "torch")
             .and_then(|m| m.getattr("Tensor"))
             .expect("torch.Tensor")
     }

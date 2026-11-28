@@ -138,6 +138,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::graph::_run_aten_graph, m)?)?;
     m.add_function(wrap_pyfunction!(exec::hist::_gate_report, m)?)?;
     m.add_function(wrap_pyfunction!(exec::rules::dump::_rules_dump, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::interp::_interp_at, m)?)?;
     m.add_function(wrap_pyfunction!(exec::rules::dump::_rules_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(exec::rules::dump::_rules_groups, m)?)?;
     m.add_function(wrap_pyfunction!(exec::rules::dump::_rules_unheard, m)?)?;
@@ -164,6 +165,12 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::calls::shadow::_calls_shadow_missed, m)?)?;
     m.add_function(wrap_pyfunction!(exec::calls::shadow::_calls_validate, m)?)?;
     m.add_function(wrap_pyfunction!(exec::calls::shadow::_calls_later, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::trace_switch::_region_oplog, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::trace_switch::_trace_mode, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_abandon, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_id, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_paused, m)?)?;
     m.add_function(wrap_pyfunction!(exec::calls::witness::_witness_names, m)?)?;
     m.add_function(wrap_pyfunction!(exec::calls::witness::_witness_pause, m)?)?;
     m.add_function(wrap_pyfunction!(cfg::python::_cfg_opcodes, m)?)?;

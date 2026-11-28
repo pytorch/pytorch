@@ -132,7 +132,7 @@ struct Made {
 // snippet is the caller's; a name it did not bind is 0 (see made()).
 static MADE: Table<Made> = Table::new(|py| unsafe {
     let g = pyo3::types::PyDict::new(py);
-    py.run(CLASSES, Some(&g), None)?;
+    super::super::interp::run(py, CLASSES, &["collections", "torch._rust_inductor"], &g)?;
     let class = |name: &CStr| super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(name.as_ptr())) as usize;
     let made = Made {
         ordered_dict: class(c"ordered"),
@@ -147,9 +147,8 @@ static MADE: Table<Made> = Table::new(|py| unsafe {
 // The two classes, by a snippet of Python that names them: `ordered` and
 // `stand_in` in its namespace.
 const CLASSES: &CStr = c"
-import collections
 ordered = collections.OrderedDict
-from torch._rust_inductor import _Scalar as stand_in
+stand_in = torch._rust_inductor._Scalar
 ";
 
 // What ready() made, if it found all of it.

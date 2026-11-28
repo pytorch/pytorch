@@ -164,6 +164,135 @@ pub mod op_hook {
 }
 
 #[cxx::bridge(namespace = "torch::rust")]
+pub mod oplog {
+    // What one value of a logged operator is (exec/oplog.rs). A number that
+    // came as a tensor the argument parser wrapped has `n` 1.
+    #[repr(u8)]
+    enum LogKind {
+        None = 0,
+        // `n`: its place among the record's tensors.
+        Tensor = 1,
+        // A tensor that is not defined (an optional one not given).
+        Undefined = 2,
+        Int = 3,
+        Double = 4,
+        Bool = 5,
+        // `f` and the bits of `i`: the real and the imaginary part.
+        Complex = 6,
+        // `i`, `n`: where its bytes start in the record's text, how many.
+        Str = 7,
+        // `i`: c10's enumerator.
+        Dtype = 8,
+        Layout = 9,
+        MemoryFormat = 10,
+        // `n`: c10's device type, `i`: the index (-1: none).
+        Device = 11,
+        // `i`: the address of its state, which the log does not hold.
+        Generator = 12,
+        // `n` members follow, each a value of its own (a list among them
+        // with its members behind it).
+        List = 13,
+        // No kind above; its text (as Str) says what the stack held.
+        Unknown = 14,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LogValue {
+        kind: LogKind,
+        n: u32,
+        i: i64,
+        f: f64,
+    }
+
+    // A tensor as an operator was handed it or returned it. `weak` and
+    // `storage` are the addresses of its TensorImpl and of its StorageImpl
+    // (0: none), each with a weak count the record owns: the tensor's
+    // identity while the log lives, and nothing that keeps it alive.
+    #[derive(Clone, Copy)]
+    struct LogTensor {
+        weak: usize,
+        storage: usize,
+        offset: i64,
+        // -1: it counts no versions (an inference tensor).
+        version: i64,
+        // Where its sizes start in the record's sizes, and how many.
+        at: u32,
+        dims: u32,
+        // c10's enumerators; -1 where LogBit::NoFields is set.
+        dtype: i8,
+        device_type: i8,
+        device_index: i8,
+        layout: i8,
+        bits: u8,
+    }
+
+    #[repr(u8)]
+    enum LogBit {
+        RequiresGrad = 1,
+        GradFn = 2,
+        // Its grad_fn is the node of a torch.autograd.Function.
+        PyGradFn = 4,
+        Inference = 8,
+        Conj = 16,
+        Neg = 32,
+        // It answers for its sizes or its device in code of its own: sizes,
+        // device, layout and offset were not asked.
+        NoFields = 64,
+        // Its strides follow its sizes (a strided tensor's).
+        Strides = 128,
+    }
+
+    #[repr(u32)]
+    enum LogFlag {
+        // No schema, a variadic one, or a value that could not be read.
+        Unreadable = 1,
+        // Tagged nondeterministic_seeded.
+        Draws = 2,
+        // Tagged data_dependent_output.
+        ReadsValue = 4,
+        // Tagged dynamic_output_shape.
+        DataSized = 8,
+        // A value of a kind LogKind does not list.
+        Unknown = 16,
+        // The operator left by an exception: no results.
+        Raised = 32,
+        // The autograd engine was running a node on this thread.
+        Backward = 64,
+        // A Python frame was entered while it ran (set by exec/oplog.rs).
+        Python = 128,
+    }
+
+    #[derive(Clone, Copy)]
+    struct LogHead {
+        // csrc/op_hook.h: op_hook_serial, oplog_word.
+        serial: u64,
+        word: u64,
+        // Bit k: the schema says argument k is written.
+        writes: u64,
+        flags: u32,
+        // How many of the record's values are of its arguments.
+        args: u32,
+        // How many operators ran inside it. Their tags are in `flags`.
+        below: u32,
+    }
+
+    unsafe extern "C++" {
+        include!("torch/_rust/csrc/op_hook.h");
+
+        fn op_hook_log(open: bool) -> bool;
+        fn op_hook_log_pause(paused: bool);
+        fn oplog_word() -> u64;
+        fn oplog_let_go(tensor: &LogTensor);
+        fn oplog_alive(weak: usize) -> usize;
+        fn oplog_object(kind: u8, n: u32, value: i64) -> usize;
+    }
+
+    extern "Rust" {
+        fn on_oplog_op(name: &str, overload: &str, head: &LogHead, values: &[LogValue], tensors: &[LogTensor], sizes: &[i64], text: &[u8]) -> bool;
+    }
+}
+
+#[cxx::bridge(namespace = "torch::rust")]
 pub mod autograd {
     extern "Rust" {
         type NodeState;
@@ -184,6 +313,7 @@ pub mod autograd {
 
 use crate::exec::autograd::{node_apply, node_release, NodeState};
 use crate::exec::calls::witness::{on_witness_made, on_witness_op};
+use crate::exec::oplog::on_oplog_op;
 use crate::exec::torch_ops::on_torch_op;
 
 pub use self::ffi::*;

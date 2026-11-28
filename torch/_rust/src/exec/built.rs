@@ -38,7 +38,7 @@ use super::locks::Table;
 // torch.Tensor's C base class, then the callables that fill a new tensor
 // from the numbers of Python data: by address (a method by its descriptor).
 static FILLERS: Table<Vec<usize>> = Table::new(|py| {
-    let torch = py.import("torch")?;
+    let torch = crate::exec::interp::module(py, "torch")?;
     let base = torch.getattr("_C")?.getattr("TensorBase")?;
     let methods = base.getattr("__dict__")?;
     let mut out = vec![base.as_ptr() as usize];

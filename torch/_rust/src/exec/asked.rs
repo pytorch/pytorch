@@ -58,7 +58,7 @@ struct Known {
 
 static K: Table<Known> = Table::new(|py| {
     // The objects live as long as the interpreter: their addresses stay.
-    let at = |code: &std::ffi::CStr| super::reads::among_builtins(py, code).map(|o| o.as_ptr() as usize);
+    let at = |code: &std::ffi::CStr| super::interp::at(py, code).map(|o| o.as_ptr() as usize);
     Ok(Known {
         isinstance: at(c"isinstance")?,
         issubclass: at(c"issubclass")?,
@@ -186,7 +186,8 @@ pub(super) unsafe fn answers_class_itself(o: *mut PyObject, tp: *mut ffi::PyType
 
 // abc's counter of registrations now. C code: no Python code runs.
 pub(super) unsafe fn token() -> u64 {
-    let now = ffi::PyObject_CallNoArgs(known().get_cache_token as *mut PyObject);
+    let get = known().get_cache_token as *mut PyObject;
+    let now = if get.is_null() { get } else { ffi::PyObject_CallNoArgs(get) };
     if now.is_null() {
         ffi::PyErr_Clear();
         return u64::MAX;

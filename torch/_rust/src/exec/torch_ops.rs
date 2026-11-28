@@ -56,7 +56,7 @@ pub fn on_torch_op(op: &str, args: &str) -> Result<(), String> {
         let py = Python::assume_attached();
         let result = location(py).and_then(|at| {
             let line = format!("torch op: {op}({args}){at}\n");
-            py.import("sys")?.getattr("stdout")?.call_method1("write", (line,))?;
+            crate::exec::interp::module(py, "sys")?.getattr("stdout")?.call_method1("write", (line,))?;
             Ok(())
         });
         let result = result.map_err(|e| e.to_string());

@@ -199,22 +199,21 @@ PyObject* tr_bound_self(PyObject* callable) {
   return Py_IS_TYPE(callable, &PyMethod_Type) ? PyMethod_GET_SELF(callable) : NULL;
 }
 
+// The class of functools.partial, as exec/interp.rs found it (told once,
+// where a function goes onto the executor); before that no callable is one.
+static PyTypeObject* partial = NULL;
+
+void tr_partial_is(PyObject* type) {
+  if (partial == NULL && PyType_Check(type)) {
+    partial = (PyTypeObject*)Py_NewRef(type);
+  }
+}
+
 // The callable a functools.partial calls (its `func`), if `callable` is
 // exactly one; else NULL. Borrowed: the partial holds it. Runs no Python.
 PyObject* tr_partial_func(PyObject* callable) {
-  static PyTypeObject* partial = NULL;
   if (partial == NULL) {
-    PyObject* name = PyUnicode_FromString("functools");
-    PyObject* module = name == NULL ? NULL : PyImport_GetModule(name);
-    Py_XDECREF(name);
-    PyObject* type = module == NULL ? NULL : PyObject_GetAttrString(module, "partial");
-    Py_XDECREF(module);
-    if (type == NULL || !PyType_Check(type)) {
-      Py_XDECREF(type);
-      PyErr_Clear();
-      return NULL;
-    }
-    partial = (PyTypeObject*)type;
+    return NULL;
   }
   if (!Py_IS_TYPE(callable, partial)) {
     return NULL;

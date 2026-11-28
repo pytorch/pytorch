@@ -26,7 +26,6 @@ import contextlib
 import dataclasses
 import functools
 import gc
-import importlib
 import inspect
 import itertools
 import logging
@@ -46,6 +45,7 @@ from torch.fx.experimental.proxy_tensor import (
     disable_proxy_modes_tracing,
     get_proxy_mode,
     make_fx,
+    ProxyTorchDispatchMode,
     PythonKeyTracer,
     track_tensor_tree,
 )
@@ -53,7 +53,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.vm import _writes
 
-from . import stays as _stays, undo as _undo
+from . import shadow as _shadow, stays as _stays, undo as _undo
 
 
 log = logging.getLogger(__name__)
@@ -61,8 +61,10 @@ log = logging.getLogger(__name__)
 
 def _rust() -> Any:
     """The torch._rust extension (it has no stubs, and a build may not have
-    it: see torch/__init__.py)."""
-    return importlib.import_module("torch._rust")
+    it: see torch/__init__.py). Read where torch has it: the import
+    machinery is Python code that calls what ``builtins`` has, on every
+    call of a function on the VM."""
+    return torch._rust
 
 
 class _Null:
@@ -585,8 +587,6 @@ def _skip_tracer_frames() -> None:
     global _tracer_frames_skipped
     if _tracer_frames_skipped:
         return
-    from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode
-
     _cfg_skip = _rust()._cfg_skip
 
     own = [
@@ -3558,6 +3558,8 @@ def _trace_region(
         if not _rust()._region_stood():
             undo.back()
             _hand_back(as_given)
+        if _shadow.on():
+            _shadow.gave_up(name, example, n_tensors, e)
         if isinstance(e, _Refused):
             _traced(name, "not yet" if e.later else "refused", str(e))
         else:
@@ -3610,6 +3612,8 @@ def _trace_region(
                 plan[i] = ("float", value)
             else:
                 plan[i][2][leaf] = (_FLOAT, value)
+    if _shadow.on():
+        _shadow.meter(name, gm, example, n_tensors, result)
     if "refused" in result:
         stats["refused"] += 1
         if not cut_at_read:

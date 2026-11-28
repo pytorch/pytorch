@@ -36,6 +36,8 @@ unsafe extern "C" {
     pub fn tr_frame_push(f: *mut Frame, obj: *mut PyObject);
     pub fn tr_frame_globals(f: *mut Frame) -> *mut PyObject;
     pub fn tr_frame_builtins(f: *mut Frame) -> *mut PyObject;
+    pub fn tr_interp_builtins() -> *mut PyObject;
+    pub fn tr_interp_generic() -> *mut PyObject;
     pub fn tr_frame_pop(f: *mut Frame) -> *mut PyObject;
     pub fn tr_frame_stack_depth(f: *mut Frame) -> c_int;
     pub fn tr_gen_suspend(t: *mut PyThreadState, f: *mut Frame, unit: c_int);
@@ -50,9 +52,16 @@ unsafe extern "C" {
     pub fn tr_load_method(name: *mut PyObject, owner: *mut PyObject, out: *mut *mut PyObject) -> c_int;
     pub fn tr_bound_function(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_bound_self(callable: *mut PyObject) -> *mut PyObject;
+    pub fn tr_partial_is(class: *mut PyObject);
     pub fn tr_partial_func(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_function(obj: *mut PyObject, getattr: c_int) -> *mut PyObject;
     pub static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
+    // The classes of cells, of a slot wrapper bound to an object, of
+    // namespaces and of ordered dicts: type objects of the interpreter's.
+    pub static mut PyCell_Type: pyo3::ffi::PyTypeObject;
+    pub static mut _PyMethodWrapper_Type: pyo3::ffi::PyTypeObject;
+    pub static mut _PyNamespace_Type: pyo3::ffi::PyTypeObject;
+    pub static mut PyODict_Type: pyo3::ffi::PyTypeObject;
     pub fn tr_type_attr_is(obj: *mut PyObject, name: *mut PyObject, f: *mut PyObject) -> c_int;
     pub fn tr_getattr_falls_back(obj: *mut PyObject, name: *mut PyObject, f: *mut PyObject) -> c_int;
     pub fn tr_call(args: *const *mut PyObject, argc: c_int, kwnames: *mut PyObject) -> *mut PyObject;

@@ -67,6 +67,14 @@ class Undo:
         (``grows``: as an ``out=``, which may be resized first)."""
         if not declared:
             self.undeclared = True
+        if torch._rust._trace_mode() == "both":
+            # The record's own operators are none of the program's: the
+            # operator log that is kept beside the trace does not see them.
+            torch._rust._oplog_paused(self._note, t, grows)
+        else:
+            self._note(t, grows)
+
+    def _note(self, t, grows) -> None:
         # The record's own tensors are none of the trace's, none of a mode
         # of the program's, and no inference tensors (the program may have
         # left an inference mode when they are written back).

@@ -34,8 +34,40 @@ std::uint64_t op_hook_serial();
 // The serial of the innermost reported op in flight on this thread (0: none).
 std::uint64_t op_hook_innermost();
 
+// The operator log (src/exec/oplog.rs; the encoder is csrc/oplog.cpp): while
+// wanted on a thread, every op that reaches the PreDispatch key with as many
+// reported ops in flight as there were at this call is handed to Rust's
+// on_oplog_op behind its kernel, with its arguments as they were before and
+// its results. The key stays in the thread's include set below a logged op:
+// an op inside it comes back to the hook, is counted on the logged op's
+// record and adds its tags there; it gets no record. Returns
+// op_hook_seeing().
+bool op_hook_log(bool open);
+// While open: stops (or restarts) logging; the depth of `open` stays.
+void op_hook_log_pause(bool paused);
+
 // Defined by the cxx bridge (src/bindings/ffi.rs).
 struct TensorIdent;
+struct LogTensor;
+// What the log compares between operators: the autograd flags of the thread
+// that decide what an op records (grad mode, inference mode, forward grad),
+// autocast per device type with its dtype, the default dtype. Needs no GIL.
+// All ones: it could not be read.
+std::uint64_t oplog_word() noexcept;
+// Gives back the weak counts a logged tensor holds (its TensorImpl and its
+// storage).
+void oplog_let_go(const LogTensor& tensor) noexcept;
+// A new reference to the Python object of a logged tensor that is alive, 0
+// for one that died. Needs the GIL and no error pending.
+std::uintptr_t oplog_alive(std::uintptr_t weak) noexcept;
+// A new reference to the torch.dtype, torch.layout, torch.memory_format or
+// torch.device (`n`: its type, `value`: its index) a logged value of `kind`
+// (a LogKind) names; 0 for another kind or a value torch has no object for.
+// Needs the GIL and no error pending.
+std::uintptr_t oplog_object(
+    std::uint8_t kind,
+    std::uint32_t n,
+    std::int64_t value) noexcept;
 // The identity of the tensor behind a Python object while that object lives:
 // its TensorImpl and its storage (0: none). Zeros for what is no tensor, told
 // by the object's type alone (never runs Python code).

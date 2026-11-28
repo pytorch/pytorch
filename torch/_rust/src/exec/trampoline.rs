@@ -65,8 +65,7 @@ fn build(py: Python<'_>, intrinsic: Option<(u8, u32)>) -> PyResult<Py<PyAny>> {
         Some((opcodes::CALL_INTRINSIC_1, _)) => "def t(a):\n    return -a\n",
         Some(_) => "def t(a, b):\n    return a is b\n",
     };
-    let builtins = py.import("builtins")?;
-    let module = builtins.call_method1("compile", (src, "<cfg trampoline>", "exec"))?;
+    let module = super::interp::builtin_made(py, "compile")?.call1((src, "<cfg trampoline>", "exec"))?;
     let mut code = module.getattr("co_consts")?.get_item(0)?;
     if let Some((opcode, arg)) = intrinsic {
         let placeholder = if opcode == opcodes::CALL_INTRINSIC_1 {
@@ -91,8 +90,10 @@ fn build(py: Python<'_>, intrinsic: Option<(u8, u32)>) -> PyResult<Py<PyAny>> {
         }
     }
     let globals = PyDict::new(py);
-    globals.set_item("__builtins__", builtins)?;
-    Ok(py.import("types")?.getattr("FunctionType")?.call1((code, globals))?.unbind())
+    globals.set_item("__builtins__", super::interp::module(py, "builtins")?)?;
+    // types.FunctionType, by its C type object.
+    let function = unsafe { Bound::from_borrowed_ptr(py, (&raw mut pyo3::ffi::PyFunction_Type).cast()) };
+    Ok(function.call1((code, globals))?.unbind())
 }
 
 fn trampolines() -> &'static Trampolines {

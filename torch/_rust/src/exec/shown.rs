@@ -104,8 +104,6 @@ struct Tables {
 }
 
 const TABLES: &std::ffi::CStr = c"
-import builtins, collections, contextvars, functools, itertools, math, operator, re, types, typing
-import torch
 R, I, C, D, O = 1, 4, 8, 16, 32
 classes = {}
 def put(flags, *cs):
@@ -122,7 +120,7 @@ put(R, tuple, frozenset, str, bytes, range, list, dict, set, type({}.keys()), ty
     torch._C.TensorBase, torch._C.Generator, torch._C._FunctionBase, type(torch.Tensor),
     type(functools.lru_cache(lambda: 0)), types.GenericAlias, types.UnionType, typing.Generic,
     type(torch._C._VariableFunctions), types.FrameType, contextvars.ContextVar,
-    *[c for c in vars(builtins).values() if isinstance(c, type) and issubclass(c, BaseException)])
+    *[c for c in builtins.values() if isinstance(c, type) and issubclass(c, BaseException)])
 put(D, collections.defaultdict)
 put(R | O, torch._ops.OpOverload, torch._ops.OpOverloadPacket)
 put(C, type, type(len), type(str.join), type(int.__add__), type((1).__add__), type(dict.__dict__['fromkeys']), functools.partial,
@@ -179,7 +177,7 @@ operators = named(lambda name: True) + [torch.Tensor, *torch._tensor_classes]
 static T: Table<Tables> = Table::new(|py| {
     let g = pyo3::types::PyDict::new(py);
     g.set_item("unchecked", super::reads::UNCHECKED_OF_A_TENSOR.to_vec())?;
-    py.run(TABLES, Some(&g), None)?;
+    super::interp::run(py, TABLES, &["builtins", "collections", "contextvars", "functools", "itertools", "math", "operator", "re", "types", "typing", "torch"], &g)?;
     let named = |name: &str| g.get_item(name)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_string()));
     let set = |name: &str| -> PyResult<HashSet<usize>> { named(name)?.try_iter()?.map(|x| x.map(|x| x.as_ptr() as usize)).collect() };
     let mut classes = HashMap::new();

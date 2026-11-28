@@ -21,7 +21,7 @@ fn opaque_helper(py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Bound<'_, pyo3::P
     use pyo3::types::PyAnyMethods;
     static HELPER: super::locks::Once<pyo3::Py<pyo3::PyAny>> = super::locks::Once::lazy();
     HELPER
-        .get_or_try_init(|| Ok::<_, pyo3::PyErr>(py.import("torch._rust_inductor")?.getattr("_opaque_call")?.unbind()))
+        .get_or_try_init(|| Ok::<_, pyo3::PyErr>(crate::exec::interp::module(py, "torch._rust_inductor")?.getattr("_opaque_call")?.unbind()))
         .map(|h| h.bind(py).clone())
 }
 
@@ -1512,7 +1512,7 @@ impl Act<'_> {
             let name = &self.cfg.regions[r as usize].name;
             let check = || -> pyo3::PyResult<()> {
                 use pyo3::types::PyAnyMethods;
-                py.import("torch._rust_inductor")?.as_any().call_method1("check", (name, mine, theirs))?;
+                crate::exec::interp::module(py, "torch._rust_inductor")?.as_any().call_method1("check", (name, mine, theirs))?;
                 Ok(())
             };
             if let Err(e) = check() {

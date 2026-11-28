@@ -56,7 +56,7 @@ pub fn trace_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
     MODULE
         .get_or_try_init(|| {
             let code = CString::new(include_str!("trace.py")).expect("no NUL in trace.py");
-            Ok(PyModule::from_code(py, &code, c"torch/_rust/src/exec/trace.py", c"torch._rust._trace")?.unbind())
+            Ok(super::interp::load(py, &code, &["torch", "torch.utils._python_dispatch"], "torch._rust._trace")?.unbind())
         })
         .map(|m| m.bind(py))
 }
@@ -85,7 +85,7 @@ pub fn build(
     grads: &[Bound<'_, PyAny>],
 ) -> PyResult<Joint> {
     let py = records.py();
-    let tag = |n: &str| -> PyResult<Bound<'_, PyAny>> { py.import("torch")?.getattr("Tag")?.getattr(n) };
+    let tag = |n: &str| -> PyResult<Bound<'_, PyAny>> { crate::exec::interp::module(py, "torch")?.getattr("Tag")?.getattr(n) };
     let pointwise = tag("pointwise")?;
     let mut recomputable = HashSet::new();
     let refused_tags = [
@@ -241,7 +241,7 @@ pub fn _trace_joint(fn_: &Bound<'_, PyAny>, args: Vec<Bound<'_, PyAny>>, partiti
     let outputs = tensors_in(&out)?;
     let needs_grad: Vec<Bound<'_, PyAny>> =
         outputs.iter().filter(|o| o.getattr("requires_grad").and_then(|r| r.extract()).unwrap_or(false)).cloned().collect();
-    let torch = py.import("torch")?;
+    let torch = crate::exec::interp::module(py, "torch")?;
     let tangents: Vec<Bound<'_, PyAny>> =
         needs_grad.iter().map(|o| torch.call_method1("ones_like", (o,))).collect::<PyResult<_>>()?;
     let inner: Vec<Bound<'_, PyAny>> = inner.into_iter().flatten().collect();

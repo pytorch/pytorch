@@ -48,7 +48,7 @@ use super::locks::Table;
 // The engine's class and its run_backward as the class has it, by address
 // (0: none).
 static ENGINE: Table<(usize, usize)> = Table::new(|py| {
-    let class = py.import("torch._C")?.getattr("_ImperativeEngine")?;
+    let class = crate::exec::interp::module(py, "torch._C")?.getattr("_ImperativeEngine")?;
     let run = class.getattr("__dict__")?.get_item("run_backward")?;
     Ok((class.as_ptr() as usize, run.as_ptr() as usize))
 });

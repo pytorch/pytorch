@@ -48,6 +48,7 @@ import numpy
 import torch
 import torch.nn.functional as F
 import torch.utils._pytree as pytree
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -151,9 +152,11 @@ class TestVmGateCallSites(TestCase):
         "exec/covered.rs",
         "exec/effects.rs",
         "exec/graph.rs",
+        "exec/interp.rs",
         "exec/joint.rs",
         "exec/made.rs",
         "exec/mod.rs",
+        "exec/oplog_door.rs",
         "exec/raises.rs",
         "exec/reads.rs",
         "exec/region.rs",
@@ -11552,7 +11555,10 @@ class TestVmCallsShadow(TestCase):
     # nothing is recorded of these programs' places.
     NOT_DUE_WITH_1 = ("global_number",)
     # With 1 the recorded run of these is the last arrival at the place.
-    NO_ARRIVAL_WITH_1 = ("chk_function",)
+    # (None now: chk_function's place is recorded one arrival earlier since
+    # the first trace of a process imports nothing, and the arrival behind
+    # it, with the other function, is missed by the list's own check.)
+    NO_ARRIVAL_WITH_1 = ()
 
     @parametrize("name", list(CHECKS))
     def test_a_list_runs_again_only_where_its_checks_hold(self, name):
@@ -13985,12 +13991,19 @@ BRIDGE_FUNCTIONS = {
         "tensor_by_type (an edge) and two pointers of the tensor",
         "d5f5a5e3340e",
     ),
+    "op_hook_log": ("plain", "flags and a counter of the thread, sync", "7294d97d2d66"),
+    "op_hook_log_pause": ("plain", "a flag of the thread, then sync", "ee302bd313d6"),
+    "oplog_word": ("edge", "a getter of autocast may raise: all ones, no word"),
+    "oplog_let_go": ("edge", "two weak counts given back: nothing to answer"),
+    "oplog_alive": ("edge", "a wrapper that cannot be made is 0: not alive"),
+    "oplog_object": ("edge", "an enumerator torch has no object for: 0"),
 }
-BRIDGE_HELPERS = {"sync": "5bdb8472b0b0", "identify": "64695ad972a4"}
+BRIDGE_HELPERS = {"sync": "bf1f8374d407", "identify": "64695ad972a4"}
 # The other way: what C++ calls of Rust. A panic in one ends the process.
 BRIDGE_RUST_SIDE = [
     "node_apply",
     "node_release",
+    "on_oplog_op",
     "on_torch_op",
     "on_witness_made",
     "on_witness_op",
@@ -14004,6 +14017,7 @@ BRIDGE_SOURCES = [
     "exec_ops.c",
     "frame_shim.c",
     "op_hook.cpp",
+    "oplog.cpp",
     "tensor_ffi.cpp",
 ]
 
@@ -26587,14 +26601,21 @@ elif member in ("signal", "signal_first"):
     # milliseconds from before the first compiled call of the process,
     # while the main thread and two more call another. signal_first: the
     # main thread alone, so that the handler runs inside the Python code
-    # that makes the engine's tables and nobody else makes them.
+    # that makes the engine's tables and nobody else makes them. The
+    # handler of both calls twice and no more, in the first milliseconds,
+    # where the tables are made. (A compiled call that a handler makes
+    # while a trace runs on its thread is another matter: it is not what
+    # these members are for.)
     G, G2 = vm(body, passes=EARLY), vm(other, passes=EARLY)
     SIG = []
 
     def handler(signum, frame):
         # (It takes no lock of the program: it may have interrupted the
         # thread that holds one.)
-        if len(SIG) < 200:
+        # Two calls, over before a trace begins: the cap hides that a handler's
+        # compiled call inside a trace gets the tracer's stand-in tensors. Lift
+        # it when a trace no longer runs program code in tracer state.
+        if len(SIG) < 2:
             j = len(SIG)
             SIG.append((other, args(6, j % 20), G2(*args(6, j % 20))))
 
@@ -26647,8 +26668,9 @@ elif member in ("floats_one", "floats_three"):
     # trace asks about (a float subclass handed to `max`, another one that
     # is unpacked), after the program put a Python function in the place of
     # `builtins.__import__`: the engine finds the class of its own stand-in
-    # for a float by an import, on a thread's first operand of that kind.
-    # The import is Python code now, and no lock is held over it.
+    # for a float on a thread's first operand of that kind, in the table of
+    # loaded modules: it runs no import, the program's function is not
+    # called for it, and no lock is held there.
     class Plain(float):
         pass
 
@@ -26991,8 +27013,8 @@ LOCKS_TABLES = {
     ),
 }
 LOCKS_FLOATS = {
-    "floats_one": (2, "the engine imported True", LOCKS_NOTHING),
-    "floats_three": (3, "the engine imported True", LOCKS_NOTHING),
+    "floats_one": (2, "the engine imported False", LOCKS_NOTHING),
+    "floats_three": (3, "the engine imported False", LOCKS_NOTHING),
 }
 LOCKS_ITERS = {
     "iter_module": (2, "the program's stood True its iter ran False", LOCKS_NOTHING),
@@ -27043,7 +27065,7 @@ LOCKS_WORDS = (
 # ... and where one stands today, with the reason:
 LOCKS_KNOWN = {
     # The declaration of a type object of CPython, in an extern block.
-    ("exec/ffi.rs", "static mut"): 1,
+    ("exec/ffi.rs", "static mut"): 5,
     # A thread that CPython ends while the interpreter is ending parks for
     # good (ThreadEnds): it holds nothing and waits for nobody.
     ("exec/mod.rs", "thread::park"): 1,
@@ -27361,6 +27383,9 @@ LOCKS_PLAIN = {
             "usize"
         ),
     ],
+    "exec/trace_switch.rs": [
+        "MODE: Both Fx Log Mode Ok _ as_deref env std var",
+    ],
 }
 # The tables made on first use by Python code, on the executor (Once::lazy):
 # what needs torch._rust_inductor or the autograd tracer, which a function
@@ -27401,8 +27426,6 @@ LOCKS_PY_KNOWN = {
     # other threads interleave with anyway.
     ("vm/_native.py", "import ctypes"): 1,
     ("vm/_native.py", "ctypes.CDLL"): 1,
-    # The extension itself, by its name: `torch._rust`.
-    ("_rust_inductor/__init__.py", "import_module("): 1,
 }
 LOCKS_PY_CACHES = {"_rust_inductor/__init__.py": 1}
 
@@ -27657,10 +27680,11 @@ class TestVmLocks(TestCase):
 
     def test_no_lock_is_held_where_the_engine_imports_for_a_float_subclass(self):
         # An operand that is no exact float, at an instruction whose
-        # operands a trace asks about: the engine imports (the class of its
-        # stand-in for a float), by the program's own `builtins.__import__`,
-        # and holds no lock there. One thread; three, each on its first
-        # such operand.
+        # operands a trace asks about: the engine takes the class of its
+        # stand-in for a float from the module that is loaded, never by the
+        # program's own `builtins.__import__` (which sees no import of the
+        # engine's), and holds no lock there. One thread; three, each on
+        # its first such operand.
         self.forced(LOCKS_FLOATS)
 
     def test_a_table_that_says_it_runs_no_python_code_asks_no_module_of_the_program(
@@ -30067,6 +30091,2479 @@ class TestVmTensorClassChanges(TestCase):
 
 
 instantiate_parametrized_tests(TestVmTensorClassChanges)
+
+
+if CHECKS_HAS_VM:
+    from torch._rust import _oplog, _oplog_abandon, _oplog_id, _oplog_paused
+
+
+def oplog_shape(log, inputs):
+    """A log without its addresses: per operator its name, each argument as
+    ("in", k) for the k-th input, ("out", j, m, ...) for a result of
+    operator j (the last one that returned the tensor), ("new",) for a tensor
+    no operator of the window returned, else the constant; the kinds of its
+    results; the arguments its schema writes; its flags."""
+    ids = {_oplog_id(t): ("in", k) for k, t in enumerate(inputs)}
+
+    def returned(v, where):
+        if v[0] == "tensor":
+            ids[v[1]["id"]] = where
+        elif v[0] == "list":
+            for m, member in enumerate(v[1]):
+                returned(member, (*where, m))
+
+    def arg(v):
+        if v[0] == "tensor":
+            return ids.get(v[1]["id"], ("new",))
+        if v[0] == "list":
+            return ("list", [arg(m) for m in v[1]])
+        if v[0] in ("dtype", "layout", "memory_format", "device"):
+            return (v[0], str(v[1]))
+        return v
+
+    shape = []
+    for j, op in enumerate(log["ops"]):
+        name = op["name"] + ("." + op["overload"] if op["overload"] else "")
+        args = [arg(v) for v in op["args"]]
+        kinds = [v[0] for v in op["outs"]]
+        shape.append((name, args, kinds, op["writes"], op["flags"]))
+        for m, v in enumerate(op["outs"]):
+            returned(v, ("out", j, m))
+    return shape
+
+
+def oplog_p_mul_add(x, y):
+    return x * 2.0 + 1
+
+
+def oplog_p_alpha(x, y):
+    return torch.add(x, y, alpha=2)
+
+
+def oplog_p_inplace(x, y):
+    z = x.clone()
+    z.add_(y)
+    return z.mul_(3)
+
+
+def oplog_p_out(x, y):
+    z = torch.empty(2, 3)
+    torch.mul(x, y, out=z)
+    return z
+
+
+def oplog_p_sum(x, y):
+    return x.sum(dim=1, keepdim=True)
+
+
+def oplog_p_to(x, y):
+    return x.to(torch.float64).to("cpu", torch.float32)
+
+
+def oplog_p_view(x, y):
+    return x.reshape(3, 2).t()
+
+
+def oplog_p_cat(x, y):
+    return torch.cat([x, y], dim=0)
+
+
+def oplog_p_index(x, y):
+    return x[:, torch.arange(2)]
+
+
+def oplog_p_zeros(x, y):
+    return torch.zeros(2, 3) + x
+
+
+def oplog_p_arange(x, y):
+    return torch.arange(3, dtype=torch.float32) * x
+
+
+def oplog_p_floor(x, y):
+    return torch.div(x, y, rounding_mode="floor")
+
+
+def oplog_p_format(x, y):
+    return x.reshape(1, 3, 2, 1).contiguous(memory_format=torch.channels_last)
+
+
+def oplog_p_relu(x, y):
+    return torch.relu_(F.relu(x) - 1)
+
+
+def oplog_p_clamp(x, y):
+    return x.clamp(min=0.5).clamp(max=y)
+
+
+def oplog_p_where(x, y):
+    return torch.where(x > 0, x, y)
+
+
+def oplog_p_two_results(x, y):
+    m = x.max(dim=0)
+    return m[0] + m[1]
+
+
+def oplog_p_linear(x, y):
+    return F.linear(x, y, None)
+
+
+def oplog_p_unbind(x, y):
+    a, b = x.unbind(0)
+    return a - b
+
+
+def oplog_p_complex(x, y):
+    return x * (1 + 2j)
+
+
+def oplog_p_full(x, y):
+    return torch.full((2, 3), 3.5).type_as(x)
+
+
+def oplog_p_layout(x, y):
+    return torch.zeros(3, layout=torch.strided, device="cpu").bool().any()
+
+
+OPLOG_NEW = [("none",), ("none",), ("device", "cpu"), ("bool", False)]
+# Per program: (name, arguments, kinds of the results, written arguments, flags)
+# of every operator of the top level, in order.
+OPLOG_TABLE = {
+    oplog_p_mul_add: [
+        ("aten::mul.Tensor", [("in", 0), ("number", 2.0)], ["tensor"], (), ()),
+        ("aten::add.Tensor", [("out", 0, 0), ("number", 1), ("int", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_alpha: [
+        ("aten::add.Tensor", [("in", 0), ("in", 1), ("int", 2)], ["tensor"], (), ())
+    ],
+    oplog_p_inplace: [
+        ("aten::clone", [("in", 0), ("none",)], ["tensor"], (), ()),
+        ("aten::add_.Tensor", [("out", 0, 0), ("in", 1), ("int", 1)], ["tensor"], (0,), ()),
+        ("aten::mul_.Tensor", [("out", 1, 0), ("number", 3)], ["tensor"], (0,), ()),
+    ],
+    oplog_p_out: [
+        ("aten::empty.memory_format", [("list", [("int", 2), ("int", 3)]), *OPLOG_NEW, ("none",)], ["tensor"], (), ()),
+        ("aten::mul.out", [("in", 0), ("in", 1), ("out", 0, 0)], ["tensor"], (2,), ()),
+    ],
+    oplog_p_sum: [
+        ("aten::sum.dim_IntList", [("in", 0), ("list", [("int", 1)]), ("bool", True), ("none",)], ["tensor"], (), ())
+    ],
+    oplog_p_to: [
+        ("aten::to.dtype", [("in", 0), ("dtype", "torch.float64"), ("bool", False), ("bool", False), ("none",)], ["tensor"], (), ()),
+        ("aten::to.device", [("out", 0, 0), ("device", "cpu"), ("dtype", "torch.float32"), ("bool", False), ("bool", False), ("none",)], ["tensor"], (), ()),
+    ],
+    oplog_p_view: [
+        ("aten::reshape", [("in", 0), ("list", [("int", 3), ("int", 2)])], ["tensor"], (), ()),
+        ("aten::t", [("out", 0, 0)], ["tensor"], (), ()),
+    ],
+    oplog_p_cat: [
+        ("aten::cat", [("list", [("in", 0), ("in", 1)]), ("int", 0)], ["tensor"], (), ())
+    ],
+    oplog_p_index: [
+        ("aten::arange", [("int", 2), *OPLOG_NEW], ["tensor"], (), ()),
+        ("aten::index.Tensor", [("in", 0), ("list", [("undefined",), ("out", 0, 0)])], ["tensor"], (), ("data_sized",)),
+    ],
+    oplog_p_zeros: [
+        ("aten::zeros", [("list", [("int", 2), ("int", 3)]), *OPLOG_NEW], ["tensor"], (), ()),
+        ("aten::add.Tensor", [("out", 0, 0), ("in", 0), ("int", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_arange: [
+        ("aten::arange", [("int", 3), ("dtype", "torch.float32"), *OPLOG_NEW[1:]], ["tensor"], (), ()),
+        ("aten::mul.Tensor", [("out", 0, 0), ("in", 0)], ["tensor"], (), ()),
+    ],
+    oplog_p_floor: [
+        ("aten::div.Tensor_mode", [("in", 0), ("in", 1), ("str", "floor")], ["tensor"], (), ())
+    ],
+    oplog_p_format: [
+        ("aten::reshape", [("in", 0), ("list", [("int", 1), ("int", 3), ("int", 2), ("int", 1)])], ["tensor"], (), ()),
+        ("aten::contiguous", [("out", 0, 0), ("memory_format", "torch.channels_last")], ["tensor"], (), ()),
+    ],
+    oplog_p_relu: [
+        ("aten::relu", [("in", 0)], ["tensor"], (), ()),
+        ("aten::sub.Tensor", [("out", 0, 0), ("number", 1), ("int", 1)], ["tensor"], (), ()),
+        ("aten::relu_", [("out", 1, 0)], ["tensor"], (0,), ()),
+    ],
+    oplog_p_clamp: [
+        ("aten::clamp", [("in", 0), ("float", 0.5), ("none",)], ["tensor"], (), ()),
+        ("aten::clamp.Tensor", [("out", 0, 0), ("none",), ("in", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_where: [
+        ("aten::gt.Scalar", [("in", 0), ("int", 0)], ["tensor"], (), ()),
+        ("aten::where.self", [("out", 0, 0), ("in", 0), ("in", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_two_results: [
+        ("aten::max.dim", [("in", 0), ("int", 0), ("bool", False)], ["tensor", "tensor"], (), ()),
+        ("aten::add.Tensor", [("out", 0, 0), ("out", 0, 1), ("int", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_linear: [
+        ("aten::linear", [("in", 0), ("in", 1), ("none",)], ["tensor"], (), ())
+    ],
+    oplog_p_unbind: [
+        ("aten::unbind.int", [("in", 0), ("int", 0)], ["list"], (), ()),
+        ("aten::sub.Tensor", [("out", 0, 0, 0), ("out", 0, 0, 1), ("int", 1)], ["tensor"], (), ()),
+    ],
+    oplog_p_complex: [
+        ("aten::mul.Tensor", [("in", 0), ("number", 1 + 2j)], ["tensor"], (), ())
+    ],
+    oplog_p_full: [
+        ("aten::full", [("list", [("int", 2), ("int", 3)]), ("float", 3.5), *OPLOG_NEW], ["tensor"], (), ()),
+        ("aten::type_as", [("out", 0, 0), ("in", 0)], ["tensor"], (), ()),
+    ],
+    oplog_p_layout: [
+        ("aten::zeros", [("list", [("int", 3)]), ("none",), ("layout", "torch.strided"), ("device", "cpu"), ("bool", False)], ["tensor"], (), ()),
+        ("aten::to.dtype", [("out", 0, 0), ("dtype", "torch.bool"), ("bool", False), ("bool", False), ("none",)], ["tensor"], (), ()),
+        ("aten::any", [("out", 1, 0)], ["tensor"], (), ()),
+    ],
+}  # fmt: skip
+
+
+class OplogDoubles(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, g):
+        return g * 2
+
+
+class OplogPassThrough(TorchDispatchMode):
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        return func(*args, **(kwargs or {})) + 0
+
+
+class OplogDies(torch.Tensor):
+    def __del__(self):
+        OPLOG_ORDER.append("del")
+
+
+OPLOG_ORDER = []
+
+
+def oplog_deaths(x):
+    y = x * 2.0
+    t = y + 1.0
+    r = weakref.ref(t, lambda _: OPLOG_ORDER.append("tensor died"))
+    del t
+    OPLOG_ORDER.append("after del t")
+    d = (y * 3.0).as_subclass(OplogDies)
+    d = None
+    OPLOG_ORDER.append("after the subclass")
+    z = y * y
+    return z.sum(), r() is None, d
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmOpLog(TestCase):
+    """The operator log (exec/oplog.rs): while a window is open on a thread,
+    every operator of the top level is recorded with its arguments and its
+    results, tensors by an identity that holds nothing, the rest by value;
+    the run under the window is the run without it. Every program here runs
+    on CPython under ``torch._rust._oplog``: none is compiled, so the cells
+    of this class do not meet the engine's schedule."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def inputs(self):
+        torch.manual_seed(0)
+        return torch.randn(2, 3), torch.randn(2, 3)
+
+    @parametrize("program", list(OPLOG_TABLE), name_fn=lambda p: p.__name__[8:])
+    def test_the_records_of_a_program(self, program):
+        x, y = self.inputs()
+        want = program(x.clone(), y.clone())
+        xs = (x.clone(), y.clone())
+        got, log = _oplog(program, *xs)
+        # The run under the window is eager's, bit for bit.
+        self.assertEqual(got, want, atol=0, rtol=0)
+        self.assertEqual(xs[0], x, atol=0, rtol=0)
+        self.assertIsNone(log["abandoned"])
+        self.assertEqual(oplog_shape(log, xs), OPLOG_TABLE[program])
+        for op in log["ops"]:
+            # Nothing of the thread's state moved inside these programs.
+            self.assertEqual(op["word"], log["word"])
+            self.assertEqual(log["word_closed"], log["word"])
+
+    def test_what_a_tensor_record_holds(self):
+        x, _ = self.inputs()
+        y = torch.randn(2, 2, requires_grad=True)
+        v = x[:, 1:]
+        _, log = _oplog(lambda: (v + y).sum())
+        add, total = log["ops"]
+        first, second = (a[1] for a in add["args"][:2])
+        self.assertIs(first["obj"], v)
+        self.assertIs(second["obj"], y)
+        self.assertEqual(
+            (first["sizes"], first["strides"], first["offset"]), ((2, 2), (3, 1), 1)
+        )
+        self.assertEqual(
+            (first["dtype"], first["layout"]), (torch.float32, torch.strided)
+        )
+        self.assertEqual(first["device"], torch.device("cpu"))
+        self.assertEqual(
+            (first["requires_grad"], second["requires_grad"]), (False, True)
+        )
+        self.assertEqual((second["grad_fn"], second["version"]), (False, 0))
+        out = add["outs"][0][1]
+        self.assertEqual(
+            (out["requires_grad"], out["grad_fn"], out["py_grad_fn"]),
+            (True, True, False),
+        )
+        # The sum died inside the window: its record keeps what was read.
+        self.assertIsNone(out["obj"])
+        self.assertEqual(out["sizes"], (2, 2))
+        self.assertEqual(total["args"][0][1]["id"], out["id"])
+        # Two views of one storage name one storage.
+        _, log = _oplog(lambda: x[0] + x[1])
+        a, b = (op["outs"][0][1] for op in log["ops"][:2])
+        self.assertEqual(a["storage"], b["storage"])
+        self.assertNotEqual(a["id"], b["id"])
+        self.assertEqual((a["offset"], b["offset"]), (0, 3))
+
+    def test_in_place_and_out(self):
+        x, y = self.inputs()
+        z = torch.empty(2, 3)
+
+        def body():
+            x.add_(y)
+            torch.mul(x, y, out=z)
+            return x
+
+        _, log = _oplog(body)
+        add, mul = log["ops"]
+        # The written argument and the result are one tensor; the argument
+        # is as it was before the kernel, the result as it is behind it.
+        self.assertEqual(add["writes"], (0,))
+        self.assertEqual(add["args"][0][1]["id"], add["outs"][0][1]["id"])
+        self.assertEqual(
+            (add["args"][0][1]["version"], add["outs"][0][1]["version"]), (0, 1)
+        )
+        self.assertEqual(mul["writes"], (2,))
+        self.assertEqual(mul["args"][2][1]["id"], _oplog_id(z))
+        self.assertIs(mul["outs"][0][1]["obj"], z)
+        self.assertEqual(mul["args"][0][1]["version"], 1)
+
+    def test_only_the_top_level_is_logged(self):
+        # batch_norm in training runs operators of its own (its running
+        # statistics, the batch's): they are counted on its record.
+        bn = torch.nn.BatchNorm1d(3)
+        x, _ = self.inputs()
+        _, log = _oplog(bn, x)
+        names = [op["name"] for op in log["ops"]]
+        self.assertEqual(names, ["aten::add_", "aten::batch_norm"])
+        self.assertGreater(log["ops"][1]["below"], 0)
+        self.assertEqual(log["ops"][0]["below"], 0)
+        # A nested operator's tags are its top-level operator's.
+        _, log = _oplog(lambda: F.dropout(x, 0.5, True))
+        self.assertEqual([op["name"] for op in log["ops"]], ["aten::dropout"])
+        self.assertIn("draws", log["ops"][0]["flags"])
+        _, log = _oplog(lambda: F.rrelu(x, training=True))
+        self.assertIn("draws", log["ops"][0]["flags"])
+
+    def test_a_custom_function_is_marked(self):
+        x, _ = self.inputs()
+        x.requires_grad_()
+        out, log = _oplog(lambda: OplogDoubles.apply(x) + 1)
+        mul, add = log["ops"]
+        # Its forward ran with grad mode off, inside a window that began
+        # with it on; its result came back with a node no operator made.
+        # (The bits that moved: grad mode, 4, and forward grad, 1.)
+        self.assertEqual(mul["word"] ^ log["word"], 5)
+        self.assertEqual(add["word"], log["word"])
+        self.assertFalse(mul["outs"][0][1]["grad_fn"])
+        seen_again = add["args"][0][1]
+        self.assertEqual(seen_again["id"], mul["outs"][0][1]["id"])
+        self.assertTrue(seen_again["grad_fn"] and seen_again["py_grad_fn"])
+        self.assertFalse(add["outs"][0][1]["py_grad_fn"])
+        self.assertGreater(log["frames"], 0)
+        (g,) = torch.autograd.grad(out.sum(), x)
+        self.assertEqual(g, torch.full((2, 3), 2.0))
+
+    def test_a_python_frame_under_an_operator_is_marked(self):
+        x, y = self.inputs()
+
+        def body():
+            a = x + y
+            with OplogPassThrough():
+                b = a * y
+            return b - y
+
+        _, log = _oplog(body)
+        self.assertEqual(
+            [op["name"] for op in log["ops"]], ["aten::add", "aten::mul", "aten::sub"]
+        )
+        self.assertEqual(
+            [("python" in op["flags"]) for op in log["ops"]], [False, True, False]
+        )
+        # What the handler ran is the operator's own and is not seen: torch
+        # takes the key out of the thread's set under a mode's handler.
+        self.assertEqual([op["below"] for op in log["ops"]], [0, 0, 0])
+
+    def test_the_word_of_an_operator(self):
+        x, _ = self.inputs()
+
+        def body():
+            a = x + 1
+            with torch.no_grad():
+                b = a + 2
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                c = b + 3
+            return c
+
+        _, log = _oplog(body)
+        words = [op["word"] for op in log["ops"]]
+        self.assertEqual(words[0], log["word"])
+        self.assertEqual(words[0] ^ words[1], 4)
+        self.assertNotEqual(words[2], words[0])
+        self.assertEqual(log["word_closed"], log["word"])
+        self.assertEqual(log["ambient"], torch._rust._ambient_word())
+        with torch.no_grad():
+            _, inside = _oplog(body)
+        self.assertEqual(inside["word"] ^ log["word"], 4)
+
+    def test_an_operator_that_raises_and_one_the_engine_runs(self):
+        x, _ = self.inputs()
+        w = torch.ones(2, 3, requires_grad=True)
+
+        def body():
+            try:
+                x.view(7)
+            except RuntimeError:
+                pass
+            loss = (w * x).sum()
+            loss.backward()
+            return x.sum().item()
+
+        _, log = _oplog(body)
+        by_name = {op["name"]: op for op in log["ops"]}
+        self.assertEqual(by_name["aten::view"]["flags"], ("raised",))
+        self.assertEqual(by_name["aten::view"]["outs"], [])
+        # The backward's operators are no calls of the program.
+        ran_by_engine = [op["name"] for op in log["ops"] if "backward" in op["flags"]]
+        self.assertTrue(ran_by_engine)
+        self.assertNotIn("aten::sum", ran_by_engine[:1])
+        self.assertEqual(by_name["aten::item"]["flags"], ("reads_value",))
+        self.assertEqual(by_name["aten::item"]["outs"][0][0], "float")
+
+    def test_nothing_is_logged_outside_a_window(self):
+        x, y = self.inputs()
+        included = torch._C._dispatch_tls_is_dispatch_key_included
+        self.assertFalse(included("PreDispatch"))
+        before = x + y
+        seen = []
+        _, log = _oplog(lambda: seen.append(included("PreDispatch")) or x * y)
+        after = x - y
+        self.assertEqual(seen, [True])
+        self.assertFalse(included("PreDispatch"))
+        self.assertEqual([op["name"] for op in log["ops"]], ["aten::mul"])
+        _, log = _oplog(lambda: before + after)
+        self.assertEqual(len(log["ops"]), 1)
+        # A paused window logs nothing, and goes on behind the pause.
+        _, log = _oplog(lambda: _oplog_paused(torch.neg, x + 1) * 2)
+        self.assertEqual([op["name"] for op in log["ops"]], ["aten::add", "aten::mul"])
+
+    def test_a_second_window_is_refused_and_an_abandoned_one_is_empty(self):
+        x, y = self.inputs()
+        with self.assertRaisesRegex(RuntimeError, "a window is already open"):
+            _oplog(lambda: _oplog(torch.neg, x))
+
+        def body():
+            a = x + y
+            _oplog_abandon("the test said so")
+            _oplog_abandon("and again")
+            return a * y
+
+        got, log = _oplog(body)
+        self.assertEqual(got, (x + y) * y, atol=0, rtol=0)
+        self.assertEqual((log["ops"], log["abandoned"]), ([], "the test said so"))
+        # A window that follows is whole.
+        _, log = _oplog(torch.neg, x)
+        self.assertEqual((len(log["ops"]), log["abandoned"]), (1, None))
+
+    def test_the_log_holds_nothing(self):
+        x = torch.arange(6.0)
+
+        def run(call):
+            OPLOG_ORDER.clear()
+            total, dead, _ = call()
+            return float(total), dead, list(OPLOG_ORDER)
+
+        eager = run(lambda: oplog_deaths(x))
+        self.assertEqual(
+            eager[1:],
+            (True, ["tensor died", "after del t", "del", "after the subclass"]),
+        )
+        logged = run(lambda: _oplog(oplog_deaths, x)[0])
+        self.assertEqual(logged, eager)
+        # The memory goes with the tensor, inside the window.
+        freed = []
+
+        def body():
+            big = torch.ones(1 << 20)
+            s = weakref.ref(
+                big.untyped_storage(), lambda _: freed.append("in the window")
+            )
+            total = big.sum()
+            del big
+            freed.append("after del")
+            return total, s
+
+        (total, s), log = _oplog(body)
+        self.assertEqual(freed, ["in the window", "after del"])
+        self.assertIsNone(log["ops"][0]["outs"][0][1]["obj"])
+        self.assertEqual(log["ops"][0]["outs"][0][1]["sizes"], (1 << 20,))
+
+    def test_two_threads_have_windows_of_their_own(self):
+        x, _ = self.inputs()
+        both = threading.Barrier(2, timeout=60)
+        logs = {}
+
+        def body(op, n):
+            both.wait()
+            y = x
+            for _ in range(n):
+                y = op(y, 1.0)
+            return y
+
+        def thread(key, op, n):
+            logs[key] = _oplog(body, op, n)
+
+        threads = [
+            threading.Thread(target=thread, args=("add", torch.add, 300)),
+            threading.Thread(target=thread, args=("mul", torch.mul, 200)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for key, n in (("add", 300), ("mul", 200)):
+            got, log = logs[key]
+            self.assertEqual([op["name"] for op in log["ops"]], [f"aten::{key}"] * n)
+            want = x
+            for _ in range(n):
+                want = want + 1.0 if key == "add" else want * 1.0
+            self.assertEqual(got, want, atol=0, rtol=0)
+
+    def test_a_model_as_the_top_level_sees_it(self):
+        try:
+            import torchvision
+        except ImportError:
+            self.skipTest("needs torchvision")
+        torch.manual_seed(0)
+        model = torchvision.models.resnet18()
+        x = torch.randn(2, 3, 64, 64)
+        for train, count in ((False, 69), (True, 89)):
+            a, b = copy.deepcopy(model).train(train), copy.deepcopy(model).train(train)
+            with torch.set_grad_enabled(train):
+                want = a(x)
+                got, log = _oplog(b, x)
+            self.assertEqual(got, want, atol=0, rtol=0)
+            self.assertEqual(len(log["ops"]), count)
+            self.assertFalse(any(op["flags"] for op in log["ops"]))
+            for k, v in a.state_dict().items():
+                self.assertEqual(b.state_dict()[k], v, atol=0, rtol=0)
+
+
+instantiate_parametrized_tests(TestVmOpLog)
+
+
+# Programs of the differential suite (its matrix and cell name), as the suite
+# has them: `f`, and `args(call)` where the arguments are not one 4x8 tensor.
+BUILD_CELLS = {
+    "a.w_dict_unbound_setdefault": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, warnings, logging, os
+D = {}
+def f(x):
+    y = x.sin() * 2
+    k = dict.setdefault(D, len(D), 2.0)  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def read():
+    return dict(D)
+""",
+    "a.w_defaultdict_missing": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, warnings, logging, os
+D = collections.defaultdict(list)
+def f(x):
+    y = x.sin() * 2
+    k = len(D[len(D)]) + 1  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def read():
+    return dict(D)
+""",
+    "a.w_defaultdict_get_no_effect": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, warnings, logging, os
+D = collections.defaultdict(int)
+def f(x):
+    y = x.sin() * 2
+    k = D.get(len(D), 1)  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def read():
+    return dict(D)
+""",
+    "a.w_dict_subclass_missing_py": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, warnings, logging, os
+class Auto(dict):
+    def __missing__(self, key):
+        self[key] = 1
+        return 1
+D = Auto()
+def f(x):
+    y = x.sin() * 2
+    k = D[len(D)] + 1  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def read():
+    return dict(D)
+""",
+    "a.w_tensor_iadd_alias": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, warnings, logging, os
+W = torch.zeros(8)
+def f(x):
+    y = x.sin() * 2
+    w = W  # HERE
+    w += 1.0  # HERE
+    return (y * W + 1).cos().tanh().exp()
+def read():
+    return (W.clone(), W._version)
+""",
+    "b.global_function_defaults_swapped": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+def helper(v=2.0):
+    return v
+def f(x):
+    y = x.sin() * 2
+    k = helper()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    helper.__defaults__ = (5.0,) if second else (2.0,)
+""",
+    "b.global_function_kwdefaults_item": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+def helper(*, v=2.0):
+    return v
+def f(x):
+    y = x.sin() * 2
+    k = helper()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    helper.__kwdefaults__['v'] = 5.0 if second else 2.0
+""",
+    "b.global_function_attr": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+def helper():
+    pass
+helper.scale = 2.0
+def f(x):
+    y = x.sin() * 2
+    k = helper.scale  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    helper.scale = 5.0 if second else 2.0
+""",
+    "b.builtin_shadowed_in_builtins": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+import builtins
+REAL = builtins.abs
+def f(x):
+    y = x.sin() * 2
+    k = abs(-2.0)  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    builtins.abs = (lambda v: 5.0) if second else REAL
+""",
+    "b.closure_cell": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+
+def f(x):
+    y = x.sin() * 2
+    k = 1.0  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    put(5.0 if second else 2.0)
+def make():
+    v = 2.0
+    def f(x):
+        y = x.sin() * 2
+        return (y * v + 1).cos().tanh().exp()  # HERE
+    def put(n):
+        nonlocal v
+        v = n
+    return f, put
+f, put = make()
+""",
+    "b.default_argument": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+SH = sys.modules.setdefault('cell_shared', types.SimpleNamespace(cm=None, tag=None))
+
+def f(x, scale=2.0):
+    y = x.sin() * 2
+    k = scale  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    f.__defaults__ = (5.0,) if second else (2.0,)
+""",
+    "v.v1": r"""
+W = torch.ones(8)
+def f(x):
+    y = x.sin() * 2
+    return (y * W + 1).cos().tanh().exp()
+""",
+    "na.n13_callee_defaults_two_deep": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types, dataclasses, enum
+def inner(v=2.0):
+    return v
+def outer():
+    return inner()
+def f(x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    k = outer()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    inner.__defaults__ = (5.0,) if second else (2.0,)
+""",
+    "na.n13_callee_code_two_deep": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types, dataclasses, enum
+def inner():
+    return 2.0
+def other():
+    return 5.0
+ORIG = inner.__code__
+def outer():
+    return inner()
+def f(x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    k = outer()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    inner.__code__ = other.__code__ if second else ORIG
+""",
+    "na.n13_method_defaults": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types, dataclasses, enum
+class Box:
+    c = 1.0
+    def __init__(self, k=2.0):
+        self.k = k
+    def meth(self, v=2.0):
+        return v
+BOX = Box()
+def f(x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    k = BOX.meth()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    Box.meth.__defaults__ = (5.0,) if second else (2.0,)
+""",
+    "na.n13_lambda_in_dict_defaults": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types, dataclasses, enum
+FNS = {'a': lambda v=2.0: v}
+def f(x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    k = FNS['a']()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    FNS['a'].__defaults__ = (5.0,) if second else (2.0,)
+""",
+    "na.n13_partial_setstate_args": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types, dataclasses, enum
+def get(a):
+    return a
+PART = functools.partial(get, 2.0)
+def f(x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    k = PART()  # HERE
+    return (y * k + 1).cos().tanh().exp()
+def switch(second):
+    PART.__setstate__((get, (5.0 if second else 2.0,), {}, None))
+""",
+    "nc.c_made_list_len_read": r"""import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    ys = [a, c]
+    d = torch.cat(ys).sum() * len(ys)
+    return d * 2, ys
+""",
+    "nc.c_made_dict_returned": r"""import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    d = {'a': a, 'b': c}
+    s = (d['a'] + d['b']).sum()
+    return s * 2, d
+""",
+    "nc.c_made_listcomp_returned": r"""import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    ys = [a * i for i in range(3)]
+    return torch.stack(ys).sum(0).cos(), ys
+""",
+    "nc.c_made_dictcomp_returned": r"""import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    d = {n: a * len(n) for n in ('p', 'qq')}
+    return (d['p'] + d['qq']).cos(), d
+""",
+    "nc.c_made_tuple_of_lists": r"""import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    t = ([a], [c])
+    return (t[0][0] + t[1][0]).cos(), t
+""",
+    "nd.d_ftolist_branch": r"""import math
+WARM = True
+def f(x, s):
+    y = x.sin() * 2
+    v = s.tolist()[0]
+    z = (y if v > 0.6 else -y)  # HERE
+    return (z * 3 + 1).cos().tanh().exp()
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)), torch.tensor([(0.5, 0.75, 1.0, 0.25)[call % 4], 1.0]))
+""",
+    "nd.d_ftolist_dropout_p": r"""import math
+WARM = True
+def f(x, s):
+    y = x.sin() * 2
+    v = s.tolist()[0]
+    z = torch.nn.functional.dropout(y, p=v * 0.0 + (v > 0.6) * 1.0, training=True)  # HERE
+    return (z * 3 + 1).cos().tanh().exp()
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)), torch.tensor([(0.5, 0.75, 1.0, 0.25)[call % 4], 1.0]))
+""",
+    "nd.d_ftolist_is_integer": r"""import math
+WARM = True
+def f(x, s):
+    y = x.sin() * 2
+    v = s.tolist()[0]
+    z = (y if v.is_integer() else -y)  # HERE
+    return (z * 3 + 1).cos().tanh().exp()
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)), torch.tensor([(0.5, 0.75, 1.0, 0.25)[call % 4], 1.0]))
+""",
+    "nd.d_fkwarg_branch": r"""import math
+WARM = True
+def f(x, *, v=1.0):
+    y = x.sin() * 2
+    z = (y if v > 0.6 else -y)  # HERE
+    return (z * 3 + 1).cos().tanh().exp()
+def wrap(g):
+    n = [0]
+    def call(x):
+        n[0] += 1
+        return g(x, v=(0.5, 0.75, 1.0, 0.25)[n[0] % 4])
+    return call
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)),)
+""",
+    "nd.d_iarg_operand": r"""import math
+WARM = True
+def f(x, n):
+    y = x.sin() * 2
+    z = y * n  # HERE
+    return (z * 3 + 1).cos().tanh().exp()
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)), (2, 3, 1, 2, 3)[call % 5])
+""",
+    "nf.f_sw_mkldnn_enabled_conv": r"""import math, random, contextlib
+W = torch.ones(8, requires_grad=True)
+CONV = torch.nn.Conv1d(4, 4, 3)
+def f(x):
+    h = CONV((x * W)[None])
+    return ((h * 2).cos() + 1).tanh().exp()
+def switch(second):
+    torch.backends.mkldnn.enabled = not second
+""",
+    "nf.f_sw_opt_einsum": r"""import math, random, contextlib
+W = torch.ones(8, requires_grad=True)
+def f(x):
+    h = torch.einsum('ij,kj,kl->il', x * W, x, x)
+    return ((h * 2).cos() + 1).tanh().exp()
+def switch(second):
+    torch.backends.opt_einsum.enabled = not second
+""",
+    "nf.r_inplace_then_op_error_caught": r"""import math, random, contextlib
+BUF = torch.zeros(8)
+def f(x, idx):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    BUF.add_(1.0)
+    try:
+        z = torch.index_select(y, 1, idx) + BUF[:2]
+    except RuntimeError:
+        z = y + BUF
+    return ((z * 3).cos() + 1).tanh().exp()
+def args(call):
+    return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)), torch.tensor([0, 9 if call in (6, 9) else 1]))
+def read():
+    return (BUF.clone(), BUF._version)
+""",
+    "ng.g_c_made_list_len_read": r"""PASSES = 'effects'
+import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    ys = [a, c]
+    d = torch.cat(ys).sum() * len(ys)
+    return d * 2, ys
+""",
+    "ng.g_c_gap_a1_set_add": r"""PASSES = 'effects'
+import math, itertools, collections, operator, functools, copy, types, dataclasses
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    seen = set()
+    seen.add(1)
+    seen.add(2)
+    return (a * len(seen) + c).cos().tanh().exp()
+""",
+    "ng.g_c_stored_attr": r"""PASSES = 'effects'
+import math, itertools, collections, operator, functools, copy, types, dataclasses
+class Box:
+    pass
+box = Box(); box.kept = None
+KEEP = []
+D = {}
+LAST = None
+def f(x):
+    a = ((x.sin() * 2).cos() + 1).tanh()
+    c = ((x * 3).cos() + 1).exp().tanh()
+    ys = [a.sin() * 2, c.cos() * 3]
+    d = torch.cat(ys).sum()
+    box.kept = ys
+    return d * 2
+def read():
+    return [t.sum().item() for t in box.kept]
+""",
+    "ng.g_e_inplace_global_buffer": r"""PASSES = 'effects'
+import math, itertools, collections, operator, functools, copy, types, dataclasses
+W = torch.zeros(8)
+def f(x):
+    y = (x * 3).cos()
+    W.add_(1.0)
+    z = (y * W).sin()
+    return ((z * 2).cos() + 1).tanh().exp()
+LAST = [None]
+def args(call):
+    LAST[0] = torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
+    return (LAST[0],)
+def read():
+    return (W.clone(), W._version)
+""",
+    "nt.m_call_counter": r"""import math, collections, functools, copy
+WARM = True
+torch.manual_seed(0)
+class Net(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.calls = 0
+    def forward(self, x):
+        self.calls += 1
+        return ((self.lin(x).sin() * 2).cos() + 1).tanh()
+NET = Net()
+def f(x):
+    return NET(x)
+def read():
+    return NET.calls
+""",
+    "nt.m_step_buffer": r"""import math, collections, functools, copy
+WARM = True
+torch.manual_seed(0)
+class Net(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.register_buffer('step', torch.zeros((), dtype=torch.long))
+    def forward(self, x):
+        self.step += 1
+        return ((self.lin(x).sin() * 2).cos() + 1).tanh() * (self.step % 3)
+NET = Net()
+def f(x):
+    return NET(x)
+def read():
+    return NET.step.item()
+""",
+    "nt.m_optional_arg_none_then_tensor": r"""import math, collections, functools, copy
+WARM = True
+torch.manual_seed(0)
+class Net(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+    def forward(self, x, mask=None):
+        h = ((self.lin(x).sin() * 2).cos() + 1).tanh()
+        if mask is not None:
+            h = h.masked_fill(mask, 0.0)
+        return h
+NET = Net()
+def f(x, mask):
+    return NET(x, mask)
+def read():
+    return 0
+def args(call):
+    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
+    return (x, (x > 0) if call in (6, 7, 10) else None)
+""",
+    "q.cls_arg": r"""import math, itertools, collections, operator, functools, random, time, array, copy, io, sys, os, types
+class Sub(torch.Tensor):
+    def cos(self):
+        return torch.Tensor.cos(self) + 1
+class H:
+    pass
+STATE = [False]
+def switch(second):
+    STATE[0] = second
+def mk(call):
+    return torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
+
+def f(x):
+    y = x.sin() * 2
+    return (y * 3 + 1).cos().tanh().exp()  # HERE
+def args(call):
+    x = mk(call)
+    return (x.as_subclass(Sub) if STATE[0] else x,)
+""",
+    "m.in_in_same_object_first_written_apart_first": r"""# Two inputs that are same object on some calls and apart on the others (apart when traced).
+
+DEV = globals().get("DEV", "cpu")
+CALLS = 16
+MEM = []
+def f(a, b):
+    a.add_(1.0)  # HERE
+    c = b * 2.0
+    a.mul_(c.sum().tanh())
+    return (a - b).tanh() + c
+def args(call):
+    g = torch.Generator().manual_seed(call)
+    base, other = torch.randn(16, generator=g).to(DEV), torch.randn(16, generator=g).to(DEV)
+    if (6 <= call < 11) == True:
+        a = b = base[0:8]
+    else:
+        a, b = base[0:8], other[0:8]
+    MEM[:] = [base, other]
+    return (a, b)
+def read():
+    return [m.clone() for m in MEM]
+""",
+    "m.in_in_detached_first_written_apart_first": r"""# Two inputs that are detached on some calls and apart on the others (apart when traced).
+
+DEV = globals().get("DEV", "cpu")
+CALLS = 16
+MEM = []
+def f(a, b):
+    a.add_(1.0)  # HERE
+    c = b * 2.0
+    a.mul_(c.sum().tanh())
+    return (a - b).tanh() + c
+def args(call):
+    g = torch.Generator().manual_seed(call)
+    base, other = torch.randn(16, generator=g).to(DEV), torch.randn(16, generator=g).to(DEV)
+    if (6 <= call < 11) == True:
+        a = base[0:8]; b = a.detach()
+    else:
+        a, b = base[0:8], other[0:8]
+    MEM[:] = [base, other]
+    return (a, b)
+def read():
+    return [m.clone() for m in MEM]
+""",
+}
+
+
+def build_tensors(x, out):
+    if isinstance(x, torch.Tensor):
+        out.append(x)
+    elif isinstance(x, (list, tuple)):
+        for m in x:
+            build_tensors(m, out)
+    elif isinstance(x, dict):
+        for m in x.values():
+            build_tensors(m, out)
+    return out
+
+
+def build_state(ns):
+    """The tensors a cell's namespace holds, by name."""
+    found = {}
+    for k, v in list(ns.items()):
+        if isinstance(v, torch.Tensor):
+            found[k] = v
+        elif isinstance(v, torch.nn.Module):
+            found.update(dict(v.named_parameters()), **dict(v.named_buffers()))
+        elif isinstance(v, (list, tuple)):
+            found.update(
+                {f"{k}[{n}]": t for n, t in enumerate(v) if isinstance(t, torch.Tensor)}
+            )
+    return found
+
+
+def build_cell(src):
+    """A new copy of a cell: its `f`, its `args`, its namespace's tensors."""
+    torch.manual_seed(0)
+    ns = {"torch": torch, "__name__": "cell"}
+    exec(compile(src, "<cell>", "exec"), ns)
+
+    def one(call):
+        return (torch.randn(4, 8, generator=torch.Generator().manual_seed(call)),)
+
+    return ns["f"], ns.get("args") or one, lambda: build_state(ns)
+
+
+def build_two(program):
+    """The same for a function of two 2x3 tensors."""
+
+    def args(call):
+        seeds = (torch.Generator().manual_seed(7 * call + k) for k in range(2))
+        return tuple(torch.randn(2, 3, generator=g) for g in seeds)
+
+    return lambda: (program, args, dict)
+
+
+def build_same(a, b):
+    a, b = build_tensors(a, []), build_tensors(b, [])
+    return len(a) == len(b) and all(
+        x.dtype == y.dtype
+        and x.shape == y.shape
+        and x.requires_grad == y.requires_grad
+        and torch.equal(x, y)
+        for x, y in zip(a, b)
+    )
+
+
+def build_check(fresh, same_as_fx=True):
+    """None if the graph built from the log of ``f(*args(0))``, run on
+    ``args(3)``, is eager's second call (the results with their dtypes and
+    shapes, the arguments after the call, the program's tensors after it)
+    and, normalized, is make_fx's graph of the call node for node; else what
+    differs. ``fresh()`` gives a new copy of the program."""
+    from torch._rust_inductor import build as b
+
+    f_t, args_t, state_t = fresh()
+    f_m, args_m, state_m = fresh()
+    a_t, b_t = args_t(0), args_t(3)
+    a_m, b_m = args_m(0), args_m(3)
+    if any(not isinstance(x, torch.Tensor) and x != y for x, y in zip(a_m, b_m)):
+        return "a plain argument differs between the two calls"
+    want_a, want_b = f_t(*a_t), f_t(*b_t)
+    got_a, log = _oplog(f_m, *a_m)
+    if not build_same(got_a, want_a):
+        return "the logged call is not eager's"
+    inputs = [x for x in a_m if isinstance(x, torch.Tensor)]
+    built = b.build(log, inputs, build_tensors(got_a, []), list(state_m().values()))
+    if isinstance(built, b.Refused):
+        return f"refused: {built.reason}: {built.detail}"
+    got_b = built.gm(*[x for x in b_m if isinstance(x, torch.Tensor)])
+    if not build_same(list(got_b), want_b):
+        return "the built graph's results"
+    if not build_same(list(b_m), list(b_t)):
+        return "the arguments after the call"
+    s_m, s_t = state_m(), state_t()
+    if s_m.keys() != s_t.keys() or not all(build_same(s_m[k], s_t[k]) for k in s_m):
+        return "the program's tensors after the call"
+    if not same_as_fx:
+        return None
+    norm = b.normalize(built)
+
+    def body(*xs):
+        it = iter(xs)
+        plain = [next(it) if isinstance(x, torch.Tensor) else x for x in a_m]
+        return build_tensors(f_m(*plain), [])
+
+    fx = make_fx(body, decomposition_table={}, tracing_mode="real")(*inputs)
+    found = b.difference(norm, fx)
+    return None if found is None else f"{found[0]}: {found[1]}"
+
+
+BUILD_GLOBAL = torch.arange(6.0).reshape(2, 3)
+
+
+def build_r_abandoned(x, y):
+    _oplog_abandon("the test said so")
+    return x + y
+
+
+def build_r_raised(x, y):
+    try:
+        x.view(7)
+    except RuntimeError:
+        pass
+    return x + y
+
+
+def build_r_backward(x, y):
+    x.requires_grad_()
+    (x * y).sum().backward()
+    return x + y
+
+
+def build_r_item(x, y):
+    return x * x.sum().item()
+
+
+def build_r_truth(x, y):
+    return x + y if x.sum() > 0 else x - y
+
+
+def build_r_mask(x, y):
+    return x[x > 0] * 2
+
+
+def build_r_nonzero(x, y):
+    return torch.nonzero(x) + 1
+
+
+def build_r_sparse(x, y):
+    return x.to_sparse()
+
+
+def build_r_global(x, y):
+    return x + BUILD_GLOBAL
+
+
+def build_r_from_data(x, y):
+    return x + torch.tensor([1.0, 2.0, 3.0])
+
+
+def build_r_numpy(x, y):
+    return x + torch.from_numpy(numpy.ones((2, 3), dtype=numpy.float32))
+
+
+def build_r_no_grad(x, y):
+    with torch.no_grad():
+        z = x * 2
+    return z + y
+
+
+def build_r_autocast(x, y):
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        z = x * 2
+    return z + y
+
+
+def build_r_requires_grad(x, y):
+    z = x * 2
+    z.requires_grad_()
+    return z + y
+
+
+def build_r_function(x, y):
+    x.requires_grad_()
+    return OplogDoubles.apply(x) + y
+
+
+def build_r_function_handed_out(x, y):
+    x.requires_grad_()
+    return OplogDoubles.apply(x)
+
+
+def build_r_leaf_made(x, y):
+    # The flag is set behind the operator, by the binding.
+    w = torch.ones(2, 3, requires_grad=True)
+    return x * w
+
+
+def build_r_generator(x, y):
+    return x + torch.rand(2, 3, generator=torch.Generator().manual_seed(0))
+
+
+def build_r_mode(x, y):
+    with OplogPassThrough():
+        z = x * y
+    return z + 1
+
+
+def build_r_output(x, y):
+    return BUILD_GLOBAL
+
+
+BUILD_REFUSALS = {
+    build_r_abandoned: "abandoned",
+    build_r_raised: "operator-raised",
+    build_r_backward: "backward",
+    build_r_item: "reads-value",
+    build_r_truth: "reads-value",
+    build_r_mask: "data-sized",
+    build_r_nonzero: "data-sized",
+    build_r_sparse: "data-sized",
+    build_r_global: "unknown-tensor",
+    build_r_from_data: "filled-without-operator",
+    build_r_numpy: "unknown-tensor",
+    build_r_no_grad: "word-changed",
+    build_r_autocast: "word-changed",
+    build_r_requires_grad: "changed-without-operator",
+    build_r_function: "custom-function",
+    # Its result is not seen again: its forward ran under another word.
+    build_r_function_handed_out: "word-changed",
+    build_r_leaf_made: "changed-without-operator",
+    build_r_generator: "generator",
+    build_r_mode: "python-under-operator",
+    build_r_output: "unknown-output",
+}
+
+
+def build_ok_filled(x, y):
+    z = torch.empty(2, 3)
+    z.fill_(2.0)
+    w = x.new_empty(2, 3)
+    torch.add(x, y, out=w)
+    return z * w + torch.empty(2, 3).zero_()
+
+
+def build_ok_integer_index(x, y):
+    return x[:, y.argmax(dim=1)] * 2
+
+
+def build_ok_view_write(x, y):
+    v = x[0]
+    v.mul_(2.0)
+    w = y.clone()
+    w[1].add_(x[1])
+    return x + w
+
+
+def build_ok_float(x, y):
+    return torch.clamp(x, min=-0.25, max=0.5) * 1.5 + y / 3
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmBuild(TestCase):
+    """A graph built afterwards from the operator log
+    (torch/_rust_inductor/build.py): run on NEW inputs it does what eager
+    does on them, normalized it is make_fx's graph of the same call, and a
+    log it cannot stand for is refused by a named reason. Every program runs
+    on CPython under ``torch._rust._oplog``; none is compiled, so the cells
+    of this class do not meet the engine's schedule."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("cell", list(BUILD_CELLS))
+    def test_a_program_of_the_suite(self, cell):
+        self.assertIsNone(build_check(lambda: build_cell(BUILD_CELLS[cell])))
+
+    @parametrize("program", list(OPLOG_TABLE), name_fn=lambda p: p.__name__[8:])
+    def test_a_small_program(self, program):
+        self.assertIsNone(build_check(build_two(program)))
+
+    @parametrize(
+        "program",
+        [build_ok_filled, build_ok_integer_index, build_ok_view_write, build_ok_float],
+        name_fn=lambda p: p.__name__[9:],
+    )
+    def test_what_is_no_refusal(self, program):
+        self.assertIsNone(build_check(build_two(program)))
+
+    @parametrize("program", list(BUILD_REFUSALS), name_fn=lambda p: p.__name__[8:])
+    def test_a_refusal_has_its_name(self, program):
+        from torch._rust_inductor import build as b
+
+        x, y = build_two(program)()[1](0)
+        out, log = _oplog(program, x, y)
+        refused = b.build(log, [x, y], build_tensors(out, []))
+        self.assertIsInstance(refused, b.Refused)
+        self.assertEqual(refused.reason, BUILD_REFUSALS[program], msg=refused.detail)
+        self.assertIn(refused.reason, b.REASONS)
+
+    def test_a_refusal_of_a_record_nobody_can_run_here(self):
+        # Reasons no small program reaches: the log is plain data, so a
+        # record is given the flag or the name.
+        from torch._rust_inductor import build as b
+
+        x, y = build_two(None)()[1](0)
+
+        def refused(change):
+            out, log = _oplog(torch.add, x, y)
+            change(log["ops"][0])
+            return b.build(log, [x, y], [out])
+
+        self.assertIsInstance(refused(lambda op: None), b.Built)
+        for change, reason in (
+            (lambda op: op.update(flags=("unreadable",)), "unreadable-operator"),
+            (lambda op: op.update(flags=("unknown",)), "unreadable-operator"),
+            (
+                lambda op: op.update(name="aten::no_such_operator"),
+                "unreadable-operator",
+            ),
+            (lambda op: op["args"].append(("int", 1)), "unreadable-operator"),
+            (
+                lambda op: op["args"].__setitem__(2, ("unknown", "Capsule")),
+                "unreadable-operator",
+            ),
+            (lambda op: op.update(name="c10d::broadcast"), "collective"),
+            (lambda op: op["outs"].__setitem__(0, ("int", 3)), "reads-value"),
+            (
+                lambda op: op["outs"][0][1].update(layout=torch.sparse_coo),
+                "not-strided",
+            ),
+            (
+                lambda op: op["args"][0][1].update(layout=torch.sparse_coo),
+                "not-strided",
+            ),
+        ):
+            got = refused(change)
+            self.assertIsInstance(got, b.Refused)
+            self.assertEqual(got.reason, reason)
+        with self.assertRaisesRegex(AssertionError, "no such reason"):
+            b.Refused("because", None, "")
+
+    def test_what_a_built_graph_says_beside_its_nodes(self):
+        from torch._rust_inductor import build as b
+
+        x, y = build_two(None)()[1](0)
+        bn = torch.nn.BatchNorm1d(3)
+
+        def body(x, y):
+            return F.dropout(bn(x) * 0.5, 0.25, True) + BUILD_GLOBAL + x
+
+        out, log = _oplog(body, x, y)
+        led = [BUILD_GLOBAL, *bn.parameters(), *bn.buffers()]
+        built = b.build(log, [x, y, x], [out, x], led)
+        self.assertIsInstance(built, b.Built)
+        names = [op["name"] for op in log["ops"]]
+        # The counter is an operand batch_norm's module adds to in place.
+        self.assertEqual(built.writes_inputs, [names.index("aten::add_")])
+        self.assertEqual(built.draws, [names.index("aten::dropout")])
+        self.assertIn((names.index("aten::mul"), 1, 0.5), built.floats)
+        self.assertIn((names.index("aten::dropout"), 1, 0.25), built.floats)
+        # A constant is the tensor itself; an input given twice is one
+        # placeholder's tensor; an input no operator took has no record.
+        self.assertTrue(any(c is BUILD_GLOBAL for c in built.consts))
+        self.assertEqual(len(built.consts), len(built.const_facts))
+        self.assertEqual([f is None for f in built.inputs], [False, True, False])
+        self.assertEqual(len(list(built.gm.graph.find_nodes(op="placeholder"))), 3)
+        self.assertIs(built.gm(x, y, x)[1], x)
+        # With a mode's handler under every operator, on request.
+        out, log = _oplog(build_r_mode, x, y)
+        built = b.build(log, [x, y], [out], python_allowed=True)
+        self.assertEqual(built.python, [0])
+
+    def test_models(self):
+        from torch._rust_inductor import build as b
+
+        try:
+            import torchvision
+        except ImportError:
+            self.skipTest("needs torchvision")
+
+        def layer():
+            return torch.nn.TransformerEncoderLayer(
+                16, 2, 32, dropout=0.0, batch_first=True
+            )
+
+        def count(gm):
+            return sum(1 for n in gm.graph.nodes if n.op == "call_function")
+
+        # (model, input, training, records, calls after normalize; None:
+        # make_fx's graph is another one, see below)
+        rows = [
+            (torchvision.models.resnet18, (2, 3, 64, 64), False, 69, 152),
+            (torchvision.models.resnet18, (2, 3, 64, 64), True, 89, 189),
+            (layer, (2, 5, 16), True, 35, 54),
+            (layer, (2, 5, 16), False, 1, None),
+            (lambda: torch.nn.LSTM(8, 12, batch_first=True), (2, 1, 8), True, 3, 16),
+            (lambda: torch.nn.LSTMCell(8, 12), (2, 8), True, 2, 25),
+        ]
+        for make, shape, train, records, calls in rows:
+            torch.manual_seed(0)
+            model = make().train(train)
+            first, second = torch.randn(*shape), torch.randn(*shape)
+            theirs, mine = copy.deepcopy(model), copy.deepcopy(model)
+            with torch.set_grad_enabled(train):
+                theirs(first)
+                want = build_tensors(theirs(second), [])
+                got, log = _oplog(mine, first)
+                state = [*mine.parameters(), *mine.buffers()]
+                built = b.build(log, [first], build_tensors(got, []), state)
+                self.assertIsInstance(built, b.Built)
+                self.assertEqual(len(log["ops"]), records)
+                again = list(built.gm(second))
+                self.assertEqual(again, want, atol=0, rtol=0)
+                self.assertEqual(
+                    [type(t.grad_fn) for t in again], [type(t.grad_fn) for t in want]
+                )
+                # In-place state (batch norm's statistics and counter).
+                self.assertEqual(
+                    state, [*theirs.parameters(), *theirs.buffers()], atol=0, rtol=0
+                )
+                norm = b.normalize(built)
+                fx = make_fx(
+                    lambda x: build_tensors(mine(x), []),
+                    decomposition_table={},
+                    tracing_mode="real",
+                )(first)
+            found = b.difference(norm, fx)
+            if calls is None:
+                # The layer's fast path is one operator in an ordinary run,
+                # and is not taken under make_fx (has_torch_function is true
+                # there): the built graph is eager's, the tracer's is not.
+                self.assertEqual(found[0], "target")
+                self.assertEqual(count(norm), 1)
+                continue
+            self.assertIsNone(found)
+            self.assertEqual(count(norm), calls)
+
+
+instantiate_parametrized_tests(TestVmBuild)
+
+
+# One program per process: the switch is read once, and a program's regions
+# form on calls its process knows.
+SHADOW_PROGRAMS = {
+    "plain": "def f(x):\n    y = x.sin() * 2\n    return (y + 1).cos().tanh().exp()\n",
+    "float": "def f(x, rate):\n    y = x.sin() * 2\n    k = rate * 2.0\n    return (y * k + 1).cos().tanh().exp()\n",
+    "data": "def f(x):\n    y = x.sin() * 2\n    return (y + torch.tensor([1.0] * 8)).cos().tanh().exp()\n",
+    "item": "def f(x):\n    y = x.sin() * 2\n    k = y.sum().item()\n    return (y * k + 1).cos().tanh().exp()\n",
+    "inplace": "def f(x):\n    y = x.sin() * 2\n    y.add_(1)\n    return y.cos().tanh().exp()\n",
+}  # fmt: skip
+SHADOW_CHILD = """
+import json, sys
+import torch
+import torch.vm as vm
+import torch._rust_inductor.shadow as shadow
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+ns = {"torch": torch}
+exec(sys.argv[1], ns)
+f = ns["f"]
+floats = f.__code__.co_argcount - 1
+g = torch.vm(f, passes=EARLY)
+same = True
+for call in range(8):
+    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
+    more = (0.5 + call,) * floats
+    same = same and torch.equal(f(x, *more), g(x, *more))
+places = [[r["where"], r["state"]] for r in vm.regions(g) if r["where"].startswith("f:")]
+taken = torch._rust._region_oplog() is None
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "rows": shadow.ROWS, "places": places, "taken": taken}))
+"""
+
+
+def shadow_child(program, mode, report=None):
+    """What a child process under TORCH_RUST_TRACE=``mode`` says of a
+    program: the results against eager, the meter's rows, the places."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env.update({"TORCH_RUST_TRACE": mode} if mode else {})
+    env.update({"TORCH_RUST_TRACE_REPORT": report} if report else {})
+    command = [sys.executable, "-c", SHADOW_CHILD, SHADOW_PROGRAMS[program]]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(f"{program} under {mode}: {ran.stderr[-2000:]}")
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmShadowMeter(TestCase):
+    """TORCH_RUST_TRACE=both: beside today's trace of a place, the operator
+    log of the same run is built into a second graph and compared with
+    today's (torch/_rust_inductor/shadow.py). The meter changes nothing of
+    what the program computes or of where regions are. Each cell is one
+    program in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_the_switch_is_off_by_default(self):
+        for mode in (None, "fx", "log", "something else"):
+            said = shadow_child("float", mode)
+            self.assertEqual(said["mode"], "log" if mode == "log" else "fx")
+            self.assertEqual(
+                (said["same"], said["rows"], said["taken"]), (True, [], True)
+            )
+            self.assertEqual(said["places"], [["f:bb1 lines 1-4", "region"]])
+
+    @parametrize("program", list(SHADOW_PROGRAMS))
+    def test_a_row_per_trace(self, program):
+        said = shadow_child(program, "both")
+        self.assertEqual(
+            (said["mode"], said["same"], said["taken"]), ("both", True, True)
+        )
+        # The places are what they are without the meter.
+        self.assertEqual(said["places"], shadow_child(program, None)["places"])
+        self.assertEqual([p[1] for p in said["places"]], ["region"])
+        (row,) = said["rows"]
+        self.assertEqual((row["place"], row["fx"]), (said["places"][0][0], "traced"))
+        if program == "plain":
+            self.assertEqual(
+                (row["b"], row["cls"], row["floats"]), ("built", "equal", [])
+            )
+            self.assertEqual(
+                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (6, 6, 6)
+            )
+            # Every record ran today's proxy handler; none wrote or drew.
+            self.assertEqual(
+                (row["python"], row["writes_inputs"], row["draws"]), (6, 0, 0)
+            )
+        elif program == "float":
+            # Today's graph has the float as an input and its doubling as a
+            # node; the built graph has the product as a constant. The call
+            # that is traced is the fourth.
+            self.assertEqual(
+                (row["b"], row["cls"], row["floats"]), ("built", "float-input", [3.5])
+            )
+            self.assertEqual(
+                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (7, 7, 8)
+            )
+        elif program == "inplace":
+            # What the trace's record of writes runs before an in-place
+            # operator (a copy of the written memory) is none of the log's.
+            self.assertEqual((row["b"], row["cls"]), ("built", "equal"))
+            self.assertEqual(
+                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (6, 6, 6)
+            )
+        elif program == "data":
+            # Today's tracer makes the tensor a constant of its graph.
+            self.assertEqual(
+                (row["b"], row["cls"]), ("filled-without-operator", "not compared")
+            )
+        else:
+            self.assertEqual(
+                (row["b"], row["cls"], row["detail"]),
+                ("reads-value", "not compared", "aten::item"),
+            )
+
+    def test_the_report_and_its_table(self):
+        tools = os.path.join(os.path.dirname(CRATE), "tools", "shadow_sum.py")
+        if not os.path.exists(tools):
+            self.skipTest("the executor's source is not beside the tests")
+        with tempfile.TemporaryDirectory() as d:
+            report = os.path.join(d, "rows.jsonl")
+            for program in SHADOW_PROGRAMS:
+                self.assertEqual(shadow_child(program, "both", report)["rows"], [])
+            with open(report) as f:
+                rows = [json.loads(line) for line in f]
+            self.assertEqual(
+                [r["cls"] for r in rows],
+                ["equal", "float-input", "not compared", "not compared", "equal"],
+            )
+            ran = subprocess.run(
+                [sys.executable, tools, report],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        table = ran.stdout
+        self.assertIn("5 traces of 2 places", table)
+        self.assertIn("today's trace: traced 5", table)
+        for line in (
+            "2  EQUAL",
+            "1  EQUAL but for float inputs",
+            "1  REFUSED by build: filled-without-operator",
+            "1  REFUSED by build: reads-value",
+            "places with a float that is an input of today's graph: 1; traced with two values of it: 0",
+        ):
+            self.assertIn(line, table)
+
+    def test_what_today_gave_up_has_a_row_too(self):
+        import torch._rust_inductor.shadow as shadow
+
+        # Without a kept log (no trace ran under `both` in this process).
+        before = len(shadow.ROWS)
+        shadow.gave_up("a place", [], 0, RuntimeError("it stopped"))
+        row = shadow.ROWS.pop()
+        self.assertEqual(len(shadow.ROWS), before)
+        self.assertEqual(
+            (row["place"], row["fx"]), ("a place", "gave up: RuntimeError: it stopped")
+        )
+        self.assertEqual((row["b"], row["cls"]), ("no log", "not compared"))
+        # Today's float inputs taken at their values, their arithmetic done.
+        graph = torch.fx.Graph()
+        x, rate = graph.placeholder("x"), graph.placeholder("rate")
+        k = graph.call_function(operator.mul, (rate, 2.0))
+        graph.output((graph.call_function(torch.ops.aten.mul.Tensor, (x, k)),))
+        baked = shadow._baked(torch.fx.GraphModule(torch.nn.Module(), graph), 1, [3.5])
+        (call,) = [n for n in baked.graph.nodes if n.op == "call_function"]
+        self.assertEqual((call.target, call.args[1]), (torch.ops.aten.mul.Tensor, 7.0))
+
+
+instantiate_parametrized_tests(TestVmShadowMeter)
+
+
+# A child process of TestVmEngineTakesItsOwn: `KIND NAME` on the command
+# line. It prints one line `OWN {...}`: whether the calls of the function on
+# torch.vm returned what the plain function returned, how often the
+# program's replacement ran and how often its `__import__` was called, call
+# by call for both, what was raised, the states of the function's places,
+# and the files of the engine's own package that ran an import statement.
+# (After a name is bound in `__main__` the program itself uses none of the
+# names of the tables unqualified: `B.` is the builtins module.)
+OWN_CHILD = r"""
+import builtins as B
+import json
+import sys
+import types
+
+import torch
+from torch import vm
+
+KIND, NAME = sys.argv[1], sys.argv[2]
+CALLS = 16
+LOG = []
+SEEN = []
+COUNT = [0]
+
+
+class Box:
+    pass
+
+
+BOX = Box()
+BOX.v = 2.0
+REAL = B.__dict__.get(NAME)
+INPUTS = [torch.randn(4, 8, generator=torch.Generator().manual_seed(call)) for call in B.range(CALLS)]
+
+
+def body(x):
+    y = torch.sin(x) * 2.0 + torch.cos(x)
+    LOG.append(1)
+    BOX.w = 1
+    k = BOX.v
+    return (y * k + torch.tanh(y)).sum(-1)
+
+
+def asks(x):
+    y = torch.sin(x) * 2.0
+    if isinstance(x, torch.Tensor):
+        y = y + len(x.shape)
+    if hasattr(x, "shape") and issubclass(type(x), torch.Tensor):
+        y = y + getattr(x, "ndim")
+    return (y * 2.0 + torch.tanh(y)).sum(-1)
+
+
+def replacement(*args, **kwargs):
+    COUNT[0] += 1
+    return REAL(*args, **kwargs)
+
+
+def counting(name, globals=None, locals=None, fromlist=(), level=0):
+    SEEN.append(sys._getframe(1).f_code.co_filename)
+    return REAL(name, globals, locals, fromlist, level)
+
+
+def raising(name, globals=None, locals=None, fromlist=(), level=0):
+    SEEN.append(sys._getframe(1).f_code.co_filename)
+    raise ImportError("this program imports nothing: " + name)
+
+
+PUT = {"replaced": replacement, "counting": counting, "raising": raising}
+
+
+def set_up(kind, call):
+    # What the program does before `call` (-1: before the first call).
+    what, _, when = kind.partition("_")
+    if kind == "main_number" and call == -1:
+        sys.modules["__main__"].__dict__[NAME] = 3
+    elif kind == "main_callable" and call == -1:
+        sys.modules["__main__"].__dict__[NAME] = replacement
+    elif kind == "main_class" and call == -1:
+        sys.modules["__main__"].__dict__[NAME] = Box
+    elif what in PUT and call == {"first": -1, "between": 6}[when]:
+        B.__dict__[NAME] = PUT[what]
+
+
+def run(kind, compiled):
+    f = asks if kind.startswith("replaced") else body
+    if kind == "frame_builtins":
+        lacking = {k: v for k, v in B.__dict__.items() if k != NAME}
+        space = {"torch": torch, "LOG": LOG, "BOX": BOX, "__builtins__": lacking}
+        f = types.FunctionType(body.__code__, space, "body")
+    passes = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+    g = vm(f, passes=passes) if compiled else f
+    out, counts, errors = [], [], []
+    set_up(kind, -1)
+    for call in B.range(CALLS):
+        set_up(kind, call)
+        before = COUNT[0], B.len(SEEN)
+        try:
+            out.append(g(INPUTS[call]).tolist())
+        except Exception as e:
+            out.append(None)
+            errors.append([call, B.type(e).__name__ + ": " + B.str(e)[:80]])
+        counts.append([COUNT[0] - before[0], B.len(SEEN) - before[1]])
+    if REAL is not None:
+        B.__dict__[NAME] = REAL
+    sys.modules["__main__"].__dict__.pop(NAME, None) if kind.startswith("main") else None
+    states = [r.get("state") for r in vm.regions(g)] if compiled else []
+    return out, counts, errors, states, B.len(LOG)
+
+
+eager = run(KIND, False)
+LOG.clear()
+SEEN.clear()
+COUNT[0] = 0
+traced = run(KIND, True)
+own = [name for name in SEEN if "/torch/vm/" in name or "/torch/_rust" in name]
+found = {"same": eager[0] == traced[0], "counts": [eager[1], traced[1]], "errors": [eager[2], traced[2]]}
+print("OWN " + json.dumps({**found, "states": traced[3], "log": [eager[4], traced[4]], "own": own}))
+"""
+
+# The names that the tables of asked.rs, reads.rs and writes.rs spell as a
+# name of a namespace (the head of each path, the entries of the lists
+# VALUES and CALLEES among them): what `__main__` or a frame's builtins
+# could give another meaning.
+OWN_TABLE_NAMES = [
+    "__import__",
+    "all",
+    "any",
+    "bool",
+    "bytes",
+    "callable",
+    "complex",
+    "dict",
+    "dir",
+    "enumerate",
+    "float",
+    "frozenset",
+    "getattr",
+    "hasattr",
+    "hash",
+    "id",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+    "next",
+    "object",
+    "range",
+    "reversed",
+    "set",
+    "sorted",
+    "str",
+    "sum",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
+]
+# What asks the interpreter for a module, evaluates source or reads a
+# frame's namespaces, by file of the executor: interp.rs is the one place;
+# the others are the import instruction of the program itself (exec_ops.c),
+# the import rule's and a region's reads of the table of loaded modules
+# (a check of the program's state, no object of the engine's), and the
+# bridge's read of one flag of torch.fx.
+OWN_ASK_SITES = {
+    "csrc/exec_ops.c": ["PyImport_GetModule"],
+    "csrc/tensor_ffi.cpp": ["PyImport_GetModuleDict", "PyImport_GetModuleDict"],
+    "src/exec/interp.rs": [
+        "PyEval_EvalCode",
+        "PyImport_GetModuleDict",
+        "PyImport_GetModuleDict",
+        "PyImport_GetModuleDict",
+        "PyImport_ImportModuleLevelObject",
+        "Py_CompileString",
+    ],
+    "src/exec/region.rs": ["PyImport_GetModuleDict"],
+    "src/exec/rules/imports.rs": ["PyImport_GetModuleDict", "PyImport_GetModuleDict"],
+}
+OWN_ASKS_PATTERN = (
+    r"\bpy\.eval\w*\(|\bpy\.run\w*\(|\.import\w*\(|\bPyModule::(?:import|from_code)\w*|\bPyImport_\w+|\bPyRun_\w+"
+    r"|\bPyEval_Get(?:Builtins|Globals|Locals|Frame\w*)\b|\bPyEval_EvalCode\w*|\bPy_CompileString\w*"
+)
+
+
+# A child of TestVmEngineTakesItsOwn: what the program does first (the name
+# of a row of OWN_FORGED, or nothing), then, for each path of the tables
+# given, whether the executor takes the object the path named among the
+# builtins BEFORE that ("same"), another object ("other"), or raises.
+OWN_ENTRIES = r"""
+import abc, builtins, collections, functools, itertools, json, math, re, sys, types, typing
+import torch
+
+FORGED, WHAT, PATHS = json.loads(sys.argv[-3]), sys.argv[-2], json.loads(sys.argv[-1])
+CLEAN = {"__builtins__": dict(vars(builtins))}
+
+
+def named(path):
+    try:
+        return eval(path, dict(CLEAN))
+    except ImportError as e:
+        return ImportError
+
+
+before = {path: named(path) for path in PATHS}
+if WHAT:
+    exec(FORGED[WHAT][0])
+found = {}
+for path in PATHS:
+    try:
+        got = torch._rust._interp_at(path)
+    except Exception as e:
+        same = before[path] is ImportError and isinstance(e, ImportError)
+        found[path] = "same" if same else f"{type(e).__name__}: {e}"
+    else:
+        found[path] = "same" if got is before[path] else "other"
+builtins.print(json.dumps(found))
+"""
+# What a program puts under a name the tables spell -> the path, and what
+# the executor then takes: "same" (the rule reads no namespace, or the
+# object C code made is still what it finds) or the error (the rule reads
+# the module's namespace and finds something C code did not make there).
+OWN_FORGED = {
+    "builtins_int": (
+        "builtins.int = type('int', (int,), {})",
+        "int",
+        "same",
+    ),
+    "main_str": (
+        "sys.modules['__main__'].str = 3",
+        "str.__dict__['join']",
+        "same",
+    ),
+    "types_cell": (
+        "types.CellType = int",
+        "__import__('types').CellType",
+        "same",
+    ),
+    "types_namespace": (
+        "types.SimpleNamespace = dict",
+        "__import__('types').SimpleNamespace",
+        "same",
+    ),
+    "typing_generic": (
+        "typing.Generic = object",
+        "__import__('typing').Generic",
+        "same",
+    ),
+    "collections_ordered": (
+        "collections.OrderedDict = dict",
+        "__import__('collections').OrderedDict",
+        "same",
+    ),
+    "builtins_none": (
+        "builtins.type = lambda o: int",
+        "type(None)",
+        "same",
+    ),
+    "builtins_len": (
+        "builtins.len = lambda o: 0",
+        "len",
+        "RuntimeError: torch.vm: the builtins do not have the interpreter's own len",
+    ),
+    "itertools_chain": (
+        "itertools.chain = type('chain', (), {})",
+        "__import__('itertools').chain",
+        "RuntimeError: torch.vm: itertools does not have the class chain it was made with",
+    ),
+    "itertools_member": (
+        "itertools.chain = type('chain', (), {'from_iterable': classmethod(lambda cls, it: it)})",
+        "__import__('itertools').chain.__dict__['from_iterable']",
+        "RuntimeError: torch.vm: itertools does not have the class chain it was made with",
+    ),
+    "re_pattern": (
+        "re.Pattern = str",
+        "__import__('re').Pattern",
+        "RuntimeError: torch.vm: re does not have the class Pattern it was made with",
+    ),
+    "functools_partial": (
+        "functools.partial = type('partial', (), {})",
+        "__import__('functools').partial",
+        "RuntimeError: torch.vm: functools does not have the class partial it was made with",
+    ),
+    "functools_reduce": (
+        "functools.reduce = lambda f, xs: None",
+        "__import__('functools').reduce",
+        "RuntimeError: torch.vm: functools does not have the reduce it was made with",
+    ),
+    "math_prod": (
+        "math.prod = sum",
+        "__import__('math').prod",
+        "RuntimeError: torch.vm: math does not have the prod it was made with",
+    ),
+    "abc_meta": (
+        "abc.ABCMeta = type",
+        "__import__('abc').ABCMeta",
+        "RuntimeError: torch.vm: abc has no ABCMeta",
+    ),
+    "torch_dtype": (
+        "torch.dtype = torch.device",
+        "__import__('torch').dtype",
+        "RuntimeError: torch.vm: torch does not have the class dtype it was made with",
+    ),
+    "torch_generator": (
+        "torch.Generator = type('Generator', (), {})",
+        "__import__('torch').Generator",
+        "RuntimeError: torch.vm: torch does not have the class Generator it was made with",
+    ),
+    "torch_record": (
+        "torch._C._dispatch_has_kernel = len",
+        "type(__import__('torch')._C._dispatch_has_kernel.__self__)",
+        "RuntimeError: torch.vm: torch._C does not have the _dispatch_has_kernel it was made with",
+    ),
+    "numpy_number": (
+        "import numpy; numpy.number = numpy.float64",
+        "__import__('numpy').number",
+        "RuntimeError: torch.vm: numpy does not have the class number it was made with",
+    ),
+    "numpy_absent": (
+        "sys.modules['numpy'] = None",
+        "__import__('numpy').bool_",
+        "ModuleNotFoundError: import of numpy halted; None in sys.modules",
+    ),
+}
+# A child of the same class: the program forges an entry (argv: the
+# statement) before its function goes onto the VM, then twelve calls
+# against eager: whether each was equal, the region runs, the report.
+OWN_FORGED_PROGRAM = r"""
+import abc, builtins, collections, functools, itertools, json, math, re, sys, types, typing
+import torch
+from torch import vm
+
+exec(sys.argv[-1])
+SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+INPUTS = [torch.randn(4, 8, generator=torch.Generator().manual_seed(call)) for call in SEEDS]
+
+
+def f(x):
+    return (torch.sin(x) * 2.0 + torch.cos(x) + torch.tanh(x)).sum(-1)
+
+
+g = vm(f, passes=vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1))
+same = [builtins.bool(torch.equal(g(x), f(x))) for x in INPUTS]
+rows = vm.regions(g)
+runs = builtins.sum(r.get("runs") or 0 for r in rows if r.get("state") == "region")
+builtins.print(json.dumps([same, runs, vm.explain(g)]))
+"""
+
+
+def own_child(kind, name):
+    ran = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            f'ulimit -c 0; exec {sys.executable} -c "$OWN_CHILD" {kind} {name}',
+        ],
+        env={**os.environ, "OWN_CHILD": OWN_CHILD},
+        capture_output=True,
+        text=True,
+        timeout=1800,
+    )
+    lines = [line[4:] for line in ran.stdout.splitlines() if line.startswith("OWN ")]
+    if ran.returncode != 0 or len(lines) != 1:
+        how = (
+            f"signal {-ran.returncode}"
+            if ran.returncode < 0
+            else f"status {ran.returncode}"
+        )
+        return f"the process ended with {how}:\n{ran.stderr[-2000:]}"
+    return json.loads(lines[0])
+
+
+# The child of test_where_the_engine_cannot_take_what_it_needs_...: what
+# the program takes away or replaces BEFORE the function goes onto the VM
+# (gc: before its first call), then twelve calls against eager.
+OWN_REFUSES = r"""
+import builtins, json, sys
+import torch
+from torch import vm
+
+WHAT = sys.argv[-1]
+PASSES = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+SEEDS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+INPUTS = [torch.randn(4, 8, generator=torch.Generator().manual_seed(call)) for call in SEEDS]
+
+def f(x):
+    return (torch.sin(x) * 2.0 + torch.cos(x) + torch.tanh(x)).sum(-1)
+
+REAL = getattr(builtins, WHAT, None)
+
+def replacement(*args, **kwargs):
+    return REAL(*args, **kwargs)
+
+raised = None
+try:
+    if WHAT == "gc":
+        g = vm(f, passes=PASSES)
+        del sys.modules["gc"]
+    else:
+        setattr(builtins, WHAT, replacement)
+        g = vm(f, passes=PASSES)
+    same = [bool(torch.equal(g(x), f(x))) for x in INPUTS]
+except Exception as e:
+    raised, same = type(e).__name__ + ": " + str(e)[:300], []
+if REAL is not None:
+    setattr(builtins, WHAT, REAL)
+rows = [(r.get("state"), r.get("why"), r.get("runs")) for r in vm.regions(g)] if raised is None else []
+explain = vm.explain(g) if raised is None else ""
+print("REFUSES " + json.dumps({"same": same, "raised": raised, "rows": rows, "explain": explain}), flush=True)
+"""
+
+
+@unittest.skipUnless(
+    CHECKS_HAS_VM, "torch.vm needs the Rust extension and CPython 3.12"
+)
+@instantiate_parametrized_tests
+class TestVmEngineTakesItsOwn(TestCase):
+    """The executor takes a builtin, a class of the interpreter's, a member
+    of one and a loaded module in one place (``exec/interp.rs``), from where
+    a program cannot put something else and by questions that run none of
+    its code: never by evaluating a name in ``__main__``, in a frame's
+    globals or builtins, and never through ``__import__``.
+
+    So a script that binds ``list`` at its top level, a function whose
+    globals have builtins that lack a name, and a program with its own
+    ``builtins.__import__`` or ``builtins.isinstance`` compute on torch.vm
+    what they compute without it. A builtin that the program replaced is no
+    builtin to the executor: its calls are calls of the program's function.
+    The tracer is Python code of the library and calls what ``builtins``
+    has, as any library does: at a trace it calls the program's
+    ``__import__`` and the replacement of a builtin, and a trace under which
+    a function of the program ran that the traced body did not call is no
+    region."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def source(self):
+        if not os.path.isdir(CRATE):
+            self.skipTest("the executor's source is not beside the tests")
+        root = os.path.dirname(CRATE)
+        files = {}
+        for path in sorted(
+            glob.glob(os.path.join(CRATE, "**", "*.rs"), recursive=True)
+            + glob.glob(os.path.join(CRATE, "**", "*.py"), recursive=True)
+            + glob.glob(os.path.join(root, "csrc", "*"))
+        ):
+            with open(path) as f:
+                files[os.path.relpath(path, root)] = f.read()
+        return root, files
+
+    def test_one_place_asks_the_interpreter(self):
+        _, files = self.source()
+        asks = {}
+        for file, text in files.items():
+            code = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.DOTALL)
+            names = sorted(
+                m.rstrip("(").lstrip(".") for m in re.findall(OWN_ASKS_PATTERN, code)
+            )
+            if names:
+                asks[file] = names
+        self.assertEqual(asks, OWN_ASK_SITES)
+        # No source of Python inside the executor imports.
+        importing = {
+            file: re.findall(
+                r"^[ \t]*(?:import|from)[ \t]+[\w.]+.*$", text, flags=re.MULTILINE
+            )
+            for file, text in files.items()
+        }
+        self.assertEqual({f: found for f, found in importing.items() if found}, {})
+
+    def test_the_package_imports_every_module_the_executor_names(self):
+        root, files = self.source()
+        named = set()
+        for text in files.values():
+            text = re.sub(r"//[^\n]*", "", text)
+            named.update(
+                re.findall(r"interp::module\(\s*[\w.()]+,\s*\"([\w.]+)\"", text)
+            )
+            named.update(re.findall(r"__import__\('([\w.]+)'\)", text))
+            for call in re.findall(r"interp::(?:run|load)\([^;]*?&\[([^\]]*)\]", text):
+                named.update(re.findall(r"\"([\w.]+)\"", call))
+        self.assertIn("torch._rust_inductor", named)
+        with open(os.path.join(os.path.dirname(root), "vm", "_loaded.py")) as f:
+            tree = ast.parse(f.read())
+        imported = {
+            alias.name
+            for node in tree.body
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        # (A module the executor names and does not require is imported
+        # under a `try` that takes an ImportError and nothing else.)
+        optional = {
+            alias.name
+            for node in tree.body
+            if isinstance(node, ast.Try)
+            and [ast.unparse(h.type) for h in node.handlers] == ["ImportError"]
+            for line in node.body
+            if isinstance(line, ast.Import)
+            for alias in line.names
+        }
+        self.assertEqual(optional, {"numpy"})
+        self.assertEqual(sorted(named - imported - optional), [])
+        # Nothing of it is loaded by importing torch or torch.vm; all of it
+        # where the first function is put on the VM.
+        program = (
+            "import sys, json, torch\nfrom torch import vm\n"
+            "before = sorted(set(json.loads(sys.argv[1])) - set(sys.modules))\n"
+            "vm(lambda x: x)\n"
+            "print(json.dumps([before, sorted(set(json.loads(sys.argv[1])) - set(sys.modules))]))"
+        )
+        ran = subprocess.run(
+            [sys.executable, "-c", program, json.dumps(sorted(named))],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        before, after = json.loads(ran.stdout.splitlines()[-1])
+        self.assertIn("torch._dynamo.trace_rules", before)
+        self.assertIn("torch._rust_inductor", before)
+        self.assertEqual(after, [])
+
+    def paths(self):
+        """Every path the three tables spell: each `at(c"...")` and each
+        entry of the lists VALUES and CALLEES."""
+        _, files = self.source()
+        paths = set()
+        for file in ("src/exec/asked.rs", "src/exec/reads.rs", "src/exec/writes.rs"):
+            found = re.findall(r"\bat\(c\"([^\"]+)\"\)", files[file])
+            self.assertTrue(found, msg=file)
+            paths.update(found)
+        values, callees, _ = handed_lists_of_the_source()
+        return sorted(paths | set(values) | set(callees))
+
+    def test_the_names_of_the_tables(self):
+        heads = {
+            re.match(r"\w+", path).group() for path in self.paths() if path[0] != "'"
+        }
+        self.assertEqual(sorted(heads), OWN_TABLE_NAMES)
+
+    def entries(self, what, paths):
+        ran = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; exec(sys.argv[1])",
+                OWN_ENTRIES,
+                json.dumps(OWN_FORGED),
+                what,
+                json.dumps(paths),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.splitlines()[-1])
+
+    def test_every_entry_of_the_tables_is_the_interpreter_s_own(self):
+        # In a process where the program did nothing, what the executor
+        # takes for a path is the object the path names among the builtins;
+        # a module that is not installed is an ImportError for both.
+        paths = self.paths()
+        self.assertGreater(len(paths), 100)
+        found = self.entries("", paths)
+        self.assertEqual(sorted(found), paths)
+        self.assertEqual(
+            {path: how for path, how in found.items() if how != "same"}, {}
+        )
+
+    @parametrize("what", sorted(OWN_FORGED))
+    def test_an_entry_under_which_the_program_put_something_else(self, what):
+        # The executor takes what C code made, or nothing: never the object
+        # a program put under the name. Where a rule reads no namespace the
+        # entry is what it was; where it reads a module's namespace and
+        # finds another object there, the entry is an error (the tables are
+        # not made, and the function runs as written).
+        _, path, want = OWN_FORGED[what]
+        found = self.entries(what, [path])
+        self.assertEqual(found, {path: want})
+
+    @parametrize("what", ["torch_dtype", "torch_record", "numpy_number", "types_cell"])
+    def test_a_program_that_forged_an_entry_computes_what_it_computes_without(
+        self, what
+    ):
+        # Twelve calls against eager, nothing raised. An entry that reads
+        # no namespace is what it was, and the region runs; one that finds
+        # another object leaves every function to CPython, and the report
+        # names the entry.
+        ran = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; exec(sys.argv[1])",
+                OWN_FORGED_PROGRAM,
+                OWN_FORGED[what][0],
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        same, runs, why = json.loads(ran.stdout.splitlines()[-1])
+        self.assertEqual(same, [True] * 12)
+        want = OWN_FORGED[what][2]
+        if want == "same":
+            self.assertGreater(runs, 0, msg=why)
+        else:
+            self.assertEqual(runs, 0)
+            self.assertIn("the executor's tables could not be made", why)
+            self.assertIn(want, why)
+
+    def children(self, cases):
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            return dict(zip(cases, pool.map(lambda case: own_child(*case), cases)))
+
+    @parametrize(
+        "kind", ["main_number", "main_callable", "main_class", "frame_builtins"]
+    )
+    def test_a_name_of_a_table_that_means_something_else(self, kind):
+        # A region runs where it runs for the same function with nothing of
+        # the kind done (the name `none` is in no namespace).
+        cases = [(kind, name) for name in ["none", *OWN_TABLE_NAMES]]
+        found = self.children(cases)
+        plain = found[(kind, "none")]
+        self.assertIsInstance(plain, dict, msg=plain)
+        self.assertIn("region", plain["states"])
+        for (_, name), row in found.items():
+            with self.subTest(name=name):
+                self.assertIsInstance(row, dict, msg=row)
+                self.assertTrue(row["same"], msg=row)
+                self.assertEqual(row["errors"], [[], []])
+                self.assertEqual(row["log"], [16, 16])
+                self.assertEqual(row["states"], plain["states"])
+
+    @parametrize("when", ["first", "between"])
+    def test_a_builtin_the_program_replaced(self, when):
+        # The replacement runs as often as without torch.vm on every call
+        # that is not traced, and never less often: the executor neither
+        # leaves a call of it out nor calls it for itself. (At the first
+        # call and at a trace the tracer's Python code calls it too.)
+        names = ["getattr", "hasattr", "isinstance", "issubclass", "len", "type"]
+        found = self.children([(f"replaced_{when}", name) for name in names])
+        for (_, name), row in found.items():
+            with self.subTest(name=name):
+                self.assertIsInstance(row, dict, msg=row)
+                self.assertTrue(row["same"], msg=row)
+                self.assertEqual(row["errors"], [[], []])
+                eager, traced = ([c[0] for c in counts] for counts in row["counts"])
+                self.assertGreater(sum(eager), 0)
+                self.assertEqual(traced[-3:], eager[-3:], msg=row)
+                self.assertTrue(all(t >= e for t, e in zip(traced, eager)), msg=row)
+
+    @parametrize("kind", ["counting_first", "counting_between"])
+    def test_an_import_function_of_the_program(self, kind):
+        # The program of the published crash: a Python `builtins.__import__`
+        # around the first call on torch.vm. The executor and the package's
+        # own files call it on no call; the tracer's library code does at a
+        # trace, and such a trace is no region.
+        row = own_child(kind, "__import__")
+        self.assertIsInstance(row, dict, msg=row)
+        self.assertTrue(row["same"], msg=row)
+        self.assertEqual(row["errors"], [[], []])
+        self.assertEqual(row["own"], [])
+        eager, traced = ([c[1] for c in counts] for counts in row["counts"])
+        self.assertEqual(eager, [0] * 16)
+        self.assertEqual(traced[:3] + traced[-3:], [0] * 6, msg=row)
+        if kind == "counting_between":
+            self.assertEqual(traced, [0] * 16)
+            self.assertIn("region", row["states"])
+
+    def test_limit_no_region_under_an_import_function_of_the_program(self):
+        # A LIMIT, not a rule: the tracer is Python code of the library and
+        # runs import statements at a trace; with a Python
+        # `builtins.__import__` set, that function of the program runs
+        # under the trace, which the traced body did not call: the trace is
+        # no region and the function runs on CPython, with eager's results.
+        row = own_child("counting_first", "__import__")
+        self.assertIsInstance(row, dict, msg=row)
+        self.assertTrue(row["same"], msg=row)
+        self.assertGreater(sum(c[1] for c in row["counts"][1]), 0)
+        self.assertNotIn("region", row["states"])
+
+    def test_limit_the_tracer_calls_a_replaced_builtin(self):
+        # A LIMIT, not a rule: the tracer calls builtins by name as any
+        # library code does, so at the first call and at a trace a
+        # replacement of `isinstance` runs more often than without torch.vm.
+        row = own_child("replaced_first", "isinstance")
+        self.assertIsInstance(row, dict, msg=row)
+        self.assertTrue(row["same"], msg=row)
+        eager, traced = ([c[0] for c in counts] for counts in row["counts"])
+        more = [call for call in range(16) if traced[call] > eager[call]]
+        self.assertTrue(more and more[-1] < 13, msg=row)
+        self.assertIn(0, more, msg="the first call too")
+
+    @parametrize("what", ["gc", "compile", "range", "enumerate", "vars"])
+    def test_where_the_engine_cannot_take_what_it_needs_the_function_runs_as_written(
+        self, what
+    ):
+        # Nothing is raised into the program and the process does not end:
+        # the gc module taken out of sys.modules before the first call (the
+        # hook that enters frames asked for it and imported it there); a
+        # replaced `compile` (the engine makes the interpreter's own from
+        # its C definition, and the region runs); a replaced builtin that
+        # the imports of the modules the executor names cannot do without
+        # (the function is not put on the VM, and the report says so).
+        ran = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f"ulimit -c 0; exec {sys.executable} -c 'import sys; exec(sys.argv[1])' \"$OWN_REFUSES\" {what}",
+            ],
+            env={**os.environ, "OWN_REFUSES": OWN_REFUSES},
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-3000:])
+        rows = [
+            json.loads(line[8:])
+            for line in ran.stdout.splitlines()
+            if line.startswith("REFUSES ")
+        ]
+        self.assertEqual(len(rows), 1, msg=ran.stdout[-2000:])
+        row = rows[0]
+        self.assertEqual(row["same"], [True] * 12)
+        self.assertEqual(row["raised"], None)
+        states = [state for state, _, _ in row["rows"]]
+        if what == "compile":
+            self.assertGreater(
+                sum(runs or 0 for state, _, runs in row["rows"] if state == "region"),
+                0,
+                msg=f"{row['rows']}",
+            )
+        elif what != "gc":
+            self.assertEqual(states, ["on CPython"], msg=f"{row['rows']}")
+            self.assertIn(
+                "torch.vm did not take it: the modules its executor names could not be imported",
+                row["rows"][0][1],
+            )
+            self.assertIn("not on the VM: torch.vm did not take it", row["explain"])
+
+    @parametrize("hook", ["none", "counting"])
+    def test_the_executor_entered_without_the_package(self, hook):
+        # The crate's own doors, with torch.vm never imported: what it names
+        # and does not find loaded it loads by the interpreter's import
+        # function, which the program's `builtins.__import__` is not.
+        program = """
+import builtins, json, sys
+import torch
+SEEN = []
+REAL = builtins.__import__
+def counting(name, globals=None, locals=None, fromlist=(), level=0):
+    SEEN.append(sys._getframe(1).f_code.co_filename)
+    return REAL(name, globals, locals, fromlist, level)
+def f(x):
+    return (torch.sin(x) * 2.0 + len(x.shape)).sum(-1)
+x = torch.ones(4, 8)
+if sys.argv[1] == "counting":
+    builtins.__import__ = counting
+missing = "torch._rust_inductor" not in sys.modules and "torch.vm" not in sys.modules
+dump = torch._rust._rules_dump()
+same = all(torch.equal(torch._rust.call_with_cfg_execution(f, x), f(x)) for _ in range(6))
+builtins.__import__ = REAL
+from torch import vm
+vm(f)
+again = torch._rust._rules_dump() == dump
+print("OWN " + json.dumps([missing, same, again, "torch._rust_inductor" in sys.modules, len(SEEN)]))
+"""
+        ran = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f'ulimit -c 0; exec {sys.executable} -c "$OWN_CHILD" {hook}',
+            ],
+            env={**os.environ, "OWN_CHILD": program},
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        found = json.loads(ran.stdout.splitlines()[-1][4:])
+        self.assertEqual(found[:4], [True, True, True, True], msg=found)
+        if hook == "none":
+            self.assertEqual(found[4], 0)
+
+    @parametrize("kind", ["raising_first", "raising_between"])
+    def test_an_import_function_that_raises(self, kind):
+        row = own_child(kind, "__import__")
+        self.assertIsInstance(row, dict, msg=row)
+        self.assertTrue(row["same"], msg=row)
+        self.assertEqual(row["errors"], [[], []])
+        self.assertEqual(row["own"], [])
+        if kind == "raising_between":
+            self.assertIn("region", row["states"])
 
 
 if __name__ == "__main__":

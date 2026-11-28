@@ -79,19 +79,19 @@ fn print_code(py: Python<'_>, code: &Bound<'_, PyAny>) -> PyResult<()> {
         code.getattr("co_filename")?,
         code.getattr("co_firstlineno")?,
     );
-    py.import("builtins")?.call_method1("print", (header,))?;
+    crate::exec::interp::builtin_made(py, "print")?.call1((header,))?;
     // depth=0: nested code objects (inner functions, lambdas) are printed when
     // they actually run, not when their enclosing function is printed.
     let kwargs = PyDict::new(py);
     kwargs.set_item("depth", 0)?;
-    py.import("dis")?.call_method("dis", (code,), Some(&kwargs))?;
+    crate::exec::interp::module(py, "dis")?.call_method("dis", (code,), Some(&kwargs))?;
     let cfg_text = match crate::cfg::python::code_info(code)
         .and_then(|info| crate::cfg::build(info, true, None).map_err(crate::cfg::python::to_pyerr))
     {
         Ok(cfg) => format!("--- CFG ---\n{}", cfg.render(false, false)),
         Err(err) => format!("<cfg unsupported: {err}>"),
     };
-    py.import("builtins")?.call_method1("print", (cfg_text.trim_end(),))?;
+    crate::exec::interp::builtin_made(py, "print")?.call1((cfg_text.trim_end(),))?;
     Ok(())
 }
 

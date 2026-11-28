@@ -44,7 +44,7 @@ use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
-use super::super::ffi::{tr_partial_func, tr_type_lookup, PyMethod_Type};
+use super::super::ffi::{tr_partial_func, tr_partial_is, tr_type_lookup, PyMethod_Type};
 use super::Taken;
 use crate::exec::locks::Table;
 
@@ -78,7 +78,7 @@ struct Made {
 // of the snippet is the caller's.
 static MADE: Table<Made> = Table::new(|py| unsafe {
     let g = pyo3::types::PyDict::new(py);
-    py.run(NAMESPACES, Some(&g), None)?;
+    super::super::interp::run(py, NAMESPACES, &["types", "torch", "torch.nn.functional"], &g)?;
     let found = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"found".as_ptr()));
     let bound_wrapper = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"bound_wrapper".as_ptr()));
     let mut torch = HashSet::new();
@@ -90,8 +90,8 @@ static MADE: Table<Made> = Table::new(|py| unsafe {
         std::mem::forget(g.unbind());
     }
     ffi::PyErr_Clear();
-    // (The type of partials is looked up on first use: here.)
-    tr_partial_func(ffi::Py_None());
+    // (The C shim is told the class of partials: here.)
+    tr_partial_is(super::super::interp::at(py, c"__import__('functools').partial")?.as_ptr());
     // (A type of the interpreter's: it lives as long as the process.)
     Ok(Made { torch, call: ffi::PyUnicode_InternFromString(c"__call__".as_ptr()) as usize, bound_wrapper: bound_wrapper as usize })
 });
@@ -104,7 +104,6 @@ static MADE: Table<Made> = Table::new(|py| unsafe {
 // the object a method is bound to that defines the name, says whose it is.
 const NAMESPACES: &CStr = c"
 bound_wrapper = type(object().__init__)
-import types, torch, torch.nn.functional
 C = ('builtin_function_or_method', 'method_descriptor', 'wrapper_descriptor', 'classmethod_descriptor')
 spaces = (torch, torch.Tensor, torch._C._nn, torch._C._linalg, torch._C._fft, torch._C._special, torch._C._sparse,
           torch._C._VariableFunctions, torch._C, torch.nn.functional, torch.linalg, torch.fft, torch.special, torch.sparse)

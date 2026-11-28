@@ -169,7 +169,7 @@ fn lit(o: &Bound<'_, PyAny>) -> PyResult<Option<Lit>> {
     if o.is_exact_instance_of::<PyString>() {
         return Ok(Some(Lit::Str(o.extract()?)));
     }
-    let torch = o.py().import("torch")?;
+    let torch = crate::exec::interp::module(o.py(), "torch")?;
     let named = |t: &str| -> PyResult<Option<String>> {
         if o.get_type().is(&torch.getattr(t)?) {
             // str(torch.float32) is "torch.float32".

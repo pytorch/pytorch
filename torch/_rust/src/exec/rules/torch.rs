@@ -183,11 +183,10 @@ pub const BEFORES: &[(Before, &str, &str)] = &[
 // object, or None. Of a class it is the C member that the class or a base
 // has itself (a Python method of the same name may hide it: Tensor.unflatten).
 const RESOLVE: &CStr = c"
-import sys
 C = ('builtin_function_or_method', 'method_descriptor', 'wrapper_descriptor', 'classmethod_descriptor', 'getset_descriptor')
 def at(name):
     parts = name.removesuffix('.__get__').split('.')
-    found = sys.modules[parts[0]]
+    found = loaded[parts[0]]
     for part in parts[1:]:
         own = [vars(c)[part] for c in found.__mro__ if part in vars(c)] if isinstance(found, type) else []
         own = [member for member in own if type(member).__name__ in C]
@@ -314,8 +313,16 @@ fn make_members(py: Python<'_>) -> PyResult<Members> {
         }
         let mut by_key = HashMap::new();
         let g = pyo3::types::PyDict::new(py);
+        // The loaded modules that the names begin with, by name.
+        let loaded = pyo3::types::PyDict::new(py);
+        for top in all.iter().filter_map(|member| member.name.split('.').next()) {
+            if !loaded.contains(top)? {
+                loaded.set_item(top, super::super::interp::module(py, top)?)?;
+            }
+        }
         g.set_item("names", all.iter().map(|member| member.name).collect::<Vec<_>>())?;
-        py.run(RESOLVE, Some(&g), None)?;
+        g.set_item("loaded", loaded)?;
+        super::super::interp::run(py, RESOLVE, &[], &g)?;
         let failed = (|| unsafe {
             let found = reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"found".as_ptr()));
             if found.is_null() || ffi::PyList_GET_SIZE(found) != all.len() as ffi::Py_ssize_t {

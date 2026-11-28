@@ -294,7 +294,7 @@ pub fn ready(py: Python<'_>) -> PyResult<()> {
 }
 
 static W: Table<Writers> = Table::new(|py| {
-    let at = |code: &std::ffi::CStr| super::reads::among_builtins(py, code).map(|o| o.unbind());
+    let at = |code: &std::ffi::CStr| super::interp::at(py, code).map(|o| o.unbind());
     Ok(Writers {
         setattr: at(c"object.__setattr__")?,
         delattr: at(c"object.__delattr__")?,
@@ -438,7 +438,7 @@ fn recording() -> bool {
 // refused (the executor raises the refusal in the write's place).
 fn refused(why: String) -> Token {
     let py = unsafe { Python::assume_attached() };
-    if let Err(e) = py.import("torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (format!("it {why}"),))) {
+    if let Err(e) = crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (format!("it {why}"),))) {
         super::region::_region_refuse(e.into_value(py).into_any());
     }
     REFUSED

@@ -12,6 +12,8 @@ fn main() {
     let tensor_ffi_cpp = project_root.join("torch/_rust/csrc/tensor_ffi.cpp");
     let op_hook_h = project_root.join("torch/_rust/csrc/op_hook.h");
     let op_hook_cpp = project_root.join("torch/_rust/csrc/op_hook.cpp");
+    let oplog_h = project_root.join("torch/_rust/csrc/oplog.h");
+    let oplog_cpp = project_root.join("torch/_rust/csrc/oplog.cpp");
     let autograd_node_h = project_root.join("torch/_rust/csrc/autograd_node.h");
     let autograd_node_cpp = project_root.join("torch/_rust/csrc/autograd_node.cpp");
 
@@ -33,6 +35,7 @@ fn main() {
     build
         .file(&tensor_ffi_cpp)
         .file(&op_hook_cpp)
+        .file(&oplog_cpp)
         .file(&autograd_node_cpp)
         .include(project_root)
         .include(&torch_include)
@@ -71,6 +74,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", tensor_ffi_cpp.display());
     println!("cargo:rerun-if-changed={}", op_hook_h.display());
     println!("cargo:rerun-if-changed={}", op_hook_cpp.display());
+    println!("cargo:rerun-if-changed={}", oplog_h.display());
+    println!("cargo:rerun-if-changed={}", oplog_cpp.display());
     println!("cargo:rerun-if-changed={}", autograd_node_h.display());
     println!("cargo:rerun-if-changed={}", autograd_node_cpp.display());
     // The OSS CMake build passes header/lib locations via these; re-run the

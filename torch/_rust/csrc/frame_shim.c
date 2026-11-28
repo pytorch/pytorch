@@ -55,6 +55,19 @@ PyObject* tr_frame_builtins(_PyInterpreterFrame* f) {
   return f->f_builtins;
 }
 
+// The namespace of the builtins module as the interpreter itself holds it
+// (borrowed): not what a frame, sys.modules or a module's globals name so.
+PyObject* tr_interp_builtins(void) {
+  return _PyInterpreterState_GET()->builtins;
+}
+
+// The class the interpreter itself holds as typing.Generic (borrowed; C code
+// makes it where the interpreter starts): not what the typing module's
+// namespace names so.
+PyObject* tr_interp_generic(void) {
+  return (PyObject*)_PyInterpreterState_GET()->cached_objects.generic_type;
+}
+
 // May be NULL (function frames have no locals dict).
 PyObject* tr_frame_locals(_PyInterpreterFrame* f) {
   return f->f_locals;

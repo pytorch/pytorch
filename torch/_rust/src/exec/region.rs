@@ -237,7 +237,7 @@ pub fn _region_stood() -> bool {
 // the error raised there. `later`: the place is traced again (see
 // covered.rs), which torch.vm.regions shows as "not yet".
 pub fn refuse(py: Python<'_>, why: &str, later: bool) {
-    match py.import("torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (why, later))) {
+    match crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (why, later))) {
         Ok(e) => PyErr::from_value(e).restore(py),
         Err(e) => e.restore(py),
     }
@@ -253,7 +253,7 @@ pub unsafe fn kept(outs: &[*mut PyObject]) {
     let handed: Vec<Bound<'_, PyAny>> = outs.iter().filter(|o| !o.is_null()).map(|o| Bound::from_borrowed_ptr(py, *o)).collect();
     let handed = PyList::new(py, handed);
     let by = super::outside_executor(|| {
-        handed.and_then(|l| py.import("torch._rust_inductor")?.call_method1("_kept_by", (l,))).and_then(|k| k.extract::<Option<String>>())
+        handed.and_then(|l| crate::exec::interp::module(py, "torch._rust_inductor")?.call_method1("_kept_by", (l,))).and_then(|k| k.extract::<Option<String>>())
     });
     if let Ok(Some(class)) = by {
         refuse(py, &format!("it hands a float argument on in a {class}, which a region cannot make again"), false);
@@ -304,8 +304,7 @@ pub unsafe fn plain(o: *mut PyObject) -> *mut PyObject {
         return o;
     }
     let py = Python::assume_attached();
-    let made = py
-        .import("torch._rust_inductor")
+    let made = crate::exec::interp::module(py, "torch._rust_inductor")
         .and_then(|m| m.getattr("_plain_result"))
         .and_then(|f| f.call1((Bound::from_borrowed_ptr(py, o),)));
     match made {
@@ -320,7 +319,7 @@ pub unsafe fn plain(o: *mut PyObject) -> *mut PyObject {
 
 fn null_sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     static NULL: super::locks::Once<Py<PyAny>> = super::locks::Once::lazy();
-    NULL.get_or_try_init(|| Ok::<_, PyErr>(py.import("torch._rust_inductor")?.getattr("NULL")?.unbind())).map(|n| n.bind(py).clone())
+    NULL.get_or_try_init(|| Ok::<_, PyErr>(crate::exec::interp::module(py, "torch._rust_inductor")?.getattr("NULL")?.unbind())).map(|n| n.bind(py).clone())
 }
 
 /// Runs the body of the block being traced (see torch._rust_inductor), once.
@@ -338,6 +337,7 @@ pub fn _region_body<'py>(py: Python<'py>, args: &Bound<'py, PyTuple>) -> PyResul
     let outs = {
         let _exec = super::ExecGuard::new();
         let _recording = super::reads::Recording::start();
+        let _shadow = super::trace_switch::Shadow::begin();
         unsafe { (*body)(&objs) }
     };
     STOOD.set(outs.is_ok());
@@ -647,7 +647,7 @@ impl Table {
         for v in dropped {
             // The record of its trace lets go of what the trace read. (The
             // engine's own code: no frame of the program's.)
-            let told = super::outside_executor(|| py.import("torch._rust_inductor").and_then(|m| m.call_method1("_dropped", (v.spec.func.clone_ref(py), why(&v)))));
+            let told = super::outside_executor(|| crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_dropped", (v.spec.func.clone_ref(py), why(&v)))));
             if let Err(e) = told {
                 e.write_unraisable(py, None);
             }
@@ -906,7 +906,7 @@ unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unrea
     super::backward::init();
     super::writes::begin();
     super::hist::begin();
-    let r = py.import("torch._rust_inductor").and_then(|m| m.call_method1("trace_region", (name, &args, unread.to_vec(), span, types, asked)));
+    let r = crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("trace_region", (name, &args, unread.to_vec(), span, types, asked)));
     let made = {
         // What the trace still holds goes here (the reads of a trace that
         // came to nothing, the tracer's result but for what the region
@@ -962,7 +962,7 @@ unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unrea
     match made? {
         Some(made) => match why.or_else(|| made.variant.parted()) {
             Some(why) => {
-                py.import("torch._rust_inductor")?.call_method1("_unmade", (made.variant.spec.func.clone_ref(py), why))?;
+                crate::exec::interp::module(py, "torch._rust_inductor")?.call_method1("_unmade", (made.variant.spec.func.clone_ref(py), why))?;
                 Ok(None)
             }
             None => Ok(Some(made)),

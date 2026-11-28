@@ -79,7 +79,7 @@ fn hands_value(op: &str) -> bool {
 // Tensor.item, and the methods that hand out a tensor's values with no
 // torch op, by address.
 static READERS: Table<(usize, Vec<usize>)> = Table::new(|py| {
-    let tensor = py.import("torch")?.getattr("Tensor")?;
+    let tensor = crate::exec::interp::module(py, "torch")?.getattr("Tensor")?;
     let of = |name: &str| tensor.getattr(name).map(|f| f.as_ptr() as usize);
     Ok((of("item")?, ["tolist", "numpy", "__array__"].into_iter().map(of).collect::<PyResult<_>>()?))
 });

@@ -19,6 +19,7 @@ pub mod foreign;
 pub mod graph;
 pub mod hist;
 pub mod identity;
+pub mod interp;
 pub mod joint;
 mod keys;
 mod kinds;
@@ -26,6 +27,8 @@ pub mod left;
 pub mod live;
 pub mod locks;
 mod made;
+pub mod oplog;
+pub mod oplog_door;
 pub mod order;
 pub mod overlap;
 pub mod own;
@@ -42,6 +45,7 @@ mod shown;
 mod spans;
 mod special;
 pub mod tensor_key;
+pub mod trace_switch;
 pub mod torch_ops;
 mod trampoline;
 pub mod types;
@@ -426,7 +430,7 @@ impl Prepared {
 }
 
 pub(crate) fn lit_object(py: Python<'_>, l: &Lit) -> PyResult<Py<PyAny>> {
-    let torch = || py.import("torch");
+    let torch = || crate::exec::interp::module(py, "torch");
     Ok(match l {
         Lit::None => py.None(),
         Lit::Bool(b) => pyo3::types::PyBool::new(py, *b).to_owned().into_any().unbind(),
@@ -447,7 +451,7 @@ pub(crate) fn resolve_aten(name: &str) -> PyResult<Py<PyAny>> {
     let (ns, rest) = name.split_once("::").ok_or_else(err)?;
     let (op, overload) = rest.split_once('.').unwrap_or((rest, "default"));
     Python::attach(|py| {
-        let ops = py.import("torch")?.getattr("ops")?;
+        let ops = crate::exec::interp::module(py, "torch")?.getattr("ops")?;
         Ok(ops.getattr(ns)?.getattr(op)?.getattr(overload)?.getattr("_op")?.unbind())
     })
 }
@@ -456,7 +460,7 @@ pub(crate) fn resolve_aten(name: &str) -> PyResult<Py<PyAny>> {
 // nn.Parameter (whose __torch_function__ is disabled), by address: found
 // where a function goes onto the executor.
 static PLAIN_TENSOR_TYPES: Table<[usize; 2]> = Table::new(|py| {
-    let get = |m: &str, n: &str| py.import(m)?.getattr(n).map(|t| t.as_ptr() as usize);
+    let get = |m: &str, n: &str| crate::exec::interp::module(py, m)?.getattr(n).map(|t| t.as_ptr() as usize);
     Ok([get("torch", "Tensor")?, get("torch.nn", "Parameter")?])
 });
 
@@ -509,7 +513,7 @@ pub fn _tensor_classes_changed() -> Option<&'static str> {
 
 // The classes of torch that live as long as the process, by address.
 fn torch_types<const N: usize>(py: Python<'_>, names: [&str; N]) -> PyResult<[usize; N]> {
-    let torch = py.import("torch")?;
+    let torch = crate::exec::interp::module(py, "torch")?;
     let mut out = [0; N];
     for (at, name) in out.iter_mut().zip(names) {
         *at = torch.getattr(name)?.as_ptr() as usize;
@@ -1013,12 +1017,17 @@ static GC_CALLBACKS: AtomicPtr<pyo3::ffi::PyObject> = AtomicPtr::new(std::ptr::n
 unsafe fn gc_callback(frame: *mut Frame) -> bool {
     let mut list = GC_CALLBACKS.load(Ordering::Relaxed);
     if list.is_null() {
-        let py = Python::assume_attached();
-        let Ok(l) = py.import("gc").and_then(|m| m.getattr("callbacks")) else {
-            pyo3::ffi::PyErr_Clear();
+        // (This is the hook that enters frames: the list is taken from the
+        // namespace of the gc module as it is loaded, without an import and
+        // without a lookup that could run code. Not loaded, or no list
+        // there: no frame is taken for the collector's, and it is asked
+        // again at the next frame.)
+        let l = crate::exec::interp::loaded_item(c"gc", c"callbacks");
+        if l.is_null() || pyo3::ffi::PyList_CheckExact(l) == 0 {
             return false;
-        };
-        list = l.into_ptr();
+        }
+        pyo3::ffi::Py_INCREF(l);
+        list = l;
         GC_CALLBACKS.store(list, Ordering::Relaxed);
     }
     let n = pyo3::ffi::PyList_GET_SIZE(list);
@@ -1151,6 +1160,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     let prev: EvalFrameFn = std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
     locks::entering_python();
     calls::witness::frame_entered();
+    oplog::frame_entered();
     // A generator's frame, resumed. The executor's mark on it (see own.rs)
     // is taken whoever runs the frame now.
     let gen_frame = tr_frame_owned_by_generator(frame) != 0;
@@ -2381,7 +2391,7 @@ pub(crate) fn add_region(c: &Compiled, prep: usize, b: BlockId, traced: region::
         Err(e) => e.to_string(),
     };
     Python::attach(|py| {
-        if let Err(e) = outside_executor(|| py.import("torch._rust_inductor").and_then(|m| m.call_method1("_not_added", (func, why)))) {
+        if let Err(e) = outside_executor(|| crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_not_added", (func, why)))) {
             e.write_unraisable(py, None);
         }
     });
@@ -3049,7 +3059,7 @@ impl TreeChecks {
         }
         if x.extract::<&crate::bindings::ffi::Tensor>().is_err() {
             let py = x.py();
-            let nodes = py.import("torch.utils._pytree")?.getattr("SUPPORTED_NODES")?;
+            let nodes = crate::exec::interp::module(py, "torch.utils._pytree")?.getattr("SUPPORTED_NODES")?;
             if let Some(node) = nodes.cast::<PyDict>()?.get_item(x.get_type())? {
                 let flatten = node.getattr("flatten_fn")?;
                 let (children, context): (Bound<'_, PyAny>, Bound<'_, PyAny>) = flatten.call1((x,))?.extract()?;
@@ -3446,6 +3456,7 @@ fn fresh_container(py: Python<'_>, prep: &Prepared, x: ValueId, own: &Own, seen:
 static MUTATORS: Table<HashSet<usize>> = Table::new(|py| {
     addresses(
         py,
+        &[],
         c"
 out = [list.append, list.extend, list.insert, list.pop, list.remove, list.clear, list.reverse, list.__setitem__,
        dict.update, dict.__setitem__, dict.setdefault, dict.pop, dict.popitem, dict.clear,
@@ -3462,6 +3473,7 @@ fn mutators() -> &'static HashSet<usize> {
 static MAKERS: Table<HashSet<usize>> = Table::new(|py| {
     addresses(
         py,
+        &[],
         c"
 out = [list, dict, set, sorted, str.split, str.rsplit, str.splitlines, bytes.split, list.copy, dict.copy, set.copy,
        vars(dict)['fromkeys'], set.union, set.intersection, set.difference, set.symmetric_difference]
@@ -3476,9 +3488,9 @@ fn makers() -> &'static HashSet<usize> {
 // The addresses of the objects Python `code` puts in list `out` (builtins
 // and members of torch: they live as long as the process). An error of the
 // code is the caller's: a set that came out short is no table.
-fn addresses(py: Python<'_>, code: &std::ffi::CStr) -> PyResult<HashSet<usize>> {
+fn addresses(py: Python<'_>, modules: &[&str], code: &std::ffi::CStr) -> PyResult<HashSet<usize>> {
     let globals = pyo3::types::PyDict::new(py);
-    py.run(code, Some(&globals), None)?;
+    interp::run(py, code, modules, &globals)?;
     let out = globals.get_item("out")?.ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("CFG executor: a table's code made no list"))?;
     out.try_iter()?.map(|x| x.map(|x| x.as_ptr() as usize)).collect()
 }
@@ -3492,20 +3504,19 @@ fn pure_builtins() -> &'static HashSet<usize> {
 static PURE_BUILTINS: Table<HashSet<usize>> = Table::new(|py| {
     addresses(
         py,
+        &["builtins", "torch", "math", "operator", "_abc", "types", "bisect", "itertools", "functools", "decimal", "fractions"],
         c"
-import builtins, torch, math, operator
-out = [getattr(builtins, n) for n in (
+out = [builtins[n] for n in (
     'len', 'isinstance', 'issubclass', 'getattr', 'hasattr', 'type', 'tuple', 'list', 'dict', 'set',
     'frozenset', 'int', 'float', 'bool', 'str', 'min', 'max', 'abs', 'sum', 'range', 'zip', 'enumerate',
     'reversed', 'sorted', 'map', 'filter', 'any', 'all', 'iter', 'id', 'hash', 'divmod', 'round',
-    'repr', 'callable', 'slice', 'pow')]
+    'repr', 'callable', 'slice', 'pow') if n in builtins]
 out += [dict.get, dict.items, dict.keys, dict.values, dict.__getitem__, dict.__contains__, dict.copy,
         list.__getitem__, list.copy, list.index, list.count, tuple.index, tuple.count,
         str.format, str.join, str.split, str.startswith, str.endswith, str.replace, str.lower,
         str.upper, str.strip, str.rsplit, str.partition, str.rpartition]
 out += [getattr(math, n) for n in ('sqrt', 'log', 'exp', 'ceil', 'floor', 'prod', 'isfinite', 'isnan', 'log2', 'pow')]
 out += [getattr(operator, n) for n in ('getitem', 'add', 'mul', 'sub', 'truediv', 'floordiv', 'matmul', 'index', 'neg')]
-import _abc, types, bisect, itertools, functools
 # Every method of the immutable builtin types, and the reads of the others.
 for t in (str, bytes, tuple, frozenset, int, float, complex, bool, range, slice):
     out += [v for k, v in vars(t).items() if callable(v) and k not in ('__new__', '__init__', '__init_subclass__', '__subclasshook__', '__getattribute__', '__setattr__', '__delattr__', '__reduce__', '__reduce_ex__', '__sizeof__', '__dir__')]
@@ -3515,9 +3526,8 @@ out += [list.__len__, list.__contains__, list.__iter__, list.__reversed__, list.
         set.isdisjoint, set.copy, set.__contains__, set.__len__, set.__iter__, set.__or__, set.__and__, set.__sub__, set.__xor__]
 out += [getattr(itertools, n) for n in ('chain', 'combinations', 'combinations_with_replacement', 'permutations', 'product',
         'islice', 'accumulate', 'repeat', 'zip_longest', 'starmap', 'compress', 'takewhile', 'dropwhile', 'filterfalse')]
-import decimal, fractions
 out += [vars(itertools.chain)['from_iterable'], vars(dict)['fromkeys'], bisect.bisect_left, bisect.bisect_right, functools.partial, decimal.Decimal, fractions.Fraction]
-out += [getattr(builtins, n) for n in ('ord', 'chr', 'format', 'bin', 'hex', 'oct')]
+out += [builtins[n] for n in ('ord', 'chr', 'format', 'bin', 'hex', 'oct') if n in builtins]
 out += [getattr(math, n) for n in ('gcd', 'lcm', 'comb', 'perm', 'factorial', 'log10', 'fabs', 'isinf', 'trunc', 'fsum')]
 out += [getattr(operator, n) for n in ('itemgetter', 'attrgetter', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'not_', 'truth',
         'contains', 'mod', 'and_', 'or_', 'xor', 'invert', 'lshift', 'rshift', 'pos', 'abs')]
@@ -3805,7 +3815,7 @@ fn is_function_apply(f: &Bound<'_, PyAny>) -> bool {
 }
 
 // torch.autograd.Function's `apply`, as its C base class has it.
-static FUNCTION_APPLY: Table<usize> = Table::new(|py| Ok(py.import("torch._C")?.getattr("_FunctionBase")?.getattr("__dict__")?.get_item("apply")?.as_ptr() as usize));
+static FUNCTION_APPLY: Table<usize> = Table::new(|py| Ok(crate::exec::interp::module(py, "torch._C")?.getattr("_FunctionBase")?.getattr("__dict__")?.get_item("apply")?.as_ptr() as usize));
 
 // Whether `f` is a class whose objects object.__new__ makes and object's or
 // a Python function's __init__ initializes.
@@ -4091,7 +4101,7 @@ fn is_leaf(f: &Bound<'_, PyAny>) -> bool {
 
 // Whether `f` is torch._C._has_torch_function{,_unary,_variadic}.
 fn is_has_torch_function(f: &Bound<'_, PyAny>) -> bool {
-    let Ok(c) = f.py().import("torch._C") else { return false };
+    let Ok(c) = crate::exec::interp::module(f.py(), "torch._C") else { return false };
     ["_has_torch_function", "_has_torch_function_unary", "_has_torch_function_variadic"]
         .iter()
         .any(|n| c.getattr(*n).is_ok_and(|g| g.is(f)))
@@ -4099,8 +4109,7 @@ fn is_has_torch_function(f: &Bound<'_, PyAny>) -> bool {
 
 // Whether Dynamo puts calls to `f` in its graphs.
 fn is_in_graph(f: &Bound<'_, PyAny>) -> bool {
-    f.py()
-        .import("torch._dynamo.trace_rules")
+    crate::exec::interp::module(f.py(), "torch._dynamo.trace_rules")
         .and_then(|m| m.call_method1("lookup", (f,)))
         .and_then(|r| r.getattr("__name__"))
         .and_then(|n| n.extract::<String>())
