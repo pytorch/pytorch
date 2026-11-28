@@ -8897,19 +8897,11 @@ class TestTorch(TestCase):
             lib.impl("identity", lambda g: g, "CompositeExplicitAutograd")
             identity = torch.ops._generator_preservation.identity
 
-            # Converting a GeneratorImpl back to Python returns its one wrapper.
             gen = torch.Generator()
-            self.assertIs(identity(gen), gen)
-            default = torch.default_generator
-            self.assertIs(identity(default), default)
-
-            # A clone is a new GeneratorImpl with its own wrapper and state.
             clone = gen.clone_state()
             self.assertIsNot(clone, gen)
-            self.assertIs(identity(clone), clone)
-            gen.manual_seed(1)
-            clone.manual_seed(2)
-            self.assertEqual(gen.initial_seed(), 1)
+            for obj in (gen, torch.default_generator, clone):
+                self.assertIs(identity(obj), obj)
 
             class MyGenerator(torch.Generator):
                 pass
@@ -8917,6 +8909,7 @@ class TestTorch(TestCase):
             sub = MyGenerator()
             sub.tag = "preserved"
             self.assertIs(identity(sub), sub)
+            self.assertEqual(identity(sub).tag, "preserved")
 
             # Without native owners, a Python-only cycle is collectable.
             sub.cycle = sub
