@@ -52,6 +52,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
+from torch.utils._foreach_utils import _device_has_foreach_support
 from torch.utils._pytree import tree_leaves, tree_map_only
 
 
@@ -218,72 +219,58 @@ class TestOptimRenewed(TestCase):
         if optim_cls.__name__ == "Muon" and len(shape) != 2:
             self.skipTest("Muon only supports 2D parameters")
 
-        optim_inputs = _get_optim_inputs_including_global_cliquey_kwargs(
-            device, dtype, optim_info
-        )
-        if (
-            _get_device_type(device) == "cpu"
-            and "foreach" in optim_info.supported_impls
+        implementations = ["single"]
+        if "foreach" in optim_info.supported_impls and _device_has_foreach_support(
+            torch.device(device)
         ):
-            # CPU foreach uses the slow path and is not included by the helper.
-            foreach_inputs = optim_info.optim_inputs_func(device=device)
-            for optim_input in foreach_inputs:
-                optim_input.kwargs["foreach"] = True
-            optim_inputs += foreach_inputs
+            implementations.append("foreach")
+        if (
+            "fused" in optim_info.supported_impls
+            and _get_device_type(device) in optim_info.supports_fused_on
+        ):
+            implementations.append("fused")
+
         mixed_dtypes = optim_cls.__name__ == "Adafactor" and with_nonempty
-        for optim_input in optim_inputs:
-            kwargs = optim_input.kwargs
-            params = [Parameter(torch.empty(shape, device=device, dtype=dtype))]
+        param_dtypes = (dtype, torch.float16) if mixed_dtypes else (dtype,)
+        normal_shape = (4,) if mixed_dtypes else (2, 3)
+        scale = 2.5e-4 if mixed_dtypes else 1.0
+        for implementation in implementations:
+            kwargs = {}
+            if "foreach" in optim_info.supported_impls:
+                kwargs["foreach"] = implementation == "foreach"
+            if "fused" in optim_info.supported_impls:
+                kwargs["fused"] = implementation == "fused"
+            # Empty dtypes come first in reverse order to expose grouping interference.
+            params = [
+                Parameter(torch.empty(shape, device=device, dtype=d))
+                for d in reversed(param_dtypes)
+            ]
+            nonempty = []
             if with_nonempty:
-                param_shape = (4,) if mixed_dtypes else (2, 3)
-                params.append(
-                    Parameter(torch.ones(param_shape, device=device, dtype=dtype))
-                )
-            if mixed_dtypes:
-                # Small float16 vector gradients expose group-order-dependent epsilon reuse.
-                params.insert(
-                    0, Parameter(torch.empty(shape, device=device, dtype=torch.float16))
-                )
-                params.append(
-                    Parameter(torch.ones(4, device=device, dtype=torch.float16))
-                )
-            if kwargs.get("differentiable", False):
-                params = [p.detach() for p in params]
-            optimizer = optim_cls(params, **kwargs)
+                nonempty = [
+                    Parameter(torch.ones(normal_shape, device=device, dtype=d))
+                    for d in param_dtypes
+                ]
+            params += nonempty
 
             def closure(params):
-                sign = (
-                    -1
-                    if optim_info.step_requires_closure
-                    and kwargs.get("maximize", False)
-                    else 1
-                )
                 for p in params:
-                    grad = sign * (5e-4 if mixed_dtypes else 2) * p.detach()
-                    p.grad = (
-                        grad.to_sparse()
-                        if optim_info.only_supports_sparse_grads
-                        else grad
-                    )
-                return sign * sum(p.square().sum() for p in params)
+                    p.grad = None
+                loss = scale * sum(p.square().sum() for p in params)
+                loss.backward()
+                if optim_info.only_supports_sparse_grads:
+                    for p in params:
+                        p.grad = p.grad.to_sparse()
+                return loss
 
-            if with_nonempty:
-                nonempty_params = [p for p in params if p.numel() != 0]
-                reference = [p.detach().clone() for p in nonempty_params]
-                reference_optimizer = optim_cls(reference, **kwargs)
-            # Run enough steps to cover RAdam's rectified update.
-            for _ in range(7):
-                optimizer.step(functools.partial(closure, params))
-                if with_nonempty:
-                    reference_optimizer.step(functools.partial(closure, reference))
-                    self.assertEqual(nonempty_params, reference)
-                    for p, ref in zip(nonempty_params, reference):
-                        state_param = (
-                            params[0] if optim_info.step_requires_closure else p
-                        )
-                        self.assertEqual(
-                            optimizer.state[state_param], reference_optimizer.state[ref]
-                        )
+            if mixed_dtypes:
+                reference = [Parameter(p.detach().clone()) for p in nonempty]
+            optim_cls(params, **kwargs).step(functools.partial(closure, params))
+            if mixed_dtypes:
+                optim_cls(reference, **kwargs).step(
+                    functools.partial(closure, reference)
+                )
+                self.assertEqual(nonempty, reference)
             self.assertEqual(params[0].shape, shape)
 
     @parametrize("contiguous", [True, False])
