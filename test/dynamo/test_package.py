@@ -346,6 +346,11 @@ def comprehension_with_a_bound_variable(x):
     i = 0
     ys = [torch._dynamo.graph_break() or x + i for i in range(2)]
     return ys[0] + ys[1]
+
+
+def comprehension_with_an_unbound_variable(x):
+    ys = [torch._dynamo.graph_break() or x + i for i in range(2)]
+    return ys[0] + ys[1]
 """
 
 
@@ -1787,15 +1792,39 @@ def fn(x):
         self._serve_from_a_fresh_import(fn_name)
 
     @skipIfNotPy312
+    def test_a_comprehension_graph_break_is_saved(self):
+        # i is unbound before the comprehension: a NULL on the stack, which the
+        # bytecode pops by calling a nop it holds as a constant. Saving pickles
+        # the bytecode's constants.
+        ctx = DiskDynamoStore()
+
+        def fn(x):
+            ys = [torch._dynamo.graph_break() or x + i for i in range(3)]
+            return ys[0] + ys[-1]
+
+        x = torch.randn(3)
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
+        self.assertEqual(compiled_fn(x), fn(x))
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+        loaded, _ = ctx.load_package(fn, self.path())
+        self.assertEqual(loaded.cache_entry().codes, package.cache_entry().codes)
+
+    @skipIfNotPy312
     @parametrize(
         "fn_name",
         [
             "comprehension_with_a_bound_variable",
+            "comprehension_with_an_unbound_variable",
         ],
     )
     def test_a_comprehension_graph_break_is_served(self, fn_name):
         # The bytecode calls the function Dynamo generated to run the
         # comprehension, by the name it bound it under while tracing.
+        # With an unbound loop variable it also pops a NULL, by calling a nop it
+        # holds as a constant, which saving pickles.
         package = self._serve_from_a_fresh_import(fn_name)
         names = [n for c in package.cache_entry().codes for n in c.function_names]
         self.assertTrue(any(n.startswith("__comprehension_") for n in names))
