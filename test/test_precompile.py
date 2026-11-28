@@ -4979,6 +4979,13 @@ def calls_range_iterator_across_a_break(model, x):
     # Under nested_graph_breaks=False the callee is a frame the entry cannot
     # reach, so the artifact is installed.
     return range_iterator_across_a_break(model, x) + 1
+
+
+def comprehension_with_an_unbound_variable(model, x):
+    # torch.stack is a pending call while the comprehension graph-breaks, and i
+    # is unbound before it.
+    y = model(x)
+    return torch.stack([torch._dynamo.graph_break() or y + i for i in range(2)])
 """
 
 _GOLDEN_LOADER = """
@@ -5249,6 +5256,17 @@ class TestPrecompileDynamoCapture(TestCase):
         # Rebuilding the iterator calls a builtin or a module attribute, loaded
         # through a global the serving process has to bind as well.
         self._capture_and_serve(fn_name, mode)
+
+    @unittest.skipIf(sys.version_info < (3, 12), "comprehensions are inlined from 3.12")
+    def test_a_comprehension_graph_break_capture_is_written(self):
+        # The entry's bytecode pops the NULL of the unbound loop variable by
+        # calling a nop it holds as a constant, which the artifact pickles.
+        fn = self.mod.comprehension_with_an_unbound_variable
+        with self._capture(fn, backend="eager") as cap:
+            y = cap(self.model, self.x2)
+        self.assertEqual(y, fn(self.model, self.x2))
+        self.assertTrue(os.path.exists(self.artifact))
+        self.assertTrue(os.path.exists(self.cache))
 
     @skipIfCrossRef
     def test_a_frame_of_the_scripts_main_module_is_served_installed(self):
