@@ -1848,9 +1848,7 @@ class DynamoStore(abc.ABC):
                 )
             backend_content[backend_id] = serialized_backend
 
-        entry = PrecompileCacheEntry(cache_entry, backend_content)
-
-        self.write(entry, key)
+        self.write(PrecompileCacheEntry(cache_entry, backend_content), key)
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
