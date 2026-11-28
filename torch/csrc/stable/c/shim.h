@@ -462,8 +462,8 @@ torch_is_none_pyobject(void* py_obj, bool* ret);
 AOTI_TORCH_EXPORT AOTITorchError
 torch_new_none_pyobject(void** ret); // returns new reference
 
-// Release one reference to py_obj, such as a new reference returned by another
-// *_pyobject shim.
+// Release one reference to non-null py_obj, such as a new reference returned
+// by another *_pyobject shim.
 AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj);
 
 // Read the length of a borrowed Python list or tuple (py_obj; subclasses
@@ -481,6 +481,7 @@ AOTI_TORCH_EXPORT AOTITorchError torch_sequence_get_item_pyobject(
 
 // Build a Python list of items[0, length). The items are borrowed: the list
 // takes its own references, so the caller still owns and releases them.
+// items may be null only when length is 0; every element must be non-null.
 AOTI_TORCH_EXPORT AOTITorchError torch_new_list_pyobject(
     void* const* items,
     size_t length,
