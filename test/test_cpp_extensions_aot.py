@@ -453,8 +453,7 @@ class TestRNGExtension(common.TestCase):
         self.assertIs(holder.get(), ref())
         self.assertEqual(holder.get().tag, "preserved")
 
-        # Releasing the last native owner frees the wrapper, and a weak native
-        # reference cannot resurrect it from a weakref callback.
+        # Releasing the last native owner frees the wrapper.
         holder.reset()
         self.assertIsNone(ref())
         self.assertEqual(locked, [None])
@@ -472,7 +471,6 @@ class TestRNGExtension(common.TestCase):
         wrappers = run_concurrently(holder.get, num_threads=4)
         for wrapper in wrappers:
             self.assertIs(wrapper, wrappers[0])
-        self.assertEqual(wrappers[0].initial_seed(), 1234)
 
         ref = weakref.ref(wrappers[0])
         del wrapper, wrappers

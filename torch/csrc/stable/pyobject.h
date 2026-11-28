@@ -671,6 +671,15 @@ void* sequence_to_pyobject(const Values& values) {
   return raw;
 }
 
+/**
+ * Convert a Python list or tuple to an owning std::vector<T>; output is always
+ * a new-reference Python list. Elements use T's conversion contracts.
+ * HeaderOnlyArrayRef<T> supports only C++ -> Python conversion.
+ *
+ * Minimum compatible version: PyTorch 2.16, even when T's leaf conversion
+ * supports an older runtime.
+ * Build time minimum version: PyTorch 2.16.
+ */
 template <typename T>
 struct PyObjectConverter<std::vector<T>> {
   static std::vector<T> from(void* py_obj) {

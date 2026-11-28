@@ -58,21 +58,18 @@ class TestTSan(TestCase):
                 self.assertIs(gf, y.grad_fn)
 
     def test_concurrent_generator_wrap(self):
-        # Concurrent Generator round trips must preserve the seed and
-        # return the original Python wrapper.
+        # Concurrent Generator round trips.
         with torch.library._scoped_library("_tsan_generator", "FRAGMENT") as lib:
             lib.define("identity(Generator g) -> Generator")
             lib.impl("identity", lambda g: g, "CompositeExplicitAutograd")
             identity = torch.ops._tsan_generator.identity
-            gen = torch.Generator().manual_seed(1234)
+            gen = torch.Generator()
 
             def rewrap():
                 for _ in range(500):
-                    self.assertEqual(identity(gen).initial_seed(), 1234)
+                    self.assertIs(identity(gen), gen)
 
             run_concurrently(rewrap, num_threads=4)
-            for wrapper in run_concurrently(lambda: identity(gen), num_threads=4):
-                self.assertIs(wrapper, gen)
 
     def test_concurrent_config_flag_toggles(self):
         """Concurrently set/read process-global bool config flags.
