@@ -4083,14 +4083,11 @@ class CommonTemplate:
             return torch.relu(a)
 
         x = torch.tensor([False, True], device=self.device)
-        with self.assertRaisesRegex(
-            NotImplementedError, "Boolean inputs not supported for relu"
-        ):
+        msg = "Boolean inputs not supported for relu"
+        with self.assertRaisesRegex(NotImplementedError, msg):
             torch.relu(x)
-        with self.assertRaisesRegex(
-            NotImplementedError, "Boolean inputs not supported for relu"
-        ):
-            torch.compile(fn, backend="inductor")(x)
+        with self.assertRaisesRegex(NotImplementedError, msg):
+            torch.compile(fn, backend="inductor", fullgraph=True)(x)
 
     def test_exp(self):
         def fn(a, b):
