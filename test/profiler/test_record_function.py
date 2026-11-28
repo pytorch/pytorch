@@ -80,6 +80,19 @@ class TestRecordFunction(TestCase):
         self.assertTrue(found_test_3)
         self.assertTrue(found_test_4)
 
+    def test_scripted_record_function(self):
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            with record_function("scripted_scope"):
+                return x + 1
+
+        scripted = torch.jit._script.script(add_one)
+        x = torch.ones(1)
+        with _profile(use_kineto=kineto_available()) as prof:
+            result = scripted(x)
+
+        self.assertEqual(result, x + 1)
+        self.assertIn("scripted_scope", [event.name for event in prof.function_events])
+
     def test_datapipe_with_record_function(self):
         with _profile(
             with_stack=True, use_kineto=kineto_available(), record_shapes=True
