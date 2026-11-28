@@ -129,6 +129,13 @@ def aten_scaled_dot_product_attention_23(
     if not (len(query.shape) == 4 and len(key.shape) == 4 and len(value.shape) == 4):
         raise AssertionError("only 4D query, key, and value are supported")
 
+    if (
+        enable_gqa
+        and isinstance(query.shape[1], int)
+        and query.shape[1] == key.shape[1] == value.shape[1]
+    ):
+        enable_gqa = False
+
     # Attention onnx op can only handle non-training scenarios where dropout is disabled.
     if dropout_p == 0:
         if enable_gqa:
