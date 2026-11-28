@@ -216,15 +216,95 @@ def _callable(compiled: Any) -> Callable:
     return compiled
 
 
+_WRITES_INPUTS = "triton.cudagraph_support_input_mutation"
+
+
 class Inductor:
     """Compiles the graph with Inductor and returns a graph that calls the
     result. Before ``Autograd`` (or without it), Inductor differentiates the
     block itself (AOT Autograd); after ``Partition``, it compiles the forward
     and backward graphs it's given. ``config`` patches
-    ``torch._inductor.config`` while it compiles."""
+    ``torch._inductor.config`` while it compiles.
+
+    With CUDA graphs, a graph that writes to one of its inputs in place
+    runs without them, unless the input is a weight (a static input:
+    ``static_parameters``), which a CUDA graph writes where it is. A CUDA
+    graph runs on its own copy of any other input, and Inductor hands a
+    call whose input is not 16-byte aligned a copy as well, when the input
+    it compiled for was: what the graph writes stays in the copy. Without
+    CUDA graphs Inductor copies such a write back. So the pass compiles
+    with ``triton.cudagraph_support_input_mutation`` off whenever Inductor
+    compiles with CUDA graphs (cuda_graphs: ``triton.cudagraphs`` in
+    ``config``, or Inductor's own switch where ``config`` does not have the
+    key), also where ``config`` asks for it: ``repr`` (and ``vm.explain``,
+    which names a pass by it) then shows the config that runs, and says so.
+
+    What Inductor returns is taken for the block's values, not for where
+    they are (a CUDA graph's results lie in memory its next replay writes
+    again; ``x * 1`` comes back as ``x``): a region hands out each result
+    that the program has in memory of its own as a copy, made on every
+    call. The copy is paid per region that runs. Measured on one machine,
+    on a GPU with CUDA graphs (``vm.FAST``), in three sittings: a function
+    that is one region (four ``Linear`` layers on a batch of 64) took 4%
+    to 8% longer per call for it (164 to 171 microseconds, 162 to 173,
+    160 to 174), and a function of thirty small regions more than twice
+    as long (1.5 to 3.2, 3.3 and 3.5 milliseconds: 57 to 66 microseconds
+    per region).
+
+    The copy is in pinned memory where the program's result is, has the
+    version counter the program's writes in place leave, and the sizes,
+    strides, offset, dtype, device and history of what Inductor returned.
+    What a block that Inductor compiled does not keep of eager's, with or
+    without CUDA graphs:
+
+    - The view relation of a result to a tensor the block made: ``z[:2]``
+      is handed out as no view (``_is_view()`` is False and there is no
+      ``_base`` the program could reach). Results that are views of each
+      other keep their relation: such a block is not compiled, and runs as
+      traced. So does a block with a result that has the conjugate or the
+      negative bit (``torch.conj(y)``): a CUDA graph hands such a result
+      back without the bit, as other values.
+    - Autograd's "modified by an inplace operation" error for a write in
+      place to a result before its backward, which eager raises where the
+      operator that made the result saved it for its backward (``exp``,
+      ``tanh``): the backward reads what Inductor saved, not the copy, and
+      the gradient is that of the program as written. The ``grad_fn`` of a
+      result is the copy's.
+    - The numbers drawn from the default generator (``torch.rand``,
+      ``torch.randn_like``, ``dropout`` in training): they are Inductor's,
+      not the ones eager draws after the same ``torch.manual_seed``.
+    - The version counter of an input the block writes in place: it counts
+      Inductor's writes (one where the program wrote three times).
+    - A legacy default tensor type other than the CPU's float
+      (``torch.set_default_tensor_type``) is no part of the state a
+      compiled block is kept for: one compiled under another type is run
+      under this one, and ``torch.ones(8)`` is made where it was then."""
 
     def __init__(self, config: dict[str, Any] | None = None, **options: Any) -> None:
         self.config = {**(config or {}), **options}
+        # Whether this pass has compiled a graph with CUDA graphs: each call
+        # of the VM's function is then a step of theirs (step_begin).
+        self.compiled_with_cuda_graphs = False
+
+    def cuda_graphs(self) -> bool:
+        """Whether Inductor compiles with CUDA graphs under this pass, as
+        things are now: what ``config`` has for ``triton.cudagraphs``, else
+        Inductor's own config (``TORCHINDUCTOR_CUDAGRAPHS=1`` in the
+        environment, ``torch._inductor.config.triton.cudagraphs = True``),
+        which a patch without the key leaves as it is."""
+        if "triton.cudagraphs" in self.config:
+            return bool(self.config["triton.cudagraphs"])
+        from torch._inductor import config
+
+        return bool(config.triton.cudagraphs)
+
+    def patches(self) -> dict[str, Any]:
+        """What Inductor's config is patched with while this pass compiles."""
+        if not self.cuda_graphs():
+            return dict(self.config)
+        # Inductor's own switch: with it off, a graph that writes to an
+        # input that is not static is compiled without CUDA graphs.
+        return {**self.config, _WRITES_INPUTS: False}
 
     def __call__(
         self, gm: torch.fx.GraphModule, input_types: list[Any]
@@ -238,13 +318,17 @@ class Inductor:
             raise TypeError(
                 "Inductor can't compile a joint graph: put it after vm.passes.Partition()"
             )
+        patches = self.patches()
+        if self.cuda_graphs():
+            self.compiled_with_cuda_graphs = True
         if stage == "forward" and any(isinstance(x, float) for x in inputs):
-            return _compile_without_floats(gm, inputs, self.config)
+            return _compile_without_floats(gm, inputs, patches)
         if stage == "forward":
-            patches = dict(self.config) or None
-            compiled = compile_fx(below_autocast(gm), inputs, config_patches=patches)
+            compiled = compile_fx(
+                below_autocast(gm), inputs, config_patches=patches or None
+            )
             return lower_to(gm, _callable(compiled))
-        with config.patch(self.config):
+        with config.patch(patches):
             boxed = compile_fx_inner(
                 gm,
                 inputs,
@@ -260,11 +344,17 @@ class Inductor:
     def step_begin(self) -> None:
         # CUDA graph trees start a new step on each Dynamo frame; regions
         # aren't Dynamo frames, so each call of the VM's function is one.
-        if self.config.get("triton.cudagraphs"):
+        if self.compiled_with_cuda_graphs:
             torch.compiler.cudagraph_mark_step_begin()
 
     def __repr__(self) -> str:
-        return f"Inductor({self.config!r})" if self.config else "Inductor()"
+        if not self.config:
+            return "Inductor()"
+        runs = self.patches()
+        if self.config.get(_WRITES_INPUTS) and not runs[_WRITES_INPUTS]:
+            # What compiles is not what was asked for.
+            return f"Inductor({runs!r}: {_WRITES_INPUTS} was asked for and is off, since with CUDA graphs a graph that writes to an input runs without them)"
+        return f"Inductor({self.config!r})"
 
 
 def _compile_without_floats(

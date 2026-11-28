@@ -50,11 +50,13 @@ import torch.nn.functional as F
 import torch.utils._pytree as pytree
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.overrides import TorchFunctionMode
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_utils import (
     _restore_fp32_precision,
     _snapshot_fp32_precision,
-    decorateIf,
     DeterministicGuard,
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -6558,16 +6560,6 @@ class TestVmMemoryRelation(TestCase):
     def test_two_inputs_that_slide_through_one_buffer(self, device, pair, passes):
         self.one_region_ran(self.slides(device, pair, passes))
 
-    # With CUDA graphs on, what Inductor makes for an input that was 16-byte
-    # aligned runs a call whose input is not on an aligned copy of it, and
-    # what the graph writes to the input stays in the copy: the buffer keeps
-    # its old elements (the result is right; without CUDA graphs both are).
-    @decorateIf(
-        unittest.expectedFailure,
-        lambda params: torch.device(params["device"]).type == "cuda"
-        and params["written"] == "first"
-        and not MEMORY_SLIDES[params["pair"]][1],
-    )
     @parametrize("written", ("first", "neither", "views_inside"))
     @parametrize("pair", ("overlapping", "adjacent", "apart"))
     @checks_isolated
@@ -14452,10 +14444,7 @@ AMBIENT_ENTRY = {
 }
 # (item of the word, entry) -> a defect of the engine that the pair meets,
 # which is not the entry's: the test holds that it is still there.
-AMBIENT_ENTRY_KNOWN = {
-    ("default_dtype", "under_the_fast_list"): "a region that vm.FAST lowers "
-    "while the default dtype is float64 hands out float32 on its first run",
-}
+AMBIENT_ENTRY_KNOWN: dict[tuple[str, str], str] = {}
 
 
 def ambient_read_back():
@@ -32810,6 +32799,3116 @@ class TestVmProgramSchedules(TestCase):
         self.assertEqual(
             (stats["code objects"], stats["clones"]), (2, 1), msg=str(stats)
         )
+
+
+# The lists a region's results are walked over: the graph as traced, what
+# Inductor makes of it, and the same run inside CUDA graphs (the shipped
+# fast list). With the Effects pass in front for a region that stores.
+RESULTS_LOWERINGS = {
+    "default": (),
+    "inductor": (vm.passes.static_parameters, vm.passes.Inductor()),
+    "fast": vm.FAST[len(vm.DEFAULT_PASSES) :],
+}
+# A lowering's result is eager's to rounding.
+RESULTS_CLOSE = {"atol": 1e-05, "rtol": 1e-04}
+RESULTS_NOTE = "no block pass ran: a result shares memory"
+# What a program keeps of a result, and how it reads it later.
+RESULTS_HELD = {
+    "tensor": (lambda t: t, lambda h: h),
+    "view": (lambda t: t[1], lambda h: h),
+    "data": (lambda t: t.data, lambda h: h),
+    "detach": (lambda t: t.detach(), lambda h: h),
+    "storage": (
+        lambda t: (t.untyped_storage(), t.dtype, t.shape),
+        lambda h: torch.empty(0, dtype=h[1], device=h[0].device).set_(h[0], 0, h[2]),
+    ),
+    "dlpack_capsule": (torch.utils.dlpack.to_dlpack, torch.utils.dlpack.from_dlpack),
+    "dlpack_method": (lambda t: t.__dlpack__(), torch.utils.dlpack.from_dlpack),
+    "dlpack_consumer": (torch.from_dlpack, lambda h: h),
+}
+
+
+def results_passes(lowering, effects=False):
+    front = (*vm.DEFAULT_PASSES, vm.passes.Effects()) if effects else vm.DEFAULT_PASSES
+    return vm.configure(
+        (*front, *RESULTS_LOWERINGS[lowering]),
+        regions={"at": 3, "observe": 1},
+        pure_calls=1,
+    )
+
+
+def results_input(seed, device, shape=(4, 8)):
+    torch.manual_seed(seed)
+    return torch.randn(*shape, device=device)
+
+
+def results_new(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()
+
+
+def results_argument_in_a_list(xs):
+    y = xs[0].sin() * 2 + 1
+    return xs[0], (y @ y.t()).cos().tanh().exp()
+
+
+def results_view_of_argument(x):
+    y = x.sin() * 2 + 1
+    return x[1:], (y @ y.t()).cos().tanh().exp()
+
+
+def results_tensor_and_view(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    return z, z[1]
+
+
+def results_three_views(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    return z.t(), z[1:], z.view(-1)[2:6]
+
+
+def results_times_one(x):
+    y = x.sin() * 2 + 1
+    return x * 1, (y @ y.t()).cos().tanh().exp()
+
+
+def results_same_twice(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh(), (y @ y.t()).cos().tanh()
+
+
+def results_of_no_input(x):
+    c = torch.ones(8, device=x.device) * 2 + 1
+    y = x.sin() * 2 + c
+    return c, (y @ y.t()).cos().tanh().exp()
+
+
+def results_part_of_a_storage(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    return z[1:, ::2]
+
+
+def results_local_and_operand(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    # The region ends in front of the call: its results are the local and
+    # the call's operand, one tensor.
+    return z.tolist(), z, z
+
+
+def results_two_regions(x):
+    y = x.sin() * 2 + 1
+    a = (y @ y.t()).cos().tanh().exp()
+    # No operator: the function's two halves are a region each.
+    print(end="")
+    b = (a * 3 - x.sum()).sigmoid().cos().tanh().exp()
+    return a, b
+
+
+class ResultsStored(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("state", torch.ones(4, 8))
+        self.last = None
+
+    def forward(self, x):
+        y = x.sin() * 2 + self.state
+        z = (y @ y.t()).cos().tanh().exp()
+        self.last = z
+        return self.state[1:], z.sum()
+
+
+RESULTS_NEW_IN_THE_PROGRAM = {
+    "times_one": results_times_one,
+    "same_twice": results_same_twice,
+    "of_no_input": results_of_no_input,
+}
+RESULTS_SHARED = {
+    "tensor_and_view": results_tensor_and_view,
+    "three_views": results_three_views,
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmLoweredResults(TestCase):
+    """What a region hands out is where the program's own operators put it,
+    on every pass list: a result that is an argument is that object, one in
+    an argument's storage shares it, and every other result is memory of
+    its own that nothing writes again, however the program keeps it (the
+    tensor, a view, its storage, a DLPack capsule) and however often the
+    function is called meanwhile. A region that runs what block passes made
+    of its graph copies such results out of what they returned; one whose
+    results share memory with each other runs its graph as traced."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def region_ran(self, compiled, calls):
+        """Warms ``compiled`` up, then says how often its regions run in
+        ``calls()``."""
+        for call in range(6):
+            compiled(results_input(call, self.device_type))
+        before = self.runs(compiled)
+        out = calls()
+        return out, self.runs(compiled) - before
+
+    def storage(self, t):
+        return t.untyped_storage()._cdata
+
+    def geometry(self, t):
+        return tuple(t.shape), t.stride(), t.storage_offset(), t._is_view()
+
+    @parametrize("held", list(RESULTS_HELD))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_kept_while_the_function_is_called_again(
+        self, device, lowering, held
+    ):
+        hold, read = RESULTS_HELD[held]
+        compiled = vm(results_new, passes=results_passes(lowering))
+        xs = [results_input(100 + k, device) for k in range(11)]
+
+        def calls():
+            # The results of six calls, each kept while the others and five
+            # more run.
+            kept = [hold(compiled(x)) for x in xs[:6]]
+            for x in xs[6:]:
+                compiled(x)
+            return kept
+
+        kept, ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 11)
+        for k, h in enumerate(kept):
+            want = read(hold(results_new(xs[k])))
+            self.assertEqual(read(h), want, msg=f"call {k}", **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_kept_while_another_shape_runs(self, device, lowering):
+        compiled = vm(results_new, passes=results_passes(lowering))
+        for call in range(6):
+            compiled(results_input(300 + call, device, (6, 8)))
+        x, wide = results_input(100, device), results_input(101, device, (6, 8))
+
+        def calls():
+            a = compiled(x)
+            b = compiled(wide)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+                compiled(results_input(210 + k, device, (6, 8)))
+            return a, b
+
+        (a, b), ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 6)
+        self.assertEqual(a, results_new(x), **RESULTS_CLOSE)
+        self.assertEqual(b, results_new(wide), **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_that_is_an_argument(self, device, lowering):
+        fn = results_argument_in_a_list
+        compiled = vm(fn, passes=results_passes(lowering))
+        for call in range(6):
+            compiled([results_input(call, device)])
+        x = results_input(100, device)
+        before = self.runs(compiled)
+        same, new = compiled([x])
+        for k in range(2):
+            compiled([results_input(200 + k, device)])
+        self.assertEqual(self.runs(compiled) - before, 3)
+        self.assertIs(same, x)
+        self.assertEqual(x, results_input(100, device))
+        self.assertEqual(new, fn([x])[1], **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_in_the_storage_of_an_argument(self, device, lowering):
+        fn = results_view_of_argument
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out
+
+        (view, new), ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 3)
+        want = fn(results_input(100, device))
+        self.assertEqual(self.storage(view), self.storage(x))
+        self.assertIs(view._base, x)
+        self.assertEqual(self.geometry(view), self.geometry(want[0]))
+        self.assertEqual(new, want[1], **RESULTS_CLOSE)
+        # The program's write through the view is a write to the argument.
+        view.zero_()
+        self.assertEqual(x[1:], torch.zeros(3, 8, device=device))
+        self.assertEqual(x[0], results_input(100, device)[0])
+
+    @parametrize("effects", (False, True))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_results_of_a_region_that_reads_state_and_stores(
+        self, device, lowering, effects
+    ):
+        # A view of a buffer of the module, and a tensor the region stores
+        # into the module (a region's own write with the Effects pass).
+        modules = [ResultsStored().to(device) for _ in range(2)]
+        compiled = vm(modules[0], passes=results_passes(lowering, effects))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            stored = modules[0].last
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out, stored
+
+        ((view, total), stored), ran = self.region_ran(compiled, calls)
+        if effects:
+            self.assertEqual(ran, 3)
+        want_view, want_total = modules[1](x)
+        self.assertEqual(self.storage(view), self.storage(modules[0].state))
+        self.assertEqual(self.geometry(view), self.geometry(want_view))
+        self.assertEqual(total, want_total, **RESULTS_CLOSE)
+        self.assertEqual(stored, modules[1].last, **RESULTS_CLOSE)
+        self.assertIsNot(stored, modules[0].last)
+        view.zero_()
+        self.assertEqual(modules[0].state[1:], torch.zeros(3, 8, device=device))
+
+    @parametrize("body", list(RESULTS_SHARED))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_results_that_share_memory_with_each_other(self, device, lowering, body):
+        fn = RESULTS_SHARED[body]
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out
+
+        got, ran = self.region_ran(compiled, calls)
+        want = fn(x)
+        # A region all the same: its graph as traced under every list.
+        self.assertEqual(ran, 3)
+        self.assertEqual(RESULTS_NOTE in vm.explain(compiled), lowering != "default")
+        self.assertEqual(len({self.storage(t) for t in got}), 1)
+        self.assertEqual(
+            [self.geometry(t) for t in got], [self.geometry(t) for t in want]
+        )
+        self.assertEqual(
+            [t._base is got[0] for t in got], [t._base is want[0] for t in want]
+        )
+        self.assertEqual(got, want)
+        # A write through the last is seen through the others, as in eager.
+        got[-1].zero_()
+        want[-1].zero_()
+        self.assertEqual(got, want)
+
+    @parametrize("body", list(RESULTS_NEW_IN_THE_PROGRAM))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_the_program_made_is_memory_of_its_own(
+        self, device, lowering, body
+    ):
+        # What a lowering may hand back in the place of a new tensor: the
+        # input itself for `x * 1`, one tensor for two equal computations,
+        # one tensor on every call for what depends on no input.
+        fn = RESULTS_NEW_IN_THE_PROGRAM[body]
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            return compiled(x), compiled(x)
+
+        (first, second), ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 2)
+        storages = [self.storage(t) for t in (x, *first, *second)]
+        self.assertEqual(len(set(storages)), 5)
+        # A write to one result changes neither the input, nor the other
+        # result, nor what the next call hands out.
+        first[0].add_(5)
+        self.assertEqual(x, results_input(100, device))
+        self.assertEqual(first[1], fn(x)[1], **RESULTS_CLOSE)
+        self.assertEqual(second, fn(x), **RESULTS_CLOSE)
+        self.assertEqual(compiled(x), fn(x), **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_that_is_one_tensor_twice(self, device, lowering):
+        fn = results_local_and_operand
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out
+
+        (values, first, second), ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 3)
+        # One object, as in eager, and no reason to keep the graph from the
+        # block passes.
+        self.assertIs(first, second)
+        self.assertNotIn(RESULTS_NOTE, vm.explain(compiled))
+        want = fn(x)
+        self.assertEqual(first, want[1], **RESULTS_CLOSE)
+        self.assertEqual(torch.tensor(values), torch.tensor(want[0]), **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_that_is_a_part_of_its_storage(self, device, lowering):
+        fn = results_part_of_a_storage
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out
+
+        got, ran = self.region_ran(compiled, calls)
+        want = fn(x)
+        self.assertEqual(ran, 3)
+        self.assertEqual(self.geometry(got)[:3], self.geometry(want)[:3])
+        self.assertEqual(got.is_contiguous(), want.is_contiguous())
+        self.assertEqual(got, want, **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_results_of_two_regions_of_one_function(self, device, lowering):
+        fn = results_two_regions
+        compiled = vm(fn, passes=results_passes(lowering))
+        x = results_input(100, device)
+
+        def calls():
+            out = compiled(x)
+            for k in range(2):
+                compiled(results_input(200 + k, device))
+            return out
+
+        got, ran = self.region_ran(compiled, calls)
+        self.assertEqual(ran, 6)
+        self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_with_a_history(self, device, lowering):
+        # Each call's backward before the next call: the gradient is
+        # eager's, and so is the result kept past the later calls.
+        compiled = vm(results_new, passes=results_passes(lowering))
+        kept = []
+        for call in range(10):
+            pair = [results_input(call, device).requires_grad_() for _ in range(2)]
+            got, want = compiled(pair[0]), results_new(pair[1])
+            got.sum().backward()
+            want.sum().backward()
+            self.assertEqual(pair[0].grad, pair[1].grad, **RESULTS_CLOSE)
+            kept.append((got, want))
+        self.assertGreater(self.runs(compiled), 0)
+        for got, want in kept:
+            self.assertEqual(got, want, **RESULTS_CLOSE)
+            self.assertEqual(got.requires_grad, want.requires_grad)
+
+    def test_where_the_results_of_a_traced_call_are(self, device):
+        from torch._rust_inductor import results
+
+        a, b = torch.randn(4, 8, device=device), torch.randn(16, device=device)
+        arguments = [a, 2.5, b[2:10], b[4:12]]
+        new = torch.randn(4, device=device)
+        got = results.places(
+            [a, a[1:], a.t()[2], b[12:], b.view(4, 4), new, 2.5, new.sum().item()],
+            arguments,
+        )
+        own = None
+        self.assertEqual(
+            got,
+            [("is", 0), ("in", 0), ("in", 0), ("in", 2), ("in", 2), own, own, own],
+        )
+        # The argument itself, not one equal to it; the first of two that
+        # are one tensor.
+        self.assertEqual(results.places([b[2:10]], arguments), [("in", 2)])
+        self.assertEqual(results.places([a], [a, a]), [("is", 0)])
+        self.assertEqual(results.places([], arguments), [])
+        # One tensor twice among the results is the one result again.
+        view = a[1:]
+        self.assertEqual(
+            results.places([new, a, view, new, 2.5, view, a, new], arguments),
+            [
+                own,
+                ("is", 0),
+                ("in", 0),
+                ("again", 0),
+                own,
+                ("again", 2),
+                ("is", 0),
+                ("again", 0),
+            ],
+        )
+        # Memory of their own means alone in it.
+        other = torch.randn(4, 4, device=device)
+        for shared in (
+            [new, new[1:]],
+            [new[:2], new[2:]],
+            [other.t(), other.view(-1)],
+            [new.detach(), new],
+            [new, torch.utils.dlpack.from_dlpack(torch.utils.dlpack.to_dlpack(new))],
+            [torch.utils.dlpack.from_dlpack(torch.utils.dlpack.to_dlpack(a))[1:]],
+        ):
+            with self.assertRaises(results.Shared):
+                results.places(shared, arguments)
+        # Two that are new and apart; an empty one is in nobody's way.
+        apart = [
+            new,
+            other,
+            torch.empty(0, device=device),
+            torch.empty(0, device=device),
+        ]
+        self.assertEqual(results.places(apart, arguments), [own] * 4)
+
+    def test_what_a_region_hands_out_of_what_was_made_of_its_graph(self, device):
+        from torch._rust_inductor import results
+
+        a, b = torch.randn(4, 8, device=device), torch.randn(16, device=device)
+        arguments = [a, 2.5, b[2:10]]
+        base = torch.randn(4, 6, device=device)
+        with_history = (torch.randn(4, 6, device=device, requires_grad=True) * 2)[1:]
+        leaf = torch.randn(3, device=device, requires_grad=True)
+        made = {
+            "whole": base,
+            "transposed": base.t(),
+            "offset": base[1:],
+            "strided": base[1:, ::2],
+            "expanded": base[0].expand(3, 6),
+            "scalar": base.sum(),
+            "no_elements": base[:0],
+            "integers": torch.arange(6, device=device).view(2, 3)[1],
+            "booleans": base > 0,
+            "conjugate": torch.randn(3, dtype=torch.complex64, device=device).conj(),
+            "negative": torch.randn(3, dtype=torch.complex64, device=device)
+            .conj()
+            .imag,
+            "with_history": with_history,
+            "leaf": leaf,
+        }
+        where = [("is", 0), ("in", 2), *[None] * len(made), None, None, ("again", 2)]
+        handed = [a.clone(), b[4:8], *made.values(), 2.5, None, base.clone()]
+        out = results.hand_out(handed, arguments, where)
+        self.assertIs(out[0], a)
+        self.assertIs(out[1], handed[1])
+        self.assertEqual(out[-3:-1], [2.5, None])
+        # The object handed out for the earlier result, not what was
+        # returned in its place.
+        self.assertIs(out[-1], out[2])
+        taken = {t.untyped_storage()._cdata for t in (a, b, *made.values())}
+        for (name, t), new in zip(made.items(), out[2:-3]):
+            with self.subTest(result=name):
+                self.assertIsNot(new, t)
+                self.assertNotIn(new.untyped_storage()._cdata, taken)
+                taken.add(new.untyped_storage()._cdata)
+                self.assertEqual(new, t)
+                if t.is_conj() or t.is_neg():
+                    # The values the bit stands for, in memory: the
+                    # program's result has no bit (a traced call with one
+                    # runs as traced), whatever was returned for it.
+                    self.assertEqual((new.is_conj(), new.is_neg()), (False, False))
+                    self.assertEqual(
+                        (new.dtype, new.device, new.shape, new.requires_grad),
+                        (t.dtype, t.device, t.shape, t.requires_grad),
+                    )
+                    continue
+                self.assertEqual(
+                    (
+                        new.dtype,
+                        new.device,
+                        new.shape,
+                        new.stride(),
+                        new.storage_offset(),
+                    ),
+                    (t.dtype, t.device, t.shape, t.stride(), t.storage_offset()),
+                )
+                self.assertEqual(
+                    (new.requires_grad, new.is_leaf, new.is_conj(), new.is_neg()),
+                    (t.requires_grad, t.is_leaf, t.is_conj(), t.is_neg()),
+                )
+        # The copy is of the values at the call: what is returned may be
+        # written again.
+        before = base.clone()
+        base.zero_()
+        self.assertEqual(out[2], before)
+        # A history goes on through the copy.
+        (grad,) = torch.autograd.grad(out[13].sum(), with_history)
+        self.assertEqual(grad, torch.ones(3, 6, device=device))
+        # A result the program has in an argument's storage, returned in
+        # other memory: the sharing is not there to hand out.
+        for elsewhere in (b[2:10].clone(), a[1], 2.5):
+            with self.assertRaisesRegex(RuntimeError, "returned other memory"):
+                results.hand_out([elsewhere], arguments, [("in", 2)])
+
+
+instantiate_device_type_tests(TestVmLoweredResults, globals())
+
+
+def writes_one(a):
+    a.add_(1.0)
+    return (a * 2.0).tanh() + a.cos()
+
+
+def writes_first(a, b):
+    a.add_(1.0)
+    c = b * 2.0
+    a.mul_(c.sum().tanh())
+    return (a - b).tanh() + c
+
+
+def writes_second(a, b):
+    c = a * 2.0
+    b.add_(1.0)
+    b.mul_(c.sum().tanh())
+    return (a - b).tanh() + c
+
+
+def writes_both(a, b):
+    a.add_(1.0)
+    b.sub_(a)
+    return (a * b).tanh() + a.cos()
+
+
+class WritesWeight(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("stat", torch.zeros(8))
+
+    def forward(self, x):
+        self.stat.mul_(0.5).add_(x.mean(0))
+        return (x * 2.0).tanh() + self.stat.cos()
+
+
+# A body that writes to an input in place, and the inputs it is given of two
+# buffers, the first starting `at` elements (of four bytes) into its buffer.
+WRITES_INPUTS = {
+    "one": (writes_one, lambda buf, other, at: (buf[at : at + 8],)),
+    "first_adjacent": (
+        writes_first,
+        lambda buf, other, at: (buf[at : at + 8], buf[at + 8 : at + 16]),
+    ),
+    "first_apart": (
+        writes_first,
+        lambda buf, other, at: (buf[at : at + 8], buf[at + 12 : at + 20]),
+    ),
+    "second_apart": (
+        writes_second,
+        lambda buf, other, at: (buf[at : at + 8], buf[at + 12 : at + 20]),
+    ),
+    "both_adjacent": (
+        writes_both,
+        lambda buf, other, at: (buf[at : at + 8], buf[at + 8 : at + 16]),
+    ),
+    "two_storages": (
+        writes_first,
+        lambda buf, other, at: (buf[at : at + 8], other[at + 3 : at + 11]),
+    ),
+}
+
+
+def writes_under(**variables):
+    """``checks_isolated``, with these variables in the environment of the
+    child process (what a module reads of it when it is imported)."""
+
+    def decorate(test):
+        isolated = checks_isolated(test)
+
+        @functools.wraps(test)
+        def wrapper(self, *args, **kwargs):
+            with unittest.mock.patch.dict(os.environ, variables):
+                return isolated(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmLoweredWrites(TestCase):
+    """What a region writes to an input in place is in the input after the
+    call, as eager leaves it, on every pass list and wherever the input's
+    memory starts: a region traced with the input 16-byte aligned, or 4, 8
+    or 12 bytes off, runs calls with the input at every alignment. (What
+    Inductor compiles for an aligned input runs a call whose input is not
+    on an aligned copy of it; inside CUDA graphs the write stayed in the
+    copy.) A weight written in place is written where it is."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    @parametrize("traced", (0, 1, 2, 3))
+    @parametrize("inputs", list(WRITES_INPUTS))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_an_input_written_in_place_wherever_it_starts(
+        self, device, lowering, inputs, traced
+    ):
+        fn, take = WRITES_INPUTS[inputs]
+        compiled = vm(fn, passes=results_passes(lowering))
+        # The region forms with the input `traced` elements in, then the
+        # input starts at each of eight places, twice.
+        for call, at in enumerate([traced] * 6 + list(range(8)) * 2):
+            outcomes = []
+            for run in (fn, compiled):
+                torch.manual_seed(call)
+                buf, other = (torch.randn(80, device=device) for _ in range(2))
+                outcomes.append([run(*take(buf, other, at)), buf, other])
+            want, got = outcomes
+            where = f"call {call}, {4 * at} bytes in"
+            self.assertEqual(got, want, msg=where, **RESULTS_CLOSE)
+        # One region for all the places: it ran on every call once it was
+        # there.
+        self.assertEqual(self.runs(compiled), 18)
+
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_weight_written_in_place(self, device, lowering):
+        nets = [WritesWeight().to(device) for _ in range(2)]
+        compiled = vm(nets[1], passes=results_passes(lowering))
+        for call in range(12):
+            x = results_input(call, device)
+            self.assertEqual(
+                compiled(x), nets[0](x), msg=f"call {call}", **RESULTS_CLOSE
+            )
+            self.assertEqual(
+                nets[1].stat, nets[0].stat, msg=f"call {call}", **RESULTS_CLOSE
+            )
+        self.assertEqual(self.runs(compiled), 8)
+
+    def test_cuda_graphs_are_asked_without_writes_to_inputs(self, device):
+        # The switch of Inductor's that compiles a graph which writes to an
+        # input that is no weight without CUDA graphs: set whenever the
+        # pass asks for CUDA graphs, whatever its own config says.
+        key = "triton.cudagraph_support_input_mutation"
+        graphs = vm.passes.Inductor({"triton.cudagraphs": True})
+        self.assertEqual(graphs.patches(), {"triton.cudagraphs": True, key: False})
+        asked = vm.passes.Inductor({"triton.cudagraphs": True, key: True})
+        self.assertEqual(asked.patches(), {"triton.cudagraphs": True, key: False})
+        fast = [p for p in vm.FAST if isinstance(p, vm.passes.Inductor)]
+        self.assertEqual([p.patches()[key] for p in fast], [False])
+        self.assertEqual(vm.passes.Inductor().patches(), {})
+        off = vm.passes.Inductor({"triton.cudagraphs": False, "dce": True})
+        self.assertEqual(off.patches(), {"triton.cudagraphs": False, "dce": True})
+        self.assertEqual(repr(graphs), "Inductor({'triton.cudagraphs': True})")
+        # Where the config asks for what is forced off, the pass says what
+        # runs, and why.
+        self.assertEqual(
+            repr(asked),
+            f"Inductor({asked.patches()!r}: {key} was asked for and is off, since with CUDA graphs a graph that writes to an input runs without them)",
+        )
+        self.assertEqual(
+            repr(off), "Inductor({'triton.cudagraphs': False, 'dce': True})"
+        )
+        self.assertEqual(repr(vm.passes.Inductor()), "Inductor()")
+        # CUDA graphs asked for in Inductor's own config are seen where the
+        # pass's config does not say, at the moment the pass is asked.
+        from torch._inductor import config
+
+        plain = vm.passes.Inductor()
+        self.assertEqual((plain.cuda_graphs(), graphs.cuda_graphs()), (False, True))
+        with config.patch({"triton.cudagraphs": True}):
+            self.assertEqual((plain.cuda_graphs(), off.cuda_graphs()), (True, False))
+            self.assertEqual(plain.patches(), {key: False})
+            self.assertEqual(off.patches(), {"triton.cudagraphs": False, "dce": True})
+            wanted = vm.passes.Inductor({key: True})
+            self.assertEqual(wanted.patches(), {key: False})
+            self.assertIn(f"{key} was asked for and is off", repr(wanted))
+        self.assertEqual(plain.patches(), {})
+        self.assertEqual(wanted.patches(), {key: True})
+
+    def cuda_graphs_outside_the_pass(self, device):
+        # `static_parameters, Inductor()`: nothing in the list asks for
+        # CUDA graphs, and Inductor compiles with them.
+        block = (vm.passes.static_parameters, vm.passes.Inductor())
+        self.assertTrue(block[1].cuda_graphs())
+        replays = []
+        replay = torch.cuda.CUDAGraph.replay
+
+        def counted(graph):
+            replays.append(graph)
+            return replay(graph)
+
+        writes = vm(writes_one, passes=runs_passes(*block))
+        with unittest.mock.patch.object(torch.cuda.CUDAGraph, "replay", counted):
+            # The region forms with the input aligned, then the input
+            # starts at each of eight places, twice.
+            for call, at in enumerate([0] * 6 + list(range(8)) * 2):
+                if call == 6:
+                    before = self.runs(writes)
+                outcomes = []
+                for run in (writes_one, writes):
+                    torch.manual_seed(call)
+                    buf = torch.randn(80, device=device)
+                    outcomes.append([run(buf[at : at + 8]), buf])
+                want, got = outcomes
+                where = f"call {call}, {4 * at} bytes in"
+                self.assertEqual(got, want, msg=where, **RESULTS_CLOSE)
+        # The region ran on every call once it was there, and a graph that
+        # writes to an input ran without a CUDA graph.
+        self.assertEqual(self.runs(writes) - before, 16)
+        self.assertEqual(len(replays), 0)
+        # One that writes to none runs inside them, and what the program
+        # keeps of its results stays as it was.
+        new = vm(results_new, passes=runs_passes(*block))
+        with unittest.mock.patch.object(torch.cuda.CUDAGraph, "replay", counted):
+            xs = [results_input(call, device) for call in range(12)]
+            kept = [new(x) for x in xs]
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, results_new(x), **RESULTS_CLOSE)
+        self.assertEqual(len(replays) > 0, self.device_type == "cuda")
+
+    @writes_under(TORCHINDUCTOR_CUDAGRAPHS="1")
+    def test_cuda_graphs_asked_for_in_the_environment(self, device):
+        self.cuda_graphs_outside_the_pass(device)
+
+    @checks_isolated
+    def test_cuda_graphs_asked_for_in_the_config_of_inductor(self, device):
+        from torch._inductor import config
+
+        self.assertFalse(vm.passes.Inductor().cuda_graphs())
+        with config.patch({"triton.cudagraphs": True}):
+            self.cuda_graphs_outside_the_pass(device)
+
+
+instantiate_device_type_tests(TestVmLoweredWrites, globals())
+
+
+def taken_rewrite(gm, input_types):
+    """A block pass that rewrites with operators: ``-(-cos(t))`` for
+    ``cos(t)``, the same bits."""
+    aten = torch.ops.aten
+    for node in gm.graph.find_nodes(op="call_function", target=aten.cos.default):
+        with gm.graph.inserting_after(node):
+            once = gm.graph.call_function(aten.neg.default, (node,))
+        with gm.graph.inserting_after(once):
+            back = gm.graph.call_function(aten.neg.default, (once,))
+        node.replace_all_uses_with(back, lambda user: user is not once)
+    gm.recompile()
+    return gm
+
+
+def taken_raises(gm, input_types):
+    raise ValueError("a pass that raises")
+
+
+class TakenPool:
+    """A block pass that lowers to a callable which hands back tensors it
+    keeps and writes again on every call, as a CUDA graph does."""
+
+    def __init__(self):
+        self.pool = {}
+
+    def __call__(self, gm, input_types):
+        run, pool = gm.forward, self.pool
+
+        def again(*inputs):
+            made = run(*inputs)
+            return [
+                pool.setdefault((k, t.shape), torch.empty_like(t)).copy_(t.detach())
+                for k, t in enumerate(made)
+            ]
+
+        return vm.lower_to(gm, again)
+
+
+def taken_cos(t):
+    return torch.cos(t)
+
+
+def taken_function(gm, input_types):
+    """A block pass that puts a function of its own in an operator's place."""
+    cos = torch.ops.aten.cos.default
+    for node in gm.graph.find_nodes(op="call_function", target=cos):
+        node.target = taken_cos
+    gm.recompile()
+    return gm
+
+
+def taken_one_more(gm, input_types):
+    run = gm.forward
+    return vm.lower_to(gm, lambda *inputs: [*run(*inputs), inputs[0] * 2])
+
+
+def taken_in_a_list(gm, input_types):
+    run = gm.forward
+    return vm.lower_to(gm, lambda *inputs: [list(run(*inputs))])
+
+
+def taken_reads(gm, input_types):
+    """A block pass that looks at the graph, marks its nodes and returns it
+    as it is."""
+    for node in gm.graph.nodes:
+        node.meta["taken_seen"] = len(node.users)
+    return gm
+
+
+# What stands behind the VM's own passes in a list, by what then runs a
+# region's graph: the program's operators as the traced call ran them (the
+# graph as traced, as a pass that changed nothing returned it, as it is
+# left when every pass was dropped), or a pass's own (whatever else a pass
+# returned: the graph rewritten, with operators too, or a lowering, whether
+# or not anybody knows the pass).
+TAKEN_BY_OPERATORS = {
+    "default": lambda: (),
+    "read": lambda: (taken_reads,),
+    "dropped": lambda: (taken_raises,),
+}
+TAKEN_BY_A_LOWERING = {
+    "rewritten": lambda: (taken_rewrite,),
+    "pool": lambda: (TakenPool(),),
+    "function": lambda: (taken_function,),
+    "autograd": lambda: (vm.passes.Autograd(), vm.passes.Partition()),
+    "inductor": lambda: RESULTS_LOWERINGS["inductor"],
+    "fast": lambda: RESULTS_LOWERINGS["fast"],
+}
+TAKEN_LISTS = {**TAKEN_BY_OPERATORS, **TAKEN_BY_A_LOWERING}
+# One of each kind and the shipped ones, for what does not turn on the kind.
+TAKEN_SOME = ("default", "rewritten", "inductor", "fast")
+TAKEN_INPLACE_ERROR = "modified by an inplace operation"
+
+
+def taken_passes(which):
+    return vm.configure(
+        (*vm.DEFAULT_PASSES, *TAKEN_LISTS[which]()),
+        regions={"at": 3, "observe": 1},
+        pure_calls=1,
+    )
+
+
+def taken_under_no_grad(out):
+    with torch.no_grad():
+        out.mul_(2)
+
+
+TAKEN_WRITES = {
+    "in_place": lambda out: out.mul_(2),
+    "under_no_grad": taken_under_no_grad,
+    "through_a_view": lambda out: out[1].zero_(),
+}
+
+
+def taken_head(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()[:2]
+
+
+def taken_turned(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp().t()
+
+
+# A view of a tensor the region made: rows of it, its transpose, and a part
+# that starts inside its storage and strides through it.
+TAKEN_VIEWS = {
+    "head": taken_head,
+    "turned": taken_turned,
+    "part": results_part_of_a_storage,
+}
+
+
+def taken_pinned(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp().pin_memory()
+
+
+def taken_containers(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    return {"new": [z, (x, z.sum())], "view": x[1:]}
+
+
+def taken_writes_argument(x):
+    y = x.sin() * 2 + 1
+    x.add_(1.0)
+    return x, (y @ y.t()).cos().tanh().exp()
+
+
+def taken_two_arguments(a, b):
+    y = a.sin() * 2 + 1
+    return b[1:], (y @ y.t()).cos().tanh().exp()
+
+
+class TakenWeights(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(4, 8))
+
+    def forward(self, x):
+        y = x.sin() * 2 + self.weight
+        return self.weight, self.weight[1:], (y @ y.t()).cos().tanh().exp()
+
+
+class TakenNet(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(4, 8))
+
+    def forward(self, x):
+        y = x.sin() * 2 + self.weight
+        return (y @ y.t()).cos().tanh().exp()
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmTakenOver(TestCase):
+    """A region copies its results out of what a pass made of its graph:
+    of whatever runs when a pass returned anything but the graph it was
+    given. Where the program's operators run as the traced call ran them
+    (no block pass, passes that left the graph as it was, or every pass
+    dropped) the region hands out what they made, which is eager's in
+    every respect. Under a pass's own graph two things of eager's are not
+    kept, and pinned here as they are: a write in place to a result raises
+    no autograd error, and a result that is a view of a tensor the region
+    made is no view of it."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def storage(self, t):
+        return t.untyped_storage()._cdata
+
+    @parametrize("passes", list(TAKEN_LISTS))
+    @checks_isolated
+    def test_results_are_copied_out_of_a_lowering_only(self, device, passes):
+        from torch._rust_inductor import results
+
+        compiled = vm(results_new, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device))
+        xs = [results_input(100 + k, device) for k in range(4)]
+        before = self.runs(compiled)
+        counted = unittest.mock.patch.object(
+            results, "hand_out", wraps=results.hand_out
+        )
+        with counted as hand_out:
+            kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 4)
+        copied = passes in TAKEN_BY_A_LOWERING
+        self.assertEqual(hand_out.call_count, 4 if copied else 0)
+        # Each result as the program keeps it while the others are made
+        # (the pool pass writes every call's result into one tensor).
+        self.assertEqual(len({self.storage(t) for t in kept}), 4)
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, results_new(x), **RESULTS_CLOSE)
+        self.assertEqual("; dropped" in vm.explain(compiled), passes == "dropped")
+
+    @parametrize("passes", [which for which in TAKEN_LISTS if which != "pool"])
+    @checks_isolated
+    def test_a_result_written_in_place_before_its_backward(self, device, passes):
+        compiled = vm(results_new, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device).requires_grad_()).sum().backward()
+        for write_name, write in TAKEN_WRITES.items():
+            with self.subTest(write=write_name):
+                x, same, apart = (
+                    results_input(100, device).requires_grad_() for _ in range(3)
+                )
+                # Eager: `exp` saved its result for its backward, and the
+                # backward finds it written.
+                want = results_new(same)
+                write(want)
+                with self.assertRaisesRegex(RuntimeError, TAKEN_INPLACE_ERROR):
+                    want.sum().backward()
+                before = self.runs(compiled)
+                got = compiled(x)
+                self.assertEqual(self.runs(compiled) - before, 1)
+                write(got)
+                if passes in TAKEN_BY_OPERATORS:
+                    with self.assertRaisesRegex(RuntimeError, TAKEN_INPLACE_ERROR):
+                        got.sum().backward()
+                    continue
+                # A lowering's result is a copy, behind what the lowering
+                # saved for its backward: the write is to the copy, nothing
+                # raises, and the gradient is that of the program as
+                # written, which eager computes for a write to a clone.
+                got.sum().backward()
+                clone = results_new(apart).clone()
+                write(clone)
+                clone.sum().backward()
+                self.assertEqual(x.grad, apart.grad, **RESULTS_CLOSE)
+
+    @parametrize("view", list(TAKEN_VIEWS))
+    @parametrize(
+        "passes",
+        ("default", "read", "rewritten", "dropped", "function", "inductor", "fast"),
+    )
+    @checks_isolated
+    def test_a_result_that_is_a_view_of_a_tensor_the_region_made(
+        self, device, passes, view
+    ):
+        fn = TAKEN_VIEWS[view]
+        compiled = vm(fn, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device))
+        xs = [results_input(100 + k, device) for k in range(3)]
+        before = self.runs(compiled)
+        kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 3)
+        for got, x in zip(kept, xs):
+            want = fn(x)
+            self.assertEqual(got, want, **RESULTS_CLOSE)
+            self.assertEqual(
+                (got.shape, got.stride(), got.storage_offset()),
+                (want.shape, want.stride(), want.storage_offset()),
+            )
+            if passes in TAKEN_BY_OPERATORS:
+                # The operators' own view, of the tensor they made.
+                self.assertTrue(got._is_view())
+                self.assertEqual(got._base.shape, want._base.shape)
+                self.assertEqual(got._base, want._base, **RESULTS_CLOSE)
+        if passes in TAKEN_BY_OPERATORS:
+            return
+        # A copy: the tensor the pass's graph made is not the program's to
+        # reach, and each result is alone in its memory. Whatever else is
+        # in that memory, a write to it shows in no other result.
+        self.assertEqual(len({self.storage(got) for got in kept}), 3)
+        for got in kept:
+            self.assertNotEqual(
+                tuple(got._base.shape) if got._is_view() else None, (4, 4)
+            )
+            whole = torch.empty(0, dtype=got.dtype, device=got.device)
+            whole.set_(got.untyped_storage()).zero_()
+        self.assertEqual(compiled(xs[0]), fn(xs[0]), **RESULTS_CLOSE)
+
+    @onlyAccelerator
+    @parametrize("passes", ("inductor", "fast"))
+    @checks_isolated
+    def test_a_region_inductor_cannot_compile(self, device, passes):
+        # Inductor has no `pin_memory` (CPU tensors), raises, and is
+        # dropped: the operators run the graph, and what they made is
+        # handed out, pinned as it is.
+        compiled = vm(taken_pinned, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, "cpu"))
+        x = results_input(100, "cpu")
+        before = self.runs(compiled)
+        got = compiled(x)
+        self.assertEqual(self.runs(compiled) - before, 1)
+        self.assertIn("_pin_memory", vm.explain(compiled))
+        self.assertIn("; dropped", vm.explain(compiled))
+        self.assertTrue(got.is_pinned())
+        self.assertEqual(got, taken_pinned(x), **RESULTS_CLOSE)
+
+    @parametrize("passes", ("one_more", "in_a_list"))
+    @checks_isolated
+    def test_a_lowering_that_returns_what_cannot_be_handed_out(self, device, passes):
+        lowering, message = {
+            "one_more": (taken_one_more, "has 1 results, and .* returned 2"),
+            "in_a_list": (taken_in_a_list, "returned a list"),
+        }[passes]
+        compiled = vm(
+            results_new,
+            passes=vm.configure(
+                (*vm.DEFAULT_PASSES, lowering),
+                regions={"at": 3, "observe": 1},
+                pure_calls=1,
+            ),
+        )
+        raised = 0
+        for call in range(8):
+            try:
+                compiled(results_input(call, device))
+            except RuntimeError as e:
+                self.assertRegex(str(e), message)
+                raised += 1
+        # Every call of the region: nothing of the lowering's is handed on.
+        self.assertGreater(raised, 0)
+        self.assertEqual(raised, self.runs(compiled))
+
+    def test_what_a_region_does_not_hand_out(self, device):
+        from torch._rust_inductor import results
+
+        t = torch.randn(3, device=device)
+        own = None
+        for value in (2, 2.5, True, 1j, None):
+            self.assertEqual(results.hand_out([value], [], [own]), [value])
+        refused = {
+            "a result more": ([t, t], [own], "has 1 results, and .* returned 2"),
+            "a result fewer": ([t], [own, own], "has 2 results, and .* returned 1"),
+            "no result": ([], [own], "has 1 results, and .* returned 0"),
+            "a list": ([[t]], [own], "returned a list"),
+            "a tuple": ([(t,)], [own], "returned a tuple"),
+            "a dict": ([{"t": t}], [own], "returned a dict"),
+            "a str": (["text"], [own], "returned a str"),
+        }
+        for what, (made, where, message) in refused.items():
+            with self.subTest(what=what):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    results.hand_out(made, [], where)
+
+    def test_what_is_the_graph_as_traced(self, device):
+        from torch.vm._graph import copy_graph_module, unchanged
+
+        aten = torch.ops.aten
+        generators = [torch.Generator(device=device) for _ in range(2)]
+        nets = [torch.nn.Identity() for _ in range(2)]
+        held = torch.ones(3, device=device)
+
+        def graph(build=None, generator=generators[0], net=nets[0]):
+            g = torch.fx.Graph()
+
+            def call(name, target, args, kwargs=None):
+                return g.create_node("call_function", target, args, kwargs, name)
+
+            x = g.placeholder("x")
+            kwargs = {"generator": g.get_attr("drawn_from"), "device": device}
+            drawn = call("rand", aten.rand.generator, ([3],), kwargs)
+            turned = call("sin", aten.sin.default, (x,))
+            y = call("add", aten.add.Tensor, (turned, drawn), {"alpha": 2.0})
+            y = call("clamp", aten.clamp.default, (y, float("nan"), -0.0))
+            y = call("add_1", aten.add.Tensor, (y, held))
+            y = call("getitem", operator.getitem, (y, slice(0, 2)))
+            z = g.call_module("net", (g.call_method("cos", (y,)),))
+            g.output((call("clone", aten.clone.default, (z,)), z))
+            root = torch.nn.Module()
+            root.net = net
+            root.drawn_from = generator
+            gm = torch.fx.GraphModule(root, g)
+            if build is not None:
+                build(gm, {n.name: n for n in gm.graph.nodes})
+                gm.recompile()
+            return gm
+
+        traced = graph()
+        self.assertTrue(unchanged(traced, traced))
+        self.assertTrue(unchanged(copy_graph_module(traced), traced))
+        # Built again of the same objects, with equal numbers and devices.
+        self.assertTrue(unchanged(graph(), traced))
+
+        def marked(gm, nodes):
+            for node in gm.graph.nodes:
+                node.meta["seen"] = True
+            gm.meta["seen"] = True
+
+        def renamed_object(gm, nodes):
+            gm.again = generators[0]
+            nodes["drawn_from"].target = "again"
+
+        for what, build in {
+            "marked": marked,
+            "an object's name": renamed_object,
+        }.items():
+            with self.subTest(same=what):
+                self.assertTrue(unchanged(graph(build), traced))
+
+        def retarget(name, target):
+            def build(gm, nodes):
+                nodes[name].target = target
+
+            return build
+
+        def with_args(name, args=None, kwargs=None):
+            def build(gm, nodes):
+                node = nodes[name]
+                node.args = node.args if args is None else args(nodes)
+                node.kwargs = node.kwargs if kwargs is None else kwargs(node.kwargs)
+
+            return build
+
+        def dropped(gm, nodes):
+            nodes["clone"].replace_all_uses_with(nodes["net"])
+            gm.graph.erase_node(nodes["clone"])
+
+        def one_more(gm, nodes):
+            with gm.graph.inserting_after(nodes["sin"]):
+                once = gm.graph.call_function(aten.neg.default, (nodes["sin"],))
+            with gm.graph.inserting_after(once):
+                back = gm.graph.call_function(aten.neg.default, (once,))
+            nodes["sin"].replace_all_uses_with(back, lambda user: user is not once)
+
+        def reordered(gm, nodes):
+            nodes["rand"].prepend(nodes["sin"])
+
+        def other_object(gm, nodes):
+            gm.drawn_from = generators[1]
+
+        def object_gone(gm, nodes):
+            del gm.drawn_from
+
+        def results_swapped(gm, nodes):
+            (output,) = gm.graph.find_nodes(op="output")
+            output.args = (tuple(reversed(output.args[0])),)
+
+        changed = {
+            "an operator in another's place": retarget("clone", aten.alias.default),
+            "a function in an operator's place": retarget("sin", taken_cos),
+            "an operator's packet": retarget("sin", aten.sin),
+            "another method": retarget("cos", "sin"),
+            "a placeholder's name": retarget("x", "y"),
+            "a node dropped": dropped,
+            "a node more": one_more,
+            "another order": reordered,
+            "another object under the name": other_object,
+            "no object under the name": object_gone,
+            "the results in another order": results_swapped,
+            "arguments swapped": with_args("add", lambda n: (n["rand"], n["sin"])),
+            "another number": with_args("add", kwargs=lambda k: {"alpha": 3.0}),
+            "a number of another class": with_args(
+                "add", kwargs=lambda k: {"alpha": 2}
+            ),
+            "a keyword more": with_args(
+                "clone", kwargs=lambda k: {"memory_format": None}
+            ),
+            "a keyword fewer": with_args("add", kwargs=lambda k: {}),
+            "keywords in another order": with_args(
+                "rand", kwargs=lambda k: dict(reversed(list(k.items())))
+            ),
+            "a tuple for a list": with_args(
+                "rand", lambda n: ((3,),), lambda k: dict(k)
+            ),
+            "the sign of a zero": with_args(
+                "clamp", lambda n: (n["add"], float("nan"), 0.0)
+            ),
+            "a number for a NaN": with_args("clamp", lambda n: (n["add"], 0.5, -0.0)),
+            "another slice": with_args("getitem", lambda n: (n["add_1"], slice(0, 3))),
+            "another device": with_args(
+                "rand", kwargs=lambda k: {**k, "device": torch.device("meta")}
+            ),
+            "an equal tensor": with_args("add_1", lambda n: (n["clamp"], held.clone())),
+        }
+        for what, build in changed.items():
+            with self.subTest(changed=what):
+                self.assertFalse(unchanged(graph(build), traced))
+                self.assertFalse(unchanged(traced, graph(build)))
+        with self.subTest(changed="another module"):
+            self.assertFalse(unchanged(graph(net=nets[1]), traced))
+        # A graph of lower_to's form, and the graph of one node fewer.
+        lowered = vm.lower_to(traced, lambda *inputs: traced(*inputs))
+        self.assertFalse(unchanged(lowered, traced))
+        self.assertTrue(unchanged(copy_graph_module(lowered), lowered))
+
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_results_that_are_a_parameter_and_a_view_of_it(self, device, passes):
+        nets = [TakenWeights().to(device) for _ in range(2)]
+        compiled = vm(nets[0], passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device))[2].sum().backward()
+        nets[0].zero_grad()
+        x = results_input(100, device)
+        before = self.runs(compiled)
+        got, want = compiled(x), nets[1](x)
+        for out in (got, want):
+            (out[1].sum() * 3 + out[2].sum()).backward()
+        for k in range(2):
+            compiled(results_input(200 + k, device))
+        self.assertEqual(self.runs(compiled) - before, 3)
+        self.assertIs(got[0], nets[0].weight)
+        self.assertEqual(self.storage(got[1]), self.storage(nets[0].weight))
+        self.assertIs(got[1]._base, nets[0].weight)
+        self.assertEqual(
+            (got[1].shape, got[1].storage_offset(), got[1].requires_grad),
+            (want[1].shape, want[1].storage_offset(), want[1].requires_grad),
+        )
+        self.assertEqual(got[2], want[2], **RESULTS_CLOSE)
+        self.assertEqual(nets[0].weight.grad, nets[1].weight.grad, **RESULTS_CLOSE)
+        # A write through the view is a write to the parameter.
+        with torch.no_grad():
+            got[1].zero_()
+        self.assertEqual(nets[0].weight[1:], torch.zeros(3, 8, device=device))
+        self.assertEqual(nets[0].weight[0], torch.ones(8, device=device))
+
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_results_in_containers(self, device, passes):
+        fn = taken_containers
+        compiled = vm(fn, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device))
+        x = results_input(100, device)
+        before = self.runs(compiled)
+        got = compiled(x)
+        for k in range(2):
+            compiled(results_input(200 + k, device))
+        self.assertEqual(self.runs(compiled) - before, 3)
+        want = fn(x)
+        self.assertEqual(
+            [type(got), type(got["new"]), type(got["new"][1]), list(got)],
+            [dict, list, tuple, ["new", "view"]],
+        )
+        self.assertIs(got["new"][1][0], x)
+        self.assertIs(got["view"]._base, x)
+        self.assertEqual(got["new"][0], want["new"][0], **RESULTS_CLOSE)
+        self.assertEqual(got["new"][1][1], want["new"][1][1], **RESULTS_CLOSE)
+        kept = (x, got["new"][0], got["new"][1][1])
+        self.assertEqual(len({self.storage(t) for t in kept}), 3)
+
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_a_result_that_is_an_argument_the_region_wrote(self, device, passes):
+        fn = taken_writes_argument
+        compiled = vm(fn, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device))
+        x, same = results_input(100, device), results_input(100, device)
+        before = self.runs(compiled)
+        got = compiled(x)
+        for k in range(2):
+            compiled(results_input(200 + k, device))
+        self.assertEqual(self.runs(compiled) - before, 3)
+        want = fn(same)
+        self.assertIs(got[0], x)
+        self.assertEqual(x, same)
+        self.assertEqual(x, results_input(100, device) + 1.0)
+        self.assertEqual(got[1], want[1], **RESULTS_CLOSE)
+
+    @parametrize("mode", ("no_grad", "inference_mode"))
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_a_result_made_with_gradients_off(self, device, passes, mode):
+        off = {"no_grad": torch.no_grad, "inference_mode": torch.inference_mode}[mode]
+        compiled = vm(results_new, passes=taken_passes(passes))
+        xs = [results_input(call, device).requires_grad_() for call in range(9)]
+        with off():
+            for x in xs[:6]:
+                compiled(x)
+            before = self.runs(compiled)
+            got = [compiled(x) for x in xs[6:]]
+            ran = self.runs(compiled) - before
+            want = [results_new(x) for x in xs[6:]]
+        self.assertEqual(ran, 3)
+        for g, w in zip(got, want):
+            self.assertEqual(g, w, **RESULTS_CLOSE)
+            self.assertEqual(
+                (g.requires_grad, g.is_leaf, g.grad_fn, g.is_inference()),
+                (w.requires_grad, w.is_leaf, w.grad_fn, w.is_inference()),
+            )
+        self.assertEqual(want[0].is_inference(), mode == "inference_mode")
+
+    @parametrize("passes", [which for which in TAKEN_LISTS if which != "pool"])
+    @checks_isolated
+    def test_gradients_through_a_result_kept_and_hooked(self, device, passes):
+        nets = [TakenNet().to(device) for _ in range(2)]
+        compiled = vm(nets[0], passes=taken_passes(passes))
+        for call in range(6):
+            # (AOT Autograd keeps a graph for a second backward only if
+            # every backward over what it compiled asks for that.)
+            compiled(results_input(call, device)).sum().backward(retain_graph=True)
+        nets[0].zero_grad()
+        x = results_input(100, device)
+        before = self.runs(compiled)
+        outs, seen = [], ([], [])
+        for call, hooked in zip((compiled, nets[1]), seen):
+            out = call(x)
+            out.retain_grad()
+            out.register_hook(hooked.append)
+            loss = (out * out).sum()
+            # Twice over one graph: the parameter's and the result's
+            # gradients add up, the hook hears both.
+            loss.backward(retain_graph=True)
+            loss.backward()
+            outs.append(out)
+        self.assertEqual(self.runs(compiled) - before, 1)
+        self.assertEqual(nets[0].weight.grad, nets[1].weight.grad, **RESULTS_CLOSE)
+        self.assertEqual(outs[0].grad, outs[1].grad, **RESULTS_CLOSE)
+        self.assertEqual(len(seen[0]), 2)
+        self.assertEqual(seen[0], seen[1], **RESULTS_CLOSE)
+
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_a_later_call_whose_arguments_share_memory(self, device, passes):
+        fn = taken_two_arguments
+        compiled = vm(fn, passes=taken_passes(passes))
+
+        def apart(seed):
+            return results_input(seed, device), results_input(seed + 50, device)
+
+        def together(seed):
+            both = results_input(seed, device, (8, 8))
+            return both[:4], both[4:]
+
+        for call in range(6):
+            compiled(*apart(call))
+        before = self.runs(compiled)
+        # The traced call's relation, another one, and the first again.
+        for call, make in enumerate((apart, together, apart, together, apart)):
+            with self.subTest(call=call):
+                (a, b), same = make(100 + call), make(100 + call)
+                got, want = compiled(a, b), fn(*same)
+                self.assertEqual(self.storage(got[0]), self.storage(b))
+                self.assertEqual(
+                    (got[0].shape, got[0].storage_offset(), got[0]._is_view()),
+                    (want[0].shape, want[0].storage_offset(), want[0]._is_view()),
+                )
+                self.assertNotEqual(self.storage(got[1]), self.storage(a))
+                self.assertEqual(got[1], want[1], **RESULTS_CLOSE)
+                # The view is the argument's memory, whichever ran.
+                got[0].zero_()
+                self.assertEqual(b[1:], torch.zeros(3, 8, device=device))
+                self.assertEqual(a, same[0])
+        # The calls that stand as the traced one did ran its region.
+        self.assertGreaterEqual(self.runs(compiled) - before, 3)
+
+    @parametrize("passes", TAKEN_SOME)
+    @checks_isolated
+    def test_a_backward_after_another_call(self, device, passes):
+        compiled = vm(results_new, passes=taken_passes(passes))
+        for call in range(6):
+            compiled(results_input(call, device).requires_grad_()).sum().backward()
+        xs = [results_input(100 + k, device).requires_grad_() for k in range(2)]
+        same = [results_input(100 + k, device).requires_grad_() for k in range(2)]
+        before = self.runs(compiled)
+        outs = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 2)
+        for out, x, e in zip(outs, xs, same):
+            if passes == "fast" and self.device_type == "cuda":
+                # Not closed: what a backward saved lies in the CUDA graph's
+                # memory, which the next call takes for free. Inductor's
+                # CUDA graph trees find that out and raise.
+                with self.assertRaises(RuntimeError):
+                    out.sum().backward()
+                continue
+            out.sum().backward()
+            results_new(e).sum().backward()
+            self.assertEqual(x.grad, e.grad, **RESULTS_CLOSE)
+        # Forward and backward call by call are right on every list.
+        x, e = (results_input(300, device).requires_grad_() for _ in range(2))
+        compiled(x).sum().backward()
+        results_new(e).sum().backward()
+        self.assertEqual(x.grad, e.grad, **RESULTS_CLOSE)
+
+
+instantiate_device_type_tests(TestVmTakenOver, globals())
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmLoweredUnderAWord(TestCase):
+    """What a pass makes of a graph is made in the state of the thread at
+    that moment (the dtype of ``torch.ones(8)`` is the default dtype
+    then), which is the word of the trace that asked for it. A trace under
+    another word gets a lowering of its own, for every item of the word:
+    the one made under the first word is never taken for it."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    @parametrize("item", list(AMBIENT_WORD))
+    @parametrize("lowering", ("inductor", "fast"))
+    @checks_isolated
+    def test_a_lowering_is_for_the_word_of_its_trace(self, device, lowering, item):
+        first, second = (ambient_called_under(enter) for enter in AMBIENT_WORD[item])
+        # Under autocast the results are bfloat16's.
+        close = {"atol": 0.05, "rtol": 0.05} if "autocast" in item else RESULTS_CLOSE
+        words = []
+
+        def made_under(gm, input_types):
+            words.append(torch._rust._ambient_word())
+            return gm
+
+        block = (made_under, *RESULTS_LOWERINGS[lowering])
+        compiled = vm(ambient_body, passes=runs_passes(*block))
+        ran = []
+        # The traced call's word, another one, and the first again.
+        for phase, under in enumerate((first, second, first)):
+            before = self.runs(compiled)
+            for call in range(6):
+                x = results_input(10 * phase + call, device)
+                got, want = under(compiled, x), under(ambient_body, x)
+                where = f"phase {phase}, call {call}"
+                self.assertEqual(
+                    (got.dtype, got.requires_grad, got.is_inference()),
+                    (want.dtype, want.requires_grad, want.is_inference()),
+                    msg=where,
+                )
+                self.assertEqual(got, want, msg=where, **close)
+            ran.append(self.runs(compiled) - before)
+        self.assertEqual([count > 0 for count in ran], [True] * 3)
+        # The passes made a lowering under each of the two words: what ran
+        # under a word was made under it.
+        self.assertEqual(len(set(words)), 2)
+
+
+instantiate_device_type_tests(TestVmLoweredUnderAWord, globals())
+
+
+def marked_conj(x):
+    y = x * 2 + 1
+    y = y * y + y
+    return (torch.conj(y * 3),)
+
+
+def marked_conj_and_another(x):
+    y = x * 2 + 1
+    y = y * y + y
+    return torch.conj(y * 3), (y * 2).abs()
+
+
+def marked_negative(x):
+    y = x * 2 + 1
+    y = y * y + y
+    return (torch.conj(y * 3).imag,)
+
+
+def marked_conj_of_the_argument(x):
+    y = x * 2 + 1
+    y = y * y + y
+    return x.conj(), y * 3
+
+
+def marked_none(x):
+    y = x * 2 + 1
+    y = y * y + y
+    return (y * 3,)
+
+
+# Bodies over complex inputs, and whether a result has a bit.
+MARKED_BODIES = {
+    "conj": (marked_conj, True),
+    "conj_and_another": (marked_conj_and_another, True),
+    "negative": (marked_negative, True),
+    "conj_of_the_argument": (marked_conj_of_the_argument, True),
+    "no_bit": (marked_none, False),
+}
+MARKED_NOTE = "no block pass ran: a result has the conjugate or the negative bit"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmMarkedResults(TestCase):
+    """A region whose result has the conjugate or the negative bit runs
+    its graph as traced under every list: a lowering hands back values in
+    memory, and such a result's memory is not its value (Inductor's CUDA
+    graphs hand ``torch.conj(y * 3)`` back as ``y * 3`` without the bit;
+    Inductor hands ``torch.conj(y).imag`` back without the negative
+    bit)."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def complex_input(self, seed, device):
+        torch.manual_seed(seed)
+        return torch.randn(4, 8, dtype=torch.complex64, device=device)
+
+    @parametrize("body", list(MARKED_BODIES))
+    @parametrize("lowering", list(RESULTS_LOWERINGS))
+    @checks_isolated
+    def test_a_result_with_the_conjugate_or_the_negative_bit(
+        self, device, lowering, body
+    ):
+        fn, marked = MARKED_BODIES[body]
+        compiled = vm(fn, passes=results_passes(lowering))
+        for call in range(6):
+            compiled(self.complex_input(call, device))
+        x = self.complex_input(100, device)
+        before = self.runs(compiled)
+        got = compiled(x)
+        for k in range(2):
+            compiled(self.complex_input(200 + k, device))
+        self.assertEqual(self.runs(compiled) - before, 3)
+        want = fn(x)
+        self.assertEqual(len(got), len(want))
+        for k, (g, w) in enumerate(zip(got, want)):
+            with self.subTest(result=k):
+                self.assertEqual(
+                    (g.is_conj(), g.is_neg(), g.dtype, g._is_view()),
+                    (w.is_conj(), w.is_neg(), w.dtype, w._is_view())
+                    if marked or lowering == "default"
+                    else (False, False, w.dtype, False),
+                )
+                self.assertEqual(g, w, **RESULTS_CLOSE)
+        self.assertEqual(any(w.is_conj() or w.is_neg() for w in want), marked)
+        self.assertEqual(
+            MARKED_NOTE in vm.explain(compiled), marked and lowering != "default"
+        )
+        if body == "conj_of_the_argument":
+            self.assertIs(got[0]._base, x)
+
+    def test_a_result_with_a_bit_is_no_lowering_s_to_hand_back(self, device):
+        from torch._rust_inductor import results
+
+        c = torch.randn(3, dtype=torch.complex64, device=device)
+        conj, new = c.conj(), torch.randn(3, device=device)
+        for marked in ([conj], [new, c.conj().imag], [torch.conj(c * 3)]):
+            with self.assertRaises(results.Marked):
+                results.places(marked, [c])
+        self.assertTrue(issubclass(results.Marked, results.Unlowered))
+        self.assertTrue(issubclass(results.Shared, results.Unlowered))
+        # An argument that is handed back is itself, with what it has.
+        self.assertEqual(results.places([conj, new], [conj]), [("is", 0), None])
+        self.assertEqual(results.places([c * 3, c.real], [c]), [None, ("in", 0)])
+
+
+instantiate_device_type_tests(TestVmMarkedResults, globals())
+
+
+def runs_pooled(run):
+    """``run`` handing back tensors it keeps and writes again on every
+    call, as a CUDA graph does."""
+    pool = {}
+
+    def again(*inputs):
+        made = run(*inputs)
+        return [
+            pool.setdefault((k, t.shape), torch.empty_like(t)).copy_(t.detach())
+            for k, t in enumerate(made)
+        ]
+
+    return again
+
+
+def runs_forward_on_the_instance(gm, input_types):
+    """A block pass that returns the graph it was given, with the module's
+    ``forward`` replaced by a callable of its own."""
+    gm.forward = runs_pooled(gm.forward)
+    return gm
+
+
+def runs_forward_on_the_class(gm, input_types):
+    """The same on the module's class, where torch.fx puts its own."""
+    run = type(gm).forward
+    pooled = runs_pooled(lambda *inputs: run(gm, *inputs))
+    type(gm).forward = lambda self, *inputs: pooled(*inputs)
+    return gm
+
+
+def runs_forward_is_inductor(gm, input_types):
+    """The same with what Inductor compiled, inside CUDA graphs on a GPU."""
+    from torch._inductor.compile_fx import compile_fx
+    from torch.vm._examples import raw
+
+    patches = {"triton.cudagraphs": True}
+    gm.forward = compile_fx(gm, raw(gm), config_patches=patches)
+    return gm
+
+
+runs_forward_is_inductor.step_begin = torch.compiler.cudagraph_mark_step_begin
+
+
+def runs_times_one(x):
+    y = x.sin() + 1
+    return x * 1, (y @ y.t()).cos().tanh().exp()
+
+
+def runs_kept_kernel():
+    """A kernel for ``cos``, ``tanh``, ``exp`` that hands back a tensor it
+    keeps and writes again on every call."""
+    pool = {}
+
+    def kept(t):
+        made = t.cos().tanh().exp()
+        return pool.setdefault(t.shape, torch.empty_like(made)).copy_(made)
+
+    return kept
+
+
+def runs_itself(t):
+    """A kernel for ``x * 1`` that hands back ``x``."""
+    return t
+
+
+def runs_replaced_match(gm, input_types):
+    """``Match.replace`` with a function that hands back a tensor it
+    keeps."""
+    kept = runs_kept_kernel()
+
+    def tail(t):
+        return t.cos().tanh().exp()
+
+    for found in vm.match(gm, tail):
+        found.replace(kept, found.inputs)
+    return gm
+
+
+# Passes that return something else than torch's operators for a graph, in
+# every way a pass can: none of them through ``vm.lower_to``.
+RUNS_OF_A_PASS = {
+    "forward_on_the_instance": lambda: (runs_forward_on_the_instance,),
+    "forward_is_inductor": lambda: (
+        vm.passes.static_parameters,
+        runs_forward_is_inductor,
+    ),
+    "swapped_kernels": lambda: (
+        vm.swap(["cos", "tanh", "exp"], runs_kept_kernel(), check=False),
+        vm.swap(["mul"], runs_itself, check=False),
+    ),
+    "replaced_match": lambda: (runs_replaced_match,),
+    "inductor_after_partition": lambda: (
+        vm.passes.Autograd(),
+        vm.passes.Partition(),
+        vm.passes.Inductor(),
+    ),
+}
+
+
+def runs_passes(*block):
+    return vm.configure(
+        (*vm.DEFAULT_PASSES, *block), regions={"at": 3, "observe": 1}, pure_calls=1
+    )
+
+
+def runs_noop(gm, input_types):
+    return gm
+
+
+def runs_guarded(gm, input_types):
+    """A lowering for the calls whose input starts at a multiple of 16
+    bytes: the others run the graph as traced."""
+    lowered = vm.lower_to(gm, runs_pooled(gm.forward))
+    vm.guard(lowered, vm.placeholder(lowered, 0), vm.Aligned(16))
+    return lowered
+
+
+def runs_for_three_rows(gm, input_types):
+    """A lowering for an input of three rows: for any other the pass
+    raises, and is dropped."""
+    from torch.vm._examples import raw
+
+    if raw(gm)[0].shape[0] != 3:
+        raise ValueError("not for this shape")
+    return vm.lower_to(gm, runs_pooled(gm.forward))
+
+
+def runs_draws(generator, what):
+    """A body that draws from ``generator``: the traced graph holds the
+    object."""
+
+    def new(x):
+        y = x.sin() * 2 + 1
+        n = torch.rand(4, 4, generator=generator, device=x.device)
+        return ((y @ y.t()).cos() * n).tanh().exp()
+
+    def head(x):
+        y = x.sin() * 2 + 1
+        n = torch.rand(4, 4, generator=generator, device=x.device)
+        return ((y @ y.t()).cos() * n).tanh().exp()[:2]
+
+    def pinned(x):
+        y = x.sin() * 2 + 1
+        n = torch.rand(4, 4, generator=generator, device=x.device)
+        return ((y @ y.t()).cos() * n).tanh().exp().pin_memory()
+
+    return {"new": new, "head": head, "pinned": pinned}[what]
+
+
+RUNS_AS_TRACED = {
+    "noop": lambda: (runs_noop,),
+    "read": lambda: (taken_reads,),
+    "dropped": lambda: (taken_raises,),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmWhatRuns(TestCase):
+    """Whether a lowering has taken a region's execution over is said of
+    what the region calls: the code torch.fx generates for a graph of
+    torch's operators and of what the graph as traced holds, or anything
+    else. Whatever a pass returned that is not the first is copied out of;
+    a graph that is the first is handed out as the operators made it, also
+    where it holds an object (a ``torch.Generator`` it draws from)."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def storage(self, t):
+        return t.untyped_storage()._cdata
+
+    def counted(self):
+        from torch._rust_inductor import results
+
+        return unittest.mock.patch.object(results, "hand_out", wraps=results.hand_out)
+
+    @parametrize("passes", list(RUNS_OF_A_PASS))
+    @checks_isolated
+    def test_results_out_of_what_a_pass_runs(self, device, passes):
+        fn = runs_times_one
+        compiled = vm(fn, passes=runs_passes(*RUNS_OF_A_PASS[passes]()))
+        for call in range(6):
+            compiled(results_input(call, device))
+        xs = [results_input(100 + k, device) for k in range(4)]
+        before = self.runs(compiled)
+        with self.counted() as hand_out:
+            kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 4)
+        self.assertEqual(hand_out.call_count, 4)
+        for k in range(3):
+            compiled(results_input(200 + k, device))
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        # Each result as the program keeps it while later calls run, and
+        # `x * 1` a tensor of its own: a write to it leaves `x` alone.
+        self.assertEqual(len({self.storage(got[1]) for got in kept}), 4)
+        for k, (got, x) in enumerate(zip(kept, xs)):
+            self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+            self.assertIsNot(got[0], x)
+            got[0].zero_()
+            self.assertEqual(x, results_input(100 + k, device))
+
+    @checks_isolated
+    def test_a_forward_set_where_torch_fx_puts_its_own(self, device):
+        # A pass's graph is compiled again when its guards are taken out of
+        # it: what a pass put on the module's class is gone, and the code
+        # of the graph runs.
+        compiled = vm(results_new, passes=runs_passes(runs_forward_on_the_class))
+        for call in range(6):
+            compiled(results_input(call, device))
+        xs = [results_input(100 + k, device) for k in range(4)]
+        before = self.runs(compiled)
+        with self.counted() as hand_out:
+            kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 4)
+        # The operators' own results: nothing to copy.
+        self.assertEqual(hand_out.call_count, 0)
+        for k in range(3):
+            compiled(results_input(200 + k, device))
+        self.assertEqual(len({self.storage(got) for got in kept}), 4)
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, results_new(x), **RESULTS_CLOSE)
+
+    @checks_isolated
+    def test_a_lowering_behind_a_guard_that_varies(self, device):
+        # The region's function is the lowering where the guard holds and
+        # the graph as traced where it does not: its results are copied
+        # out on both ways.
+        fn = taken_head
+        compiled = vm(fn, passes=runs_passes(runs_guarded))
+
+        def at(seed, start):
+            torch.manual_seed(seed)
+            return torch.randn(4 * 8 + 4, device=device)[start:][: 4 * 8].view(4, 8)
+
+        for call in range(6):
+            compiled(at(call, 0))
+        before = self.runs(compiled)
+        starts = (0, 1, 0, 1, 1, 0)
+        xs = [at(100 + k, start) for k, start in enumerate(starts)]
+        with self.counted() as hand_out:
+            kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, len(starts))
+        self.assertEqual(hand_out.call_count, len(starts))
+        for k in range(3):
+            compiled(at(200 + k, k % 2))
+        hits = [v.hits for v in vm.versions(compiled)]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual([count >= 3 for count in hits], [True, True])
+        self.assertEqual(len({self.storage(got) for got in kept}), len(starts))
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+            self.assertEqual((got._is_view(), got._base), (False, None))
+
+    @parametrize("first", ("dropped", "lowered"))
+    @checks_isolated
+    def test_a_pass_dropped_for_one_trace_of_a_place(self, device, first):
+        # Per trace: where the pass raised, the operators run the graph and
+        # their view is handed out; where it lowered, a copy.
+        fn = taken_head
+        compiled = vm(fn, passes=runs_passes(runs_for_three_rows))
+        rows = (4, 3) if first == "dropped" else (3, 4)
+        for n in rows:
+            for call in range(6):
+                compiled(results_input(call, device, (n, 8)))
+        for n in (4, 3, 4, 3):
+            with self.subTest(rows=n):
+                xs = [results_input(100 + k, device, (n, 8)) for k in range(3)]
+                before = self.runs(compiled)
+                with self.counted() as hand_out:
+                    kept = [compiled(x) for x in xs]
+                self.assertEqual(self.runs(compiled) - before, 3)
+                compiled(results_input(300, device, (n, 8)))
+                for got, x in zip(kept, xs):
+                    self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+                self.assertEqual(len({self.storage(got) for got in kept}), 3)
+                seen = [
+                    (got._is_view(), got._base is None or tuple(got._base.shape))
+                    for got in kept
+                ]
+                if n == 3:
+                    self.assertEqual(hand_out.call_count, 3)
+                    self.assertEqual(seen, [(False, True)] * 3)
+                else:
+                    self.assertEqual(hand_out.call_count, 0)
+                    self.assertEqual(seen, [(True, (4, 4))] * 3)
+        self.assertIn("not for this shape; dropped", vm.explain(compiled))
+
+    @parametrize("body", ("times_one", "head"))
+    @checks_isolated
+    def test_the_tracer_without_a_pipeline(self, device, body):
+        # Inductor, called by the tracer itself: a lowering.
+        import torch._rust_inductor as tracer
+
+        fn = {"times_one": results_times_one, "head": taken_head}[body]
+        compiled = vm(fn, passes=runs_passes())
+        program = vm._program(compiled)
+        token = program.token
+
+        class Without:
+            # The program's door (its token), with the tracer's pipeline
+            # taken away behind what the program set for the call.
+            def __getattr__(self, name):
+                return getattr(token, name)
+
+            def enter(self, *args, **kwargs):
+                tracer.block_pipeline = None
+                return token.enter(*args, **kwargs)
+
+        replaced = unittest.mock.patch.object(program, "token", Without())
+        with replaced:
+            for call in range(6):
+                compiled(results_input(call, device))
+            xs = [results_input(100 + k, device) for k in range(4)]
+            before = self.runs(compiled)
+            with self.counted() as hand_out:
+                kept = [compiled(x) for x in xs]
+            self.assertEqual(self.runs(compiled) - before, 4)
+            self.assertEqual(hand_out.call_count, 4)
+            for k in range(3):
+                compiled(results_input(200 + k, device))
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+            if body == "times_one":
+                self.assertIsNot(got[0], x)
+                self.assertNotEqual(self.storage(got[0]), self.storage(x))
+            else:
+                self.assertEqual((got._is_view(), got._base), (False, None))
+
+    @parametrize("passes", ("noop", "inductor"))
+    @checks_isolated
+    def test_with_verify(self, device, passes):
+        block = {"noop": (runs_noop,), **RESULTS_LOWERINGS}[passes]
+        fn = taken_head
+        compiled = vm(fn, passes=runs_passes(*block), verify=True)
+        for call in range(6):
+            compiled(results_input(call, device))
+        xs = [results_input(100 + k, device) for k in range(4)]
+        before = self.runs(compiled)
+        with self.counted() as hand_out:
+            kept = [compiled(x) for x in xs]
+        self.assertEqual(self.runs(compiled) - before, 4)
+        seen = [
+            (got._is_view(), got._base is None or tuple(got._base.shape))
+            for got in kept
+        ]
+        if passes == "noop":
+            self.assertEqual(hand_out.call_count, 0)
+            self.assertEqual(seen, [(True, (4, 4))] * 4)
+        else:
+            self.assertEqual(hand_out.call_count, 4)
+            self.assertEqual(seen, [(False, True)] * 4)
+        for got, x in zip(kept, xs):
+            self.assertEqual(got, fn(x), **RESULTS_CLOSE)
+
+    @parametrize("passes", list(RUNS_AS_TRACED))
+    @parametrize("what", ("head", "new"))
+    @checks_isolated
+    def test_a_graph_that_holds_an_object(self, device, passes, what):
+        generators = [torch.Generator(device=device) for _ in range(2)]
+        for generator in generators:
+            generator.manual_seed(0)
+        fn, eager = (runs_draws(generator, what) for generator in generators)
+        compiled = vm(fn, passes=runs_passes(*RUNS_AS_TRACED[passes]()))
+        for call in range(6):
+            x = results_input(call, device).requires_grad_()
+            self.assertEqual(compiled(x), eager(x), **RESULTS_CLOSE)
+        x = results_input(100, device).requires_grad_()
+        before = self.runs(compiled)
+        with self.counted() as hand_out:
+            got = compiled(x)
+        want = eager(x)
+        self.assertEqual(self.runs(compiled) - before, 1)
+        # The operators' own results, as eager's: nothing is copied.
+        self.assertEqual(hand_out.call_count, 0)
+        self.assertEqual(got, want, **RESULTS_CLOSE)
+        # The region drew from the generator the program draws from, as
+        # often as eager did: the two are at one point of their sequence.
+        after = [torch.rand(4, generator=g, device=device) for g in generators]
+        self.assertEqual(after[0], after[1])
+        if what == "head":
+            self.assertEqual(got._is_view(), True)
+            self.assertEqual(got._base.shape, want._base.shape)
+            return
+        for out in (got, want):
+            out.mul_(2)
+            with self.assertRaisesRegex(RuntimeError, TAKEN_INPLACE_ERROR):
+                out.sum().backward()
+
+    @onlyAccelerator
+    @parametrize("passes", ("noop", "inductor", "fast"))
+    @checks_isolated
+    def test_a_graph_that_holds_an_object_and_inductor_cannot_compile(
+        self, device, passes
+    ):
+        # `pin_memory` (CPU tensors): Inductor raises and is dropped, the
+        # graph as traced runs, drawing from the generator it holds.
+        block = {"noop": (runs_noop,), **RESULTS_LOWERINGS}[passes]
+        generators = [torch.Generator() for _ in range(2)]
+        for generator in generators:
+            generator.manual_seed(0)
+        fn, eager = (runs_draws(generator, "pinned") for generator in generators)
+        compiled = vm(fn, passes=runs_passes(*block))
+        for call in range(6):
+            x = results_input(call, "cpu")
+            self.assertEqual(compiled(x), eager(x), **RESULTS_CLOSE)
+        x = results_input(100, "cpu")
+        before = self.runs(compiled)
+        with self.counted() as hand_out:
+            got = compiled(x)
+        self.assertEqual(self.runs(compiled) - before, 1)
+        self.assertEqual(hand_out.call_count, 0)
+        self.assertEqual("; dropped" in vm.explain(compiled), passes != "noop")
+        self.assertTrue(got.is_pinned())
+        self.assertEqual(got, eager(x), **RESULTS_CLOSE)
+
+    @parametrize("written", ("weight", "input"))
+    @checks_isolated
+    def test_cuda_graphs_of_a_graph_that_writes_in_place(self, device, written):
+        # With CUDA graphs a weight written in place is written inside the
+        # CUDA graph; a graph that writes to an input runs without one,
+        # also where the pass's config asks Inductor to support that.
+        key = "triton.cudagraph_support_input_mutation"
+        inductor = vm.passes.Inductor({"triton.cudagraphs": True, key: True})
+        replays = []
+        replay = torch.cuda.CUDAGraph.replay
+
+        def counted(graph):
+            replays.append(graph)
+            return replay(graph)
+
+        nets = [WritesWeight().to(device) for _ in range(2)]
+        fn, eager = (nets[1], nets[0]) if written == "weight" else (writes_one,) * 2
+        block = (vm.passes.static_parameters, inductor)
+        compiled = vm(fn, passes=runs_passes(*block))
+        with unittest.mock.patch.object(torch.cuda.CUDAGraph, "replay", counted):
+            for call in range(16):
+                if call == 6:
+                    before = self.runs(compiled)
+                x, same = (results_input(call, device) for _ in range(2))
+                where = f"call {call}"
+                self.assertEqual(compiled(x), eager(same), msg=where, **RESULTS_CLOSE)
+                self.assertEqual(x, same, msg=where, **RESULTS_CLOSE)
+                self.assertEqual(nets[1].stat, nets[0].stat, msg=where, **RESULTS_CLOSE)
+        # The region ran on every call once it was there.
+        self.assertEqual(self.runs(compiled) - before, 10)
+        self.assertIn(f"{key}': False", vm.explain(compiled))
+        self.assertIn(f"{key} was asked for and is off", vm.explain(compiled))
+        if self.device_type == "cuda" and written == "weight":
+            # A CUDA graph ran it (its first runs record it).
+            self.assertGreater(len(replays), 0)
+        else:
+            self.assertEqual(len(replays), 0)
+
+    def test_what_runs_a_graph(self, device):
+        from torch.vm._graph import copy_graph_module, run_of, runs_its_graph
+
+        aten = torch.ops.aten
+        generator = torch.Generator(device=device)
+
+        def draws(g, x):
+            kwargs = {"generator": g.get_attr("_opaque_obj0"), "device": device}
+            drawn = g.call_function(aten.rand.generator, ([3],), kwargs)
+            return g.call_function(aten.add.Tensor, (x, drawn))
+
+        def graph():
+            g = torch.fx.Graph()
+            g.output(draws(g, g.placeholder("x")))
+            root = torch.nn.Module()
+            root._opaque_obj0 = generator
+            return torch.fx.GraphModule(root, g)
+
+        def by(gm):
+            return runs_its_graph(gm, gm.forward)
+
+        traced = graph()
+        self.assertTrue(by(traced))
+        self.assertTrue(by(copy_graph_module(traced)))
+        self.assertEqual(run_of(copy_graph_module(traced), traced)[1], True)
+
+        on_the_instance = copy_graph_module(traced)
+        on_the_instance.forward = lambda *inputs: traced(*inputs)
+        self.assertFalse(by(on_the_instance))
+        self.assertEqual(run_of(on_the_instance, traced)[1], False)
+        # The module's own bound method, put on the instance: the same code.
+        bound = copy_graph_module(traced)
+        bound.forward = bound.forward
+        self.assertTrue(by(bound))
+
+        on_the_class = copy_graph_module(traced)
+        type(on_the_class).forward = lambda self, *inputs: traced(*inputs)
+        self.assertFalse(by(on_the_class))
+        on_the_class.recompile()
+        self.assertTrue(by(on_the_class))
+
+        # Another module's code, for a graph that reads the same.
+        other = copy_graph_module(traced)
+        type(other).forward = type(traced).forward
+        self.assertTrue(by(other))
+        self.assertFalse(runs_its_graph(other, traced.forward))
+
+        edited = copy_graph_module(traced)
+        (output,) = edited.graph.find_nodes(op="output")
+        with edited.graph.inserting_before(output):
+            negated = edited.graph.call_function(aten.neg.default, output.args)
+        output.args = (negated,)
+        self.assertFalse(by(edited))
+        self.assertEqual(run_of(edited, traced)[1], False)
+        edited.recompile()
+        self.assertTrue(by(edited))
+        # Its own code, of a graph that is not the traced one any more.
+        self.assertEqual(run_of(edited, traced)[1], False)
+        self.assertEqual(run_of(edited, copy_graph_module(edited))[1], True)
+
+        # A target of the same name in the place of the one the code was
+        # compiled for: the code calls the old one.
+        def first(t):
+            return t + 1
+
+        def second(t):
+            return t + 2
+
+        second.__name__ = second.__qualname__ = first.__name__
+        g = torch.fx.Graph()
+        g.output(g.call_function(first, (g.placeholder("x"),)))
+        renamed = torch.fx.GraphModule(torch.nn.Module(), g)
+        self.assertTrue(by(renamed))
+        (call,) = renamed.graph.find_nodes(op="call_function", target=first)
+        call.target = second
+        self.assertEqual(renamed.graph.python_code("self").src, renamed._code)
+        self.assertFalse(by(renamed))
+
+        # A subclass with a forward of its own: torch.fx puts the graph's
+        # code on a class of the instance, in front of it.
+        class Sub(torch.fx.GraphModule):
+            def forward(self, *inputs):
+                raise AssertionError("the subclass's forward ran")
+
+        sub = Sub(traced, copy.deepcopy(traced.graph))
+        self.assertTrue(by(sub))
+        x = torch.zeros(3, device=device)
+        self.assertEqual(sub.forward(x).shape, (3,))
+
+        # What a graph of lower_to's form calls is its one function, not
+        # the module's forward.
+        lowered = vm.lower_to(traced, lambda *inputs: traced(*inputs))
+        run, operators = run_of(lowered, traced)
+        self.assertIs(run, next(iter(lowered.graph.nodes)).next.target)
+        self.assertEqual(operators, False)
+
+        from torch.fx.experimental import _config as fx_config
+
+        with unittest.mock.patch.object(fx_config, "enrich_profiler_metadata", True):
+            enriched = copy_graph_module(traced)
+            self.assertFalse(by(enriched))
+
+
+instantiate_device_type_tests(TestVmWhatRuns, globals())
+
+
+def rewrites_calls(gm, target):
+    nodes = gm.graph.nodes
+    return [n for n in nodes if n.op == "call_function" and n.target is target]
+
+
+def rewrites_drop_times_one(gm, input_types):
+    """``x * 1`` replaced by ``x``: the result is the input."""
+    for node in rewrites_calls(gm, torch.ops.aten.mul.Tensor):
+        if node.args[1] == 1:
+            node.replace_all_uses_with(node.args[0])
+            gm.graph.erase_node(node)
+    gm.recompile()
+    return gm
+
+
+def rewrites_in_a_new_module(gm, input_types):
+    """The same, on a copy of the graph that the pass returns."""
+    from torch.vm._graph import copy_graph_module
+
+    return rewrites_drop_times_one(copy_graph_module(gm), input_types)
+
+
+def rewrites_retarget(old, new, recompile=True, of_an_input=False):
+    """A block pass that puts the operator ``new`` in the place of ``old``
+    (only where its first argument is an input: ``of_an_input``)."""
+
+    def rewrite(gm, input_types):
+        for node in rewrites_calls(gm, old):
+            if of_an_input and node.args[0].op != "placeholder":
+                continue
+            node.target = new
+            node.kwargs = {}
+        if recompile:
+            gm.recompile()
+        return gm
+
+    rewrite.__name__ = f"rewrites_to_{new.__name__}"
+    return rewrite
+
+
+def rewrites_drop_clone(gm, input_types):
+    """``z.clone()`` replaced by ``z``: two results are one tensor."""
+    for node in rewrites_calls(gm, torch.ops.aten.clone.default):
+        node.replace_all_uses_with(node.args[0])
+        gm.graph.erase_node(node)
+    gm.recompile()
+    return gm
+
+
+def rewrites_match_to_alias(gm, input_types):
+    """``Match.replace`` with an operator: a view of the input."""
+    for found in vm.match(gm, lambda t: t * 1):
+        found.replace(torch.ops.aten.alias.default, found.inputs)
+    return gm
+
+
+REWRITES_KEPT = {}
+
+
+def rewrites_kept_exp(gm, input_types):
+    """``exp`` replaced by a custom operator whose kernel hands back a
+    tensor it keeps and writes again on every call."""
+    if "operator" not in REWRITES_KEPT:
+
+        @torch.library.custom_op("vm_gate::rewrites_kept_exp", mutates_args=())
+        def kept_exp(t: torch.Tensor) -> torch.Tensor:
+            made = t.exp()
+            return REWRITES_KEPT.setdefault(t.shape, torch.empty_like(made)).copy_(made)
+
+        REWRITES_KEPT["operator"] = torch.ops.vm_gate.rewrites_kept_exp.default
+    for node in rewrites_calls(gm, torch.ops.aten.exp.default):
+        node.target = REWRITES_KEPT["operator"]
+    gm.recompile()
+    return gm
+
+
+def rewrites_reorder(gm, input_types):
+    """``x * 1`` moved behind the other operators."""
+    (times_one,) = (
+        n for n in rewrites_calls(gm, torch.ops.aten.mul.Tensor) if n.args[1] == 1
+    )
+    (output,) = gm.graph.find_nodes(op="output")
+    output.prepend(times_one)
+    gm.recompile()
+    return gm
+
+
+def rewrites_guards(gm, input_types):
+    """A block pass that adds a guard which varies between calls, and
+    leaves the graph as it is."""
+    vm.guard(gm, vm.placeholder(gm, 0), vm.Aligned(16))
+    return gm
+
+
+def rewrites_clone(x):
+    y = x.sin() * 2 + 1
+    return x.clone(), (y @ y.t()).cos().tanh().exp()
+
+
+def rewrites_made_and_clone(x):
+    y = x.sin() * 2 + 1
+    z = (y @ y.t()).cos().tanh().exp()
+    return z, z.clone()
+
+
+def rewrites_adds(x):
+    y = x + 1
+    y = y.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()
+
+
+def rewrites_adds_to_a_view(x):
+    y = x.view(-1) + 1
+    y = y.sin() * 2 + 1
+    return (y * y).cos().tanh().exp()
+
+
+def rewrites_adds_in_place(x):
+    x.add_(1)
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()
+
+
+def rewrites_where(outs, x):
+    """For each result where it is and what it carries, as a program can
+    tell: the argument itself, in the argument's storage, the very tensor
+    or in the storage of an earlier result, a view and of what."""
+    rows = []
+    for i, t in enumerate(outs):
+        storage = t.untyped_storage()._cdata
+        rows.append(
+            {
+                "is the input": t is x,
+                "in the input": storage == x.untyped_storage()._cdata,
+                "is result": [j for j in range(i) if outs[j] is t],
+                "in result": [
+                    j for j in range(i) if outs[j].untyped_storage()._cdata == storage
+                ],
+                "view": t._is_view(),
+                "of the input": t._base is x,
+                "requires_grad": t.requires_grad,
+                "version": t._version,
+                "layout": (t.shape, t.stride(), t.storage_offset(), t.dtype, t.device),
+            }
+        )
+    return rows
+
+
+# Block passes that rewrite a graph with torch's own operators and keep its
+# values, each with a body whose results it puts where the program's are
+# not: (the body, the pass).
+REWRITES = {
+    "times_one_dropped": (results_times_one, lambda: rewrites_drop_times_one),
+    "times_one_dropped_in_a_new_module": (
+        results_times_one,
+        lambda: rewrites_in_a_new_module,
+    ),
+    "clone_to_alias": (
+        rewrites_clone,
+        lambda: rewrites_retarget(
+            torch.ops.aten.clone.default, torch.ops.aten.alias.default
+        ),
+    ),
+    "clone_to_alias_without_recompile": (
+        rewrites_clone,
+        lambda: rewrites_retarget(
+            torch.ops.aten.clone.default, torch.ops.aten.alias.default, False
+        ),
+    ),
+    "times_one_matched_to_alias": (results_times_one, lambda: rewrites_match_to_alias),
+    "clone_to_contiguous": (
+        rewrites_clone,
+        lambda: rewrites_retarget(
+            torch.ops.aten.clone.default, torch.ops.aten.contiguous.default
+        ),
+    ),
+    "clone_dropped": (rewrites_made_and_clone, lambda: rewrites_drop_clone),
+    "exp_to_an_operator_that_keeps_its_result": (
+        results_new,
+        lambda: rewrites_kept_exp,
+    ),
+    "reordered": (results_times_one, lambda: rewrites_reorder),
+}
+# Rewrites that put an operator which writes to an input where the program
+# writes to none: (the body, the pass).
+REWRITES_THAT_WRITE = {
+    "add_to_add_": (
+        rewrites_adds,
+        lambda: rewrites_retarget(
+            torch.ops.aten.add.Tensor, torch.ops.aten.add_.Tensor, True, True
+        ),
+    ),
+    "add_to_add__through_a_view": (
+        rewrites_adds_to_a_view,
+        lambda: rewrites_retarget(
+            torch.ops.aten.add.Tensor, torch.ops.aten.add_.Tensor
+        ),
+    ),
+}
+# Block passes that leave the graph they are given as it is.
+REWRITES_OF_NOTHING = {
+    "noop": lambda: (runs_noop,),
+    "read": lambda: (taken_reads,),
+    "static_parameters": lambda: (vm.passes.static_parameters,),
+    "guards": lambda: (rewrites_guards,),
+    "several": lambda: (runs_noop, taken_reads, vm.passes.static_parameters),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmRewrittenGraphs(TestCase):
+    """A region hands out what its function made as it is only where the
+    function runs the graph the first block pass was given, node for node.
+    A graph a pass changed is the pass's own, whatever its nodes are: its
+    results are handed out where the traced call had them (copies of what
+    the program has in memory of its own), since a rewrite with torch's
+    operators can move a result as any lowering can. A rewrite that writes
+    to an input the graph did not write is dropped, loudly. Passes that
+    change nothing cost no copy."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def counted(self):
+        from torch._rust_inductor import results
+
+        return unittest.mock.patch.object(results, "hand_out", wraps=results.hand_out)
+
+    def several(self, out):
+        return out if isinstance(out, tuple) else (out,)
+
+    @parametrize("rewrite", list(REWRITES))
+    @checks_isolated
+    def test_a_rewrite_that_moves_a_result(self, device, rewrite):
+        fn, block = REWRITES[rewrite]
+        compiled = vm(fn, passes=runs_passes(block()))
+        kept = []
+        for call in range(12):
+            if call == 6:
+                before = self.runs(compiled)
+            x, same = (results_input(call, device) for _ in range(2))
+            with self.counted() as hand_out:
+                got = self.several(compiled(x))
+            want = self.several(fn(same))
+            where = f"call {call}"
+            self.assertEqual(got, want, msg=where, **RESULTS_CLOSE)
+            self.assertEqual(rewrites_where(got, x), rewrites_where(want, same), where)
+            self.assertEqual(x, same, msg=where)
+            # What the program kept of earlier calls is as it was.
+            for earlier, results, values in kept:
+                self.assertEqual(results, values, msg=f"{where}, kept from {earlier}")
+            kept.append((call, got, [t.clone() for t in got]))
+            if call >= 6:
+                # The pass's graph ran, and its results were copied out.
+                self.assertEqual(hand_out.call_count, 1, where)
+        self.assertEqual(self.runs(compiled) - before, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        # A write to a result shows nowhere else.
+        x, same = (results_input(100, device) for _ in range(2))
+        got = self.several(compiled(x))
+        for k in range(len(got)):
+            got[k].zero_()
+            self.assertEqual(x, same)
+            others = [t for j, t in enumerate(got) if j != k]
+            wanted = [t for j, t in enumerate(self.several(fn(same))) if j != k]
+            self.assertEqual(others[k:], wanted[k:], **RESULTS_CLOSE)
+
+    @parametrize("rewrite", list(REWRITES_THAT_WRITE))
+    @checks_isolated
+    def test_a_rewrite_that_writes_to_an_input(self, device, rewrite):
+        fn, block = REWRITES_THAT_WRITE[rewrite]
+        compiled = vm(fn, passes=runs_passes(block()))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for call in range(12):
+                if call == 6:
+                    before = self.runs(compiled)
+                x, same = (results_input(call, device) for _ in range(2))
+                with self.counted() as hand_out:
+                    got = compiled(x)
+                where = f"call {call}"
+                self.assertEqual(got, fn(same), msg=where, **RESULTS_CLOSE)
+                self.assertEqual(x, same, msg=where)
+                # The graph as traced ran: nothing to copy.
+                self.assertEqual(hand_out.call_count, 0, where)
+        self.assertEqual(self.runs(compiled) - before, 6)
+        # Said aloud, and where `vm.explain` shows what the passes did.
+        said = [str(w.message) for w in caught if "may write to" in str(w.message)]
+        self.assertGreater(len(said), 0)
+        self.assertIn("which the graph it was given does not write", said[0])
+        notes = [line for line in vm.explain(compiled).splitlines() if "note:" in line]
+        self.assertGreater(len(notes), 0)
+        for note in notes:
+            self.assertRegex(note, "may write to .*, which .* does not write; dropped")
+
+    @checks_isolated
+    def test_a_rewrite_of_a_write_the_graph_has(self, device):
+        # `x.add_(1)` as `x.sub_(-1)`: the input the pass's graph writes is
+        # one the graph it was given writes. Its graph runs.
+        aten = torch.ops.aten
+
+        def rewrite(gm, input_types):
+            for node in rewrites_calls(gm, aten.add_.Tensor):
+                node.target = aten.sub_.Tensor
+                node.args = (node.args[0], -node.args[1])
+            gm.recompile()
+            return gm
+
+        fn = rewrites_adds_in_place
+        compiled = vm(fn, passes=runs_passes(rewrite))
+        for call in range(12):
+            if call == 6:
+                before = self.runs(compiled)
+            x, same = (results_input(call, device) for _ in range(2))
+            with self.counted() as hand_out:
+                got = compiled(x)
+            self.assertEqual(got, fn(same), msg=f"call {call}", **RESULTS_CLOSE)
+            self.assertEqual(x, same, msg=f"call {call}", **RESULTS_CLOSE)
+            if call >= 6:
+                self.assertEqual(hand_out.call_count, 1)
+        self.assertEqual(self.runs(compiled) - before, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+
+    @parametrize("passes", list(REWRITES_OF_NOTHING))
+    @parametrize("body", ("head", "times_one", "weights"))
+    @checks_isolated
+    def test_passes_that_change_nothing(self, device, passes, body):
+        # A view of a tensor the region made stays the view it is, `x * 1`
+        # is the operator's own tensor, a weight is itself: nothing is
+        # copied. (The graph the passes are given has the region's
+        # constants as inputs already.)
+        if body == "weights":
+            fn = TakenWeights().to(device)
+        else:
+            fn = {"head": taken_head, "times_one": results_times_one}[body]
+        compiled = vm(fn, passes=runs_passes(*REWRITES_OF_NOTHING[passes]()))
+        for call in range(12):
+            if call == 6:
+                before = self.runs(compiled)
+            # With the guard, every other call runs the version below.
+            x = torch.randn(4 * 8 + 4, device=device)[call % 2 :][: 4 * 8].view(4, 8)
+            same = x.clone()
+            with self.counted() as hand_out:
+                got = self.several(compiled(x))
+            want = self.several(fn(same))
+            where = f"call {call}"
+            self.assertEqual(got, want, msg=where, **RESULTS_CLOSE)
+            self.assertEqual(hand_out.call_count, 0, where)
+            if body == "weights":
+                self.assertIs(got[0], fn.weight)
+                self.assertIs(got[1]._base, fn.weight)
+                continue
+            self.assertEqual(rewrites_where(got, x), rewrites_where(want, same), where)
+            if body == "head":
+                self.assertEqual(got[0]._base, want[0]._base, **RESULTS_CLOSE)
+        self.assertEqual(self.runs(compiled) - before, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        if passes == "guards":
+            hits = [version.hits for version in vm.versions(compiled)]
+            self.assertEqual([count > 0 for count in hits], [True, True])
+
+    def test_the_inputs_a_graph_may_write(self, device):
+        from torch._rust_inductor import inputs_written
+
+        aten = torch.ops.aten
+        tensors = [torch.ones(4, 8, device=device) for _ in range(3)]
+
+        def graph(build):
+            g = torch.fx.Graph()
+            inputs = [g.placeholder(name) for name in ("a", "b", "c")]
+            g.output(build(g, *inputs))
+            return torch.fx.GraphModule(torch.nn.Module(), g)
+
+        def call(g, target, *args, **kwargs):
+            return g.call_function(target, args, kwargs)
+
+        def statistics(training):
+            def build(g, a, b, c):
+                return call(
+                    g,
+                    aten.batch_norm.default,
+                    a,
+                    None,
+                    None,
+                    b,
+                    c,
+                    training,
+                    0.1,
+                    1e-5,
+                    True,
+                )
+
+            return build
+
+        cases = {
+            "none": (lambda g, a, b, c: call(g, aten.add.Tensor, a, b), set()),
+            "an input": (lambda g, a, b, c: call(g, aten.add_.Tensor, b, a), {1}),
+            "a view of one": (
+                lambda g, a, b, c: call(
+                    g, aten.mul_.Tensor, call(g, aten.view.default, c, [-1]), 2
+                ),
+                {2},
+            ),
+            "what a reshape gave": (
+                lambda g, a, b, c: call(
+                    g, aten.mul_.Tensor, call(g, aten.reshape.default, a, [-1]), 2
+                ),
+                {0},
+            ),
+            "a tensor the graph made": (
+                lambda g, a, b, c: call(
+                    g, aten.add_.Tensor, call(g, aten.clone.default, a), b
+                ),
+                set(),
+            ),
+            "an out=": (
+                lambda g, a, b, c: call(g, aten.add.out, a, b, out=c),
+                {2},
+            ),
+            "the statistics of a normalization": (statistics(True), {1, 2}),
+            "a function": (lambda g, a, b, c: call(g, taken_cos, a), set()),
+        }
+        for what, (build, written) in cases.items():
+            with self.subTest(what=what):
+                self.assertEqual(inputs_written(graph(build), tensors), written)
+        # Two inputs in one storage: a write to one may be a write to both.
+        shared = [tensors[0], tensors[0][1:], tensors[2]]
+        build = cases["an input"][0]
+        self.assertEqual(inputs_written(graph(build), shared), {0, 1})
+
+
+instantiate_device_type_tests(TestVmRewrittenGraphs, globals())
+
+
+def kept_tail(x):
+    y = x.sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()
+
+
+def kept_written(x):
+    z = kept_tail(x)
+    z.add_(1)
+    z.mul_(2)
+    return z, x.cos() * 2
+
+
+def kept_pinned(x):
+    z = kept_tail(x)
+    return z.pin_memory(), z.sum()
+
+
+def kept_pinned_part(x):
+    return kept_tail(x).pin_memory()[1:, ::2]
+
+
+def kept_dtypes(x):
+    z = kept_tail(x)
+    return z.sum(), z.double(), z.long(), z > 1, z.half(), torch.complex(z, z)
+
+
+def kept_laid_out(x):
+    z = kept_tail(x)
+    whole = z.reshape(1, 2, 2, 4).clone(memory_format=torch.channels_last)
+    return z.t().clone(), z[:, ::2].clone(), whole
+
+
+def kept_elsewhere(x):
+    z = kept_tail(x)
+    return z.to("meta"), z.cpu()
+
+
+def kept_detached(x):
+    return kept_tail(x).detach()
+
+
+def kept_complex(x):
+    z = kept_tail(x)
+    return torch.complex(z, z * 2), z * 3
+
+
+def kept_with_bits(gm, input_types):
+    """A lowering that returns each value with a bit: a complex result as
+    the conjugate of its conjugate, a real one as the negative of its
+    negative."""
+    run = gm.forward
+
+    def marked(*inputs):
+        return [
+            torch.conj(torch.conj_physical(t))
+            if t.is_complex()
+            else torch._neg_view(torch.neg(t))
+            for t in run(*inputs)
+        ]
+
+    return vm.lower_to(gm, marked)
+
+
+def kept_runs_its_forward(gm, input_types):
+    """A lowering that is the graph's own code, called through
+    ``lower_to``: what it returns is pinned where the program's is."""
+    run = gm.forward
+    return vm.lower_to(gm, lambda *inputs: run(*inputs))
+
+
+def kept_row(t):
+    """What a result carries beside its values."""
+    strided = t.layout is torch.strided
+    return {
+        "class": type(t),
+        "attributes": sorted(vars(t)),
+        "pinned": t.is_pinned() if t.device.type == "cpu" else False,
+        "bits": (t.is_conj(), t.is_neg()),
+        "grad": (t.requires_grad, t.is_leaf, t.grad_fn is None, t.retains_grad),
+        "layout": (t.layout, t.dtype, t.device, t.shape),
+        "strides": (t.stride(), t.storage_offset()) if strided else None,
+        "version": None if t.is_inference() else t._version,
+        "inference": t.is_inference(),
+        "meta": t.is_meta,
+    }
+
+
+# Pass lists whose results are copies, on every device: a kernel that
+# hands back a tensor it keeps, Inductor, Inductor inside CUDA graphs.
+KEPT_LOWERINGS = {
+    "kernel": lambda: (
+        vm.swap(["cos", "tanh", "exp"], runs_kept_kernel(), check=False),
+    ),
+    "inductor": lambda: RESULTS_LOWERINGS["inductor"],
+    "fast": lambda: RESULTS_LOWERINGS["fast"],
+}
+# What a result carries beside its values, by a body whose results carry
+# it: (the body, how it is called: with an input that requires grad, and
+# under which mode).
+KEPT = {
+    "version_counter": (kept_written, False, None),
+    "dtypes_and_no_dimension": (kept_dtypes, False, None),
+    "sizes_strides_memory_format": (kept_laid_out, False, None),
+    "history": (kept_tail, True, None),
+    "no_history_under_no_grad": (kept_tail, True, torch.no_grad),
+    "no_history_of_a_detached_result": (kept_detached, True, None),
+    "inference_tensor": (kept_tail, False, torch.inference_mode),
+    "device": (kept_elsewhere, False, None),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmCopiedResults(TestCase):
+    """What a region copies out of a pass's graph carries what eager's
+    result carries: pinned memory, the version counter, no conjugate or
+    negative bit, whether it requires grad and its history, its layout,
+    sizes, strides, offset, dtype and device, being an inference tensor.
+    (The rest of what a tensor can carry is not made inside a region: see
+    torch/_rust_inductor/results.py.)"""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def runs(self, compiled):
+        return sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+
+    def counted(self):
+        from torch._rust_inductor import results
+
+        return unittest.mock.patch.object(results, "hand_out", wraps=results.hand_out)
+
+    def several(self, out):
+        return out if isinstance(out, tuple) else (out,)
+
+    def walk(
+        self, fn, passes, device, grad=False, mode=None, close=RESULTS_CLOSE, each=None
+    ):
+        """Twelve calls of ``fn`` on torch.vm beside eager; the results of
+        the last six, which a region made and copied out (``each``: called
+        with them right after the call)."""
+        compiled = vm(fn, passes=passes)
+        under = mode or contextlib.nullcontext
+        outcomes = []
+        for call in range(12):
+            if call == 6:
+                before = self.runs(compiled)
+            x, same = (results_input(call, device) for _ in range(2))
+            if grad:
+                x.requires_grad_()
+                same.requires_grad_()
+            with under(), self.counted() as hand_out:
+                got = self.several(compiled(x))
+            with under():
+                want = self.several(fn(same))
+            where = f"call {call}"
+            self.assertEqual(
+                [kept_row(t) for t in got], [kept_row(t) for t in want], where
+            )
+            for mine, theirs in zip(got, want):
+                if not mine.is_meta:
+                    self.assertEqual(mine, theirs, msg=where, **close)
+            if call >= 6:
+                self.assertEqual(hand_out.call_count, 1, where)
+                outcomes.append((got, want, x, same))
+                if each is not None:
+                    each(got, want, x, same)
+        self.assertEqual(self.runs(compiled) - before, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        return outcomes
+
+    @parametrize("lowering", list(KEPT_LOWERINGS))
+    @parametrize("what", list(KEPT))
+    @checks_isolated
+    def test_a_copy_has_what_the_result_carries(self, device, what, lowering):
+        fn, grad, mode = KEPT[what]
+        # One step of a 16-bit float.
+        half = {"atol": 0.02, "rtol": 0.02} if what.startswith("dtypes") else {}
+        close = {**RESULTS_CLOSE, **half}
+        passes = runs_passes(*KEPT_LOWERINGS[lowering]())
+
+        def gradients(got, want, x, same):
+            # Before the next call: no backward is pending across calls.
+            grads = [
+                torch.autograd.grad(out[0].sum(), at)[0]
+                for out, at in ((got, x), (want, same))
+            ]
+            self.assertEqual(grads[0], grads[1], **RESULTS_CLOSE)
+
+        each = gradients if what == "history" else None
+        outcomes = self.walk(fn, passes, device, grad, mode, close, each)
+        if what == "version_counter":
+            for got, _, _, _ in outcomes:
+                self.assertEqual([t._version for t in got], [2, 0])
+
+    @onlyAccelerator
+    @parametrize(
+        "cell",
+        ("pool_whole", "kernel_whole", "kernel_part", "forward_whole", "forward_part"),
+    )
+    @checks_isolated
+    def test_a_copy_is_pinned_where_the_result_is(self, device, cell):
+        # CPU tensors, pinned for a device that is there. A lowering that
+        # hands back tensors it keeps (not pinned, and laid out its own
+        # way: for a whole tensor only), a kernel in front of `pin_memory`,
+        # the graph's own code through `lower_to` (pinned). (Inductor has
+        # no `pin_memory`, raises, and is dropped.)
+        lowering, body = cell.split("_")
+        fn = {"whole": kept_pinned, "part": kept_pinned_part}[body]
+        block = {
+            "pool": lambda: (TakenPool(),),
+            "kernel": KEPT_LOWERINGS["kernel"],
+            "forward": lambda: (kept_runs_its_forward,),
+        }[lowering]
+        passes = runs_passes(*block())
+        outcomes = self.walk(fn, passes, "cpu")
+        self.assertEqual(
+            len({got[0].untyped_storage()._cdata for got, *_ in outcomes}), 6
+        )
+        for got, want, _, _ in outcomes:
+            self.assertEqual((got[0].is_pinned(), want[0].is_pinned()), (True, True))
+            # On the device without a pageable copy, as a pinned tensor goes.
+            self.assertEqual(got[0].to(device, non_blocking=True), want[0].to(device))
+        if body == "whole":
+            self.assertEqual([got[1].is_pinned() for got, *_ in outcomes], [False] * 6)
+
+    @checks_isolated
+    def test_a_copy_has_no_bit_the_result_has_not(self, device):
+        outcomes = self.walk(kept_complex, runs_passes(kept_with_bits), device)
+        for got, want, _, _ in outcomes:
+            bits = [(t.is_conj(), t.is_neg()) for t in got]
+            self.assertEqual(bits, [(False, False)] * 2)
+            self.assertEqual([t.dtype for t in got], [t.dtype for t in want])
+
+    def test_what_a_copy_keeps_of_what_was_returned(self, device):
+        from torch._rust_inductor import results
+
+        base = torch.randn(4, 6, device=device)
+        leaf = torch.randn(3, device=device, requires_grad=True)
+        returned = {
+            "plain": base.clone(),
+            "transposed": base.t(),
+            "a part of a storage": base[1:, ::2],
+            "expanded": base[:1].expand(4, 6),
+            "no dimension": base.sum(),
+            "no element": base[:0],
+            "integers": base.long(),
+            "booleans": base > 0,
+            "half": base.half(),
+            "complex": torch.complex(base, base),
+            "a leaf that requires grad": leaf,
+            "with a history": leaf * 2,
+            "meta": base.to("meta"),
+            "channels last": base.reshape(1, 2, 3, 4).contiguous(
+                memory_format=torch.channels_last
+            ),
+        }
+        for what, t in returned.items():
+            with self.subTest(what=what):
+                (copy,) = results.hand_out([t], [], [None])
+                self.assertIsNot(copy, t)
+                self.assertEqual(kept_row(copy), {**kept_row(t), "version": 0})
+                if not t.is_meta:
+                    self.assertEqual(copy, t)
+                    self.assertNotEqual(
+                        copy.untyped_storage()._cdata, t.untyped_storage()._cdata
+                    )
+        # Of the traced call's result: its version counter, and no bit.
+        written = base.clone()
+        written.add_(1).mul_(2)
+        where = results.places([written, base * 2], [base])
+        self.assertEqual(where, [("own", (False, 2)), None])
+        made = [base * 3, base * 4]
+        copies = results.hand_out(made, [base], where)
+        self.assertEqual([t._version for t in copies], [2, 0])
+        self.assertEqual(copies, made)
+        with torch.inference_mode():
+            self.assertEqual(results.places([torch.ones(2, device=device)], []), [None])
+        values = torch.complex(base, base * 2)
+        for what, marked in {
+            "conjugate": torch.conj(torch.conj_physical(values)),
+            "negative": torch._neg_view(torch.neg(base)),
+            "both": torch._neg_view(torch.conj(torch.conj_physical(-values))),
+        }.items():
+            with self.subTest(bit=what):
+                (copy,) = results.hand_out([marked], [], [None])
+                self.assertEqual((copy.is_conj(), copy.is_neg()), (False, False))
+                self.assertEqual(copy, base if what == "negative" else values)
+        # A view of an argument that comes back with a bit is not the
+        # program's view of it.
+        (inside,) = results.places([values[1:]], [values])
+        self.assertEqual(inside, ("in", 0))
+        with self.assertRaisesRegex(
+            RuntimeError, "with the conjugate or the negative bit"
+        ):
+            results.hand_out([torch.conj(values)[1:]], [values], [inside])
+
+    @onlyAccelerator
+    def test_what_a_copy_keeps_of_pinned_memory(self, device):
+        from torch._rust_inductor import results
+
+        base = torch.randn(4, 6)
+        pinned = (base * 2).pin_memory()
+        where = results.places([pinned, pinned.clone(), base[1:]], [base])
+        self.assertEqual(where, [("own", (True, 0)), None, ("in", 0)])
+        part = results.places([pinned[1:, ::2]], [base])
+        self.assertEqual(part, [("own", (True, 0))])
+        # Whatever was returned, pinned or not, with or without a history.
+        leaf = torch.randn(4, 6, requires_grad=True)
+        for what, t in {
+            "pinned": pinned,
+            "not pinned": base * 2,
+            "a part": (base * 2)[1:, ::2],
+            "a pinned part": pinned[1:, ::2],
+            "with a history": leaf * 2,
+            "a leaf": leaf,
+        }.items():
+            with self.subTest(returned=what):
+                (copy,) = results.hand_out([t], [base], where[:1])
+                self.assertTrue(copy.is_pinned())
+                self.assertEqual(copy._version, 0)
+                self.assertEqual(copy, t)
+                self.assertEqual(
+                    (copy.shape, copy.stride(), copy.storage_offset()),
+                    (t.shape, t.stride(), t.storage_offset()),
+                )
+                self.assertEqual(
+                    (copy.requires_grad, copy.is_leaf), (t.requires_grad, t.is_leaf)
+                )
+                self.assertNotEqual(
+                    copy.untyped_storage()._cdata, t.untyped_storage()._cdata
+                )
+        (plain,) = results.hand_out([pinned], [base], [None])
+        self.assertFalse(plain.is_pinned())
+        # Pinned and written in place.
+        written = (base * 2).pin_memory().add_(1).mul_(2)
+        (both,) = results.places([written], [base])
+        self.assertEqual(both, ("own", (True, 2)))
+        (copy,) = results.hand_out([base * 3], [base], [both])
+        self.assertEqual((copy.is_pinned(), copy._version), (True, 2))
+
+
+instantiate_device_type_tests(TestVmCopiedResults, globals())
+
+
+# What hands a tensor's memory out when it is called on one: PyTorch is asked
+# for a writable pointer, which ends a vm.Unwritten on the tensor and copies a
+# storage that shares its memory lazily.
+POINTER_CALLS = ("data_ptr", "numpy", "__array__", "__dlpack__", "to_dlpack")
+# The calls of those in torch/vm and torch/_rust_inductor, by file and
+# function: the one a CUDA graph capture ends the guards by.
+POINTER_CALLERS = {("vm/_unwritten.py", "_clear_marks", "data_ptr")}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmResultsAskForNoPointer(TestCase):
+    """Saying where the results of a traced call are, and handing a region's
+    results out, reads where tensors are and asks PyTorch for no writable
+    pointer to one: a copy-on-write mark (what vm.Unwritten puts on a weight;
+    what a lazy clone shares its memory by) is where it was afterwards, on
+    every argument and on every result, whatever place the result has."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def marked(self, tensors):
+        return [torch._C._is_cow_tensor(t) for t in tensors]
+
+    def test_places_and_hand_out_leave_every_mark(self, device):
+        from torch._rust_inductor import results
+
+        a, b = torch.randn(4, 8, device=device), torch.randn(16, device=device)
+        w = torch.nn.Parameter(torch.randn(8, 8, device=device))
+        new, written = torch.randn(4, device=device), torch.randn(4, device=device)
+        written.add_(1)
+        program = [a, b, w, new, written]
+        with torch.no_grad():
+            for t in program:
+                # As vm.Unwritten marks a weight: the clone is dropped at once.
+                torch._lazy_clone(t.detach())
+        self.assertEqual(self.marked(program), [True] * 5)
+        arguments = [a, 2.5, b[2:10], w]
+        # Every place a result can have, each over marked memory.
+        where = results.places([a, a[1:], b[12:], new, new, written, w, 2.5], arguments)
+        own = None
+        self.assertEqual(
+            where,
+            [
+                ("is", 0),
+                ("in", 0),
+                ("in", 2),
+                own,
+                ("again", 3),
+                ("own", (False, 1)),
+                ("is", 3),
+                own,
+            ],
+        )
+        self.assertEqual(self.marked(program), [True] * 5)
+        # What a lowering returned for them, marked memory too where a copy
+        # is made of it (a weight handed back itself).
+        made = [new, a[1:], b[12:], w, new, a, new, 2.5]
+        out = results.hand_out(made, arguments, where)
+        self.assertEqual(self.marked(program), [True] * 5)
+        self.assertIs(out[0], a)
+        self.assertIs(out[1], made[1])
+        self.assertIs(out[2], made[2])
+        self.assertIsNot(out[3], w)
+        self.assertEqual(out[3], w)
+        self.assertIs(out[4], out[3])
+        self.assertEqual((out[5], out[5]._version), (a, 1))
+        self.assertIs(out[6], w)
+        # A copy is memory of its own, with no mark.
+        self.assertEqual(self.marked([out[3], out[5]]), [False, False])
+
+    def test_lazy_clone_is_memory_shared(self, device):
+        # A result that still shares memory through a storage of its own (a
+        # lazy clone that nobody has written yet) is said as it stands,
+        # Shared: nothing is copied to tell the two apart.
+        from torch._rust_inductor import results
+
+        a, new = torch.randn(4, 8, device=device), torch.randn(4, device=device)
+        of_a, of_new = torch._lazy_clone(a), torch._lazy_clone(new)
+        for shared in ([of_a], [new, of_new]):
+            with self.assertRaises(results.Shared):
+                results.places(shared, [a])
+        self.assertEqual(self.marked([a, of_a, new, of_new]), [True] * 4)
+        self.assertEqual(torch._C._data_address(of_a), torch._C._data_address(a))
+        self.assertEqual(torch._C._data_address(of_new), torch._C._data_address(new))
+        # Written, each clone is in memory of its own.
+        of_a.add_(1)
+        of_new.add_(1)
+        written = ("own", (False, 1))
+        self.assertEqual(
+            results.places([of_a, new, of_new], [a]), [written, None, written]
+        )
+
+    def test_which_code_of_the_engine_asks_for_a_pointer(self, device):
+        # By name: every call of a method that hands a tensor's memory out,
+        # in the two Python packages of the engine.
+        root = os.path.dirname(os.path.abspath(torch.__file__))
+        callers, files = set(), 0
+        for package in ("vm", "_rust_inductor"):
+            for path in sorted(glob.glob(os.path.join(root, package, "*.py"))):
+                files += 1
+                with open(path) as f:
+                    tree = ast.parse(f.read())
+                for fn in ast.walk(tree):
+                    if not isinstance(fn, ast.FunctionDef):
+                        continue
+                    for node in ast.walk(fn):
+                        if (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and node.func.attr in POINTER_CALLS
+                        ):
+                            file = f"{package}/{os.path.basename(path)}"
+                            callers.add((file, fn.name, node.func.attr))
+        self.assertGreater(files, 12)
+        self.assertEqual(callers, POINTER_CALLERS)
+
+
+instantiate_device_type_tests(TestVmResultsAskForNoPointer, globals())
 
 
 if __name__ == "__main__":

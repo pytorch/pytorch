@@ -39,9 +39,31 @@ call that differs is traced for itself. A graph that may reach outside its
 tensors' elements (``as_strided``, ``set_``) is not lowered: with a pass that
 lowers there is no region for it.
 
-Without ``passes``, ``torch.vm(fn)`` runs the VM's own passes and compiles
-regions with Inductor. Regions and bypassing cold code are process-wide once
-a function's schedule turns them on: run one function on the VM per process.
+A block pass that returns anything but the graph it was given (a callable
+through ``vm.lower_to``, a kernel through ``vm.swap``, ``vm.passes.Autograd``,
+or the graph rewritten, whatever its nodes are) has taken the region's
+execution over: what it returns is taken for the block's values, and the
+region hands out each result where the traced call had it (an input itself,
+a view of an input, or memory of its own, which is a copy made on every
+call: see ``vm.passes.Inductor`` for what a copy costs and does not keep).
+Block passes that leave the graph as it is (they read it, mark its nodes,
+add guards) cost no copy: the region runs the program's operators and hands
+out what they made. A pass whose graph has an operator that may write to an
+input which the graph it was given does not write is dropped for that
+region, with a warning: no copy takes such a write back.
+
+Without ``passes``, ``torch.vm(fn)`` runs the VM's own passes
+(``vm.DEFAULT_PASSES``): a region runs its graph as it was traced, with
+torch's operators, and nothing is compiled. ``vm.FAST`` is the list that
+compiles: the same passes, then ``vm.passes.static_parameters`` and
+``vm.passes.Inductor`` with CUDA graphs that read the weights where they
+are. Its regions hand out copies of what Inductor returns, which costs
+time on every call (measured on one machine, on a GPU: 4% to 8% of a call
+that is one region, and more than the call itself for one of thirty small
+regions) and does not keep everything of eager's: ``vm.passes.Inductor``
+has the list. Regions and bypassing cold
+code are process-wide once a function's schedule turns them on: run one
+function on the VM per process.
 """
 
 import dataclasses
@@ -235,7 +257,9 @@ DEFAULT_PASSES: tuple[Any, ...] = (
     passes.Regions(),
     passes.BypassCold(),
 )
-# Inductor with CUDA graphs that read the weights in place.
+# Inductor with CUDA graphs that read the weights in place. What its regions
+# hand out, what that costs and what of eager's it does not keep: the
+# module's docstring and vm.passes.Inductor.
 FAST: tuple[Any, ...] = (
     *DEFAULT_PASSES,
     passes.static_parameters,

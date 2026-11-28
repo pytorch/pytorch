@@ -53,7 +53,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.vm import _writes
 
-from . import shadow as _shadow, stays as _stays, undo as _undo
+from . import results as _results, shadow as _shadow, stays as _stays, undo as _undo
 
 
 log = logging.getLogger(__name__)
@@ -2231,6 +2231,33 @@ def _same_memory(gm: torch.fx.GraphModule, tensors: list[Any]):
     return {n: find(n) for n in gm.graph.nodes}, tensor_nodes
 
 
+def inputs_written(gm: torch.fx.GraphModule, tensors: list[Any]) -> set[int]:
+    """The inputs of ``gm``, by position, that an operator of its graph may
+    write: an argument its schema marks as written, or a statistic of one
+    of stays.UNDECLARED, may be over the input's memory (_same_memory, which
+    errs towards "it may"). ``tensors``: the traced call's values of the
+    placeholders. What a node that calls no operator writes is the
+    callable's own, and not said here."""
+    memory, _ = _same_memory(gm, tensors)
+    written = set()
+    for n in gm.graph.nodes:
+        schema = getattr(n.target, "_schema", None) if n.op == "call_function" else None
+        if schema is None:
+            continue
+        listed = schema.name.partition("::")[2] in _stays.UNDECLARED
+        for i, a in enumerate(schema.arguments):
+            declared = a.alias_info is not None and a.alias_info.is_write
+            if declared or (listed and a.name in _stays.STATISTICS):
+                x = n.args[i] if i < len(n.args) else n.kwargs.get(a.name)
+                written.update(
+                    memory[y]
+                    for y in pytree.tree_leaves(x)
+                    if isinstance(y, torch.fx.Node)
+                )
+    placeholders = gm.graph.find_nodes(op="placeholder")
+    return {i for i, n in enumerate(placeholders) if memory[n] in written}
+
+
 def _split_host(gm: torch.fx.GraphModule, example: list[Any], consts: list[Any]):
     """Splits a graph that reads CPU tensors' values (`.item()`) into a host
     prologue and the rest: the prologue runs the reads, what they read from
@@ -2740,7 +2767,7 @@ def _input_types(args, plan, types, consts):
     return out + floats + [_types.exact(c, const=True) for c in consts]
 
 
-def _overlap(tensors, consts, gm, lowered):
+def _overlap(tensors, consts, gm, lowered, unlowered=None):
     """How the tensors of a traced call stand to one another in memory (see
     exec/overlap.rs): every region is entered only by a call whose tensors
     stand so again, whatever runs for its graph, and what is made of a graph
@@ -2751,8 +2778,9 @@ def _overlap(tensors, consts, gm, lowered):
     are given and that may name a place in a storage outside the elements of
     a node's arguments (stays.py): what is made of a graph is handed its
     tensors' own elements. The graph as traced hands every operator the
-    call's own tensors, whose storages are all there."""
-    passed = lowered and (block_pipeline is None or block_pipeline.lowers(gm))
+    call's own tensors, whose storages are all there (so does one whose
+    results only the graph as traced makes, ``unlowered``: see results.py)."""
+    passed = lowered and _passed(gm, unlowered)
     named = _stays.names(gm) if passed else None
     if named is not None:
         raise _Refused(
@@ -2762,6 +2790,15 @@ def _overlap(tensors, consts, gm, lowered):
     if overlap.unplaced is not None:
         raise _Refused(overlap.unplaced)
     return overlap
+
+
+def _passed(gm, unlowered) -> bool:
+    """Whether block passes are given the graph of a trace that is not on a
+    list that runs every graph as traced. ``unlowered``: why not, if the
+    results of the traced call are what no lowering hands back (results.py)."""
+    if block_pipeline is None:
+        return True
+    return unlowered is None and block_pipeline.lowers(gm)
 
 
 # What a graph's code spells out: a node's argument of one of these classes
@@ -2796,13 +2833,19 @@ def _named(gm):
     return named
 
 
-def _compile(name, gm, example, consts, args, plan, types, shares, undeclared):
-    """What a region runs for its graph, and whether the graph's reads of
-    values run first, in a prologue of their own (_split_host). ``shares``:
+def _compile(
+    name, gm, example, consts, args, plan, types, shares, undeclared, unlowered=None
+):
+    """What a region runs for its graph, whether the graph's reads of
+    values run first, in a prologue of their own (_split_host), and whether
+    a lowering has taken the execution over (Pipeline.__call__: the one
+    place that says so; without a pipeline Inductor has). ``shares``:
     how the traced call's tensors stand in memory, as a key (_overlap).
     ``undeclared``: a call of the trace wrote a tensor that no schema says it
     writes (_row_writes): no prologue then, since _split_host orders reads
-    and writes by the schemas of the graph's operators."""
+    and writes by the schemas of the graph's operators. ``unlowered``: why
+    block passes are not given the graph, if the results of the traced call
+    are what no lowering hands back (results.py)."""
     from torch._inductor.compile_fx import compile_fx
 
     if block_pipeline is None:
@@ -2811,6 +2854,9 @@ def _compile(name, gm, example, consts, args, plan, types, shares, undeclared):
             gm.code,
             tuple(_meta(t, "an input") for t in example + consts),
             torch.is_grad_enabled(),
+            # What is made of a graph is made for the state of the thread
+            # it is made in (see _compile_vm).
+            _rust()._ambient_word(),
             shares,
             tuple(map(id, named)),
         )
@@ -2820,7 +2866,7 @@ def _compile(name, gm, example, consts, args, plan, types, shares, undeclared):
             stats["compiled"] += 1
         else:
             stats["reused"] += 1
-        return _compiled[key][0], False
+        return _compiled[key][0], False, True
     split = (
         _split_host(gm, example, consts)
         if not undeclared and any(n.target in _SKIP_OPS for n in gm.graph.nodes)
@@ -2830,21 +2876,25 @@ def _compile(name, gm, example, consts, args, plan, types, shares, undeclared):
         prologue, gm, floats = split
         k = len(example)
         types = _input_types(args, plan, types, consts)
-        rest = _compile_vm(
+        rest, taken_over = _compile_vm(
             name,
             gm,
             example + floats,
             consts,
             types[:k] + [_vm_types().FloatType() for _ in floats] + types[k:],
             shares,
+            unlowered,
         )
 
         def run(*inputs):
             return rest(*inputs[:k], *prologue(*inputs), *inputs[k:])
 
-        return run, True
+        return run, True, taken_over
     types = _input_types(args, plan, types, consts)
-    return _compile_vm(name, gm, example, consts, types, shares), False
+    compiled, taken_over = _compile_vm(
+        name, gm, example, consts, types, shares, unlowered
+    )
+    return compiled, False, taken_over
 
 
 def _vm_types():
@@ -2853,12 +2903,18 @@ def _vm_types():
     return _types
 
 
-def _compile_vm(name, gm, example, consts, input_types, shares):
+def _compile_vm(name, gm, example, consts, input_types, shares, unlowered=None):
     # Regions with the same graph and input metadata share the passes' output,
     # unless a pass read a weight's value. Those traced in the same autocast
     # state: a lowering compiles for the state it is called in (AOT Autograd
     # turns autocast off around its backward only if it compiled under it).
-    # The same graph: the same code, naming the same objects (see _named).
+    # And those traced under the same word (exec/ambient.rs), for the same
+    # reason: what is made of a graph is made for the state of the thread it
+    # is made in (the dtype of `torch.ones(8)` is the default dtype of that
+    # moment), which is the word of the trace that makes it, and a region is
+    # entered only under the word of its trace.
+    # The same graph: the same code, naming the same objects (see _named),
+    # and given to block passes or not for the same reason.
     named = _named(gm)
     key = (
         block_pipeline,
@@ -2869,22 +2925,26 @@ def _compile_vm(name, gm, example, consts, input_types, shares):
         ),
         torch.is_grad_enabled(),
         autocast_on().raw_repr(),
+        _rust()._ambient_word(),
         shares,
         tuple(map(id, named)),
+        unlowered,
     )
     own = (*key, tuple(map(id, consts)))
     for k in (key, own):
         # What a pass kept under torch.vm.Unwritten stands while those guards do.
         if k in _compiled and _compiled[k][2] == _unwritten(consts):
             stats["reused"] += 1
-            return _compiled[k][0]
-    compiled, const_read = block_pipeline(name, gm, example + consts, input_types)
+            return _compiled[k][0], _compiled[k][4]
+    compiled, const_read, taken_over = block_pipeline(
+        name, gm, example + consts, input_types, unlowered
+    )
     # Keeps the constants, and what the code names, alive while their ids key
     # the entry.
-    entry = (compiled, consts, _unwritten(consts), named)
+    entry = (compiled, consts, _unwritten(consts), named, taken_over)
     _compiled[own if const_read else key] = entry
     stats["compiled"] += 1
-    return compiled
+    return compiled, taken_over
 
 
 def check(name: str, mine, theirs) -> None:
@@ -3666,7 +3726,17 @@ def _trace_region(
             raise _Refused(
                 "a tensor with the conjugate or the negative bit under a lowering"
             )
-        overlap = _overlap(example[:n_tensors], consts, gm, lowered)
+        # Where the results were: a lowering is run for the graph's values,
+        # and the region hands them out there.
+        handed, unlowered = None, None
+        if lowered:
+            try:
+                handed = _results.places(result["tensors"], example + consts)
+            except _results.Unlowered as e:
+                if block_pipeline is None:
+                    raise _Refused(f"{e}, and its graph is lowered") from None
+                unlowered = f"{e}, which only the graph as traced makes"
+        overlap = _overlap(example[:n_tensors], consts, gm, lowered, unlowered)
     except _Refused as e:
         stats["refused"] += 1
         _traced(name, "refused", str(e))
@@ -3677,9 +3747,13 @@ def _trace_region(
     undeclared = result.get("undeclared", True) or any(
         _stays.unmarked(n) for n in gm.graph.nodes
     )
-    compiled, hosted = _compile(
-        name, gm, example, consts, args, plan, types, shares, undeclared
+    compiled, hosted, taken_over = _compile(
+        name, gm, example, consts, args, plan, types, shares, undeclared, unlowered
     )
+    if not taken_over:
+        # Operators run the graph, as traced or as passes rewrote it: its
+        # results are where they made them.
+        handed = None
     if overlap.two_storages and (lowered or hosted):
         # What is made of a graph, and a graph whose reads of values run
         # first (_same_memory), know shared memory by its storage.
@@ -3812,9 +3886,13 @@ def _trace_region(
             return None
         call, rest = (compiled, consts) if bound is None else (bound.call, ())
         if not below_autocast:
-            return _run_graph(record, repeatable, call, *inputs, *rest)
-        with torch._C._ExcludeDispatchKeyGuard(autocast):
-            return _run_graph(record, repeatable, call, *inputs, *rest)
+            out = _run_graph(record, repeatable, call, *inputs, *rest)
+        else:
+            with torch._C._ExcludeDispatchKeyGuard(autocast):
+                out = _run_graph(record, repeatable, call, *inputs, *rest)
+        if handed is None or out is None:
+            return out
+        return _results.hand_out(out, (*inputs, *consts), handed)
 
     # For _dropped.
     func.record = record  # type: ignore[attr-defined]

@@ -6,6 +6,7 @@ import dataclasses
 import inspect
 import itertools
 import operator
+import types
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
@@ -106,7 +107,19 @@ class Match:
         the ops it replaces (verify mode). ``collectives="changes"``: it
         issues different collectives than the ops it replaces, so the
         version's guards must give the same answer on every rank. Returns the
-        new node."""
+        new node.
+
+        The graph is then the pass's own, as with ``lower_to``, whether
+        ``op`` is a function or an operator of torch's: the region hands
+        out every result that the program has in memory of its own as a
+        copy, made on every call (what a copy costs and does not keep:
+        ``vm.passes.Inductor``). So ``op`` may return memory it keeps, its
+        argument, or a view of it (``aten.alias.default`` in the place of
+        ``x * 1``), where the program made a new tensor. An operator that
+        writes to an input of the block which the block did not write
+        (``aten.add_.Tensor``) makes the pass dropped for the region, with
+        a warning; a function is taken to write to nothing that the ops
+        it replaces do not write."""
         if writes:
             raise NotImplementedError(
                 "replace(writes=...): effect nodes need cfg.merge_across, which isn't implemented yet"
@@ -368,6 +381,13 @@ def lower_to(
     returning its outputs: how a pass that compiles the block (to a callable)
     returns a graph.
 
+    What ``fn`` returns is taken for the block's values, not for where they
+    are: a region hands out a result that the program has in memory of its
+    own as a copy of what ``fn`` returned, made on every call, so ``fn`` may
+    return memory it writes again (a CUDA graph's), and what it returns in
+    the place of a view of an input must be in that input's storage (see
+    torch/_rust_inductor/results.py).
+
     With ``bind`` in the place of ``fn``, the lowering takes the block's
     constants (its weights: the inputs whose type ``is_const``, in order)
     once and is called without them: ``bind(constants)`` returns the callable
@@ -520,6 +540,149 @@ def direct(gm: torch.fx.GraphModule) -> Callable | None:
     ):
         return rest[0].target
     return None
+
+
+def _held(gm: torch.fx.GraphModule, target: str) -> Any:
+    """What ``gm`` holds under a node's target (a dotted path)."""
+    held: Any = gm
+    for name in target.split("."):
+        held = getattr(held, name)
+    return held
+
+
+# What a node's argument spells out: two of one class that read the same
+# are one argument (the text tells `0.0` from `-0.0`, and a NaN is a NaN).
+_SPELLED = frozenset(
+    (int, float, bool, str, complex, bytes, type(None), type(Ellipsis))
+)
+
+
+def unchanged(gm: torch.fx.GraphModule, traced: torch.fx.GraphModule) -> bool:
+    """Whether ``gm``'s graph is the graph ``traced``, node for node: as
+    many nodes, in the same order, each of the kind of the node in its
+    place, with the same target and the same arguments. Only then is
+    running ``gm``'s graph running the program's operators as the traced
+    call ran them, so that each result is made where the program's own run
+    makes it. ``traced``: the graph a region's first block pass is given
+    (the trace's, with its tensor constants as inputs, and without the
+    reads of values that run in a prologue). The same target, by kind:
+
+    - ``placeholder``, ``output``, ``call_method``: the same name;
+    - ``call_function``: the very function or operator;
+    - ``get_attr``, ``call_module``: the very object the graph holds (a
+      ``torch.Generator`` it draws from), under whatever name;
+    - any other kind: no.
+
+    The same arguments, positional and by keyword: a node where ``traced``
+    has the node in its place; a list or a dict (with the same keys in the
+    same order), item for item, and so a tuple or a slice of the same
+    class; a number, a string, None or ``...`` of the same class that reads
+    the same; a ``torch.device`` that is equal; anything else, the very
+    object. What a node records beside these (``meta``) is no part of what
+    runs.
+
+    Any other graph is a pass's own, whatever its nodes are: an operator
+    in another's place (``aten.alias`` for ``aten.clone``), a node dropped
+    (``x * 1``), a node more, another order, hands a result out where the
+    program's is not (see _pipeline.Pipeline)."""
+    nodes, theirs = list(gm.graph.nodes), list(traced.graph.nodes)
+    if len(nodes) != len(theirs):
+        return False
+    twin: dict[torch.fx.Node, torch.fx.Node] = {}
+
+    def same(x: Any, y: Any) -> bool:
+        if isinstance(x, torch.fx.Node):
+            return twin.get(x) is y
+        # torch.fx keeps the lists and dicts of a node in classes of its own.
+        if isinstance(x, list):
+            return isinstance(y, list) and len(x) == len(y) and all(map(same, x, y))
+        if isinstance(x, dict):
+            keys = isinstance(y, dict) and list(x) == list(y)
+            return keys and all(same(x[k], y[k]) for k in x)
+        if type(x) is not type(y):
+            return False
+        if isinstance(x, tuple):
+            return len(x) == len(y) and all(map(same, x, y))
+        if type(x) is slice:
+            return all(
+                same(getattr(x, at), getattr(y, at)) for at in ("start", "stop", "step")
+            )
+        if type(x) in _SPELLED:
+            return repr(x) == repr(y)
+        if type(x) is torch.device:
+            return x == y
+        return x is y
+
+    for node, other in zip(nodes, theirs):
+        if node.op != other.op:
+            return False
+        if node.op in ("placeholder", "output", "call_method"):
+            known = node.target == other.target
+        elif node.op == "call_function":
+            known = node.target is other.target
+        elif node.op in ("get_attr", "call_module"):
+            try:
+                known = _held(gm, node.target) is _held(traced, other.target)
+            except AttributeError:
+                known = False
+        else:
+            known = False
+        if not (
+            known and same(node.args, other.args) and same(node.kwargs, other.kwargs)
+        ):
+            return False
+        twin[node] = other
+    return True
+
+
+def runs_its_graph(gm: torch.fx.GraphModule, run: Callable) -> bool:
+    """Whether calling ``run`` is running the code torch.fx generates for
+    ``gm``'s graph as it is now, and nothing else: ``run`` is ``gm``'s bound
+    ``forward`` (not one set on the instance), its function is one torch.fx
+    compiled (torch.fx keeps every source it compiles under the code's file
+    name) from the source the graph generates now (a graph edited without
+    ``recompile`` runs older code), and each name of that source is bound,
+    in the function's globals, to the object the graph has for it. Anything
+    else is a callable of the pass's own: a lowering. (So is every module
+    while torch.fx's ``enrich_profiler_metadata`` is on, which changes the
+    source it compiles.)"""
+    from torch.fx.graph_module import _loader
+
+    forward = getattr(run, "__func__", None)
+    if (
+        getattr(run, "__self__", None) is not gm
+        or not isinstance(forward, types.FunctionType)
+        or forward is not vars(type(gm)).get("forward")
+    ):
+        return False
+    code = gm.graph.python_code(root_module="self")
+    if getattr(gm, "_code", None) != code.src:
+        return False
+    if _loader.get_source(forward.__code__.co_filename) != code.src:
+        return False
+    bound = forward.__globals__
+    return all(
+        bound.get(name) is obj or type(obj) is str and bound.get(name) == obj
+        for name, obj in code.globals.items()
+    )
+
+
+def run_of(
+    gm: torch.fx.GraphModule, traced: torch.fx.GraphModule
+) -> tuple[Callable, bool]:
+    """What a region calls for ``gm``, a version of the graph ``traced``,
+    and whether that is the program's operators running as the traced call
+    ran them (so its results are where they made them): ``gm``'s graph is
+    ``traced``, node for node (unchanged), and the callable is the one
+    function a graph of ``lower_to``'s form calls (direct), else
+    ``gm.forward``, which is the code of that graph and nothing else
+    (runs_its_graph)."""
+    as_traced = unchanged(gm, traced)
+    run = direct(gm)
+    if run is None:
+        run = gm.forward
+        as_traced = as_traced and runs_its_graph(gm, run)
+    return run, as_traced
 
 
 def data_reads(gm: torch.fx.GraphModule) -> list[torch.fx.Node]:
@@ -887,7 +1050,14 @@ def swap(
     as given) the replaced ops run on the same inputs, and a kernel that gives
     another shape, dtype or device, or values that are not close (``rtol``,
     ``atol``), raises :class:`Mismatch` out of the call. ``False`` trusts the
-    kernel. ::
+    kernel.
+
+    A graph with a kernel in it is the pass's own to run, as with
+    ``lower_to``: the kernel may return memory it keeps, or its input, and
+    the region hands out every result that the program has in memory of its
+    own as a copy, made on every call (what a copy costs and does not keep:
+    ``vm.passes.Inductor``). The kernel is taken to write to nothing that
+    the ops it replaces do not write. ::
 
         fuse = vm.swap(["pow", "mean", "add", "rsqrt", "mul"], rms_norm)
         step = torch.vm(step, passes=(*vm.DEFAULT_PASSES, fuse))

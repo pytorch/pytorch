@@ -34,6 +34,7 @@ from torch.vm._graph import (
     copy_graph_module,
     data_reads,
     direct,
+    run_of,
     specialize_floats,
 )
 from torch.vm._types import exact, TensorType, Type
@@ -148,9 +149,26 @@ class Pipeline:
         gm: torch.fx.GraphModule,
         inputs: list[Any],
         input_types: list[Type],
-    ) -> tuple[Callable, bool]:
-        """The region's function of its inputs, and whether a pass read a
-        weight's value (so it's only for these weights)."""
+        as_traced: str | None = None,
+    ) -> tuple[Callable, bool, bool]:
+        """The region's function of its inputs, whether a pass read a
+        weight's value (so it's only for these weights), and whether the
+        execution is taken over: the function runs something else than the
+        code torch.fx generates for ``gm``'s graph, the graph as the first
+        pass is given it (_graph.run_of says it of what each version
+        calls), in one of its versions at least. Where the results of such
+        a function are is its own, and the region hands them out where the
+        traced call had them (torch/_rust_inductor/results.py). That is
+        so for a lowering and for a graph a pass rewrote, whatever its
+        nodes are: nothing checks that a rewrite keeps where results are
+        (``aten.alias`` in the place of ``aten.clone`` does not).
+        A function that is not taken over runs the program's operators as
+        the traced call ran them, and returns what they made: no block
+        pass in the list, every pass dropped, ``as_traced``, or passes
+        that left the graph as it was (they looked at it, marked its
+        nodes, added guards). ``as_traced``: why no block pass is given
+        this graph, if the tracer has a reason (the results of the traced
+        call share memory, or one has a conjugate or negative bit)."""
         if name in self.reports:
             name = f"{name} #{sum(1 for k in self.reports if k.startswith(name))}"
         report = Report(name, input_types)
@@ -176,11 +194,11 @@ class Pipeline:
             if isinstance(t, TensorType) and t.is_const
         ]
         versions = [Version("v1", [], gm, [])]
-        traced_only = not self.as_traced and not self.lowers(gm)
+        if as_traced is None and not self.lowers(gm):
+            as_traced = "the graph reads .data of a tensor, which only the graph as traced does (a lowering would count the tensor's versions)"
+        traced_only = not self.as_traced and as_traced is not None
         if traced_only:
-            report.notes.append(
-                "no block pass ran: the graph reads .data of a tensor, which only the graph as traced does (a lowering would count the tensor's versions)"
-            )
+            report.notes.append(f"no block pass ran: {as_traced}")
         for p in () if traced_only else self.forward:
             out = self._apply(p, versions[-1].gm, input_types, inputs, report)
             if out is None:
@@ -221,16 +239,24 @@ class Pipeline:
                 )
                 top = versions[-1]
             top.run = self._autograd(top.gm, inputs, input_types, report)
+        # AOT Autograd's function is no graph of this pipeline's.
+        taken_over = top.run is not None
         for v in versions:
             if v.run is None:
-                v.run = direct(v.gm) or v.gm.forward
+                # By what runs: the code torch.fx made for the graph as
+                # the first pass was given it. A graph a pass changed, and
+                # a forward a pass set, are the pass's own.
+                v.run, as_traced = run_of(v.gm, gm)
+                taken_over = taken_over or not as_traced
         if self.verify:
             self._verify(versions, inputs, report)
-        return _dispatch(versions), report.const_read
+        return _dispatch(versions), report.const_read, taken_over
 
     def _apply(self, p, gm, input_types, inputs, report, stage="forward"):
         """Runs pass p on a copy of gm: (its graph, its guards), or None if it
-        raised or added a guard that never holds here (its edits dropped)."""
+        raised, added a guard that never holds here, or made a graph with
+        an operator that may write to an input ``gm`` does not write (its
+        edits dropped)."""
         work = _copy(gm)
         try:
             new = p(work, input_types)
@@ -245,6 +271,22 @@ class Pipeline:
             )
             warnings.warn(
                 f"torch.vm: block pass {_name(p)} raised on {report.name} ({stage}), so it's skipped there: {type(e).__name__}: {e}",
+                stacklevel=2,
+            )
+            return None
+        from torch._rust_inductor import inputs_written
+
+        more = inputs_written(new, raw(gm)) - inputs_written(gm, raw(gm))
+        if more:
+            # The region hands out copies of such a graph's results: a
+            # write to an input cannot be taken back that way.
+            names = [n.name for n in new.graph.find_nodes(op="placeholder")]
+            shown = ", ".join(names[i] for i in sorted(more))
+            report.notes.append(
+                f"{_name(p)} ({stage}): its graph has an operator that may write to {shown}, which the graph it was given does not write; dropped"
+            )
+            warnings.warn(
+                f"torch.vm: block pass {_name(p)} made a graph on {report.name} ({stage}) that may write to {shown}, which the graph it was given does not write, so it's skipped there",
                 stacklevel=2,
             )
             return None

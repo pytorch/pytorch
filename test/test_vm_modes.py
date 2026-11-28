@@ -1182,6 +1182,14 @@ class ModesWeight(torch.nn.Module):
         return (torch.mm(x, self.w).tanh() * 2 + 1).cos()
 
 
+class ModesWeightTwice(ModesWeight):
+    def forward(self, x):
+        y = (torch.mm(x, self.w).tanh() * 2 + 1).cos()
+        # No region holds this call: two blocks read the weight.
+        time.perf_counter()
+        return (torch.mm(y, self.w).tanh() * 2 + 1).cos()
+
+
 def modes_on_storage(p):
     return torch.empty(0, device=p.device).set_(p.untyped_storage(), 0, p.shape)
 
@@ -1275,6 +1283,33 @@ class TestVmUnwritten(TestCase):
         bump = torch.autograd.graph.increment_version
         self.assertEqual(self.calls(device, net, compiled, bump), [True] * 12)
         self.assertEqual(log, ["kept", "kept"])
+
+    @parametrize("later", ("another_size", "another_block"))
+    @isolated
+    def test_later_trace_leaves_the_guard(self, device, later):
+        # A trace that meets a guarded weight (the block traced for another
+        # size; another block of the function, which reads the weight too)
+        # reads where the weight is and asks PyTorch for no pointer to it:
+        # the guard stands, what the pass kept goes on running, and no
+        # region misses.
+        log = []
+        twice = later == "another_block"
+        net = (ModesWeightTwice() if twice else ModesWeight()).to(device)
+        compiled = vm(net.forward, passes=(*EARLY, modes_keeps(log)))
+        for call in range(12):
+            n = 5 if later == "another_size" and 7 <= call < 10 else 4
+            x = torch.randn(n, 8, device=device)
+            with torch.no_grad():
+                want, got = net(x), compiled(x)
+            self.assertEqual(got, want, atol=0, rtol=0, msg=f"call {call}")
+        self.assertEqual(set(log), {"kept"})
+        self.assertTrue(vm.Unwritten().holds(net.w, None))
+        found = [r for r in vm.regions(compiled) if r["state"] == "region"]
+        # Both ways there was a later trace: two blocks, or two sizes of one.
+        self.assertEqual(
+            [r["variants"] for r in found], [1, 1] if twice else [2], msg=found
+        )
+        self.assertEqual([r["misses"] for r in found], [{}] * len(found))
 
     @isolated
     def test_memory_that_is_not_pytorchs_alone_takes_no_guard(self, device):
