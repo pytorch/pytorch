@@ -31,24 +31,18 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
     def test_issue41287(self):
         def fn():
             cls_doc = PropertySub.__doc__
-            inst_doc = PropertySub(
-                None, None, None, "issue 41287 is fixed"
-            ).__doc__
+            inst_doc = PropertySub(None, None, None, "issue 41287 is fixed").__doc__
             return cls_doc, inst_doc
 
         expected_cls_doc = "This is a subclass of property"
         expected_inst_doc = (
-            expected_cls_doc
-            if sys.version_info < (3, 12)
-            else "issue 41287 is fixed"
+            expected_cls_doc if sys.version_info < (3, 12) else "issue 41287 is fixed"
         )
 
         expected = (expected_cls_doc, expected_inst_doc)
         self.assertEqual(fn(), expected)
 
-        opt_fn = torch.compile(
-            fn, backend="eager", fullgraph=True
-        )
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(), expected)
 
     @unittest.skipIf(
@@ -274,6 +268,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(opt_fn(x + 1), fn(x + 1))
+
     def test_descriptor_override_delete(self):
         class Sub(property):
             def __delete__(self, obj):
@@ -298,9 +293,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
             return obj.value
 
         x = torch.ones(2)
-        opt_fn = torch.compile(
-            fn, backend="eager", fullgraph=True
-        )
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), (x + 2) * 3)
         self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(opt_fn(x + 1), fn(x + 1))
@@ -329,9 +322,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(2)
         counter = CompileCounter()
-        opt_fn = torch.compile(
-            fn, backend=counter, fullgraph=True
-        )
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
 
         self.assertEqual(fn(x), x + 2)
         self.assertEqual(opt_fn(x), fn(x))
@@ -496,9 +487,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(2)
         counter = CompileCounter()
 
-        opt_fn = torch.compile(
-            fn, backend=counter, fullgraph=True
-        )
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
 
         result, returned_obj = opt_fn(x, obj)
 
@@ -527,9 +516,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         events = []
         counter = CompileCounter()
 
-        opt_fn = torch.compile(
-            fn, backend=counter, fullgraph=False
-        )
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=False)
 
         before, after, p, alias = opt_fn(x, events)
 
