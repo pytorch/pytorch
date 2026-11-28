@@ -11,6 +11,7 @@
 #include <torch/headeronly/core/ScalarType.h>
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/HeaderOnlyArrayRef.h>
+#include <torch/headeronly/util/TypeTraits.h>
 #include <torch/headeronly/util/shim_utils.h>
 
 #include <optional>
@@ -423,6 +424,10 @@ inline void* string_to_pyobject(std::string_view str) {
   return raw;
 }
 
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_14_0
+
 // Generic conversions, composing the helpers above. See from_pyobject /
 // to_pyobject below.
 
@@ -432,7 +437,24 @@ namespace detail {
 // PyObjectConverter<T>::to(const T&) returns a new reference. Only the types
 // specialized here are supported; any other T fails to compile.
 template <typename T>
-struct PyObjectConverter;
+struct PyObjectConverter {
+  template <typename U = T>
+  static U from(void*) {
+    static_assert(
+        !std::is_same_v<U, U>,
+        "from_pyobject<T>: unsupported T or target version; use an exact "
+        "supported type and its minimum TORCH_TARGET_VERSION");
+  }
+
+  template <typename U = T>
+  static void* to(const U&) {
+    static_assert(
+        !std::is_same_v<U, U>,
+        "to_pyobject<T>: unsupported T or target version; use an exact "
+        "supported type and its minimum TORCH_TARGET_VERSION");
+    return nullptr;
+  }
+};
 
 template <>
 struct PyObjectConverter<Tensor> {
@@ -443,6 +465,8 @@ struct PyObjectConverter<Tensor> {
     return tensor_to_pyobject(value);
   }
 };
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_15_0
 
 template <>
 struct PyObjectConverter<torch::headeronly::ScalarType> {
@@ -463,6 +487,10 @@ struct PyObjectConverter<Device> {
     return device_to_pyobject(value);
   }
 };
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_15_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 template <>
 struct PyObjectConverter<torch::headeronly::Layout> {
@@ -527,22 +555,59 @@ struct PyObjectConverter<std::string> {
 // C++ -> Python only: a view cannot own what it reads from Python.
 template <>
 struct PyObjectConverter<std::string_view> {
+  template <typename T = std::string_view>
+  static std::string_view from(void*) {
+    static_assert(
+        !std::is_same_v<T, T>,
+        "from_pyobject<std::string_view> is unsupported: use std::string "
+        "to own the Python string contents");
+    return {};
+  }
+
   static void* to(std::string_view value) {
     return string_to_pyobject(value);
   }
 };
 
-template <typename T>
-struct is_std_optional : std::false_type {};
-template <typename T>
-struct is_std_optional<std::optional<T>> : std::true_type {};
+template <>
+struct PyObjectConverter<std::nullopt_t> {
+  template <typename T = std::nullopt_t>
+  static std::nullopt_t from(void*) {
+    static_assert(
+        !std::is_same_v<T, T>,
+        "from_pyobject<std::nullopt_t> is unsupported: use std::optional<T>");
+    return std::nullopt;
+  }
 
+  static void* to(std::nullopt_t) {
+    void* raw = nullptr;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_none_pyobject(&raw));
+    return raw;
+  }
+};
+
+/**
+ * Convert std::optional<T> through Python None and the exact leaf converter.
+ * An empty optional maps to an owned None reference; an engaged value uses T's
+ * output conversion. Python None becomes an empty optional, not an engaged T.
+ * An engaged undefined Tensor also wraps as None, so its engagement is lost on
+ * a round trip. This is the Tensor wrapping contract, not a null raw handle:
+ * moved-from/null-handle Tensors remain invalid inputs.
+ *
+ * Minimum compatible version: PyTorch 2.16, even when T's leaf conversion
+ * supports an older runtime.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @note Nested optionals are rejected because Python None cannot distinguish an
+ * empty outer optional (None) from an engaged outer optional containing an
+ * empty inner optional (Optional(None)).
+ */
 template <typename T>
 struct PyObjectConverter<std::optional<T>> {
   static_assert(
-      !is_std_optional<T>::value,
+      !torch::headeronly::guts::is_instantiation_of<std::optional, T>::value,
       "Nested std::optional is not supported: Python None cannot tell an "
-      "empty outer optional from an empty inner one");
+      "empty outer optional (None) from an empty inner one (Optional(None))");
 
   static std::optional<T> from(void* py_obj) {
     bool is_none = false;
@@ -557,9 +622,7 @@ struct PyObjectConverter<std::optional<T>> {
     if (value.has_value()) {
       return PyObjectConverter<T>::to(*value);
     }
-    void* raw = nullptr;
-    STABLE_TORCH_ERROR_CODE_CHECK(torch_new_none_pyobject(&raw));
-    return raw;
+    return PyObjectConverter<std::nullopt_t>::to(std::nullopt);
   }
 };
 
@@ -640,27 +703,34 @@ struct PyObjectConverter<torch::headeronly::HeaderOnlyArrayRef<T>> {
   }
 };
 
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
 } // namespace detail
 
-// Convert a Python object (borrowed PyObject* passed as void*) to T. T is any
-// type with a *_from_pyobject helper above, or std::optional<T>, which maps
-// None to std::nullopt and otherwise converts the object as T, or
-// std::vector<T>, which reads a Python list or tuple and converts each element
-// as T. A null py_obj is an error, not None.
+// clang-format off
+/**
+ * Convert a Python object (borrowed PyObject* passed as void*) to T.
+ * See https://docs.pytorch.org/cppdocs/api/stable/python-interop.html for <!-- @lint-ignore: added in #205955; awaiting the next nightly docs publication -->
+ * specific details.
+ */
+// clang-format on
 template <typename T>
 T from_pyobject(void* py_obj) {
   return detail::PyObjectConverter<T>::from(py_obj);
 }
 
-// Convert value to a new-reference Python object. T is any type with a
-// *_to_pyobject helper above (std::string_view included), std::optional<T>,
-// which maps std::nullopt to None, or std::vector<T> or HeaderOnlyArrayRef<T>,
-// which become a Python list.
+// clang-format off
+/**
+ * Convert value to a new-reference Python object (PyObject* passed as void*).
+ * See https://docs.pytorch.org/cppdocs/api/stable/python-interop.html for <!-- @lint-ignore: added in #205955; awaiting the next nightly docs publication -->
+ * specific details.
+ */
+// clang-format on
 template <typename T>
 void* to_pyobject(const T& value) {
   return detail::PyObjectConverter<T>::to(value);
 }
 
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_14_0
 
 HIDDEN_NAMESPACE_END(torch, stable)
