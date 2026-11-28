@@ -2380,7 +2380,7 @@ def _resolve_descriptor_set(  # noqa: RVT001
     source: "Source | None",
 ) -> "VariableTracker | None":
     if isinstance(descriptor, property):
-        prop_vt = variables.PropertyVariable(descriptor, source=source)
+        prop_vt = VariableTracker.build(tx, descriptor, source)
         return prop_vt.tp_descr_set_impl(tx, obj, value)
     if isinstance(descriptor, types.GetSetDescriptorType):
         gs_vt = variables.GetSetDescriptorVariable(descriptor, source=source)
@@ -2459,7 +2459,7 @@ def _resolve_descriptor_get(
             if obj.source
             else None
         )
-        prop_vt = variables.PropertyVariable.create(type_attr, prop_source)
+        prop_vt = VariableTracker.build(tx, type_attr, prop_source)
         return prop_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, _types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable.create(type_attr, source)

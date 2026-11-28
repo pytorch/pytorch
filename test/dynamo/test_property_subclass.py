@@ -31,20 +31,28 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
     def test_issue41287(self):
         def fn():
             cls_doc = PropertySub.__doc__
-            inst_doc = PropertySub(None, None, None, "issue 41287 is fixed").__doc__
+            inst_doc = PropertySub(
+                None, None, None, "issue 41287 is fixed"
+            ).__doc__
             return cls_doc, inst_doc
 
-        cls_doc, inst_doc = fn()
-        self.assertEqual(cls_doc, "This is a subclass of property")
-        self.assertEqual(inst_doc, "issue 41287 is fixed")
+        expected_cls_doc = "This is a subclass of property"
+        expected_inst_doc = (
+            expected_cls_doc
+            if sys.version_info < (3, 12)
+            else "issue 41287 is fixed"
+        )
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        cls_doc2, inst_doc2 = opt_fn()
-        self.assertEqual(cls_doc2, "This is a subclass of property")
-        self.assertEqual(inst_doc2, "issue 41287 is fixed")
+        expected = (expected_cls_doc, expected_inst_doc)
+        self.assertEqual(fn(), expected)
+
+        opt_fn = torch.compile(
+            fn, backend="eager", fullgraph=True
+        )
+        self.assertEqual(opt_fn(), expected)
 
     @unittest.skipIf(
-        sys.version_info < (3, 13), "Requires Python 3.13 property semantics"
+        sys.version_info < (3, 12), "Requires Python 3.12 property semantics"
     )
     def test_property_with_slots_no_docstring(self):
         class slotted_prop(property):
@@ -231,9 +239,129 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(2)
         counter = CompileCounter()
-        opt_fn = torch.compile(fn, backend=counter, fullgraph=not construct)
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
         self.assertGreater(counter.frame_count, 0)
+
+    def test_descriptor_override_attribute_access(self):
+        class Sub(property):
+            def __get__(self, obj, owner=None):
+                if obj is None:
+                    return self
+                return super().__get__(obj, owner) + 2
+
+            def __set__(self, obj, value):
+                super().__set__(obj, value + 3)
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            @Sub
+            def item(self):
+                return self.value
+
+            @item.setter
+            def item(self, value):
+                self.value = value
+
+        def fn(x):
+            obj = Holder(x)
+            obj.item = x + 1
+            return obj.item
+
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(opt_fn(x + 1), fn(x + 1))
+    def test_descriptor_override_delete(self):
+        class Sub(property):
+            def __delete__(self, obj):
+                obj.value = obj.value + 2
+                super().__delete__(obj)
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            @Sub
+            def item(self):
+                return self.value
+
+            @item.deleter
+            def item(self):
+                self.value = self.value * 3
+
+        def fn(x):
+            obj = Holder(x)
+            del obj.item
+            return obj.value
+
+        x = torch.ones(2)
+        opt_fn = torch.compile(
+            fn, backend="eager", fullgraph=True
+        )
+        self.assertEqual(fn(x), (x + 2) * 3)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(opt_fn(x + 1), fn(x + 1))
+
+    def test_multilevel_property_subclass(self):
+        class Parent(property):
+            def __get__(self, obj, owner=None):
+                if obj is None:
+                    return self
+                return super().__get__(obj, owner) + 2
+
+        class Child(Parent):
+            pass
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            @Child
+            def item(self):
+                return self.value
+
+        def fn(x):
+            obj = Holder(x)
+            return obj.item
+
+        x = torch.ones(2)
+        counter = CompileCounter()
+        opt_fn = torch.compile(
+            fn, backend=counter, fullgraph=True
+        )
+
+        self.assertEqual(fn(x), x + 2)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(opt_fn(x + 1), fn(x + 1))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_return_subclass_with_custom_init(self):
+        class Sub(property):
+            def __init__(self, getter, events):
+                events.append("init")
+                super().__init__(getter)
+                self.tag = 7
+
+        def fn(x, events):
+            prop = Sub(lambda obj: obj + x, events)
+            return x + 1, prop
+
+        x = torch.ones(2)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        previous = None
+        for _ in range(2):
+            events = []
+            result, prop = opt_fn(x, events)
+            self.assertEqual(result, x + 1)
+            self.assertIs(type(prop), Sub)
+            self.assertIsNot(prop, previous)
+            self.assertEqual(prop.tag, 7)
+            self.assertEqual(prop.__get__(x), x + x)
+            self.assertEqual(events, ["init"])
+            previous = prop
 
     def test_closure_rebinding(self):
         def fn(x):
@@ -347,6 +475,71 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(2)
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
+
+    def test_non_property_spoofing_class(self):
+        class FakeProperty:
+            def __init__(self):
+                self.offset = 3
+
+            @property
+            def __class__(self):
+                return property
+
+        obj = FakeProperty()
+
+        self.assertIsInstance(obj, property)
+        self.assertIs(type(obj), FakeProperty)
+
+        def fn(x, obj):
+            return x + obj.offset, obj
+
+        x = torch.ones(2)
+        counter = CompileCounter()
+
+        opt_fn = torch.compile(
+            fn, backend=counter, fullgraph=True
+        )
+
+        result, returned_obj = opt_fn(x, obj)
+
+        self.assertEqual(result, x + 3)
+        self.assertIs(returned_obj, obj)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_property_subclass_graph_break(self):
+        class Sub(property):
+            def __init__(self, getter, events):
+                super().__init__(getter)
+                events.append("init")
+                self.tag = 7
+
+        def fn(x, events):
+            p = Sub(lambda obj: obj + 2, events)
+            alias = p
+            before = p.__get__(x)
+
+            torch._dynamo.graph_break()
+
+            after = p.__get__(x)
+            return before, after, p, alias
+
+        x = torch.ones(2)
+        events = []
+        counter = CompileCounter()
+
+        opt_fn = torch.compile(
+            fn, backend=counter, fullgraph=False
+        )
+
+        before, after, p, alias = opt_fn(x, events)
+
+        self.assertEqual(before, x + 2)
+        self.assertEqual(after, x + 2)
+        self.assertIs(type(p), Sub)
+        self.assertIs(p, alias)
+        self.assertEqual(p.tag, 7)
+        self.assertEqual(events, ["init"])
+        self.assertGreaterEqual(counter.frame_count, 2)
 
 
 if __name__ == "__main__":

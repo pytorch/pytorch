@@ -227,6 +227,7 @@ from .user_defined import (
     UserDefinedTupleVariable,
     UserDefinedVariable,
 )
+from .user_defined_property import UserDefinedPropertyVariable
 
 
 __all__ = [

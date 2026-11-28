@@ -202,6 +202,7 @@ def _manual_deque_update(deque_from: Any, deque_to: Any) -> None:
 
 _MUTABLE_GETATTRIBUTES: tuple[Any, ...] = (
     object.__getattribute__,
+    property.__getattribute__,
     dict.__getattribute__,
     set.__getattribute__,
     frozenset.__getattribute__,
@@ -876,6 +877,8 @@ class SideEffects:
             variable_cls = variables.UserDefinedListVariable
         elif issubclass(user_cls, collections.deque):
             variable_cls = variables.UserDefinedDequeVariable
+        elif issubclass(user_cls, property):
+            variable_cls = variables.UserDefinedPropertyVariable
         elif issubclass(user_cls, MutableMapping):
             variable_cls = variables.MutableMappingVariable
         elif is_frozen_dataclass(user_cls):

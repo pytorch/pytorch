@@ -1420,44 +1420,6 @@ class PropertyVariable(VariableTracker):
         self.getter_doc = getter_doc
 
     @staticmethod
-    def is_supported_type(cls: type) -> bool:
-        if not issubclass(cls, property):
-            return False
-        dict_descriptor = mro_lookup(cls, "__dict__")
-        if dict_descriptor is not NO_SUCH_SUBOBJ and not isinstance(
-            dict_descriptor, types.GetSetDescriptorType
-        ):
-            return False
-        for name in (
-            "__get__",
-            "__set__",
-            "__delete__",
-            "__getattribute__",
-            "__getattr__",
-            "__setattr__",
-            "__delattr__",
-            "getter",
-            "setter",
-            "deleter",
-            "__set_name__",
-            "fget",
-            "fset",
-            "fdel",
-            "__isabstractmethod__",
-        ):
-            if mro_lookup(cls, name) is not mro_lookup(property, name):
-                return False
-        if sys.version_info >= (3, 13):
-            if mro_lookup(cls, "__name__") is not property.__dict__["__name__"]:
-                return False
-        doc = mro_lookup(cls, "__doc__")
-        return (
-            doc is property.__dict__["__doc__"]
-            or doc is None
-            or isinstance(doc, (str, types.MemberDescriptorType))
-        )
-
-    @staticmethod
     def create(
         descriptor: property | None = None,
         source: Source | None = None,
@@ -1495,25 +1457,6 @@ class PropertyVariable(VariableTracker):
         "fset": Member(lambda s, tx: s._field(tx, "fset"), readonly_setter),
         "fdel": Member(lambda s, tx: s._field(tx, "fdel"), readonly_setter),
     }
-
-    def lookup_tp_getset_member(self, name: str) -> GetSet | Member | None:
-        if name == "__doc__" and self.python_type() is not property:
-            return None
-        return super().lookup_tp_getset_member(name)
-
-    def lookup_instance_dict(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker | None:
-        pending = load_pending_mutation(tx, self, name)
-        if pending is not None:
-            return None if isinstance(pending, variables.DeletedVariable) else pending
-        if self.descriptor is not None:
-            attrs = getattr(self.descriptor, "__dict__", {})
-            if name in attrs:
-                return VariableTracker.build(
-                    tx, attrs[name], self.source and AttrSource(self.source, name)
-                )
-        return None
 
     def _doc_getter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         pending = load_pending_mutation(tx, self, "__doc__")
@@ -1579,13 +1522,12 @@ class PropertyVariable(VariableTracker):
                 tx,
                 f"property.__new__({target.__name__}): {target.__name__} is not a subtype of property",
             )
-        if not PropertyVariable.is_supported_type(target):
-            unimplemented(
-                gb_type="property subclass with custom descriptor behavior",
-                context=f"Constructing {target}",
-                explanation="Dynamo cannot construct a property subclass that overrides its descriptor or attribute-access behavior.",
-                hints=[*graph_break_hints.SUPPORTABLE],
+        if target is not property:
+            result = tx.output.side_effects.track_new_user_defined_object(
+                VariableTracker.build(tx, property), cls, [], tx=tx
             )
+            result.cls = cls
+            return result
         result = PropertyVariable.create(cls=cls)
         tx.output.side_effects.track_attribute_mutation_new(result)
         return result
@@ -1648,20 +1590,25 @@ class PropertyVariable(VariableTracker):
                     hints=[*graph_break_hints.SUPPORTABLE],
                 )
             doc = generic_getattr(tx, fget, "__doc__", ConstantVariable.create(None))
-            getter_doc = not doc.is_constant_none()
+            getter_doc = sys.version_info < (3, 12) or not doc.is_constant_none()
         self.fields = {name: fields[name] for name in names[:3]}
         self.fields["doc"] = fields["doc"]
         self.fields["__doc__"] = doc
         self.getter_doc = getter_doc
         self.initialized = True
         if self.python_type() is not property:
-            doc_attr = mro_lookup(self.python_type(), "__doc__")
-            if (
-                self.python_type().__dictoffset__
-                or isinstance(doc_attr, types.MemberDescriptorType)
-                or getter_doc
-            ):
+            if sys.version_info < (3, 12):
+                set_doc = getter_doc
+            else:
+                doc_attr = mro_lookup(self.python_type(), "__doc__")
+                set_doc = (
+                    self.python_type().__dictoffset__
+                    or isinstance(doc_attr, types.MemberDescriptorType)
+                    or getter_doc
+                )
+            if set_doc:
                 object_generic_setattr_str(tx, self, "__doc__", doc)
+
         return ConstantVariable.create(None)
 
     def _copy(
@@ -1680,13 +1627,19 @@ class PropertyVariable(VariableTracker):
         args = [self._field(tx, field) for field in ("fget", "fset", "fdel")]
         if not value.is_constant_none():
             args[("getter", "setter", "deleter").index(name)] = value
-        # Subclass docs live in the instance dict or slot, while property_copy
-        # reads the base property's internal doc field, which remains empty.
-        args.append(
-            ConstantVariable.create(None)
-            if self.getter_doc or self.python_type() is not property
-            else self._doc_getter(tx)
-        )
+
+        # property_copy reads the internal doc field rather than the
+        # subclass instance's __doc__ attribute.
+        if self.getter_doc:
+            doc = ConstantVariable.create(None)
+        elif self.python_type() is property:
+            doc = self._doc_getter(tx)
+        elif sys.version_info < (3, 12):
+            doc = self.fields["doc"]
+        else:
+            doc = ConstantVariable.create(None)
+
+        args.append(doc)
         if self.cls is None:
             raise AssertionError("A new property must have a class")
         result = self.cls.call_function(tx, args, {})

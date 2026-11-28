@@ -384,6 +384,7 @@ from .user_defined import (
     UserDefinedSetVariable,
     UserDefinedTupleVariable,
 )
+from .user_defined_property import UserDefinedPropertyVariable
 
 
 try:
@@ -2375,11 +2376,11 @@ class VariableBuilder:
                 cv_obj=value,
                 source=self.source,
             )
-        elif isinstance(value, types.ClassMethodDescriptorType):
+        elif type(value) is types.ClassMethodDescriptorType:
             source = normalize_descriptor_source(self.tx, self.get_source(), value)
             install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
             return ClassMethodDescriptorVariable(value, source=source)
-        elif isinstance(value, types.GetSetDescriptorType):
+        elif type(value) is types.GetSetDescriptorType:
             # GetSet descriptors are C functions attached to an attribute lookup
             # using PyGetSetDef. Python, on attribute lookup, can decide to
             # create a new object on the fly, and therefore the `id` of the
@@ -2387,10 +2388,10 @@ class VariableBuilder:
             # accesses. Since these are unlikely to change during the program
             # execution, we can skip guarding on them.
             return GetSetDescriptorVariable(value)
-        elif isinstance(value, types.MemberDescriptorType):
+        elif type(value) is types.MemberDescriptorType:
             return MemberDescriptorVariable(value)
-        elif isinstance(value, property):
-            if not PropertyVariable.is_supported_type(type(value)):
+        elif issubclass(type(value), property):
+            if type(value) is not property:
                 return self.wrap_user_defined(value)
             self.install_guards(GuardBuilder.TYPE_MATCH)
             result = PropertyVariable(value, source=self.source)
@@ -2851,6 +2852,8 @@ class VariableBuilder:
             # reconstructed from a source across a graph break, so a `with` on
             # the reconstructed object can still be entered.
             result = GenericContextWrappingVariable(value, source=self.source)
+        elif issubclass(type(value), property):
+            result = UserDefinedPropertyVariable(value, source=self.source)
         elif SimpleNamespaceVariable.is_matching_cls(type(value)):
             result = SimpleNamespaceVariable(value, source=self.source)
         else:
@@ -6031,10 +6034,10 @@ class SourcelessBuilder:
             # source-backed reconstruction; model them as ordinary user objects so
             # raw __dict__ descriptor reads can follow their Python attributes.
             return UserDefinedObjectVariable(value)
-        elif isinstance(value, property) and PropertyVariable.is_supported_type(
-            type(value)
-        ):
+        elif type(value) is property:
             return PropertyVariable(value)
+        elif issubclass(type(value), property):
+            return UserDefinedPropertyVariable(value)
         elif isinstance(value, torch._dynamo.variables.lazy.LazySymNodeFormatString):
             try:
                 return ConstantVariable.create(str(value))
