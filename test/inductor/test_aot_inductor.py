@@ -2792,11 +2792,8 @@ class AOTInductorTestsTemplate:
         # layer's copy stays alive until the model returns.
         if self.device != GPU_TYPE or self.device == "mps":
             raise unittest.SkipTest("requires GPU")
-        if op == "sdpa" and not (
-            (self.device == "cuda" and PLATFORM_SUPPORTS_FLASH_ATTENTION)
-            or self.device == "xpu"
-        ):
-            raise unittest.SkipTest("requires CUDA or XPU flash attention")
+        if op == "sdpa" and not PLATFORM_SUPPORTS_FLASH_ATTENTION:
+            raise unittest.SkipTest("requires flash attention")
 
         b, s, d, n_heads = 8, 1024, 64, 8
 

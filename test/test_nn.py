@@ -7869,8 +7869,6 @@ class TestNNDeviceType(NNTestCase):
         (2, 4097), (100, 256), (300, 33),
     ])
     def test_layer_norm_backward_shapes(self, device, shape):
-        if torch.device(device).type == "xpu" and shape[-1] >= 8192:
-            self.skipTest("https://github.com/intel/torch-xpu-ops/issues/6310")
         normalized_shape = shape[-1:]
         args = [torch.randn(s, dtype=torch.half) for s in (shape, normalized_shape, normalized_shape)]
         grad = torch.randn(shape, dtype=torch.half)
@@ -9627,6 +9625,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(x.grad.cpu(), x_cpu.grad)
 
     @onlyAccelerator
+    @skipMPS  # not validated on MPS
     @dtypes(torch.double, torch.float, torch.half, torch.bfloat16)
     # Below double, the device computes source coordinates in float and the
     # reference in double. The fp32 error is the coordinate rounding (up to ~3e-5 at large_plane)
@@ -16532,6 +16531,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(grad_cpu, grad_device)
 
     @onlyAccelerator
+    @skipMPS  # not validated on MPS
     @dtypes(torch.float, torch.double)
     def test_CTCLoss_max_threads_launch_bounds(self, device, dtype):
         # Exercises maximum thread block sizes (768 for double, 1024 for float)
@@ -16580,6 +16580,8 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(res_cpu, res_gpu, atol=1e-3, rtol=0)
 
     @onlyAccelerator
+    @skipMPS  # not validated on MPS
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6259")
     @dtypes(torch.float, torch.double)
     @parametrize_test("case", [
         subtest(((40, 5, 4), [5, 8, 16, 12, 12], [40] * 5, False, False, False), name="small_path"),
@@ -17598,6 +17600,7 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(g, ge)
 
     @onlyAccelerator
+    @skipMPS  # not validated on MPS
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize_test("op", ["layer_norm", "rms_norm"])
     def test_layer_norm_gamma_beta_backward_huge_M_cancellation(self, device, dtype, op):

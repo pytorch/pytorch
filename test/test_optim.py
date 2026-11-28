@@ -31,6 +31,7 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     skipMPS,
     TEST_WITH_ROCM,
+    xfailOn,
 )
 from torch.testing._internal.common_dtype import floating_types_and
 from torch.testing._internal.common_optimizers import (
@@ -1101,10 +1102,11 @@ class TestOptimRenewed(TestCase):
         [optim for optim in optim_db if "foreach" in optim.supported_impls],
         dtypes=[torch.float32],
     )
-    @decorateIf(
-        unittest.skip("https://github.com/intel/torch-xpu-ops/issues/5884"),
-        lambda p: _get_device_type(p["device"]) == "xpu"
-        and p["optim_info"].optim_cls.__name__ in ("ASGD", "Adamax", "RAdam", "SGD"),
+    @xfailOn(
+        "xpu",
+        msg="https://github.com/intel/torch-xpu-ops/issues/5884",
+        condition=lambda p: p["optim_info"].optim_cls.__name__
+        in ("ASGD", "Adamax", "RAdam", "SGD"),
     )
     def test_peak_memory_foreach(self, device, dtype, optim_info):
         nparams = 10

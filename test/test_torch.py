@@ -63,7 +63,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, skipXPUIf)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, skipXPUIf, xfailOn)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -582,11 +582,8 @@ class TestTorchDeviceType(TestCase):
             fake.data_ptr()
         self.assertFalse(torch._C._has_storage_data(fake))
 
-    @onlyAccelerator
-    @unittest.skipIf(
-        not (TEST_CUDA_GRAPH or (torch.xpu.is_available() and hasattr(torch.xpu, "XPUGraph"))),
-        "CUDA >= 11.0 or ROCm >= 5.3 or XPU graph support required for graphs",
-    )
+    @onlyOn(["cuda", "xpu"])
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "COW requires allocation stream metadata")
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6320")
     def test_has_storage_data_ignores_cow_read_check_in_cuda_graph_capture(self, device):
@@ -1986,12 +1983,8 @@ class TestTorchDeviceType(TestCase):
     @dtypes(torch.float32)
     @dtypesIfCUDA(torch.float32, torch.int32)
     @dtypesIfXPU(torch.float32, torch.int32)
-    # https://github.com/intel/torch-xpu-ops/issues/5304
-    @decorateIf(
-        unittest.expectedFailure,
-        lambda params: torch.device(params["device"]).type == "xpu"
-        and params["dtype"].is_floating_point,
-    )
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5304",
+             condition=lambda params: params["dtype"].is_floating_point)
     def test_nondeterministic_alert_histc(self, device, dtype):
         a = torch.tensor([], device=device, dtype=dtype)
         for op_call in [torch.histc, torch.Tensor.histc]:
@@ -4066,7 +4059,7 @@ class TestTorchDeviceType(TestCase):
     # FIXME: move to elementwise ternary test suite
     @parametrize("use_cpu_scalar", [True, False])
     @dtypesIfCUDA(*set(get_all_math_dtypes('cuda')))
-    @dtypesIfXPU(*set(get_all_math_dtypes('cuda')))
+    @dtypesIfXPU(*set(get_all_math_dtypes('xpu')) | {torch.half})
     @dtypes(*set(get_all_math_dtypes('cpu')))
     def test_addcmul(self, device, dtype, use_cpu_scalar):
         # Returns floating or integral scalar corresponding to dtype
@@ -4286,10 +4279,8 @@ class TestTorchDeviceType(TestCase):
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfXPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu"  # issues/5376
-                and params["dtype"] == torch.bool)  # issues/5376
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5376",
+             condition=lambda params: params["dtype"] == torch.bool)
     def test_scatter_reduce_operations_to_large_input(self, device, dtype):
         index = torch.tensor([[1], [2]], device=device, dtype=torch.long)
         test_data = [
@@ -4322,10 +4313,6 @@ class TestTorchDeviceType(TestCase):
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfXPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu"  # issues/5376
-                and params["dtype"] == torch.bool)  # issues/5376
     def test_scatter_reduce_scalar(self, device, dtype):
         index = torch.tensor([[1], [2]], device=device, dtype=torch.long)
         test_data = [
@@ -4369,10 +4356,8 @@ class TestTorchDeviceType(TestCase):
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfXPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu"  # issues/5376
-                and params["dtype"] == torch.bool)  # issues/5376
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5376",
+             condition=lambda params: params["dtype"] == torch.bool)
     def test_scatter_reduce_non_unique_index(self, device, dtype):
         height = 2
         width = 2
@@ -4902,7 +4887,7 @@ class TestTorchDeviceType(TestCase):
     # FIXME: move to elementwise ternary test suite
     @onlyNativeDeviceTypes
     @dtypesIfCUDA(*set(get_all_math_dtypes('cuda')))
-    @dtypesIfXPU(*set(get_all_math_dtypes('cuda')))
+    @dtypesIfXPU(*set(get_all_math_dtypes('xpu')) | {torch.half})
     @dtypes(*set(get_all_math_dtypes('cpu')))
     def test_addcdiv(self, device, dtype):
         # Returns floating or integral scalar corresponding to dtype
@@ -7667,79 +7652,6 @@ class TestTorchDeviceType(TestCase):
         if torch.version.cuda is not None:
             self._test_to_with_layout(torch.sparse_csr, device)
 
-    # Profiler kernel-name substring that identifies the expected code path, per backend.
-    FILL_KERNEL = {"cuda": "elementwise_kernel", "xpu": "FillFunctor"}
-    VECTORIZED_KERNEL = {"cuda": "vectorized_elementwise_kernel", "xpu": "VectorizedElementwiseKernel"}
-
-    def _kernel_names(self, fn):
-        with torch.profiler.profile() as prof:
-            fn()
-            torch.accelerator.synchronize()
-        return tuple(event.key for event in prof.key_averages())
-
-    @onlyOn(["cuda", "xpu"])
-    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
-    @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5371")
-    def test_zero_dense_emits_memset(self, device):
-        base = torch.ones(64, 96, device=device)
-        names = self._kernel_names(lambda: base[16:32].zero_())
-        self.assertTrue(any("Memset" in name for name in names), names)
-
-    @onlyOn(["cuda", "xpu"])
-    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
-    def test_zero_strided_emits_fill_kernel(self, device):
-        base = torch.ones(64, 96, device=device)
-        names = self._kernel_names(lambda: base[:, ::2].zero_())
-        self.assertTrue(any(self.FILL_KERNEL[self.device_type] in name for name in names), names)
-
-    @onlyOn(["cuda", "xpu"])
-    @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
-    def test_zero_dense_inside_graph_capture(self, device):
-        # Whichever path zero_ takes has to survive being captured and replayed.
-        base = torch.ones(64, 96, device=device)
-        dev = torch.get_device_module(device)
-        graph = torch.cuda.CUDAGraph() if self.device_type == "cuda" else torch.accelerator.Graph()
-        stream = dev.Stream()
-        stream.wait_stream(dev.current_stream())
-        with dev.stream(stream):
-            base.zero_()
-            with dev.graph(graph):
-                base.zero_()
-        dev.current_stream().wait_stream(stream)
-
-        for _ in range(8):
-            base.fill_(1)
-            graph.replay()
-            torch.accelerator.synchronize()
-            self.assertEqual(base.count_nonzero().item(), 0)
-
-    @onlyOn(["cuda", "xpu"])
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @dtypes(torch.bfloat16, torch.half)
-    def test_reduced_type_float_copy_emits_vectorized_kernel(self, device, dtype):
-        src = make_tensor((1024, 1024), dtype=dtype, device=device)
-        torch.accelerator.synchronize()
-        names = self._kernel_names(lambda: src.to(torch.float32))
-        self.assertTrue(any(self.VECTORIZED_KERNEL[self.device_type] in name for name in names), names)
-
-    @onlyOn(["cuda", "xpu"])
-    @unittest.skipIf(not kineto_available(), "Kineto is required")
-    @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
-                                         (torch.bool, torch.int64),
-                                         (torch.bool, torch.float64)])
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6150")
-    def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
-        if src_dtype == torch.bool:
-            src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)
-        else:
-            src = make_tensor((1024, 1024), dtype=src_dtype, device=device)
-        torch.accelerator.synchronize()
-        out = []
-        names = self._kernel_names(lambda: out.append(src.to(dst_dtype)))
-        self.assertTrue(any(self.VECTORIZED_KERNEL[self.device_type] in name for name in names), names)
-        self.assertEqual(out[0].cpu(), src.cpu().to(dst_dtype))
-
 
 class TestTorchCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -7970,7 +7882,81 @@ class TestTorchAccelerator(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
 
-    def test_split_with_sizes_copy_out(self, device):
+    # Profiler kernel-name substring that identifies the expected code path, per backend.
+    FILL_KERNEL = {"cuda": "elementwise_kernel", "xpu": "FillFunctor"}
+    VECTORIZED_KERNEL = {"cuda": "vectorized_elementwise_kernel", "xpu": "VectorizedElementwiseKernel"}
+
+    @torch._dynamo.disable
+    def _kernel_names(self, fn):
+        with torch.profiler.profile() as prof:
+            fn()
+            torch.accelerator.synchronize()
+        return tuple(event.key for event in prof.key_averages())
+
+    @onlyOn(["cuda", "xpu"])
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5371")
+    def test_zero_dense_emits_memset(self, device):
+        base = torch.ones(64, 96, device=device)
+        names = self._kernel_names(lambda: base[16:32].zero_())
+        self.assertTrue(any("Memset" in name for name in names), names)
+
+    @onlyOn(["cuda", "xpu"])
+    @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
+    def test_zero_strided_emits_fill_kernel(self, device):
+        base = torch.ones(64, 96, device=device)
+        names = self._kernel_names(lambda: base[:, ::2].zero_())
+        self.assertTrue(any(self.FILL_KERNEL[self.device_type] in name for name in names), names)
+
+    @onlyOn(["cuda", "xpu"])
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
+    def test_zero_dense_inside_graph_capture(self, device):
+        # Whichever path zero_ takes has to survive being captured and replayed.
+        base = torch.ones(64, 96, device=device)
+        dev = torch.get_device_module(device)
+        graph = torch.cuda.CUDAGraph() if self.device_type == "cuda" else torch.accelerator.Graph()
+        stream = dev.Stream()
+        stream.wait_stream(dev.current_stream())
+        with dev.stream(stream):
+            base.zero_()
+            with dev.graph(graph):
+                base.zero_()
+        dev.current_stream().wait_stream(stream)
+
+        for _ in range(8):
+            base.fill_(1)
+            graph.replay()
+            torch.accelerator.synchronize()
+            self.assertEqual(base.count_nonzero().item(), 0)
+
+    @onlyOn(["cuda", "xpu"])
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @dtypes(torch.bfloat16, torch.half)
+    def test_reduced_type_float_copy_emits_vectorized_kernel(self, device, dtype):
+        src = make_tensor((1024, 1024), dtype=dtype, device=device)
+        torch.accelerator.synchronize()
+        names = self._kernel_names(lambda: src.to(torch.float32))
+        self.assertTrue(any(self.VECTORIZED_KERNEL[self.device_type] in name for name in names), names)
+
+    @onlyOn(["cuda", "xpu"])
+    @unittest.skipIf(not kineto_available(), "Kineto is required")
+    @parametrize("src_dtype,dst_dtype", [(torch.int32, torch.int64),
+                                         (torch.bool, torch.int64),
+                                         (torch.bool, torch.float64)])
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/6150")
+    def test_converting_copy_emits_vectorized_kernel(self, device, src_dtype, dst_dtype):
+        if src_dtype == torch.bool:
+            src = torch.randint(0, 256, (1024, 1024), dtype=torch.uint8, device=device).view(torch.bool)
+        else:
+            src = make_tensor((1024, 1024), dtype=src_dtype, device=device)
+        torch.accelerator.synchronize()
+        out = []
+        names = self._kernel_names(lambda: out.append(src.to(dst_dtype)))
+        self.assertTrue(any(self.VECTORIZED_KERNEL[self.device_type] in name for name in names), names)
+        self.assertEqual(out[0].cpu(), src.cpu().to(dst_dtype))
+
+    def test_split_with_sizes_copy_out_graph_capture(self, device):
         shape = (30, 40, 50)
         x = torch.rand(*shape, device=device)
         cases = [

@@ -5516,7 +5516,7 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater and not TEST_XPU, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_rng_offset_no_wraparound(self, device):
         # num_queries * num_keys == 2^32, which wraps a 32-bit offset so that head 1
@@ -5532,7 +5532,7 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertFalse(torch.equal(out[0, 0], out[0, 1]))
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @unittest.skipIf(not SM80OrLater and not TEST_XPU, "bfloat16 requires SM80 or later")
+    @unittest.skipIf(not SM80OrLater, "bfloat16 requires SM80 or later")
     @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_single_query_tail(self, device):
         # The tail remap makes rows heads while the RNG offset still treats them as
@@ -6144,7 +6144,7 @@ class TestSDPAAccelerator(NNTestCase):
     )
     @parametrize(
         "head_dim",
-        [8, 16, 96, 128] if (MEM_EFF_CAPABILITY_MATCHES_SM80 and not isSM120Device) or TEST_XPU else [8, 16, 32, 64],
+        [8, 16, 96, 128] if MEM_EFF_CAPABILITY_MATCHES_SM80 and not isSM120Device else [8, 16, 32, 64],
     )
     @parametrize("is_causal", [False])
     @parametrize("dropout_p", [0.0, 0.22])
@@ -6877,8 +6877,9 @@ class TestSDPAAccelerator(NNTestCase):
             fudge_factors=fudge_factors,
         )
 
+    @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(
-        not (PLATFORM_SUPPORTS_FLASH_ATTENTION or TEST_XPU),
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
         "Does not support SDPA or pre-SM80 hardware",
     )
     @parametrize("batch_size", [1, 8])

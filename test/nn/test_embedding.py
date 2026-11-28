@@ -13,7 +13,6 @@ from torch.testing._internal.common_device_type import (
     dtypesIfCUDA,
     dtypesIfXPU,
     expectedFailureXLA,
-    expectedFailureXPU,
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
@@ -2022,7 +2021,6 @@ class TestEmbeddingNNDeviceType(NNTestCase):
     # https://github.com/pytorch/pytorch/issues/192445
     @onlyAccelerator
     @largeTensorTest("5GB")
-    @expectedFailureXPU  # "https://github.com/intel/torch-xpu-ops/issues/6075"
     def test_embedding_bag_per_sample_weights_large_index(self, device):
         large_index = 2**31
         weight = torch.empty((large_index + 1, 1), device=device, dtype=torch.float16)
@@ -2046,7 +2044,6 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             torch.tensor([3.0], device=device, dtype=torch.float16),
         )
 
-    @onlyAccelerator
     def test_embedding_bag_dimension_errors(self, device):
         funcs = (
             lambda x, y, z: torch.nn.functional.embedding_bag(y, x, z),
