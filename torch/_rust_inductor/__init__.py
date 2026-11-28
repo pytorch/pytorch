@@ -286,10 +286,17 @@ def _plain_result(x, depth=0):
 
 def _holds(x, depth=0) -> bool:
     """Whether x is a _Scalar of the trace running, or an exact container (or
-    the iterator of a tuple or a list) that holds one."""
+    the iterator of a tuple or a list, or the cell of a closure) that holds
+    one."""
     t = type(x)
     if t is _Scalar:
         return _live(x)
+    if t is types.CellType and depth < 4:
+        try:
+            return _holds(x.cell_contents, depth + 1)
+        except ValueError:
+            # An empty cell.
+            return False
     if t is _TUPLE_ITERATOR or t is _LIST_ITERATOR:
         state = x.__reduce__()
         return len(state) == 3 and _holds(state[1][0], depth + 1)
@@ -3377,12 +3384,12 @@ def _trace_region(
             # are the trace's own, while it still knows: its inputs and the
             # results of the operators it recorded.
             _rust()._region_settled(list(fx_tracers[-1].tensor_tracker.keys()))
-            try:
-                written.take(_rust()._region_writes(), _plain_result)
-            except BaseException as e:
-                # (An interrupt too: a place then keeps its stand-in.)
-                _rust()._region_not_plain(e)
-                raise
+            # The record is taken here; the places it wrote to keep the
+            # stand-ins until the writes are planned (below: a float inside
+            # a list the run stored is described by the stand-in it is, not
+            # by the number of this call), and are given their floats on
+            # every way out (finally).
+            written.record(_rust()._region_writes())
             # A comprehension's loop body adds to a container it was given
             # (which purity doesn't see): a region would skip that, unless
             # the change is one of the writes it makes again.

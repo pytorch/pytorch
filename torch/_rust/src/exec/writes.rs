@@ -96,6 +96,7 @@ use super::covered;
 use super::keys;
 use super::made;
 use super::parked;
+use super::scalars;
 use super::wrote::How;
 use super::{Prepared, types};
 use crate::cfg::ir::{Instr, Op, RegionOut, ValueId};
@@ -277,6 +278,8 @@ struct Writers {
     list_insert: Py<PyAny>,
     set_add: Py<PyAny>,
     set_discard: Py<PyAny>,
+    // The class of the cells of a closure.
+    cell: Py<PyAny>,
     // collections.defaultdict, and the descriptor of its default_factory.
     defaultdict: Py<PyAny>,
     default_factory: Py<PyAny>,
@@ -302,6 +305,7 @@ fn writers() -> &'static Writers {
             list_insert: at(c"list.__dict__['insert']"),
             set_add: at(c"set.__dict__['add']"),
             set_discard: at(c"set.__dict__['discard']"),
+            cell: at(c"__import__('types').CellType"),
             defaultdict: at(c"__import__('collections').defaultdict"),
             default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']"),
             asked: [at(c"'__setattr__'"), at(c"'__delattr__'"), at(c"'__setitem__'"), at(c"'__delitem__'")],
@@ -481,6 +485,105 @@ unsafe fn store(holder: *mut PyObject, how: How, target: *mut PyObject, key: *mu
     token
 }
 
+// What an exact tuple, list, set, frozenset or dict holds (a dict: its keys
+// and its values), borrowed. None: `x` is none of those.
+unsafe fn held(x: *mut PyObject) -> Option<Vec<*mut PyObject>> {
+    let mut found = vec![];
+    if ffi::PyTuple_CheckExact(x) != 0 {
+        found.extend((0..ffi::PyTuple_GET_SIZE(x)).map(|i| ffi::PyTuple_GET_ITEM(x, i)));
+    } else if ffi::PyList_CheckExact(x) != 0 {
+        found.extend((0..ffi::PyList_GET_SIZE(x)).map(|i| ffi::PyList_GET_ITEM(x, i)));
+    } else if ffi::PyDict_CheckExact(x) != 0 {
+        let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+        while ffi::PyDict_Next(x, &mut pos, &mut k, &mut v) != 0 {
+            found.extend([k, v]);
+        }
+    } else if ffi::PyAnySet_CheckExact(x) != 0 {
+        let (mut pos, mut k, mut hash) = (0, std::ptr::null_mut(), 0);
+        while _PySet_NextEntry(x, &mut pos, &mut k, &mut hash) != 0 {
+            found.push(k);
+        }
+    } else {
+        return None;
+    }
+    Some(found)
+}
+
+// How deep exact containers are followed for a stand-in (as the tracer's
+// _holds and _kept_by do).
+const DEPTH: u32 = 4;
+
+// Whether `x` is a stand-in of the tracer's for a float, or an exact
+// container or the cell of a closure that holds one.
+unsafe fn holds(x: *mut PyObject, depth: u32) -> bool {
+    if scalars::stand_in(x) {
+        return true;
+    }
+    if depth >= DEPTH {
+        return false;
+    }
+    let mut inner = held(x).unwrap_or_default();
+    if ffi::Py_TYPE(x) as *mut PyObject == writers().cell.as_ptr() {
+        parked::owned(x, &mut inner);
+    }
+    inner.iter().any(|y| holds(*y, depth + 1))
+}
+
+// The class of an object in `value` that would keep a stand-in of the
+// tracer's for a float when the trace is over, where the pass list lets a
+// region write to what outlives it. The tracer gives a written place its
+// float where the place holds the stand-in itself or holds it inside exact
+// tuples, lists, dicts and sets (torch/vm/_writes.py, _plain_result): so a
+// stand-in that a recorded write of this trace put into an object (into a
+// field, a slot, its __dict__) is not kept. What an object of any other
+// class refers to is not reached (a partial, a slice, a function's
+// defaults or cells, an iterator that C code made over it): the program
+// would find an object of the tracer's there. The rule is the one for
+// what a traced run hands on (torch._rust_inductor._kept_by), asked of
+// what it stores. None: nothing in `value` keeps one.
+unsafe fn keeps(value: *mut PyObject, depth: u32) -> Option<String> {
+    if scalars::stand_in(value) {
+        return None;
+    }
+    if depth < DEPTH && let Some(inner) = held(value) {
+        return inner.iter().find_map(|y| keeps(*y, depth + 1));
+    }
+    let mut owned = vec![];
+    parked::owned(value, &mut owned);
+    // Whether a recorded write put `place` into `value` (or into `dict`,
+    // the dict `value` keeps its attributes in).
+    let written = |place: *mut PyObject, dict: *mut PyObject| {
+        WRITES.with_borrow(|ws| ws.iter().any(|w| (w.target.as_ptr() == value || w.target.as_ptr() == dict) && w.args.iter().any(|a| a.as_ptr() == place)))
+    };
+    for y in owned {
+        if !holds(y, 0) {
+            continue;
+        }
+        let kept = if ffi::PyDict_CheckExact(y) != 0 {
+            let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+            let mut kept = false;
+            while ffi::PyDict_Next(y, &mut pos, &mut k, &mut v) != 0 {
+                kept |= holds(k, 1) || (holds(v, 1) && !written(v, y));
+            }
+            kept
+        } else {
+            !written(y, std::ptr::null_mut())
+        };
+        if kept {
+            return Some(reads::type_name(value));
+        }
+    }
+    None
+}
+
+// Why the trace does not make a write that stores `value`: see keeps.
+unsafe fn kept(value: *mut PyObject) -> Option<String> {
+    if !taking() {
+        return None;
+    }
+    keeps(value, 0).map(|class| format!("stores a {class} that keeps a float the call computed from a float it was given: nothing gives that object the float when the trace is over"))
+}
+
 // Why this module does not ask `holder` (a dict or a set) what it has under
 // `key`: the lookup would run code of the program (keys.rs). None: it is C
 // code that reads the key and the holder's keys alone.
@@ -502,6 +605,9 @@ pub unsafe fn store_attr(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
         return 0;
     }
     let del = value.is_null();
+    if !del && let Some(why) = kept(value) {
+        return refused(why);
+    }
     let w = writers();
     let (set, delete) = ((&w.setattr, &w.setattr), (&w.delattr, &w.delattr));
     // How the store is carried out is decided by what obj's class has under
@@ -553,6 +659,9 @@ pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *m
     }
     let w = writers();
     let del = value.is_null();
+    if !del && let Some(why) = kept(value) {
+        return refused(why);
+    }
     let py = Python::assume_attached();
     // Whether code of the container's class runs for the instruction is
     // decided by what the class has under __setitem__ (__delitem__): a read.
@@ -725,6 +834,9 @@ pub unsafe fn write_call(callee: *mut PyObject, args: &[*mut PyObject], keywords
             // The trace's own record (make_fx's): no write of the body's.
             if reads::owned(all[0]) {
                 return 0;
+            }
+            if let Some(why) = kept(all[1]) {
+                return refused(why);
             }
             changes(all[0]);
             let token = push(&w.list_append, all[0], &[all[1]], Some((&w.list_pop, vec![])));

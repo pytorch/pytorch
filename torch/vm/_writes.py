@@ -161,14 +161,20 @@ class Written:
     def targets(self) -> set[int]:
         return {id(target) for _, target, _ in self.recorded}
 
-    def take(self, recorded, plain) -> None:
+    def record(self, recorded) -> None:
         """Takes the recorder's list when the body is over. The run made its
-        writes with the tracer's stand-ins in them: each place that still
-        holds one is given the plain value; a place written again since is
-        left."""
+        writes with the tracer's stand-ins in them, and they stay there
+        until ``finish``: ``plan`` describes a written value by what it
+        holds, and a stand-in is described as the float a region computes,
+        a plain float as the number it is."""
         self.recorded = recorded
         self.pending = list(recorded)
         self.taken = True
+
+    def take(self, recorded, plain) -> None:
+        """``record`` and ``finish``: each place that still holds a stand-in
+        is given the plain value; a place written again since is left."""
+        self.record(recorded)
         self.finish(plain)
 
     def finish(self, plain) -> None:

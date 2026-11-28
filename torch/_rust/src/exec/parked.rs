@@ -143,7 +143,7 @@ unsafe extern "C" fn visit(child: *mut PyObject, arg: *mut std::ffi::c_void) -> 
 
 // The references `o` owns, as its type's tp_traverse names them. None for a
 // type without one, and for a tensor.
-unsafe fn owned(o: *mut PyObject, out: &mut Vec<*mut PyObject>) {
+pub(super) unsafe fn owned(o: *mut PyObject, out: &mut Vec<*mut PyObject>) {
     let tp = ffi::Py_TYPE(o);
     if ffi::PyType_HasFeature(tp, ffi::Py_TPFLAGS_HAVE_GC) == 0 || super::reads::tensor(o) {
         return;

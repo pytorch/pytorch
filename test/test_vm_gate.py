@@ -24739,5 +24739,325 @@ class TestVmEffectsReleases(TestCase):
         self.assertEqual(stand_ins, [call])
 
 
+# With the Effects pass: a float the call computes from a float argument is a
+# stand-in of the tracer's while a block is traced. One process per way of
+# storing; in each, every holder of the float x the float (an argument, one
+# computed from it, one read from an object and another on every call).
+EFFECTS_STORED_FLOATS_PROGRAM = r'''
+import json
+import re
+import sys
+
+import torch
+from torch import vm
+
+# "late": the default schedule (a trace at the 25th call), under which the
+# calls of a class in the block are seen often enough to be traced into.
+# "default", "late_default": without the Effects pass (what the block
+# returns).
+MODE = sys.argv[1]
+LATE = MODE.startswith("late")
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1})
+PASSES = vm.DEFAULT_PASSES if LATE else EARLY
+if not MODE.endswith("default"):
+    PASSES = (*PASSES, vm.passes.Effects())
+CALLS = 40 if LATE else 12
+
+HEAD = """
+import collections, dataclasses, functools, itertools, types
+class Plain: pass
+class Holder:
+    def __init__(self, v):
+        self.v = v
+@dataclasses.dataclass
+class Pt:
+    x: float
+    y: float
+NT = collections.namedtuple("NT", "a b")
+S = Plain()
+S.o = Plain()
+S.d = {}
+S.l = []
+S.scale = 1.5
+S.box = Plain()
+S.box.inner = Plain()
+def closure(q):
+    return lambda: q
+def between(i):
+    S.scale = 1.5 + i
+    S.o.k = None
+    vars(S.box.inner).clear()
+    S.d.clear()
+    del S.l[:]
+def shape(v, d=0):
+    t = type(v).__name__
+    if d > 7:
+        return (t, "...")
+    if isinstance(v, torch.Tensor):
+        return ("T", v.detach().reshape(-1).tolist())
+    if isinstance(v, float):
+        return (t, repr(float(v)))
+    if isinstance(v, complex):
+        return (t, shape(v.real, d + 1), shape(v.imag, d + 1))
+    if v is None or isinstance(v, (int, str, bytes)):
+        return (t, repr(v))
+    if isinstance(v, (list, tuple, collections.deque)):
+        return (t, [shape(i, d + 1) for i in v])
+    if isinstance(v, (set, frozenset)):
+        return (t, sorted((shape(i, d + 1) for i in v), key=repr))
+    if isinstance(v, dict):
+        return (t, [(shape(k, d + 1), shape(i, d + 1)) for k, i in v.items()])
+    if isinstance(v, functools.partial):
+        return (t, shape(v.args, d + 1), shape(v.keywords, d + 1))
+    if isinstance(v, types.FunctionType):
+        return (t, [shape(c.cell_contents, d + 1) for c in (v.__closure__ or ())], shape(v.__defaults__, d + 1))
+    if isinstance(v, itertools.repeat):
+        return (t, shape(v.__reduce__()[1], d + 1))
+    if isinstance(v, slice):
+        return (t, shape((v.start, v.stop, v.step), d + 1))
+    if hasattr(v, "__dict__"):
+        return (t, shape(vars(v), d + 1))
+    return (t, "?")
+def state():
+    return [shape(S.o.k), shape(S.d), shape(S.l), shape(S.box)]
+"""
+
+# What holds the float V: (lines in front, the expression).
+HOLDERS = {
+    "bare": ([], "V"),
+    "list": ([], "[V]"),
+    "tuple": ([], "(V, 1)"),
+    "dict": ([], "{'a': V}"),
+    "set": ([], "{V}"),
+    "frozenset": ([], "frozenset([V])"),
+    "dict_call": ([], "dict(a=V)"),
+    "list_times": ([], "[V] * 2"),
+    "tuple_of_list": ([], "(1, [V])"),
+    "list_of_tuple": ([], "[(V, 1)]"),
+    "nested": ([], "{'a': [V, {'b': (V, [V])}]}"),
+    "list_filled": (["h = []", "h.append(V)"], "h"),
+    "dict_filled": (["h = {}", "h['a'] = V"], "h"),
+    "list_item_filled": (["h = [0.0]", "h[0] = V"], "h"),
+    "dataclass": ([], "Pt(V, 1.0)"),
+    "namedtuple": ([], "NT(V, 1)"),
+    "object": ([], "Holder(V)"),
+    "object_filled": (["h = Plain()", "h.v = V"], "h"),
+    "object_in_list": ([], "[Holder(V)]"),
+    # A field the block fills twice, the second time with another float.
+    "object_filled_twice": (["h = Plain()", "h.v = V", "h.v = V * 2.0"], "h"),
+    "dataclass_filled_twice": (["h = Pt(V, 1.0)", "h.x = V * 2.0"], "h"),
+    # An object that was there before the call and is reached from an argument.
+    "object_given": (["h = box.inner", "h.v = V"], "h"),
+    "object_given_twice": (["h = box.inner", "h.v = V", "h.v = V * 2.0"], "h"),
+    "namespace": ([], "types.SimpleNamespace(a=V)"),
+    "partial": ([], "functools.partial(max, V)"),
+    "default": ([], "(lambda q=V: q)"),
+    "closure": ([], "closure(V)"),
+    "repeat": ([], "itertools.repeat(V)"),
+    "slice": ([], "slice(V)"),
+    "deque": ([], "collections.deque([V])"),
+    "complex": ([], "complex(V, 1.0)"),
+}
+# How it is stored: (the line, the return expression).
+STORES = {
+    "attr": ("S.o.k = H", "y.exp()"),
+    "item": ("S.d['k'] = H", "y.exp()"),
+    "append": ("S.l.append(H)", "y.exp()"),
+    "returned": ("pass", "(y.exp(), H)"),
+}
+# Which float: an argument, one computed from it, one read from an object (another on every call).
+FLOATS = {"argument": "s", "computed": "s * 3.0", "read": "S.scale * 2.0"}
+
+
+def cells():
+    out = {}
+    for h, (pre, expr) in HOLDERS.items():
+        for st, (line, ret) in STORES.items():
+            for fl, v in FLOATS.items():
+                lines = [*pre, "H = " + expr, line]
+                body = "".join("    " + x.replace("V", v) + "\n" for x in lines)
+                out[f"{h}.{st}.{fl}"] = HEAD + "def f(x, s, box):\n    y = ((x.sin() * 2).cos() + 1).tanh() * s\n" + body + f"    return {ret}\n"
+    return out
+
+
+def call(f, x, s, box, shape):
+    try:
+        return shape(f(x, s, box))
+    except Exception as e:
+        return ("raised", type(e).__name__, str(e)[:200])
+
+
+def run(name, source):
+    # (Every function of a cell has a name of its own: the engine's rows
+    # are by name.)
+    tag = "_" + re.sub(r"\W", "_", name)
+    source = re.sub(r"\b(closure|f)\b(?=\()", lambda m: m.group(1) + tag, source)
+    spaces = [{"torch": torch, "__name__": "cell"} for _ in range(2)]
+    for space in spaces:
+        exec(compile(source, f"<{name}>", "exec"), space)
+    twin, ours = spaces
+    g = vm(ours["f" + tag], passes=PASSES)
+    differs = []
+    for i in range(CALLS):
+        for space in spaces:
+            space["between"](i)
+        x, s = torch.full((4,), i + 1.0), 0.5 + i
+        want = (call(twin["f" + tag], x, s, twin["S"].box, twin["shape"]), twin["state"]())
+        got = (call(g, x, s, ours["S"].box, ours["shape"]), ours["state"]())
+        if got != want:
+            differs.append(i)
+    rows = [r for r in vm.regions(g) if r["kind"] != "call" and r["function"] == "f" + tag]
+    return {
+        "differs": differs,
+        "runs": sum(r["runs"] or 0 for r in rows),
+        "effects": sorted({e for r in rows for e in (r["effects"] or [])}),
+        "refused": sorted({str(r["why"]) for r in rows if r["state"] == "refused"}),
+    }
+
+
+if __name__ == "__main__":
+    unraisable = []
+    sys.unraisablehook = lambda u: unraisable.append(repr(u.exc_value)[:160])
+    table = cells()
+    if LATE:
+        # (One cell in a process: the schedule is the process's.)
+        names = [sys.argv[2]]
+    else:
+        way = "returned" if MODE == "default" else MODE
+        names = [n for n in table if n.split(".")[1] == way]
+    found = {name: run(name, table[name]) for name in names}
+    print(json.dumps({"cells": found, "unraisable": unraisable}))
+'''
+
+# What a region makes again on every run, with the float of that run in it.
+EFFECTS_FLOATS_MADE_AGAIN = (
+    "bare",
+    "list",
+    "tuple",
+    "dict",
+    "dict_call",
+    "list_times",
+    "tuple_of_list",
+    "list_of_tuple",
+    "list_filled",
+    "dict_filled",
+    "list_item_filled",
+)
+# What keeps the stand-in where nothing gives it the float: C code was
+# handed it, or it sits in a function's defaults or in a cell.
+EFFECTS_FLOATS_KEPT = ("partial", "default", "closure", "repeat", "slice")
+
+
+@unittest.skipUnless(
+    CHECKS_HAS_VM, "torch.vm needs the Rust extension and CPython 3.12"
+)
+@instantiate_parametrized_tests
+class TestVmEffectsStoredFloats(TestCase):
+    """With the Effects pass, what a region stores holds the floats of the
+    call that runs it, and no object of the tracer's is left in the
+    program's state. A float the traced code computes from a float argument
+    is a stand-in of the tracer's while the block is traced. Stored as it
+    is, or inside lists, tuples and dicts the block builds (by a display,
+    by ``dict(...)``, by ``[v] * 2``, by filling one it made; returned,
+    too, and then under any pass list), a region
+    makes the value again from the float of its own call: the write is
+    described while the stand-in is still in it, and only then is the place
+    given its float. Stored inside anything else that keeps it (a
+    ``functools.partial``, a ``slice``, ``itertools.repeat``, a function's
+    defaults, the cell of a closure), the trace is refused at the store and
+    the code runs as written. A field of an object that a store of the
+    block itself filled is a written place like any other."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def walk(self, *way):
+        command = [sys.executable, "-c", EFFECTS_STORED_FLOATS_PROGRAM, *way]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=2400)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
+        found = json.loads(ran.stdout.splitlines()[-1])
+        self.assertEqual(found["unraisable"], [])
+        return found["cells"]
+
+    @parametrize("way", ["attr", "item", "append", "returned"])
+    def test_a_stored_float_is_the_float_of_the_call(self, way):
+        found = self.walk(way)
+        self.assertEqual(len(found), 93)
+        for name, got in found.items():
+            holder, _, which = name.split(".")
+            with self.subTest(cell=name):
+                # The stored thing, leaf by leaf (the name of each type and
+                # each value), and the result, on every call.
+                self.assertEqual(got["differs"], [])
+                if which == "read" or way == "returned":
+                    continue
+                if holder in EFFECTS_FLOATS_MADE_AGAIN:
+                    self.assertGreater(got["runs"], 0, msg=str(got))
+                    self.assertTrue(got["effects"], msg=str(got))
+                if holder in EFFECTS_FLOATS_KEPT:
+                    self.assertEqual(got["runs"], 0, msg=str(got))
+                    self.assertEqual(len(got["refused"]), 1, msg=str(got))
+                    self.assertIn("that keeps a float", got["refused"][0])
+
+    def test_a_returned_float_is_the_float_of_the_call_without_the_pass(self):
+        # The default pass list. A list the block makes and fills by a
+        # store of an item: the store is a write the trace records under
+        # any pass list, and the list it returns held the traced call's
+        # number on every run of the region.
+        found = self.walk("default")
+        self.assertEqual(len(found), 93)
+        for name, got in found.items():
+            with self.subTest(cell=name):
+                self.assertEqual(got["differs"], [])
+        self.assertGreater(found["list_item_filled.returned.computed"]["runs"], 0)
+
+    @parametrize(
+        "holder",
+        [
+            "list_item_filled",
+            "dict_filled",
+            "dataclass",
+            "dataclass_filled_twice",
+            "object",
+            "object_filled_twice",
+            "object_given",
+            "namedtuple",
+            "partial",
+        ],
+    )
+    @parametrize("passes", ["effects", "default"])
+    def test_a_float_in_what_a_call_in_the_block_makes(self, holder, passes):
+        # Under the default schedule the call of a class is traced into
+        # (one program in a process: the schedule is the process's). With
+        # the Effects pass the thing is stored into an attribute; without
+        # it, returned.
+        mode, way = (
+            ("late", "attr") if passes == "effects" else ("late_default", "returned")
+        )
+        for which in ("argument", "computed", "read"):
+            name = f"{holder}.{way}.{which}"
+            got = self.walk(mode, name)[name]
+            with self.subTest(cell=name):
+                self.assertEqual(got["differs"], [])
+                if which == "read":
+                    continue
+                made = (
+                    "list_item_filled",
+                    "dict_filled",
+                    "dataclass",
+                    "dataclass_filled_twice",
+                )
+                if holder in made and passes == "effects":
+                    # (A dataclass's field is a place the block's own
+                    # store wrote: it gets its float as any written place,
+                    # the last store's where it is written twice.)
+                    self.assertGreater(got["runs"], 0, msg=str(got))
+                    self.assertEqual(got["refused"], [])
+                if holder == "list_item_filled" and passes == "default":
+                    self.assertGreater(got["runs"], 0, msg=str(got))
+                if holder == "partial" and passes == "effects":
+                    self.assertEqual(len(got["refused"]), 1, msg=str(got))
+                    self.assertIn("that keeps a float", got["refused"][0])
+
+
 if __name__ == "__main__":
     run_tests()
