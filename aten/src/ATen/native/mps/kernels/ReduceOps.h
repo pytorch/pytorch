@@ -63,6 +63,9 @@ C10_METAL_CONSTEXPR uint32_t PEEL_LAST_DIM_MIN_SIZE = 128;
 C10_METAL_CONSTEXPR uint32_t ARG_SPLIT_MIN_TGS = 512;
 C10_METAL_CONSTEXPR uint32_t ARG_SPLIT_MIN_SEG_LEN = 512;
 C10_METAL_CONSTEXPR uint32_t ARG_SPLIT_TARGET_PARTIALS = 16384;
+C10_METAL_CONSTEXPR uint32_t ARG_SMALL_DIM_MAX_SIZE = OUTER_TG_HEIGHT / 2;
+// Serial index scans can be near parity at 512 threadgroups on M3 Ultra.
+C10_METAL_CONSTEXPR uint32_t ARG_SMALL_DIM_MIN_TGS = 1024;
 
 // dot_reduce grid-strides thread_reduce_flat over blocks of
 // DOT_BLOCK_ELEMS_PER_THREAD elements per thread (one quad per chain), uint
