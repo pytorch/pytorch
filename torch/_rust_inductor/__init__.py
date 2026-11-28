@@ -2627,6 +2627,26 @@ def _tree_holders(args, plan):
     return out
 
 
+def _two_ways(reads, holders) -> str | None:
+    """Why a trace is no region, or None: the traced run came two ways by
+    one of ``holders``, the containers inside its arguments that a region
+    finds again by where they are (_tree_holders). The trace knows an object
+    by its identity: what the run read of it the other way (an item, its
+    length, that it is the same object) is the argument's to the graph and
+    to the outputs, and on a later call the two ways may lead to two objects.
+    Two ways: what is left of the reads once those made from the holders are
+    dropped (``reads``, after ``forget``) still leads to the holder (a
+    global, an attribute, an item of something else, a cell)."""
+    read = reads.values(holders)
+    if not read:
+        return None
+    return (
+        f"its run came by a {type(holders[read[0]]).__name__} inside its arguments "
+        "another way too, and a region finds an argument's by where it is: "
+        "on a later call the two ways may lead to two objects"
+    )
+
+
 # The tensors the traced regions gave the program, by id: (a weak reference,
 # its region's name, which output). An input of a later trace that is one of
 # them says so in its type (TensorType.made_by). The references have no
@@ -3623,7 +3643,11 @@ def _trace_region(
         # structure, on every call. What the run read of an object it made
         # is no check: every run of the region makes its own.
         its_dicts = [vars(o) for o in rebuilt if hasattr(o, "__dict__")]
-        unled = reads.forget([*_tree_holders(args, plan), *rebuilt, *its_dicts])
+        holders = _tree_holders(args, plan)
+        unled = reads.forget([*holders, *rebuilt, *its_dicts])
+        # What is forgotten is forgotten of an object: of one the run came
+        # by a second way, the reads of that way would be gone with it.
+        unled = unled or _two_ways(reads, holders)
         rebuilt.clear()
         if unled is not None:
             stats["refused"] += 1

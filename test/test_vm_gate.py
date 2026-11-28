@@ -25059,5 +25059,799 @@ class TestVmEffectsStoredFloats(TestCase):
                     self.assertIn("that keeps a float", got["refused"][0])
 
 
+# The programs of TestVmTwoWays: f writes an operand through its argument
+# and reads it through the argument and through another way. The module of
+# a program has five state tensors T[0..4] of one shape, each with values of
+# its own (put back before every call), so that the bytes f returns say
+# which tensor each read found.
+TWO_WAYS_HEAD = """
+import torch
+SHAPE = {shape}
+N = {numel}
+def base(k):
+    v = torch.arange(N, dtype=torch.float32).reshape(SHAPE)
+    return {base}
+T = [base(k) for k in range(5)]
+IDX = torch.stack([torch.roll(torch.arange(6), k) for k in range(4)])
+BW, BB, RO = torch.full((6,), 1.5), torch.full((6,), 0.25), torch.full((6,), 1.25)
+def named():
+    return [*T, RO]
+def reset():
+    for k, t in enumerate(T):
+        t.copy_(base(k))
+    RO.fill_(1.25)
+"""
+TWO_WAYS_BASES = {
+    "pos": "v * 0.01 * (k + 1) + 1.0 + k",
+    "signed": "(v - N / 2 + 0.25) * 0.01 * (k + 1) * (1 if k % 2 == 0 else -1)",
+}
+# (member, form of its row) -> (a call of it that writes `w`, a tensor, or
+# `ws`, a list of two tensors; which values the state has). x is f's first
+# argument, y = x * 2. Every row of the table that writes an operand is
+# here (test_every_row_that_writes_an_operand_is_walked).
+TWO_WAYS_CALLS = {
+    ("torch.Tensor.__iadd__", ""): ("torch.Tensor.__iadd__(w, y)", "pos"),
+    ("torch.Tensor.add_", ""): ("w.add_(y)", "pos"),
+    ("torch.Tensor.addcdiv_", ""): ("w.addcdiv_(y, y.abs() + 1.0, value=0.5)", "pos"),
+    ("torch.Tensor.addcmul_", ""): ("w.addcmul_(y, y, value=0.5)", "pos"),
+    ("torch.Tensor.bernoulli_", "0:T"): ("w.bernoulli_()", "pos"),
+    ("torch.Tensor.clamp_", ""): ("w.clamp_(min=1.1, max=3.1)", "pos"),
+    ("torch.Tensor.copy_", ""): ("w.copy_(y)", "pos"),
+    ("torch.Tensor.div_", ""): ("w.div_(2.0)", "pos"),
+    ("torch.Tensor.exponential_", "0:T"): ("w.exponential_()", "pos"),
+    ("torch.Tensor.fill_", ""): ("w.fill_(0.25)", "pos"),
+    ("torch.Tensor.lerp_", ""): ("w.lerp_(y, 0.25)", "pos"),
+    ("torch.Tensor.mul_", ""): ("w.mul_(1.5)", "pos"),
+    ("torch.Tensor.normal_", "0:T"): ("w.normal_()", "pos"),
+    ("torch.Tensor.rsqrt_", ""): ("w.rsqrt_()", "pos"),
+    ("torch.Tensor.scatter_", ""): ("w.scatter_(1, IDX, y)", "pos"),
+    ("torch.Tensor.scatter_add_", ""): ("w.scatter_add_(1, IDX, y)", "pos"),
+    ("torch.Tensor.sqrt_", ""): ("w.sqrt_()", "pos"),
+    ("torch.Tensor.square_", ""): ("w.square_()", "pos"),
+    ("torch.Tensor.sub_", ""): ("w.sub_(y, alpha=2)", "pos"),
+    ("torch.Tensor.uniform_", "0:T"): ("w.uniform_()", "pos"),
+    ("torch.Tensor.zero_", ""): ("w.zero_()", "pos"),
+    ("torch._C._nn.hardtanh_", ""): (
+        "torch._C._nn.hardtanh_(w, -0.05, 0.05)",
+        "signed",
+    ),
+    ("torch._C._nn.leaky_relu_", ""): ("torch._C._nn.leaky_relu_(w, 0.1)", "signed"),
+    ("torch.relu_", ""): ("torch.relu_(w)", "signed"),
+    ("torch.sigmoid_", ""): ("torch.sigmoid_(w)", "signed"),
+    ("torch._foreach_add_", "0:[T]"): ("torch._foreach_add_(ws, 2.0)", "pos"),
+    ("torch._foreach_add_", "0:[T] 1:T alpha:K"): (
+        "torch._foreach_add_(ws, y.sum(), alpha=2.0)",
+        "pos",
+    ),
+    ("torch._foreach_add_", "0:[T] 1:[T]"): (
+        "torch._foreach_add_(ws, [x, y], alpha=2.0)",
+        "pos",
+    ),
+    ("torch._foreach_addcdiv_", ""): (
+        "torch._foreach_addcdiv_(ws, [x, y], [y.abs() + 1.0, x.abs() + 1.0], value=0.5)",
+        "pos",
+    ),
+    ("torch._foreach_addcmul_", ""): (
+        "torch._foreach_addcmul_(ws, [x, y], [y, x], value=0.5)",
+        "pos",
+    ),
+    ("torch._foreach_clamp_max_", ""): ("torch._foreach_clamp_max_(ws, 2.1)", "pos"),
+    ("torch._foreach_clamp_min_", ""): ("torch._foreach_clamp_min_(ws, 2.1)", "pos"),
+    ("torch._foreach_div_", ""): ("torch._foreach_div_(ws, 2.0)", "pos"),
+    ("torch._foreach_lerp_", ""): ("torch._foreach_lerp_(ws, [x, y], 0.25)", "pos"),
+    ("torch._foreach_maximum_", "0:[T] 1:[T]"): (
+        "torch._foreach_maximum_(ws, [x, y])",
+        "signed",
+    ),
+    ("torch._foreach_mul_", ""): ("torch._foreach_mul_(ws, 1.5)", "pos"),
+    # The running statistics, operands 3 and 4: `w` is each in turn, RO the
+    # other.
+    ("torch.batch_norm", "0:T 1:T 2:T 3:T 4:T 5:True 8:True"): (
+        "r = torch.batch_norm(x, BW, BB, {rm}, {rv}, True, 0.5, 1e-5, True)",
+        "pos",
+    ),
+    ("torch.batch_norm", "0:T 3:T 4:T 5:True 8:True"): (
+        "r = torch.batch_norm(x, None, None, {rm}, {rv}, True, 0.5, 1e-5, True)",
+        "pos",
+    ),
+}
+# The same programs with nothing that writes: what a region reads of an
+# object it came by two ways is no matter of the rows.
+TWO_WAYS_READS = {
+    "w": {"reads only": "pass", "torch.add": "r = torch.add(w, y)"},
+    "ws": {
+        "reads only": "pass",
+        "torch._foreach_add": "r = torch._foreach_add(ws, [x, y])[0]",
+    },
+}
+TWO_WAYS_VIEW = "{}.view(SHAPE)"
+TWO_WAYS_PA, TWO_WAYS_PB = "ps[0] * 2 + ps[1] * 3", "P[0] * 5 + P[1] * 7"
+TWO_WAYS_RESET = "TP[:] = [T[0], T[1]]"
+TWO_WAYS_NET = (
+    "class Net(torch.nn.Module):\n    pass\nM = Net()\nM.ps = [T[0], T[1]]\n"
+    "TP = M.ps\nM2 = Net()\nM2.ps = [T[2], T[3]]\n"
+)
+# way -> (what the module has; f's parameters behind x; how f comes by the
+# written operand, through its argument; the read through the argument; the
+# read through the other way; the phases of the calls, each (name, what
+# args() does first, what it hands f behind x)). The first phase is the one
+# that is traced. A way of a tensor binds `w`, a way of a list `ws`.
+TWO_WAYS = {
+    "arg+global": (
+        "S = T[0]\n",
+        "s",
+        "w = s",
+        "s",
+        "S",
+        [
+            ("A", "S = T[0]", "T[0]"),
+            ("arg_other", "S = T[0]", "T[2]"),
+            ("global_rebound", "S = T[2]", "T[0]"),
+            ("both_same", "S = T[2]", "T[2]"),
+            ("both_apart", "S = T[2]", "T[3]"),
+        ],
+    ),
+    "arg_apart_from_global": (
+        "S = T[0]\n",
+        "s",
+        "w = s",
+        "s",
+        "S",
+        [
+            ("A", "S = T[0]", "T[2]"),
+            ("arg_is_global", "S = T[0]", "T[0]"),
+            ("arg_other", "S = T[0]", "T[3]"),
+            ("global_is_arg", "S = T[2]", "T[2]"),
+        ],
+    ),
+    "arg+module_attr": (
+        "M = torch.nn.Module()\nM.register_buffer('w', T[0])\n",
+        "s",
+        "w = s",
+        "s",
+        "M.w",
+        [
+            ("A", "M.w = T[0]", "T[0]"),
+            ("arg_other", "M.w = T[0]", "T[2]"),
+            ("attr_rebound", "M.w = T[2]", "T[0]"),
+            ("both_same", "M.w = T[2]", "T[2]"),
+            ("both_apart", "M.w = T[2]", "T[3]"),
+        ],
+    ),
+    "two_args": (
+        "",
+        "s, t",
+        "w = s",
+        "s",
+        "t",
+        [
+            ("A", "pass", "T[0], T[0]"),
+            ("written_other", "pass", "T[2], T[0]"),
+            ("read_other", "pass", "T[0], T[2]"),
+            ("both_same", "pass", "T[2], T[2]"),
+            ("both_apart", "pass", "T[2], T[3]"),
+        ],
+    ),
+    "arg+item_of_global_list": (
+        "L = [T[0], T[1]]\nTL = L\n",
+        "s",
+        "w = s",
+        "s",
+        "L[0]",
+        [
+            ("A", "L = TL; TL[0] = T[0]", "T[0]"),
+            ("arg_other", "L = TL; TL[0] = T[0]", "T[2]"),
+            ("item_replaced", "L = TL; TL[0] = T[2]", "T[0]"),
+            ("list_rebound", "L = [T[2], T[1]]; TL[0] = T[0]", "T[0]"),
+            ("both_same", "L = TL; TL[0] = T[2]", "T[2]"),
+        ],
+    ),
+    "arg+view": (
+        "",
+        "s, v",
+        "w = s",
+        "s",
+        "v",
+        [
+            ("A", "pass", "T[0], " + TWO_WAYS_VIEW.format("T[0]")),
+            ("written_other", "pass", "T[2], " + TWO_WAYS_VIEW.format("T[0]")),
+            ("view_of_other", "pass", "T[0], " + TWO_WAYS_VIEW.format("T[2]")),
+            ("both_same", "pass", "T[2], " + TWO_WAYS_VIEW.format("T[2]")),
+            ("view_is_a_copy", "pass", "T[0], T[0].clone()"),
+        ],
+    ),
+    "list_arg+global": (
+        "S = T[0]\n",
+        "ps",
+        "w = ps[0]",
+        "ps[0]",
+        "S",
+        [
+            ("A", "S = T[0]", "[T[0], T[1]]"),
+            ("arg_other", "S = T[0]", "[T[2], T[1]]"),
+            ("global_rebound", "S = T[2]", "[T[0], T[1]]"),
+            ("both_same", "S = T[2]", "[T[2], T[1]]"),
+            ("both_apart", "S = T[2]", "[T[3], T[1]]"),
+        ],
+    ),
+    "dict_arg+global": (
+        "S = T[0]\n",
+        "d",
+        "w = d['w']",
+        "d['w']",
+        "S",
+        [
+            ("A", "S = T[0]", "{'w': T[0], 'o': T[1]}"),
+            ("arg_other", "S = T[0]", "{'w': T[2], 'o': T[1]}"),
+            ("global_rebound", "S = T[2]", "{'w': T[0], 'o': T[1]}"),
+            ("both_same", "S = T[2]", "{'w': T[2], 'o': T[1]}"),
+            ("both_apart", "S = T[2]", "{'w': T[3], 'o': T[1]}"),
+        ],
+    ),
+    "list_arg_is_global_list": (
+        "P = [T[0], T[1]]\nTP = P\nTP2 = [T[2], T[3]]\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        TWO_WAYS_PB,
+        [
+            ("A", f"P = TP; {TWO_WAYS_RESET}", "P"),
+            ("arg_other", f"P = TP; {TWO_WAYS_RESET}", "[T[2], T[0]]"),
+            ("arg_fresh_same_items", f"P = TP; {TWO_WAYS_RESET}", "[T[0], T[1]]"),
+            ("global_rebound", f"P = [T[2], T[3]]; {TWO_WAYS_RESET}", "TP"),
+            ("both_same", f"P = TP2; {TWO_WAYS_RESET}", "TP2"),
+            ("items_replaced", "P = TP; TP[:] = [T[2], T[1]]", "TP"),
+        ],
+    ),
+    "list_arg_apart_same_items": (
+        "P = [T[0], T[1]]\nTP = P\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        TWO_WAYS_PB,
+        [
+            ("A", f"P = TP; {TWO_WAYS_RESET}", "[T[0], T[1]]"),
+            ("arg_is_global", f"P = TP; {TWO_WAYS_RESET}", "P"),
+            ("arg_other", f"P = TP; {TWO_WAYS_RESET}", "[T[2], T[0]]"),
+        ],
+    ),
+    "list_arg_apart_other_items": (
+        "P = [T[0], T[1]]\nTP = P\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        TWO_WAYS_PB,
+        [
+            ("A", f"P = TP; {TWO_WAYS_RESET}", "[T[2], T[3]]"),
+            ("arg_is_global", f"P = TP; {TWO_WAYS_RESET}", "P"),
+            ("arg_other", f"P = TP; {TWO_WAYS_RESET}", "[T[3], T[2]]"),
+        ],
+    ),
+    "fresh_list_arg+global_tensors": (
+        "S0 = T[0]\nS1 = T[1]\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "S0 * 5 + S1 * 7",
+        [
+            ("A", "S0 = T[0]", "[T[0], T[1]]"),
+            ("arg_other", "S0 = T[0]", "[T[2], T[0]]"),
+            ("global_rebound", "S0 = T[2]", "[T[0], T[1]]"),
+            ("both_same", "S0 = T[2]", "[T[2], T[1]]"),
+            ("both_apart", "S0 = T[2]", "[T[3], T[1]]"),
+        ],
+    ),
+    "list_arg_is_module_attr": (
+        "M = torch.nn.Module()\nM.ps = [T[0], T[1]]\nTP = M.ps\nTP2 = [T[2], T[3]]\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "M.ps[0] * 5 + M.ps[1] * 7",
+        [
+            ("A", f"M.ps = TP; {TWO_WAYS_RESET}", "TP"),
+            ("arg_other", f"M.ps = TP; {TWO_WAYS_RESET}", "[T[2], T[0]]"),
+            ("arg_fresh_same_items", f"M.ps = TP; {TWO_WAYS_RESET}", "[T[0], T[1]]"),
+            ("attr_rebound", f"M.ps = [T[2], T[3]]; {TWO_WAYS_RESET}", "TP"),
+            ("both_same", f"M.ps = TP2; {TWO_WAYS_RESET}", "TP2"),
+            ("items_replaced", "M.ps = TP; TP[:] = [T[2], T[1]]", "TP"),
+        ],
+    ),
+    "two_args_one_list": (
+        "TP = [T[0], T[1]]\nTP2 = [T[2], T[3]]\n",
+        "ps, qs",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "qs[0] * 5 + qs[1] * 7",
+        [
+            ("A", TWO_WAYS_RESET, "TP, TP"),
+            ("written_other", TWO_WAYS_RESET, "[T[2], T[0]], TP"),
+            ("read_other", TWO_WAYS_RESET, "TP, [T[2], T[3]]"),
+            ("fresh_same_items", TWO_WAYS_RESET, "[T[0], T[1]], [T[0], T[1]]"),
+            ("both_same", TWO_WAYS_RESET, "TP2, TP2"),
+            ("items_replaced", "TP[:] = [T[2], T[1]]", "TP, TP"),
+        ],
+    ),
+    "fresh_list_of_global_list_items": (
+        "P = [T[0], T[1]]\nTP = P\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        TWO_WAYS_PB,
+        [
+            ("A", f"P = TP; {TWO_WAYS_RESET}", "[P[0], P[1]]"),
+            ("arg_other", f"P = TP; {TWO_WAYS_RESET}", "[T[2], P[0]]"),
+            ("items_replaced", "P = TP; TP[:] = [T[2], T[1]]", "[T[0], T[1]]"),
+            ("global_rebound", f"P = [T[2], T[3]]; {TWO_WAYS_RESET}", "[T[0], T[1]]"),
+            ("both_same", "P = TP; TP[:] = [T[2], T[1]]", "[P[0], P[1]]"),
+        ],
+    ),
+    "dict_arg_holds_global_list": (
+        "P = [T[0], T[1]]\nTP = P\nTP2 = [T[2], T[3]]\n",
+        "d",
+        "ws = d['ps']",
+        "d['ps'][0] * 2 + d['ps'][1] * 3",
+        TWO_WAYS_PB,
+        [
+            ("A", f"P = TP; {TWO_WAYS_RESET}", "{'ps': P}"),
+            ("arg_other", f"P = TP; {TWO_WAYS_RESET}", "{'ps': [T[2], T[0]]}"),
+            (
+                "arg_fresh_same_items",
+                f"P = TP; {TWO_WAYS_RESET}",
+                "{'ps': [T[0], T[1]]}",
+            ),
+            ("global_rebound", f"P = [T[2], T[3]]; {TWO_WAYS_RESET}", "{'ps': TP}"),
+            ("both_same", f"P = TP2; {TWO_WAYS_RESET}", "{'ps': TP2}"),
+            ("items_replaced", "P = TP; TP[:] = [T[2], T[1]]", "{'ps': TP}"),
+        ],
+    ),
+    "tuple_arg_is_global_tuple": (
+        "P = (T[0], T[1])\nTP = P\nTP2 = (T[2], T[3])\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        TWO_WAYS_PB,
+        [
+            ("A", "P = TP", "P"),
+            ("arg_other", "P = TP", "(T[2], T[0])"),
+            ("arg_fresh_same_items", "P = TP", "(T[0], T[1])"),
+            ("global_rebound", "P = (T[2], T[3])", "TP"),
+            ("both_same", "P = TP2", "TP2"),
+        ],
+    ),
+    "list_arg+view_of_item": (
+        "",
+        "ps, v",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "v * 5",
+        [
+            ("A", "pass", "[T[0], T[1]], " + TWO_WAYS_VIEW.format("T[0]")),
+            ("written_other", "pass", "[T[2], T[1]], " + TWO_WAYS_VIEW.format("T[0]")),
+            ("view_of_other", "pass", "[T[0], T[1]], " + TWO_WAYS_VIEW.format("T[2]")),
+            ("both_same", "pass", "[T[2], T[1]], " + TWO_WAYS_VIEW.format("T[2]")),
+            ("view_is_a_copy", "pass", "[T[0], T[1]], T[0].clone()"),
+        ],
+    ),
+    # A list with two ways to it that f reads through its argument alone:
+    # nothing is left of other reads.
+    "list_with_two_ways_read_one_way": (
+        "M = torch.nn.Module()\nM.ps = [T[0], T[1]]\nTP = M.ps\nP = TP\n",
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "ps[1] * 5 + ps[0] * 7",
+        [
+            ("A", TWO_WAYS_RESET, "TP"),
+            ("arg_other", TWO_WAYS_RESET, "[T[2], T[0]]"),
+            ("arg_fresh_same_items", TWO_WAYS_RESET, "[T[0], T[1]]"),
+            ("items_replaced", "TP[:] = [T[2], T[1]]", "TP"),
+        ],
+    ),
+    # f(x, m) hands m.ps to a helper: the list is the helper's argument, and
+    # the helper reads it through that alone.
+    "helper_handed_module_list": (
+        TWO_WAYS_NET,
+        "ps",
+        "ws = ps",
+        TWO_WAYS_PA,
+        "ps[1] * 5 + ps[0] * 7",
+        [
+            ("A", f"M.ps = TP; {TWO_WAYS_RESET}", "M"),
+            ("other_module", f"M.ps = TP; {TWO_WAYS_RESET}", "M2"),
+            ("attr_rebound", f"M.ps = [T[2], T[0]]; {TWO_WAYS_RESET}", "M"),
+            ("items_replaced", "M.ps = TP; TP[:] = [T[2], T[1]]", "M"),
+        ],
+    ),
+    # f(x, m) reads m.ps twice, the same way.
+    "module_list_read_twice": (
+        TWO_WAYS_NET,
+        "m",
+        "ws = m.ps",
+        "ws[0] * 2 + ws[1] * 3",
+        "m.ps[0] * 5 + m.ps[1] * 7",
+        [
+            ("A", f"M.ps = TP; {TWO_WAYS_RESET}", "M"),
+            ("other_module", f"M.ps = TP; {TWO_WAYS_RESET}", "M2"),
+            ("attr_rebound", f"M.ps = [T[2], T[0]]; {TWO_WAYS_RESET}", "M"),
+            ("items_replaced", "M.ps = TP; TP[:] = [T[2], T[1]]", "M"),
+        ],
+    ),
+}
+# The ways in which a list inside the arguments is one object with another
+# way to it on some calls: the words of the refusal, and the phases of those
+# calls. No region runs on them.
+TWO_WAYS_ONE = {
+    "list_arg_is_global_list": (
+        "another way too",
+        ("A", "both_same", "items_replaced"),
+    ),
+    "list_arg_is_module_attr": (
+        "another way too",
+        ("A", "both_same", "items_replaced"),
+    ),
+    "dict_arg_holds_global_list": (
+        "another way too",
+        ("A", "both_same", "items_replaced"),
+    ),
+    "list_arg_apart_other_items": ("another way too", ("arg_is_global",)),
+}
+# The other way's expression for the object itself, by way.
+TWO_WAYS_OTHER = {
+    "arg+global": "S",
+    "arg_apart_from_global": "S",
+    "arg+module_attr": "M.w",
+    "two_args": "t",
+    "arg+item_of_global_list": "L[0]",
+    "list_arg+global": "S",
+    "dict_arg+global": "S",
+    "list_arg_is_global_list": "P",
+    "list_arg_is_module_attr": "M.ps",
+    "dict_arg_holds_global_list": "P",
+    "two_args_one_list": "qs",
+    "list_arg_apart_other_items": "P",
+    "list_arg_apart_same_items": "P",
+    "tuple_arg_is_global_tuple": "P",
+}
+# What f does with the object itself (`o`: the argument's, `{other}`: the
+# other way's): the lines behind `q = ...`.
+TWO_WAYS_USES = {
+    "return_other": "    return q.tanh(), {other}\n",
+    "return_arg": "    return q.tanh(), o\n",
+    "is": "    k = 2.0 if o is {other} else 3.0\n    return (q * k).tanh()\n",
+    "append_arg_len_other": (
+        "    o.append(y)\n    k = len({other})\n    return (q * k).tanh()\n"
+    ),
+    "append_other_last_arg": "    {other}.append(y)\n    return (q + o[-1]).tanh()\n",
+    "set_arg_read_other": "    o[0] = y\n    return (q + {other}[0] * 3).tanh()\n",
+    "set_other_read_arg": "    {other}[0] = y\n    return (q + o[0] * 3).tanh()\n",
+}
+# Not walked, because they differ from eager and are not this rule's: two
+# objects when traced that are one object later (`o is P`, traced with a
+# fresh list of P's items), which tuple a tuple of tensors is, and which of
+# two arguments that were one list a list is.
+TWO_WAYS_USES_LEFT = {
+    ("is", "list_arg_apart_same_items"),
+    ("is", "tuple_arg_is_global_tuple"),
+    ("return_other", "tuple_arg_is_global_tuple"),
+    ("is", "two_args_one_list"),
+    ("return_other", "two_args_one_list"),
+    ("append_other_last_arg", "two_args_one_list"),
+}
+# Other kinds of holder that are one object two ways when traced: what the
+# module has (D, the object), what f reads of its argument `d` and of D, and
+# another object of the kind with other tensors.
+TWO_WAYS_KINDS = {
+    "dict": (
+        "D = {'a': T[0], 'b': T[1]}",
+        "d['a'] * 2 + D['b'] * 3",
+        "{'a': T[2], 'b': T[0]}",
+    ),
+    "OrderedDict": (
+        "D = collections.OrderedDict(a=T[0], b=T[1])",
+        "d['a'] * 2 + D['b'] * 3",
+        "collections.OrderedDict(a=T[2], b=T[0])",
+    ),
+    "namedtuple": (
+        "Pair = collections.namedtuple('Pair', 'a b')\nD = Pair(T[0], T[1])",
+        "d.a * 2 + D.b * 3",
+        "Pair(T[2], T[0])",
+    ),
+    "closure": (
+        "def make(t):\n    def g(z):\n        return z + t\n    return g\nD = make(T[0])",
+        "d(y) * 2 + D(y) * 3",
+        "make(T[2])",
+    ),
+}
+# What tells which object a result is, and what the module's lists hold.
+TWO_WAYS_TAIL = """
+HANDED = []
+def holders():
+    g = globals()
+    found = [(n, g.get(n)) for n in ("P", "TP", "TP2", "L", "TL")]
+    found += [("M.ps", getattr(g.get("M"), "ps", None))]
+    found += [(f"ARG{k}", a) for k, a in enumerate(HANDED)]
+    return [(n, v) for n, v in found if isinstance(v, (list, dict, tuple))]
+def one(o):
+    names = tuple(n for n, v in holders() if v is o)
+    if isinstance(o, (list, dict)) or names:
+        return ("holder", names, [one(i) for i in (o.values() if isinstance(o, dict) else o)])
+    if isinstance(o, torch.Tensor):
+        return ("tensor", tuple(k for k, t in enumerate(T) if t is o), o)
+    return tuple(one(i) for i in o) if isinstance(o, tuple) else o
+def state():
+    return [(n, one(v)[2]) for n, v in holders() if not n.startswith("ARG")]
+_args = args
+def args(call):
+    g = globals()
+    for n, v in (("TP", [T[0], T[1]]), ("TP2", [T[2], T[3]]), ("TL", [T[0], T[1]])):
+        if isinstance(g.get(n), list):
+            g[n][:] = v
+    out = _args(call)
+    HANDED[:] = out[1:]
+    return out
+"""
+
+
+def two_ways_phases(way):
+    """The phase of each call: the traced one for five calls, then every
+    other for two with the traced one between."""
+    phases = TWO_WAYS[way][5]
+    calls = [phases[0][0]] * 5
+    for name, _, _ in phases[1:]:
+        calls += [name] * 2 + [phases[0][0]]
+    return calls
+
+
+def two_ways_source(way, call, base, shape, tag, use=None):
+    """The module of a program: f (named ``f`` + tag, as its helper is
+    ``run`` + tag) and args(call)."""
+    setup, params, bind, read_a, read_b, phases = TWO_WAYS[way]
+    helper = way == "helper_handed_module_list"
+    numel = math.prod(shape)
+    head = TWO_WAYS_HEAD.format(shape=shape, numel=numel, base=TWO_WAYS_BASES[base])
+    name = ("run" if helper else "f") + tag
+    src = head + setup + f"def {name}(x, {params}):\n    y = x * 2\n    {bind}\n"
+    src += f"    {call}\n"
+    src += f"    q = (({read_a}) * 2 + ({read_b}) * 3 + 1).cos() * 3\n"
+    if use is not None:
+        src += f"    o = {bind.partition(' = ')[2]}\n"
+        src += TWO_WAYS_USES[use].format(other=TWO_WAYS_OTHER[way])
+    else:
+        first = "r" if call.startswith("r = ") else "y"
+        src += f"    return ({first} + 1).cos().tanh(), q.tanh()\n"
+    if helper:
+        src += f"def f{tag}(x, m):\n    return run{tag}(x, m.ps)\n"
+    bound = {n for n in ("S", "S0", "L", "P") if any(f"{n} = " in p[1] for p in phases)}
+    src += f"PHASES = {two_ways_phases(way)!r}\ndef args(call):\n"
+    src += f"    global {', '.join(sorted(bound))}\n" if bound else ""
+    src += "    reset()\n"
+    src += "    x = torch.randn(4, 6, generator=torch.Generator().manual_seed(call))\n"
+    for phase, sets, handed in phases:
+        src += f"    if PHASES[call] == {phase!r}:\n        {sets}\n"
+        src += f"        return (x, {handed})\n"
+    return src + (TWO_WAYS_TAIL if use is not None else "")
+
+
+def two_ways_rows():
+    """(member, form) -> the operands written, of the rows of the torch
+    family that write an operand, as the table's dump has them."""
+    found = {}
+    for line in torch._rust._rules_dump().splitlines():
+        how, family, what, *rest = line.split("\t")
+        if how != "row" or family != "torch":
+            continue
+        kind, _, written = rest[2].rstrip(")").partition("(")
+        if kind in ("Operands", "Draws") and written != "-":
+            member, _, form = what.partition(" (")
+            found[member, form.removesuffix(")")] = written.replace("!", "").split(",")
+    return found
+
+
+def two_ways_bytes(v):
+    if isinstance(v, torch.Tensor):
+        return (str(v.dtype), tuple(v.shape), v.detach().contiguous().numpy().tobytes())
+    if isinstance(v, (tuple, list)):
+        return (type(v).__name__, [two_ways_bytes(i) for i in v])
+    if isinstance(v, Exception):
+        return (type(v).__name__, str(v)[:300])
+    return (type(v).__name__, repr(v))
+
+
+@instantiate_parametrized_tests
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmTwoWays(TestCase):
+    """What a region reads of an object that its trace came by two ways is
+    what eager reads of it on every later call, whichever of the two ways
+    then leads to another object. A trace knows an object by its identity; a
+    region finds a list, a dict or another container inside its arguments
+    by where it is in them, and what its run read of one it also came by
+    through a global, an attribute or an item would be the argument's from
+    then on. Such a trace is no region. A tensor with two ways to it is held to being the traced object,
+    a tuple is read through; a list with two ways to it that the body reads
+    through its argument alone keeps its region."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def members(self, way):
+        """The programs of a way, by member: every row of the table that
+        writes an operand of the way's kind (a tensor, or a list of
+        tensors), and the two that write none."""
+        kind = TWO_WAYS[way][2].partition(" = ")[0]
+        found = {}
+        for (member, form), written in two_ways_rows().items():
+            call, base = TWO_WAYS_CALLS[member, form]
+            if ("ws" in call) != (kind == "ws"):
+                continue
+            if "{rm}" not in call:
+                found[f"{member} ({form})"] = (call, base, (4, 6))
+                continue
+            for k in written:
+                stats = {"rm": "RO", "rv": "RO", {"3": "rm", "4": "rv"}[k]: "w"}
+                found[f"{member} ({form}) @{k}"] = (call.format(**stats), base, (6,))
+        for member, call in TWO_WAYS_READS[kind].items():
+            found[member] = (call, "pos", (4, 6))
+        return found
+
+    def beside_eager(self, source, tag, phases):
+        """The program beside eager, the default generator seeded alike in
+        front of both: what f returns, every state tensor, what the
+        module's lists hold and where the generator is left are eager's
+        after every call, bit for bit. Returns, per call, whether a region
+        of the program ran, and the places of the program."""
+        eager, traced = {}, {}
+        exec(compile(source, "<two ways>", "exec"), eager)
+        exec(compile(source, "<two ways>", "exec"), traced)
+        compiled = vm(traced["f" + tag], passes=CHECKS_EARLY)
+        names = ("f" + tag, "run" + tag)
+
+        def places():
+            return [r for r in vm.regions(compiled) if r["function"] in names]
+
+        def runs():
+            return sum(r.get("runs") or 0 for r in places() if r["state"] == "region")
+
+        ran = []
+        for call, phase in enumerate(phases):
+            found = []
+            for module, fn in ((eager, eager["f" + tag]), (traced, compiled)):
+                given = module["args"](call)
+                torch.manual_seed(100 + call)
+                before = runs() if fn is compiled else 0
+                out = checks_outcome(fn, *given)
+                if fn is compiled:
+                    ran.append(runs() > before)
+                if "one" in module and not isinstance(out, Exception):
+                    out = module["one"](out)
+                held = module["state"]() if "state" in module else None
+                left = torch.get_rng_state().numpy().tobytes()
+                found.append(two_ways_bytes([out, module["named"](), held, left]))
+            self.assertTrue(found[1] == found[0], msg=f"call {call} ({phase})")
+        return ran, places()
+
+    def regions_as_promised(self, way, phases, ran, places, traced=True):
+        if way in TWO_WAYS_ONE:
+            words, one = TWO_WAYS_ONE[way]
+            self.assertEqual([p for p, r in zip(phases, ran) if r and p in one], [])
+            whys = [str(w) for p in places for _, w in p.get("traces") or ()]
+            if traced:
+                self.assertTrue(any(words in w for w in whys), msg=str(places))
+        elif way != "module_list_read_twice":
+            # (There the list is handed to the block in which a member
+            # writes it, and that block reads it again.) A region ran on the
+            # fifth call: the comparisons are of regions.
+            self.assertTrue(ran[4], msg=str(places))
+
+    def test_every_row_that_writes_an_operand_is_walked(self):
+        rows = two_ways_rows()
+        self.assertEqual(sorted(set(rows) - set(TWO_WAYS_CALLS)), [])
+        self.assertEqual(sorted(set(TWO_WAYS_CALLS) - set(rows)), [])
+        self.assertGreater(len(rows), 35)
+        # Through a way of a tensor and a way of a list, together, every
+        # row is walked: a member's call writes `w` or `ws`.
+        walked = {*self.members("arg+global"), *self.members("two_args_one_list")}
+        walked = {name.partition(" @")[0] for name in walked}
+        want = {f"{member} ({form})" for member, form in rows}
+        self.assertEqual(
+            walked, want | {"reads only", "torch.add", "torch._foreach_add"}
+        )
+        for way, spec in TWO_WAYS.items():
+            kind = spec[2].partition(" = ")[0]
+            self.assertIn(kind, ("w", "ws"), msg=way)
+            self.assertEqual(
+                set(self.members(way)),
+                set(self.members("arg+global" if kind == "w" else "two_args_one_list")),
+            )
+
+    @parametrize("way", list(TWO_WAYS))
+    @checks_isolated
+    def test_what_is_read_through_each_way_is_eagers(self, way):
+        phases = two_ways_phases(way)
+        for k, (member, (call, base, shape)) in enumerate(self.members(way).items()):
+            with self.subTest(member=member):
+                source = two_ways_source(way, call, base, shape, str(k))
+                ran, places = self.beside_eager(source, str(k), phases)
+                self.regions_as_promised(way, phases, ran, places)
+
+    @parametrize("way", list(TWO_WAYS_OTHER))
+    @checks_isolated
+    def test_which_object_it_is_is_eagers(self, way):
+        phases = two_ways_phases(way)
+        a_list = TWO_WAYS[way][2].startswith("ws") and "tuple" not in way
+        uses = list(TWO_WAYS_USES)[: 7 if a_list else 3]
+        walked = 0
+        for k, use in enumerate(uses):
+            if (use, way) in TWO_WAYS_USES_LEFT:
+                continue
+            walked += 1
+            with self.subTest(use=use):
+                source = two_ways_source(way, "pass", "pos", (4, 6), str(k), use)
+                ran, places = self.beside_eager(source, str(k), phases)
+                # (A store to a list that outlives the block keeps the
+                # block out of every region: nothing is traced there.)
+                traced = not use.startswith("set_")
+                if way in TWO_WAYS_ONE or not a_list:
+                    self.regions_as_promised(way, phases, ran, places, traced)
+        self.assertGreater(walked, 0)
+
+    def kind_beside_eager(self, kind):
+        setup, reads, other = TWO_WAYS_KINDS[kind]
+        head = TWO_WAYS_HEAD.format(shape=(4, 6), numel=24, base=TWO_WAYS_BASES["pos"])
+        phases = ["A"] * 5 + ["other"] * 2 + ["A", "other", "A"]
+        source = (
+            f"{head}import collections\n{setup}\n"
+            f"def f0(x, d):\n    y = x * 2\n    q = (({reads}) + 1).cos() * 3\n"
+            "    return (y + 1).cos().tanh(), q.tanh()\n"
+            f"PHASES = {phases!r}\ndef args(call):\n    reset()\n"
+            "    x = torch.randn(4, 6, generator=torch.Generator().manual_seed(call))\n"
+            f"    return (x, D if PHASES[call] == 'A' else {other})\n"
+        )
+        return phases, *self.beside_eager(source, "0", phases)
+
+    def refused_for_two_ways(self, phases, ran, places, one=("A",)):
+        self.assertEqual([p for p, r in zip(phases, ran) if r and p in one], [])
+        whys = [str(w) for p in places for _, w in p.get("traces") or ()]
+        self.assertTrue(any("another way too" in w for w in whys), msg=str(places))
+
+    @parametrize("kind", ["dict", "OrderedDict", "closure"])
+    @checks_isolated
+    def test_every_kind_of_holder_is_held_alike(self, kind):
+        self.refused_for_two_ways(*self.kind_beside_eager(kind))
+
+    @parametrize("loss", ["a_list_handed_to_a_block_and_read_again", "a_namedtuple"])
+    @checks_isolated
+    def test_a_region_that_this_rule_costs(self, loss):
+        # LOSSES, pinned to be seen when they are won back: each had a
+        # region that was right before the rule, and is refused by it.
+        if loss == "a_namedtuple":
+            # The items of a namedtuple with two ways to it were read
+            # right: the reads go through a tuple of any class to its
+            # items. It is refused as every holder that is no exact tuple.
+            self.refused_for_two_ways(*self.kind_beside_eager("namedtuple"))
+            return
+        # `ws = m.ps; torch._foreach_mul_(ws, 1.5); ... m.ps[0] ...`: the
+        # list is an input of the block in which the member writes it, and
+        # the block reads it again from where it came. The two are one
+        # list on every call, which nothing tells the region.
+        way = "module_list_read_twice"
+        call, base = TWO_WAYS_CALLS["torch._foreach_mul_", ""]
+        phases = two_ways_phases(way)
+        source = two_ways_source(way, call, base, (4, 6), "0")
+        ran, places = self.beside_eager(source, "0", phases)
+        self.refused_for_two_ways(phases, ran, places, set(phases))
+
+    def test_the_words_of_the_refusal(self):
+        import torch._rust_inductor as tracer
+
+        def led(*to):
+            return types.SimpleNamespace(values=lambda holders: list(to))
+
+        held = [{"k": 1}, [torch.ones(2)]]
+        self.assertIsNone(tracer._two_ways(led(), held))
+        said = tracer._two_ways(led(1), held)
+        self.assertIn("its run came by a list inside its arguments", said)
+        self.assertIn("another way too", said)
+        self.assertIn("a dict", tracer._two_ways(led(0, 1), held))
+
+
 if __name__ == "__main__":
     run_tests()
