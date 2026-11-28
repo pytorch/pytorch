@@ -146,6 +146,8 @@ unsafe fn own(c: &Compiled) -> &Compiled {
     if c.depth == 0 {
         return c;
     }
+    // Of c's program, whichever program's door the thread is in.
+    let _as = super::program::Entered::new(&c.program);
     match super::compiled(c.code as *mut PyObject) {
         super::Lookup::Compiled(o) => o,
         _ => {

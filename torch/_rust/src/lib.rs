@@ -121,6 +121,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bindings::tensor::_bridge_answers, m)?)?;
     m.add_class::<exec::TreeChecks>()?;
     m.add_class::<exec::tensor_key::TensorKey>()?;
+    m.add_class::<exec::program::Token>()?;
     m.add_function(wrap_pyfunction!(exec::region::_region_given_up, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_region_stood, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_region_body, m)?)?;

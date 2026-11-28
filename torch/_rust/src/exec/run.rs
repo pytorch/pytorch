@@ -1320,14 +1320,14 @@ impl Act<'_> {
                 super::note_untraced(self.block_name(c, b, vi), "not yet", "it was entered while another trace was being closed, from code that the death of an object ran: it ran as written".into());
             }
             if traceable && !super::region::engaged() {
-                if super::region::observing() {
+                if self.program().observing() {
                     self.region_observe(b, vi);
                 }
                 let replaces = super::calls::record::replaces();
-                if super::region::enabled()
+                if self.program().enabled()
                     && !self.p.region_off[b.idx()].load(std::sync::atomic::Ordering::Relaxed)
                     && self.region_room(b, vi)
-                    && super::region::due(&self.p.region_runs[b.idx()], &self.p.region_off[b.idx()])
+                    && self.program().due(&self.p.region_runs[b.idx()], &self.p.region_off[b.idx()])
                     && self.region_worthy(b, vi)
                 {
                     if !replaces {
@@ -1484,13 +1484,21 @@ impl Act<'_> {
     // Whether block b, about to run its last version vi, may be traced into
     // another region: its place (as it is now: this frame's Cfg may be from
     // before the place had regions) has room for this run's key.
+    // The program of the frame's code (see program.rs): whose schedule its
+    // places are observed and traced by. Asked where a place is.
+    fn program(&self) -> &super::program::Program {
+        &self.c.expect("a place has its code").program
+    }
+
     unsafe fn region_room(&self, b: BlockId, vi: usize) -> bool {
         let Some(c) = self.c else { return false };
         let cfg = super::region_cfg(c, self.p as *const Prepared as usize).unwrap_or(self.cfg);
-        let Some(place) = super::place_of(cfg, b) else { return true };
+        // Its own reference: `room` runs Python code, and the Cfg it was
+        // found in may be another plan's, which this frame does not hold.
+        let Some(place) = super::place_of(cfg, b).cloned() else { return true };
         let blk = &self.cfg[b];
         let args: Vec<*mut PyObject> = blk.params.iter().chain(&blk.versions[vi].inputs).map(|x| self.val(*x)).collect();
-        place.variants.room(&args)
+        place.variants.room(&args, &c.program)
     }
 
     // Debugging (TORCH_RUST_REGION_CHECK): runs the version region r was
@@ -1572,8 +1580,8 @@ impl Act<'_> {
         if super::region::engaged() || self.c.is_none() || super::calls::record::replaces() {
             return None;
         }
-        if !super::region::enabled() {
-            if super::region::observing() && !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) {
+        if !self.program().enabled() {
+            if self.program().observing() && !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) {
                 let args = self.span_args(sp)?;
                 self.span_observe(sp, &args);
                 args.into_iter().for_each(|a| ffi::Py_XDECREF(a));
@@ -1586,11 +1594,11 @@ impl Act<'_> {
             r => Some(r),
         };
         let traced = match called {
-            None if !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) && sp.state.regions.room(&args) => {
-                if super::region::observing() {
+            None if !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) && sp.state.regions.room(&args, self.program()) => {
+                if self.program().observing() {
                     self.span_observe(sp, &args);
                 }
-                if super::region::due(&sp.state.runs, &sp.state.off) {
+                if self.program().due(&sp.state.runs, &sp.state.off) {
                     self.span_trace(sp, &args)
                 } else {
                     None
@@ -1927,11 +1935,11 @@ impl Act<'_> {
             && !super::calls::record::recording()
             && !self.p.region_off[b.idx()].load(relaxed)
             && if super::calls::record::replaces() {
-                super::region::enabled()
-            } else if super::region::enabled() {
-                self.p.region_runs[b.idx()].load(relaxed) + 2 == super::region::after()
+                self.program().enabled()
+            } else if self.program().enabled() {
+                self.p.region_runs[b.idx()].load(relaxed) + 2 == self.program().after()
             } else {
-                super::region::observing() && !super::calls::record::taken((self.p.serial, b.0))
+                self.program().observing() && !super::calls::record::taken((self.p.serial, b.0))
             }
     }
 

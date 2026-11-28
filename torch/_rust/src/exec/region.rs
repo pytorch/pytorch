@@ -55,7 +55,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -68,17 +68,9 @@ use crate::exec::ffi::{Frame, GilCell, tr_frame_builtins, tr_frame_globals};
 use crate::exec::pin::Pin;
 use crate::exec::types::Slot;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static OBSERVE: AtomicBool = AtomicBool::new(false);
-static AFTER: AtomicU32 = AtomicU32::new(2);
-static MAX_REGIONS: AtomicUsize = AtomicUsize::new(4);
-static MAX_KEYS: AtomicUsize = AtomicUsize::new(64);
 // Variants asked at a place's entry that their own checks of the args turned
 // down (see _cfg_region_passed_over).
 static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
-// How many times the program entered the executor from outside (see
-// next_call): what "a call" is to a place.
-static CALL: AtomicU64 = AtomicU64::new(0);
 // Calls in a row in which a place traced under a new key and ran nothing,
 // after which it takes no new key.
 const MAX_BARREN: u32 = 3;
@@ -87,10 +79,11 @@ const MAX_BARREN: u32 = 3;
 const SETTLED: u64 = 32;
 const MIN_SETTLED: usize = 16;
 
-// A call of the program begins (call_with_cfg_execution).
+// A call of the thread's program begins (call_with_cfg_execution): what "a
+// call" is to its places (see program.rs).
 #[inline]
 pub fn next_call() {
-    CALL.fetch_add(1, Ordering::Relaxed);
+    super::program::next_call();
 }
 static CHECK_READS: AtomicBool = AtomicBool::new(true);
 
@@ -106,14 +99,12 @@ pub fn _set_cfg_region_reads(on: bool) {
 /// run `after` times: up to `variants` for each key of a place (one per
 /// input specialization) and up to `keys` keys (a loop body over different
 /// modules has one per module); a place whose variants differ by nothing a
-/// key is made of has one key.
+/// key is made of has one key. Of the code that enters the executor under
+/// no program of torch.vm (see program.rs); a program has its own.
 #[pyfunction]
 #[pyo3(signature = (on, after=2, variants=4, keys=64))]
 pub fn _set_cfg_regions(on: bool, after: u32, variants: usize, keys: usize) {
-    ENABLED.store(on, Ordering::Relaxed);
-    AFTER.store(after.max(1), Ordering::Relaxed);
-    MAX_REGIONS.store(variants.max(1), Ordering::Relaxed);
-    MAX_KEYS.store(keys.max(1), Ordering::Relaxed);
+    super::program::unnamed().set_regions(on, after, variants, keys);
 }
 
 /// How many times a variant of a place was asked at the place's entry and
@@ -128,47 +119,17 @@ pub fn _cfg_region_passed_over() -> u64 {
 
 /// Record the types of the args of the blocks and spans that would be
 /// traced, for their traces (torch.vm's input_types), whether or not regions
-/// are on.
+/// are on. Of the code that enters the executor under no program of
+/// torch.vm, as _set_cfg_regions.
 #[pyfunction]
 pub fn _set_cfg_region_observe(on: bool) {
-    OBSERVE.store(on, Ordering::Relaxed);
-}
-
-#[inline]
-pub fn observing() -> bool {
-    OBSERVE.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub fn max_regions() -> usize {
-    MAX_REGIONS.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub fn max_keys() -> usize {
-    MAX_KEYS.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    super::program::unnamed().set_observe(on);
 }
 
 // How many times a span's trace may give up before the span isn't traced any
 // more. A run that leaves the span by a way no earlier run took says nothing
 // about the runs that don't.
 pub const MAX_GAVE_UP: u32 = 3;
-
-// How many runs of its last version a block is traced after.
-pub fn after() -> u32 {
-    AFTER.load(Ordering::Relaxed)
-}
-
-// Whether block b's version (the last, the one traces are made from) should
-// be traced on this run.
-pub fn due(runs: &AtomicU32, off: &AtomicBool) -> bool {
-    !off.load(Ordering::Relaxed) && runs.fetch_add(1, Ordering::Relaxed) + 1 == AFTER.load(Ordering::Relaxed)
-}
 
 // Joins a run's args (borrowed, NULL allowed) into their types.
 pub unsafe fn observe(types: &mut Vec<Slot>, args: &[*mut PyObject]) {
@@ -595,7 +556,7 @@ struct Table {
     // By key (the facts at `at`, hashed): indices into `all`, in order.
     // Empty while `at` is.
     by_key: HashMap<u64, Vec<u32>>,
-    // The call (CALL) it was last entered in, and what happened in it: a
+    // The call of its program (program::now) it was last entered in, and what happened in it: a
     // variant ran, a variant was traced under a key it didn't have.
     call: u64,
     ran: bool,
@@ -656,7 +617,7 @@ impl Table {
 
     // Entered: a new call of the program closes the account of the last.
     fn enter(&mut self) {
-        let now = CALL.load(Ordering::Relaxed);
+        let now = super::program::now();
         if now != self.call {
             if self.ran {
                 self.barren = 0;
@@ -734,7 +695,7 @@ impl Variants {
     // call's own: an iterator over that call's tensors): that says nothing
     // about a later call, and is no run to the place's account.
     pub fn ran(&self, v: &Variant) {
-        if v.born == CALL.load(Ordering::Relaxed) {
+        if v.born == super::program::now() {
             return;
         }
         v.ran.store(true, Ordering::Relaxed);
@@ -742,19 +703,20 @@ impl Variants {
     }
 
     // Whether the place may get another variant for a call with these args:
-    // its key has fewer than max_regions(), and is one of at most max_keys().
+    // its key has fewer than max_regions(), and is one of at most max_keys(),
+    // of the program `of` whose code the place is in.
     // A key the place doesn't have is turned away once the place has been
     // given new keys for MAX_BARREN calls in a row without any of its
     // variants running (the key is an object or a value that is another on
     // every call): the place is closed to new keys, and the variants that
     // never ran are dropped (torch._rust_inductor._dropped says so of each).
-    pub unsafe fn room(&self, args: &[*mut PyObject]) -> bool {
+    pub unsafe fn room(&self, args: &[*mut PyObject], of: &super::program::Program) -> bool {
         let t = &mut *self.0.get();
         t.enter();
         if t.shut {
             return false;
         }
-        let now = CALL.load(Ordering::Relaxed);
+        let now = super::program::now();
         let settled = t.all.iter().filter(|v| v.born + SETTLED <= now);
         let (n, never) = settled.fold((0, 0), |(n, never), v| (n + 1, never + usize::from(!v.ran.load(Ordering::Relaxed))));
         if n >= MIN_SETTLED && never * 4 > n * 3 {
@@ -771,16 +733,16 @@ impl Variants {
         if t.at.is_empty() {
             // (A closed place whose variants were all dropped has no key
             // positions left, and stays as it is.)
-            return !t.closed && t.all.len() < max_regions();
+            return !t.closed && t.all.len() < of.max_regions();
         }
         if let Some(under) = t.by_key.get(&t.key_of(args)) {
-            return under.len() < max_regions();
+            return under.len() < of.max_regions();
         }
         if t.closed {
             return false;
         }
         if t.barren < MAX_BARREN {
-            return t.by_key.len() < max_keys();
+            return t.by_key.len() < of.max_keys();
         }
         t.closed = true;
         t.drop_unrun(false);
@@ -1021,7 +983,7 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
             pins: held,
             home: namespaces(f).map(|dict| namespace(dict)),
             ran: AtomicBool::new(false),
-            born: CALL.load(Ordering::Relaxed),
+            born: super::program::now(),
         },
     }))
 }

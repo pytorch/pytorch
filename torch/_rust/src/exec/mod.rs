@@ -34,6 +34,7 @@ pub mod overlap;
 pub mod own;
 mod parked;
 pub mod pin;
+pub mod program;
 mod raises;
 pub mod reads;
 pub mod region;
@@ -224,7 +225,7 @@ pub struct Prepared {
     // before and left it to be traced again (see covered.rs).
     pub region_later: Box<[AtomicU32]>,
     // By block: the types of its last version's params then inputs over its
-    // runs while observing (see region::observing; torch.vm's input_types).
+    // runs while observing (see Program::observing; torch.vm's input_types).
     pub region_types: Box<[ffi::GilCell<Vec<types::Slot>>]>,
     // The Prepareds (by address) whose Cfgs this one's derives from by adding
     // regions only. A frame that runs one of them is what keeps it (see
@@ -665,6 +666,13 @@ pub struct Compiled {
     declared: Mutex<HashSet<u32>>,
     // What a verdict of the optimizer covered of the code (see covered.rs).
     covered: covered::Units,
+    // The program that entered the code (see program.rs): whose schedule it
+    // is observed, traced, planned and switched cold by. A clone's is its
+    // caller's.
+    pub program: Arc<program::Program>,
+    // For the Compiled co_extra holds: those of the other programs that
+    // entered the code (see program::further). Only touched with the GIL held.
+    others: ffi::GilCell<Vec<Arc<Compiled>>>,
 }
 
 fn code_lines(code: &Bound<'_, PyAny>) -> PyResult<Vec<(u32, u32, i32)>> {
@@ -720,6 +728,8 @@ impl Compiled {
             path: vec![],
             declared: Mutex::new(HashSet::new()),
             covered: covered::Units::default(),
+            program: program::current(),
+            others: ffi::GilCell::new(vec![]),
         })
     }
 
@@ -856,7 +866,11 @@ fn left_row(code: &Bound<'_, PyAny>, making: bool, why: String) {
 }
 
 // What a code's slot holds, as who_runs is to take it. None: nothing yet.
-unsafe fn held<'a>(p: *mut c_void) -> Option<Lookup<'a>> {
+// A Compiled in the slot is the first program's that entered the code. For
+// the thread's program, if that is another, it is the head that keeps that
+// program's own (program::further finds or makes it there): a further
+// program's Compiled is never put into the slot.
+unsafe fn held<'a>(code: *mut pyo3::ffi::PyObject, p: *mut c_void) -> Option<Lookup<'a>> {
     if p.is_null() {
         None
     } else if p == left::mark() {
@@ -866,7 +880,8 @@ unsafe fn held<'a>(p: *mut c_void) -> Option<Lookup<'a>> {
     } else if p == compilers::mark() {
         Some(Lookup::Outside)
     } else {
-        Some(Lookup::Compiled(&*(p as *const Compiled)))
+        let head = &*(p as *const Compiled);
+        Some(if program::is_current(&head.program) { Lookup::Compiled(head) } else { program::further(code, head) })
     }
 }
 
@@ -914,7 +929,7 @@ unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
             Lookup::Left
         });
     }
-    if let Some(found) = held(p) {
+    if let Some(found) = held(code, p) {
         return found;
     }
     Python::attach(|py| {
@@ -938,11 +953,13 @@ unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
                         Lookup::Compiled(&*(mine as *const Compiled))
                     }
                     // Another conversion of this code ended first: what it
-                    // left is the code's. This one ran no frame and nothing
+                    // left is the code's (and, where that is another
+                    // program's, the head this thread's program keeps its
+                    // own by: see held). This one ran no frame and nothing
                     // else has its address: it goes.
                     Ok(there) => {
                         drop(c);
-                        held(there).unwrap_or(Lookup::Left)
+                        held(code, there).unwrap_or(Lookup::Left)
                     }
                     Err(()) => {
                         drop(c);
@@ -965,7 +982,7 @@ unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
             // Not said where another conversion of the code made a plan
             // meanwhile: the code runs that.
             Err(e) => match settle(code, index, left::mark()) {
-                Ok(there) if there != left::mark() => held(there).unwrap_or(Lookup::Left),
+                Ok(there) if there != left::mark() => held(code, there).unwrap_or(Lookup::Left),
                 kept => {
                     if kept.is_err() {
                         pyo3::ffi::PyErr_Clear();
@@ -1324,9 +1341,9 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
     };
     // A cold generator's frame resumes on CPython too (the executor suspends
     // frames as CPython does).
-    // Once cold code is bypassed, code first run after (a bypassed
-    // frame's callee, run by its own Compiled) is cold too.
-    if !c.cold.load(Ordering::Relaxed) && BYPASSED.load(Ordering::Relaxed) && !c.auto_optimized.load(Ordering::Relaxed) {
+    // Once a program's cold code is bypassed, code it first runs after (a
+    // bypassed frame's callee, run by its own Compiled) is cold too.
+    if !c.cold.load(Ordering::Relaxed) && c.program.bypassed() && !c.auto_optimized.load(Ordering::Relaxed) {
         c.cold.store(true, Ordering::Relaxed);
     }
     if c.cold.load(Ordering::Relaxed) && !tracing && !shadow && !(!gen_frame && covered::observes(c)) {
@@ -1399,7 +1416,7 @@ unsafe fn run_frame(
                 interrupt = not_planned(py, e);
             }
             c.sweep();
-        } else if (ELIDE.load(Ordering::Relaxed) || region::enabled() || PURE_CALLS.load(Ordering::Relaxed))
+        } else if (ELIDE.load(Ordering::Relaxed) || c.program.enabled() || PURE_CALLS.load(Ordering::Relaxed))
             && c.returns.fetch_add(1, Ordering::Relaxed) + 1 == ELIDE_AFTER.load(Ordering::Relaxed)
             && !c.plan().prep.clones.is_empty()
         {
@@ -1696,8 +1713,14 @@ pub fn _cfg_plan_stats() -> Vec<(&'static str, usize)> {
 /// ends the round and is raised.
 #[pyfunction]
 pub fn _reoptimize_all(py: Python<'_>) -> PyResult<usize> {
+    reoptimize(py, &program::unnamed())
+}
+
+// _reoptimize_all for the codes program `of` entered (and their clones):
+// a program's round plans no code of another.
+pub(crate) fn reoptimize(py: Python<'_>, of: &Arc<program::Program>) -> PyResult<usize> {
     let mut n = 0;
-    for c in registered() {
+    for c in registered().into_iter().filter(|c| Arc::ptr_eq(&c.program, of)) {
         if !c.auto_optimized.load(Ordering::Relaxed) {
             continue;
         }
@@ -1721,16 +1744,19 @@ pub fn _reoptimize_all(py: Python<'_>) -> PyResult<usize> {
     Ok(n)
 }
 
-// Whether _cfg_bypass_cold was called.
-static BYPASSED: AtomicBool = AtomicBool::new(false);
-
 /// Run the frames of every code (and clone) the executor ran whose Cfg has no
 /// region (of a block or a span) or training version, nor any of its clones'
 /// (recursively), on CPython from now on, and of code it hadn't run yet: the
 /// executor alone runs Python slower. Returns how many there are.
 #[pyfunction]
 pub fn _cfg_bypass_cold() -> usize {
-    BYPASSED.store(true, Ordering::Relaxed);
+    bypass_cold(&program::unnamed())
+}
+
+// _cfg_bypass_cold for the codes program `of` entered, and those it first
+// enters from now on: no code of another program goes cold by it.
+pub(crate) fn bypass_cold(of: &Arc<program::Program>) -> usize {
+    of.set_bypassed();
     fn hot(c: &Compiled, memo: &mut HashMap<usize, bool>) -> bool {
         let key = c as *const Compiled as usize;
         if let Some(h) = memo.get(&key) {
@@ -1771,7 +1797,7 @@ pub fn _cfg_bypass_cold() -> usize {
     }
     let (mut memo, mut deep_memo) = (HashMap::new(), HashMap::new());
     let mut n = 0;
-    for c in registered() {
+    for c in registered().into_iter().filter(|c| Arc::ptr_eq(&c.program, of)) {
         if c.auto_optimized.load(Ordering::Relaxed) && !hot(&c, &mut memo) {
             c.cold.store(true, Ordering::Relaxed);
             c.deep.store(deep(&c, &mut memo, &mut deep_memo), Ordering::Relaxed);
@@ -1806,6 +1832,10 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
         }
     }
     let _reset = Reset(OPTIMIZING.replace(true));
+    // A plan is made as the program of its code, wherever the making was
+    // asked from (a round of the program runs in front of its door): what
+    // it looks up by code is that program's.
+    let _as = program::Entered::new(&c.program);
     let current = c.plan();
     // Read until the swap, across Python code that may let another thread
     // replace it.
@@ -1941,6 +1971,7 @@ fn new_clones(py: Python<'_>, c: &Compiled, plan: &Plan, current: &Plan) -> Hash
             continue;
         }
         clone.depth = c.depth + 1;
+        clone.program = c.program.clone();
         clone.path = c.path.iter().cloned().chain([(c.qualname.clone(), c.line(prep.cfg[*v].origin))]).collect();
         let clone = Arc::new(clone);
         register(&clone);
@@ -2137,7 +2168,10 @@ impl Elisions<'_> {
         }
         let mut quiet_calls: HashMap<ValueId, crate::cfg::optimize::PinnedCall> = HashMap::new();
         let mut quiet_objects: Vec<(ValueId, Py<PyAny>)> = vec![];
-        let cprep = &clone.compiled.plan().prep;
+        // Read across the Python code below (see Using).
+        let cplan = clone.compiled.plan();
+        let _using = Using::new(cplan);
+        let cprep = &cplan.prep;
         let deeper = clone.compiled.depth < MAX_CLONE_DEPTH;
         let mut dirs = HashMap::new();
         let mut nested = HashMap::new();
@@ -2323,6 +2357,8 @@ fn swap_plan(
 // the Cfg is still the one whose Prepared is at `prep`.
 pub(crate) fn add_training(c: &Compiled, prep: usize, b: BlockId, checks: Vec<(Option<u32>, Check)>, t: Training) -> PyResult<()> {
     let plan = c.plan();
+    // Read again behind the swap (see Using).
+    let _using = Using::new(plan);
     if &plan.prep as *const Prepared as usize != prep {
         return Err(pyo3::exceptions::PyRuntimeError::new_err("the CFG changed since the block ran"));
     }
@@ -2400,6 +2436,8 @@ pub(crate) fn add_region(c: &Compiled, prep: usize, b: BlockId, traced: region::
 
 fn add_region_to(c: &Compiled, prep: usize, b: BlockId, traced: region::Traced) -> PyResult<bool> {
     let plan = c.plan();
+    // Read again behind the swap (see Using).
+    let _using = Using::new(plan);
     let here = &plan.prep as *const Prepared as usize;
     let lineage = unsafe { &*plan.prep.region_lineage.get() };
     if here != prep && !lineage.contains(&prep) {
@@ -3775,7 +3813,9 @@ pub fn _cfg_impure() -> Vec<(String, i32, String)> {
 // Compiled (which must have run).
 fn pure_code_as(py: Python<'_>, code: &Bound<'_, PyAny>, free: Vec<Free>, fresh_self: bool, depth: u32, memo: &mut Memo) -> Result<(), String> {
     let c = unsafe { lookup(code) }.map_err(|e| e.to_string())?;
-    if !c.auto_optimized.load(Ordering::Relaxed) {
+    // (What another program saw of the code's frames says nothing here: a
+    // plan is made as its program, see optimize_now.)
+    if !c.auto_optimized.load(Ordering::Relaxed) || !program::is_current(&c.program) {
         return Err("it hasn't run".into());
     }
     pure_compiled(py, c, Own { nargs: arg_slots(code), free, fresh_self }, depth + 1, memo)
@@ -3924,7 +3964,11 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
     // Assume pure while looking (recursion through the same Compiled).
     memo.insert(key.clone(), Ok(()));
     let first = c.first();
-    let clones = &c.plan().prep.clones;
+    // Read across pure_instr, which runs Python code: counted as used, so
+    // that no sweep takes the plan meanwhile (see Using).
+    let current = c.plan();
+    let _using = Using::new(current);
+    let clones = &current.prep.clones;
     let prep = &first.prep;
     let cfg = &prep.cfg;
     let types = unsafe { &*prep.types.get() };
@@ -4002,7 +4046,9 @@ fn judge_site(py: Python<'_>, c: &Compiled, unit: u32, op: &Op) -> Result<(), St
     let v = body.into_iter().find(|v| cfg[*v].origin == unit && cfg[*v].op == *op).ok_or("it is no instruction of the code as written")?;
     let code = unsafe { Bound::from_borrowed_ptr(py, c.code as *mut pyo3::ffi::PyObject) };
     let own = Own { nargs: arg_slots(&code), ..Own::default() };
-    pure_instr(py, prep, c.code, v, &c.plan().prep.clones, 0, &own, &mut HashMap::new())?;
+    let current = c.plan();
+    let _using = Using::new(current);
+    pure_instr(py, prep, c.code, v, &current.prep.clones, 0, &own, &mut HashMap::new())?;
     let callees = unsafe { &*prep.callees.get() };
     let taker = callees.get(&v).and_then(|k| k.get(py)).is_some_and(|f| shown::takes(f.as_ptr()));
     if let Some(operands) = kinds::seen(prep, v, taker) {
@@ -4138,7 +4184,7 @@ unsafe fn lookup<'a>(code: &Bound<'_, PyAny>) -> PyResult<&'a Compiled> {
     if p.is_null() || p == trampoline::mark() {
         return Err(pyo3::exceptions::PyValueError::new_err("the CFG executor hasn't run this code"));
     }
-    Ok(&*(p as *const Compiled))
+    Ok(program::shown(&*(p as *const Compiled)))
 }
 
 // The Compiled of `code` (see lookup), or of the clone `path` leads to: each

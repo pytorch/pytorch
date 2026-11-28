@@ -424,6 +424,9 @@ class _Program:
         )
         self.fn = fn
         self.calls = 0
+        # The executor's state of this program (torch._rust.Program): its
+        # schedule, and the door its calls enter by.
+        self.token = _runtime().Program()
 
     def run(self, *args, **kwargs):
         if _load_names() is not None:
@@ -433,7 +436,7 @@ class _Program:
         builtin = self.cfg.builtin
         regions = self.regions
         # Process-wide settings: set on each call, so each function's passes
-        # apply to its calls.
+        # apply to its calls. (The schedule below is the program's own.)
         rust._set_cfg_optimize(self.optimize)
         rust._set_cfg_elide("elide" in builtin)
         rust._set_cfg_pure_calls("pure_calls" in builtin)
@@ -454,15 +457,15 @@ class _Program:
             rounds = builtin["pure_calls"].rounds if "pure_calls" in builtin else 0
             observe_at = regions.at - regions.observe
             if observe_at - rounds <= self.calls < observe_at:
-                rust._reoptimize_all()
+                self.token.reoptimize()
             if self.calls == observe_at:
-                rust._set_cfg_region_observe(True)
+                self.token.observe(True)
             if self.calls == regions.at:
-                rust._set_cfg_regions(True, 1, regions.variants, regions.keys)
+                self.token.regions(True, 1, regions.variants, regions.keys)
         if "bypass_cold" in builtin and self.calls == builtin["bypass_cold"].at:
-            rust._cfg_bypass_cold()
+            self.token.bypass_cold()
         self.calls += 1
-        return rust.call_with_cfg_execution(self.fn, *args, **kwargs)
+        return self.token.enter(self.fn, *args, **kwargs)
 
     def _cfg_hook(self, view: dict[str, Any]) -> dict[str, list[Any]]:
         """Runs the cfg passes on one function's CFG (see torch._rust's
@@ -512,7 +515,13 @@ def vm(
         ``fn``). The default is the VM's own passes, which keep eager's numerics
     bit for bit; a lowering such as ``vm.passes.Inductor()`` is opt-in. ``verify``
         compares each new version with the one below on the run it was traced
-        from, within its replacements' tolerances, and drops it if they differ."""
+        from, within its replacements' tolerances, and drops it if they differ.
+
+    Compile once and keep the compiled function: each call of ``vm(...)``
+    makes a program of its own, with its own schedule, plans and regions.
+    Two programs share nothing of what the VM learned, also where they run
+    the same code (``vm(f)`` called again in a loop, ``vm(m.forward)`` for
+    many instances of one module class): each observes and plans it again."""
     if fn is None:
         return functools.partial(vm, passes=passes, verify=verify)
     rust = _runtime()
@@ -646,8 +655,10 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
     method, what ``copy.copy`` of a tensor caches on its class) changes
     nothing.
 
-    The executor's switches are process-wide (one function on the VM per
-    process), and so is this report: it covers every function the VM ran.
+    A program's schedule is its own (when its regions are observed and
+    traced, and when its cold code is left to CPython). The switches of a
+    pass list are still process-wide, and so is this report: it covers every
+    function the VM ran.
     """
     program = _program(fn)
     if isinstance(program, _Plain):

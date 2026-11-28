@@ -8649,7 +8649,9 @@ def template(x):
     return (y * vm_ns_m.K + torch.tanh(y)).sum(-1)
 A = of(template)
 B = of(template, __builtins__={**vars(builtins), '__import__': other})""",
-        "A",
+        # B is a program of its own, with a plan of its own for the code:
+        # its regions end at the import, which calls the program's function.
+        "AB",
         False,
     ),
     "copied_with_update_wrapper": (
@@ -8697,7 +8699,8 @@ class TestVmFrameNamespaces(TestCase):
     of the frame's namespaces is checked in the dicts it was read from: a
     function with other namespaces gets its own trace, and computes what
     eager computes. Functions of one code object in one namespace (the
-    closures a factory returns) go on sharing their regions."""
+    closures a factory returns) go on sharing their regions where one program
+    calls them; each put on the VM by itself is a program with its own."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -8730,15 +8733,44 @@ class TestVmFrameNamespaces(TestCase):
             self.assertEqual(traced["state"](), eager["state"](), msg=msg)
             ran_now = self.runs(compiled["A"]) - runs
             ran[name] += ran_now
-            if shared and call in (7, 14):
-                # The first call of the other function runs the regions
-                # that were traced for the one before it.
-                self.assertGreater(ran_now, 0, msg=msg)
-                self.assertEqual(tracer.stats["traced"], traces, msg=msg)
+            if shared:
+                # Each function put on the VM is a program of its own, and
+                # shares no region with the other: B's first calls run none
+                # of A's, B is traced on its own fourth call as A was, and
+                # A's region is there when A is called again.
+                traced_now = tracer.stats["traced"] - traces
+                self.assertEqual(traced_now > 0, call in (3, 10), msg=msg)
+                self.assertEqual(
+                    ran_now > 0, call not in (0, 1, 2, 3, 7, 8, 9, 10), msg=msg
+                )
         places = vm.regions(compiled["A"])
         self.assertEqual(
             {name for name in ran if ran[name]}, set(with_regions), msg=str(places)
         )
+
+    @checks_isolated
+    def test_closures_of_one_factory_called_by_one_program_share_their_place(self):
+        import torch._rust_inductor as tracer
+
+        source = NAMESPACES_SETUP + NAMESPACES_WAYS["closures_of_one_factory"][0]
+        either = "\ndef either(name, x):\n    return (A if name == 'A' else B)(x)\n"
+        eager, traced = {}, {}
+        exec(compile(source, "<namespaces eager>", "exec"), eager)
+        exec(compile(source + either, "<namespaces vm>", "exec"), traced)
+        compiled = vm(traced["either"], passes=CHECKS_EARLY)
+        for call, name in enumerate("A" * 7 + "B" * 7 + "A" * 5):
+            torch.manual_seed(call)
+            x = torch.randn(4, 8)
+            runs, traces = self.runs(compiled), tracer.stats["traced"]
+            msg = f"call {call}, of {name}"
+            self.assertEqual(compiled(name, x), eager[name](x), atol=0, rtol=0, msg=msg)
+            # One place holds what was traced for each closure: the other
+            # closure is traced on its first call, both run from then on,
+            # and the first one's region is there when it is called again.
+            self.assertEqual(tracer.stats["traced"] > traces, call in (3, 7), msg=msg)
+            self.assertEqual(
+                self.runs(compiled) > runs, call not in (0, 1, 2, 3, 7), msg=msg
+            )
 
 
 # A program per C callee of torch whose results are sized by data: the
@@ -10980,7 +11012,8 @@ def run(f):
         if i == 5 and name in LAST:
             LAST[name]()
         if i == 2 and name in LATE and f is not fn:
-            torch._rust._set_cfg_regions(True, 2, 4, 64)
+            # (Said to the program of `f`: a program's schedule is its own.)
+            vm._program(f).token.regions(True, 2, 4, 64)
         if name == "collects_garbage":
             gc.disable()
         if name in KWARGS:
@@ -23234,8 +23267,9 @@ EFFECTS_WRITES = {
 EFFECTS_WRITES_KNOWN = {
     # The trace's READS of an OrderedDict hash its keys, and a key whose
     # __hash__ logs shows it (the trace is refused for the key before any
-    # write is recorded).
-    ("delete", "ordered_item", "objlog"): [1],
+    # write is recorded). The call is the traced one: the fourth of the
+    # case's own program.
+    ("delete", "ordered_item", "objlog"): [3],
     # The OBJECT is given another class (`o.__class__ = Other`, with a
     # __setattr__ of its own) before call 8: what a class has under the
     # names is a read, which object is of the class is not, and the region
@@ -26414,7 +26448,9 @@ if member in ("sweep_one", "sweep_two"):
     # torch.ops resolves an overload it has not met by Python code. A cfg
     # pass that changes nothing lets the waiting frame go when f's code is
     # planned again. sweep_two: the planning thread calls another function
-    # meanwhile, so no frame of f runs then.
+    # meanwhile, so no frame of f runs then, and has the round of f's
+    # program made from where it stands (a program's rounds plan its own
+    # codes: the other function's plan nothing of f).
     GATE1, GATE2 = threading.Lock(), threading.Lock()
     GATE1.acquire()
     GATE2.acquire()
@@ -26461,9 +26497,11 @@ if member in ("sweep_one", "sweep_two"):
         GATE1.release()
         seen(2)
         for i in range(8):
-            ARMED[0] = i == 6
             record(f2, (a, b), g2(a, b))
             if i == 6:
+                ARMED[0] = True
+                vm._program(g).token.reoptimize()
+                ARMED[0] = False
                 B.join(20)
         for i in range(6):
             record(plain, (a, b), g(a, b, None, None, None))
@@ -27313,6 +27351,8 @@ LOCKS_RUST_KEYWORDS = frozenset(
 # making holds, as each was read. A making that names something new is read
 # to its end before it is recorded here. What they do today:
 #   switches of the environment (MODE, ON, TRACE_PLAIN, DOMAIN);
+#   UNNAMED (exec/program.rs): the schedule of what enters the executor
+#     under no program, a struct of atomics in an Arc;
 #   slots of seven types of the interpreter's (SLOTS);
 #   names made interned strs (GET, N, NAMES): PyUnicode_InternFromString
 #     makes a str and puts it into the interpreter's table of interned
@@ -27365,6 +27405,9 @@ LOCKS_PLAIN = {
         "TRACE_PLAIN: env is_empty is_some_and std v var_os",
         "PLAIN_TENSORS: Seen classes first_seen look",
         "INDEX: PyUnstable_Eval_RequestCodeExtraIndex free_compiled",
+    ],
+    "exec/program.rs": [
+        "UNNAMED: Arc Program new",
     ],
     "exec/rules/imports.rs": [
         (
@@ -32564,6 +32607,209 @@ print("OWN " + json.dumps([missing, same, again, "torch._rust_inductor" in sys.m
         self.assertEqual(row["own"], [])
         if kind == "raising_between":
             self.assertIn("region", row["states"])
+
+
+# Two functions put on the VM in one process, by what they share: (the source
+# of the first, the source of the second, how the two are made of them).
+SCHEDULES_A = "((x.sin() * 2).cos() + 1).tanh().exp()"
+SCHEDULES_B = "((x.cos() * 3).sin() + 2).tanh().exp()"
+SCHEDULES_BODY = "def f(x):\n    y = {}\n    return (y * 3).sum(), {}\n"
+SCHEDULES_FACTORY = (
+    "def make():\n    def f(x):\n        y = {}\n        return (y * 3).sum(), y\n"
+    "    return f\n"
+)
+SCHEDULES_PAIRS = {
+    # Two bodies with one name, one file name and one first line.
+    "two_bodies": (SCHEDULES_A, SCHEDULES_B, "exec"),
+    "one_source_twice": (SCHEDULES_A, SCHEDULES_A, "exec"),
+    # One co_code, other constants: another formula.
+    "code_replace": (SCHEDULES_A, SCHEDULES_A, "replace"),
+    # One code object: the two closures of a factory called twice.
+    "one_factory": (SCHEDULES_A, SCHEDULES_A, "factory"),
+    "two_lambdas_on_one_line": (SCHEDULES_A, SCHEDULES_B, "lambdas"),
+}
+# (calls of the first alone, calls of the second alone, calls in turn; the
+# changes to the pass list; whether the first's result is one no region can
+# hold). The cold-code pass is due on a program's 36th call.
+SCHEDULES_ORDERS = {
+    "one_then_the_other": (40, 40, 40, {}, False),
+    "below_the_cold_call": (8, 8, 8, {}, False),
+    "in_turn_from_the_first_call": (0, 0, 120, {}, False),
+    "without_the_cold_pass": (40, 40, 40, {"bypass_cold": False}, False),
+    "behind_a_refused_first": (40, 40, 40, {}, True),
+    "behind_a_refused_first_without_the_cold_pass": (
+        40,
+        40,
+        40,
+        {"bypass_cold": False},
+        True,
+    ),
+}
+# The fourth call of a program is the traced one.
+SCHEDULES_AT = 3
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+@instantiate_parametrized_tests
+class TestVmProgramSchedules(TestCase):
+    """When a function put on the VM is observed, traced, planned again and
+    has its cold code left to CPython is its own program's: its own calls
+    decide, and no other program's. Two programs in one process each trace
+    on their own fourth call and run their region on every call behind it,
+    whatever the other did before: also where the two share a name, a
+    source, the bytes of their code, or the code object itself (which then
+    has a plan for each), and whether or not the first one's trace was
+    refused or the first passed the call its cold code is bypassed at."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def pair(self, way, refused):
+        first, second, how = SCHEDULES_PAIRS[way]
+        tail = "(t for t in (y,))" if refused else "y"
+
+        def build(source, name="f"):
+            space = {"torch": torch}
+            exec(source, space)
+            return space[name]
+
+        if how == "exec":
+            return (
+                build(SCHEDULES_BODY.format(first, tail)),
+                build(SCHEDULES_BODY.format(second, "y")),
+            )
+        if how == "replace":
+            one = build(SCHEDULES_BODY.format(first, tail))
+            other = build(SCHEDULES_BODY.format(second, "y"))
+            consts = tuple(
+                {2: 7, 1: 5}.get(c, c) if type(c) is int else c
+                for c in other.__code__.co_consts
+            )
+            return one, types.FunctionType(
+                other.__code__.replace(co_consts=consts), other.__globals__
+            )
+        if how == "factory":
+            make = build(SCHEDULES_FACTORY.format(first), "make")
+            return make(), make()
+        space = {"torch": torch}
+        exec(f"fa, fb = (lambda x: {first}), (lambda x: {second})\n", space)
+        return space["fa"], space["fb"]
+
+    def plain(self, result):
+        if isinstance(result, tuple):
+            return tuple(self.plain(item) for item in result)
+        if isinstance(result, types.GeneratorType):
+            return tuple(result)
+        return result
+
+    @parametrize(
+        "way,order",
+        [
+            (way, order)
+            for way in SCHEDULES_PAIRS
+            for order in SCHEDULES_ORDERS
+            # The tail is in the source of a function: the closures of one
+            # factory and the lambdas have none of their own.
+            if not SCHEDULES_ORDERS[order][4]
+            or SCHEDULES_PAIRS[way][2] in ("exec", "replace")
+        ],
+    )
+    @checks_isolated
+    def test_two_programs(self, way, order):
+        import torch._rust_inductor as tracer
+
+        alone_first, alone_second, in_turn, changes, refused = SCHEDULES_ORDERS[order]
+        passes = vm.configure(
+            vm.DEFAULT_PASSES,
+            regions={"at": SCHEDULES_AT, "observe": 1},
+            **changes,
+        )
+        eager, functions = self.pair(way, refused), self.pair(way, refused)
+        if SCHEDULES_PAIRS[way][2] == "factory":
+            self.assertIs(functions[0].__code__, functions[1].__code__)
+        compiled = [vm(fn, passes=passes) for fn in functions]
+        generator = torch.Generator().manual_seed(0)
+        schedule = [0] * alone_first + [1] * alone_second
+        schedule += [turn % 2 for turn in range(in_turn)]
+        # Per program: its calls a trace was made in, and those a region ran in.
+        traced, ran, calls = ([], []), ([], []), [0, 0]
+        for call, k in enumerate(schedule):
+            x = torch.randn(4, generator=generator)
+            traces = len(tracer.traces)
+            runs = sum(t.runs for t in tracer.traces)
+            got = self.plain(compiled[k](x.clone()))
+            want = self.plain(eager[k](x.clone()))
+            msg = f"call {call}, of the {'second' if k else 'first'}"
+            self.assertEqual(got, want, atol=0, rtol=0, exact_dtype=True, msg=msg)
+            if len(tracer.traces) > traces:
+                traced[k].append(calls[k])
+            if sum(t.runs for t in tracer.traces) > runs:
+                ran[k].append(calls[k])
+            calls[k] += 1
+        states = [t.state for t in tracer.traces]
+        msg = f"{[(t.name, t.state, t.runs, t.why) for t in tracer.traces]}"
+        for k in (0, 1):
+            # Traced on its own fourth call, and on no other.
+            self.assertEqual(traced[k], [SCHEDULES_AT], msg=msg)
+            if k == 0 and refused:
+                self.assertEqual(ran[k], [], msg=msg)
+            else:
+                # Its region runs on every call behind the traced one: the
+                # other program's calls between took nothing from it.
+                self.assertEqual(
+                    ran[k], list(range(SCHEDULES_AT + 1, calls[k])), msg=msg
+                )
+        self.assertEqual(states.count("region"), 1 if refused else 2, msg=msg)
+
+    @checks_isolated
+    def test_programs_that_are_dropped_leave_no_plans_behind(self):
+        # A code that many programs entered keeps the plans of those that
+        # are alive, and of the first.
+        rust = torch._rust
+
+        def helper(y):
+            return (y * 3).sum()
+
+        def f(x):
+            y = ((x.sin() * 2).cos() + 1).tanh().exp()
+            return helper(y), y
+
+        def held():
+            stats = dict(rust._cfg_plan_stats())
+            return stats["code objects"] + stats["clones"], stats["plans"]
+
+        x = torch.randn(8)
+        counts = []
+        for program in range(300):
+            compiled = vm(f)
+            for _ in range(3):
+                self.assertEqual(compiled(x), f(x), atol=0, rtol=0)
+            del compiled
+            if program in (2, 299):
+                counts.append(held())
+        self.assertEqual(counts[0], counts[1])
+
+    @checks_isolated
+    def test_a_round_in_front_of_the_door_plans_as_the_program(self):
+        # A program's rounds of planning run before its call enters the
+        # executor. What they look up by code is the program's all the
+        # same: the executor ends up with one plan chain for each code the
+        # program entered (the function, and its callee beside the copy of
+        # it at the call site), and none that is nobody's.
+        def helper(y):
+            return (y * 3).sum()
+
+        def f(x):
+            y = ((x.sin() * 2).cos() + 1).tanh().exp()
+            return helper(y), y
+
+        compiled = vm(f)
+        x = torch.randn(8)
+        for _ in range(30):
+            self.assertEqual(compiled(x), f(x), atol=0, rtol=0)
+        stats = dict(torch._rust._cfg_plan_stats())
+        self.assertEqual(
+            (stats["code objects"], stats["clones"]), (2, 1), msg=str(stats)
+        )
 
 
 if __name__ == "__main__":
