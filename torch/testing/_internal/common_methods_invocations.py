@@ -14239,12 +14239,6 @@ op_db: list[OpInfo] = [
            check_batched_gradgrad=False,
            supports_out=False,
            gradcheck_nondet_tol=GRADCHECK_NONDET_TOL,
-           skips=(
-               # Exception: Tensor-likes are not close!
-               # torch-xpu-ops: #3296
-               DecorateInfo(unittest.expectedFailure, 'TestInductorOpInfo', 'test_comprehensive',
-                            device_type='xpu', dtypes=(torch.float16,)),
-            ),
            ),
     OpInfo('istft',
            dtypes=complex_types(),
@@ -17654,7 +17648,7 @@ op_db: list[OpInfo] = [
         if not SM80OrLater
         else custom_types(torch.float16, torch.bfloat16),
         dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
-        backward_dtypesIfXPU=custom_types(torch.float16),
+        backward_dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
         supports_out=False,
         has_nondeterministic_output=True,
         supports_autograd=True,
@@ -20833,6 +20827,14 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
                # Not Implemented on XLA.
                DecorateInfo(unittest.skip("Skipped!"), 'TestOpInfo', device_type='xla'),
+               # No meta kernel for histogram; test_meta.py lists f32/f64 as expected
+               # failures, the XPU-only half/bfloat16 dtypes need the same.
+               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_meta_outplace',
+                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
+               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_meta_outplace',
+                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
+               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_symbolic_meta_outplace',
+                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
            ),
            decorators=(
                DecorateInfo(
