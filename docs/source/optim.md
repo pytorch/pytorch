@@ -243,23 +243,6 @@ Below table is showing the stability status for fused implementations:
     :class:`SGD`;beta;beta;beta
 ```
 
-### Helpers for parameter partitioning
-
-Some optimizers like {class}`Muon` are designed for matrix-shaped hidden-layer
-parameters and typically optimize biases, normalization scales, embeddings, and
-the final LM head with a standard optimizer such as {class}`AdamW`. The helper
-{func}`torch.optim.param_groups_for_muon` splits a {class}`~torch.nn.Module`'s
-parameters into a Muon group and a non-Muon group. Biases, 1D norm scales
-(``ndim < 2``) and transposed-convolution weights are always routed to the
-non-Muon group; to additionally exclude embeddings and the final LM head, pass
-``exclude_name_patterns`` (typically ``("embed", "lm_head")``) — since naming
-conventions vary across models, the helper does not apply this exclusion by
-default:
-
-```{eval-rst}
-.. autofunction:: torch.optim.param_groups_for_muon
-```
-
 (functional-optimizer-api)=
 
 ## Functional optimizer API
@@ -456,6 +439,21 @@ hooks that apply to every optimizer instead of one optimizer instance.
 .. autofunction:: preserve_state_dtype_on_load
 
 .. autofunction:: swap_in_optimizer_params_and_state
+```
+
+{class}`Muon` is designed for matrix-shaped hidden-layer parameters; the
+remaining parameters (biases, normalization scales, embeddings, and the final LM
+head) are typically trained by a separate standard optimizer such as
+{class}`AdamW`. {func}`param_groups_for_muon` splits a
+{class}`~torch.nn.Module`'s parameters into these two groups. Parameters with
+``ndim < 2`` and transposed-convolution weights are always routed to the
+non-Muon group; to additionally exclude embeddings and the final LM head, pass
+``exclude_name_patterns`` (typically ``("embed", "lm_head")``). Since naming
+conventions vary across models, the helper does not apply this exclusion by
+default.
+
+```{eval-rst}
+.. autofunction:: param_groups_for_muon
 ```
 
 ## How to adjust learning rate

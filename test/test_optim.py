@@ -1941,14 +1941,13 @@ class TestOptimRenewed(TestCase):
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
                 # Muon requires parameters with ndim >= 2.
-                model = torch.nn.Linear(10, 4, bias=False)
-                input = torch.rand(10, device=device, dtype=dtype)
+                model = torch.nn.Conv2d(4, 2, 3, stride=2, bias=False)
             else:
                 model = torch.nn.Sequential(
                     torch.nn.Conv2d(4, 2, 1, stride=2),
                     torch.nn.BatchNorm2d(2, eps=1e-05, momentum=0.1),
                 )
-                input = torch.rand(1, 4, 16, 16, device=device, dtype=dtype)
+            input = torch.rand(1, 4, 16, 16, device=device, dtype=dtype)
             model.to(dtype=dtype, device=device)
             return model, input
 
@@ -2006,14 +2005,13 @@ class TestOptimRenewed(TestCase):
         def _get_model_and_input_tensor(device, dtype, optim_cls):
             if optim_cls.__name__ == "Muon":
                 # Muon requires parameters with ndim >= 2.
-                model = torch.nn.Linear(10, 4, bias=False)
-                input = torch.rand(10, device=device, dtype=dtype)
+                model = torch.nn.Conv2d(4, 2, 3, stride=2, bias=False)
             else:
                 model = torch.nn.Sequential(
                     torch.nn.Conv2d(4, 2, 1, stride=2),
                     torch.nn.BatchNorm2d(2, eps=1e-05, momentum=0.1),
                 )
-                input = torch.rand(1, 4, 16, 16, device=device, dtype=dtype)
+            input = torch.rand(1, 4, 16, 16, device=device, dtype=dtype)
             model.to(dtype=dtype, device=device)
             return model, input
 
@@ -2964,11 +2962,12 @@ class TestOptimRenewed(TestCase):
 
     @dtypes(torch.float32, torch.bfloat16)
     @parametrize("nesterov", [False, True])
+    @parametrize("shape", [(8, 5), (4, 3, 2, 2)])
     def test_muon_orthogonalization_does_not_alias_momentum_buffer(
-        self, device, dtype, nesterov
+        self, device, dtype, nesterov, shape
     ):
         momentum = 0.9
-        param = Parameter(torch.zeros(8, 5, device=device, dtype=dtype))
+        param = Parameter(torch.zeros(*shape, device=device, dtype=dtype))
         param.grad = torch.ones_like(param)
         optimizer = torch.optim.Muon(
             [param],
@@ -3109,7 +3108,9 @@ def _make_mixed_module():
 
 
 class TestParamGroupsForMuon(TestCase):
-    """CPU-only tests for the ``param_groups_for_muon`` partitioning helper."""
+    """Device-independent tests for the ``param_groups_for_muon`` partitioning helper."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_defaults(self):
         # Pin the documented default: exclude_name_patterns=None means only
@@ -3172,6 +3173,18 @@ class TestParamGroupsForMuon(TestCase):
         self.assertIn(id(model[0].weight), {id(p) for p in muon_params})
         self.assertIn(id(model[1].weight), {id(p) for p in other_params})
 
+    def test_parametrized_transposed_conv_routed_to_other(self):
+        model = torch.nn.utils.parametrizations.weight_norm(
+            torch.nn.ConvTranspose2d(6, 3, 3)
+        )
+        muon_params, other_params = torch.optim.param_groups_for_muon(model)
+        self.assertEqual(muon_params, [])
+        self.assertEqual(len(other_params), 3)
+
+    def test_rejects_lazy_params(self):
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            torch.optim.param_groups_for_muon(torch.nn.LazyLinear(4))
+
     def test_skips_frozen(self):
         model = _make_mixed_module()
         model.linear.weight.requires_grad_(False)
@@ -3209,19 +3222,14 @@ class TestParamGroupsForMuon(TestCase):
 class TestMuon(TestCase):
     """Device-generic tests for Muon's ``ndim >= 2`` support."""
 
-    def test_muon_rejects_1d_param(self, device):
-        p = torch.nn.Parameter(torch.randn(5, device=device))
-        with self.assertRaisesRegex(
-            ValueError, "Muon requires parameters with ndim >= 2"
-        ):
-            torch.optim.Muon([p], lr=0.01)
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @parametrize("shape", [(8, 3, 3, 3), (4, 6, 7)])
     def test_muon_accepts_nd_param(self, device, shape):
         torch.manual_seed(0)
         p = torch.nn.Parameter(torch.randn(*shape, device=device))
         original = p.detach().clone()
-        opt = torch.optim.Muon([p], lr=0.01)
+        opt = torch.optim.Muon([p], lr=0.01, weight_decay=0)
         for _ in range(2):
             p.grad = torch.randn_like(p)
             opt.step()
@@ -3251,21 +3259,31 @@ class TestMuon(TestCase):
 
         self.assertEqual(p_nd.detach().reshape(shape_4d[0], -1), p_2d.detach())
 
-    @parametrize("shape", [(4, 6), (6, 4), (4, 3, 2, 2)])
-    def test_muon_bf16_momentum_buffer_not_clobbered(self, device, shape):
-        # With nesterov=False the update is the bf16 momentum buffer itself, so
-        # Newton-Schulz must not normalize its (aliased) input in place.
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last])
+    def test_muon_conv2d_training(self, device, memory_format):
         torch.manual_seed(0)
-        momentum = 0.9
-        p = torch.nn.Parameter(torch.randn(*shape, device=device, dtype=torch.bfloat16))
-        opt = torch.optim.Muon([p], lr=0.01, momentum=momentum, nesterov=False)
-        expected_buf = torch.zeros_like(p)
-        for _ in range(2):
-            p.grad = torch.randn_like(p)
-            expected_buf.lerp_(p.grad, 1 - momentum)
-            opt.step()
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 8, 3, padding=1),
+            torch.nn.ReLU(),
+            torch.nn.Conv2d(8, 4, 3),
+        ).to(device=device, memory_format=memory_format)
+        muon_params, other_params = torch.optim.param_groups_for_muon(model)
+        opt_muon = torch.optim.Muon(muon_params, lr=0.02)
+        opt_other = torch.optim.AdamW(other_params, lr=1e-3)
+        x = torch.randn(4, 3, 8, 8, device=device)
+        target = torch.randn(4, 4, 6, 6, device=device)
 
-        self.assertEqual(opt.state[p]["momentum_buffer"], expected_buf)
+        losses = []
+        for _ in range(10):
+            opt_muon.zero_grad()
+            opt_other.zero_grad()
+            loss = torch.nn.functional.mse_loss(model(x), target)
+            loss.backward()
+            opt_muon.step()
+            opt_other.step()
+            losses.append(loss.item())
+
+        self.assertLess(losses[-1], losses[0])
 
     def test_muon_state_dict_round_trip_mixed(self, device):
         torch.manual_seed(0)

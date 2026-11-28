@@ -7,6 +7,8 @@ from collections.abc import Callable, MutableMapping, Sequence
 
 import torch
 from torch import Tensor
+from torch.nn.parameter import is_lazy
+from torch.nn.utils import parametrize
 
 from .optimizer import (
     _disable_dynamo_if_unsupported,
@@ -48,20 +50,22 @@ def _zeropower_via_newtonschulz(
         raise ValueError(
             "Number of steps must be less than 100 for computational efficiency"
         )
-    if len(grad.shape) != 2:
-        raise ValueError(
-            "internal: Newton-Schulz iteration requires a 2D matrix "
-            "(callers must flatten higher-rank tensors first)"
-        )
+    if grad.ndim < 2:
+        raise ValueError("Input tensor gradient must have ndim >= 2")
     if len(ns_coefficients) != 3:
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
     a, b, c = ns_coefficients
-    ortho_grad = grad.to(dtype=torch.bfloat16, copy=True)
-    if grad.size(0) > grad.size(1):
+    # Higher-rank tensors (e.g. conv filters) are flattened to [fan_out, fan_in].
+    # Copying into a contiguous bf16 buffer first lets view() flatten without a
+    # second copy for channels_last inputs.
+    ortho_grad = grad.to(
+        dtype=torch.bfloat16, memory_format=torch.contiguous_format, copy=True
+    ).view(grad.size(0), -1)
+    transpose = ortho_grad.size(0) > ortho_grad.size(1)
+    if transpose:
         ortho_grad = ortho_grad.T
     # Ensure spectral norm is at most 1
-    # Out of place: for bf16 inputs ``ortho_grad`` may alias the momentum buffer.
-    ortho_grad = ortho_grad / ortho_grad.norm().clamp(min=eps)
+    ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
     # Perform the NS iterations
     for _ in range(ns_steps):
         gram_matrix = ortho_grad @ ortho_grad.T
@@ -70,7 +74,7 @@ def _zeropower_via_newtonschulz(
         )
         ortho_grad = torch.addmm(ortho_grad, gram_update, ortho_grad, beta=a)
 
-    if grad.size(0) > grad.size(1):
+    if transpose:
         ortho_grad = ortho_grad.T
     return ortho_grad
 
@@ -83,7 +87,7 @@ def _adjust_lr(lr: float, adjust_lr_fn: str | None, param_shape: torch.Size) -> 
     ``fan_out = shape[0]`` and ``fan_in = prod(shape[1:])``.
     """
     A = param_shape[0]
-    B = math.prod(param_shape[1:]) if len(param_shape) > 1 else 1
+    B = math.prod(param_shape[1:])
 
     if adjust_lr_fn is None or adjust_lr_fn == "original":
         # pyrefly: ignore [no-matching-overload]
@@ -278,7 +282,9 @@ Muon.__doc__ = (
     all dimensions except the first into a 2D matrix ``[fan_out, fan_in]`` with
     ``fan_in = prod(shape[1:])`` before the Newton-Schulz iteration, then reshapes the update
     back to the parameter's original shape before applying. The learning rate adjustment uses
-    the effective ``(fan_out, fan_in)`` pair.
+    the effective ``(fan_out, fan_in)`` pair. This assumes the first dimension is the output
+    dimension, which does not hold for transposed-convolution weights
+    (``[Cin, Cout / groups, *kernel]``); optimize those with a standard method instead.
 
     For further details regarding the algorithm we refer to `Muon: An optimizer for hidden layers in neural networks`_,
     `Muon is Scalable for LLM Training`_, and `Deriving Muon`_.
@@ -287,8 +293,9 @@ Muon.__doc__ = (
     Args:
         {_params_doc}. Note that Muon is an optimizer for matrix-shaped parameters (``ndim >= 2``)
             of neural network hidden layers. Higher-rank tensors such as conv filters are flattened
-            internally. Other parameters (biases, LayerNorm/BatchNorm scales, embeddings, and the final
-            LM head) should be optimized by a standard method such as AdamW. The helper
+            internally (except transposed-conv weights, see above). Other parameters (biases,
+            LayerNorm/BatchNorm scales, embeddings, and the final LM head) should be optimized by a
+            standard method such as AdamW. The helper
             :func:`torch.optim.param_groups_for_muon` produces this partition when called with
             ``exclude_name_patterns=("embed", "lm_head")``.
         lr (float, Tensor, optional): learning rate (default: 1e-3).
@@ -363,16 +370,9 @@ def _single_tensor_muon(
         buf.lerp_(grad, 1 - momentum)
         update = grad.lerp(buf, momentum) if nesterov else buf
 
-        # Flatten all dims except the first for higher-rank tensors (e.g. conv
-        # filters) so Newton-Schulz operates on a 2D [fan_out, fan_in] matrix.
-        orig_shape = update.shape
-        if update.ndim > 2:
-            update = update.reshape(orig_shape[0], -1)
-
-        update = _zeropower_via_newtonschulz(update, ns_coefficients, ns_steps, eps)
-
-        if len(orig_shape) > 2:
-            update = update.reshape(orig_shape)
+        update = _zeropower_via_newtonschulz(
+            update, ns_coefficients, ns_steps, eps
+        ).reshape(param.shape)
 
         adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
 
@@ -429,9 +429,10 @@ def param_groups_for_muon(
 ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
     r"""Partition module parameters into a Muon group and an other group.
 
-    Muon is designed for hidden-layer matrix parameters. Biases and normalization
-    scales (``ndim < 2``) are always routed to ``other_params``. Token/position
-    embeddings and the final LM head, although matrix-shaped, are conventionally
+    Muon is designed for hidden-layer matrix parameters. Parameters with
+    ``ndim < 2`` (biases and typical 1D normalization scales) are always routed to
+    ``other_params``. Token/position embeddings and the final LM head, although
+    matrix-shaped, are conventionally
     trained with a standard optimizer such as AdamW (see Keller Jordan's Muon
     and `Building Parameter Groups`_ in Microsoft Dion); however, since naming
     conventions vary across models, this helper does **not** exclude them by
@@ -451,6 +452,12 @@ def param_groups_for_muon(
     ``requires_grad=False`` are skipped. Shared parameters are routed to
     ``other_params`` if any of their names matches an exclusion.
 
+    Routing is based on shape and name only, not on module type: multi-dimensional
+    normalization scales (e.g. ``LayerNorm((H, W))``), class tokens, or position
+    embeddings whose names do not contain an excluded pattern are routed to
+    ``muon_params``. Use ``exclude_name_patterns`` or ``exclude_predicate`` to
+    exclude them. Lazy modules must be materialized (e.g. by a forward pass)
+    before calling this helper.
 
     Args:
         module (torch.nn.Module): the model whose parameters are to be partitioned.
@@ -490,13 +497,22 @@ def param_groups_for_muon(
         raise TypeError(
             f"exclude_name_patterns must contain only strings, got {patterns!r}"
         )
-    transposed_conv_weights = {
-        m.weight
-        for m in module.modules()
-        if isinstance(m, torch.nn.modules.conv._ConvTransposeNd)
-    }
+    transposed_conv_weights: set[Tensor] = set()
+    for m in module.modules():
+        if isinstance(m, torch.nn.modules.conv._ConvTransposeNd):
+            if parametrize.is_parametrized(m, "weight"):
+                transposed_conv_weights.update(
+                    m.get_submodule("parametrizations.weight").parameters()
+                )
+            else:
+                transposed_conv_weights.add(m.weight)
     excluded_by_param: dict[torch.nn.Parameter, bool] = {}
     for name, p in module.named_parameters(remove_duplicate=False):
+        if is_lazy(p):
+            raise ValueError(
+                f"Parameter {name!r} is uninitialized; run a forward pass to "
+                "materialize lazy modules before calling param_groups_for_muon"
+            )
         if not p.requires_grad:
             continue
         excluded_by_param[p] = excluded_by_param.get(p, False) or (
