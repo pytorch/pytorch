@@ -884,11 +884,12 @@ class TestLibtorchAgnostic(TestCase):
     @parametrize(
         "kind,value",
         [
+            ("double", 1.5),
+            ("device", torch.device("cuda:1")),
             # Falsy values are engaged, not None.
             ("bool", False),
             ("int64", 0),
             ("string", ""),
-            ("device", torch.device("cuda:1")),
         ],
     )
     def test_pyobject_optional_roundtrip(self, device, kind, value):
@@ -907,6 +908,7 @@ class TestLibtorchAgnostic(TestCase):
 
         roundtrip = libtorch_agnostic._interop.optional_tensor_roundtrip
         self.assertIsNone(roundtrip(None))
+        self.assertIsNone(libtorch_agnostic._interop.optional_undefined_tensor())
         x = torch.randn(2, device=device)
         self.assertEqual(roundtrip(x).data_ptr(), x.data_ptr())
         # An engaged value goes through the leaf conversion and its checks.
