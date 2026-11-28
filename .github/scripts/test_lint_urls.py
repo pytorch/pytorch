@@ -17,8 +17,8 @@ SCRIPT = Path(
     )
 ).resolve()
 ZERO_SHA = "0" * 40
-GOOD_URL = "https://example.test/valid"
-BAD_URL = "https://example.test/missing"
+GOOD_URL = "https://example.test/valid"  # @lint-ignore: mocked test URL
+BAD_URL = "https://example.test/missing"  # @lint-ignore: mocked test URL
 MAIN_REF = "refs/remotes/origin/main"
 
 # Real Git handles the private repository; only selected failures and HTTP are mocked.
@@ -51,7 +51,7 @@ if name == "git":
         sys.exit(73)
     os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
 elif name == "curl":
-    if "https://check-host.net/check-http" in args:
+    if "https://check-host.net/check-http" in args:  # @lint-ignore: mocked endpoint
         print(json.dumps({"request_id": ""}))
     elif os.environ["GOOD_URL"] in args:
         print("200", end="")
@@ -217,7 +217,10 @@ class TestLintUrls(TestCase):
         self.assertUrlChecked(self.lint(self.base, head), BAD_URL)
         calls = self.calls(self.curl_log)
         self.assertTrue(
-            any("https://check-host.net/check-http" in args for args in calls)
+            any(
+                "https://check-host.net/check-http" in args  # @lint-ignore
+                for args in calls
+            )
         )
         self.assertFalse(any("check-result/" in arg for args in calls for arg in args))
 
