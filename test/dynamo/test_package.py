@@ -38,7 +38,7 @@ from torch._dynamo.precompile_context import PrecompileContext
 from torch._dynamo.precompile_package import default_guard_filter_fn
 from torch._dynamo.replay_record import DummyModule, ExecutionRecorder
 from torch._dynamo.symbolic_convert import _import_module, UNNAMED_SCOPE_PREFIX
-from torch._dynamo.testing import reduce_to_scalar_loss
+from torch._dynamo.testing import reduce_to_scalar_loss, skipIfNotPy312
 from torch._dynamo.utils import CleanupManager
 from torch._functorch import config as functorch_config
 from torch._inductor.runtime.runtime_utils import cache_dir
@@ -1778,6 +1778,27 @@ def fn(x):
         # Rebuilding the iterator calls a builtin or a module attribute, loaded
         # through a global the loading process has to bind as well.
         self._serve_from_a_fresh_import(fn_name)
+
+    @skipIfNotPy312
+    def test_a_comprehension_graph_break_is_saved(self):
+        # i is unbound before the comprehension: a NULL on the stack, which the
+        # bytecode pops by calling a nop it holds as a constant. Saving pickles
+        # the bytecode's constants.
+        ctx = DiskDynamoStore()
+
+        def fn(x):
+            ys = [torch._dynamo.graph_break() or x + i for i in range(3)]
+            return ys[0] + ys[-1]
+
+        x = torch.randn(3)
+        package = CompilePackage(fn)
+        compiled_fn = torch._dynamo.optimize("eager", package=package)(fn)
+        self.assertEqual(compiled_fn(x), fn(x))
+        for backend_id, backend in package.cached_backends.items():
+            ctx.record_eager_backend(backend_id, backend)
+        ctx.save_package(package, self.path())
+        loaded, _ = ctx.load_package(fn, self.path())
+        self.assertEqual(loaded.cache_entry().codes, package.cache_entry().codes)
 
     def test_file_change(self):
         ctx = DiskDynamoStore()
