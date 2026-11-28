@@ -266,7 +266,15 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
         THPUtils_checkString(obj),
         "torch_string_from_pyobject: expected str or bytes, got ",
         Py_TYPE(obj)->tp_name);
-    return THPUtils_unpackString(obj);
+    return with_python_error_message([&] {
+      if (PyUnicode_Check(obj)) {
+        Py_ssize_t size = 0;
+        const char* data = PyUnicode_AsUTF8AndSize(obj, &size);
+        TORCH_CHECK_PYTHON(data != nullptr);
+        return std::string(data, static_cast<size_t>(size));
+      }
+      return THPUtils_unpackString(obj);
+    });
   }
 
   PyObject* string_to_pyobject(std::string_view str) const override {
@@ -276,9 +284,11 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
     TORCH_CHECK(
         str.size() <= static_cast<size_t>(PY_SSIZE_T_MAX),
         "torch_string_to_pyobject: string is too long");
-    PyObject* py = THPUtils_packString(str);
-    TORCH_CHECK_PYTHON(py != nullptr);
-    return py;
+    return with_python_error_message([&] {
+      PyObject* py = THPUtils_packString(str);
+      TORCH_CHECK_PYTHON(py != nullptr);
+      return py;
+    });
   }
 
   bool is_none_pyobject(PyObject* obj) const override {
@@ -346,9 +356,11 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
       // PyList_GetItemRef rechecks the index and takes the reference
       // atomically, which matters on free-threaded builds where another
       // thread can shrink the list.
-      PyObject* item = PyList_GetItemRef(obj, i);
-      TORCH_CHECK_PYTHON(item != nullptr);
-      return item;
+      return with_python_error_message([&] {
+        PyObject* item = PyList_GetItemRef(obj, i);
+        TORCH_CHECK_PYTHON(item != nullptr);
+        return item;
+      });
     }
     PyObject* item = PyTuple_GET_ITEM(obj, i);
     Py_INCREF(item);
@@ -366,8 +378,11 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
     for (size_t i = 0; i < length; ++i) {
       TORCH_CHECK(items[i] != nullptr, "torch_new_list_pyobject: null item");
     }
-    THPObjectPtr list(PyList_New(static_cast<Py_ssize_t>(length)));
-    TORCH_CHECK_PYTHON(list);
+    THPObjectPtr list(with_python_error_message([&] {
+      PyObject* py = PyList_New(static_cast<Py_ssize_t>(length));
+      TORCH_CHECK_PYTHON(py != nullptr);
+      return py;
+    }));
     for (size_t i = 0; i < length; ++i) {
       Py_INCREF(items[i]);
       PyList_SET_ITEM(list.get(), static_cast<Py_ssize_t>(i), items[i]);
