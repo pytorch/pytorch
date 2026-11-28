@@ -34,7 +34,7 @@ class Model2Conv(nn.Module):
         return (torch.rand(2, 3, 16, 16),)
 
 
-@skipIfXpu(msg="ccl doesn't currently work on the XPU stack")
+@skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6433")
 class TestLayoutOptim(TestCase):
     @classmethod
     def setUpClass(cls):
