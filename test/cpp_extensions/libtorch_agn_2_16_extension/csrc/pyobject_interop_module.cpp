@@ -98,6 +98,13 @@ PyObject* roundtrip(PyObject* /*self*/, PyObject* obj) {
   });
 }
 
+PyObject* optional_undefined_tensor(PyObject* /*self*/, PyObject* /*args*/) {
+  return call([] {
+    return torch::stable::to_pyobject(
+        std::optional<torch::stable::Tensor>(std::in_place));
+  });
+}
+
 // Python sequence -> std::vector<int64_t> -> HeaderOnlyArrayRef<int64_t> ->
 // Python list.
 PyObject* int64_arrayref_roundtrip(PyObject* /*self*/, PyObject* obj) {
@@ -125,6 +132,10 @@ PyMethodDef methods[] = {
      roundtrip<std::optional<int64_t>>,
      METH_O,
      nullptr},
+    {"optional_double_roundtrip",
+     roundtrip<std::optional<double>>,
+     METH_O,
+     nullptr},
     {"optional_string_roundtrip",
      roundtrip<std::optional<std::string>>,
      METH_O,
@@ -137,6 +148,7 @@ PyMethodDef methods[] = {
      roundtrip<std::optional<torch::stable::Device>>,
      METH_O,
      nullptr},
+    {"optional_undefined_tensor", optional_undefined_tensor, METH_NOARGS, nullptr},
     {"double_list_roundtrip",
      roundtrip<std::vector<double>>,
      METH_O,
