@@ -340,6 +340,17 @@ def itertools_count(x):
     y = x.sin()
     torch._dynamo.graph_break()
     return y + next(steps)
+
+
+def comprehension_with_a_bound_variable(x):
+    i = 0
+    ys = [torch._dynamo.graph_break() or x + i for i in range(2)]
+    return ys[0] + ys[1]
+
+
+def comprehension_with_an_unbound_variable(x):
+    ys = [torch._dynamo.graph_break() or x + i for i in range(2)]
+    return ys[0] + ys[1]
 """
 
 
@@ -1772,6 +1783,7 @@ def fn(x):
                 compiled_fn = torch._dynamo.optimize(package=package)(fn)
                 package.install(backends)
                 self.assertEqual(compiled_fn(x), expected)
+        return package
 
     @parametrize("fn_name", ("range_iterator", "itertools_count"))
     def test_an_iterator_rebuilt_at_a_graph_break_is_served(self, fn_name):
@@ -1799,6 +1811,23 @@ def fn(x):
         ctx.save_package(package, self.path())
         loaded, _ = ctx.load_package(fn, self.path())
         self.assertEqual(loaded.cache_entry().codes, package.cache_entry().codes)
+
+    @skipIfNotPy312
+    @parametrize(
+        "fn_name",
+        [
+            "comprehension_with_a_bound_variable",
+            "comprehension_with_an_unbound_variable",
+        ],
+    )
+    def test_a_comprehension_graph_break_is_served(self, fn_name):
+        # The bytecode calls the function Dynamo generated to run the
+        # comprehension, by the name it bound it under while tracing.
+        # With an unbound loop variable it also pops a NULL, by calling a nop it
+        # holds as a constant, which saving pickles.
+        package = self._serve_from_a_fresh_import(fn_name)
+        names = [n for c in package.cache_entry().codes for n in c.function_names]
+        self.assertTrue(any(n.startswith("__comprehension_") for n in names))
 
     def test_file_change(self):
         ctx = DiskDynamoStore()
