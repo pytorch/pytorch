@@ -605,12 +605,12 @@ class SourceInfo:
         )
 
     def check_unchanged(self) -> None:
-        for source in self.inlined_sources:
-            m = importlib.import_module(source.module)
-            checksum = _hash_sourcelines(m, source.firstlineno, source.lastlineno)
-            if checksum != source.checksum:
+        for inlined in self.inlined_sources:
+            m = importlib.import_module(inlined.module)
+            checksum = _hash_sourcelines(m, inlined.firstlineno, inlined.lastlineno)
+            if checksum != inlined.checksum:
                 raise RuntimeError(
-                    f"Source code changes detected for {source.module} (line {source.firstlineno} - line {source.lastlineno})"
+                    f"Source code changes detected for {inlined.module} (line {inlined.firstlineno} - line {inlined.lastlineno})"
                 )
 
 
