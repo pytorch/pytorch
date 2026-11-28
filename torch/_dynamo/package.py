@@ -1851,7 +1851,7 @@ class DynamoStore(abc.ABC):
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Records a package to PrecompileContext and saves its cache entry under key.
         """
         self.save_cache_entry(self.record_package(package), key)
 
