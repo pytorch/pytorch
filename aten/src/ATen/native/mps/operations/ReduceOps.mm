@@ -266,7 +266,8 @@ static ReductionPlan select_outer_reduction(const ReductionLayout& layout, bool 
   // Short reduced dim: a 32-row threadgroup would idle most rows, so use
   // the small-dim layout (one thread walks the whole reduced dim) when
   // there are enough columns to fill the GPU with 32-wide threadgroups.
-  const bool small_dim = !is_arg && dim_size <= OUTER_SMALL_DIM_MAX_SIZE && natural_tgs >= SPLIT_MIN_TGS;
+  const bool small_dim = dim_size <= (is_arg ? ARG_SMALL_DIM_MAX_SIZE : OUTER_SMALL_DIM_MAX_SIZE) &&
+      natural_tgs >= (is_arg ? ARG_SMALL_DIM_MIN_TGS : SPLIT_MIN_TGS);
   // inner_size narrower than a threadgroup row: the narrow layout is the
   // only one that keeps a full threadgroup busy. Tensors below
   // CHUNK_MIN_NUMEL are enqueue-bound and stay on the single-dispatch
