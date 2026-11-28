@@ -46,7 +46,7 @@ import torch
 from torch._dynamo.exc import get_stack_above_dynamo
 from torch._guards import Source
 from torch._utils import normalize_path_separator
-from torch.utils._pytree import is_namedtuple_class
+from torch.utils._pytree import is_namedtuple_class, tree_leaves
 
 from .. import config, graph_break_hints, polyfills, variables
 from .._fuse_batch_p2p_waits import _fuse_batch_p2p_waits
@@ -2303,6 +2303,23 @@ def invoke_and_store_as_constant(
     args = [convert(x) for x in args]
     kwargs = {k: convert(v) for k, v in kwargs.items()}
     res = fn(*args, **kwargs)
+    # A constant tensor, or a pytree container holding one, is installed as a
+    # per-process module global and a precompile package carries no binding for
+    # it, so a packaged frame fails on load with a NameError or an input count
+    # mismatch. Skip packaging for this frame instead of saving an entry that
+    # cannot be loaded. Containers are only inspected while a package is being
+    # built, and only the pytree-registered ones are seen: a tensor inside a
+    # plain object stays out of scope here. note_compute comes first because
+    # bypass_package drops the package, and a frame missing from the compute
+    # set is served as eager.
+    if tx.output.package is not None and any(
+        isinstance(v, torch.Tensor) for v in tree_leaves(res)
+    ):
+        tx.output.package.note_compute()
+        tx.output.bypass_package(
+            f"assume_constant_result function {name!r} returned a tensor, "
+            "which a precompile package cannot carry"
+        )
     if isinstance(res, torch.Tensor):
         # ConstantSource reconstructs with LOAD_GLOBAL. Unlike the non-tensor
         # branch of register_attr_or_module, the tensor branch does not install

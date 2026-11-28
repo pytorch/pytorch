@@ -1807,6 +1807,89 @@ def fn(x):
             self.assertEqual(compiled(x), expected)
         self.assertTrue(any("config cannot pickle" in line for line in logs.output))
 
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=False)
+    def test_assume_constant_result_tensor_bypasses_the_package(self):
+        # A tensor returned by an assume_constant_result function becomes a
+        # per-process global that a package cannot carry. The frame is left out
+        # of the package, so reloading recompiles it instead of installing an
+        # entry that raises NameError or an input count mismatch.
+        @torch._dynamo.assume_constant_result
+        def get_const():
+            return torch.ones(4)
+
+        @torch._dynamo.assume_constant_result
+        def get_consts():
+            return {"t": torch.ones(4), "n": 1}
+
+        def reads_const(x):
+            return x.sin() + get_const()
+
+        def returns_const(x):
+            return x.sin(), get_const()
+
+        def returns_const_dict(x):
+            c = get_consts()
+            return x.sin() + c["t"] * c["n"]
+
+        def mutates_input(x, index, src):
+            x.index_copy_(0, index, src)
+            return x + get_const()
+
+        cases = [
+            (reads_const, lambda: (torch.ones(4),)),
+            (returns_const, lambda: (torch.ones(4),)),
+            (returns_const_dict, lambda: (torch.ones(4),)),
+            (
+                mutates_input,
+                lambda: (torch.zeros(4), torch.tensor([0, 2]), torch.ones(2)),
+            ),
+        ]
+        for fn, make_args in cases:
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                PrecompileContext.clear()
+                args = make_args()
+                expected = fn(*args)
+                compiled = torch.compile(fn)  # noqa: UNSPECIFIED_BACKEND
+                with self.assertLogs("torch._dynamo", level="WARNING") as logs:
+                    self.assertEqual(compiled(*make_args()), expected)
+                self.assertTrue(
+                    any("assume_constant_result" in line for line in logs.output)
+                )
+                (entry,) = PrecompileContext.save_to_dynamo_cache()["dynamo"]
+                self.assertEqual(entry["backend_ids"], [])
+                torch._dynamo.reset()
+                PrecompileContext.clear()
+                # Wrapping is what reloads the cache; the bypassed entry
+                # installs nothing, so the frame recompiles and runs.
+                compiled = torch.compile(fn)  # noqa: UNSPECIFIED_BACKEND
+                with self.assertLogs("torch._dynamo", level="WARNING") as logs:
+                    self.assertEqual(compiled(*make_args()), expected)
+                self.assertTrue(
+                    any("assume_constant_result" in line for line in logs.output)
+                )
+
+    @torch._dynamo.config.patch(caching_precompile=True, strict_precompile=True)
+    def test_assume_constant_result_tensor_bypass_raises_under_strict_precompile(self):
+        @torch._dynamo.assume_constant_result
+        def get_const():
+            return torch.ones(4)
+
+        @torch._dynamo.assume_constant_result
+        def get_consts():
+            return {"t": torch.ones(4)}
+
+        def fn(x):
+            return x.sin() + get_const()
+
+        def fn_dict(x):
+            return x.sin() + get_consts()["t"]
+
+        for case in (fn, fn_dict):
+            with self.subTest(fn=case.__name__):
+                with self.assertRaisesRegex(PackageError, "assume_constant_result"):
+                    torch.compile(case)(torch.ones(4))  # noqa: UNSPECIFIED_BACKEND
+
     def test_import_alias_is_not_bound_to_a_non_module_import(self):
         # sys.modules accepts any object and __import__ hands it back verbatim.
         # IMPORT_NAME rejects it before import_source binds the alias, so the

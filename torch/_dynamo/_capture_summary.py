@@ -193,7 +193,9 @@ def _check_complete(summary: PrecompileSummary) -> None:
         raise PackageError(
             f"Precompilation is incomplete: {len(summary.bypassed)} frame(s) "
             f"were bypassed and will serve nothing: {list(summary.bypassed)}. "
-            f"This usually means their guards could not be serialized. Pass "
+            f"This usually means their guards could not be serialized, or a "
+            f"frame used a construct a package cannot carry (for example an "
+            f"assume_constant_result tensor constant). Pass "
             f"require_complete=False to accept a partial artifact."
         )
     # Backstop: the branches above only add detail, and any reason they

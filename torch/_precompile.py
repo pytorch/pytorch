@@ -2797,8 +2797,10 @@ def _reject_uninstallable_entry(frames: list[dict[str, Any]], entry: Any) -> Non
         raise PrecompileError(
             f"precompile captured no dispatchable graph for {entry.fn_name!r}: the "
             f"entry frame was BYPASSED during capture (its guards could not be "
-            f"serialized, or a backend artifact was missing when the package was "
-            f"saved), so no variant of it can be served. Dynamo logged the reason: "
+            f"serialized, a backend artifact was missing when the package was "
+            f"saved, or it used a construct a package cannot carry such as an "
+            f"assume_constant_result tensor constant), so no variant of it can be "
+            f"served. Dynamo logged the reason: "
             f"look for the package-bypass warning, or the precompile_cache_bypass / "
             f"dynamo_cache_bypass artifacts under tlparse. Fix that rather than "
             f"restructuring the captured callable."
