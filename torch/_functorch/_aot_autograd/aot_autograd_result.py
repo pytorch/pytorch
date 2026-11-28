@@ -34,7 +34,7 @@ from torch._inductor.output_code import (
     CompiledFxGraphConstants,
     OutputCode,
 )
-from torch._inductor.utils import should_use_remote_fx_graph_cache
+from torch._inductor.utils import BoxedBool, should_use_remote_fx_graph_cache
 from torch._logging import getArtifactLogger
 
 from .codegen import aggregate_runtime_wrapper_sources
@@ -486,6 +486,11 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 **fx_config,
                 "is_backward": True,
             }
+            # As in the backward compile, an override_cudagraphs that keeps only
+            # the backward out gives it a box of its own.
+            bwd_override = fx_config.get("cudagraphs_bwd_override")
+            if bwd_override is not None:
+                bw_fx_config["cudagraphs"] = BoxedBool(bwd_override)
             compiled_fw_func = self.compiled_fw.post_compile(
                 compiled_fw_func, fw_fx_config
             )
@@ -702,14 +707,14 @@ def deserialize_bundled_cache_entry(
     from copy import deepcopy
 
     from torch._inductor.cudagraph_utils import BoxedDeviceIndex
-    from torch._inductor.utils import BoxedBool
 
     # In the precompile use case, guards are already serialized
     # by dynamo, so we don't need to add them to the environment
     entry.guards_expr = None
     # TODO: this isn't exactly right, because cudagraphs needs to be a shared config
     # which is set by compile_fx. But in precompile, we never actually call compile_fx
-    # so we don't have a place to track cudagraphs here.
+    # so we don't have a place to track cudagraphs here. torch.compiler.precompile's
+    # drivers patch the artifact's recorded config (CUDAGRAPH_CONFIG) around this call.
     cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
     boxed_forward_device_index = BoxedDeviceIndex(None)
     # We need to make a clean copy of the cache entry
