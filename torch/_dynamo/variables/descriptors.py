@@ -1534,7 +1534,8 @@ class PropertyVariable(VariableTracker):
             result = tx.output.side_effects.track_new_user_defined_object(
                 VariableTracker.build(tx, property), cls, [], tx=tx
             )
-            assert isinstance(result, UserDefinedPropertyVariable)
+            if not isinstance(result, UserDefinedPropertyVariable):
+                raise AssertionError("Expected UserDefinedPropertyVariable")
             result.cls = cls
             return result
         result = PropertyVariable.create(cls=cls)
