@@ -97,6 +97,13 @@ PyObject* roundtrip(PyObject* /*self*/, PyObject* obj) {
   });
 }
 
+PyObject* optional_undefined_tensor(PyObject* /*self*/, PyObject* /*args*/) {
+  return call([] {
+    return torch::stable::to_pyobject(
+        std::optional<torch::stable::Tensor>(std::in_place));
+  });
+}
+
 PyMethodDef methods[] = {
     {"layout_roundtrip", layout_roundtrip, METH_O, nullptr},
     {"tensor_layout", tensor_layout, METH_O, nullptr},
@@ -114,6 +121,10 @@ PyMethodDef methods[] = {
      roundtrip<std::optional<int64_t>>,
      METH_O,
      nullptr},
+    {"optional_double_roundtrip",
+     roundtrip<std::optional<double>>,
+     METH_O,
+     nullptr},
     {"optional_string_roundtrip",
      roundtrip<std::optional<std::string>>,
      METH_O,
@@ -126,6 +137,7 @@ PyMethodDef methods[] = {
      roundtrip<std::optional<torch::stable::Device>>,
      METH_O,
      nullptr},
+    {"optional_undefined_tensor", optional_undefined_tensor, METH_NOARGS, nullptr},
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef moduledef = {
