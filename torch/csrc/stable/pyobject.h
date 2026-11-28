@@ -724,7 +724,8 @@ struct PyObjectConverter<std::vector<T>> {
   }
 };
 
-// C++ -> Python only: a view cannot own what it reads from Python.
+// C++ -> Python only: HeaderOnlyArrayRef is a view and cannot own what it reads
+// from Python.
 template <typename T>
 struct PyObjectConverter<torch::headeronly::HeaderOnlyArrayRef<T>> {
   static void* to(torch::headeronly::HeaderOnlyArrayRef<T> values) {
