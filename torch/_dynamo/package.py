@@ -605,12 +605,12 @@ class SourceInfo:
         )
 
     def check_unchanged(self) -> None:
-        for code in self.inlined_sources:
-            m = importlib.import_module(code.module)
-            checksum = _hash_sourcelines(m, code.firstlineno, code.lastlineno)
-            if checksum != code.checksum:
+        for source in self.inlined_sources:
+            m = importlib.import_module(source.module)
+            checksum = _hash_sourcelines(m, source.firstlineno, source.lastlineno)
+            if checksum != source.checksum:
                 raise RuntimeError(
-                    f"Source code changes detected for {code.module} (line {code.firstlineno} - line {code.lastlineno})"
+                    f"Source code changes detected for {source.module} (line {source.firstlineno} - line {source.lastlineno})"
                 )
 
 
@@ -803,7 +803,6 @@ def _get_code_source(
 
     def _find_code_source(obj: Any) -> str | None:
         nonlocal toplevel
-        nonlocal seen
         if obj in seen:
             return None
 
@@ -1321,7 +1320,8 @@ class CompilePackage:
         code_source: str | None = None,
         install_to_global: bool = False,
     ) -> None:
-        if python_code not in self._codes:
+        code = self._codes.get(python_code)
+        if code is None:
             code = _DynamoCodeCacheEntry(
                 python_code=SerializedCode.from_code_object(python_code),
                 python_module=python_module,
@@ -1334,7 +1334,6 @@ class CompilePackage:
             )
             self._codes[python_code] = code
         else:
-            code = self._codes[python_code]
             if code.python_module != python_module:
                 raise AssertionError(
                     f"python_module mismatch: {code.python_module} != {python_module}"
@@ -1849,9 +1848,7 @@ class DynamoStore(abc.ABC):
                 )
             backend_content[backend_id] = serialized_backend
 
-        entry = PrecompileCacheEntry(cache_entry, backend_content)
-
-        self.write(entry, key)
+        self.write(PrecompileCacheEntry(cache_entry, backend_content), key)
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
