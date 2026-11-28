@@ -40,7 +40,6 @@
 //     the row's key.
 
 use std::ffi::CStr;
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -49,6 +48,7 @@ use super::super::ffi::{tr_attr_home, tr_frame_builtins, tr_type_lookup};
 use super::super::reads;
 use super::{Before, Class, Enters, Family, Group, Read, Res, Row, Says, Scalars, Site, Taken, What, Write};
 use crate::cfg::opcodes::{self, IMPORT_FROM, IMPORT_NAME};
+use crate::exec::locks::Once;
 
 pub const FAMILY: Family = Family { name: "imports", rule, table };
 
@@ -94,11 +94,11 @@ struct Names {
 }
 
 unsafe fn names() -> &'static Names {
-    static NAMES: OnceLock<Names> = OnceLock::new();
+    static NAMES: Once<Names> = Once::plain();
     NAMES.get_or_init(|| {
         let at = |s: &CStr| ffi::PyUnicode_InternFromString(s.as_ptr()) as usize;
-        let importlib = reads::dict_get(ffi::PyImport_GetModuleDict(), at(c"_frozen_importlib") as *mut PyObject);
-        let spec_class = if exact(importlib, &raw mut ffi::PyModule_Type) { reads::dict_get(ffi::PyModule_GetDict(importlib), at(c"ModuleSpec") as *mut PyObject) } else { std::ptr::null_mut() };
+        let importlib = item_named(ffi::PyImport_GetModuleDict(), c"_frozen_importlib");
+        let spec_class = if exact(importlib, &raw mut ffi::PyModule_Type) { item_named(ffi::PyModule_GetDict(importlib), c"ModuleSpec") } else { std::ptr::null_mut() };
         ffi::Py_XINCREF(spec_class);
         Names { import: at(c"__import__"), spec: at(c"__spec__"), initializing: at(c"_initializing"), path: at(c"__path__"), getattr: at(c"__getattr__"), name: at(c"__name__"), spec_class: spec_class as usize }
     })
@@ -106,6 +106,21 @@ unsafe fn names() -> &'static Names {
 
 unsafe fn exact(o: *mut PyObject, tp: *mut ffi::PyTypeObject) -> bool {
     !o.is_null() && ffi::Py_TYPE(o) == tp
+}
+
+// What the exact dict `d` has under the str `name` (borrowed), or NULL: by
+// a walk that compares in C. (A hashed look-up asks every key that has the
+// name's hash whether it is equal, and a key of a class of the program's
+// answers in Python: this is asked where a table that runs no Python code
+// is made.)
+unsafe fn item_named(d: *mut PyObject, name: &CStr) -> *mut PyObject {
+    let (mut at, mut key, mut item) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+    while exact(d, &raw mut ffi::PyDict_Type) && ffi::PyDict_Next(d, &mut at, &mut key, &mut item) != 0 {
+        if exact(key, &raw mut ffi::PyUnicode_Type) && ffi::PyUnicode_CompareWithASCIIString(key, name.as_ptr()) == 0 {
+            return item;
+        }
+    }
+    std::ptr::null_mut()
 }
 
 // Whether `f` is the builtin function __import__ of the builtins module: by

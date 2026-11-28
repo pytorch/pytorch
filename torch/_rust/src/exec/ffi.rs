@@ -79,6 +79,9 @@ unsafe extern "C" {
     pub fn tr_type_heap(tp: *mut pyo3::ffi::PyTypeObject) -> c_int;
     pub fn tr_super_next(cls: *mut PyObject, obj: *mut PyObject) -> *mut PyObject;
     pub fn tr_dict_version(d: *mut PyObject) -> u64;
+    // CPython's dict watchers (cpython/dictobject.h): first_seen.rs.
+    pub fn PyDict_AddWatcher(callback: unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject, *mut PyObject) -> c_int) -> c_int;
+    pub fn PyDict_Watch(watcher: c_int, dict: *mut PyObject) -> c_int;
     pub fn tr_instance_dict(obj: *mut PyObject) -> *mut PyObject;
     pub fn tr_view_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_proxy_dict(o: *mut PyObject) -> *mut PyObject;
@@ -94,6 +97,8 @@ unsafe extern "C" {
     // CPython
     pub fn _PySet_NextEntry(set: *mut PyObject, pos: *mut pyo3::ffi::Py_ssize_t, key: *mut *mut PyObject, hash: *mut pyo3::ffi::Py_hash_t) -> c_int;
     pub fn _PyInterpreterState_GetEvalFrameFunc(interp: *mut pyo3::ffi::PyInterpreterState) -> EvalFrameFn;
+    // The thread state of the thread if it holds the GIL, else NULL (locks.rs).
+    pub fn _PyThreadState_UncheckedGet() -> *mut PyThreadState;
     pub fn _PyInterpreterState_SetEvalFrameFunc(interp: *mut pyo3::ffi::PyInterpreterState, f: EvalFrameFn);
     pub fn PyUnstable_Eval_RequestCodeExtraIndex(free: unsafe extern "C" fn(*mut c_void)) -> isize;
     pub fn PyUnstable_Code_GetExtra(code: *mut PyObject, index: isize, extra: *mut *mut c_void) -> c_int;
@@ -135,7 +140,7 @@ unsafe impl<T> Sync for GilCell<T> {}
 unsafe impl<T> Send for GilCell<T> {}
 
 impl<T> GilCell<T> {
-    pub fn new(t: T) -> Self {
+    pub const fn new(t: T) -> Self {
         GilCell(std::cell::UnsafeCell::new(t))
     }
 

@@ -38,7 +38,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::LazyLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -47,12 +46,13 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::cfg::ir::Op;
 use crate::cfg::opcodes;
+use super::locks::Once;
 
-static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("TORCH_RUST_GATE_HIST").is_some_and(|v| !v.is_empty() && v != "0"));
+static ON: Once<bool> = Once::plain();
 
 #[inline]
 pub fn on() -> bool {
-    *ON
+    *ON.get_or_init(|| std::env::var_os("TORCH_RUST_GATE_HIST").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 // BINARY_OP's operators, by oparg.
@@ -237,7 +237,7 @@ pub fn kind(op: &Op) -> &'static str {
 pub fn begin() {
     if on() {
         TABLE.with_borrow_mut(|t| t.fresh = true);
-        static AT_EXIT: std::sync::Once = std::sync::Once::new();
+        static AT_EXIT: super::locks::First = super::locks::First::new();
         AT_EXIT.call_once(|| unsafe {
             ffi::Py_AtExit(Some(dump));
         });

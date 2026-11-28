@@ -319,8 +319,8 @@ pub unsafe fn plain(o: *mut PyObject) -> *mut PyObject {
 }
 
 fn null_sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    static NULL: pyo3::sync::PyOnceLock<Py<PyAny>> = pyo3::sync::PyOnceLock::new();
-    NULL.get_or_try_init(py, || Ok::<_, PyErr>(py.import("torch._rust_inductor")?.getattr("NULL")?.unbind())).map(|n| n.bind(py).clone())
+    static NULL: super::locks::Once<Py<PyAny>> = super::locks::Once::lazy();
+    NULL.get_or_try_init(|| Ok::<_, PyErr>(py.import("torch._rust_inductor")?.getattr("NULL")?.unbind())).map(|n| n.bind(py).clone())
 }
 
 /// Runs the body of the block being traced (see torch._rust_inductor), once.
@@ -453,7 +453,7 @@ impl Variant {
         // Under a mode, a transform or a tracer of the program the code runs
         // as written: its calls are to be seen one by one. (The thread's
         // state is asked once: a neutral thread says its word.)
-        let word = match super::ambient::state() {
+        let word = match super::ambient::region_state() {
             Ok(word) => word,
             Err(why) => {
                 debug(&format!("not entered: {why}"));
@@ -494,7 +494,7 @@ impl Variant {
     // place have left behind.
     pub unsafe fn parted(&self) -> Option<String> {
         use super::reads::PARTED;
-        match super::ambient::state() {
+        match super::ambient::region_state() {
             Err(why) => return Some(format!("the thread is not neutral {PARTED}: {why}")),
             Ok(word) if word != self.word => return Some(format!("the state of the thread is another than its trace began under {PARTED}")),
             Ok(_) => {}
@@ -903,7 +903,7 @@ unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unrea
     STOOD.set(false);
     REFUSAL.set(None);
     super::reads::begin();
-    super::backward::ready();
+    super::backward::init();
     super::writes::begin();
     super::hist::begin();
     let r = py.import("torch._rust_inductor").and_then(|m| m.call_method1("trace_region", (name, &args, unread.to_vec(), span, types, asked)));
@@ -983,7 +983,7 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
     // change is not what a run under the first word does. (The tracer
     // refuses each of these itself, with its reason; this is the same
     // answer where it did not.)
-    let Some(word) = word.filter(|w| super::ambient::state() == Ok(*w)) else {
+    let Some(word) = word.filter(|w| super::ambient::region_state() == Ok(*w)) else {
         return Ok(None);
     };
     #[allow(clippy::type_complexity)]
@@ -1164,7 +1164,7 @@ unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject]) -> Re
     }
     // The last look at the thread (see Variant::enter): nothing is released
     // and nothing of the program's runs between it and the call below.
-    if super::ambient::state() != Ok(word) {
+    if super::ambient::region_state() != Ok(word) {
         ffi::Py_DECREF(list);
         spec.reads.get().missed("thread state");
         if std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some() {

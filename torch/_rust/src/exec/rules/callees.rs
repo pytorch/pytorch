@@ -39,7 +39,6 @@
 
 use std::collections::HashSet;
 use std::ffi::CStr;
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -47,6 +46,7 @@ use pyo3::prelude::*;
 
 use super::super::ffi::{tr_partial_func, tr_type_lookup, PyMethod_Type};
 use super::Taken;
+use crate::exec::locks::Table;
 
 // The kinds, in the order of() tries them: what the dump calls the kind,
 // what a call of it is left to (or that it stops), and why.
@@ -74,7 +74,27 @@ struct Made {
     bound_wrapper: usize,
 }
 
-static MADE: OnceLock<Made> = OnceLock::new();
+// The C callables of torch's namespaces and the type of partials. An error
+// of the snippet is the caller's.
+static MADE: Table<Made> = Table::new(|py| unsafe {
+    let g = pyo3::types::PyDict::new(py);
+    py.run(NAMESPACES, Some(&g), None)?;
+    let found = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"found".as_ptr()));
+    let bound_wrapper = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"bound_wrapper".as_ptr()));
+    let mut torch = HashSet::new();
+    if !found.is_null() && ffi::Py_TYPE(found) == &raw mut ffi::PyList_Type {
+        for i in 0..ffi::PyList_GET_SIZE(found) {
+            torch.insert(key(ffi::PyList_GET_ITEM(found, i)));
+        }
+        // The set refers to its objects by address: kept for good.
+        std::mem::forget(g.unbind());
+    }
+    ffi::PyErr_Clear();
+    // (The type of partials is looked up on first use: here.)
+    tr_partial_func(ffi::Py_None());
+    // (A type of the interpreter's: it lives as long as the process.)
+    Ok(Made { torch, call: ffi::PyUnicode_InternFromString(c"__call__".as_ptr()) as usize, bound_wrapper: bound_wrapper as usize })
+});
 
 // The C callables that torch's own namespaces hold, by the sweep's list of
 // namespaces: `found` is a list of them. A C function that a class of torch
@@ -128,36 +148,14 @@ unsafe fn key(f: *mut PyObject) -> usize {
 // Finds the C callables of torch's namespaces and the type of partials.
 // Runs Python code: called where a function goes onto the executor, not
 // from inside it (rules::ready).
-pub fn ready() {
-    if MADE.get().is_some() {
-        return;
-    }
-    let made = Python::attach(|py| unsafe {
-        let g = pyo3::types::PyDict::new(py);
-        let ran = py.run(NAMESPACES, Some(&g), None);
-        let found = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"found".as_ptr()));
-        let bound_wrapper = super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"bound_wrapper".as_ptr()));
-        let mut torch = HashSet::new();
-        if ran.is_ok() && !found.is_null() && ffi::Py_TYPE(found) == &raw mut ffi::PyList_Type {
-            for i in 0..ffi::PyList_GET_SIZE(found) {
-                torch.insert(key(ffi::PyList_GET_ITEM(found, i)));
-            }
-            // The set refers to its objects by address: kept for good.
-            std::mem::forget(g.unbind());
-        }
-        ffi::PyErr_Clear();
-        // (The type of partials is looked up on first use: here.)
-        tr_partial_func(ffi::Py_None());
-        // (A type of the interpreter's: it lives as long as the process.)
-        Made { torch, call: ffi::PyUnicode_InternFromString(c"__call__".as_ptr()) as usize, bound_wrapper: bound_wrapper as usize }
-    });
-    let _ = MADE.set(made);
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    MADE.ready(py)
 }
 
 // The kind of the callee `f` (not NULL), as an index into KINDS.
 unsafe fn kind(f: *mut PyObject) -> usize {
     let tp = ffi::Py_TYPE(f);
-    let made = MADE.get();
+    let made = MADE.made();
     let c_function = tp == &raw mut ffi::PyCFunction_Type;
     let descriptor = tp == &raw mut ffi::PyMethodDescr_Type || tp == &raw mut ffi::PyClassMethodDescr_Type;
     let wrapper = tp == &raw mut ffi::PyWrapperDescr_Type || made.is_some_and(|m| m.bound_wrapper == tp as usize);

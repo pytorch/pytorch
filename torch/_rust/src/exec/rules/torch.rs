@@ -124,8 +124,9 @@
 //     `Tensor.add`), anything else by its address;
 //   - under a trace rule() and the rows' `before` run no Python code: they
 //     read the table, the constants of torch and the switches made by
-//     ready(), never make them (members() is called by ready(), by the dump
-//     and by the doors for tests only);
+//     ready(), never make them (members(), which makes the table if a
+//     door came without ready(), is called by the dump and by the doors for
+//     tests only);
 //   - with no table (ready() did not run, or failed, or a name of the table
 //     resolves to nothing in this torch) every callee is a stop.
 // What it may not assume
@@ -134,7 +135,6 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -143,6 +143,7 @@ use pyo3::prelude::*;
 use super::super::ffi::{tr_bound_function, tr_partial_func};
 use super::super::{reads, scalars};
 use super::{Before, Enters, Family, Group, Read, Res, Row, Scalars, Site, Taken, What, Write, Written};
+use crate::exec::locks::Table;
 
 mod forms;
 mod lines;
@@ -226,7 +227,7 @@ struct Members {
     failed: bool,
 }
 
-static MEMBERS: OnceLock<Members> = OnceLock::new();
+static MEMBERS: Table<Members> = Table::new(make_members);
 
 // What identifies the C function behind a callable: for a builtin and a
 // method descriptor the definition both are made from, else the object.
@@ -241,9 +242,15 @@ unsafe fn key(f: *mut PyObject) -> usize {
     }
 }
 
-// The table, made on first use: runs Python code (RESOLVE).
 fn members() -> &'static Members {
-    MEMBERS.get_or_init(|| {
+    MEMBERS.get_or_make()
+}
+
+// Makes the table: runs Python code (RESOLVE), whose error is the caller's.
+// A table that is not of this torch (a name resolves to nothing) is made,
+// and says `failed`.
+fn make_members(py: Python<'_>) -> PyResult<Members> {
+    {
         let lines: Vec<Vec<&'static str>> = include_str!("torch_members.tsv").lines().filter(|l| !l.starts_with('#') && !l.is_empty()).skip(1).map(|l| l.split('\t').collect()).collect();
         // A form's line comes behind its member's: a row, or a stop (what a
         // member's line leaves to another family is no row of a form).
@@ -306,11 +313,12 @@ fn members() -> &'static Members {
             }
         }
         let mut by_key = HashMap::new();
-        let failed = Python::attach(|py| unsafe {
-            let g = pyo3::types::PyDict::new(py);
-            let ran = g.set_item("names", all.iter().map(|member| member.name).collect::<Vec<_>>()).and_then(|_| py.run(RESOLVE, Some(&g), None));
+        let g = pyo3::types::PyDict::new(py);
+        g.set_item("names", all.iter().map(|member| member.name).collect::<Vec<_>>())?;
+        py.run(RESOLVE, Some(&g), None)?;
+        let failed = (|| unsafe {
             let found = reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(c"found".as_ptr()));
-            if ran.is_err() || found.is_null() || ffi::PyList_GET_SIZE(found) != all.len() as ffi::Py_ssize_t {
+            if found.is_null() || ffi::PyList_GET_SIZE(found) != all.len() as ffi::Py_ssize_t {
                 return true;
             }
             // A name that resolves to nothing here: the table is not of
@@ -330,26 +338,27 @@ fn members() -> &'static Members {
                 return true;
             }
             // The table refers to its objects by address: kept for good.
-            std::mem::forget(g.unbind());
+            std::mem::forget(g.clone().unbind());
             false
-        });
-        Members { all, by_key, failed }
-    })
+        })();
+        Ok(Members { all, by_key, failed })
+    }
 }
 
 // Makes the table. Runs Python code: called where a function goes onto the
 // executor, not from inside it.
-pub fn ready() {
-    members();
-    super::super::torch_constant_types();
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    MEMBERS.ready(py)?;
+    super::super::TORCH_CONSTANT_TYPES.ready(py)?;
     domain_switches();
+    Ok(())
 }
 
 // The member `f` calls: itself, the method a bound builtin is of, or what a
 // functools.partial calls.
 unsafe fn member(f: *mut PyObject) -> Option<&'static Member> {
-    // (Read, never made here: members() makes it, from ready().)
-    let made = MEMBERS.get()?;
+    // (Read, never made here: ready() makes it.)
+    let made = MEMBERS.made()?;
     let partial = tr_partial_func(f);
     let called = tr_bound_function(if partial.is_null() { f } else { partial });
     made.by_key.get(&key(called)).map(|i| &made.all[*i])
@@ -362,7 +371,7 @@ pub unsafe fn name(f: *mut PyObject) -> Option<&'static str> {
 
 fn rule(what: &What) -> Taken {
     let What::Callee(f) = *what else { return Taken::No };
-    match MEMBERS.get() {
+    match MEMBERS.made() {
         None => Taken::Stop("the table of torch's members is not made"),
         Some(made) if made.failed => Taken::Stop("the table of torch's members could not be made"),
         Some(_) => unsafe { member(f) }.map_or(Taken::No, |m| m.taken),

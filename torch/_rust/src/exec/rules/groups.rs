@@ -48,13 +48,13 @@
 // loads, as more members of this enum.
 
 use std::ffi::CStr;
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
 use super::super::ffi::{tr_type_heap, tr_type_lookup};
+use crate::exec::locks::Table;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Group {
@@ -127,7 +127,22 @@ struct Made {
     len: usize,
 }
 
-static MADE: OnceLock<Made> = OnceLock::new();
+// The classes and names below. (Classes of modules that stay loaded: they
+// live as long as the process, as the interned names do.) An error of the
+// snippet is the caller's; a name it did not bind is 0 (see made()).
+static MADE: Table<Made> = Table::new(|py| unsafe {
+    let g = pyo3::types::PyDict::new(py);
+    py.run(CLASSES, Some(&g), None)?;
+    let class = |name: &CStr| super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(name.as_ptr())) as usize;
+    let made = Made {
+        ordered_dict: class(c"ordered"),
+        stand_in: class(c"stand_in"),
+        truth: ffi::PyUnicode_InternFromString(c"__bool__".as_ptr()) as usize,
+        len: ffi::PyUnicode_InternFromString(c"__len__".as_ptr()) as usize,
+    };
+    ffi::PyErr_Clear();
+    Ok(made)
+});
 
 // The two classes, by a snippet of Python that names them: `ordered` and
 // `stand_in` in its namespace.
@@ -139,33 +154,15 @@ from torch._rust_inductor import _Scalar as stand_in
 
 // What ready() made, if it found all of it.
 fn made() -> Option<&'static Made> {
-    MADE.get().filter(|m| m.ordered_dict != 0 && m.stand_in != 0 && m.truth != 0 && m.len != 0)
+    MADE.made().filter(|m| m.ordered_dict != 0 && m.stand_in != 0 && m.truth != 0 && m.len != 0)
 }
 
 // Finds the classes and names above. Runs Python code (the snippet): called
 // where a function goes onto the executor, never under an instruction
 // (rules::ready). Before it ran, and if it did not find every one of them,
 // no class is in a group that needs any of them (made()).
-pub fn ready() {
-    if MADE.get().is_some() {
-        return;
-    }
-    let made = Python::attach(|py| unsafe {
-        let g = pyo3::types::PyDict::new(py);
-        let ran = py.run(CLASSES, Some(&g), None);
-        let class = |name: &CStr| if ran.is_ok() { super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(name.as_ptr())) as usize } else { 0 };
-        // (Classes of modules that stay loaded: they live as long as the
-        // process, as the interned names do.)
-        let made = Made {
-            ordered_dict: class(c"ordered"),
-            stand_in: class(c"stand_in"),
-            truth: ffi::PyUnicode_InternFromString(c"__bool__".as_ptr()) as usize,
-            len: ffi::PyUnicode_InternFromString(c"__len__".as_ptr()) as usize,
-        };
-        ffi::PyErr_Clear();
-        made
-    });
-    let _ = MADE.set(made);
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    MADE.ready(py)
 }
 
 // What the class at `tp` has under `__bool__` and under `__len__`, as

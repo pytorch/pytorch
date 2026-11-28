@@ -29,11 +29,11 @@
 
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use pyo3::prelude::*;
 
 use super::Compiled;
+use super::locks::Mutex;
 
 const MAX_ROWS: usize = 4096;
 
@@ -49,10 +49,11 @@ pub fn mark() -> *mut c_void {
 }
 
 fn row(name: String, line: i32, why: String) {
-    let mut rows = ROWS.lock().unwrap();
-    if rows.len() < MAX_ROWS && !rows.iter().any(|r| r.0 == name && r.1 == line && r.2 == why) {
-        rows.push((name, line, why));
-    }
+    ROWS.locked(|rows| {
+        if rows.len() < MAX_ROWS && !rows.iter().any(|r| r.0 == name && r.1 == line && r.2 == why) {
+            rows.push((name, line, why));
+        }
+    });
 }
 
 // Whether an error that came while a plan was made says something of the
@@ -83,6 +84,12 @@ pub fn compiled(py: Python<'_>, c: &Compiled, e: PyErr) -> Option<PyErr> {
     None
 }
 
+// The tables the executor needs could not be made, for `e` (see
+// super::ready): the calls that come meanwhile run on CPython.
+pub fn tables(e: &PyErr) {
+    row("*".into(), 0, format!("the executor's tables could not be made, and the call ran on CPython: {e}"));
+}
+
 // How many frames arrived while a tool was set.
 static TOOL_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
@@ -97,7 +104,7 @@ pub fn tool() {
 /// or sys.monitoring.
 #[pyfunction]
 pub fn _cfg_left() -> Vec<(String, i32, String)> {
-    let mut rows = ROWS.lock().unwrap().clone();
+    let mut rows = ROWS.locked(|rows| rows.clone());
     let n = TOOL_FRAMES.load(Ordering::Relaxed);
     if n > 0 {
         rows.push(("*".into(), 0, format!("{n} frames arrived while a tool was set through sys.settrace, sys.setprofile or sys.monitoring: CPython ran them, so that the tool was told of them")));
@@ -118,9 +125,10 @@ static FAIL_ON: AtomicBool = AtomicBool::new(false);
 #[pyfunction]
 #[pyo3(signature = (qualname, first=false, interrupt=false))]
 pub fn _cfg_fail_plans(qualname: Option<String>, first: bool, interrupt: bool) {
-    let mut fail = FAIL.lock().unwrap();
-    FAIL_ON.store(qualname.is_some(), Ordering::Relaxed);
-    *fail = qualname.map(|q| (q, first, interrupt));
+    FAIL.locked(|fail| {
+        FAIL_ON.store(qualname.is_some(), Ordering::Relaxed);
+        *fail = qualname.map(|q| (q, first, interrupt));
+    });
 }
 
 // Err if a test asked for the plans of the code that `qualname` names to
@@ -130,9 +138,11 @@ pub fn asked_to_fail(first: bool, qualname: impl FnOnce() -> PyResult<String>) -
         return Ok(());
     }
     let name = qualname()?;
-    match &*FAIL.lock().unwrap() {
-        Some((q, f, true)) if *q == name && *f == first => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("a test asked for it")),
-        Some((q, f, false)) if *q == name && *f == first => Err(pyo3::exceptions::PyRuntimeError::new_err("CFG verification failed: a test asked for it")),
-        _ => Ok(()),
+    // Whether it is asked for, and with an interrupt.
+    let asked = FAIL.locked(|fail| fail.as_ref().filter(|(q, f, _)| *q == name && *f == first).map(|(_, _, interrupt)| *interrupt));
+    match asked {
+        Some(true) => Err(pyo3::exceptions::PyKeyboardInterrupt::new_err("a test asked for it")),
+        Some(false) => Err(pyo3::exceptions::PyRuntimeError::new_err("CFG verification failed: a test asked for it")),
+        None => Ok(()),
     }
 }

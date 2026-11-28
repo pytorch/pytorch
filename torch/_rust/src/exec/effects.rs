@@ -293,6 +293,13 @@ impl Recorder {
         // With the GIL held (pending only collects without it).
         let table = unsafe { &mut *(*self.table).get() };
         let visits = table.0.entry(self.site).or_default();
+        // A look at the classes of plain tensors (first_seen.rs) for every
+        // visit that is recorded: a class that carries the program's code
+        // while this one ran is found so now, and for good, also if the name
+        // is put back before the next guard or region asks. What is
+        // recorded of such a visit licenses nothing: no operator of a
+        // tensor is taken for torch's own from then on.
+        let _ = super::plain_tensors_changed();
         if let Some((_, n)) = visits.seqs.iter_mut().find(|(s, _)| *s == self.pending) {
             *n += 1;
         } else if visits.seqs.len() < MAX_SEQS {
@@ -399,27 +406,33 @@ pub unsafe fn frame_entered(frame: *mut Frame, resumed: bool) {
 // several codes had), for judging whether a call is pure when its callee
 // isn't known (entered indirectly, resumed, or a closure that's gone). The
 // codes are kept alive.
-static CODES: std::sync::Mutex<Option<HashMap<Arc<str>, usize>>> = std::sync::Mutex::new(None);
+static CODES: super::locks::Mutex<Option<HashMap<Arc<str>, usize>>> = super::locks::Mutex::new(None);
 
 unsafe fn note_code(func: &Arc<str>, code: *mut PyObject) {
-    let mut guard = CODES.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    match map.get(func) {
-        Some(&c) if c == code as usize || c == 0 => {}
-        Some(_) => {
-            map.insert(func.clone(), 0);
+    let code = code as usize;
+    // Whether the table took the code: it is then kept alive.
+    let took = CODES.locked(|codes| {
+        let map = codes.get_or_insert_with(HashMap::new);
+        match map.get(func) {
+            Some(&c) if c == code || c == 0 => false,
+            Some(_) => {
+                map.insert(func.clone(), 0);
+                false
+            }
+            None => {
+                map.insert(func.clone(), code);
+                true
+            }
         }
-        None => {
-            ffi::Py_INCREF(code);
-            map.insert(func.clone(), code as usize);
-        }
+    });
+    if took {
+        ffi::Py_INCREF(code as *mut PyObject);
     }
 }
 
 // The code of frames entered as `func`, if only one was.
 pub fn code_named<'py>(py: Python<'py>, func: &str) -> Option<Bound<'py, PyAny>> {
-    let guard = CODES.lock().unwrap();
-    let &c = guard.as_ref()?.get(func)?;
+    let c = CODES.locked(|codes| codes.as_ref().and_then(|map| map.get(func).copied()))?;
     (c != 0).then(|| unsafe { Bound::from_borrowed_ptr(py, c as *mut PyObject) })
 }
 

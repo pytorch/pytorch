@@ -7,7 +7,6 @@
 // contradict each other.
 
 use std::ptr::addr_of_mut;
-use std::sync::Mutex;
 
 use pyo3::ffi::{self, PyObject, PyTypeObject};
 use pyo3::prelude::*;
@@ -16,6 +15,7 @@ use super::super::ffi::{tr_type_heap, tr_type_version};
 use super::slots::{self, Shape};
 use super::{plain, Callee, Entry, List, Release, Tmpl, DRAWS, EFFECT, FLAG_NAMES, FRESH, OPAQUE, PURE, STATE, UNARY_OPS};
 use crate::cfg::ir::{BINARY_OPS, COMPARE_OPS};
+use crate::exec::locks::Mutex;
 
 // The exact types of a callee that is called as C code: a builtin function or
 // method, a method descriptor, a slot wrapper, and a static type whose

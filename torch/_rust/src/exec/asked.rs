@@ -31,13 +31,13 @@
 // that empty a registry or a cache (ABCMeta._abc_registry_clear,
 // _abc_caches_clear) move no counter.
 
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
 use super::ffi::*;
+use super::locks::Table;
 
 struct Known {
     isinstance: usize,
@@ -56,31 +56,37 @@ struct Known {
     getattribute: [usize; 3],
 }
 
-fn known() -> &'static Known {
-    static K: OnceLock<Known> = OnceLock::new();
-    K.get_or_init(|| {
-        let py = unsafe { Python::assume_attached() };
-        // The objects live as long as the interpreter: their addresses stay.
-        let at = |code: &std::ffi::CStr| py.eval(code, None, None).map_or(0, |o| o.as_ptr() as usize);
-        Known {
-            isinstance: at(c"isinstance"),
-            issubclass: at(c"issubclass"),
-            type_: at(c"type"),
-            type_instancecheck: at(c"type.__dict__['__instancecheck__']"),
-            type_subclasscheck: at(c"type.__dict__['__subclasscheck__']"),
-            abc_instancecheck: at(c"__import__('_abc')._abc_instancecheck"),
-            abc_subclasscheck: at(c"__import__('_abc')._abc_subclasscheck"),
-            abc_meta: at(c"__import__('abc').ABCMeta"),
-            get_cache_token: at(c"__import__('_abc').get_cache_token"),
-            union: at(c"__import__('types').UnionType"),
-            class_of_object: at(c"object.__dict__['__class__']"),
-            getattribute: [
-                at(c"object.__dict__['__getattribute__']"),
-                at(c"type.__dict__['__getattribute__']"),
-                at(c"__import__('types').ModuleType.__dict__['__getattribute__']"),
-            ],
-        }
+static K: Table<Known> = Table::new(|py| {
+    // The objects live as long as the interpreter: their addresses stay.
+    let at = |code: &std::ffi::CStr| super::reads::among_builtins(py, code).map(|o| o.as_ptr() as usize);
+    Ok(Known {
+        isinstance: at(c"isinstance")?,
+        issubclass: at(c"issubclass")?,
+        type_: at(c"type")?,
+        type_instancecheck: at(c"type.__dict__['__instancecheck__']")?,
+        type_subclasscheck: at(c"type.__dict__['__subclasscheck__']")?,
+        abc_instancecheck: at(c"__import__('_abc')._abc_instancecheck")?,
+        abc_subclasscheck: at(c"__import__('_abc')._abc_subclasscheck")?,
+        abc_meta: at(c"__import__('abc').ABCMeta")?,
+        get_cache_token: at(c"__import__('_abc').get_cache_token")?,
+        union: at(c"__import__('types').UnionType")?,
+        class_of_object: at(c"object.__dict__['__class__']")?,
+        getattribute: [
+            at(c"object.__dict__['__getattribute__']")?,
+            at(c"type.__dict__['__getattribute__']")?,
+            at(c"__import__('types').ModuleType.__dict__['__getattribute__']")?,
+        ],
     })
+});
+
+fn known() -> &'static Known {
+    K.get_or_make()
+}
+
+// Finds the builtins the questions are told by: where a function goes onto
+// the executor.
+pub(super) fn ready(py: Python<'_>) -> PyResult<()> {
+    K.ready(py)
 }
 
 // What `__getattribute__` resolves to on a class that leaves it to object

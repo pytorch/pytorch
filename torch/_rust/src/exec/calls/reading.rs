@@ -39,13 +39,13 @@ pub fn begin() -> Result<Word, String> {
     let word = ambient::state().map_err(|what| format!("the state around the run is not neutral: {what}"))?;
     let began = outside_executor(|| {
         // (run.rs asks of every call whether it starts the autograd engine.)
-        backward::ready();
+        backward::init();
         let began = reads::begin_for_recorder();
         if began {
             writes::begin();
             // (Made where a function goes onto the executor; asked for here
             // so that rules::license never makes it under an instruction.)
-            rules::ready();
+            rules::init();
         }
         began
     });

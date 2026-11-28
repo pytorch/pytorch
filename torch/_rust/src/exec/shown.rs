@@ -43,13 +43,13 @@
 //! of shown kinds (taking the items of an item is not judged here).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::prelude::*;
 
 use super::types::Kind;
 use super::{cell_stores, free_index, opcodes, Free, Op, Own, Prepared, ValueId};
+use super::locks::Table;
 
 // What is asked of an operand: to be read, or to have its items taken.
 #[derive(Clone, Copy, PartialEq)]
@@ -173,38 +173,34 @@ torch_ = named(computes)
 operators = named(lambda name: True) + [torch.Tensor, *torch._tensor_classes]
 ";
 
-static T: OnceLock<Tables> = OnceLock::new();
+// The tables, by the code above. An error of the code, a name it did not
+// bind and an entry of another form are the caller's: a table that came out
+// short is none.
+static T: Table<Tables> = Table::new(|py| {
+    let g = pyo3::types::PyDict::new(py);
+    g.set_item("unchecked", super::reads::UNCHECKED_OF_A_TENSOR.to_vec())?;
+    py.run(TABLES, Some(&g), None)?;
+    let named = |name: &str| g.get_item(name)?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_string()));
+    let set = |name: &str| -> PyResult<HashSet<usize>> { named(name)?.try_iter()?.map(|x| x.map(|x| x.as_ptr() as usize)).collect() };
+    let mut classes = HashMap::new();
+    for item in named("classes")?.call_method0("items")?.try_iter()? {
+        let item = item?;
+        classes.insert(item.get_item(0)?.as_ptr() as usize, item.get_item(1)?.extract::<u8>()?);
+    }
+    let tables = Tables { classes, c_members: set("c_members")?, takers: set("takers")?, callers: set("callers")?, makers: set("lazy")?, any: set("any_")?, torch: set("torch_")?, readers: set("readers")?, ids: set("ids")?, hashes: set("hashes")?, subscripts: set("subscripts")?, operators: set("operators")? };
+    // The tables refer to their objects by address: kept for good.
+    std::mem::forget(g.unbind());
+    Ok(tables)
+});
 
 // Makes the tables. Runs Python code: called where a function goes onto the
 // executor, not from inside it.
-pub fn ready() {
-    tables();
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    T.ready(py)
 }
 
 fn tables() -> &'static Tables {
-    T.get_or_init(|| {
-        Python::attach(|py| {
-            let g = pyo3::types::PyDict::new(py);
-            let ran = g.set_item("unchecked", super::reads::UNCHECKED_OF_A_TENSOR.to_vec()).and_then(|_| py.run(TABLES, Some(&g), None));
-            if let Err(e) = &ran {
-                e.print(py);
-            }
-            let set = |name: &str| -> HashSet<usize> {
-                let items = g.get_item(name).ok().flatten().and_then(|x| x.try_iter().ok());
-                items.map(|it| it.flatten().map(|x| x.as_ptr() as usize).collect()).unwrap_or_default()
-            };
-            let mut classes = HashMap::new();
-            let items = g.get_item("classes").ok().flatten().and_then(|d| d.call_method0("items").ok()).and_then(|i| i.try_iter().ok());
-            for item in items.into_iter().flatten().flatten() {
-                if let (Ok(k), Ok(v)) = (item.get_item(0), item.get_item(1)) {
-                    classes.insert(k.as_ptr() as usize, v.extract::<u8>().unwrap_or(0));
-                }
-            }
-            // The tables refer to their objects by address: kept for good.
-            std::mem::forget(g.clone().unbind());
-            Tables { classes, c_members: set("c_members"), takers: set("takers"), callers: set("callers"), makers: set("lazy"), any: set("any_"), torch: set("torch_"), readers: set("readers"), ids: set("ids"), hashes: set("hashes"), subscripts: set("subscripts"), operators: set("operators") }
-        })
-    })
+    T.get_or_make()
 }
 
 // Whether `f` is one of torch's own C functions that only compute.
@@ -251,7 +247,7 @@ pub fn takes(f: *mut ffi::PyObject) -> bool {
 // What is shown of the objects of class `tp`: for types.rs, when it first
 // sees an object of the class. No Python code runs.
 pub unsafe fn class_flags(tp: *mut ffi::PyTypeObject) -> u8 {
-    let Some(t) = T.get() else { return 0 };
+    let Some(t) = T.made() else { return 0 };
     let mro = (*tp).tp_mro;
     if mro.is_null() {
         return 0;

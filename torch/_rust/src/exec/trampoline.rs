@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::os::raw::c_void;
-use std::sync::OnceLock;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -14,6 +13,7 @@ use pyo3::types::{PyBytes, PyDict};
 use crate::cfg::opcodes;
 
 use super::ffi::PyUnstable_Code_SetExtra;
+use super::locks::Table;
 
 // co_extra value marking trampoline code; the hook passes such frames to
 // CPython's evaluator.
@@ -42,21 +42,18 @@ struct Trampolines {
     breaker: Py<PyAny>,
 }
 
-static TRAMPOLINES: OnceLock<Trampolines> = OnceLock::new();
-
-pub fn init(py: Python<'_>) -> PyResult<()> {
-    if TRAMPOLINES.get().is_some() {
-        return Ok(());
-    }
+static TRAMPOLINES: Table<Trampolines> = Table::new(|py| {
     let mut intrinsics = HashMap::new();
     for (opcode, args) in [(opcodes::CALL_INTRINSIC_1, 7..=11), (opcodes::CALL_INTRINSIC_2, 2..=3)] {
         for arg in args {
             intrinsics.insert((opcode, arg), build(py, Some((opcode, arg)))?);
         }
     }
-    let breaker = build(py, None)?;
-    let _ = TRAMPOLINES.set(Trampolines { intrinsics, breaker });
-    Ok(())
+    Ok(Trampolines { intrinsics, breaker: build(py, None)? })
+});
+
+pub fn init(py: Python<'_>) -> PyResult<()> {
+    TRAMPOLINES.ready(py)
 }
 
 // `def t(a): return -a` (or `a is b`) with the UNARY_NEGATIVE (IS_OP)
@@ -99,7 +96,7 @@ fn build(py: Python<'_>, intrinsic: Option<(u8, u32)>) -> PyResult<Py<PyAny>> {
 }
 
 fn trampolines() -> &'static Trampolines {
-    TRAMPOLINES.get().expect("trampoline::init runs before CFG execution starts")
+    TRAMPOLINES.made().expect("trampoline::init runs before CFG execution starts")
 }
 
 // CPython runs its eval breaker (_Py_HandlePending: signals, pending calls,
@@ -119,7 +116,7 @@ pub unsafe fn eval_breaker() -> bool {
 
 // Whether `func` (borrowed) is the empty function eval_breaker calls.
 pub fn is_breaker(func: *mut pyo3::ffi::PyObject) -> bool {
-    TRAMPOLINES.get().is_some_and(|t| t.breaker.as_ptr() == func)
+    TRAMPOLINES.made().is_some_and(|t| t.breaker.as_ptr() == func)
 }
 
 // Runs the intrinsic on `args`; NULL with an exception set on failure.

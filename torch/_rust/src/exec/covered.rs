@@ -93,7 +93,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use pyo3::ffi;
@@ -104,6 +103,7 @@ use crate::cfg::ir::Instr;
 
 use super::ffi::*;
 use super::{Compiled, effects, kinds, raises, rules, shown};
+use super::locks::Mutex;
 
 // The instructions of a code that some verdict covered, by code unit. Kept
 // in the code's own Compiled, for its clones too.
@@ -159,28 +159,40 @@ unsafe fn own(c: &Compiled) -> &Compiled {
 // compute, each with the kinds of its operands, if it is one kinds.rs asks
 // about, and the callee its visits called, if it is a call that recorded
 // one. Kept with `c` as well: its code's own Compiled may not be there yet.
-pub fn judged(c: &Compiled, units: impl Iterator<Item = (u32, Option<kinds::Seen>, Option<Py<PyAny>>)>) {
-    let py = unsafe { Python::assume_attached() };
+pub fn judged(py: Python<'_>, c: &Compiled, units: impl Iterator<Item = (u32, Option<kinds::Seen>, Option<Py<PyAny>>)>) {
     let units: Vec<(u32, Option<kinds::Seen>, Option<Py<PyAny>>)> = units.collect();
     let o = unsafe { own(c) };
     for at in [Some(c), (!std::ptr::eq(o, c)).then_some(o)].into_iter().flatten() {
-        let mut seen = at.covered.seen.lock().unwrap();
-        let mut called = at.covered.called.lock().unwrap();
-        for (u, operands, callee) in &units {
-            if seen.len() <= *u as usize {
-                seen.resize(*u as usize + 1, false);
-            }
-            seen[*u as usize] = true;
+        for (u, operands, _) in &units {
             if let Some(operands) = operands {
                 at.covered.shown.add(*u, operands.clone());
             }
-            if let Some(f) = callee {
-                let known = called.entry(*u).or_default();
-                if !known.iter().any(|k| k.as_ptr() == f.as_ptr()) {
-                    known.push(f.clone_ref(py));
-                }
-            }
         }
+        // A second reference to every callee is made here, in front of the
+        // locks: under them the references are moved into the table, and
+        // those it has already come back out, to be let go of behind them.
+        let callees: Vec<(u32, Option<Py<PyAny>>)> = units.iter().map(|(u, _, f)| (*u, f.as_ref().map(|f| f.clone_ref(py)))).collect();
+        let known_before = at.covered.seen.locked(|seen| {
+            at.covered.called.locked(|called| {
+                let mut known_before = vec![];
+                for (u, callee) in callees {
+                    if seen.len() <= u as usize {
+                        seen.resize(u as usize + 1, false);
+                    }
+                    seen[u as usize] = true;
+                    if let Some(f) = callee {
+                        let known = called.entry(u).or_default();
+                        if known.iter().any(|k| k.as_ptr() == f.as_ptr()) {
+                            known_before.push(f);
+                        } else {
+                            known.push(f);
+                        }
+                    }
+                }
+                known_before
+            })
+        });
+        drop(known_before);
     }
 }
 
@@ -193,7 +205,8 @@ pub fn shown(c: &Compiled, unit: u32, operands: kinds::Seen) {
 
 // Whether a verdict saw `g` called at code unit `unit` of c's code.
 fn called(c: &Compiled, unit: u32, g: *mut PyObject) -> bool {
-    let at = |c: &Compiled| c.covered.called.lock().unwrap().get(&unit).is_some_and(|k| k.iter().any(|f| f.as_ptr() == g));
+    let g = g as usize;
+    let at = |c: &Compiled| c.covered.called.locked(|called| called.get(&unit).is_some_and(|k| k.iter().any(|f| f.as_ptr() as usize == g)));
     at(c) || at(unsafe { own(c) })
 }
 
@@ -275,7 +288,7 @@ pub unsafe fn observed(c: &Compiled, returned: bool) {
 }
 
 fn has(c: &Compiled, unit: u32) -> bool {
-    let at = |c: &Compiled| c.covered.seen.lock().unwrap().get(unit as usize).copied().unwrap_or(false);
+    let at = |c: &Compiled| c.covered.seen.locked(|seen| seen.get(unit as usize).copied().unwrap_or(false));
     at(c) || at(unsafe { own(c) })
 }
 
@@ -403,7 +416,7 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
         // Torch's hand-over to the trace's function mode is covered as it
         // is.
         if !covered && let Some(block) = super::hand_over(c, unit) {
-            judged(c, block.into_iter().map(|u| (u, None, None)));
+            judged(py, c, block.into_iter().map(|u| (u, None, None)));
             return Ok(false);
         }
         let units = &own(c).covered;
@@ -427,7 +440,7 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
             kind = unseen(c);
         }
         if verdict != Some(true) || (under && !has(c, unit)) || kind.is_some() {
-            let none = kind.is_none() && units.seen.lock().unwrap().is_empty() && c.covered.seen.lock().unwrap().is_empty();
+            let none = kind.is_none() && units.seen.locked(|seen| seen.is_empty()) && c.covered.seen.locked(|seen| seen.is_empty());
             let line = if none || c.line(unit) == 0 { String::new() } else { format!("line {} of ", c.line(unit)) };
             // The place's run as written comes to this code next: its
             // frames are observed, and the place is traced again.
@@ -460,7 +473,7 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
     if g.is_null() {
         return Ok(false);
     }
-    if super::user_pure(g) || c.is_some_and(|c| c.declared.lock().unwrap().contains(&unit)) {
+    if super::user_pure(g) || c.is_some_and(|c| c.declared.locked(|d| d.contains(&unit))) {
         return Ok(true);
     }
     if ffi::PyFunction_Check(g) != 0 {

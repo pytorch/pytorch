@@ -43,7 +43,6 @@
 //     the table names is compared like any callee, and an instruction whose
 //     row names none that is one names no function here.
 
-use std::sync::OnceLock;
 
 use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
@@ -51,6 +50,7 @@ use pyo3::prelude::*;
 use crate::cfg::ir::Op;
 use crate::exec::ffi::{tr_bound_function, tr_frame_func, tr_type_function, tr_type_heap, tr_type_lookup, Frame, PyMethod_Type};
 use crate::exec::rules::{self, Enters, Row, Site, What};
+use crate::exec::locks::Once;
 
 #[derive(Default)]
 pub struct Frames {
@@ -71,7 +71,7 @@ unsafe fn function(f: *mut PyObject) -> Option<Py<PyAny>> {
 // What the class of `descriptor`, if it is one written in Python, has under
 // __get__, if that is a Python function.
 unsafe fn getter(descriptor: *mut PyObject) -> Option<Py<PyAny>> {
-    static GET: OnceLock<usize> = OnceLock::new();
+    static GET: Once<usize> = Once::plain();
     unsafe {
         let name = *GET.get_or_init(|| ffi::PyUnicode_InternFromString(c"__get__".as_ptr()) as usize) as *mut PyObject;
         let class = ffi::Py_TYPE(descriptor);

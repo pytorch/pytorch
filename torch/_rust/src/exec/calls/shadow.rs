@@ -108,7 +108,7 @@ thread_local! {
 // The kept recordings are left in TORCH_RUST_CALLS_DIR when the interpreter
 // is finalized (dump).
 fn at_exit() {
-    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    static AT_EXIT: crate::exec::locks::First = crate::exec::locks::First::new();
     AT_EXIT.call_once(|| unsafe {
         ffi::Py_AtExit(Some(dump));
     });

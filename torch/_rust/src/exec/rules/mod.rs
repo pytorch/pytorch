@@ -496,9 +496,16 @@ pub fn advice(op: &Op) -> Result<(), String> {
 // table of torch's members, the classes of plain tensors, the kinds of
 // callees. Runs Python code: called where a function goes onto the
 // executor and where a recording begins, never under an instruction.
-pub fn ready() {
-    torch::ready();
-    super::plain_tensor_types();
-    callees::ready();
-    groups::ready();
+// ... and they are there where a recording begins (a function of the
+// extension that Python called without the door makes them here).
+pub fn init() {
+    let py = unsafe { pyo3::Python::assume_attached() };
+    ready(py).unwrap_or_else(|e| panic!("the tables of the rules could not be made: {e}"));
+}
+
+pub fn ready(py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
+    torch::ready(py)?;
+    super::PLAIN_TENSOR_TYPES.ready(py)?;
+    callees::ready(py)?;
+    groups::ready(py)
 }

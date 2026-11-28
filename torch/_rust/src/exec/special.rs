@@ -13,11 +13,12 @@
 // names() is CPython's table of slots (typeobject.c's slotdefs) and the
 // methods builtins look up by name. What it may not be taken for: a list of
 // everything C code can read of an object. Its __dict__, its slots and the
-// state of an object written in C are read without any of these names.
+// state of an object written in C are read without any of these names:
+// which objects C code may be handed at all is reads.rs's `stateful`.
 
-use std::sync::OnceLock;
 
 use pyo3::ffi;
+use super::locks::Once;
 
 const NAMES: &[&std::ffi::CStr] = &[
     c"__getattribute__", c"__getattr__", c"__setattr__", c"__delattr__", c"__repr__", c"__hash__", c"__call__", c"__str__",
@@ -41,6 +42,6 @@ const NAMES: &[&std::ffi::CStr] = &[
 // The names, interned (they live as long as the interpreter): addresses of
 // str objects. No Python code runs.
 pub(super) fn names() -> &'static [usize] {
-    static N: OnceLock<Vec<usize>> = OnceLock::new();
+    static N: Once<Vec<usize>> = Once::plain();
     N.get_or_init(|| NAMES.iter().map(|n| unsafe { ffi::PyUnicode_InternFromString(n.as_ptr()) } as usize).filter(|n| *n != 0).collect())
 }

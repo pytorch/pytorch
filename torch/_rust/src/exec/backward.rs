@@ -37,31 +37,33 @@
 //     slow_step): in a traced body the call is refused, anywhere else it
 //     runs outside the executor.
 
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
 use super::ffi::tr_bound_function;
+use super::locks::Table;
 
 // The engine's class and its run_backward as the class has it, by address
 // (0: none).
+static ENGINE: Table<(usize, usize)> = Table::new(|py| {
+    let class = py.import("torch._C")?.getattr("_ImperativeEngine")?;
+    let run = class.getattr("__dict__")?.get_item("run_backward")?;
+    Ok((class.as_ptr() as usize, run.as_ptr() as usize))
+});
+
 fn engine() -> (usize, usize) {
-    static ENGINE: OnceLock<(usize, usize)> = OnceLock::new();
-    *ENGINE.get_or_init(|| {
-        let py = unsafe { Python::assume_attached() };
-        let class = py.import("torch._C").and_then(|m| m.getattr("_ImperativeEngine"));
-        let run = class.as_ref().ok().and_then(|c| c.getattr("__dict__").and_then(|d| d.get_item("run_backward")).ok());
-        match (class, run) {
-            (Ok(c), Some(r)) => (c.as_ptr() as usize, r.as_ptr() as usize),
-            _ => (0, 0),
-        }
-    })
+    *ENGINE.get_or_make()
 }
 
-// Looks the engine up before a body is traced: not a read of the body's.
-pub fn ready() {
+// Looks the engine up where a function goes onto the executor.
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    ENGINE.ready(py)
+}
+
+// ... and it is there before a body is traced: not a read of the body's.
+pub fn init() {
     engine();
 }
 

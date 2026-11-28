@@ -22,7 +22,7 @@
 // runs, so both run outside the executor (no frames run or effects recorded).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
@@ -33,6 +33,7 @@ use crate::cfg::ir::*;
 
 use super::graph::is_tensor;
 use super::run::Outcome;
+use super::locks::Mutex;
 
 static AUTOGRAD: AtomicBool = AtomicBool::new(false);
 
@@ -93,7 +94,7 @@ static LAST_JOINT: Mutex<Option<String>> = Mutex::new(None);
 /// The joint graph the last bootstrapped backward traced, printed.
 #[pyfunction]
 pub fn _cfg_last_joint() -> Option<String> {
-    LAST_JOINT.lock().unwrap().clone()
+    LAST_JOINT.locked(|last| last.clone())
 }
 
 // What a CfgBackward holds until its variables are released.
@@ -257,7 +258,7 @@ fn bootstrap_backward(py: Python<'_>, run: &mut Run, grads: &[Bound<'_, PyAny>])
         if let (Some(why), Some(at)) = (why, &run.at) {
             super::no_training(&at.compiled, at.prep, at.block, why);
         }
-        *LAST_JOINT.lock().unwrap() = Some(text);
+        LAST_JOINT.locked(|last| *last = Some(text));
     }
     Ok(by_param(py, n, run.copies.iter().copied(), got))
 }

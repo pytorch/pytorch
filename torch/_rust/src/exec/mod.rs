@@ -14,14 +14,17 @@ mod covered;
 pub mod effects;
 pub mod exact;
 pub mod ffi;
+mod first_seen;
 pub mod foreign;
 pub mod graph;
 pub mod hist;
+pub mod identity;
 pub mod joint;
 mod keys;
 mod kinds;
 pub mod left;
 pub mod live;
+pub mod locks;
 mod made;
 pub mod order;
 pub mod overlap;
@@ -50,7 +53,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -60,6 +63,7 @@ use crate::cfg::opcodes::{self, Out};
 use crate::cfg::outline::Outline;
 
 use ffi::*;
+use locks::{Mutex, Once, Table};
 
 // Threads running the executor (ACTIVE > 0, not inside outside_executor).
 // The eval-frame hook is installed only while there are any: CPython doesn't
@@ -68,22 +72,27 @@ static INSTALLED: Mutex<usize> = Mutex::new(0);
 static PREV_EVAL_FRAME: AtomicUsize = AtomicUsize::new(0);
 
 fn live(enter: bool) {
-    let mut n = INSTALLED.lock().unwrap();
+    // The count is the lock's. The hook is set behind the lock, by the
+    // thread whose count made it the first or left it the last: it holds
+    // the GIL (the interpreter's state is asked for), and setting the hook
+    // is a store into that state, so no thread runs between its count and
+    // its store.
+    let edge = INSTALLED.locked(|n| {
+        *n = if enter { *n + 1 } else { *n - 1 };
+        *n == enter as usize
+    });
+    if !edge {
+        return;
+    }
     unsafe {
         let interp = pyo3::ffi::PyInterpreterState_Get();
         if enter {
-            if *n == 0 {
-                PREV_EVAL_FRAME.store(_PyInterpreterState_GetEvalFrameFunc(interp) as usize, Ordering::Release);
-                _PyInterpreterState_SetEvalFrameFunc(interp, eval_frame);
-            }
-            *n += 1;
+            PREV_EVAL_FRAME.store(_PyInterpreterState_GetEvalFrameFunc(interp) as usize, Ordering::Release);
+            _PyInterpreterState_SetEvalFrameFunc(interp, eval_frame);
         } else {
-            *n -= 1;
-            if *n == 0 {
-                // Resumes are not seen from here on (see own.rs).
-                own::forget_all();
-                _PyInterpreterState_SetEvalFrameFunc(interp, std::mem::transmute::<usize, EvalFrameFn>(PREV_EVAL_FRAME.load(Ordering::Acquire)));
-            }
+            // Resumes are not seen from here on (see own.rs).
+            own::forget_all();
+            _PyInterpreterState_SetEvalFrameFunc(interp, std::mem::transmute::<usize, EvalFrameFn>(PREV_EVAL_FRAME.load(Ordering::Acquire)));
         }
     }
 }
@@ -101,7 +110,11 @@ thread_local! {
 // and never a clone made for its call site. So a trace meets nothing the
 // optimizer rewrote (a constant, a pinned object, a guarded read, an inlined
 // callee) but in the body itself.
-static TRACE_PLAIN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("TORCH_RUST_TRACE_PLAIN").is_some_and(|v| !v.is_empty() && v != "0"));
+static TRACE_PLAIN: Once<bool> = Once::plain();
+
+fn trace_plain() -> bool {
+    *TRACE_PLAIN.get_or_init(|| std::env::var_os("TORCH_RUST_TRACE_PLAIN").is_some_and(|v| !v.is_empty() && v != "0"))
+}
 
 thread_local! {
     // Why the last elision attempt was refused (see TORCH_RUST_ELIDE_DEBUG).
@@ -343,11 +356,11 @@ impl Prepared {
                     .transpose()
             })
             .collect::<PyResult<_>>()?;
+        // (What `prev` shares it shares as it is: the table of types
+        // grows to this Cfg where the Cfg replaces `prev`'s, see swap_plan.
+        // An origin `prev` has is the same Cfg.)
         let (effects, types, callees) = match prev {
-            Some(p) => {
-                unsafe { &mut *p.types.get() }.resize(n, types::Slot::default());
-                (p.effects.clone(), p.types.clone(), p.callees.clone())
-            }
+            Some(p) => (p.effects.clone(), p.types.clone(), p.callees.clone()),
             None => (
                 Arc::new(ffi::GilCell::new(effects::Table::default())),
                 Arc::new(ffi::GilCell::new(vec![types::Slot::default(); n])),
@@ -440,33 +453,88 @@ pub(crate) fn resolve_aten(name: &str) -> PyResult<Py<PyAny>> {
 }
 
 // The classes whose Python operators run as plain aten ops: torch.Tensor and
-// nn.Parameter (whose __torch_function__ is disabled).
+// nn.Parameter (whose __torch_function__ is disabled), by address: found
+// where a function goes onto the executor.
+static PLAIN_TENSOR_TYPES: Table<[usize; 2]> = Table::new(|py| {
+    let get = |m: &str, n: &str| py.import(m)?.getattr(n).map(|t| t.as_ptr() as usize);
+    Ok([get("torch", "Tensor")?, get("torch.nn", "Parameter")?])
+});
+
+// The two classes as the engine first saw them (first_seen.rs): the first
+// look is the first call of plain_tensors. The classes are found before
+// the look (that runs Python code where no function went onto the executor
+// yet); the look itself runs none, so that there is one in the process.
+static PLAIN_TENSORS: Once<first_seen::Seen> = Once::plain();
+
+fn plain_tensors() -> &'static first_seen::Seen {
+    if let Some(seen) = PLAIN_TENSORS.get() {
+        return seen;
+    }
+    let classes = *PLAIN_TENSOR_TYPES.get_or_make();
+    PLAIN_TENSORS.get_or_init(|| unsafe { first_seen::Seen::look(classes) })
+}
+
+// The two classes, by address: which class an object is OF (the tensor
+// key, the rule table's group). Whether the operators of such an object
+// are torch's own is plain_tensor_class's to say.
 fn plain_tensor_types() -> [usize; 2] {
-    static TYPES: OnceLock<[usize; 2]> = OnceLock::new();
-    *TYPES.get_or_init(|| {
-        Python::attach(|py| {
-            let get = |m: &str, n: &str| py.import(m).and_then(|m| m.getattr(n)).map_or(0, |t| t.as_ptr() as usize);
-            [get("torch", "Tensor"), get("torch.nn", "Parameter")]
-        })
-    })
+    plain_tensors().classes
+}
+
+// WHETHER A TENSOR'S OPERATORS ARE TORCH'S OWN, the one answer for both
+// askers (the guard of a version whose operators the optimizer made aten
+// ops: Check::PlainTensor; what a region is traced and entered under:
+// ambient.rs region_state): which of the two classes `tp` is (0:
+// torch.Tensor, 1: nn.Parameter), and only while that class is as the
+// engine first saw it (first_seen.rs says what that is, what it costs and
+// what it does not cover).
+pub(crate) unsafe fn plain_tensor_class(tp: *mut pyo3::ffi::PyTypeObject) -> Option<usize> {
+    plain_tensors().class(tp)
+}
+
+// Why the two classes are not as first seen, if they are not: asked where
+// a region is traced and where it is entered (ambient.rs region_state),
+// and where a visit of an instruction is recorded (effects.rs).
+pub(crate) fn plain_tensors_changed() -> Option<&'static str> {
+    unsafe { plain_tensors().changed() }
+}
+
+/// Why no tensor is in a region for the rest of the process, once a class
+/// of plain tensors was changed in a way that ends it (first_seen.rs), or
+/// None: what vm.regions says in one row. (Asking is no look.)
+#[pyfunction]
+pub fn _tensor_classes_changed() -> Option<&'static str> {
+    PLAIN_TENSORS.get().and_then(|seen| unsafe { seen.ended() })
+}
+
+// The classes of torch that live as long as the process, by address.
+fn torch_types<const N: usize>(py: Python<'_>, names: [&str; N]) -> PyResult<[usize; N]> {
+    let torch = py.import("torch")?;
+    let mut out = [0; N];
+    for (at, name) in out.iter_mut().zip(names) {
+        *at = torch.getattr(name)?.as_ptr() as usize;
+    }
+    Ok(out)
 }
 
 // torch.dtype, device, layout, memory_format and Size, by address: the
 // classes of rules::Group::TorchConstant.
+static TORCH_CONSTANT_TYPES: Table<[usize; 5]> = Table::new(|py| torch_types(py, ["dtype", "device", "layout", "memory_format", "Size"]));
+
 fn torch_constant_types() -> [usize; 5] {
-    static TYPES: OnceLock<[usize; 5]> = OnceLock::new();
-    *TYPES.get_or_init(|| Python::attach(|py| ["dtype", "device", "layout", "memory_format", "Size"].map(|n| py.import("torch").and_then(|m| m.getattr(n)).map_or(0, |t| t.as_ptr() as usize))))
+    *TORCH_CONSTANT_TYPES.get_or_make()
 }
 
 // torch.Size and torch.device, by address: the two classes of torch whose
 // instances a check compares by value (exact.rs).
+static TORCH_VALUE_TYPES: Table<[usize; 2]> = Table::new(|py| torch_types(py, ["Size", "device"]));
+
 fn torch_value_types() -> [usize; 2] {
-    static TYPES: OnceLock<[usize; 2]> = OnceLock::new();
-    *TYPES.get_or_init(|| Python::attach(|py| ["Size", "device"].map(|n| py.import("torch").and_then(|m| m.getattr(n)).map_or(0, |t| t.as_ptr() as usize))))
+    *TORCH_VALUE_TYPES.get_or_make()
 }
 
 pub(crate) unsafe fn is_plain_tensor(obj: *mut pyo3::ffi::PyObject) -> bool {
-    plain_tensor_types().contains(&(pyo3::ffi::Py_TYPE(obj) as usize))
+    plain_tensor_class(pyo3::ffi::Py_TYPE(obj)).is_some()
 }
 
 // What a frame of the code runs: the current Cfg, prepared.
@@ -484,7 +552,9 @@ pub struct Plan {
     users: AtomicU32,
 }
 
-// Keeps a Plan from being freed while it is read outside a frame.
+// Keeps a Plan from being freed while it is read: by the frame that runs
+// it, and by a caller across Python code that may let another thread
+// replace it and sweep.
 struct Using<'a>(&'a Plan);
 
 impl<'a> Using<'a> {
@@ -551,8 +621,15 @@ pub struct Compiled {
     // keep the Plan they started with. A Plan is freed (see Compiled::sweep)
     // once it is neither the current one nor the first (optimizing again
     // starts from that one), no frame runs it and nothing refers to it by
-    // address.
+    // address. Stored under `plans` only, with the push that makes it the
+    // last: who frees or replaces a Plan asks `plans` which one is current
+    // and never this (what was loaded before the lock may be stale behind
+    // it); who runs a frame loads this and counts itself a user of the Plan
+    // before anything lets another thread run.
     plan: AtomicPtr<Plan>,
+    // The first Plan, the first of `plans`: set once, and no sweep takes
+    // it, so it is read under no lock (see Compiled::first).
+    first: AtomicPtr<Plan>,
     // Boxed so a Plan doesn't move when the Vec grows or shrinks.
     #[allow(clippy::vec_box)]
     plans: Mutex<Vec<Box<Plan>>>,
@@ -600,19 +677,21 @@ fn code_lines(code: &Bound<'_, PyAny>) -> PyResult<Vec<(u32, u32, i32)>> {
 static REGISTRY: Mutex<Vec<std::sync::Weak<Compiled>>> = Mutex::new(Vec::new());
 
 pub(crate) fn register(c: &Arc<Compiled>) {
-    REGISTRY.lock().unwrap().push(Arc::downgrade(c));
+    let weak = Arc::downgrade(c);
+    REGISTRY.locked(|reg| reg.push(weak));
 }
 
 pub(crate) fn registered() -> Vec<Arc<Compiled>> {
-    let mut reg = REGISTRY.lock().unwrap();
-    reg.retain(|w| w.strong_count() > 0);
-    reg.iter().filter_map(|w| w.upgrade()).collect()
+    REGISTRY.locked(|reg| {
+        reg.retain(|w| w.strong_count() > 0);
+        reg.iter().filter_map(|w| w.upgrade()).collect()
+    })
 }
 
 impl Compiled {
     fn new(code: &Bound<'_, PyAny>) -> PyResult<Self> {
         let info = crate::cfg::python::code_info(code)?;
-        let outline = *OUTLINE.lock().unwrap();
+        let outline = OUTLINE.locked(|o| *o);
         let cfg = crate::cfg::build(info, true, outline).map_err(crate::cfg::python::to_pyerr)?;
         left::asked_to_fail(true, || code.getattr("co_qualname")?.extract::<String>())?;
         let consts = code.getattr("co_consts")?.cast_into::<PyTuple>()?.unbind();
@@ -620,6 +699,7 @@ impl Compiled {
         let mut plan = Box::new(Plan::new(cfg, None, true, vec![], &consts, &names)?);
         Ok(Compiled {
             plan: AtomicPtr::new(&mut *plan),
+            first: AtomicPtr::new(&mut *plan),
             plans: Mutex::new(vec![plan]),
             auto_optimized: AtomicBool::new(false),
             returns: AtomicU32::new(0),
@@ -648,17 +728,32 @@ impl Compiled {
         unsafe { &*self.plan.load(Ordering::Acquire) }
     }
 
+    // The Plan the code was converted to: it lives as long as `self`.
+    pub fn first(&self) -> &Plan {
+        unsafe { &*self.first.load(Ordering::Relaxed) }
+    }
+
     // Frees the Plans nothing uses any more (see `plan`).
     fn sweep(&self) {
-        let mut plans = self.plans.lock().unwrap();
-        let current = self.plan.load(Ordering::Acquire) as *const Plan;
-        let mut first = true;
-        plans.retain(|p| {
-            let keep = first || std::ptr::eq(&**p, current) || p.users.load(Ordering::Relaxed) > 0 || p.prep.kept.load(Ordering::Relaxed);
-            first = false;
-            keep
-        });
+        // What goes is dropped behind the lock: a Plan lets go of objects of
+        // the program (locks.rs, rule 1).
+        let gone = self.plans.locked(take_out);
+        drop(gone);
     }
+}
+
+// Takes out of `plans` the Plans nothing uses any more, in order, for the
+// caller to drop when it is under the lock no more: every one but the first,
+// the last (the current one, as the lock has it: see Compiled::plan), those
+// a frame runs or a caller counted itself a user of (see Using), and those
+// something refers to by address.
+#[allow(clippy::vec_box)]
+fn take_out(plans: &mut Vec<Box<Plan>>) -> Vec<Box<Plan>> {
+    let last = plans.len() - 1;
+    let keeps = |i: usize, p: &Plan| i == 0 || i == last || p.users.load(Ordering::Relaxed) > 0 || p.prep.kept.load(Ordering::Relaxed);
+    let (kept, gone) = std::mem::take(plans).into_iter().enumerate().partition::<Vec<_>, _>(|(i, p)| keeps(*i, p));
+    *plans = kept.into_iter().map(|(_, p)| p).collect();
+    gone.into_iter().map(|(_, p)| p).collect()
 }
 
 // How the executor outlines the CFGs it builds (for testing outlining).
@@ -669,7 +764,8 @@ static OUTLINE: Mutex<Option<Outline>> = Mutex::new(None);
 #[pyfunction]
 #[pyo3(signature = (mode))]
 pub fn _set_cfg_outline(mode: Option<&str>) -> PyResult<()> {
-    *OUTLINE.lock().unwrap() = crate::cfg::python::outline_mode(mode)?;
+    let outline = crate::cfg::python::outline_mode(mode)?;
+    OUTLINE.locked(|o| *o = outline);
     Ok(())
 }
 
@@ -729,7 +825,7 @@ pub(crate) unsafe fn shared(c: &Compiled) -> Arc<Compiled> {
 }
 
 pub(crate) fn extra_index() -> isize {
-    static INDEX: OnceLock<isize> = OnceLock::new();
+    static INDEX: Once<isize> = Once::plain();
     *INDEX.get_or_init(|| unsafe { PyUnstable_Eval_RequestCodeExtraIndex(free_compiled) })
 }
 
@@ -755,8 +851,53 @@ fn left_row(code: &Bound<'_, PyAny>, making: bool, why: String) {
     left::code(name, line, making, why);
 }
 
+// What a code's slot holds, as who_runs is to take it. None: nothing yet.
+unsafe fn held<'a>(p: *mut c_void) -> Option<Lookup<'a>> {
+    if p.is_null() {
+        None
+    } else if p == left::mark() {
+        Some(Lookup::Left)
+    } else if p == trampoline::mark() {
+        Some(Lookup::Trampoline)
+    } else if p == compilers::mark() {
+        Some(Lookup::Outside)
+    } else {
+        Some(Lookup::Compiled(&*(p as *const Compiled)))
+    }
+}
+
+// THE ONE WRITER of a slot that a conversion fills: puts `made` (a Compiled,
+// or a mark) into the code's slot if the slot is empty, and gives back what
+// the slot holds then. A slot that holds something is never written again:
+// CPython frees what a store replaces (free_compiled), and what is there may
+// be the Compiled a frame is running. So a Compiled in a slot is freed with
+// its code object and at no other time, and a frame holds its code object.
+// Nothing runs between the read and the store (two calls of C that run no
+// Python code and keep the GIL). Err: the store failed, an exception is set.
+unsafe fn settle(code: *mut pyo3::ffi::PyObject, index: isize, made: *mut c_void) -> Result<*mut c_void, ()> {
+    let mut there: *mut c_void = std::ptr::null_mut();
+    if PyUnstable_Code_GetExtra(code, index, &mut there) < 0 {
+        return Err(());
+    }
+    if !there.is_null() {
+        return Ok(there);
+    }
+    if PyUnstable_Code_SetExtra(code, index, made) < 0 {
+        return Err(());
+    }
+    Ok(made)
+}
+
 // The cached Compiled for `code`, converting it on first use. The result lives
 // as long as the code object.
+// The conversion runs Python code (the repr of each constant: PyObject_Repr
+// runs the signal handlers that are pending on the main thread, and the
+// collection that is due on any thread, with the finalizers and callbacks of
+// the program), so a second conversion of the same code can run to its end
+// inside the first: started by that Python code on the same thread, or by
+// another thread that got the GIL from it. The slot then holds the second's
+// Compiled, frames run it, and the first, which finishes last, takes that one
+// and drops its own (see settle).
 unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
     let index = extra_index();
     let mut p: *mut c_void = std::ptr::null_mut();
@@ -769,23 +910,14 @@ unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
             Lookup::Left
         });
     }
-    if p == left::mark() {
-        return Lookup::Left;
-    }
-    if p == trampoline::mark() {
-        return Lookup::Trampoline;
-    }
-    if p == compilers::mark() {
-        return Lookup::Outside;
-    }
-    if !p.is_null() {
-        return Lookup::Compiled(&*(p as *const Compiled));
+    if let Some(found) = held(p) {
+        return found;
     }
     Python::attach(|py| {
         let code_obj = Bound::from_borrowed_ptr(py, code);
         // Decided before anything is made for the code.
         if compilers::is(&code_obj) {
-            if PyUnstable_Code_SetExtra(code, index, compilers::mark()) < 0 {
+            if settle(code, index, compilers::mark()).is_err() {
                 pyo3::ffi::PyErr_Clear();
             }
             return Lookup::Outside;
@@ -793,33 +925,51 @@ unsafe fn compiled<'a>(code: *mut pyo3::ffi::PyObject) -> Lookup<'a> {
         match Compiled::new(&code_obj) {
             Ok(c) => {
                 let c = Arc::new(c);
-                register(&c);
-                let p = Arc::into_raw(c);
-                if PyUnstable_Code_SetExtra(code, index, p as *mut c_void) < 0 {
-                    drop(Arc::from_raw(p));
-                    let e = PyErr::fetch(py);
-                    if !left::of_the_code(py, &e) {
-                        e.restore(py);
-                        return Lookup::Error;
+                let mine = Arc::as_ptr(&c) as *mut c_void;
+                match settle(code, index, mine) {
+                    Ok(there) if there == mine => {
+                        register(&c);
+                        // The slot's, until the code object dies.
+                        std::mem::forget(c);
+                        Lookup::Compiled(&*(mine as *const Compiled))
                     }
-                    left_row(&code_obj, false, e.to_string());
-                    return Lookup::Left;
+                    // Another conversion of this code ended first: what it
+                    // left is the code's. This one ran no frame and nothing
+                    // else has its address: it goes.
+                    Ok(there) => {
+                        drop(c);
+                        held(there).unwrap_or(Lookup::Left)
+                    }
+                    Err(()) => {
+                        drop(c);
+                        let e = PyErr::fetch(py);
+                        if !left::of_the_code(py, &e) {
+                            e.restore(py);
+                            return Lookup::Error;
+                        }
+                        left_row(&code_obj, false, e.to_string());
+                        Lookup::Left
+                    }
                 }
-                Lookup::Compiled(&*p)
             }
             Err(e) if !left::of_the_code(py, &e) => {
                 e.restore(py);
                 Lookup::Error
             }
-            Err(e) => {
-                // Said once, and not tried again for this code (if the mark
-                // cannot be kept, it is tried at every entry: the row is one).
-                left_row(&code_obj, true, e.to_string());
-                if PyUnstable_Code_SetExtra(code, index, left::mark()) < 0 {
-                    pyo3::ffi::PyErr_Clear();
+            // Said once, and not tried again for this code (if the mark
+            // cannot be kept, it is tried at every entry: the row is one).
+            // Not said where another conversion of the code made a plan
+            // meanwhile: the code runs that.
+            Err(e) => match settle(code, index, left::mark()) {
+                Ok(there) if there != left::mark() => held(there).unwrap_or(Lookup::Left),
+                kept => {
+                    if kept.is_err() {
+                        pyo3::ffi::PyErr_Clear();
+                    }
+                    left_row(&code_obj, true, e.to_string());
+                    Lookup::Left
                 }
-                Lookup::Left
-            }
+            },
         }
     })
 }
@@ -843,9 +993,10 @@ static SKIPPED_OWN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 #[pyo3(signature = (f, own=false))]
 pub fn _cfg_skip(f: &Bound<'_, PyAny>, own: bool) -> PyResult<()> {
     let code = f.getattr("__code__")?;
-    SKIPPED.lock().unwrap().push(code.as_ptr() as usize);
+    let at = code.as_ptr() as usize;
+    SKIPPED.locked(|s| s.push(at));
     if own {
-        SKIPPED_OWN.lock().unwrap().push(code.as_ptr() as usize);
+        SKIPPED_OWN.locked(|s| s.push(at));
     }
     // Kept alive so the address isn't reused.
     std::mem::forget(code.unbind());
@@ -931,7 +1082,8 @@ enum Runs<'a> {
 }
 
 // Lives while a thread is under a frame of a hook of this extension (this
-// one, the bytecode printer's); `leave` ends it.
+// one, the bytecode printer's), or makes the tables where a function goes
+// onto the executor (`ready`); `leave` ends it.
 // CPython 3.12 ends a thread that comes back for the GIL after the
 // interpreter's finalization began (a daemon thread that slept, waited or
 // was switched out under the frame) with pthread_exit, which unwinds the
@@ -997,6 +1149,7 @@ unsafe extern "C" fn eval_frame(
 #[inline]
 unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwflag: c_int) -> *mut pyo3::ffi::PyObject {
     let prev: EvalFrameFn = std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
+    locks::entering_python();
     calls::witness::frame_entered();
     // A generator's frame, resumed. The executor's mark on it (see own.rs)
     // is taken whoever runs the frame now.
@@ -1068,14 +1221,15 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
         }
         Runs::CPython { deep: false }
     };
-    if !gen_frame && SKIP_ANY.load(Ordering::Relaxed) && SKIPPED.lock().unwrap().contains(&(code as usize)) {
+    let at = code as usize;
+    if !gen_frame && SKIP_ANY.load(Ordering::Relaxed) && SKIPPED.locked(|s| s.contains(&at)) {
         if shadow {
             calls::record::frame(frame, false);
         }
         if NEXT_CLONE.get().0 == code as usize {
             NEXT_CLONE.set((0, 0, 0));
         }
-        if reads::on() && !SKIPPED_OWN.lock().unwrap().contains(&(code as usize)) {
+        if reads::on() && !SKIPPED_OWN.locked(|s| s.contains(&at)) {
             let name = Bound::from_borrowed_ptr(Python::assume_attached(), tr_frame_qualname(frame)).to_string();
             reads::refuse(format!("it runs {name}, which the VM was told to skip"));
         }
@@ -1116,7 +1270,7 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
         effects::frame_entered(frame, gen_frame);
         return cpython("a generator's frame the executor did not suspend");
     }
-    let plain = (tracing && *TRACE_PLAIN) || shadow;
+    let plain = (tracing && trace_plain()) || shadow;
     let pending = NEXT_CLONE.get();
     let cloned = !gen_frame && pending.2 != 0 && pending.0 == code as usize && tr_current_frame(tstate) as usize == pending.1;
     if cloned {
@@ -1181,7 +1335,7 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
     // covered.rs).
     // Under TRACE_PLAIN every frame under a traced body runs it too.
     let observed = !tracing && !shadow && !gen_frame && covered::observes(c);
-    let plan = if observed || plain { unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) } } else { c.plan() };
+    let plan = if observed || plain { c.first() } else { c.plan() };
     let start = if gen_frame {
         let unit = tr_frame_get_instr(frame) as u32;
         let Some(&(b, ver, i)) = plan.resume.get(&unit) else {
@@ -1211,7 +1365,15 @@ unsafe fn run_frame(
     let in_instr = tracing && reads::in_instr();
     let mut outcome = {
         let _using = Using::new(plan);
-        run::run(c, &plan.prep, frame, start)
+        // (What the frame gives whatever called or resumed it: C code
+        // that reads it is asked about it, see reads::frame_gives.)
+        reads::frame_begins();
+        let outcome = run::run(c, &plan.prep, frame, start);
+        reads::frame_gives(match &outcome {
+            run::Outcome::Return(v) | run::Outcome::Yield { value: v, .. } => *v,
+            _ => std::ptr::null_mut(),
+        });
+        outcome
     };
     // The plan was replaced while the frame ran it (the function was
     // optimized, or a block of it got its first region): it goes with the
@@ -1501,13 +1663,19 @@ pub fn _cfg_plan_stats() -> Vec<(&'static str, usize)> {
         if c.cold.load(Ordering::Relaxed) {
             cold += 1;
         }
-        let ps = c.plans.lock().unwrap();
-        plans += ps.len();
-        for p in ps.iter() {
-            instrs += p.prep.cfg.instrs.len();
-            in_origins += origins(&p.prep);
-            bytes += text(&p.prep.cfg) + p.prep.origins.iter().flatten().map(|o| text(&o.cfg)).sum::<usize>();
-        }
+        let (n, i, o, b) = c.plans.locked(|ps| {
+            let (mut instrs, mut in_origins, mut bytes) = (0, 0, 0);
+            for p in ps.iter() {
+                instrs += p.prep.cfg.instrs.len();
+                in_origins += origins(&p.prep);
+                bytes += text(&p.prep.cfg) + p.prep.origins.iter().flatten().map(|o| text(&o.cfg)).sum::<usize>();
+            }
+            (ps.len(), instrs, in_origins, bytes)
+        });
+        plans += n;
+        instrs += i;
+        in_origins += o;
+        bytes += b;
     }
     vec![("code objects", codes), ("clones", clones), ("cold", cold), ("plans", plans), ("instrs", instrs), ("instrs of origins", in_origins), ("bytes of text", bytes)]
 }
@@ -1574,7 +1742,7 @@ pub fn _cfg_bypass_cold() -> usize {
             return *d;
         }
         memo.insert(key, true);
-        let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+        let first = c.first();
         let clones = &c.plan().prep.clones;
         let effects = unsafe { &*first.prep.effects.get() };
         let d = c.flags & GENERATOR_FLAGS == 0
@@ -1633,7 +1801,7 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
     // replace it.
     let _using = Using::new(current);
     // Plans are boxed, and the first lives as long as c.
-    let plan: &Plan = if again { unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) } } else { current };
+    let plan: &Plan = if again { c.first() } else { current };
     if again {
         let n = plan.prep.cfg.instrs.len();
         unsafe {
@@ -1683,7 +1851,7 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
     let spannable = block.is_none() && c.flags & (0x20 | 0x80 | 0x200) == 0;
     let none = HashSet::new();
     let mut found = if SPANS.load(Ordering::Relaxed) && spannable { spans::find(py, &plan.prep, c.code, &movable, &current.prep.clones, &c.qualname, &[], &none) } else { vec![] };
-    let hook = CFG_HOOK.lock().unwrap().as_ref().map(|h| h.clone_ref(py));
+    let hook = CFG_HOOK.locked(|h| h.clone());
     let mut declared = HashSet::new();
     if let Some(hook) = hook.filter(|_| block.is_none()) {
         let view = cfg_view(py, c, &plan.prep, &movable, &found)?;
@@ -1706,7 +1874,7 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
         }
     }
     if block.is_none() {
-        *c.declared.lock().unwrap() = declared;
+        c.declared.locked(|d| *d = declared);
     }
     // The rows of torch.vm.regions for what this plan leaves not movable.
     IMPURE_NOW.with_borrow(|refused| rows::planned(c, &plan.prep, &blocks, &movable, refused, block.is_none()));
@@ -1923,7 +2091,7 @@ impl Elisions<'_> {
         let nslots = bind.len() as u32;
 
         // The callee's path, from what its clone observed.
-        let base = unsafe { &*(&*clone.compiled.plans.lock().unwrap()[0] as *const Plan) };
+        let base = clone.compiled.first();
         let bprep = &base.prep;
         let blocks: Vec<BlockId> = bprep.cfg.block_ids().collect();
         let (movable, aten, pinnable, nulls) = observed_ops(py, bprep, clone.compiled.code, &blocks, None);
@@ -2082,9 +2250,19 @@ impl Elisions<'_> {
 }
 
 // Makes `cfg`, a changed copy of `base`'s, the Cfg new frames of c run in
-// place of `current`'s (usually base). `before` runs first, unless another
-// thread replaced `current` meanwhile. `pins`: what the Cfg's pins beyond
+// place of `current`'s (usually base). `pins`: what the Cfg's pins beyond
 // base's resolve to.
+// In two steps. The new Plan is made under no lock: its making runs Python
+// code (torch.ops resolves an overload it has not met by Python code, a
+// literal imports torch), so other threads run meanwhile, and `current` and
+// `base` are counted as used until the end. Then, under the lock, where no
+// Python code runs and so nothing comes between: if `current` is still the
+// current Plan, `before` changes what the Plans of the code share (it
+// renumbers the block sites of `base`'s effects; the table of types grows
+// to the new Cfg) and the new Plan becomes the current one; if another
+// thread replaced `current` meanwhile, nothing of the code changes: the new
+// Plan is dropped (behind the lock) and the caller has the error, as for
+// any plan that could not be made.
 #[allow(clippy::too_many_arguments)]
 fn swap_plan(
     c: &Compiled,
@@ -2094,32 +2272,41 @@ fn swap_plan(
     record: bool,
     pins: Vec<Py<PyAny>>,
     clones: HashMap<ValueId, SiteClone>,
-    before: impl FnOnce(&Prepared),
+    before: impl FnOnce(&Prepared) + Send,
 ) -> PyResult<()> {
-    let mut plans = c.plans.lock().unwrap();
-    if !std::ptr::eq(c.plan(), current) {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err("the CFG was optimized concurrently"));
-    }
-    before(&base.prep);
+    let _using = (Using::new(current), Using::new(base));
     let mut new = Box::new(Plan::new(cfg, Some(base), record, pins, &c.consts, &c.names)?);
-    // The Plans replaced before this one that no frame runs go (see
-    // Compiled::plan). The one being replaced stays until the next sweep:
-    // the caller still reads it, and so may `base`.
-    let mut first = true;
-    plans.retain(|p| {
-        let keep = first || std::ptr::eq(&**p, current) || std::ptr::eq(&**p, base) || p.users.load(Ordering::Relaxed) > 0 || p.prep.kept.load(Ordering::Relaxed);
-        first = false;
-        keep
-    });
     Python::attach(|py| {
         for (v, cl) in &current.prep.clones {
             new.prep.clones.insert(*v, SiteClone { code: cl.code.clone_ref(py), compiled: cl.compiled.clone() });
         }
     });
     new.prep.clones.extend(clones);
-    c.plan.store(&mut *new, Ordering::Release);
-    plans.push(new);
-    Ok(())
+    let (gone, cut, lost) = c.plans.locked(|plans| {
+        if !plans.last().is_some_and(|last| std::ptr::eq(&**last, current)) {
+            return (vec![], vec![], Some(new));
+        }
+        before(&base.prep);
+        let (types, n) = (unsafe { &mut *new.prep.types.get() }, new.prep.cfg.instrs.len());
+        let cut = if types.len() > n { types.split_off(n) } else { vec![] };
+        types.resize(n, types::Slot::default());
+        c.plan.store(&mut *new, Ordering::Release);
+        plans.push(new);
+        // The Plans replaced before this one that no frame runs go (see
+        // Compiled::plan). The one being replaced stays until the next
+        // sweep: the caller still reads it, and so may `base` (both are
+        // counted as used here).
+        (take_out(plans), cut, None)
+    });
+    // Dropped behind the lock, as in Compiled::sweep.
+    drop((gone, cut));
+    match lost {
+        None => Ok(()),
+        Some(new) => {
+            drop(new);
+            Err(pyo3::exceptions::PyRuntimeError::new_err("the CFG was optimized concurrently"))
+        }
+    }
 }
 
 // Gives block b of code's Cfg a version running `t` (see autograd.rs), if
@@ -2484,7 +2671,7 @@ fn observed_ops(
             let ins = &cfg[*v];
             let arg = |a: &ValueId| match types[a.idx()].ty.as_ref().and_then(Ty::kinds) {
                 Some(ks) => match ks {
-                    [Kind::Tensor(t)] if plain_tensor_types().iter().any(|p| t.class().is(*p as *const _)) => {
+                    [Kind::Tensor(t)] if plain_tensor_types().iter().any(|p| t.class().is(*p as *const _) && unsafe { plain_tensor_class(*p as *mut pyo3::ffi::PyTypeObject) }.is_some()) => {
                         Some(Arg::PlainTensor)
                     }
                     [Kind::Int(_)] => Some(Arg::Scalar(Builtin::Int)),
@@ -2611,15 +2798,19 @@ static PURE_CALLS: AtomicBool = AtomicBool::new(false);
 static SPANS: AtomicBool = AtomicBool::new(false);
 
 // torch.vm's cfg passes: called (see cfg_view) on each Cfg about to be
-// optimized, returning edits.
-static CFG_HOOK: Mutex<Option<Py<PyAny>>> = Mutex::new(None);
+// optimized, returning edits. (Shared: who calls it takes a second holder
+// of it under the lock, where no reference count of an object is touched.)
+static CFG_HOOK: Mutex<Option<Arc<Py<PyAny>>>> = Mutex::new(None);
 
 /// Call `hook(view)` on each function's CFG before it's optimized (see
 /// torch.vm.Cfg); None stops.
 #[pyfunction]
 #[pyo3(signature = (hook=None))]
 pub fn _set_cfg_pass_hook(hook: Option<Py<PyAny>>) {
-    *CFG_HOOK.lock().unwrap() = hook;
+    // The hook it replaces is let go of behind the lock (locks.rs, rule 1).
+    let hook = hook.map(Arc::new);
+    let before = CFG_HOOK.locked(|h| std::mem::replace(h, hook));
+    drop(before);
 }
 
 // Callables a region trace records as one graph node calling them, rather
@@ -2631,18 +2822,20 @@ static OPAQUE_ANY: AtomicBool = AtomicBool::new(false);
 /// stop.
 #[pyfunction]
 pub fn _cfg_opaque(f: &Bound<'_, PyAny>, on: bool) {
-    let mut o = OPAQUE.lock().unwrap();
     let p = f.as_ptr() as usize;
-    o.retain(|x| *x != p);
-    if on {
-        o.push(p);
-    }
-    OPAQUE_ANY.store(!o.is_empty(), Ordering::Relaxed);
+    OPAQUE.locked(|o| {
+        o.retain(|x| *x != p);
+        if on {
+            o.push(p);
+        }
+        OPAQUE_ANY.store(!o.is_empty(), Ordering::Relaxed);
+    });
 }
 
 #[inline]
 pub(crate) fn opaque(f: *mut pyo3::ffi::PyObject) -> bool {
-    OPAQUE_ANY.load(Ordering::Relaxed) && OPAQUE.lock().unwrap().contains(&(f as usize))
+    let at = f as usize;
+    OPAQUE_ANY.load(Ordering::Relaxed) && OPAQUE.locked(|o| o.contains(&at))
 }
 
 // Call sites a region trace records as one node calling their callee, by
@@ -2656,17 +2849,18 @@ static OPAQUE_SITES_ANY: AtomicBool = AtomicBool::new(false);
 /// calling its callee (`on`), or stop.
 #[pyfunction]
 pub fn _cfg_opaque_site(code: usize, origin: u32, on: bool) {
-    let mut o = OPAQUE_SITES.lock().unwrap();
-    o.retain(|x| *x != (code, origin));
-    if on {
-        o.push((code, origin));
-    }
-    OPAQUE_SITES_ANY.store(!o.is_empty(), Ordering::Relaxed);
+    OPAQUE_SITES.locked(|o| {
+        o.retain(|x| *x != (code, origin));
+        if on {
+            o.push((code, origin));
+        }
+        OPAQUE_SITES_ANY.store(!o.is_empty(), Ordering::Relaxed);
+    });
 }
 
 #[inline]
 pub(crate) fn opaque_site(code: usize, origin: u32) -> bool {
-    OPAQUE_SITES_ANY.load(Ordering::Relaxed) && OPAQUE_SITES.lock().unwrap().contains(&(code, origin))
+    OPAQUE_SITES_ANY.load(Ordering::Relaxed) && OPAQUE_SITES.locked(|o| o.contains(&(code, origin)))
 }
 
 // What a cfg pass sees of c's Cfg as observed (see torch.vm.Cfg): its
@@ -2791,12 +2985,17 @@ static USER_PURE_ANY: AtomicBool = AtomicBool::new(false);
 /// in, without looking at what its runs did.
 #[pyfunction]
 pub fn _set_cfg_pure_callables(fs: Vec<Py<PyAny>>) {
-    USER_PURE_ANY.store(!fs.is_empty(), Ordering::Relaxed);
-    *USER_PURE.lock().unwrap() = fs;
+    // What it replaces is let go of behind the lock (locks.rs, rule 1).
+    let before = USER_PURE.locked(|held| {
+        USER_PURE_ANY.store(!fs.is_empty(), Ordering::Relaxed);
+        std::mem::replace(held, fs)
+    });
+    drop(before);
 }
 
 pub(crate) fn user_pure(f: *mut pyo3::ffi::PyObject) -> bool {
-    USER_PURE_ANY.load(Ordering::Relaxed) && USER_PURE.lock().unwrap().iter().any(|x| x.as_ptr() == f)
+    let at = f as usize;
+    USER_PURE_ANY.load(Ordering::Relaxed) && USER_PURE.locked(|held| held.iter().any(|x| x.as_ptr() as usize == at))
 }
 
 // Whether reading a CPU tensor's value (.item() of a step count) may sit in a
@@ -3244,53 +3443,56 @@ fn fresh_container(py: Python<'_>, prep: &Prepared, x: ValueId, own: &Own, seen:
 }
 
 // Methods of builtin containers that change their self, by address.
-fn mutators() -> &'static HashSet<usize> {
-    static SET: OnceLock<HashSet<usize>> = OnceLock::new();
-    SET.get_or_init(|| {
-        addresses(c"
+static MUTATORS: Table<HashSet<usize>> = Table::new(|py| {
+    addresses(
+        py,
+        c"
 out = [list.append, list.extend, list.insert, list.pop, list.remove, list.clear, list.reverse, list.__setitem__,
        dict.update, dict.__setitem__, dict.setdefault, dict.pop, dict.popitem, dict.clear,
        set.add, set.update, set.discard, set.remove, set.clear]
-")
-    })
+",
+    )
+});
+
+fn mutators() -> &'static HashSet<usize> {
+    MUTATORS.get_or_make()
 }
 
 // Callables that return a new list, dict or set, by address.
-fn makers() -> &'static HashSet<usize> {
-    static SET: OnceLock<HashSet<usize>> = OnceLock::new();
-    SET.get_or_init(|| {
-        addresses(c"
+static MAKERS: Table<HashSet<usize>> = Table::new(|py| {
+    addresses(
+        py,
+        c"
 out = [list, dict, set, sorted, str.split, str.rsplit, str.splitlines, bytes.split, list.copy, dict.copy, set.copy,
        vars(dict)['fromkeys'], set.union, set.intersection, set.difference, set.symmetric_difference]
-")
-    })
+",
+    )
+});
+
+fn makers() -> &'static HashSet<usize> {
+    MAKERS.get_or_make()
 }
 
-// The addresses of the objects Python `code` puts in list `out`.
-fn addresses(code: &std::ffi::CStr) -> HashSet<usize> {
-    Python::attach(|py| {
-        let globals = pyo3::types::PyDict::new(py);
-        let mut set = HashSet::new();
-        if py.run(code, Some(&globals), None).is_ok()
-            && let Ok(Some(out)) = globals.get_item("out")
-            && let Ok(items) = out.try_iter()
-        {
-            for x in items.flatten() {
-                set.insert(x.as_ptr() as usize);
-            }
-        }
-        set
-    })
+// The addresses of the objects Python `code` puts in list `out` (builtins
+// and members of torch: they live as long as the process). An error of the
+// code is the caller's: a set that came out short is no table.
+fn addresses(py: Python<'_>, code: &std::ffi::CStr) -> PyResult<HashSet<usize>> {
+    let globals = pyo3::types::PyDict::new(py);
+    py.run(code, Some(&globals), None)?;
+    let out = globals.get_item("out")?.ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("CFG executor: a table's code made no list"))?;
+    out.try_iter()?.map(|x| x.map(|x| x.as_ptr() as usize)).collect()
 }
 
 // Builtins and methods of builtin types that only compute a result from
 // their args (no state of their own or anyone else's changes), by address.
 fn pure_builtins() -> &'static HashSet<usize> {
-    static SET: OnceLock<HashSet<usize>> = OnceLock::new();
-    SET.get_or_init(|| {
-        Python::attach(|py| {
-            let mut set = HashSet::new();
-            let code = c"
+    PURE_BUILTINS.get_or_make()
+}
+
+static PURE_BUILTINS: Table<HashSet<usize>> = Table::new(|py| {
+    addresses(
+        py,
+        c"
 import builtins, torch, math, operator
 out = [getattr(builtins, n) for n in (
     'len', 'isinstance', 'issubclass', 'getattr', 'hasattr', 'type', 'tuple', 'list', 'dict', 'set',
@@ -3329,20 +3531,9 @@ out += [torch.is_tensor, torch.is_floating_point, torch.is_grad_enabled, torch.i
         torch.get_default_dtype, torch.Size, torch.device, torch._C._get_tracing_state,
         torch.Tensor.size, torch.Tensor.dim, torch.Tensor.numel, torch.Tensor.stride,
         torch.Tensor.is_contiguous, torch.Tensor.element_size, torch.Tensor.get_device]
-";
-            let globals = pyo3::types::PyDict::new(py);
-            if py.run(code, Some(&globals), None).is_ok()
-                && let Ok(Some(out)) = globals.get_item("out")
-                && let Ok(items) = out.try_iter()
-            {
-                for x in items.flatten() {
-                    set.insert(x.as_ptr() as usize);
-                }
-            }
-            set
-        })
-    })
-}
+",
+    )
+});
 
 // Whether instr v of `prep`'s Cfg, as observed, only computed (Err: why
 // not): it writes nothing, every visit ran only torch ops pure code may run
@@ -3596,7 +3787,7 @@ fn pure_indirect(py: Python<'_>, prep: &Prepared, v: ValueId, func: &str, depth:
     // The __init__ a class call ran, on the object its __new__ (object's)
     // just made; or an autograd.Function's forward(ctx, ...), on the ctx its
     // apply just made (a region traces the apply whole, with its backward).
-    let fresh_self = if callee.as_ref().is_some_and(|f| is_function_apply(py, f)) {
+    let fresh_self = if callee.as_ref().is_some_and(|f| is_function_apply(f)) {
         let ctx_first = code.getattr("co_varnames").and_then(|n| n.get_item(0)).is_ok_and(|n| n.to_string() == "ctx");
         if !func.ends_with(".forward") || !ctx_first {
             return Err("an autograd.Function's".into());
@@ -3609,17 +3800,12 @@ fn pure_indirect(py: Python<'_>, prep: &Prepared, v: ValueId, func: &str, depth:
 }
 
 // Whether `f` is torch._C._FunctionBase.apply, which runs an autograd.Function.
-fn is_function_apply(py: Python<'_>, f: &Bound<'_, PyAny>) -> bool {
-    static APPLY: OnceLock<usize> = OnceLock::new();
-    let apply = *APPLY.get_or_init(|| {
-        py.import("torch._C")
-            .and_then(|m| m.getattr("_FunctionBase"))
-            .and_then(|b| b.getattr("__dict__"))
-            .and_then(|d| d.get_item("apply"))
-            .map_or(0, |a| a.as_ptr() as usize)
-    });
-    f.as_ptr() as usize == apply
+fn is_function_apply(f: &Bound<'_, PyAny>) -> bool {
+    f.as_ptr() as usize == *FUNCTION_APPLY.get_or_make()
 }
+
+// torch.autograd.Function's `apply`, as its C base class has it.
+static FUNCTION_APPLY: Table<usize> = Table::new(|py| Ok(py.import("torch._C")?.getattr("_FunctionBase")?.getattr("__dict__")?.get_item("apply")?.as_ptr() as usize));
 
 // Whether `f` is a class whose objects object.__new__ makes and object's or
 // a Python function's __init__ initializes.
@@ -3643,7 +3829,7 @@ pub(crate) fn site_ops(prep: &Prepared, v: ValueId, clones: &HashMap<ValueId, Si
 
 // The torch ops the frames of `c` ran, as its first Plan observed them.
 fn ops_ran(c: &Compiled, depth: u32) -> usize {
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     let clones = &c.plan().prep.clones;
     let cfg = &first.prep.cfg;
     cfg.block_ids().filter_map(|b| cfg[b].versions.first()).flat_map(|ver| ver.body.iter()).map(|v| site_ops(&first.prep, *v, clones, depth)).sum()
@@ -3657,17 +3843,40 @@ pub(crate) fn note_untraced(name: String, state: &str, why: String) {
     if std::env::var("TORCH_RUST_REGION_DEBUG").is_ok_and(|d| d == "2") {
         eprintln!("region {name}: not traced: {why}");
     }
-    let mut seen = UNTRACED.lock().unwrap();
-    if seen.len() < MAX_IMPURE && !seen.iter().any(|(n, _, _)| *n == name) {
-        seen.push((name, state.to_string(), why));
-    }
+    UNTRACED.locked(|seen| {
+        if seen.len() < MAX_IMPURE && !seen.iter().any(|(n, _, _)| *n == name) {
+            seen.push((name, state.to_string(), why));
+        }
+    });
 }
 
 /// The blocks that only compute and still aren't traced into a region, as
 /// (name, state, why): too little work, or a store that outlives the block.
 #[pyfunction]
 pub fn _cfg_untraced() -> Vec<(String, String, String)> {
-    UNTRACED.lock().unwrap().clone()
+    UNTRACED.locked(|seen| seen.clone())
+}
+
+/// What the crate's locks counted since the process began (locks.rs): the
+/// sites where a Python frame was entered by a thread under a lock, where a
+/// thread found a lock taken, and of the tables whose making runs Python
+/// code that were made on the executor. Empty lists: the rules held.
+/// With `watch`, the frame hook stays installed for the rest of the
+/// process, so that a frame entered under a lock is counted wherever it is
+/// entered: off the executor no hook is installed otherwise, and such a
+/// frame is then not seen. `probe` is for the tests of the count: it is
+/// called under a lock of its own, as no code of the crate may be.
+#[pyfunction]
+#[pyo3(signature = (watch=false, probe=None))]
+pub fn _locks(watch: bool, probe: Option<Py<PyAny>>) -> PyResult<HashMap<&'static str, Vec<String>>> {
+    if watch {
+        static WATCH: locks::First = locks::First::new();
+        WATCH.call_once(|| live(true));
+    }
+    if let Some(probe) = probe {
+        locks::probe(|| Python::attach(|py| probe.call0(py).map(drop)))?;
+    }
+    Ok(locks::report().into_iter().collect())
 }
 
 fn is_call(op: &Op) -> bool {
@@ -3704,7 +3913,7 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
     }
     // Assume pure while looking (recursion through the same Compiled).
     memo.insert(key.clone(), Ok(()));
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     let clones = &c.plan().prep.clones;
     let prep = &first.prep;
     let cfg = &prep.cfg;
@@ -3713,7 +3922,7 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
     let ran = |v: &ValueId| types.get(v.idx()).is_some_and(|t| t.ty.is_some());
     // A call a cfg pass made movable in this code (Cfg.merge_across) is
     // taken as the pass said, here as in the code's own blocks.
-    let declared = c.declared.lock().unwrap().clone();
+    let declared = c.declared.locked(|d| d.clone());
     let said = |v: &ValueId| is_call(&cfg[*v].op) && declared.contains(&cfg[*v].origin);
     let mut judged = vec![];
     let r = cfg.block_ids().try_for_each(|b| {
@@ -3737,7 +3946,7 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
             "never-ran: {} depth {} plans {} auto_optimized {} returns {} typed {}/{} instrs",
             c.qualname,
             c.depth,
-            c.plans.lock().unwrap().len(),
+            c.plans.locked(|ps| ps.len()),
             c.auto_optimized.load(Ordering::Relaxed),
             c.returns.load(Ordering::Relaxed),
             typed,
@@ -3753,7 +3962,7 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
             let taker = f.as_ref().is_some_and(|f| shown::takes(f.as_ptr()));
             (cfg[*v].origin, kinds::seen(prep, *v, taker), f)
         };
-        covered::judged(c, judged.iter().flat_map(|b| cfg[*b].versions.first()).flat_map(|ver| ver.body.iter()).map(unit));
+        covered::judged(py, c, judged.iter().flat_map(|b| cfg[*b].versions.first()).flat_map(|ver| ver.body.iter()).map(unit));
     }
     memo.insert(key, r.clone());
     r
@@ -3776,7 +3985,7 @@ fn judge(py: Python<'_>, c: &Compiled) -> Option<bool> {
 // optimizes (see pure_site), from what the frames did until now. Ok tells
 // covered.rs the kinds its operands were seen to have.
 fn judge_site(py: Python<'_>, c: &Compiled, unit: u32, op: &Op) -> Result<(), String> {
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     let prep = &first.prep;
     let cfg = &prep.cfg;
     let body = cfg.block_ids().filter_map(|b| cfg[b].versions.first()).flat_map(|ver| ver.body.iter().copied());
@@ -3806,7 +4015,7 @@ fn block_at(first: &Plan, unit: u32) -> Option<(BlockId, bool)> {
 // Whether a frame of `c` was seen in the block that holds the instruction
 // at code unit `unit` (as pure_compiled takes a block for entered).
 fn entered(c: &Compiled, unit: u32) -> bool {
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     block_at(first, unit).is_some_and(|(_, entered)| entered)
 }
 
@@ -3822,7 +4031,7 @@ fn hand_over(c: &Compiled, unit: u32) -> Option<Vec<u32>> {
     if !c.filename.contains("/torch/") {
         return None;
     }
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     let cfg = &first.prep.cfg;
     let (b, entered) = block_at(first, unit)?;
     if entered {
@@ -3859,7 +4068,7 @@ fn hand_over(c: &Compiled, unit: u32) -> Option<Vec<u32>> {
 fn is_leaf(f: &Bound<'_, PyAny>) -> bool {
     let Ok(code) = f.getattr("__code__") else { return false };
     let Ok(c) = (unsafe { lookup(&code) }) else { return false };
-    let first = unsafe { &*(&*c.plans.lock().unwrap()[0] as *const Plan) };
+    let first = c.first();
     let writes = first.prep.cfg.instrs.iter().any(|i| match i.op {
         Op::StoreAttr(_) | Op::StoreDeref { .. } | Op::DeleteDeref { .. } => true,
         Op::Bytecode { opcode, .. } => matches!(
@@ -4006,6 +4215,81 @@ impl Annotations for Observed<'_> {
     }
 }
 
+// Whether this thread is on the executor: inside a call of
+// call_with_cfg_execution and not in outside_executor.
+pub(crate) fn on_executor() -> bool {
+    ACTIVE.get() != 0
+}
+
+// Makes every table of the crate whose making runs Python code (locks.rs,
+// rule 4): called where a function goes onto the executor, before the
+// thread is on it. Threads that arrive together each make them; a thread
+// that is past this line finds every one made. A table that is not listed
+// in `make_tables` is made where it is first asked for, and counted if
+// that is on the executor.
+// Ok(false): the tables are not there and the call runs on CPython, for one
+// of two reasons.
+//   - This thread is in the middle of making them, and the Python code of
+//     the making ran code of the program that came to the door again (a
+//     signal handler, a finalizer, a collection's callback). That call does
+//     not start the making again: a handler that runs every few
+//     milliseconds would nest until the interpreter's recursion limit, and
+//     nothing would ever be made.
+//   - The making failed with an Exception (a module it needs is in the
+//     middle of its own import on this thread, the recursion limit is
+//     near, memory is short). Nothing of the table that failed is kept, no
+//     table of defaults stands in for it, the report says why
+//     (left::tables), and the next call makes it again.
+// Err: an exception that is no Exception came out of the making (the
+// program's interrupt arrived in it): it is the program's, and the call
+// raises it.
+fn ready(py: Python<'_>) -> PyResult<bool> {
+    static MADE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static MAKING: Cell<bool> = const { Cell::new(false) };
+    }
+    struct Made;
+    impl Drop for Made {
+        fn drop(&mut self) {
+            MAKING.set(false);
+        }
+    }
+    if MADE.load(Ordering::Acquire) {
+        return Ok(true);
+    }
+    if MAKING.replace(true) {
+        return Ok(false);
+    }
+    let _made = Made;
+    match make_tables(py) {
+        Ok(()) => {
+            MADE.store(true, Ordering::Release);
+            Ok(true)
+        }
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyException>(py) => {
+            left::tables(&e);
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn make_tables(py: Python<'_>) -> PyResult<()> {
+    trampoline::init(py)?;
+    shown::ready(py)?;
+    rules::ready(py)?;
+    MAKERS.ready(py)?;
+    MUTATORS.ready(py)?;
+    PURE_BUILTINS.ready(py)?;
+    TORCH_VALUE_TYPES.ready(py)?;
+    FUNCTION_APPLY.ready(py)?;
+    reads::ready(py)?;
+    writes::ready(py)?;
+    value_reads::ready(py)?;
+    built::ready(py)?;
+    backward::ready(py)
+}
+
 /// Call `func(*args, **kwargs)`, running every Python frame entered on this
 /// thread during the call through the CFG executor.
 #[pyfunction]
@@ -4015,12 +4299,15 @@ pub fn call_with_cfg_execution<'py>(
     args: &Bound<'py, PyTuple>,
     kwargs: Option<&Bound<'py, PyDict>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    trampoline::init(func.py())?;
-    shown::ready();
-    rules::ready();
-    // Made here, as shown's tables are: a traced run asks for them
-    // (made.rs), and making them runs Python code.
-    makers();
+    // (A thread that CPython ends in the Python code of the tables' making
+    // is parked, as under the frame hook: no hook is installed yet when
+    // the first thread arrives.)
+    let ends = unsafe { ThreadEnds::enter() };
+    let made = ready(func.py());
+    unsafe { ends.leave() };
+    if !made? {
+        return func.call(args, kwargs);
+    }
     region::next_call();
     let _guard = ExecGuard::new();
     let _ops = (RECORD.load(Ordering::Relaxed) || torch_ops::printing()).then(torch_ops::OpHookGuard::new);

@@ -37,6 +37,7 @@ import threading
 import time
 import traceback
 import types
+import typing
 import unittest
 import unittest.mock
 import warnings
@@ -374,6 +375,7 @@ KEY_FIELDS = {
     "conjugate_bit": lambda t: t.is_conj(),
     "negative_bit": lambda t: t.is_neg(),
     "inference": lambda t: t.is_inference(),
+    "pinned": lambda t: t.is_pinned(),
     "own_attributes": lambda t: sorted(t.__dict__),
 }
 
@@ -432,6 +434,23 @@ KEY_NOT_SWEPT = {
     "key at all: it is one of KEY_WITHOUT below",
     "device_index": "the device's index is a part of the device field; two "
     "tensors that differ in it alone need two devices of one type",
+    "pinned": "only memory of the CPU is pinned, and only for an accelerator "
+    "that is there: KEY_SWEEP_OF_PINNED below, both ways round",
+}
+
+
+def key_on_the_cpu(x):
+    return x.cpu()
+
+
+def key_pinned(x):
+    return x.cpu().pin_memory()
+
+
+# The tensor of the traced call and the other one, both on the CPU.
+KEY_SWEEP_OF_PINNED = {
+    "pinned_then_not": (key_pinned, key_on_the_cpu),
+    "not_then_pinned": (key_on_the_cpu, key_pinned),
 }
 
 # Tensors that have no key: no region is entered with one, whatever it
@@ -483,6 +502,11 @@ def key_into_a_span(x, w):
     return y.exp()
 
 
+def key_pins(x, w):
+    y = x.sin() * 2 + w
+    return x.pin_memory(), (y * 3 + 1).cos().tanh().exp()
+
+
 # The ways a tensor enters a region: the function, how it is handed the
 # tensor ``x`` under test and the other one, and the kind of its region.
 KEY_WAYS = {
@@ -516,10 +540,11 @@ class TestVmTensorKey(TestCase):
     """Every tensor that enters a region is compared on one key: its exact
     class (Tensor or Parameter), dtype, device, sizes, strides,
     requires_grad, the conjugate and the negative bit, whether it is an
-    inference tensor and the names of its own attributes; a tensor that is
-    not plain, dense and strided has no key and enters none. So a call that differs from the traced one in one
-    field is a miss, whichever way the tensor comes in, and computes what
-    eager computes."""
+    inference tensor, whether its memory is pinned and the names of its own
+    attributes; a tensor that is not plain, dense and strided has no key and
+    enters none. So a call that differs from the traced one in one field is
+    a miss, whichever way the tensor comes in, and computes what eager
+    computes."""
 
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -614,6 +639,51 @@ class TestVmTensorKey(TestCase):
         self.sweep(
             device, KEY_ZERO_FROM_STATE[1], key_plain, KEY_WITHOUT["a_zero_tensor"]
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a device to pin memory for")
+    @parametrize("order", list(KEY_SWEEP_OF_PINNED))
+    @checks_isolated
+    def test_a_call_that_differs_in_pinned_memory_is_a_miss(self, device, order):
+        if torch.device(device).type == "cpu":
+            self.skipTest("run once, with the device memory is pinned for")
+        base, other = KEY_SWEEP_OF_PINNED[order]
+        x = torch.randn(4, 8, device=device)
+        differ = [
+            name
+            for name, read in KEY_FIELDS.items()
+            if read(base(x.clone())) != read(other(x.clone()))
+        ]
+        self.assertEqual(differ, ["pinned"])
+        for way in KEY_WAYS:
+            with self.subTest(way=way):
+                self.sweep(device, way, base, other)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a device to pin memory for")
+    @parametrize("order", list(KEY_SWEEP_OF_PINNED))
+    @checks_isolated
+    def test_pin_memory_of_an_argument(self, device, order):
+        # `x.pin_memory()` is `x` itself for a pinned `x` and a pinned copy
+        # of any other, and leaves no operator in a trace for the first.
+        if torch.device(device).type == "cpu":
+            self.skipTest("run once, with the device memory is pinned for")
+        base, other = KEY_SWEEP_OF_PINNED[order]
+        compiled = vm(key_pins, passes=CHECKS_EARLY)
+        ran = []
+        for call in range(12):
+            torch.manual_seed(call)
+            x = torch.randn(4, 8, device=device)
+            x = (other if call >= 6 and call % 2 else base)(x)
+            w = torch.randn(4, 8)
+            before = checks_region_runs(compiled, key_pins)
+            got, want = compiled(x, w), key_pins(x, w)
+            ran.append(checks_region_runs(compiled, key_pins) - before)
+            where = f"call {call}"
+            self.assertEqual(got[0] is x, want[0] is x, msg=where)
+            self.assertEqual([t.is_pinned() for t in got], [True, False], msg=where)
+            self.assertEqual(got, want, atol=0, rtol=0, msg=where)
+        # A region ran for the tensor of the trace, also after the other.
+        self.assertEqual(ran[5], 1, msg=str(ran))
+        self.assertEqual(ran[10], 1, msg=str(ran))
 
     @unittest.skipUnless(torch.cuda.device_count() > 1, "needs two devices of one type")
     @checks_isolated
@@ -2915,6 +2985,9 @@ class TestVmCallLists(TestCase):
         self.assertEqual(h.stopped, (0, "class", True, {}))
         self.assertEqual(ran, [])
 
+    # (In a process of its own: from an assignment to torch.Tensor on, the
+    # process has no region and no operator made an aten operator.)
+    @checks_isolated
     def test_a_class_that_changed_since_the_list_was_made(self):
         ran, T, P = [], torch.Tensor, torch.nn.Parameter
         plus = _cl_entry(("binary", "+"), [("in", 0), ("in", 1)], out=0, flags=["pure"])
@@ -12543,9 +12616,11 @@ TORCH_NORMS = {
 # table: entries of the C API that run no code (types, fields, the items of
 # exact tuples, lists and dicts, texts), functions of the executor that
 # read and record, and one table made on first use (imports.rs names(),
-# from C-level dicts). A name that is not here is a way into Python until
+# from C-level dicts: `Once::plain`, the cell for a value whose making runs
+# no Python code). A name that is not here is a way into Python until
 # it was looked at and is written here.
 RULES_LICENSE_NAMES = [
+    "Once::plain",
     "ffi::PyBool_Type",
     "ffi::PyBytes_Type",
     "ffi::PyCFunctionObject",
@@ -12655,7 +12730,8 @@ def rules_license_reach(rules):
     }
     library = {"Box", "Vec", "HashMap", "OnceLock", "CStr", "String"}
     library |= {"std", "str", "u8", "usize"}
-    words = ("py", "Python", "Bound", "pyo3", "get_or_init", "assume_attached")
+    words = ("py", "Python", "Bound", "pyo3", "get_or_init", "get_or_make")
+    words += ("assume_attached",)
 
     def named(file, name):
         if (file, name) in bodies:
@@ -12936,12 +13012,15 @@ class TestVmRulesTorchWrites(TestCase):
             self.assertIn(function, reach)
         # The functions of the table's source that name pyo3, call Python
         # or make something on first use: the makers (called from where a
-        # function goes onto the executor), the doors for tests, and the
+        # function goes onto the executor: `ready`, and `init` for a door
+        # that Python calls without it), the doors for tests, and the
         # hand-over of written tensors to today's trace, which the executor
         # calls behind the license (covered.rs) and the license does not.
         self.assertEqual(
             python,
             {
+                ("mod.rs", "ready"),
+                ("mod.rs", "init"),
                 ("callees.rs", "ready"),
                 ("groups.rs", "ready"),
                 ("dump.rs", "_rules_callee_kind"),
@@ -12949,6 +13028,8 @@ class TestVmRulesTorchWrites(TestCase):
                 ("dump.rs", "_rules_hear"),
                 ("dump.rs", "_rules_unheard"),
                 ("imports.rs", "names"),
+                ("torch.rs", "ready"),
+                ("torch.rs", "make_members"),
                 ("torch.rs", "members"),
                 ("torch/sampled.rs", "domain_switches"),
                 ("torch/writes.rs", "hand_over"),
@@ -12963,7 +13044,9 @@ class TestVmRulesTorchWrites(TestCase):
         self.assertNotRegex(
             body, r"Python::attach|py\.|\.call|PyObject_|PyImport_Import\w"
         )
-        # Each maker is called from ready() and from the doors only.
+        # Each maker is called from ready() and from the doors only: the
+        # table of members is made by `MEMBERS.ready` there, and asked for
+        # (made if a door came without ready()) by members().
         callers = collections.defaultdict(set)
         for path in glob.glob(os.path.join(rules, "**", "*.rs"), recursive=True):
             with open(path) as f:
@@ -12974,14 +13057,13 @@ class TestVmRulesTorchWrites(TestCase):
                     r"\s*(?:pub(?:\([a-z]+\))? )?(?:unsafe )?fn (\w+)", line
                 )
                 inside = named.group(1) if named else inside
-                for maker in ("members", "domain_switches"):
-                    if re.search(rf"\b{maker}\(\)", line) and not named:
+                for maker in ("members", "domain_switches", "MEMBERS.ready"):
+                    if re.search(rf"\b{re.escape(maker)}\(", line) and not named:
                         callers[maker].add((os.path.relpath(path, rules), inside))
         doors = ("", "_forms", "_domain", "_befores")
         doors = {("torch.rs", f"_rules_torch{x}") for x in doors}
-        self.assertEqual(
-            callers["members"], {("torch.rs", "ready"), ("torch.rs", "table")} | doors
-        )
+        self.assertEqual(callers["members"], {("torch.rs", "table")} | doors)
+        self.assertEqual(callers["MEMBERS.ready"], {("torch.rs", "ready")})
         self.assertEqual(callers["domain_switches"], {("torch.rs", "ready")})
         # What tells the kind of a callee is made by the one function that
         # makes every family's tables (and by nothing under a trace).
@@ -12992,7 +13074,7 @@ class TestVmRulesTorchWrites(TestCase):
             for inside, body in re.findall(
                 r"fn (\w+)[^{]*\{(.*?)\n\}", text, flags=re.DOTALL
             ):
-                if re.search(r"\b(callees|groups)::ready\(\)", body):
+                if re.search(r"\b(callees|groups)::ready\(py\)", body):
                     made_by.add((os.path.relpath(path, rules), inside))
         self.assertEqual(made_by, {("mod.rs", "ready")})
 
@@ -25478,22 +25560,13 @@ TWO_WAYS = {
     ),
 }
 # The ways in which a list inside the arguments is one object with another
-# way to it on some calls: the words of the refusal, and the phases of those
-# calls. No region runs on them.
+# way to it on some calls: the phases of those calls. A region runs on them
+# that is entered only by a call that brings that object.
 TWO_WAYS_ONE = {
-    "list_arg_is_global_list": (
-        "another way too",
-        ("A", "both_same", "items_replaced"),
-    ),
-    "list_arg_is_module_attr": (
-        "another way too",
-        ("A", "both_same", "items_replaced"),
-    ),
-    "dict_arg_holds_global_list": (
-        "another way too",
-        ("A", "both_same", "items_replaced"),
-    ),
-    "list_arg_apart_other_items": ("another way too", ("arg_is_global",)),
+    "list_arg_is_global_list": ("A", "both_same", "items_replaced"),
+    "list_arg_is_module_attr": ("A", "both_same", "items_replaced"),
+    "dict_arg_holds_global_list": ("A", "both_same", "items_replaced"),
+    "list_arg_apart_other_items": ("arg_is_global",),
 }
 # The other way's expression for the object itself, by way.
 TWO_WAYS_OTHER = {
@@ -25666,9 +25739,9 @@ class TestVmTwoWays(TestCase):
     region finds a list, a dict or another container inside its arguments
     by where it is in them, and what its run read of one it also came by
     through a global, an attribute or an item would be the argument's from
-    then on. Such a trace is no region. A tensor with two ways to it is held to being the traced object,
-    a tuple is read through; a list with two ways to it that the body reads
-    through its argument alone keeps its region."""
+    then on. Such a region is entered only by a call whose argument holds
+    that very object there (TestVmOneOrTwoObjects). A tensor with two ways
+    to it is held to being the traced object, a tuple is read through."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -25730,11 +25803,12 @@ class TestVmTwoWays(TestCase):
 
     def regions_as_promised(self, way, phases, ran, places, traced=True):
         if way in TWO_WAYS_ONE:
-            words, one = TWO_WAYS_ONE[way]
-            self.assertEqual([p for p, r in zip(phases, ran) if r and p in one], [])
-            whys = [str(w) for p in places for _, w in p.get("traces") or ()]
+            # A region ran on a call that brought the one object.
+            one = TWO_WAYS_ONE[way]
             if traced:
-                self.assertTrue(any(words in w for w in whys), msg=str(places))
+                self.assertTrue(
+                    any(r for p, r in zip(phases, ran) if p in one), msg=str(places)
+                )
         elif way != "module_list_read_twice":
             # (There the list is handed to the block in which a member
             # writes it, and that block reads it again.) A region ran on the
@@ -25807,37 +25881,38 @@ class TestVmTwoWays(TestCase):
         )
         return phases, *self.beside_eager(source, "0", phases)
 
-    def refused_for_two_ways(self, phases, ran, places, one=("A",)):
-        self.assertEqual([p for p, r in zip(phases, ran) if r and p in one], [])
-        whys = [str(w) for p in places for _, w in p.get("traces") or ()]
-        self.assertTrue(any("another way too" in w for w in whys), msg=str(places))
+    def a_region_for_each(self, phases, ran, places, one=("A",)):
+        # A region ran on a call that brought the one object, and (where
+        # there are such calls) on a call that brought another.
+        ran_in = {p in one for p, r in zip(phases, ran) if r}
+        self.assertEqual(ran_in, {p in one for p in phases}, msg=str(places))
 
     @parametrize("kind", ["dict", "OrderedDict", "closure"])
     @checks_isolated
     def test_every_kind_of_holder_is_held_alike(self, kind):
-        self.refused_for_two_ways(*self.kind_beside_eager(kind))
+        self.a_region_for_each(*self.kind_beside_eager(kind))
 
-    @parametrize("loss", ["a_list_handed_to_a_block_and_read_again", "a_namedtuple"])
+    @parametrize("back", ["a_list_handed_to_a_block_and_read_again", "a_namedtuple"])
     @checks_isolated
-    def test_a_region_that_this_rule_costs(self, loss):
-        # LOSSES, pinned to be seen when they are won back: each had a
-        # region that was right before the rule, and is refused by it.
-        if loss == "a_namedtuple":
-            # The items of a namedtuple with two ways to it were read
-            # right: the reads go through a tuple of any class to its
-            # items. It is refused as every holder that is no exact tuple.
-            self.refused_for_two_ways(*self.kind_beside_eager("namedtuple"))
+    def test_a_region_that_a_refusal_would_cost(self, back):
+        # Each had a region that was right before such a trace was held to
+        # anything, and has one again now that it is held by a check.
+        if back == "a_namedtuple":
+            # The items of a namedtuple with two ways to it are read right
+            # either way: the reads go through a tuple of any class to its
+            # items.
+            self.a_region_for_each(*self.kind_beside_eager("namedtuple"))
             return
         # `ws = m.ps; torch._foreach_mul_(ws, 1.5); ... m.ps[0] ...`: the
         # list is an input of the block in which the member writes it, and
         # the block reads it again from where it came. The two are one
-        # list on every call, which nothing tells the region.
+        # list on every call.
         way = "module_list_read_twice"
         call, base = TWO_WAYS_CALLS["torch._foreach_mul_", ""]
         phases = two_ways_phases(way)
         source = two_ways_source(way, call, base, (4, 6), "0")
         ran, places = self.beside_eager(source, "0", phases)
-        self.refused_for_two_ways(phases, ran, places, set(phases))
+        self.assertTrue(any(ran), msg=str(places))
 
     def test_the_words_of_the_refusal(self):
         import torch._rust_inductor as tracer
@@ -25845,12 +25920,4153 @@ class TestVmTwoWays(TestCase):
         def led(*to):
             return types.SimpleNamespace(values=lambda holders: list(to))
 
+        # A holder the reads lead to that is somewhere a region cannot come
+        # by without running code, or that the call did not hand over.
         held = [{"k": 1}, [torch.ones(2)]]
-        self.assertIsNone(tracer._two_ways(led(), held))
-        said = tracer._two_ways(led(1), held)
+        placed = [(held[0], 1, [])]
+        self.assertEqual(tracer._one_or_two(led(), held, [], set()), (None, None))
+        said, asks = tracer._one_or_two(led(1), held, placed, set())
         self.assertIn("its run came by a list inside its arguments", said)
         self.assertIn("another way too", said)
-        self.assertIn("a dict", tracer._two_ways(led(0, 1), held))
+        self.assertIsNone(asks)
+        said, _ = tracer._one_or_two(led(0), held, placed, {id(held[0])})
+        self.assertIn("a dict", said)
+
+
+# The programs of TestVmOneOrTwoObjects. A holder of two tensors (KINDS: how
+# it is made, its two items through the name ``{h}``) is handed to f at a
+# place of its arguments, and f comes by the global holder H another way too
+# (WAYS: what is set up around ``{made}``, f's parameter, the holder through
+# it, the other way, what is handed with the holder ``{o}``). On a "same" call
+# the two are one object, on an "other" call the argument's is a fresh holder
+# of two other tensors.
+ONE_OR_TWO_KINDS = {
+    "list": ("[{a}, {b}]", "{h}[0]", "{h}[1]"),
+    "dict": ("{{'a': {a}, 'b': {b}}}", "{h}['a']", "{h}['b']"),
+    "OrderedDict": ("collections.OrderedDict(a={a}, b={b})", "{h}['a']", "{h}['b']"),
+    "namedtuple": ("Pair({a}, {b})", "{h}.a", "{h}.b"),
+}
+ONE_OR_TWO_WAYS = {
+    "argument_and_global": ("H = {made}", "h", "h", "H", "{o}"),
+    "argument_and_attribute": (
+        "class Box:\n    pass\nM = Box()\nM.h = {made}\nH = M.h",
+        "h",
+        "h",
+        "M.h",
+        "{o}",
+    ),
+    "argument_and_item_of_a_global_dict": (
+        "CFG = {{'h': {made}}}\nH = CFG['h']",
+        "h",
+        "h",
+        "CFG['h']",
+        "{o}",
+    ),
+    "in_a_list_argument": ("H = {made}", "box", "box[1]", "H", "[x, {o}]"),
+    "in_a_dict_argument": (
+        "H = {made}",
+        "box",
+        "box['h']",
+        "H",
+        "{{'n': 2, 'h': {o}}}",
+    ),
+    "in_a_tuple_in_a_list_argument": (
+        "H = {made}",
+        "box",
+        "box[0][1]",
+        "H",
+        "[(1, {o})]",
+    ),
+}
+# A list where a region cannot come by it without running code of the
+# program: as ONE_OR_TWO_WAYS, the holder a list.
+ONE_OR_TWO_NO_PLACE = {
+    "in_an_OrderedDict_argument": (
+        "H = {made}",
+        "box",
+        "box['h']",
+        "H",
+        "collections.OrderedDict(h={o})",
+    ),
+    "in_a_cell_of_a_function_argument": (
+        "H = {made}\ndef make(h):\n    def g():\n        return h\n    return g",
+        "box",
+        "box()",
+        "H",
+        "make({o})",
+    ),
+}
+# Fewer than 35 calls each: several programs share a process, and none of
+# them is asked which of its calls was traced.
+ONE_OR_TWO_ORDERS = {
+    "same_first": ["same"] * 6 + ["other"] * 4 + ["same"] * 4,
+    "other_first": ["other"] * 6 + ["same"] * 4 + ["other"] * 4,
+    "alternating": ["same", "other"] * 7,
+    "warm_up": ["same"] * 5 + ["other"] * 15 + ["same", "other"] * 4,
+}
+ONE_OR_TWO_MISS = "which of its arguments' objects are one object"
+
+
+def one_or_two_source(way, kind, phases, tag):
+    setup, param, holder, other, handed = way
+    made, first, second = ONE_OR_TWO_KINDS[kind]
+    return (
+        "import collections\nimport torch\n"
+        "T = [torch.full((4, 6), float(k + 1)) for k in range(4)]\n"
+        "Pair = collections.namedtuple('Pair', 'a b')\n"
+        f"{setup.format(made=made.format(a='T[0]', b='T[1]'))}\n"
+        f"def f{tag}(x, {param}):\n    y = x * 2\n"
+        f"    q = (({first.format(h=holder)}) * 2 + ({second.format(h=other)}) * 3 + 1).cos() * 3\n"
+        f"    k = 2.0 if {holder} is {other} else 3.0\n"
+        "    return (y + 1).cos().tanh(), (q * k).tanh()\n"
+        f"PHASES = {phases!r}\ndef args(call):\n"
+        "    x = torch.randn(4, 6, generator=torch.Generator().manual_seed(call))\n"
+        f"    o = H if PHASES[call] == 'same' else {made.format(a='T[2]', b='T[3]')}\n"
+        f"    return (x, {handed.format(o='o')})\n"
+    )
+
+
+@instantiate_parametrized_tests
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmOneOrTwoObjects(TestCase):
+    """What a trace took for granted about which objects are one object is
+    asked of every call that would enter its region. A holder inside the
+    arguments (a list, a dict, an OrderedDict, a namedtuple) that the traced
+    body also came by through a read is that very object on the call, and
+    one the reads did not lead to is none of the objects they led to; a call
+    of which that does not hold runs as written (a miss with a name of its
+    own) and its place is traced again for it. So the program is eager's on
+    every call, in whichever order the two kinds of call come, and each
+    kind gets a region. A holder at a place a region cannot come by without
+    running code of the program, with another way to it, is no region."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def beside_eager(self, source, tag, phases):
+        """Per call, the places of the program (by their lines) of which a
+        region ran; and the places. What f returns is eager's on every call,
+        bit for bit."""
+        eager, traced = {}, {}
+        exec(compile(source, "<one or two>", "exec"), eager)
+        exec(compile(source, "<one or two>", "exec"), traced)
+        compiled = vm(traced["f" + tag], passes=CHECKS_EARLY)
+
+        def places():
+            return [r for r in vm.regions(compiled) if r["function"] == "f" + tag]
+
+        def runs():
+            return {tuple(r["lines"]): r.get("runs") or 0 for r in places()}
+
+        ran = []
+        for call, phase in enumerate(phases):
+            want = checks_outcome(eager["f" + tag], *eager["args"](call))
+            before = runs()
+            got = checks_outcome(compiled, *traced["args"](call))
+            ran.append({at for at, n in runs().items() if n > before.get(at, 0)})
+            self.assertTrue(
+                two_ways_bytes(got) == two_ways_bytes(want),
+                msg=f"call {call} ({phase})",
+            )
+        return ran, places()
+
+    @parametrize("way", list(ONE_OR_TWO_WAYS))
+    @checks_isolated
+    def test_each_kind_of_call_is_eagers_and_gets_its_region(self, way):
+        cells = [(k, o) for k in ONE_OR_TWO_KINDS for o in ONE_OR_TWO_ORDERS]
+        for n, (kind, order) in enumerate(cells):
+            with self.subTest(kind=kind, order=order):
+                phases = ONE_OR_TWO_ORDERS[order]
+                source = one_or_two_source(ONE_OR_TWO_WAYS[way], kind, phases, str(n))
+                ran, places = self.beside_eager(source, str(n), phases)
+                # One place holds the holder: it turned a call of the other
+                # kind away by name, and a region of it ran for the one
+                # object and for two.
+                held = [p for p in places if p["misses"].get(ONE_OR_TWO_MISS)]
+                self.assertEqual(len(held), 1, msg=str(places))
+                at = tuple(held[0]["lines"])
+                self.assertEqual(
+                    {p for p, r in zip(phases, ran) if at in r},
+                    {"same", "other"},
+                    msg=str(places),
+                )
+                if order == "warm_up":
+                    # Both regions are there once the calls alternate.
+                    self.assertTrue(all(at in r for r in ran[-8:]), msg=str(ran))
+
+    @parametrize("way", list(ONE_OR_TWO_NO_PLACE))
+    @checks_isolated
+    def test_a_holder_at_no_place_with_two_ways_to_it_is_no_region(self, way):
+        phases = ONE_OR_TWO_ORDERS["same_first"]
+        source = one_or_two_source(ONE_OR_TWO_NO_PLACE[way], "list", phases, "0")
+        ran, places = self.beside_eager(source, "0", phases)
+        # The place that holds the holder is no region, in the words of
+        # the refusal; the rest of f is.
+        refused = [p for p in places if "another way too" in str(p.get("why"))]
+        self.assertEqual(len(refused), 1, msg=str(places))
+        self.assertEqual(refused[0]["state"], "refused")
+        self.assertFalse(any(tuple(refused[0]["lines"]) in r for r in ran))
+
+    def test_the_holders_that_have_a_place(self):
+        import torch._rust_inductor as tracer
+
+        Pair = collections.namedtuple("Pair", "a b")
+        t = torch.ones(2)
+        inner, in_pair, in_dict, cell_list = [t], [t], {"k": t}, [t]
+
+        def g():
+            return cell_list
+
+        args = (t, [inner, (1, in_dict)], Pair(in_pair, 2), g, {"a": 1, "b": inner})
+        plan = [("tensor",), ("tree",), ("tree",), ("tree",), ("tree",)]
+        placed, unplaced = tracer._places(args, plan)
+        found = sorted((i, steps) for _, i, steps in placed)
+        self.assertEqual(
+            found,
+            [
+                (1, []),
+                (1, [(0, 0)]),
+                (1, [(0, 1), (0, 1)]),
+                (2, []),
+                (3, []),
+                (4, []),
+                (4, [(1, 1)]),
+            ],
+        )
+        # (A namedtuple is flattened to its leaves: a list inside it is
+        # no holder of its own to the structure check.)
+        self.assertEqual(unplaced, {id(cell_list), id(g.__closure__[0])})
+        # Every holder that is checked by its structure is one or the other.
+        holders = {id(h) for h in tracer._tree_holders(args, plan)}
+        self.assertEqual(holders, {id(h) for h, _, _ in placed} | unplaced)
+
+
+# Threads that call functions of torch.vm together (TestVmLocks): four threads
+# (sixteen in one member) that start together, sixteen calls each, every result
+# compared with eager. The interpreter takes the GIL from a thread every 10
+# microseconds here, so a thread that runs Python code while it holds a lock of
+# the engine meets the threads that wait for it. What each member adds:
+LOCKS_MEMBERS = {
+    "cold": "no call before the threads start; the helper computes on tensors",
+    "tensor": "the helper makes torch.tensor of lists of numbers",
+    "as_tensor": "the helper makes torch.as_tensor of lists of numbers",
+    "shared_helper": "two functions that call one helper, half of the threads each",
+    "traces_meanwhile": "a thread traces a place again while the others enter its regions",
+    "asked_meanwhile": "a thread asks vm.regions and vm.explain while the others run",
+    "effects": "Effects() in the pass list, and the body writes an attribute",
+    "raises": "the body raises in some of the calls",
+    "sixteen": "sixteen threads",
+    "pool": "the threads of a concurrent.futures.ThreadPoolExecutor",
+    "collector": "gc.set_threshold(1), and garbage whose collection runs Python code",
+    "warm": "eight calls on the main thread before the threads start",
+}
+# How often each member runs: each run is one process, and what is made on
+# first use is made once in a process.
+LOCKS_RUNS = 3
+
+LOCKS_PROGRAM = r"""
+import concurrent.futures
+import gc
+import sys
+import threading
+
+import torch
+from torch import vm
+
+torch.set_num_threads(1)
+variant = sys.argv[1]
+threads = 16 if variant == "sixteen" else 4
+calls = 16
+# The interpreter takes the GIL from a thread after this long: a thread that runs Python code while it
+# holds something another thread waits for meets that thread.
+sys.setswitchinterval(1e-5)
+PASSES = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+if variant == "effects":
+    PASSES = (*PASSES, vm.passes.Effects())
+
+
+class H:
+    pass
+
+
+class Cycle:
+    # Garbage only the collector frees, and freeing it runs Python code.
+    freed = 0
+
+    def __init__(self):
+        self.me = self
+
+    def __del__(self):
+        Cycle.freed += 1
+
+
+def make(h, x, y):
+    if variant == "tensor":
+        return torch.tensor(h.any)
+    if variant == "as_tensor":
+        return torch.as_tensor(h.any)
+    return (y * 2 + h.k).cos()
+
+
+def body(h, x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    if variant == "raises" and h.k == 2.0:
+        raise ValueError(float(y.sum()))
+    if variant == "effects":
+        h.seen = h.k
+    t = make(h, x, y)
+    return (y.exp() * 3).sum() + t.real.sum(), t
+
+
+def other(h, x):
+    y = (x.cos() * 3).sin() + 2
+    t = make(h, x, y)
+    return (y * t.real.sum()).sum(), t
+
+
+VALS = {k: [[1.0 + k, 2.0], [3.0, 4.0 + k], 1 + 2j, [5, 6 + k]] for k in range(threads)}
+COMPILED = [vm(body, passes=PASSES), vm(other, passes=PASSES)]
+EAGER = [body, other]
+
+
+def which(k):
+    # Different compiled functions that share a helper.
+    return k % 2 if variant == "shared_helper" else 0
+
+
+def args(k, i):
+    h = H()
+    h.k = float((i // 5) % 4 + k % 3)
+    h.any = VALS[k][(i // 5) % 4]
+    # A thread traces a place again (a size no call had) while the others enter its regions.
+    n = 4 + k + i // 6 if variant == "traces_meanwhile" and i % 3 == 2 else 4
+    return h, torch.full((n,), float(i + 1 + 100 * k))
+
+
+def one(fn, k, i):
+    h, x = args(k, i)
+    try:
+        return ("returned", fn(h, x), getattr(h, "seen", None))
+    except ValueError as e:
+        return ("raised", e.args, getattr(h, "seen", None))
+
+
+OUT = {k: [] for k in range(threads)}
+START = threading.Barrier(threads)
+DONE = threading.Event()
+
+
+def work(k):
+    if variant != "pool":
+        START.wait()
+    if variant == "collector" and k == 0:
+        gc.set_threshold(1)
+    for i in range(calls):
+        if variant == "collector":
+            Cycle()
+        OUT[k].append((i, one(COMPILED[which(k)], k, i)))
+
+
+def asks():
+    # A thread that asks what the engine did while the others run.
+    n = 0
+    while not DONE.is_set():
+        n += len(vm.regions(COMPILED[0])) + len(vm.explain(COMPILED[0]))
+    return n
+
+
+if variant == "warm":
+    for i in range(8):
+        one(COMPILED[0], 0, i)
+asker = threading.Thread(target=asks) if variant == "asked_meanwhile" else None
+if asker:
+    asker.start()
+if variant == "pool":
+    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+        list(pool.map(work, range(threads)))
+else:
+    workers = [threading.Thread(target=work, args=(k,)) for k in range(threads)]
+    [t.start() for t in workers]
+    [t.join() for t in workers]
+DONE.set()
+if asker:
+    asker.join()
+gc.set_threshold(700)
+
+
+def same(got, want):
+    if got[0] != want[0] or got[2] != want[2]:
+        return False
+    if got[0] == "raised":
+        return got[1] == want[1]
+    return all(a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b) for a, b in zip(got[1], want[1]))
+
+
+bad = raised = 0
+for k in range(threads):
+    for i, got in OUT[k]:
+        want = one(EAGER[which(k)], k, i)
+        raised += got[0] == "raised"
+        if not same(got, want):
+            bad += 1
+            if bad < 4:
+                print("DIFF thread", k, "call", i, got, want)
+rows = [r for fn in COMPILED for r in vm.regions(fn)]
+runs = sum(r["runs"] for r in rows if r["state"] == "region")
+print("calls", sum(len(v) for v in OUT.values()), "differ", bad, "raised", raised, "region runs", runs)
+print("locks", sorted(torch._rust._locks().items()))
+"""
+
+# Programs that force a moment (TestVmLocks), by member; each prints "calls N
+# differ D ..." and what the engine counted of its locks, by file.
+LOCKS_FORCED = r"""
+import builtins
+import ctypes
+import gc
+import multiprocessing
+import os
+import select
+import signal
+import sys
+import threading
+import time
+import types
+
+import torch
+from torch import vm
+
+# A crash of this program writes no core (PR_SET_DUMPABLE off).
+ctypes.CDLL(None).prctl(4, 0)
+torch.set_num_threads(1)
+member = sys.argv[1]
+sys.setswitchinterval(1e-6 if member.startswith(("sweep", "floats", "iter")) else 1e-5)
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+OUT = []  # (eager function, its arguments, what the compiled function gave)
+OUT_LOCK = threading.Lock()
+extra = ""
+
+
+class H:
+    pass
+
+
+def make(h, x, y):
+    return (y * 2 + h.k).cos()
+
+
+def body(h, x):
+    y = ((x.sin() * 2).cos() + 1).tanh()
+    t = make(h, x, y)
+    return (y.exp() * 3).sum() + t.real.sum(), t
+
+
+def other(h, x):
+    y = (x.cos() * 3).sin() + 2
+    t = make(h, x, y)
+    return (y * t.real.sum()).sum(), t
+
+
+def args(k, i):
+    h = H()
+    h.k = float((i // 5) % 4 + k % 3)
+    return h, torch.full((4,), float(i + 1 + 100 * k))
+
+
+def record(eager, arguments, got):
+    with OUT_LOCK:
+        OUT.append((eager, arguments, got))
+
+
+def loop(compiled, eager, k, calls):
+    for i in range(calls):
+        record(eager, args(k, i), compiled(*args(k, i)))
+
+
+def same(got, want):
+    pairs = zip(got, want) if isinstance(got, tuple) else [(got, want)]
+    return all(a.dtype == b.dtype and torch.equal(a, b) for a, b in pairs)
+
+
+def start(target, n):
+    threads = [threading.Thread(target=target, args=(k,)) for k in range(n)]
+    for t in threads:
+        t.start()
+    return threads
+
+
+if member in ("sweep_one", "sweep_two"):
+    # A frame of f that began on f's first plan ends, and sweeps f's plans,
+    # at the moment another thread is making f's next plan: that plan holds
+    # `&`, `|` and `^` of tensors for the first time in the process, and
+    # torch.ops resolves an overload it has not met by Python code. A cfg
+    # pass that changes nothing lets the waiting frame go when f's code is
+    # planned again. sweep_two: the planning thread calls another function
+    # meanwhile, so no frame of f runs then.
+    GATE1, GATE2 = threading.Lock(), threading.Lock()
+    GATE1.acquire()
+    GATE2.acquire()
+    ARMED, SEEN = [False], []
+
+    def lets_go(cfg: vm.Cfg):
+        if ARMED[0] and cfg.qualname == "f" and GATE2.locked():
+            GATE2.release()
+
+    P = (*vm.configure(vm.DEFAULT_PASSES, regions={"at": 8, "observe": 1}, pure_calls=1), lets_go)
+
+    def f(a, b, gate1, gate2, seen):
+        if gate1 is not None:
+            seen.append(1)
+            gate1.acquire()
+            r = ((a & b) | a) ^ b
+            seen.append(2)
+            gate2.acquire()
+            return r
+        return a + b
+
+    def f2(a, b):
+        return a * 2 + b
+
+    def waits(a, b):
+        return ((a & b) | a) ^ b
+
+    def plain(a, b):
+        return a + b
+
+    g, g2 = vm(f, passes=P), vm(f2, passes=P)
+    a, b = torch.tensor([1, 2, 3, 12]), torch.tensor([3, 3, 5, 10])
+    B = threading.Thread(target=lambda: record(waits, (a, b), g(a, b, GATE1, GATE2, SEEN)))
+    B.start()
+
+    def seen(n):
+        while len(SEEN) < n:
+            time.sleep(0.001)
+        time.sleep(0.05)
+
+    seen(1)
+    if member == "sweep_two":
+        record(plain, (a, b), g(a, b, None, None, None))
+        GATE1.release()
+        seen(2)
+        for i in range(8):
+            ARMED[0] = i == 6
+            record(f2, (a, b), g2(a, b))
+            if i == 6:
+                B.join(20)
+        for i in range(6):
+            record(plain, (a, b), g(a, b, None, None, None))
+    else:
+        for i in range(1, 14):
+            ARMED[0] = i == 6
+            record(plain, (a, b), g(a, b, None, None, None))
+            if i == 1:
+                GATE1.release()
+                seen(2)
+            if i == 6:
+                B.join(20)
+    B.join(20)
+    extra = f"waiting frame ended {not B.is_alive()}"
+elif member in ("fin_hook", "fin_pure", "fin_plans"):
+    # A finalizer of the program that calls a compiled function runs where
+    # the engine lets go of the last reference to its object: the cfg-pass
+    # hook it replaces, the list of pure callables it replaces, a plan it
+    # frees (which pinned the object as a callee).
+    FIN = []
+
+    def helper(x, k):
+        y = ((x.sin() * 2).cos() + k).tanh()
+        return (y.exp() * 3).sum(), y
+
+    G = vm(helper, passes=EARLY)
+
+    def finalized(k):
+        FIN.append(k)
+        if len(FIN) < 50:
+            x = torch.full((4,), 50.0 + k)
+            record(helper, (x, k), G(x, k))
+
+    class Pass:
+        def __init__(self, k):
+            self.k = k
+
+        def __call__(self, cfg: vm.Cfg):
+            return None
+
+        def __del__(self, done=finalized, ending=sys.is_finalizing):
+            if not ending():
+                done(self.k)
+
+    class Callee(Pass):
+        def __call__(self, x):
+            return x.cos() + self.k
+
+    if member == "fin_hook":
+
+        def another(x, k):
+            y = ((x.cos() * 3).sin() + k).tanh()
+            return (y * y).sum(), y
+
+        for r in range(5):
+            compiled = vm(another, passes=(*EARLY, Pass(r)))
+            for i in range(5):
+                x = torch.full((4,), float(i + r))
+                record(another, (x, i), compiled(x, i))
+            del compiled
+            gc.collect()
+            x = torch.full((4,), 7.0 + r)
+            record(helper, (x, r), G(x, r))
+    elif member == "fin_pure":
+        for r in range(5):
+            torch._rust._set_cfg_pure_callables([Callee(r)])
+            torch._rust._set_cfg_pure_callables([])
+            x = torch.full((4,), 7.0 + r)
+            record(helper, (x, r), G(x, r))
+    else:
+        HELP = Callee(0)
+
+        def calls(x, k):
+            y = HELP((x.sin() * 2).cos())
+            return (y.exp() * k).sum(), y
+
+        def called(x, k, hk):
+            y = (x.sin() * 2).cos().cos() + hk
+            return (y.exp() * k).sum(), y
+
+        C = vm(calls, passes=EARLY)
+        for r in range(6):
+            for i in range(6):
+                x = torch.full((4,), float(i + r))
+                record(called, (x, i, HELP.k), C(x, i))
+            HELP = Callee(r + 1)
+            gc.collect()
+    extra = f"finalizers ran {len(FIN) > 0}"
+elif member in ("fork", "mpfork"):
+    # The process forks while three threads are inside compiled calls; the
+    # child (which has the forking thread only) calls the function.
+    G = vm(body, passes=EARLY)
+    STOP = threading.Event()
+
+    def spin(k):
+        i = 0
+        while not STOP.is_set():
+            record(body, args(k, i % 20), G(*args(k, i % 20)))
+            i += 1
+
+    def child(i):
+        return same(G(*args(7, i)), body(*args(7, i)))
+
+    threads = start(spin, 3)
+    time.sleep(0.3)
+    if member == "mpfork":
+        with multiprocessing.get_context("fork").Pool(2) as pool:
+            try:
+                oks = pool.map_async(child, range(12)).get(timeout=40)
+                outs = ["ok" if ok else "DIFF" for ok in oks]
+            except multiprocessing.TimeoutError:
+                outs = ["HUNG"]
+    else:
+        outs = []
+        for r in range(6):
+            rd, wr = os.pipe()
+            pid = os.fork()
+            if pid == 0:
+                os.write(wr, b"ok" if all(child(i) for i in range(8)) else b"DIFF")
+                os._exit(0)
+            os.close(wr)
+            ready, _, _ = select.select([rd], [], [], 30)
+            outs.append(os.read(rd, 10).decode() if ready else "HUNG")
+            if not ready:
+                os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(rd)
+            time.sleep(0.02)
+    STOP.set()
+    for t in threads:
+        t.join()
+    extra = f"children {sorted(set(outs))}"
+elif member in ("signal", "signal_first"):
+    # A signal handler that calls a compiled function, every two
+    # milliseconds from before the first compiled call of the process,
+    # while the main thread and two more call another. signal_first: the
+    # main thread alone, so that the handler runs inside the Python code
+    # that makes the engine's tables and nobody else makes them.
+    G, G2 = vm(body, passes=EARLY), vm(other, passes=EARLY)
+    SIG = []
+
+    def handler(signum, frame):
+        # (It takes no lock of the program: it may have interrupted the
+        # thread that holds one.)
+        if len(SIG) < 200:
+            j = len(SIG)
+            SIG.append((other, args(6, j % 20), G2(*args(6, j % 20))))
+
+    signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, 0.002, 0.002)
+    threads = start(lambda k: loop(G, body, k + 1, 30), 0 if member == "signal_first" else 2)
+    loop(G, body, 0, 60)
+    for t in threads:
+        t.join()
+    signal.setitimer(signal.ITIMER_REAL, 0, 0)
+    OUT += SIG
+    extra = f"the handler ran {len(SIG) > 0}"
+elif member == "resolves":
+    # One thread: a plan that holds `&` and `^` of tensors for the first time
+    # in the process (torch.ops resolves the overloads by Python code),
+    # with the frame hook kept installed: a Python frame entered under a
+    # lock is counted wherever it is entered.
+    torch._rust._locks(watch=True)
+
+    def f(a, b):
+        return (a & b) ^ a
+
+    g = vm(f, passes=EARLY)
+    a, b = torch.tensor([True, False, True, True]), torch.tensor([True, True, False, True])
+    for i in range(8):
+        record(f, (a, b), g(a, b))
+    resolved = torch.ops.__dict__["aten"].__dict__
+    extra = f"resolved {sorted(k for k in ('__and__', '__xor__') if 'Tensor' in resolved[k].__dict__)}"
+elif member in ("probe", "probe_off", "probe_two"):
+    # What the count sees of a break of the rule, by the one function of the
+    # extension that breaks it: it calls its argument under a lock.
+    # probe: one thread, off the executor, the frame hook kept installed.
+    # probe_off: the same without the hook: such a frame is not seen.
+    # probe_two: a second thread finds the lock taken (the first sleeps
+    # under it, without the GIL): it waits without the GIL, and both end.
+    G = vm(body, passes=EARLY)
+    loop(G, body, 0, 4)
+    if member != "probe_off":
+        torch._rust._locks(watch=True)
+    if member == "probe_two":
+        threads = start(lambda k: torch._rust._locks(probe=lambda: time.sleep(0.3)), 2)
+        for t in threads:
+            t.join(30)
+        extra = f"both ended {not any(t.is_alive() for t in threads)}"
+    else:
+        torch._rust._locks(probe=lambda: None)
+    loop(G, body, 1, 4)
+elif member in ("floats_one", "floats_three"):
+    # An operand that is no exact float at an instruction whose operands a
+    # trace asks about (a float subclass handed to `max`, another one that
+    # is unpacked), after the program put a Python function in the place of
+    # `builtins.__import__`: the engine finds the class of its own stand-in
+    # for a float by an import, on a thread's first operand of that kind.
+    # The import is Python code now, and no lock is held over it.
+    class Plain(float):
+        pass
+
+    class Pair(float):
+        def __iter__(self):
+            return iter((float(self), 2.0))
+
+    def most(x, acc):
+        y = (x.sin() * 2).cos() + 1
+        m = max(acc, 1.0)
+        return (y.exp() * m).tanh().sum()
+
+    def unpacked(x, acc):
+        y = (x.sin() * 2).cos() + 1
+        a, b = acc
+        return ((y.exp() * a).tanh() + b).sum()
+
+    def warm(x):
+        return ((x.sin() * 2).cos() + 1).sum()
+
+    W = vm(warm, passes=EARLY)
+    for i in range(6):
+        x = torch.full((4,), float(i))
+        record(warm, (x,), W(x))
+    COMPILED = [(vm(most, passes=EARLY), most, Plain), (vm(unpacked, passes=EARLY), unpacked, Pair)]
+    IMPORTED = []
+    imports = builtins.__import__
+
+    def importing(name, *rest, **named):
+        IMPORTED.append(name)
+        return imports(name, *rest, **named)
+
+    builtins.__import__ = importing
+
+    # (Three threads: all call the first function, each with a float of
+    # its own, so that each traces a body of its own.)
+    three = member == "floats_three"
+
+    def floats(k):
+        for i in range(12):
+            for compiled, eager, cls in COMPILED[:1] if three else COMPILED:
+                x = torch.full((4,), float(i + 1 + 10 * k))
+                record(eager, (x, cls(2.0 + k)), compiled(x, cls(2.0 + k)))
+
+    for t in start(floats, 3 if three else 1):
+        t.join()
+    builtins.__import__ = imports
+    extra = f"the engine imported {'torch._rust_inductor' in IMPORTED}"
+elif member in ("iter_module", "iter_replaced"):
+    # Three threads whose traced bodies call `zip`, `enumerate` and `iter`,
+    # with the frame hook kept installed. iter_module: the program put a
+    # module of a class of its own, with a `__getattribute__` in Python, in
+    # the place of `builtins` in the table of modules: the engine asks that
+    # module nothing where it tells the interpreter's `iter` (it reads the
+    # function called), so no Python code runs where a table is made that
+    # says it runs none. iter_replaced: the program put a Python function
+    # in the place of `builtins.iter`: it is a frame like any other, and the
+    # interpreter's `iter` that it calls is told inside it.
+    torch._rust._locks(watch=True)
+    real, real_iter = sys.modules["builtins"], builtins.iter
+    ASKED, CALLED = [], []
+
+    class Module(types.ModuleType):
+        def __getattribute__(self, name):
+            ASKED.append(name)
+            return getattr(real, name)
+
+    def counted(*arguments):
+        CALLED.append(len(arguments))
+        return real_iter(*arguments)
+
+    def zips(x, ys):
+        y = (x.sin() * 2).cos() + 1
+        pairs = list(zip(ys, ys))
+        return (y.exp() * pairs[0][0]).tanh().sum()
+
+    def counts(x, ys):
+        y = (x.sin() * 2).cos() + 1
+        pairs = list(enumerate(ys))
+        return (y.exp() * pairs[1][1]).tanh().sum()
+
+    def iterates(x, ys):
+        y = (x.sin() * 2).cos() + 1
+        it = iter(ys)
+        first = next(it)
+        return (y.exp() * first).tanh().sum()
+
+    def warm(x):
+        return ((x.sin() * 2).cos() + 1).sum()
+
+    W = vm(warm, passes=EARLY)
+    for i in range(6):
+        x = torch.full((4,), float(i))
+        record(warm, (x,), W(x))
+    COMPILED = [(vm(f, passes=EARLY), f) for f in (zips, counts, iterates)]
+    if member == "iter_module":
+        sys.modules["builtins"] = Module("builtins")
+    else:
+        builtins.iter = counted
+
+    def iterating(k):
+        for i in range(8):
+            for compiled, eager in COMPILED:
+                x = torch.full((4,), float(i + 1 + 10 * k))
+                ys = [2.0 + k, 3.0]
+                record(eager, (x, ys), compiled(x, ys))
+
+    for t in start(iterating, 3):
+        t.join()
+    stood = isinstance(sys.modules["builtins"], Module) or builtins.iter is counted
+    sys.modules["builtins"], builtins.iter = real, real_iter
+    extra = f"the program's stood {stood} its iter ran {len(CALLED) > 0}"
+elif member == "loser":
+    # Two threads come to the door together and both make one table of the
+    # engine: its making iterates a list of torch's, which the program
+    # replaced by an object whose iterator waits until both threads are in
+    # the making. One copy is published and the other is dropped, under no
+    # lock: both threads end with eager's results, and the regions of a
+    # function called after run.
+    G, G2 = vm(body, passes=EARLY), vm(other, passes=EARLY)
+    kept = torch._tensor_classes
+    MAKERS = []
+
+    class Together:
+        def __iter__(self):
+            me = threading.get_ident()
+            if me not in MAKERS:
+                MAKERS.append(me)
+                until = time.time() + 20
+                while len(MAKERS) < 2 and time.time() < until:
+                    time.sleep(0.001)
+            return iter(kept)
+
+    torch._tensor_classes = Together()
+    for t in start(lambda k: loop(G, body, k, 6), 2):
+        t.join()
+    torch._tensor_classes = kept
+    h, x = args(0, 2)
+    for i in range(12):
+        record(other, (h, x), G2(h, x))
+    ran = sum(r["runs"] for r in vm.regions(G2) if r["state"] == "region")
+    extra = f"makers {len(MAKERS)} regions ran {ran > 0}"
+elif member == "planners":
+    # Two threads plan one code object again, twenty times each, while a
+    # third calls the function: a cfg pass of the program that changes
+    # nothing sleeps inside each planning, so that the other thread's
+    # planning begins while this one is in its Python code. The plan that
+    # is finished second finds the code's plan replaced: it is dropped,
+    # behind the lock, and its planner has the error.
+    PLANNED = {}
+
+    def slow(cfg: vm.Cfg):
+        if cfg.qualname in ("helper", "twice"):
+            time.sleep(0.002)
+
+    def helper(y, k):
+        return (y * 2 + k).cos()
+
+    def twice(a, b, k):
+        y = ((a.sin() * 2).cos() + 1).tanh()
+        m = (a.long() & b) | b
+        t = helper(y, k)
+        if float(y.sum()) > 100.0:
+            t = t + 1
+        z = (y.exp() * 3) + t * m.float()
+        return z.sum() + (z * z).mean(), m ^ b
+
+    P = (*vm.configure(vm.DEFAULT_PASSES, regions={"at": 4, "observe": 1}, pure_calls=1), slow)
+    G = vm(twice, passes=P)
+    b0 = torch.tensor([3, 3, 5, 10])
+    STOP = threading.Event()
+
+    def call(k, i):
+        a = torch.full((4,), float(i % 7 + 1 + k))
+        record(twice, (a, b0, k), G(a, b0, k))
+
+    def runner(k):
+        i = 0
+        while not STOP.is_set():
+            call(k + 1, i)
+            i += 1
+
+    def planner(k):
+        for r in range(20):
+            for code in (twice.__code__, helper.__code__):
+                try:
+                    torch._rust._reoptimize(code)
+                    how = "planned"
+                except RuntimeError as e:
+                    how = str(e)
+                with OUT_LOCK:
+                    PLANNED[how] = PLANNED.get(how, 0) + 1
+
+    for i in range(10):
+        call(0, i)
+    running, planners = start(runner, 1), start(planner, 2)
+    for t in planners:
+        t.join(60)
+    STOP.set()
+    running[0].join(20)
+    for i in range(10):
+        call(0, i)
+    ended = not any(t.is_alive() for t in planners + running)
+    extra = f"threads ended {ended} outcomes {sorted(PLANNED)}"
+elif member in ("first_two", "first_nested"):
+    # The first conversion of a code object runs Python code: the repr of
+    # each constant of the code (PyObject_Repr runs the signal handlers
+    # that are pending, on the main thread, and the collection that is due,
+    # on any thread). Here a constant whose repr is Python code stands for
+    # both, at a moment the program chooses.
+    # first_two: while the main thread converts `first`, another thread
+    # converts it too, to the end, and is inside a frame of it when the main
+    # thread's conversion ends; that frame then goes on.
+    # first_nested: the Python code inside the conversion calls the function
+    # itself, on the same thread (a signal handler does).
+    ENTERED, INSIDE, ENDED = threading.Event(), threading.Event(), threading.Event()
+    MAIN = threading.main_thread()
+    NESTED = []
+
+    def gate():
+        if threading.current_thread() is not MAIN and not INSIDE.is_set():
+            INSIDE.set()
+            ENDED.wait(30)
+
+    class Told:
+        def __repr__(self):
+            if threading.current_thread() is MAIN and not ENTERED.is_set():
+                ENTERED.set()
+                if member == "first_nested":
+                    x = torch.full((4,), 9.0)
+                    NESTED.append((plain_first, (x,), G(x, gate)))
+                else:
+                    INSIDE.wait(30)
+            return "Told()"
+
+    def first(x, gate):
+        y = (x.sin() * 2).cos()
+        gate()
+        z = (y + 1).tanh() * 3
+        return (z.exp() + y).sum(), z
+
+    def plain_first(x):
+        y = (x.sin() * 2).cos()
+        z = (y + 1).tanh() * 3
+        return (z.exp() + y).sum(), z
+
+    first.__code__ = first.__code__.replace(co_consts=(*first.__code__.co_consts, Told()))
+    G = vm(first, passes=EARLY)
+
+    def second():
+        ENTERED.wait(30)
+        x = torch.full((4,), 2.0)
+        record(plain_first, (x,), G(x, gate))
+
+    threads = [threading.Thread(target=second)] if member == "first_two" else []
+    for t in threads:
+        t.start()
+    x = torch.full((4,), 1.0)
+    record(plain_first, (x,), G(x, gate))
+    # What the main thread's conversion let go of is memory for these.
+    for k in range(40):
+        others = {}
+        exec(f"def other_{k}(x):\n    y = (x.cos() * {k + 2}).sin()\n    return (y + {k}).tanh().sum(), y\n", others)
+        fresh = others[f"other_{k}"]
+        record(fresh, (x,), vm(fresh, passes=EARLY)(x))
+    ENDED.set()
+    for t in threads:
+        t.join(30)
+    OUT += NESTED
+    for i in range(6):
+        x = torch.full((4,), 3.0 + i)
+        record(plain_first, (x,), G(x, gate))
+    ran = sum(r["runs"] for r in vm.regions(G) if r["state"] == "region")
+    ended = not any(t.is_alive() for t in threads)
+    extra = f"threads ended {ended} inside {INSIDE.is_set() or NESTED != []} regions ran {ran > 0}"
+elif member == "tables":
+    # The making of a table of the engine fails at the first call of the
+    # process: with an Exception (a name of torch it reads is not there),
+    # then with the program's interrupt (raised by what it iterates).
+    G = vm(body, passes=EARLY)
+    kept = torch._tensor_classes
+    del torch._tensor_classes
+    record(body, args(0, 0), G(*args(0, 0)))
+    rows = [why for name, line, why in torch._rust._cfg_left() if name == "*"]
+
+    class Interrupts:
+        def __iter__(self):
+            raise KeyboardInterrupt
+
+    torch._tensor_classes = Interrupts()
+    try:
+        G(*args(0, 1))
+        raised = False
+    except KeyboardInterrupt:
+        raised = True
+    torch._tensor_classes = kept
+    h, x = args(0, 2)
+    for i in range(12):
+        record(body, (h, x), G(h, x))
+    ran = sum(r["runs"] for r in vm.regions(G) if r["state"] == "region")
+    reported = len(rows) == 1 and "could not be made" in rows[0]
+    extra = f"reported {reported} interrupt raised {raised} regions ran {ran > 0}"
+else:
+    raise SystemExit(f"no member {member}")
+
+bad = sum(not same(got, eager(*arguments)) for eager, arguments, got in OUT)
+print("calls", len(OUT), "differ", bad, extra)
+told = {}
+for what, sites in torch._rust._locks().items():
+    told[what] = [os.path.basename(site.split(":")[0]) if ":" in site else "times" for site in sites]
+print("locks", sorted(told.items()))
+"""
+# The members: how many runs of each, what its first line ends with, and what
+# the engine counted (nothing, but for the members that break the rule).
+LOCKS_NOTHING = (
+    "[('held into python', []), ('made on the executor', []), ('waited', [])]"
+)
+LOCKS_PROBED = "[('held into python', ['mod.rs', 'times']), ('made on the executor', []), ('waited', [])]"
+LOCKS_PROBED_BY_TWO = "[('held into python', ['mod.rs', 'times']), ('made on the executor', []), ('waited', ['mod.rs', 'times'])]"
+LOCKS_SWEEPS = {
+    "sweep_one": (4, "waiting frame ended True", LOCKS_NOTHING),
+    "sweep_two": (4, "waiting frame ended True", LOCKS_NOTHING),
+}
+LOCKS_FINALIZERS = {
+    "fin_hook": (2, "finalizers ran True", LOCKS_NOTHING),
+    "fin_pure": (2, "finalizers ran True", LOCKS_NOTHING),
+    "fin_plans": (2, "finalizers ran True", LOCKS_NOTHING),
+}
+LOCKS_FORKS = {
+    "fork": (2, "children ['ok']", LOCKS_NOTHING),
+    "mpfork": (2, "children ['ok']", LOCKS_NOTHING),
+    "signal": (2, "the handler ran True", LOCKS_NOTHING),
+    "signal_first": (2, "the handler ran True", LOCKS_NOTHING),
+}
+LOCKS_TABLES = {
+    "tables": (
+        1,
+        "reported True interrupt raised True regions ran True",
+        LOCKS_NOTHING,
+    ),
+}
+LOCKS_FLOATS = {
+    "floats_one": (2, "the engine imported True", LOCKS_NOTHING),
+    "floats_three": (3, "the engine imported True", LOCKS_NOTHING),
+}
+LOCKS_ITERS = {
+    "iter_module": (2, "the program's stood True its iter ran False", LOCKS_NOTHING),
+    "iter_replaced": (2, "the program's stood True its iter ran True", LOCKS_NOTHING),
+}
+LOCKS_LOSERS = {
+    "loser": (2, "makers 2 regions ran True", LOCKS_NOTHING),
+    "planners": (
+        2,
+        "threads ended True outcomes ['planned', 'the CFG was optimized concurrently']",
+        LOCKS_NOTHING,
+    ),
+}
+LOCKS_FIRSTS = {
+    "first_two": (
+        3,
+        "threads ended True inside True regions ran True",
+        LOCKS_NOTHING,
+    ),
+    "first_nested": (
+        2,
+        "threads ended True inside True regions ran True",
+        LOCKS_NOTHING,
+    ),
+}
+LOCKS_COUNTED = {
+    "resolves": (2, "resolved ['__and__', '__xor__']", LOCKS_NOTHING),
+    "probe": (1, "", LOCKS_PROBED),
+    "probe_off": (1, "", LOCKS_NOTHING),
+    "probe_two": (2, "both ended True", LOCKS_PROBED_BY_TWO),
+}
+
+# Where the crate may name a lock (TestVmLocks): nowhere but exec/locks.rs.
+# What it may take from std::sync elsewhere, by a `use` of any form or by its
+# full path:
+LOCKS_FROM_STD = {"Arc", "Weak", "atomic"}
+# Words that name a lock, a once-cell, shared mutable state of another kind,
+# a wait, or a hand-over of the GIL:
+LOCKS_WORDS = (
+    r"\bpyo3::sync\b|\bparking_lot\b|\bonce_cell\b|\blazy_static\b|\bstatic mut\b|"
+    r"\bdetach\(|\ballow_threads\b|\bPyEval_\w*(?:Thread|Lock)\b|\bPyGILState_\w+|"
+    r"\bPyThread_\w+|\bPy_(?:UN)?BLOCK_THREADS\b|\bpthread_\w+\(|"
+    r"\bthread::(?:park|sleep|yield_now|spawn|scope|Builder)\w*|\bspin_loop\b|"
+    r"\bcompare_exchange\w*|"
+    # A loop that waits on an atomic (a lock made by hand):
+    r"\bwhile\b[^;{}]*\.(?:swap|load|fetch_\w+)\(|\bloop\s*\{[^{}]*\.swap\("
+)
+# ... and where one stands today, with the reason:
+LOCKS_KNOWN = {
+    # The declaration of a type object of CPython, in an extern block.
+    ("exec/ffi.rs", "static mut"): 1,
+    # A thread that CPython ends while the interpreter is ending parks for
+    # good (ThreadEnds): it holds nothing and waits for nobody.
+    ("exec/mod.rs", "thread::park"): 1,
+    # The hook before torch's operators runs on whichever thread calls an
+    # operator: it takes the GIL where the thread has none, under no lock of
+    # the crate, and gives back what it took.
+    ("exec/torch_ops.rs", "PyGILState_Ensure"): 1,
+    ("exec/torch_ops.rs", "PyGILState_Release"): 1,
+    # The crate for pass libraries (it links against neither Python nor the
+    # executor, and is called through ctypes, without the GIL): the table of
+    # a library's passes, made by code that runs no Python.
+    ("../sdk/src/lib.rs", "std::sync::OnceLock"): 2,
+}
+# Every place a lock of the crate is taken (Mutex::locked), by file and in the
+# file's order, as each was read: what is locked, and every name the closure
+# handed to `locked` holds (its callees, what it takes from its caller, its
+# own variables). What runs under a lock decides from what the lock guards
+# and from what its caller was called with (a value read from shared state
+# before the lock is at most compared there), it moves plain data, it looks
+# at no object of the program, and what it takes out is dropped behind the
+# lock. A place that is new, or whose closure names something else than it
+# did, is read like that before it is recorded here: each name that is no
+# method of a std container on plain data is read to its end.
+# The functions of the crate that a closure names (LOCKS_CALLEES holds what
+# the body of each names, so that one that gains a callee fails as well):
+#   take_out (exec/mod.rs): moves the plans nothing uses out of the list;
+#     reads two atomics of each plan.
+#   swap_plan: its last argument, which it runs under the lock of the plans
+#     (`before`): renumber_blocks (exec/effects.rs) moves the entries of a
+#     map; the entries that go hold strings.
+#   origins, text (exec/mod.rs, inside _cfg_plan_stats): sums of lengths.
+#   text (exec/calls/run.rs, of What): a match to literals.
+# and of other crates: as_ptr (pyo3: the address a held reference has,
+# compared and never followed); strong_count, upgrade (std, of a Weak to a
+# Compiled; what `retain` drops there is a Weak whose Compiled is gone).
+# An address the caller hands in (`at`, `code`, `compiled`, `g`, `p`) is an
+# integer that is stored, compared or looked up, never made a pointer again.
+# NOT SEEN by this record: what a callee's callee does; an operator of a
+# type the lock guards (`==`, a drop: a type that gains an object would let
+# go of it under the lock); a pointer that a recorded method returns and
+# that is followed without a cast inside an `unsafe` function.
+LOCKS_SITES = {
+    "bytecode_printer.rs": [
+        "INSTALLED: installed",
+        "INSTALLED: installed",
+    ],
+    "exec/autograd.rs": [
+        "LAST_JOINT: clone last",
+        "LAST_JOINT: Some last text",
+    ],
+    "exec/calls/mod.rs": [
+        "self.stopped: as_ref clone entry live map restartable s text what",
+        "self.stopped: as_mut live map mem s std take",
+    ],
+    "exec/calls/run.rs": [
+        "l.stopped: s take",
+        "l.stopped: replace s stop",
+    ],
+    "exec/covered.rs": [
+        (
+            "at.covered.seen: Some any as_ptr at called callee callees covered entry "
+            "f iter k known known_before len locked or_default push resize seen u "
+            "usize vec"
+        ),
+        (
+            "at.covered.called: Some any as_ptr called callee callees entry f iter k "
+            "known known_before len or_default push resize seen u usize vec"
+        ),
+        "c.covered.called: any as_ptr called f g get is_some_and iter k unit usize",
+        "c.covered.seen: copied get seen unit unwrap_or usize",
+        "units.seen: is_empty seen",
+        "c.covered.seen: is_empty seen",
+        "c.declared: contains d unit",
+    ],
+    "exec/effects.rs": [
+        (
+            "CODES: HashMap None Some _ c clone code codes func get "
+            "get_or_insert_with insert map new"
+        ),
+        "CODES: and_then as_ref codes copied func get map",
+    ],
+    "exec/kinds.rs": [
+        "self.0: MAX_SEEN all contains entry known len or_default push seen unit",
+        "self.0: all cloned get unit unwrap_or_default",
+    ],
+    "exec/left.rs": [
+        "ROWS: MAX_ROWS any iter len line name push r rows why",
+        "ROWS: clone rows",
+        (
+            "FAIL: FAIL_ON Ordering Relaxed fail first interrupt is_some map q "
+            "qualname store"
+        ),
+        "FAIL: _ as_ref f fail filter first interrupt map name q",
+    ],
+    "exec/mod.rs": [
+        "INSTALLED: enter n usize",
+        "REGISTRY: push reg weak",
+        "REGISTRY: collect filter_map iter reg retain strong_count upgrade w",
+        "OUTLINE: o",
+        "self.plans: take_out",
+        "OUTLINE: o outline",
+        "SKIPPED: at push s",
+        "SKIPPED_OWN: at push s",
+        "SKIPPED: at contains s",
+        "SKIPPED_OWN: at contains s",
+        "swap_plan: effects get p renumber_blocks renumbered",
+        (
+            "c.plans: bytes cfg flatten in_origins instrs iter len map o origins p "
+            "prep ps sum text usize"
+        ),
+        "CFG_HOOK: clone h",
+        "c.declared: d declared",
+        "swap_plan: effects get p renumber_blocks renumbered",
+        (
+            "c.plans: None Ordering Release Slot Some base before c cfg current cut "
+            "default eq get instrs is_some_and last len n new plan plans prep ptr "
+            "push resize split_off std store take_out types vec"
+        ),
+        "swap_plan: _",
+        "swap_plan: _",
+        "swap_plan: _",
+        "CFG_HOOK: h hook mem replace std",
+        "OPAQUE: OPAQUE_ANY Ordering Relaxed is_empty o on p push retain store x",
+        "OPAQUE: at contains o",
+        (
+            "OPAQUE_SITES: OPAQUE_SITES_ANY Ordering Relaxed code is_empty o on "
+            "origin push retain store x"
+        ),
+        "OPAQUE_SITES: code contains o origin",
+        (
+            "USER_PURE: Ordering Relaxed USER_PURE_ANY fs held is_empty mem replace "
+            "std store"
+        ),
+        "USER_PURE: any as_ptr at held iter usize x",
+        "UNTRACED: MAX_IMPURE _ any iter len n name push seen state to_string why",
+        "UNTRACED: clone seen",
+        "c.declared: clone d",
+        "c.plans: len ps",
+    ],
+    "exec/own.rs": [
+        (
+            "OWN: HashSet MARKS Ordering Relaxed as_ref at get_or_insert_with insert "
+            "len map_or new own s store"
+        ),
+        (
+            "OWN: MARKS Ordering Relaxed as_mut as_ref at is_some_and len map_or own "
+            "remove s store was"
+        ),
+        "OWN: MARKS None Ordering Relaxed own store",
+    ],
+    "exec/rows.rs": [
+        (
+            "ROWS: MAX_ROWS _ any at clone compiled found iter l len line name push "
+            "retain rows w whole why"
+        ),
+        "ROWS: _ c clone collect contains iter line live map name retain rows why",
+    ],
+    "exec/run.rs": [
+        "sp.state.types: mem std take",
+        "sp.state.types: there types",
+        "sp.state.types: clone types",
+    ],
+    "exec/value_reads.rs": [
+        "MARKED: code contains ins marked origin",
+        "MARKED: before code contains len marked push unit units",
+        "PLAN: compiled plan push",
+        "PLAN: at len n p plan retain",
+    ],
+    "exec/writes.rs": [
+        (
+            "SITES: Ordering Relaxed SITES_ANY Some _ code is_empty origin push "
+            "retain s site store take"
+        ),
+        "SITES: _ code find iter map origin s site take",
+        "SITES: _ any iter s take",
+        "SITES: any code iter origin s site take",
+    ],
+}
+# What the text of no closure under a lock may hold: a cast to a pointer (an
+# address handed in as an integer and followed), a token of the interpreter
+# or a way to make one, a reference count, a name of the C API, an import, a
+# look-up of an attribute, a call of an object, `unsafe`.
+LOCKS_NOT_INSIDE = (
+    r"\bas\s*\*|\btransmute\w*|\bfrom_raw\w*|\bfrom_(?:borrowed|owned)_ptr\w*|"
+    r"\bassume_attached\b|\bPython\b|\bBound\b|\bBorrowed\b|\bPyObject\b|\bffi\b|"
+    r"\bPy[A-Z_]\w*|\bunsafe\b|\battach\w*|\bwith_gil\b|\bclone_ref\b|\bimport\w*|"
+    r"\bgetattr\w*|\bcall\d?\b|\bcall_method\w*"
+)
+# ... and where one stands today, by (file, what is locked, the word):
+LOCKS_INSIDE_KNOWN = {
+    # The new plan's table of types is cut to its Cfg where the plan is
+    # published: the plan is this thread's own until the line after.
+    ("exec/mod.rs", "c.plans", "unsafe"): 1,
+    # The effects of the base plan, renumbered where the plan is published:
+    # a cell that only a thread with the GIL reads, and no Python code runs
+    # between the lock and the end of the closure.
+    ("exec/mod.rs", "swap_plan", "unsafe"): 2,
+}
+# The one function that runs its argument under a lock (locks::probe, for
+# the tests of the count): every call of a function of that name, by file.
+LOCKS_PROBES = {"exec/mod.rs": 1}
+LOCKS_CALLEES = {
+    ("exec/calls/run.rs", "text"): ("Assert Class Part Raised Refused What self"),
+    ("exec/effects.rs", "renumber_blocks"): (
+        "Block Site Some b collect copied filter_map flatten get idx into_iter "
+        "map mem n s self seqs site std take"
+    ),
+    ("exec/mod.rs", "origins"): ("cfg flatten instrs iter len map o origins p sum"),
+    ("exec/mod.rs", "take_out"): (
+        "Ordering Plan Relaxed Vec _ collect enumerate gone i into_iter keeps "
+        "kept last len load map mem p partition plans prep std take users usize"
+    ),
+    ("exec/mod.rs", "text"): (
+        "String cfg chain const_reprs iter len map mem names s size_of slot_names "
+        "std sum"
+    ),
+}
+LOCKS_RUST_KEYWORDS = frozenset(
+    [
+        "as",
+        "break",
+        "const",
+        "continue",
+        "else",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "move",
+        "mut",
+        "ref",
+        "return",
+        "true",
+        "unsafe",
+        "while",
+    ]
+)
+# The tables whose making runs no Python code (Once::plain: made wherever they
+# are first asked for, and held to it: a Python frame entered meanwhile is
+# counted as one entered under a lock), by file: the table and every name its
+# making holds, as each was read. A making that names something new is read
+# to its end before it is recorded here. What they do today:
+#   switches of the environment (MODE, ON, TRACE_PLAIN, DOMAIN);
+#   slots of seven types of the interpreter's (SLOTS);
+#   names made interned strs (GET, N, NAMES): PyUnicode_InternFromString
+#     makes a str and puts it into the interpreter's table of interned
+#     strs, whose keys are exact strs;
+#   NAMES also finds importlib's class of specs by a walk of two exact dicts
+#     that compares keys in C (item_named: no key is asked whether it is
+#     equal), and keeps a reference to it;
+#   INDEX: PyUnstable_Eval_RequestCodeExtraIndex stores a function pointer
+#     in the interpreter;
+#   MADE (exec/calls/origins.rs): PyCFunction_NewEx makes a builtin function
+#     object, an object the cyclic collector tracks; on CPython 3.12 such an
+#     allocation only asks for a collection, which runs where the
+#     interpreter checks its eval breaker, and no making reaches one;
+#   PLAIN_TENSORS (exec/mod.rs): the engine's first look at torch.Tensor and
+#     nn.Parameter (first_seen.rs, Seen::look; the two classes are found
+#     before the making). Of every class of their two orders it reads the
+#     class's own dict with PyDict_Next, which hashes and compares no key,
+#     and keeps the text of each name (no object); PyDict_AddWatcher stores
+#     a function pointer in the interpreter and PyDict_Watch sets a bit of
+#     the dict; PyUnstable_Type_AssignVersionTag gives a class a tag where
+#     it has none, from a counter of the interpreter, and the same for its
+#     bases. It is taken once: a second look would take a second watcher.
+# No making looks an attribute up or calls an object, and none reads a
+# namespace that a program can write but by such a walk in C.
+LOCKS_PLAIN = {
+    "exec/calls/frames.rs": [
+        "GET: PyUnicode_InternFromString as_ptr c ffi usize",
+    ],
+    "exec/calls/origins.rs": [
+        (
+            "MADE: Box METH_O PyCFunction PyCFunction_NewEx PyMethodDef "
+            "PyMethodDefPointer as_ptr c def died ffi leak ml_doc ml_flags ml_meth "
+            "ml_name new null null_mut ptr std usize"
+        ),
+    ],
+    "exec/calls/record.rs": [
+        "MODE: Mode Off Replaces Shadow Some _ env std v var_os",
+    ],
+    "exec/hist.rs": [
+        "ON: env is_empty is_some_and std v var_os",
+    ],
+    "exec/made.rs": [
+        (
+            "SLOTS: PyDictItems_Type PyDictKeys_Type PyDictValues_Type PyDict_Type "
+            "PyList_Type PyRange_Type PyTuple_Type c classes collect f ffi filter_map "
+            "iter map raw tp_iter usize"
+        ),
+    ],
+    "exec/mod.rs": [
+        "TRACE_PLAIN: env is_empty is_some_and std v var_os",
+        "PLAIN_TENSORS: Seen classes first_seen look",
+        "INDEX: PyUnstable_Eval_RequestCodeExtraIndex free_compiled",
+    ],
+    "exec/rules/imports.rs": [
+        (
+            "NAMES: CStr Names PyImport_GetModuleDict PyModule_GetDict PyModule_Type "
+            "PyUnicode_InternFromString Py_XINCREF as_ptr at c exact ffi getattr "
+            "import importlib initializing item_named name null_mut path ptr raw s "
+            "spec spec_class std usize"
+        ),
+    ],
+    "exec/rules/torch/sampled.rs": [
+        "DOMAIN: Domain enforced env f filter is_empty is_ok_and ok report std v var",
+    ],
+    "exec/special.rs": [
+        (
+            "N: NAMES PyUnicode_InternFromString as_ptr collect ffi filter iter map n "
+            "usize"
+        ),
+    ],
+}
+# The tables made on first use by Python code, on the executor (Once::lazy):
+# what needs torch._rust_inductor or the autograd tracer, which a function
+# that never has a region does not import. Two threads may both run such a
+# making: each of these gives the same objects every time and keeps nothing.
+LOCKS_LAZY = {"exec/joint.rs": 1, "exec/region.rs": 1, "exec/run.rs": 1}
+# The C and C++ sources of the crate name no lock and never give the GIL up;
+# a static of a C++ function with an initializer is one (the compiler guards
+# it): the one there is, a constant set of dispatch keys.
+LOCKS_C_WORDS = (
+    r"\bmutex\b|\bshared_mutex\b|\brecursive_mutex\b|\btimed_mutex\b|once_flag|"
+    r"call_once|pthread_mutex|pthread_cond|pthread_rwlock|pthread_once|"
+    r"pthread_spin|condition_variable|lock_guard|unique_lock|scoped_lock|"
+    r"shared_lock|atomic_flag|using\s+namespace\s+std|gil_scoped_\w+|"
+    r"Py_BEGIN_ALLOW_THREADS|Py_END_ALLOW_THREADS|Py_(?:UN)?BLOCK_THREADS|"
+    r"PyEval_\w*(?:Thread|Lock)\b|PyGILState_\w+|PyThread_\w+"
+)
+LOCKS_C_KNOWN = {
+    # A node of the autograd graph runs on the autograd engine's thread: it
+    # takes the GIL there, under no lock, for as long as it runs.
+    ("autograd_node.cpp", "gil_scoped_acquire"): 3,
+}
+LOCKS_C_STATICS = [("tensor_ffi.cpp", "static const c10::DispatchKeySet plain =")]
+# The Python packages of the engine name no lock and start no thread; what they
+# fill on first use, by file: _fx_wrapper_code (a code object of torch.fx).
+LOCKS_PY_WORDS = (
+    r"\bthreading\b|\b_thread\b|\bmultiprocessing\b|\bqueue\b|\bconcurrent\b|"
+    r"^\s*(?:import|from)\s+ctypes\b|\bctypes\.(?:CDLL|PyDLL|cdll|pydll|pythonapi)\b|"
+    # A module imported by a name the search cannot read off an import
+    # statement (`importlib.import_module("ctypes")`):
+    r"[\"']ctypes[\"']|\b(?:import_module|__import__)\("
+)
+LOCKS_PY_KNOWN = {
+    # torch.vm.load_passes: a pass library is called through ctypes, which
+    # gives the GIL up around each call into it (the library runs no Python
+    # code; what it asks of the region it asks through callbacks, which take
+    # the GIL). The pass runs inside a trace's pipeline, Python code that
+    # other threads interleave with anyway.
+    ("vm/_native.py", "import ctypes"): 1,
+    ("vm/_native.py", "ctypes.CDLL"): 1,
+    # The extension itself, by its name: `torch._rust`.
+    ("_rust_inductor/__init__.py", "import_module("): 1,
+}
+LOCKS_PY_CACHES = {"_rust_inductor/__init__.py": 1}
+
+
+def locks_rust_uses(text):
+    """The paths that the ``use`` declarations of Rust source name, with
+    their groups spelled out: tuples of segments."""
+
+    def parts(group):
+        depth = start = 0
+        for i, c in enumerate(group):
+            depth += (c == "{") - (c == "}")
+            if c == "," and depth == 0:
+                yield group[start:i]
+                start = i + 1
+        yield group[start:]
+
+    def spell(tree, prefix):
+        head, brace, rest = tree.partition("{")
+        if brace:
+            for part in parts(rest[: rest.rindex("}")]):
+                yield from spell(part, prefix + head.split("::"))
+        else:
+            yield tuple(s.strip() for s in prefix + head.split(" as ")[0].split("::"))
+
+    for use in re.findall(r"\buse\s+([^;]+);", text):
+        for path in spell(" ".join(use.split()), []):
+            yield tuple(s for s in path if s)
+
+
+def locks_rust_named(text):
+    """What Rust source names of std::sync beyond LOCKS_FROM_STD (by any
+    form of ``use`` or by a full path), and the words of LOCKS_WORDS."""
+    text = re.sub(r"//[^\n]*", "", text)
+    std, words = set(), {}
+    for path in locks_rust_uses(text):
+        whole = path == ("std",) or path == ("std", "*")
+        if whole or (
+            path[:2] == ("std", "sync")
+            and (path[2:3] or ("sync",))[0] not in LOCKS_FROM_STD
+        ):
+            std.add("::".join(path))
+        if path[:2] == ("pyo3", "sync") or path in (("pyo3",), ("pyo3", "*")):
+            words["pyo3::sync"] = 0
+    for name in re.findall(r"\bstd::sync::(\w+)", text):
+        if name not in LOCKS_FROM_STD:
+            std.add(f"std::sync::{name}")
+    for word in re.findall(LOCKS_WORDS, text):
+        words[word] = words.get(word, 0) + 1
+    return sorted(std), words
+
+
+def locks_c_named(text, cpp):
+    """The words of LOCKS_C_WORDS that C or C++ source names, and for C++
+    its function statics with an initializer."""
+    text = re.sub(r"//[^\n]*", "", text)
+    statics = re.findall(r"^\s+(static\b[^;(]*=)", text, re.MULTILINE) if cpp else []
+    return re.findall(LOCKS_C_WORDS, text), statics
+
+
+def locks_py_named(text):
+    """The words of LOCKS_PY_WORDS that Python source names."""
+    text = re.sub(r"#[^\n]*", "", text)
+    return [
+        " ".join(word.split())
+        for word in re.findall(LOCKS_PY_WORDS, text, re.MULTILINE)
+    ]
+
+
+def locks_rust_code(text):
+    """Rust source without its comments and with its string and character
+    literals emptied."""
+    text = re.sub(r"//[^\n]*", "", text)
+    text = re.sub(r"'(?:[^'\\\n]|\\.)'", "' '", text)
+    return re.sub(r'"(?:[^"\\]|\\[\s\S])*"', '""', text)
+
+
+def locks_group(after):
+    """Where the bracket that ``after`` begins with is closed, and where
+    the commas between its items are."""
+    depth, end, commas = 0, 0, [0]
+    for end, c in enumerate(after):
+        depth += (c in "([{") - (c in ")]}")
+        if depth == 0:
+            break
+        if c == "," and depth == 1:
+            commas.append(end)
+    return end, commas
+
+
+def locks_names(inside):
+    """Every name that a piece of Rust source holds, but for keywords."""
+    names = set(re.findall(r"[A-Za-z_]\w*", inside)) - LOCKS_RUST_KEYWORDS
+    return " ".join(sorted(names))
+
+
+def locks_closures(text):
+    """Every use of the word ``locked`` in Rust source, and every call of
+    ``swap_plan`` (its last argument runs under the lock of a code's plans):
+    (what is locked, the names the closure handed over holds, the words of
+    LOCKS_NOT_INSIDE in it), and the uses that are no ``x.locked(...)``."""
+    text = locks_rust_code(text)
+    sites, other = [], []
+    for found in re.finditer(r"\blocked\b|(?<!fn )\bswap_plan\b", text):
+        before, after = text[: found.start()], text[found.end() :]
+        receiver = re.search(r"([\w.]+)\.$", before)
+        plan = found[0] == "swap_plan"
+        if not after.startswith("(") or (receiver is None and not plan):
+            other.append(" ".join((before[-30:] + found[0] + after[:30]).split()))
+            continue
+        end, commas = locks_group(after)
+        inside = after[commas[-1] + 1 : end] if plan else after[1:end]
+        never = sorted(set(re.findall(LOCKS_NOT_INSIDE, inside)))
+        locked = "swap_plan" if plan else receiver[1]
+        sites.append((locked, locks_names(inside), never))
+    return sites, other
+
+
+def locks_plain_makers(text):
+    """The makings of the tables that say they run no Python code (statics
+    made by ``Once::plain()``): (the table, the names its making holds),
+    one for every ``TABLE.get_or_init(...)``."""
+    text = locks_rust_code(text)
+    plain = r"static (\w+): [^=;]*=\s*(?:\w+::)*Once::plain\(\)"
+    makers = []
+    for table in re.findall(plain, text):
+        for use in re.finditer(rf"\b{table}\.get_or_init\(", text):
+            after = text[use.end() - 1 :]
+            makers.append((table, locks_names(after[1 : locks_group(after)[0]])))
+    return makers
+
+
+def locks_function(text, name):
+    """The names the body of the function ``name`` of Rust source holds."""
+    text = locks_rust_code(text)
+    after = text[re.search(rf"\bfn {name}\b", text).end() :]
+    after = after[after.index("{") :]
+    return locks_names(after[1 : locks_group(after)[0]])
+
+
+@unittest.skipUnless(
+    CHECKS_HAS_VM, "torch.vm needs the Rust extension and CPython 3.12"
+)
+class TestVmLocks(TestCase):
+    """Threads that call ``torch.vm`` functions together end, with eager's
+    results: no lock of the engine is held while Python code runs or the GIL
+    is given up (so no thread that holds the GIL finds a lock taken, and
+    nothing it read is changed behind it by a wait), no thread waits for a
+    lock while it holds the GIL, and a table whose making runs Python code
+    is made before a thread is on the executor.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def ran(self, member, program=LOCKS_PROGRAM):
+        command = [sys.executable, "-c", program, member]
+        try:
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            return "no end within 120 s: the threads wait for each other"
+        lines = ran.stdout.splitlines()
+        if ran.returncode != 0 or len(lines) < 2:
+            return f"status {ran.returncode}: {ran.stdout[-500:]} {ran.stderr[-1500:]}"
+        return lines[-2:]
+
+    def forced(self, members):
+        """Runs the members of LOCKS_FORCED: each ends (no crash, no hang)
+        with eager's results, what its line says, and what the engine
+        counted."""
+        runs = [(m, n) for m in members for n in range(members[m][0])]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            found = dict(
+                zip(runs, pool.map(lambda run: self.ran(run[0], LOCKS_FORCED), runs))
+            )
+        wrong = []
+        for (member, n), lines in found.items():
+            _, said, counted = members[member]
+            if not isinstance(lines, list):
+                wrong.append(f"{member}, run {n}: {lines}")
+                continue
+            first = re.fullmatch(r"calls (\d+) differ 0 ?(.*)", lines[0])
+            if first is None or int(first[1]) == 0 or first[2].strip() != said:
+                wrong.append(f"{member}, run {n}: {lines[0]}")
+            if lines[1] != f"locks {counted}":
+                wrong.append(f"{member}, run {n}: {lines[1]}")
+        self.assertEqual(wrong, [], msg="\n".join(wrong))
+
+    def test_threads_that_call_together_end_with_the_results_of_eager(self):
+        runs = [(m, n) for m in LOCKS_MEMBERS for n in range(LOCKS_RUNS)]
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            found = dict(zip(runs, pool.map(lambda run: self.ran(run[0]), runs)))
+        nobody = [
+            ("held into python", []),
+            ("made on the executor", []),
+            ("waited", []),
+        ]
+        wrong = []
+        for (member, n), lines in found.items():
+            threads = 16 if member == "sixteen" else 4
+            raised = {"raises": 5 * threads}.get(member, 0)
+            start = f"calls {16 * threads} differ 0 raised {raised} region runs "
+            if not (isinstance(lines, list) and lines[0].startswith(start)):
+                wrong.append(f"{member} ({LOCKS_MEMBERS[member]}), run {n}: {lines}")
+            # What the engine counted of its own rules in that process.
+            elif lines[1] != f"locks {nobody}":
+                wrong.append(f"{member}, run {n}: {lines[1]}")
+            # Where the first calls were one thread's, regions ran in the
+            # threads. (Threads that trace together give their traces up
+            # today: the comparison is then of the executor without regions.)
+            elif member == "warm" and int(lines[0][len(start) :]) == 0:
+                wrong.append(f"{member}, run {n}: no region ran: {lines[0]}")
+        self.assertEqual(wrong, [], msg="\n".join(wrong))
+        self.assertEqual(len(found), 12 * LOCKS_RUNS)
+
+    def test_this_process_broke_no_rule_of_the_locks_so_far(self):
+        fn = vm(lambda x: (x.sin() * 2).cos().sum(), passes=CHECKS_EARLY)
+        for call in range(6):
+            fn(torch.full((4,), call + 1.0))
+        told = {what: sites for what, sites in torch._rust._locks().items() if sites}
+        self.assertEqual(told, {})
+        self.assertEqual(
+            sorted(torch._rust._locks()),
+            ["held into python", "made on the executor", "waited"],
+        )
+
+    def test_a_frame_that_ends_while_its_code_is_planned_again_frees_no_plan_in_use(
+        self,
+    ):
+        # The making of the next plan runs Python code (torch.ops resolves
+        # overloads it has not met), under no lock: the frame that ends
+        # meanwhile sweeps the plans as the lock has them, and waits for
+        # nobody.
+        self.forced(LOCKS_SWEEPS)
+
+    def test_a_finalizer_runs_behind_the_lock_its_object_was_let_go_under(self):
+        self.forced(LOCKS_FINALIZERS)
+
+    def test_a_fork_and_a_signal_handler_among_threads_in_compiled_calls(self):
+        # signal_first: the handler's call arrives inside the Python code
+        # that makes the engine's tables, on the thread that makes them: it
+        # runs on CPython and the making goes on (it does not start again,
+        # nested, until the recursion limit).
+        self.forced(LOCKS_FORKS)
+
+    def test_a_table_that_could_not_be_made_is_no_table(self):
+        # The first call finds a table's making failing with an Exception:
+        # it runs on CPython, with eager's result, and the report says why.
+        # The second finds it interrupted: the interrupt is the program's.
+        # No empty table is kept: the calls after make the tables, and
+        # regions run.
+        self.forced(LOCKS_TABLES)
+
+    def test_no_lock_is_held_where_the_engine_imports_for_a_float_subclass(self):
+        # An operand that is no exact float, at an instruction whose
+        # operands a trace asks about: the engine imports (the class of its
+        # stand-in for a float), by the program's own `builtins.__import__`,
+        # and holds no lock there. One thread; three, each on its first
+        # such operand.
+        self.forced(LOCKS_FLOATS)
+
+    def test_a_table_that_says_it_runs_no_python_code_asks_no_module_of_the_program(
+        self,
+    ):
+        # The interpreter's `iter` is told by what the function called is,
+        # not looked up: a module of the program's own class in the place of
+        # `builtins` is asked nothing where a traced body calls `zip`,
+        # `enumerate` or `iter`, and a Python function in the place of
+        # `builtins.iter` is not taken for the interpreter's.
+        self.forced(LOCKS_ITERS)
+
+    def test_a_table_and_a_plan_made_by_two_threads_have_one_loser(self):
+        # loser: two threads make one table of the engine together; one
+        # copy is dropped. planners: two threads plan one code object again
+        # while a third runs it; the plan finished second is dropped and
+        # its planner has the error.
+        self.forced(LOCKS_LOSERS)
+
+    def test_a_code_converted_by_two_callers_at_once_keeps_the_plan_frames_run(
+        self,
+    ):
+        # The first conversion of a code object runs Python code (the repr
+        # of its constants: the interpreter runs pending signal handlers and
+        # the collection that is due there). first_two: a second thread
+        # converts the same code meanwhile and is inside a frame of it when
+        # the first conversion ends: that frame goes on, on the plan it
+        # began with, and the conversion that ended second runs that plan
+        # too. first_nested: the same on one thread (the Python code inside
+        # the conversion calls the function, as a signal handler does).
+        self.forced(LOCKS_FIRSTS)
+
+    def test_python_code_under_a_lock_is_counted_and_a_plan_runs_none(self):
+        # resolves: one thread, the plan whose making resolves overloads by
+        # Python code, the frame hook kept installed: nothing is counted.
+        # probe: the function that breaks the rule on purpose is counted,
+        # with one thread and off the executor (probe_off: not without the
+        # hook kept installed). probe_two: a thread that finds a lock taken
+        # waits without the GIL, is counted, and both end.
+        self.forced(LOCKS_COUNTED)
+
+    def test_the_search_for_locks_finds_every_form(self):
+        rust = {
+            "use std::sync::Mutex;": ["std::sync::Mutex"],
+            "use std::sync::*;": ["std::sync::*"],
+            "use std::{sync::Mutex, cell::Cell};": ["std::sync::Mutex"],
+            "use std::{cell::Cell, sync::{Arc, RwLock}};": ["std::sync::RwLock"],
+            "use std::sync as s;": ["std::sync"],
+            "use std::sync::{self, Arc};": ["std::sync::self"],
+            "use std::{sync, cell};": ["std::sync"],
+            "use std::*;": ["std::*"],
+            "static A: std::sync::OnceLock<u8> = std::sync::OnceLock::new();": [
+                "std::sync::OnceLock"
+            ],
+            "use std::sync::{Arc, atomic::{AtomicBool, Ordering}};": [],
+            "use std::sync::Arc;\nuse std::sync::atomic::AtomicU32;": [],
+        }
+        for text, named in rust.items():
+            self.assertEqual(locks_rust_named(text)[0], named, msg=text)
+        words = {
+            "use pyo3::sync::PyOnceLock;": "pyo3::sync",
+            "use pyo3::{sync::PyOnceLock, prelude::*};": "pyo3::sync",
+            "let r = py.detach(|| wait());": "detach(",
+            "let r = Python::detach(py, || wait());": "detach(",
+            "while LOCK.swap(true, Ordering::Acquire) {}": "while LOCK.swap(",
+            "loop { if !LOCK.swap(true, Ordering::Acquire) { break; } }": "loop { if !LOCK.swap(",
+            "std::thread::spawn(move || work());": "thread::spawn",
+            "libc::pthread_mutex_lock(&mut m);": "pthread_mutex_lock(",
+            "ffi::PyEval_AcquireLock();": "PyEval_AcquireLock",
+            "let r = py.allow_threads(|| wait());": "allow_threads",
+            "let saved = ffi::PyEval_SaveThread();": "PyEval_SaveThread",
+            "ffi::PyThread_acquire_lock(lock, 1);": "PyThread_acquire_lock",
+            "let gil = ffi::PyGILState_Ensure();": "PyGILState_Ensure",
+            "while !flag.load(Relaxed) { std::hint::spin_loop(); }": "spin_loop",
+            "std::thread::sleep(d);": "thread::sleep",
+            "use parking_lot::Mutex;": "parking_lot",
+        }
+        for text, word in words.items():
+            self.assertIn(word, locks_rust_named(text)[1], msg=text)
+        self.assertEqual(
+            locks_rust_named("// use std::sync::Mutex;\nlet a = 1;"), ([], {})
+        )
+        c = {
+            "std::mutex m;": "mutex",
+            "using namespace std;\nmutex m;": "using namespace std",
+            "PyThread_acquire_lock(lock, 1);": "PyThread_acquire_lock",
+            "Py_BEGIN_ALLOW_THREADS": "Py_BEGIN_ALLOW_THREADS",
+            "Py_UNBLOCK_THREADS": "Py_UNBLOCK_THREADS",
+            "PyThreadState* saved = PyEval_SaveThread();": "PyEval_SaveThread",
+            "pybind11::gil_scoped_release nogil;": "gil_scoped_release",
+            "std::call_once(flag, init);": "call_once",
+        }
+        for text, word in c.items():
+            self.assertIn(word, locks_c_named(text, True)[0], msg=text)
+        one_line = "void f() {\n  static Table table = make();\n}\n"
+        self.assertEqual(locks_c_named(one_line, True)[1], ["static Table table ="])
+        self.assertEqual(
+            locks_c_named("int f() {\n  return g(1);\n}\n", True), ([], [])
+        )
+        python = {
+            "import ctypes\n": ["import ctypes"],
+            "    from ctypes import CDLL\n": ["from ctypes"],
+            "lib = ctypes.CDLL(path)\n": ["ctypes.CDLL"],
+            "import threading\n": ["threading"],
+            "x = 1  # threading\n": [],
+            'c = importlib.import_module("ctypes")\n': ["import_module(", '"ctypes"'],
+            "c = __import__('ctypes')\n": ["__import__(", "'ctypes'"],
+        }
+        for text, named in python.items():
+            self.assertEqual(locks_py_named(text), named, msg=text)
+        # What is handed to `locked`: found in every form, with its names
+        # and with what may not stand in it.
+        closures = {
+            "let n = M.locked(|m| m.len());": ([("M", "len m", [])], []),
+            "// M.locked(|m| m.len());\nlet a = 1;": ([], []),
+            "let n = Mutex::locked(&M, |m| m.len());": (
+                [],
+                ["let n = Mutex::locked(&M, |m| m.len());"],
+            ),
+            "let f = Mutex::locked;": ([], ["let f = Mutex::locked;"]),
+            "use locks::Mutex::locked as l;": ([], ["use locks::Mutex::locked as l;"]),
+            "self.0.locked(|all| stand_in(objs[i] as *mut PyObject))": (
+                [("self.0", "PyObject all i objs stand_in", ["PyObject", "as *"])],
+                [],
+            ),
+            "t.locked(|t| observe(t, from_raw_parts(a.as_ptr() as *const usize, n)))": (
+                [
+                    (
+                        "t",
+                        "a as_ptr from_raw_parts n observe t usize",
+                        ["as *", "from_raw_parts"],
+                    )
+                ],
+                [],
+            ),
+            "H.locked(|h| h.clone_ref(unsafe { Python::assume_attached() }))": (
+                [
+                    (
+                        "H",
+                        "Python assume_attached clone_ref h",
+                        ["Python", "assume_attached", "clone_ref", "unsafe"],
+                    )
+                ],
+                [],
+            ),
+            "P.locked(|_| Python::attach(|py| probe.call0(py)))": (
+                [
+                    (
+                        "P",
+                        "Python _ attach call0 probe py",
+                        ["Python", "attach", "call0"],
+                    )
+                ],
+                [],
+            ),
+            'M.locked(|m| py.import("a").and_then(|a| a.getattr("b")))': (
+                [("M", "a and_then getattr import m py", ["getattr", "import"])],
+                [],
+            ),
+            "swap_plan(c, p, p, cfg, r, vec![], HashMap::new(), |p| unsafe { &mut *p.effects.get() }.renumber(&m))": (
+                [("swap_plan", "effects get m p renumber", ["unsafe"])],
+                [],
+            ),
+            "fn swap_plan(c: &Compiled, before: impl FnOnce(&Prepared) + Send) {}": (
+                [],
+                [],
+            ),
+        }
+        for text, found in closures.items():
+            self.assertEqual(locks_closures(text), found, msg=text)
+        plain = (
+            "static A: Once<usize> = Once::plain();\n"
+            "static B: locks::Once<bool> = super::locks::Once::plain();\n"
+            "static C: Once<Py<PyAny>> = Once::lazy();\n"
+            "fn a() -> usize { *A.get_or_init(|| ffi::PyObject_GetAttrString(m, name) as usize) }\n"
+            'fn b() -> bool { *B.get_or_init(|| std::env::var_os("X").is_some()) }\n'
+            'fn c() { C.get_or_try_init(|| py.import("m")) }\n'
+        )
+        self.assertEqual(
+            locks_plain_makers(plain),
+            [
+                ("A", "PyObject_GetAttrString ffi m name usize"),
+                ("B", "env is_some std var_os"),
+            ],
+        )
+        self.assertEqual(
+            locks_function(plain, "b"), "B env get_or_init is_some std var_os"
+        )
+
+    def test_no_lock_is_named_outside_the_one_module(self):
+        if not os.path.isdir(CRATE):
+            self.skipTest("the executor's source is not beside the tests")
+        root = os.path.dirname(CRATE)
+        paths = glob.glob(os.path.join(root, "**", "*.rs"), recursive=True)
+        std, words, sites, plain, lazy = [], {}, {}, {}, {}
+        inside, other_forms, probes, makers, callees = {}, [], {}, {}, {}
+        for path in sorted(paths):
+            name = os.path.relpath(path, CRATE)
+            if name == "exec/locks.rs" or name.startswith("../target/"):
+                continue
+            with open(path) as f:
+                text = f.read()
+            named, found = locks_rust_named(text)
+            if name.startswith("../"):
+                # (Another crate: it cannot take its locks from locks.rs.)
+                found.update({n: text.count(n) for n in named})
+                named = []
+            std += [(name, n) for n in named]
+            words.update({(name, word): n for word, n in found.items()})
+            if name.startswith("exec/"):
+                made = [
+                    f"{table}: {names}" for table, names in locks_plain_makers(text)
+                ]
+                if made:
+                    makers[name] = made
+            for where, function in LOCKS_CALLEES:
+                if where == name:
+                    callees[where, function] = locks_function(text, function)
+            closures, other = locks_closures(text)
+            if closures:
+                sites[name] = [f"{locked}: {names}" for locked, names, _ in closures]
+            for locked, _, never in closures:
+                for word in never:
+                    inside[name, locked, word] = inside.get((name, locked, word), 0) + 1
+            other_forms += [(name, use) for use in other]
+            text = re.sub(r"//[^\n]*", "", text)
+            kinds = (
+                (r"\bOnce::plain\(\)", plain),
+                (r"\bOnce::lazy\(\)", lazy),
+                (r"\bprobe\s*\(", probes),
+            )
+            for pattern, where in kinds:
+                n = len(re.findall(pattern, text))
+                if n:
+                    where[name] = n
+        self.assertEqual(std, [], msg="a lock of std::sync outside exec/locks.rs")
+        self.assertEqual(words, LOCKS_KNOWN)
+        # Every closure under a lock, by what it names; none in another form
+        # than `x.locked(...)`; and none that names what may not stand in one.
+        self.assertEqual(other_forms, [])
+        for name in sorted(set(sites) | set(LOCKS_SITES)):
+            self.assertEqual(sites.get(name), LOCKS_SITES.get(name), msg=name)
+        self.assertEqual(inside, LOCKS_INSIDE_KNOWN)
+        self.assertEqual(probes, LOCKS_PROBES)
+        # The functions the closures name, by what their bodies name; the
+        # tables made by code that runs no Python, by what each making
+        # names.
+        self.assertEqual(callees, LOCKS_CALLEES)
+        self.assertEqual({name: len(made) for name, made in makers.items()}, plain)
+        for name in sorted(set(makers) | set(LOCKS_PLAIN)):
+            self.assertEqual(makers.get(name), LOCKS_PLAIN.get(name), msg=name)
+        self.assertEqual(lazy, LOCKS_LAZY)
+        csrc = os.path.join(root, "csrc")
+        named, statics = {}, []
+        for source in sorted(os.listdir(csrc)):
+            with open(os.path.join(csrc, source)) as f:
+                found, with_initializer = locks_c_named(
+                    f.read(), source.endswith(".cpp")
+                )
+            for word in found:
+                named[source, word] = named.get((source, word), 0) + 1
+            statics += [(source, line) for line in with_initializer]
+        self.assertEqual(named, LOCKS_C_KNOWN)
+        self.assertEqual(statics, LOCKS_C_STATICS)
+        torch_dir = os.path.dirname(root)
+        named, caches = {}, {}
+        for package in ("vm", "_rust_inductor"):
+            pattern = os.path.join(torch_dir, package, "**", "*.py")
+            for path in sorted(glob.glob(pattern, recursive=True)):
+                name = os.path.relpath(path, torch_dir)
+                with open(path) as f:
+                    text = f.read()
+                for word in locks_py_named(text):
+                    named[name, word] = named.get((name, word), 0) + 1
+                n = len(
+                    re.findall(
+                        r"functools\.(?:cache|lru_cache)\b",
+                        re.sub(r"#[^\n]*", "", text),
+                    )
+                )
+                if n:
+                    caches[name] = n
+        self.assertEqual(named, LOCKS_PY_KNOWN)
+        self.assertEqual(caches, LOCKS_PY_CACHES)
+
+
+# What C code reads of an object it is handed.
+
+
+class HandedPlain:
+    pass
+
+
+class HandedModule(torch.nn.Module):
+    pass
+
+
+class HandedNamespace(types.SimpleNamespace):
+    pass
+
+
+class HandedSlotted:
+    __slots__ = ("o", "t")
+
+
+class HandedError(Exception):
+    pass
+
+
+def handed_holder(make):
+    """An object with the attribute `t`, and under `o` another of its kind
+    with one."""
+
+    def made():
+        held = make()
+        held.t = 1.5
+        held.o = make()
+        held.o.t = 1.5
+        return held
+
+    return made
+
+
+HANDED_HOLDERS = {
+    "a_plain_object": handed_holder(HandedPlain),
+    "a_module": handed_holder(HandedModule),
+    "an_object_with_slots": handed_holder(HandedSlotted),
+    "a_namespace": handed_holder(types.SimpleNamespace),
+    "of_a_subclass_of_a_namespace": handed_holder(HandedNamespace),
+    "a_python_module": handed_holder(lambda: types.ModuleType("handed_module")),
+}
+
+HANDED_SOURCE = (
+    "def NAME(x):\n    y = x.sin() * 2 + 1\n    k = EXPR\n"
+    "    out = (y * 3 + 1).cos().tanh().exp()\n    return out, k\n"
+)
+
+# The reads of S.t (or S.o.t) that C code makes for the run, with no
+# instruction and no frame that shows them.
+HANDED_BY_NAME = [
+    "'{0.t}'.format(S)",
+    "'{0.o.t}'.format(S)",
+    "'{o.t}'.format(o=S)",
+    "'{:{.t}}'.format(2, S)",
+    "'{0!r:{1.t}}'.format(2, S)",
+    "'{0.t}'.format(*(S,))",
+    "'{s.t}'.format_map({'s': S})",
+    "TEXT.format(S)",
+    "str.format('{0.t}', S)",
+    "operator.attrgetter('t')(S)",
+    "GETTER(S)",
+    "operator.methodcaller('__getattribute__', 't')(S)",
+    "functools.reduce(getattr, [S, 't'])",
+    "list(map(getattr, [S], ['t']))",
+    "vars(S)['t']",
+    "len(vars(S))",
+    "len(dir(S))",
+    "copy.copy(S).t",
+    "S.__reduce_ex__(4)[2]",
+    "S.__getstate__()",
+]
+
+# The same reads where an instruction shows them: in a region, and a change
+# is a miss.
+HANDED_SHOWN = ["S.t", "f'{S.t}'", "format(S.t)", "getattr(S, 't')", "'{}'.format(S.t)"]
+
+# Objects of classes of C that hold state their class's C code reads (to
+# print, to compare, to measure), each with what changes it and one that is
+# equal to it at first.
+HANDED_STATEFUL = {
+    "a_namespace": (
+        lambda: types.SimpleNamespace(t=1.5),
+        lambda held, value: setattr(held, "t", value),
+    ),
+    "of_a_subclass_of_a_namespace": (
+        lambda: HandedNamespace(t=1.5),
+        lambda held, value: setattr(held, "t", value),
+    ),
+    "a_deque": (
+        lambda: collections.deque([1.5, 2]),
+        lambda held, value: (held.clear(), held.extend([value, 2])),
+    ),
+    "a_bytearray": (
+        lambda: bytearray(b"ab"),
+        lambda held, value: held.__setitem__(
+            slice(None), b"ab" if value == 1.5 else b"abc"
+        ),
+    ),
+    "an_exception": (
+        lambda: HandedError(1.5),
+        lambda held, value: setattr(held, "args", (value,)),
+    ),
+    "a_partial": (
+        lambda: functools.partial(int, t=1.5),
+        lambda held, value: held.keywords.__setitem__("t", value),
+    ),
+}
+
+HANDED_STATE_FORMS = [
+    "str(S)",
+    "repr(S)",
+    "'{}'.format(S)",
+    "'{!r}'.format(S)",
+    "f'{S}'",
+    "f'{S!r}'",
+    "'%s' % S",
+    "'%s' % (S,)",
+    "format(S)",
+    "S == REF",
+    "REF != S",
+    "str([S])",
+    "repr((S, 1))",
+    "str({'k': S})",
+    "[S] == [REF]",
+    "bool(S)",
+    "isinstance(S, tuple)",
+]
+HANDED_MEASURES = ["len(S)", "S[0]", "list(S)", "1 if S else 0", "max(S)"]
+
+# Items that C code reads for the run.
+HANDED_ITEMS = [
+    "'{0[t]}'.format(D)",
+    "'{t}'.format(**D)",
+    "'{t}'.format_map(D)",
+    "'%(t)s' % D",
+    "'{0[0]}'.format(L)",
+    "operator.itemgetter('t')(D)",
+    "ITEM(D)",
+    "operator.itemgetter(0)(L)",
+    "D['t']",
+]
+
+# What goes on running in a region: numbers, text, tuples, sizes, dtypes
+# and devices handed to C code, and an object with state that is only moved
+# or told apart, with the number N another on calls 6 and 7.
+HANDED_KEPT = [
+    "'{} {}'.format(x.shape, N)",
+    "'{0} {name}'.format(N, name='a')",
+    "'{:.3f}'.format(N / 7)",
+    "'{0:{1}.{2}f}'.format(N / 7, 8, 3)",
+    "'{{0.t}} {}'.format(N)",
+    "'%d %s' % (N, x.shape)",
+    "f'{N} {x.shape[0]}'",
+    "str(x.shape) + str(N)",
+    "str(x.dtype) + str(x.device) + str(N)",
+    "'{} {}'.format(x.dtype, N)",
+    "isinstance(N, (int, float)) + N",
+    "(x is None) + N",
+    "len(range(N))",
+    "max(N, 2)",
+    "slice(0, N).stop",
+    "x[0:N].shape[0]",
+    # Instructions that only move what a container holds (L holds a
+    # namespace): a loop, a starred display, a starred call, an item.
+    "len([s for s in L]) + N",
+    "[*L, N][-1]",
+    "(lambda *a: N)(*L)",
+    "(L[0] is None) + N",
+]
+
+HANDED_IDS = itertools.count()
+
+
+def handed_function(expr, space):
+    name = f"handed_function_{next(HANDED_IDS)}"
+    space = dict(space, functools=functools, operator=operator, copy=copy)
+    exec(HANDED_SOURCE.replace("EXPR", expr).replace("NAME", name), space)
+    return space[name]
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmHandedState(TestCase):
+    """C code that the traced run hands an object reads of it what no
+    instruction and no frame shows: `'{0.t}'.format(S)` an attribute by its
+    name, `str(ns)` and `ns == REF` the attributes of a
+    types.SimpleNamespace, `len(d)` the items of a deque. A region is made
+    of such a call only where the object's class is one whose objects hold
+    nothing that C code reads and the program can change (a closed list:
+    numbers, text, functions, modules, torch's value classes), or a class
+    of Python on top of one, which C code asks by its special methods; a
+    container is read whole, with what it holds. Any other object handed
+    to C code, a format field that goes on to an attribute or an item, and
+    a call that takes an object's state whole are no region."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def sweep(self, device, fn, change):
+        """Ten calls, `change(other)` before each with `other` true on calls
+        6 and 7: the function's region runs by call, and its rows."""
+        compiled = vm(fn, passes=CHECKS_EARLY)
+        runs = []
+        for call in range(10):
+            torch.manual_seed(call)
+            x = torch.randn(4, 8, device=device)
+            change(call in (6, 7))
+            before = checks_region_runs(compiled, fn)
+            got = checks_outcome(compiled, x)
+            runs.append(checks_region_runs(compiled, fn) - before)
+            want = checks_outcome(fn, x)
+            msg = f"call {call}: {got!r} {want!r}"
+            if isinstance(want, Exception):
+                self.assertIs(type(got), type(want), msg=msg)
+                self.assertEqual(str(got), str(want), msg=msg)
+            else:
+                self.assertIs(type(got), tuple, msg=msg)
+                self.assertEqual(got[0], want[0], atol=0, rtol=0, msg=msg)
+                self.assertEqual(repr(got[1:]), repr(want[1:]), msg=msg)
+        return runs, [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
+
+    @parametrize("holder", list(HANDED_HOLDERS))
+    @checks_isolated
+    def test_an_attribute_that_c_code_reads_by_its_name(self, device, holder):
+        for expr in HANDED_BY_NAME + HANDED_SHOWN:
+            with self.subTest(expr=expr):
+                held = HANDED_HOLDERS[holder]()
+
+                def change(other, held=held):
+                    held.t = held.o.t = 2.5 if other else 1.5
+
+                space = {"S": held, "TEXT": "{0.t}", "GETTER": operator.attrgetter("t")}
+                runs, rows = self.sweep(device, handed_function(expr, space), change)
+                if expr in HANDED_SHOWN:
+                    self.assertEqual(
+                        (runs[5], runs[6], runs[8:]),
+                        (1, 0, [1, 1]),
+                        msg=f"{runs} {rows}",
+                    )
+
+    @parametrize("kind", list(HANDED_STATEFUL))
+    @checks_isolated
+    def test_the_state_of_an_object_of_a_class_of_c(self, device, kind):
+        make, put = HANDED_STATEFUL[kind]
+        measured = HANDED_MEASURES if kind in ("a_deque", "a_bytearray") else []
+        for expr in HANDED_STATE_FORMS + measured:
+            with self.subTest(expr=expr):
+                held = make()
+
+                def change(other, held=held):
+                    put(held, 2.5 if other else 1.5)
+
+                self.sweep(
+                    device, handed_function(expr, {"S": held, "REF": make()}), change
+                )
+
+    @checks_isolated
+    def test_an_item_that_c_code_reads(self, device):
+        for expr in HANDED_ITEMS:
+            with self.subTest(expr=expr):
+                space = {"D": {"t": 1.5}, "L": [1.5], "ITEM": operator.itemgetter("t")}
+
+                def change(other, space=space):
+                    space["D"]["t"] = space["L"][0] = 2.5 if other else 1.5
+
+                self.sweep(device, handed_function(expr, space), change)
+
+    @checks_isolated
+    def test_values_handed_to_c_code_stay_in_a_region(self, device):
+        for expr in HANDED_KEPT:
+            with self.subTest(expr=expr):
+                held = [types.SimpleNamespace(t=1.5)]
+                fn = handed_function(expr, {"N": 3, "L": held})
+
+                def change(other, fn=fn):
+                    fn.__globals__["N"] = 4 if other else 3
+
+                runs, rows = self.sweep(device, fn, change)
+                self.assertEqual(
+                    (runs[5], runs[6], runs[8:]),
+                    (1, 0, [1, 1]),
+                    msg=f"{expr}: {runs} {rows}",
+                )
+
+
+instantiate_device_type_tests(TestVmHandedState, globals())
+
+
+# The two closed lists behind "which objects C code may be handed": the
+# values, which any callee may be handed, and the callees and instructions
+# that leave the state of an operand unread.
+
+
+class HandedErrorA(ValueError):
+    pass
+
+
+class HandedErrorB(ValueError):
+    pass
+
+
+class HandedModuleShown(types.ModuleType):
+    def __repr__(self):
+        return "shown"
+
+
+def handed_catch(e):
+    try:
+        raise e
+    except HandedErrorA:
+        return 1
+    except Exception:
+        return 2
+
+
+def handed_key(v):
+    return -v
+
+
+def handed_nest(kind, depth):
+    nest = None
+    for _ in range(depth):
+        nest = slice(nest) if kind == "slice" else (nest,)
+    return nest
+
+
+def handed_put(name, attr, a, b):
+    """A change that sets `attr` of the object the function's global `name`
+    holds, in place."""
+
+    def change(space, other):
+        setattr(space[name], attr, b if other else a)
+
+    return change
+
+
+def handed_stale_cells():
+    """By name: the expression, what its names are bound to, and the change
+    made in place (`other` on calls 6 and 7). Every one read, on some tree,
+    what no check covered: the value of calls 6 and 7 was the traced
+    call's."""
+    spec = importlib.machinery.ModuleSpec
+    cells = {}
+
+    def cell(name, expr, space, change):
+        cells[name] = (expr, space, change)
+
+    def module(cls=types.ModuleType):
+        return lambda: {"M": cls("m1")}
+
+    cell("module_name", "str(M)", module(), handed_put("M", "__name__", "m1", "m2"))
+    cell(
+        "module_file", "str(M)", module(), handed_put("M", "__file__", "/a.py", "/b.py")
+    )
+    cell(
+        "module_spec",
+        "str(M)",
+        module(),
+        handed_put(
+            "M",
+            "__spec__",
+            spec("m1", None, origin="/a"),
+            spec("m1", None, origin="/b"),
+        ),
+    )
+    cell(
+        "module_subclass",
+        "str(M)",
+        module(type("HandedModuleSub", (types.ModuleType,), {})),
+        handed_put("M", "__name__", "m1", "m2"),
+    )
+    cell(
+        "module_class",
+        "str(M)",
+        module(),
+        handed_put("M", "__class__", types.ModuleType, HandedModuleShown),
+    )
+    cell(
+        "module_format",
+        "'{}'.format(M)",
+        module(),
+        handed_put("M", "__name__", "m1", "m2"),
+    )
+    cell(
+        "module_in_a_list",
+        "str([M])",
+        module(),
+        handed_put("M", "__name__", "m1", "m2"),
+    )
+    cell(
+        "function",
+        "str(FN)",
+        lambda: {"FN": lambda: 0},
+        handed_put("FN", "__qualname__", "one", "two"),
+    )
+    cell(
+        "function_fstring",
+        "f'{FN}'",
+        lambda: {"FN": lambda: 0},
+        handed_put("FN", "__qualname__", "one", "two"),
+    )
+
+    def bound():
+        ns = types.SimpleNamespace(t=1.5)
+        return {
+            "NS": ns,
+            "METH": types.MethodType(handed_key, ns),
+            "ALIAS": list[ns],
+            "REF": list[types.SimpleNamespace(t=1.5)],
+        }
+
+    cell("method_object", "str(METH)", bound, handed_put("NS", "t", 1.5, 2.5))
+    cell("alias", "str(ALIAS)", bound, handed_put("NS", "t", 1.5, 2.5))
+    cell("alias_compared", "ALIAS == REF", bound, handed_put("NS", "t", 1.5, 2.5))
+
+    def classes():
+        c = type("HandedNamed", (), {})
+        return {"C": c, "UNION": int | c, "S": c()}
+
+    cell("union", "str(UNION)", classes, handed_put("C", "__qualname__", "One", "Two"))
+    cell(
+        "class_qualname",
+        "str(C)",
+        classes,
+        handed_put("C", "__qualname__", "One", "Two"),
+    )
+    cell("class_module", "str(C)", classes, handed_put("C", "__module__", "m1", "m2"))
+    cell(
+        "class_format",
+        "'{}'.format(C)",
+        classes,
+        handed_put("C", "__qualname__", "One", "Two"),
+    )
+    cell(
+        "class_of_an_object",
+        "str(type(S))",
+        classes,
+        handed_put("C", "__qualname__", "One", "Two"),
+    )
+    cell(
+        "class_in_a_tuple",
+        "str((C, 1))",
+        classes,
+        handed_put("C", "__qualname__", "One", "Two"),
+    )
+    cell(
+        "iterator",
+        "repr(IT)",
+        lambda: {"IT": itertools.count()},
+        lambda space, other: other and next(space["IT"]),
+    )
+    cell(
+        "iterator_in_a_list",
+        "repr([IT])",
+        lambda: {"IT": itertools.count()},
+        lambda space, other: other and next(space["IT"]),
+    )
+    cell(
+        "defaultdict",
+        "str(DD)",
+        lambda: {"DD": collections.defaultdict(int)},
+        handed_put("DD", "default_factory", int, list),
+    )
+    cell(
+        "defaultdict_copy",
+        "repr(DD.copy())",
+        lambda: {"DD": collections.defaultdict(int)},
+        handed_put("DD", "default_factory", int, list),
+    )
+
+    def plain():
+        p = HandedPlain()
+        p.t = 1.5
+        return {"P": p, "collections": collections, "types": types}
+
+    change = handed_put("P", "t", 1.5, 2.5)
+    cell(
+        "ordered_with_a_namespace",
+        "str(collections.OrderedDict([((1, 2), NS)]))",
+        lambda: {"NS": types.SimpleNamespace(t=1.5), "collections": collections},
+        handed_put("NS", "t", 1.5, 2.5),
+    )
+    cell("surrogate", "'\\ud800{0.t}'.format(P)", plain, change)
+    cell("format_of_a_partial", "functools.partial('{0.t}'.format, P)()", plain, change)
+    cell(
+        "format_of_a_method_object",
+        "types.MethodType(str.format, '{0.t}')(P)",
+        plain,
+        change,
+    )
+    cell("format_handed_to_map", "list(map('{0.t}'.format, [P]))", plain, change)
+
+    def keyed(key, held):
+        def change(space, other):
+            inner = space["KEY"][0] if isinstance(space["KEY"], tuple) else space["KEY"]
+            inner[0 if isinstance(inner, list) else "t"] = 2.5 if other else 1.5
+
+        return (lambda: {"KEY": key(), "LL": held()}), change
+
+    cell("key_a_list", "KEY in LL", *keyed(lambda: [1.5], lambda: [[1.5]]))
+    cell(
+        "key_a_tuple_of_a_list",
+        "KEY in LL",
+        *keyed(lambda: ([1.5],), lambda: [([1.5],)]),
+    )
+    cell("key_a_dict", "KEY in LL", *keyed(lambda: {"t": 1.5}, lambda: ({"t": 1.5},)))
+    cell("key_not_in", "KEY not in LL", *keyed(lambda: [1.5], lambda: [[1.5]]))
+
+    def raised():
+        return {"EXC": HandedErrorA("a"), "CATCH": handed_catch, "A": HandedErrorA}
+
+    def swap(space, other):
+        space["EXC"].__class__ = HandedErrorB if other else HandedErrorA
+
+    cell("exception_class_in_a_handler", "CATCH(EXC)", raised, swap)
+    cell("exception_class_asked", "isinstance(EXC, A)", raised, swap)
+    cell("exception_class_is", "type(EXC) is A", raised, swap)
+    cell(
+        "exception_arguments",
+        "str(EXC)",
+        raised,
+        handed_put("EXC", "args", ("a",), ("b",)),
+    )
+
+    # An iterator that a call of a class of C makes over a list: the list
+    # is read where the iterator is made.
+    def lists():
+        return {"L": [1, 2, 3], "L2": [4, 5, 6], "itertools": itertools}
+
+    def first(space, other):
+        space["L"][0] = 77 if other else 1
+
+    cell("chain", "list(itertools.chain(L, L2))", lists, first)
+    cell("chain_summed", "sum(itertools.chain(L, L2))", lists, first)
+    cell("islice", "list(itertools.islice(L, 2))", lists, first)
+    cell("zip_longest", "list(itertools.zip_longest(L, L2))", lists, first)
+    cell("product", "list(itertools.product(L, L2))[0]", lists, first)
+    cell("accumulate", "list(itertools.accumulate(L))", lists, first)
+
+    # What an iterator gives, or a key function returns, to a callee that
+    # tests, compares or hashes it.
+    def held():
+        a, b = HandedPlain(), HandedPlain()
+        a.tags, b.tags = [2], [3]
+        queues = [collections.deque(), collections.deque([1])]
+        return {"PS": [a, b], "P": a, "DQS": queues, "collections": collections}
+
+    def tags(space, other):
+        space["P"].tags[0] = 5 if other else 2
+
+    def emptied(space, other):
+        space["P"].tags[:] = [] if other else [2]
+
+    def queues(space, other):
+        space["DQS"][0].clear()
+        if other:
+            space["DQS"][0].extend([1, 2])
+
+    cell("any_of_an_iterator", "any(iter(DQS[:1]))", held, queues)
+    cell("min_of_a_zip", "min(zip(DQS, 'ab'))[1]", held, queues)
+    cell(
+        "max_of_an_enumerate",
+        "max(enumerate(DQS), key=lambda t: t[1])[0]",
+        held,
+        queues,
+    )
+    cell("sorted_by_a_key", "sorted(PS, key=lambda p: p.tags)[0] is P", held, tags)
+    cell("max_of_a_generator", "max(p.tags for p in PS)", held, tags)
+    cell("all_of_a_generator", "all(p.tags for p in PS)", held, emptied)
+    cell("any_of_a_map", "any(map(lambda p: p.tags, PS[:1]))", held, emptied)
+    cell("filter", "len(list(filter(lambda p: p.tags, PS)))", held, emptied)
+    cell("in_a_generator", "[5] in (p.tags for p in PS)", held, tags)
+
+    # What a handler's match, a classmethod of C and a __new__ of C ask of
+    # a class.
+    def kid():
+        return {"EXC": HandedKid("a"), "CATCH": handed_catch_kid}
+
+    def bases(space, other):
+        HandedKid.__bases__ = (HandedBaseB,) if other else (HandedBaseA,)
+
+    cell("bases_of_what_a_handler_matches", "CATCH(EXC)", kid, bases)
+
+    def stored(space, other):
+        if other:
+            HandedSetDict.__setitem__ = lambda self, k, v: dict.__setitem__(
+                self, k, v + 6
+            )
+        elif "__setitem__" in vars(HandedSetDict):
+            del HandedSetDict.__setitem__
+
+    cell(
+        "class_a_builtin_is_bound_to",
+        "C.fromkeys(['a'], 1.5)['a']",
+        lambda: {"C": HandedSetDict},
+        stored,
+    )
+
+    def abstract(space, other):
+        HandedAbstract.__abstractmethods__ = frozenset({"m"} if other else ())
+
+    cell(
+        "class_a_new_is_handed",
+        "type(object.__new__(C)).__name__",
+        lambda: {"C": HandedAbstract},
+        abstract,
+    )
+    return cells
+
+
+# What only asks which object, or of which class, an operand with state is,
+# compares or hashes one that does both by which object it is, takes the
+# truth of one whose class has none of its own, iterates an iterator or
+# calls a function: a region, which misses when the number N changes.
+HANDED_TOLD = [
+    "(1 if NS else 0) + N",
+    "isinstance(NS, types.SimpleNamespace) + N",
+    "(NS != None) + N",
+    "(NS == None) + N",
+    "(NS is not None) + N",
+    "(type(NS) is types.SimpleNamespace) + N",
+    "isinstance(PART, functools.partial) + N",
+    "callable(PART) + N",
+    "(1 if PART else 0) + N",
+    "(PART == PART) + N",
+    "isinstance(ERR, ValueError) + N",
+    "(ERR == ERR) + N",
+    "(1 if ERR else 0) + N",
+    "isinstance(MOD, types.ModuleType) + N",
+    "(MOD is None) + N",
+    "(1 if MOD else 0) + N",
+    "callable(FN) + N",
+    "(FN is None) + N",
+    "(FN == FN) + N",
+    "(FN in (FN, None)) + N",
+    "(1 if FN else 0) + N",
+    "isinstance(S, CLS) + N",
+    "issubclass(CLS, (CLS, int)) + N",
+    "(type(S) is CLS) + N",
+    "(type(S) == CLS) + N",
+    "(type(S) in (CLS, int)) + N",
+    "(type(S) in [CLS]) + N",
+    "{CLS: 1}[type(S)] + N",
+    "{CLS: 1}.get(type(S)) + N",
+    "{FN: 1}[FN] + N",
+    "isinstance(N, int | float) + N",
+    "isinstance(N, UNION) + N",
+    "sorted((3, 1, N), key=FN)[0]",
+    "max((3, 1, N), key=FN)",
+    "list(map(FN, (1, N)))[1]",
+    "sum(v for v in (1, N))",
+    "tuple(v for v in (1, N))[1]",
+    "list(zip((FN, FN), (1, N)))[1][1]",
+    "list(enumerate([FN, CLS, N]))[2][1]",
+    "next(iter([N, FN]))",
+    "'-'.join(str(v) for v in (1, N))",
+    "any(v > 3 for v in (1, N)) + N",
+    "dict(zip('ab', (1, N)))['b']",
+    "torch.zeros(N, dtype=float).shape[0]",
+    "(id(FN) == id(FN)) + N",
+    "(hash(FN) == hash(FN)) + N",
+    "[FN, CLS].index(CLS) + N",
+    "len({'a': FN, 'b': MOD}.items()) + N",
+    "[v for v in {'a': FN, 'b': N}.values()][1]",
+    "POINT(N, FN)[0]",
+    "ENUM['B'].value + ENUM(1).value + len(ENUM) + N",
+    # Instructions that only move what a container holds: the operands of
+    # a starred call made into a tuple, a `**` dict, a slice; a set hashes.
+    "(lambda *a, **k: N)(FN, *(CLS, MOD))",
+    "(lambda **k: N)(**{'f': FN, 'c': CLS})",
+    "[FN, CLS, N][1:][1]",
+    "len({*[FN, CLS]}) + N",
+    "collections.OrderedDict((k, v) for k, v in (('a', FN), ('b', N)))['b']",
+    "len([m for m in ENUM]) + (1 if ENUM else 0) + N",
+    "list(itertools.chain((v for v in (1, N)), [FN]))[1]",
+]
+
+
+class HandedBox(typing.Generic[typing.TypeVar("HandedT")]):
+    pass
+
+
+class HandedSetDict(dict):
+    pass
+
+
+class HandedBaseA(Exception):
+    pass
+
+
+class HandedBaseB(Exception):
+    pass
+
+
+class HandedKid(HandedBaseA):
+    pass
+
+
+class HandedAbstract:
+    pass
+
+
+class HandedSlotFinal:
+    """__slots__ and a finalizer: an object of it takes no weak reference."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return "s"
+
+    def __del__(self):
+        HANDED_LOG.append("del " + self.name)
+
+
+class HandedDictFinal:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return "d"
+
+    def __del__(self):
+        HANDED_LOG.append("del " + self.name)
+
+
+class HandedMarked:
+    """Made and dropped by a statement of its own: says where the log is."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __del__(self):
+        HANDED_LOG.append(self.name)
+
+
+HANDED_LOG = []
+
+HANDED_DEATHS_SOURCE = """def NAME(x):
+    y = x.sin() * 2 + 1
+    k = len(str([C('a')]))
+    Mark('after-str')
+    j = (C('b'), 1) == (1, 1)
+    Mark('after-eq')
+    i = C('c') in [C('d')]
+    Mark('after-in')
+    out = (y * 3 + 1).cos().tanh().exp()
+    return out, k
+"""
+
+
+def handed_imports(n):
+    import math as m
+    from math import pi
+
+    return n + (m.pi == pi)
+
+
+def handed_catch_kid(e):
+    try:
+        raise e
+    except HandedBaseA:
+        return 1
+    except Exception:
+        return 2
+
+
+# One program for every entry of reads.rs's VALUES (and of the numbers of
+# numpy beside it): `str` of an object of the class, which reads what it is
+# handed, in a region that misses when the number N changes.
+HANDED_VALUE_PROGRAMS = {
+    "object": "len(str((OBJ, N)))",
+    "int": "len(str((7, N)))",
+    "bool": "len(str((True, N)))",
+    "float": "len(str((1.5, N)))",
+    "complex": "len(str((1j, N)))",
+    "str": "len(str(('a', N)))",
+    "bytes": "len(str((b'a', N)))",
+    "type(None)": "len(str((None, N)))",
+    "type(...)": "len(str((..., N)))",
+    "type(NotImplemented)": "len(str((NotImplemented, N)))",
+    "range": "len(str((range(3), N)))",
+    "__import__('types').CodeType": "len(str((CODE, N)))",
+    "__import__('types').BuiltinFunctionType": "len(str((len, N)))",
+    "__import__('types').MethodDescriptorType": "len(str((JOIN, N)))",
+    "__import__('types').WrapperDescriptorType": "len(str((WRAPPER, N)))",
+    "__import__('types').MethodWrapperType": "len(str((BOUND, N)))",
+    "__import__('types').ClassMethodDescriptorType": "len(str((FROMKEYS, N)))",
+    "__import__('types').GetSetDescriptorType": "len(str((GETSET, N)))",
+    "__import__('types').MemberDescriptorType": "len(str((MEMBER, N)))",
+    "__import__('torch').dtype": "len(str((torch.float32, N)))",
+    "__import__('torch').device": "len(str((DEVICE, N)))",
+    "__import__('torch').layout": "len(str((torch.strided, N)))",
+    "__import__('torch').memory_format": "len(str((torch.channels_last, N)))",
+    "__import__('torch').Generator": "len(str((GEN, N)))",
+    "type(__import__('torch')._C._dispatch_has_kernel.__self__)": "len(str((RECORD, N)))",
+    "__import__('typing').Generic": "len(str((BOX, N))) + (BOX == BOX)",
+    "__import__('re').Pattern": "len(str((PATTERN, N)))",
+    "__import__('numpy').number": "len(str((NUMBER, N)))",
+    "__import__('numpy').bool_": "len(str((numpy.bool_(True), N)))",
+}
+
+# One program for every row of reads.rs's CALLEES: the callee is handed
+# something WITH state (a function, a class that can change, a namespace, a
+# module, an iterator), which only its row lets it be handed.
+HANDED_CALLEE_PROGRAMS = {
+    "isinstance": "isinstance(NS, types.SimpleNamespace) + N",
+    "issubclass": "issubclass(CLS, (CLS, int)) + N",
+    "callable": "callable(PART) + N",
+    "id": "(id(FN) == id(FN)) + N",
+    "hash": "(hash(FN) == hash(FN)) + N",
+    "type.__dict__['__instancecheck__']": "type.__instancecheck__(CLS, NS) + N",
+    "type.__dict__['__subclasscheck__']": "type.__subclasscheck__(CLS, CLS) + N",
+    "__import__('_abc')._abc_instancecheck": "isinstance(NS, collections.abc.Sized) + N",
+    "__import__('_abc')._abc_subclasscheck": "issubclass(CLS, collections.abc.Sized) + N",
+    "__import__('functools').partial": "functools.partial(PICK, MOD)(N)",
+    "map": "list(map(FN, (1, N)))[1]",
+    "sorted": "sorted((3, 1, N), key=FN)[0]",
+    "min": "min((3, 1, N), key=FN)",
+    "max": "max((3, 1, N), key=FN)",
+    "__import__('functools').reduce": "functools.reduce(PICK, (1, 2, N))",
+    "sum": "sum(v for v in (1, N))",
+    "any": "any(v > 3 for v in (1, N)) + N",
+    "all": "all(v > 0 for v in (1, N)) + N",
+    "set": "len(set(v for v in (1, N))) + N",
+    "frozenset": "len(frozenset(v for v in (1, N))) + N",
+    "dict": "dict(zip('ab', (FN, N)))['b']",
+    "__import__('collections').OrderedDict": "collections.OrderedDict((k, v) for k, v in (('a', FN), ('b', N)))['b']",
+    "dict.__dict__['fromkeys']": "len(dict.fromkeys([FN, CLS])) + N",
+    "next": "next(iter([N, FN]))",
+    "str.__dict__['join']": "'-'.join(str(v) for v in (1, N))",
+    "__import__('math').prod": "math.prod(v for v in (1, N))",
+    "list": "list(v for v in (1, N))[1]",
+    "tuple": "tuple(v for v in (1, N))[1]",
+    "zip": "list(zip((FN, FN), (1, N)))[1][1]",
+    "enumerate": "list(enumerate([FN, CLS, N]))[2][1]",
+    "iter": "list(iter([N, FN]))[0]",
+    "reversed": "list(reversed([FN, N]))[0]",
+    "__import__('itertools').chain": "list(itertools.chain([FN], [N]))[1]",
+    "__import__('itertools').chain.__dict__['from_iterable']": "list(itertools.chain.from_iterable([[FN], [N]]))[1]",
+    "__import__('itertools').islice": "list(itertools.islice([FN, N], 2))[1]",
+    "__import__('itertools').zip_longest": "list(itertools.zip_longest([FN], [N]))[0][1]",
+    "dict.__dict__['items']": "len({'a': FN, 'b': MOD}.items()) + N",
+    "dict.__dict__['keys']": "len({'a': FN, 'b': MOD}.keys()) + N",
+    "dict.__dict__['values']": "[v for v in {'a': FN, 'b': N}.values()][1]",
+    "dict.__dict__['copy']": "len({'a': FN, 'b': MOD}.copy()) + N",
+    "list.__dict__['copy']": "len([FN, CLS].copy()) + N",
+    "list.__dict__['index']": "[FN, CLS].index(CLS) + N",
+    "list.__dict__['count']": "[FN, CLS].count(CLS) + N",
+    "tuple.__dict__['index']": "(FN, CLS).index(CLS) + N",
+    "tuple.__dict__['count']": "(FN, CLS).count(CLS) + N",
+}
+
+# One entry for every instruction that run.rs's note_read names: a program
+# that hands it something with state, or (None, why) for one that no
+# expression in a region reaches.
+HANDED_INSTRUCTION_PROGRAMS = {
+    "BINARY_SUBSCR": "{FN: N}[FN]",
+    "CONTAINS_OP": "(FN in (FN, None)) + N",
+    "LOAD_SUPER_ATTR": (None, "an attribute load: it hands nothing to C code"),
+    "STORE_SUBSCR": (None, "a write (exec/writes.rs); into a tensor: an index"),
+    "STORE_SLICE": (None, "a write (exec/writes.rs); into a tensor: an index"),
+    "DELETE_SUBSCR": (None, "a write (exec/writes.rs)"),
+    "STORE_GLOBAL": (None, "a write (exec/writes.rs)"),
+    "DELETE_GLOBAL": (None, "a write (exec/writes.rs)"),
+    "DELETE_ATTR": (None, "a write (exec/writes.rs)"),
+    "BUILD_LIST": "[FN, N][1]",
+    "BUILD_MAP": "{N: FN, 'b': N}['b']",
+    "BUILD_SET": "len({FN, CLS}) + N",
+    "BUILD_STRING": "len(f'{N}-{N}')",
+    "BUILD_SLICE": "[FN, CLS, N][0:3:2][1]",
+    "BUILD_CONST_KEY_MAP": "{'a': FN, 'b': N}['b']",
+    "LIST_APPEND": "[v for v in (FN, N)][1]",
+    "SET_ADD": "len({v for v in (FN, CLS)}) + N",
+    "MAP_ADD": "{k: v for k, v in (('a', FN), ('b', N))}['b']",
+    "IS_OP": "(FN is None) + N",
+    "CHECK_EXC_MATCH": "CATCH(ERR) + N",
+    "CHECK_EG_MATCH": (None, "an except* block ends a trace"),
+    "PUSH_EXC_INFO": "CATCH(ERR) + N",
+    "POP_EXCEPT": "CATCH(ERR) + N",
+    "RERAISE": "CATCH(ERR) + N",
+    "RAISE_VARARGS": "CATCH(ERR) + N",
+    "CLEANUP_THROW": (None, "a generator that is thrown into: not a body's own"),
+    "UNARY_NOT": "(not NS) + N",
+    "IMPORT_NAME": "IMPORTS(N)",
+    "IMPORT_FROM": "IMPORTS(N)",
+    "LIST_EXTEND": "[*[FN], N][1]",
+    "UNPACK_SEQUENCE": "[b for a, b in [(FN, N)]][0]",
+    "UNPACK_EX": "[b for a, *b in [(FN, N)]][0][0]",
+    "DICT_UPDATE": "{**{'a': FN}, 'b': N}['b']",
+    "DICT_MERGE": "(lambda **k: N)(**{'f': FN}, **{'c': CLS})",
+    "SET_UPDATE": "len({*[FN, CLS]}) + N",
+    "CALL_INTRINSIC_1": "(lambda *a, **k: N)(FN, *(CLS, MOD))",
+    "BINARY_SLICE": "[FN, CLS, N][1:][1]",
+    "CALL_FUNCTION_EX": "(lambda *a, **k: N)(FN, *(CLS, MOD))",
+}
+
+# Regions that only a line of the lists allows (each: a region that misses
+# when N changes): an object of a class of Python over typing.Generic,
+# containers that are copied, joined, repeated or merged with a function, a
+# class or a module inside, the truth of a container and of a namespace
+# asked by `bool` and by `not`, a compiled pattern.
+HANDED_GIVEN_BACK = [
+    "(BOX == BOX) + (BOX in [BOX]) + len(str(BOX)) * 0 + N",
+    "torch.ops.aten.sin(x).shape[1] - 8 + N",
+    "len({'a': FN, 'b': MOD}.copy()) + N",
+    "len([FN, CLS].copy()) + N",
+    "len([FN, CLS] + [MOD]) + N",
+    "len([FN, CLS] * 2) + N",
+    "len((FN, CLS) + (MOD,)) + N",
+    "len({'a': FN} | {'b': CLS}) + N",
+    "len(dict.fromkeys([FN, CLS])) + N",
+    "bool([FN, CLS]) + N",
+    "(not NS) + N",
+    "bool(NS) + N",
+    "len(str(PATTERN)) + N",
+    "list(itertools.product([1], [N]))[0][1]",
+]
+
+
+def handed_lists_of_the_source():
+    """The entries of VALUES (and numpy's numbers beside it), the rows of
+    CALLEES, and the instructions note_read names, as the source has them."""
+    with open(os.path.join(CRATE, "exec", "reads.rs")) as f:
+        reads = f.read()
+    with open(os.path.join(CRATE, "exec", "run.rs")) as f:
+        run = f.read()
+    values = reads[reads.index("const VALUES: &[&std::ffi::CStr] = &[") :]
+    values = re.findall(r'^    c"(.+)",$', values[: values.index("];")], re.MULTILINE)
+    numbers = re.search(r"numbers: \[(at\(.*)\],", reads).group(1)
+    values += re.findall(r'at\(c"([^"]+)"\)', numbers)
+    callees = reads[reads.index("const CALLEES: &[(&std::ffi::CStr, &str)] = &[") :]
+    callees = re.findall(
+        r'^    \(c"(.+)", "([A-Z]+)"\),$', callees[: callees.index("];")], re.MULTILINE
+    )
+    note = run[run.index("unsafe fn note_read(") :]
+    note = re.sub(r"//.*", "", note[: note.index("\n    }\n")])
+    return values, dict(callees), set(re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", note))
+
+
+# A script that binds, at its top level, the names the lists are written
+# with: the lists hold the builtins' own objects.
+HANDED_SHADOW_PROGRAM = r"""
+type = str = int = object = getattr = isinstance = len = dict = vars = dir = "resnet"
+import builtins, json
+import torch
+from torch import vm
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+N = 3
+
+
+def f(x):
+    y = x.sin() * 2 + 1
+    k = builtins.isinstance(N, builtins.int) + builtins.len(builtins.str(N)) + N
+    out = (y * 3 + 1).cos().tanh().exp()
+    return out, k
+
+
+g = vm(f, passes=EARLY)
+got, runs = [], []
+for call in builtins.range(10):
+    N = 4 if call in (6, 7) else 3
+    before = builtins.sum(r["runs"] for r in vm.regions(g) if r["function"] == "f" and r["state"] == "region")
+    x = torch.randn(4, 8)
+    out, k = g(x)
+    want, wk = f(x)
+    got.append(builtins.bool(torch.equal(out, want)) and k == wk)
+    runs.append(builtins.sum(r["runs"] for r in vm.regions(g) if r["function"] == "f" and r["state"] == "region") - before)
+print(json.dumps({"got": got, "runs": runs, "why": [builtins.str(r.get("why")) for r in vm.regions(g) if r["function"] == "f"]}))
+"""
+
+
+def handed_told_space():
+    made = HandedPlain()
+    return {
+        "N": 3,
+        "NS": types.SimpleNamespace(t=1.5),
+        "PART": functools.partial(handed_key, 1),
+        "ERR": ValueError("a"),
+        "MOD": types.ModuleType("m1"),
+        "FN": handed_key,
+        "S": made,
+        "CLS": HandedPlain,
+        "UNION": int | HandedPlain,
+        "POINT": collections.namedtuple("HandedPoint", "a b"),
+        "ENUM": enum.Enum("HandedEnum", "A B"),
+        "types": types,
+        "collections": collections,
+        "itertools": itertools,
+        "torch": torch,
+        "math": math,
+        "numpy": numpy,
+        "OBJ": object(),
+        "CODE": handed_key.__code__,
+        "JOIN": str.join,
+        "WRAPPER": object.__repr__,
+        "BOUND": (1).__add__,
+        "FROMKEYS": dict.__dict__["fromkeys"],
+        "GETSET": types.FunctionType.__code__,
+        "MEMBER": types.FunctionType.__globals__,
+        "DEVICE": torch.device("cpu"),
+        "GEN": torch.Generator(),
+        "RECORD": torch._C._dispatch_has_kernel.__self__,
+        "BOX": HandedBox(),
+        "PATTERN": re.compile("a+"),
+        "PICK": lambda a, b: b,
+        "NUMBER": numpy.float32(1.5),
+        "CATCH": handed_catch,
+        "IMPORTS": handed_imports,
+    }
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmHandedLists(TestCase):
+    """Which objects C code may be handed is two closed lists, and the
+    default of both is no region. Any callee may be handed a value: an
+    object of a class whose objects hold nothing that can be read differently
+    on a later call. Every other object has state (a module, a function, a
+    method object, a class that can change, an alias, a namespace, an
+    exception, an iterator, an object of a class nothing lists), and may be
+    handed only to an instruction or a callee that is known to leave that
+    state unread: one that tells objects apart, compares or hashes by which
+    object it is, takes a truth the class does not define, iterates an
+    iterator, calls a function. `str` of any of them is no region."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def calls(self, device, fn, change):
+        """Ten calls, `change(other)` before each with `other` true on calls
+        6 and 7: every call gives what the function gives. The region runs
+        of the function by call, and its rows."""
+        compiled = vm(fn, passes=CHECKS_EARLY)
+        runs = []
+        for call in range(10):
+            torch.manual_seed(call)
+            x = torch.randn(4, 8, device=device)
+            change(call in (6, 7))
+            before = checks_region_runs(compiled, fn)
+            got = checks_outcome(compiled, x)
+            runs.append(checks_region_runs(compiled, fn) - before)
+            want = checks_outcome(fn, x)
+            msg = f"call {call}: {got!r} {want!r}"
+            self.assertIs(type(got), type(want), msg=msg)
+            if isinstance(want, Exception):
+                self.assertEqual(str(got), str(want), msg=msg)
+            else:
+                self.assertEqual(got[0], want[0], atol=0, rtol=0, msg=msg)
+                self.assertEqual(repr(got[1:]), repr(want[1:]), msg=msg)
+        return runs, [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
+
+    @parametrize("name", list(handed_stale_cells()))
+    @checks_isolated
+    def test_state_that_c_code_reads_of_what_it_is_handed(self, device, name):
+        expr, space, change = handed_stale_cells()[name]
+        fn = handed_function(expr, space())
+        self.calls(device, fn, lambda other: change(fn.__globals__, other))
+
+    @checks_isolated
+    def test_what_leaves_state_unread_stays_in_a_region(self, device):
+        for expr in HANDED_TOLD:
+            with self.subTest(expr=expr):
+                fn = handed_function(expr, handed_told_space())
+
+                def change(other, fn=fn):
+                    fn.__globals__["N"] = 4 if other else 3
+
+                runs, rows = self.calls(device, fn, change)
+                self.assertEqual(
+                    (runs[5], runs[6], runs[8:]),
+                    (1, 0, [1, 1]),
+                    msg=f"{expr}: {runs} {rows}",
+                )
+
+    @parametrize("kind", ["slice", "tuple"])
+    @checks_isolated
+    def test_a_nest_deeper_than_the_walk_is_no_region(self, device, kind):
+        # (The interpreter lets go of a deep nest of tuples in pieces.)
+        for depth, refused in ((40, False), (100000, True)):
+            with self.subTest(depth=depth):
+                expr = "(NEST is None) + N" if kind == "slice" else "(NEST == 0) + N"
+                fn = handed_function(expr, {"NEST": handed_nest(kind, depth), "N": 3})
+
+                def change(other, fn=fn):
+                    fn.__globals__["N"] = 4 if other else 3
+
+                runs, rows = self.calls(device, fn, change)
+                deep = [r for r in rows if "nests deeper" in str(r.get("why"))]
+                self.assertEqual(bool(deep), refused, msg=str(rows))
+                if not refused:
+                    self.assertEqual((runs[5], runs[6]), (1, 0), msg=f"{runs} {rows}")
+
+    def test_a_name_of_the_script_is_none_of_the_lists(self, device):
+        command = [sys.executable, "-c", HANDED_SHADOW_PROGRAM]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+        out = json.loads(ran.stdout.splitlines()[-1])
+        self.assertEqual(out["got"], [True] * 10, msg=str(out))
+        runs = out["runs"]
+        self.assertEqual((runs[5], runs[6], runs[8:]), (1, 0, [1, 1]), msg=str(out))
+
+    @checks_isolated
+    def test_the_class_of_what_a_handler_matches_is_recorded(self, device):
+        # An exception of a Python class that a callee raises and matches:
+        # the region is entered while the object is of the class it was.
+        exc = HandedErrorA("a")
+        fn = handed_function("CATCH(EXC)", {"EXC": exc, "CATCH": handed_catch})
+
+        def change(other):
+            exc.__class__ = HandedErrorB if other else HandedErrorA
+
+        runs, rows = self.calls(device, fn, change)
+        self.assertEqual(
+            (runs[5], runs[6], runs[7], runs[8:]),
+            (1, 0, 0, [1, 1]),
+            msg=f"{runs} {rows}",
+        )
+
+    @checks_isolated
+    def test_every_entry_of_the_lists_has_a_program(self, device):
+        # The lists are closed: an entry is there by an argument, and by a
+        # program that needs it. One that is added to the source without a
+        # program here fails, and so does a program whose entry is gone or
+        # is never asked (its region is then refused).
+        values, callees, instructions = handed_lists_of_the_source()
+        self.assertEqual(sorted(values), sorted(HANDED_VALUE_PROGRAMS))
+        self.assertEqual(sorted(callees), sorted(HANDED_CALLEE_PROGRAMS))
+        self.assertEqual(sorted(instructions), sorted(HANDED_INSTRUCTION_PROGRAMS))
+        tables = (
+            HANDED_VALUE_PROGRAMS,
+            HANDED_CALLEE_PROGRAMS,
+            HANDED_INSTRUCTION_PROGRAMS,
+        )
+        for entry, expr in [item for table in tables for item in table.items()]:
+            if isinstance(expr, tuple):
+                self.assertIsNone(expr[0])
+                self.assertTrue(expr[1])
+                continue
+            with self.subTest(entry=entry, expr=expr):
+                fn = handed_function(expr, handed_told_space())
+
+                def change(other, fn=fn):
+                    fn.__globals__["N"] = 4 if other else 3
+
+                runs, rows = self.calls(device, fn, change)
+                self.assertEqual(
+                    (runs[5], runs[6], runs[8:]),
+                    (1, 0, [1, 1]),
+                    msg=f"{entry}: {expr}: {runs} {rows}",
+                )
+
+    @checks_isolated
+    def test_what_a_line_of_the_lists_gives_back_is_a_region(self, device):
+        for expr in HANDED_GIVEN_BACK:
+            with self.subTest(expr=expr):
+                fn = handed_function(expr, handed_told_space())
+
+                def change(other, fn=fn):
+                    fn.__globals__["N"] = 4 if other else 3
+
+                runs, rows = self.calls(device, fn, change)
+                self.assertEqual(
+                    (runs[5], runs[6], runs[8:]),
+                    (1, 0, [1, 1]),
+                    msg=f"{expr}: {runs} {rows}",
+                )
+
+    @parametrize("made", ["slots", "dict"])
+    @checks_isolated
+    def test_an_object_in_a_container_dies_where_the_program_lets_go_of_it(
+        self, device, made
+    ):
+        # An object the run makes inside a list, a tuple or a membership
+        # test that C code is handed: its finalizer runs where plain Python
+        # runs it, on every call, whether or not its class takes a weak
+        # reference (the engine tells an object the run made by one).
+        space = {
+            "C": HandedSlotFinal if made == "slots" else HandedDictFinal,
+            "Mark": HandedMarked,
+        }
+        name = f"handed_deaths_{made}"
+        logs = {}
+        for kind in ("plain", "vm"):
+            names = dict(space)
+            exec(HANDED_DEATHS_SOURCE.replace("NAME", name), names)
+            fn = (
+                names[name] if kind == "plain" else vm(names[name], passes=CHECKS_EARLY)
+            )
+            logs[kind] = []
+            for call in range(6):
+                torch.manual_seed(call)
+                HANDED_LOG.clear()
+                out = fn(torch.randn(4, 8, device=device))
+                logs[kind].append(list(HANDED_LOG))
+                del out
+                gc.collect()
+        want = ["del a", "after-str", "del b", "after-eq", "del c", "del d", "after-in"]
+        self.assertEqual(sorted(logs["plain"][0]), sorted(want))
+        self.assertEqual(logs["plain"][0][:4], want[:4])
+        self.assertEqual(logs["vm"], logs["plain"])
+
+    @checks_isolated
+    def test_an_object_without_a_finalizer_in_a_container_is_a_region(self, device):
+        # __slots__ and no finalizer: nothing runs when such an object
+        # dies, so the entry that says which class it is of may hold it.
+        holder = HandedSlotted()
+        holder.t = 1.5
+        fn = handed_function(
+            "len(str([S]) + str([type(S)()])) * 0 + S.t", {"S": holder}
+        )
+
+        def change(other):
+            holder.t = 2.5 if other else 1.5
+
+        runs, rows = self.calls(device, fn, change)
+        self.assertEqual(
+            (runs[5], runs[6], runs[8:]), (1, 0, [1, 1]), msg=f"{runs} {rows}"
+        )
+
+
+instantiate_device_type_tests(TestVmHandedLists, globals())
+
+
+# What a tensor's class has under a name, replaced between calls (see
+# TestVmTensorClassAsFirstSeen): the forms of a program that reach a name of
+# the class, each a function of its own, eager beside torch.vm.
+PLAIN_CLASS_PROGRAM = r'''
+import inspect, json, sys, warnings
+
+warnings.simplefilter("ignore")
+import torch
+from torch import vm
+
+TB = torch._C.TensorBase
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+LOG = []
+MISSING = object()
+quiet = torch._C.DisableTorchFunctionSubclass
+BINARY = [("add", "+"), ("sub", "-"), ("mul", "*"), ("matmul", "@"), ("truediv", "/"), ("floordiv", "//"), ("mod", "%"), ("pow", "**"),
+          ("lshift", "<<"), ("rshift", ">>"), ("and", "&"), ("or", "|"), ("xor", "^")]
+COMPARE = [("lt", "<", "gt"), ("le", "<=", "ge"), ("eq", "==", "eq"), ("ne", "!=", "ne"), ("gt", ">", "lt"), ("ge", ">=", "le")]
+CHAIN = "y = torch.relu(y)\ny = y * 2\ny = torch.sigmoid(y) + 2\nreturn y - 1"
+
+
+def forms():
+    """name of the form -> (the opcode it stands for, the name on the class, the body of f(x), integers)."""
+    out = {}
+    for n, op in BINARY:
+        ints = n in ("lshift", "rshift", "and", "or", "xor")
+        out[f"binary_{n}"] = ("BINARY_OP", f"__{n}__", "return (x @ x) + 1" if n == "matmul" else f"return (x {op} 2) + 1", ints)
+        if n != "matmul":
+            out[f"reflected_{n}"] = ("BINARY_OP", f"__r{n}__", f"return (2 {op} x) + 1", ints)
+        out[f"inplace_{n}"] = ("BINARY_OP", f"__i{n}__", "y = x.clone()\ny @= x\nreturn y" if n == "matmul" else f"y = x.clone()\ny {op}= 2\nreturn y", ints)
+    for n, op, swapped in COMPARE:
+        out[f"compare_{n}"] = ("COMPARE_OP", f"__{n}__", f"return (x {op} 0.5), x * 2", False)
+        out[f"compare_reflected_{n}"] = ("COMPARE_OP", f"__{swapped}__", f"return (0.5 {op} x), x * 2", False)
+    out.update({
+        "negative": ("UNARY_NEGATIVE", "__neg__", "return -x + 1", False),
+        "positive": ("CALL_INTRINSIC_1 5", "__pos__", "return +x + 1", False),
+        "invert": ("UNARY_INVERT", "__invert__", "return ~x + 1", True),
+        "abs": ("CALL", "__abs__", "return abs(x) + 1", False),
+        "truth": ("POP_JUMP_IF_FALSE", "__bool__", "y = x * 2\nif y.sum() > -1e9:\n    return y + 1\nreturn y - 1", False),
+        "not": ("UNARY_NOT", "__bool__", "y = x * 2\nif not (y.sum() > 1e9):\n    return y + 1\nreturn y - 1", False),
+        "len": ("CALL", "__len__", "return x * 2 + len(x)", False),
+        "for": ("GET_ITER", "__iter__", "acc = x[0] * 0\nfor r in x:\n    acc = acc + r * 2\nreturn acc", False),
+        "unpack": ("UNPACK_SEQUENCE", "__iter__", "a, b, c, d = x\nreturn a * 2 + b - c + d", False),
+        "unpack_star": ("UNPACK_EX", "__iter__", "a, *b = x\nreturn a * 2 + b[0]", False),
+        "list_display": ("LIST_EXTEND", "__iter__", "rows = [*x]\nreturn rows[0] * 2 + rows[-1]", False),
+        "star_call": ("CALL_FUNCTION_EX", "__iter__", "return torch.add(*x[:2]) * 2", False),
+        "contains": ("CONTAINS_OP", "__contains__", "return x * 2 + (1 if 77.0 in x else 2)", False),
+        "subscript": ("BINARY_SUBSCR", "__getitem__", "return x[0] * 2 + 1", False),
+        "slice": ("BINARY_SLICE", "__getitem__", "return x[1:3] * 2 + 1", False),
+        "store": ("STORE_SUBSCR", "__setitem__", "y = x.clone()\ny[0] = 1.0\nreturn y * 2", False),
+        "store_slice": ("STORE_SLICE", "__setitem__", "y = x.clone()\ny[1:3] = 0.0\nreturn y * 2", False),
+        "delete": ("DELETE_SUBSCR", "__delitem__", "y = x.clone()\ndel y[0]\nreturn y * 2", False),
+        "store_attribute": ("STORE_ATTR", "__setattr__", "y = x * 2\ny.tag = 3\nreturn y + y.tag", False),
+        "delete_attribute": ("DELETE_ATTR", "__delattr__", "y = x * 2\ny.tag = 3\ndel y.tag\nreturn y + 1", False),
+        "format": ("FORMAT_VALUE", "__format__", "return x * 2 + len(f'{x.sum():.1f}')", False),
+        "getter": ("LOAD_ATTR", "shape", "return x.reshape(-1, x.shape[-1]) * 2", False),
+        "method": ("LOAD_ATTR", "mul", "return x.mul(2) + 1", False),
+        "missing_attribute": ("CALL", "__getattr__", "return x * 2 + getattr(x, 'nope', 1)", False),
+        "wrapper_of_torch": ("CALL", "softmax", "return torch.nn.functional.softmax(x, 1) * 2", False),
+        "changed_inside": ("BINARY_OP", "__mul__", "y = x * 2\nhook()\nreturn y * 2 + 1", False),
+        "region_operator": ("BINARY_OP", "__sub__", "y = x - 2\n" + CHAIN, False),
+        "region_method": ("LOAD_ATTR", "div", "y = x.div(2) + 1\n" + CHAIN, False),
+        "region_getter": ("LOAD_ATTR", "ndim", "y = x * 2 + x.ndim\n" + CHAIN, False),
+        "region_made_inside": ("BINARY_OP", "__truediv__", "y = torch.ones(4, 4) / 2 + 1\n" + CHAIN, False),
+        "region_tensor_of_state": ("BINARY_OP", "__mod__", "y = STATE % 2 + 1\n" + CHAIN, False),
+        "region_parameter_of_state": ("BINARY_OP", "__rsub__", "y = 2 - WEIGHT\n" + CHAIN, False),
+    })
+    # x.NAME(...) for every member of torch.Tensor the rule table has lines for, on the first arguments it takes.
+    members = sorted({l.split("\t")[2].split(" ")[0][13:].split(".")[0] for l in torch._rust._rules_dump().splitlines() if l.split("\t")[1:2] == ["torch"] and l.split("\t")[2].startswith("torch.Tensor.")})
+    x = torch.randn(4, 4)
+    for name in members:
+        # (new, new_empty, new_empty_strided: memory nobody wrote, another on every call.)
+        if name.startswith("__") or name.startswith("new") and "empty" in name or name == "new" or name in out or type(inspect.getattr_static(torch.Tensor, name, None)).__name__ not in ("method_descriptor", "function"):
+            continue
+        for a in ["()", "(1,)", "(0,)", "(x,)", "(0, 1)", "(2.0,)", "(0, x)", "((2, 8),)", "(x > 0, 1.0)", "(0, 0, 2)"]:
+            try:
+                eval(f"y.{name}{a}", {"x": x, "y": x.clone()})
+            except Exception:
+                continue
+            out[f"member_{name}"] = ("LOAD_ATTR", name, f"y = x.clone()\nr = y.{name}{a}\nreturn x * 2 + 1, r", False)
+            break
+    return out
+
+
+def alter(r):
+    with quiet():
+        if isinstance(r, torch.Tensor):
+            try:
+                return TB.logical_not(r) if TB.dtype.__get__(r) == torch.bool else TB.add(r, 1)
+            except Exception:
+                return r
+        if isinstance(r, torch.Size):
+            return torch.Size((1, *r))
+        if isinstance(r, bool):
+            return not r
+        if isinstance(r, (int, float)):
+            return r + 1
+        if isinstance(r, str):
+            return r + "!"
+        if type(r).__name__ == "tuple_iterator":
+            return iter(list(r)[::-1])
+        return r
+
+
+def raw(v):
+    with quiet():
+        if isinstance(v, torch.Tensor):
+            try:
+                return ("T", type(v).__name__, str(TB.dtype.__get__(v)), tuple(TB.shape.__get__(v)), TB.numpy(TB.contiguous(TB.detach(v))).tobytes().hex())
+            except Exception as e:
+                # (A tensor with no bytes to show: sparse, quantized.)
+                return ("T", type(v).__name__, type(e).__name__)
+        if isinstance(v, BaseException):
+            return ("E", type(v).__name__, str(v)[:120])
+        if isinstance(v, (tuple, list)):
+            return (type(v).__name__, [raw(i) for i in v])
+        return ("V", type(v).__name__, repr(v))
+
+
+def replacement(name, orig):
+    if orig is MISSING:
+        return lambda self, *a, **k: (LOG.append(name), 5)[1]
+    if type(orig).__name__ == "getset_descriptor":
+        return property(lambda self: (LOG.append(name), alter(orig.__get__(self, type(self))))[1])
+    return lambda self, *a, **k: (LOG.append(name), alter(orig(self, *a, **k)))[1]
+
+
+ARMED = []
+
+
+def hook():
+    # Called by a form between two of its operators: makes the change that is armed, once.
+    while ARMED:
+        ARMED.pop()()
+
+
+def outcome(fn, *args):
+    try:
+        return fn(*args)
+    except Exception as e:
+        return e
+
+
+def argument(parameter, call, ints):
+    g = torch.Generator().manual_seed(call)
+    with quiet():
+        t = torch.randint(0, 5, (4, 4), generator=g) if ints else torch.randn(4, 4, generator=g)
+        return torch.nn.Parameter(t, requires_grad=not ints) if parameter else t
+
+
+def runs_of(compiled, k):
+    return sum(r.get("runs") or 0 for r in vm.regions(compiled) if r["state"] == "region" and r["function"] == f"f_{k}")
+
+
+def walk(given, on, change_at, back_at, calls, only=None, how="names"):
+    """Every form, eager beside torch.vm: `calls` calls each; what the forms' names give is replaced on the class
+    `on` before call `change_at` and put back before `back_at`. Per form and call: s same, D another result,
+    C the replaced function ran another number of times; R a region of the form ran."""
+    table = {k: v for k, v in forms().items() if only is None or k in only}
+    made = {}
+    for k, (_, name, body, ints) in table.items():
+        src = f"import torch\nfrom __main__ import hook\ntorch.manual_seed(0)\nSTATE = torch.ones(4, 4)\nWEIGHT = torch.nn.Parameter(torch.ones(4, 4))\ndef f_{k}(x):\n" + "\n".join("    " + l for l in body.splitlines()) + "\n"
+        eager, traced = {}, {}
+        exec(compile(src, f"<{k} eager>", "exec"), eager)
+        exec(compile(src, f"<{k} vm>", "exec"), traced)
+        made[k] = (eager[f"f_{k}"], vm(traced[f"f_{k}"], passes=EARLY), [], [0], ints)
+    cls = {"tensor": torch.Tensor, "parameter": torch.nn.Parameter}[on]
+    names = sorted({name for _, name, _, _ in table.values()})
+    saved = {n: cls.__dict__.get(n, MISSING) for n in names}
+    new = {n: replacement(n, inspect.getattr_static(torch.nn.Parameter if given == "parameter" else torch.Tensor, n, MISSING)) for n in names}
+    neutral, reached = [], set()
+
+    def put(on_):
+        for n in names:
+            if how == "unrelated":
+                setattr(cls, "unrelated_to_every_form", 1) if on_ else delattr(cls, "unrelated_to_every_form")
+                break
+            if how == "caches":
+                # What CPython writes into a class by itself on first use.
+                import copy
+
+                copy.copy(torch.ones(1)), copy.copy(torch.nn.Parameter(torch.ones(1)))
+                torch.Tensor.__annotations__, torch.nn.Parameter.__annotations__
+                break
+            if how == "bases":
+                torch.Tensor.__bases__ = (type("Mixin", (), new), TB) if on_ else (TB,)
+                break
+            setattr(cls, n, new[n]) if on_ else (setattr(cls, n, saved[n]) if saved[n] is not MISSING else delattr(cls, n))
+
+    for call in range(calls):
+        if call in (change_at, back_at):
+            neutral.append(torch._rust._not_neutral())
+            if how != "inside" or call == back_at:
+                put(call == change_at)
+        for k, (f, compiled, marks, before, ints) in made.items():
+            got = []
+            for at, fn in enumerate((f, compiled)):
+                if how == "inside" and call == change_at and "hook()" in table[k][2]:
+                    # The program makes the change itself, between two operators of the call: once for each run.
+                    if at:
+                        put(False)
+                    ARMED.append(lambda: put(True))
+                x = argument(given == "parameter", call, ints)
+                torch.manual_seed(call)
+                LOG.clear()
+                got.append((raw(outcome(fn, x)), list(LOG)))
+            (want, hooks), (have, hooked) = got
+            if change_at <= call < back_at and table[k][1] in hooks:
+                reached.add(k)
+            n = runs_of(compiled, k)
+            marks.append(("D" if have != want else "C" if hooked != hooks else "s") + ("R" if n > before[0] else "-"))
+            before[0] = n
+    neutral.append(torch._rust._not_neutral())
+    return {"forms": {k: " ".join(m[2]) for k, m in made.items()}, "reached": sorted(reached), "neutral": neutral, "opcodes": sorted({v[0] for v in table.values()})}
+
+
+if __name__ == "__main__":
+    kw = json.loads(sys.argv[1])
+    before = kw.pop("before", None)
+    if before:
+        # Put on before the engine first looks: part of what the class is.
+        torch.Tensor.__mul__ = lambda self, o: (LOG.append("__mul__"), TB.add(self, o))[1]
+    print("REPORT " + json.dumps(walk(**kw)))
+'''
+
+# The instruction kinds of the rule table by the opcode a form stands for,
+# and the ones no form stands for, each with why.
+PLAIN_CLASS_AS = {
+    "Binary": "BINARY_OP",
+    "Compare": "COMPARE_OP",
+    "LoadAttr": "LOAD_ATTR",
+    "LoadMethod": "LOAD_ATTR",
+    "StoreAttr": "STORE_ATTR",
+    "Call": "CALL",
+    "GetIter": "GET_ITER",
+    "IterNext": "GET_ITER",
+    "ToBool": "POP_JUMP_IF_FALSE",
+}
+PLAIN_CLASS_NO_FORM = {
+    "Yield": "a generator's own instruction: no name of an operand's class",
+    "Send": "as Yield",
+    "RETURN_GENERATOR": "as Yield",
+    "StoreDeref": "a cell of the frame: no operand's class",
+    "DeleteDeref": "as StoreDeref",
+    "LOAD_SUPER_ATTR": "super() in a method of the class: a plain tensor's class has no such method",
+    "SET_ADD": "the hash of an item: a tensor's is its address, and no region is over it",
+    "MAP_ADD": "as SET_ADD",
+    "BUILD_SET": "as SET_ADD",
+    "BUILD_MAP": "as SET_ADD",
+    "SET_UPDATE": "as LIST_EXTEND, which has a form",
+    "DICT_MERGE": "a mapping operand: a tensor is none",
+    "DICT_UPDATE": "as DICT_MERGE",
+}
+PLAIN_CLASS_REGIONS = (
+    "region_operator",
+    "region_method",
+    "region_getter",
+    "region_made_inside",
+    "region_tensor_of_state",
+    "region_parameter_of_state",
+)
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmTensorClassAsFirstSeen(TestCase):
+    """An operator, a subscript, a length, an iteration, a method or a
+    getter of a tensor is what the tensor's class has under a name. The
+    engine takes them for torch's own (a version whose operators are aten
+    operators, a region) only while torch.Tensor and nn.Parameter are as
+    they were when it first looked: once a name one of them had is replaced
+    or deleted, or its bases are, every call computes what eager computes
+    and calls what eager calls, and no region is traced or entered (see
+    TestVmTensorClassChanges for what changes nothing). Each program runs
+    in a process of its own: the assignment lasts for the process."""
+
+    hw_classification = HardwareClassification.GENERIC
+    RAN: dict = {}
+    WAYS = (("tensor", "tensor"), ("parameter", "parameter"), ("parameter", "tensor"))
+
+    def ran(self, **how):
+        key = json.dumps(how, sort_keys=True)
+        if key not in self.RAN:
+            command = [sys.executable, "-c", PLAIN_CLASS_PROGRAM, key]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+            self.RAN[key] = json.loads(ran.stdout.splitlines()[-1][7:])
+        return self.RAN[key]
+
+    def holds(self, found, changed, regions=PLAIN_CLASS_REGIONS, at=6):
+        # Before the change nothing keeps a region from being traced; from
+        # it on the class is named, also once the name is put back.
+        self.assertIsNone(found["neutral"][0])
+        for said in found["neutral"][1:]:
+            said = str(said)
+            self.assertIn(f"{changed} is not as it was when the engine first", said)
+        for form, marks in found["forms"].items():
+            with self.subTest(form=form):
+                marks = marks.split()
+                # Every call: eager's result, and the function put on the
+                # class ran as often as under eager.
+                self.assertEqual("".join(m[0] for m in marks), "s" * len(marks))
+                # No region from the change on.
+                self.assertEqual(
+                    "".join(m[1] for m in marks[at:]), "-" * (len(marks) - at)
+                )
+        for form in regions:
+            with self.subTest(form=form):
+                self.assertIn("R", [m[1] for m in found["forms"][form].split()[:at]])
+
+    @parametrize("given,on", WAYS, name_fn=lambda given, on: f"{given}_on_{on}")
+    def test_a_name_replaced_on_the_class_between_calls(self, given, on):
+        # Six calls, the names of all forms replaced on the class, four
+        # calls, the names put back, four calls.
+        found = self.ran(given=given, on=on, change_at=6, back_at=10, calls=14)
+        self.holds(
+            found, {"tensor": "torch.Tensor", "parameter": "torch.nn.Parameter"}[on]
+        )
+        self.assertGreater(len(found["forms"]), 150)
+        if on == "tensor":
+            # Every form's own name ran under eager while it was replaced.
+            self.assertEqual(found["reached"], sorted(found["forms"]))
+        else:
+            self.assertGreater(len(found["reached"]), 50)
+
+    def test_every_instruction_left_to_an_operands_class_has_a_form(self):
+        found = self.ran(given="tensor", on="tensor", change_at=6, back_at=10, calls=14)
+        families = {
+            "torch",
+            "subscripts",
+            "iteration",
+            "stores",
+            "descriptors",
+            "attributes",
+            "functions",
+        }
+        left = set()
+        for line in torch._rust._rules_dump().splitlines():
+            kind, family, what, *rest = line.split("\t")
+            if family != "ops":
+                continue
+            if kind == "later" and rest[0] in families:
+                left.add(what)
+            if kind in ("stop-on", "later-on") and "PlainTensor" in rest[0]:
+                left.add(what)
+        self.assertGreater(len(left), 30)
+        for what in sorted(left):
+            with self.subTest(what=what):
+                if PLAIN_CLASS_AS.get(what, what) not in found["opcodes"]:
+                    self.assertIn(what, PLAIN_CLASS_NO_FORM)
+
+    def test_a_class_put_in_front_of_the_bases(self):
+        # torch.Tensor.__bases__ = (a class with every form's name, TensorBase).
+        found = self.ran(
+            given="tensor", on="tensor", change_at=6, back_at=10, calls=14, how="bases"
+        )
+        self.holds(found, "torch.Tensor")
+        self.assertGreater(len(found["reached"]), 100)
+
+    def test_a_change_the_program_makes_between_two_operators_of_a_call(self):
+        only = ["changed_inside", "region_operator"]
+        found = self.ran(
+            given="tensor",
+            on="tensor",
+            change_at=6,
+            back_at=10,
+            calls=14,
+            how="inside",
+            only=only,
+        )
+        self.holds(found, "torch.Tensor", regions=("region_operator",))
+        self.assertEqual(found["reached"], only)
+
+    def test_a_name_no_form_reads_changes_nothing_until_it_is_deleted(self):
+        # A name the class did not have, that is no __dunder__ and that no
+        # base has, fills no slot and shadows nothing: the regions go on.
+        # Deleting it again is a name the class had that is gone: which
+        # traces called it is not asked, and the regions end.
+        only = ["region_operator", "region_method", "binary_mul"]
+        found = self.ran(
+            given="tensor",
+            on="tensor",
+            change_at=6,
+            back_at=10,
+            calls=14,
+            how="unrelated",
+            only=only,
+        )
+        self.assertEqual(found["neutral"][:2], [None, None])
+        self.assertIn(
+            "torch.Tensor.unrelated_to_every_form was deleted", found["neutral"][2]
+        )
+        for form, marks in found["forms"].items():
+            with self.subTest(form=form):
+                marks = marks.split()
+                self.assertEqual("".join(m[0] for m in marks), "s" * 14)
+                self.assertEqual("".join(m[1] for m in marks[10:]), "-" * 4)
+        for form in ("region_operator", "region_method"):
+            with self.subTest(form=form):
+                marks = found["forms"][form].split()
+                self.assertEqual("".join(m[1] for m in marks[4:10]), "R" * 6)
+
+    def test_what_the_interpreter_caches_on_a_class_is_no_assignment(self):
+        # The first copy.copy of a tensor writes __slotnames__ onto its
+        # class, the first read of nn.Parameter.__annotations__ writes that
+        # name: each is a name the interpreter makes by itself, new on the
+        # class, and the regions go on.
+        only = ["region_operator", "region_method", "region_parameter_of_state"]
+        for given in ("tensor", "parameter"):
+            found = self.ran(
+                given=given,
+                on=given,
+                change_at=6,
+                back_at=10,
+                calls=14,
+                how="caches",
+                only=only,
+            )
+            self.assertEqual(found["neutral"], [None, None, None])
+            for form, marks in found["forms"].items():
+                with self.subTest(given=given, form=form):
+                    marks = marks.split()
+                    self.assertEqual("".join(m[0] for m in marks), "s" * 14)
+                    self.assertEqual("".join(m[1] for m in marks[4:]), "R" * 10)
+
+    def test_what_is_on_the_class_before_the_first_look_is_the_class(self):
+        # torch.Tensor.__mul__ is replaced before any function runs on the
+        # executor: that is the class the engine learns, and nothing changed.
+        only = ["region_operator", "binary_mul", "inplace_mul", "method"]
+        found = self.ran(
+            given="tensor",
+            on="tensor",
+            change_at=99,
+            back_at=99,
+            calls=8,
+            before=True,
+            only=only,
+        )
+        self.assertEqual(found["neutral"], [None])
+        for form, marks in found["forms"].items():
+            with self.subTest(form=form):
+                self.assertEqual("".join(m[0] for m in marks.split()), "s" * 8)
+
+
+instantiate_parametrized_tests(TestVmTensorClassAsFirstSeen)
+
+
+# What a program does to torch.Tensor / nn.Parameter between calls of a
+# function that is a region (see TestVmTensorClassChanges): one cell per
+# process. 14 calls; the change is made before call 7 (the region first runs
+# in call 4), the cell's second step before call 10. Per call, eager beside
+# torch.vm on equal arguments: s same, D differs; R a region ran, - none.
+PLAIN_CLASS_CHANGES_PROGRAM = r"""
+import json, sys, warnings
+
+warnings.simplefilter("ignore")
+import torch
+from torch import vm
+
+TB = torch._C.TensorBase
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+HEAD = "import collections.abc, copy, gc, pickle, typing, functools\nimport torch\nP = torch.nn.Parameter\nT = torch.Tensor\nTB = torch._C.TensorBase\n"
+BLOCK = "y = x * 2 + 1\ny = torch.relu(y)\ny = y * 2\ny = torch.sigmoid(y) + 2\ny = torch.tanh(y) * 2\n"
+
+
+def fn(tail, name="f"):
+    return f"def {name}(x):\n" + "\n".join("    " + l for l in (BLOCK + tail).strip().splitlines()) + "\n"
+
+
+PLAIN = fn("return y - 1")
+MATCH = fn("match x:\n    case [a, b, c, d]:\n        return y - 1 + a.sum()\n    case _:\n        return y - 1")
+SECOND = "def f2(x):\n    y = x * 3\n    return y * 3 + 1\n"
+HELPER = "T.my_helper = lambda s: s + 1"
+DIR = fn("return y - 1 + len(dir(x))")
+# id: (the program, the class of x, the change, the second step or None)
+CELLS = {
+    "copy_of_a_tensor": (PLAIN, "T", "copy.copy(torch.ones(2))", None),
+    "pickle_of_a_tensor": (PLAIN, "T", "pickle.dumps(torch.ones(2))", None),
+    "copy_of_a_parameter": (PLAIN, "P", "copy.copy(P(torch.ones(2)))", None),
+    "pickle_of_a_parameter": (PLAIN, "P", "pickle.dumps(P(torch.ones(2)))", None),
+    "annotations_of_parameter": (PLAIN, "P", "P.__annotations__", None),
+    "type_hints_of_parameter": (PLAIN, "P", "typing.get_type_hints(P)", None),
+    "every_cache": (PLAIN, "P", "copy.copy(torch.ones(2)); copy.copy(P(torch.ones(2))); P.__annotations__", None),
+    "helper": (PLAIN, "T", HELPER, None),
+    "two_helpers_in_a_row": (PLAIN, "T", "T.h1 = lambda s: s + 1; T.h2 = lambda s: s + 2", None),
+    "helper_on_parameter": (PLAIN, "P", "P.my_helper = lambda s: s + 1", None),
+    "helper_on_tensor_given_a_parameter": (PLAIN, "P", HELPER, None),
+    "helper_that_is_a_property": (PLAIN, "T", "T.my_prop = property(lambda s: 7.0)", None),
+    "subclass_created": (PLAIN, "T", "type('S', (T,), {})", None),
+    "subclass_of_parameter_created": (PLAIN, "P", "type('S', (P,), {})", None),
+    "singledispatch_registers": (PLAIN, "T", "functools.singledispatch(lambda a: 0).register(T, lambda a: 1)", None),
+    "subclass_gets_a_name": ("S = type('S', (T,), {})\n" + PLAIN, "T", "[setattr(c, '__mul__', lambda s, o: TB.add(s, o)) for c in T.__subclasses__() if c.__name__ == 'S']", None),
+    "dir_of_a_tensor": (DIR, "T", "None", None),
+    "dir_of_a_parameter": (DIR, "P", "None", None),
+    "dir_of_the_classes": (fn("return y - 1 + len(dir(T)) + len(dir(P))"), "T", "None", None),
+    "vars_of_the_classes": (fn("return y - 1 + ('__slotnames__' in vars(T)) + 2 * ('__annotations__' in vars(P)) + 4 * ('__slotnames__' in vars(P))"), "T", "None", None),
+    "dir_then_copy": (DIR, "T", "copy.copy(torch.ones(2))", None),
+    "dir_then_helper": (DIR, "T", HELPER, None),
+    "hasattr": (fn("return y - 1 + (10 if hasattr(x, 'my_helper') else 0)"), "T", HELPER, None),
+    "hasattr_of_a_parameter": (fn("return y - 1 + (10 if hasattr(x, 'my_helper') else 0)"), "P", HELPER, None),
+    "getattr_with_a_default": (fn("h = getattr(x, 'my_helper', None)\nreturn y - 1 + (0 if h is None else 10)"), "T", HELPER, None),
+    "called_when_there": (fn("if hasattr(x, 'my_helper'):\n    y = x.my_helper() + y\nreturn y - 1"), "T", HELPER, None),
+    "hasattr_of_the_class": (fn("return y - 1 + (10 if hasattr(T, 'my_helper') else 0)"), "T", HELPER, None),
+    "keys_for_dict": (fn("return y - 1 + len(dict(x[:, :2]))"), "T", "T.keys = lambda s: [0, 1]", None),
+    "helper_deleted": (PLAIN, "T", HELPER, "del T.my_helper"),
+    "helper_replaced": (PLAIN, "T", HELPER, "T.my_helper = lambda s: s + 2"),
+    "sin_called": (fn("return y.sin() - 1"), "T", "T.sin = lambda s: s + 100", None),
+    "sin_not_called": (PLAIN, "T", "T.sin = lambda s: s + 100", None),
+    "array_priority": (PLAIN, "T", "T.__array_priority__ = 5", None),
+    "new_dunder": (PLAIN, "T", "T.__my_dunder__ = 5", None),
+    "doc": (PLAIN, "T", "T.__doc__ = 'another'", None),
+    "renamed": (fn("return y - 1 + len(type(x).__name__)"), "T", "T.__name__ = 'Renamed'", None),
+    "bases": (PLAIN, "T", "T.__bases__ = (type('Mixin', (), {}), TB)", None),
+    "bases_and_back": (PLAIN, "T", "T.__bases__ = (type('Mixin', (), {}), TB)", "T.__bases__ = (TB,)"),
+    "name_of_the_metaclass": (fn("return y - 1 + len(T.mro())"), "T", "T.mro = lambda: [1, 2, 3, 4, 5]", None),
+    "mul_and_back": (PLAIN, "T", "T.__mul__ = lambda s, o: TB.add(s, o)", "del T.__mul__"),
+    "mul_of_parameter_and_back": (PLAIN, "P", "P.__mul__ = lambda s, o: TB.add(s, o)", "del P.__mul__"),
+    "mul_and_back_at_once": (PLAIN, "T", "T.__mul__ = TB.add; del T.__mul__", None),
+    "helper_and_back_at_once": (PLAIN, "T", "T.my_helper = len; del T.my_helper", None),
+    "name_assigned_what_it_had": (PLAIN, "T", "T.__repr__ = T.__dict__['__repr__']", None),
+    "mul_stored_behind_the_class": (PLAIN, "T", "gc.get_referents(T.__dict__)[0]['__mul__'] = lambda s, o: TB.add(s, o)", None),
+    "helper_stored_behind_the_class": (PLAIN, "T", "gc.get_referents(T.__dict__)[0]['my_helper'] = len", None),
+    "key_that_is_no_str_behind_the_class": (PLAIN, "T", "gc.get_referents(T.__dict__)[0][7] = len", None),
+    "registered_as_a_sequence": (MATCH, "T", "collections.abc.Sequence.register(T)", None),
+    "between_two_looks": (PLAIN + SECOND, "T", "BETWEEN", None),
+    "between_two_looks_with_a_helper": (PLAIN + SECOND, "T", "BETWEEN helper", None),
+}
+
+
+def raw(v):
+    with torch._C.DisableTorchFunctionSubclass():
+        if isinstance(v, BaseException):
+            return ("E", type(v).__name__, str(v)[:200])
+        if isinstance(v, torch.Tensor):
+            return ("T", type(v).__name__, TB.tolist(TB.detach(v)))
+        return ("V", type(v).__name__, repr(v))
+
+
+def outcome(f, *a):
+    try:
+        return f(*a)
+    except Exception as e:
+        return e
+
+
+def argument(cls, call):
+    t = torch.randn(4, 4, generator=torch.Generator().manual_seed(call))
+    return t if cls == "T" else torch.nn.Parameter(t)
+
+
+def run(cid):
+    src, xcls, change, then = CELLS[cid]
+    eager, traced, ns = {}, {}, {}
+    exec(compile(HEAD + src, f"<{cid} eager>", "exec"), eager)
+    exec(compile(HEAD + src, f"<{cid} vm>", "exec"), traced)
+    exec(HEAD, ns)
+    compiled = vm(traced["f"], passes=EARLY)
+    marks, before, second = [], 0, None
+    for call in range(14):
+        if call == 7 and change.startswith("BETWEEN"):
+            # A name is replaced, a function nobody ran before runs under it
+            # on the executor, the name is put back: all between two calls
+            # of f. Then the second function goes on.
+            other = vm(traced["f2"], passes=EARLY)
+            if "helper" in change:
+                exec("T.between_helper = len", ns)
+            exec("T.__mul__ = TB.add", ns)
+            for k in range(2):
+                other(argument(xcls, 100 + k))
+            exec("del T.__mul__", ns)
+            second = "".join("sD"[raw(outcome(other, argument(xcls, 200 + k))) != raw(outcome(eager["f2"], argument(xcls, 200 + k)))] for k in range(8))
+        elif call == 7:
+            exec(change, ns)
+        if call == 10 and then:
+            exec(then, ns)
+        want, got = (raw(outcome(f, argument(xcls, call))) for f in (eager["f"], compiled))
+        rows = vm.regions(compiled)
+        n = sum(r["runs"] for r in rows if r["state"] == "region" and r["function"] == "f")
+        marks.append(("s" if got == want else "D") + ("R" if n > before else "-"))
+        before = n
+    told = [(r["where"], r["kind"], r["state"], r["why"]) for r in vm.regions(compiled) if r["kind"] == "class"]
+    return {"marks": " ".join(marks), "second": second, "told": told, "explained": vm.explain(compiled).count("is not as it was when the engine first looked"), "changed": torch._rust._not_neutral()}
+
+
+if __name__ == "__main__":
+    print("REPORT " + json.dumps(run(sys.argv[1])))
+"""
+
+
+# A helper put on torch.Tensor between calls and taken off again: when it
+# dies (see TestVmTensorClassChanges). argv[1]: "eager" or "vm".
+PLAIN_CLASS_HELD_PROGRAM = r"""
+import gc, sys, weakref
+import torch
+from torch import vm
+
+
+def f(x):
+    return torch.relu(x * 2 + 1) + 1
+
+
+g = vm(f) if sys.argv[1] == "vm" else f
+x = torch.ones(2)
+g(x)
+helper = lambda s: s + 1
+dead = []
+weakref.finalize(helper, dead.append, "died")
+torch.Tensor.my_helper = helper
+del helper
+g(x)
+seen = [list(dead)]
+del torch.Tensor.my_helper
+seen.append(list(dead))
+g(x)
+gc.collect()
+seen.append(list(dead))
+print("REPORT", seen)
+"""
+
+
+# What the program put on torch.Tensor BEFORE the first compiled call and
+# takes off later: when it dies. argv[1]: "eager" or "vm"; argv[2]: what.
+PLAIN_CLASS_HELD_FIRST_PROGRAM = r"""
+import gc, sys
+import torch
+from torch import vm
+
+
+def f(x):
+    return torch.relu(x * 2 + 1) + 1
+
+
+dead = []
+
+
+class Token:
+    def __del__(self):
+        dead.append("died")
+
+
+class Slotted:
+    __slots__ = ()
+
+    def __del__(self):
+        dead.append("died")
+
+
+def function():
+    token = Token()
+    return lambda s: (token, s)[1]
+
+
+MAKE = {"function": function, "property": lambda: property(function()), "object": Token, "no_weakref": Slotted}
+g = vm(f) if sys.argv[1] == "vm" else f
+x = torch.ones(2)
+torch.Tensor.my_helper = MAKE[sys.argv[2]]()
+for _ in range(6):
+    g(x)
+seen = [list(dead)]
+del torch.Tensor.my_helper
+seen.append(list(dead))
+g(x)
+gc.collect()
+seen.append(list(dead))
+print("REPORT", seen)
+"""
+
+
+# Every dict watcher CPython has left is taken before the first compiled
+# call: the engine cannot be told of a store into a class.
+PLAIN_CLASS_NO_WATCHER_PROGRAM = r"""
+import ctypes
+import torch
+from torch import vm
+
+CALLBACK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+add = ctypes.pythonapi.PyDict_AddWatcher
+add.restype = ctypes.c_int
+kept = []
+while True:
+    kept.append(CALLBACK(lambda *told: 0))
+    try:
+        if add(kept[-1]) < 0:
+            break
+    except RuntimeError:
+        break
+
+
+def f(x):
+    y = x * 2 + 1
+    y = torch.relu(y) * 2
+    return torch.tanh(y) - 1
+
+
+compiled = vm(f, passes=vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1))
+same = []
+for call in range(8):
+    x = torch.randn(4, 4, generator=torch.Generator().manual_seed(call))
+    same.append(torch.equal(compiled(x), f(x)))
+rows = vm.regions(compiled)
+print("REPORT", len(kept) - 1, all(same), sum(r["runs"] for r in rows if r["state"] == "region"), [r["why"] for r in rows if r["kind"] == "class"])
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "torch.vm is not built")
+class TestVmTensorClassChanges(TestCase):
+    """What is assigned to torch.Tensor or nn.Parameter between calls ends
+    the regions of tensors only where it could change what a traced
+    instruction did (TestVmTensorClassAsFirstSeen). A name that is new on
+    the class changes nothing when the interpreter writes it by itself (the
+    caches of copy and of annotations) or when it is no __dunder__ and no
+    base and no class of the metaclass has it: the regions go on, and a
+    program that asked for the name while it was missing is traced again.
+    The engine itself writes nothing onto a class and holds nothing a class
+    has: CPython tells it of every store into the two classes' dicts (a
+    dict watcher), also of one that is undone at once and of one made in
+    the dict behind the class. Each cell runs in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+    RAN: dict = {}
+    NOTHING = (
+        "copy_of_a_tensor",
+        "pickle_of_a_tensor",
+        "copy_of_a_parameter",
+        "pickle_of_a_parameter",
+        "annotations_of_parameter",
+        "type_hints_of_parameter",
+        "every_cache",
+        "helper",
+        "two_helpers_in_a_row",
+        "helper_on_parameter",
+        "helper_on_tensor_given_a_parameter",
+        "helper_that_is_a_property",
+        "subclass_created",
+        "subclass_of_parameter_created",
+        "singledispatch_registers",
+        "subclass_gets_a_name",
+        "dir_of_a_tensor",
+        "dir_of_a_parameter",
+        "dir_of_the_classes",
+        "vars_of_the_classes",
+        "dir_then_copy",
+        "dir_then_helper",
+        "keys_for_dict",
+    )
+    ASKED = (
+        "hasattr",
+        "hasattr_of_a_parameter",
+        "called_when_there",
+        "hasattr_of_the_class",
+    )
+    ENDS = {
+        "sin_called": "torch.Tensor.sin was assigned",
+        "sin_not_called": "torch.Tensor.sin was assigned",
+        "array_priority": "torch.Tensor.__array_priority__ was assigned",
+        "new_dunder": "torch.Tensor.__my_dunder__ was assigned",
+        "doc": "torch.Tensor.__doc__ was assigned",
+        "renamed": "no name of it was stored (the class was renamed, or a name was assigned the object it had)",
+        "name_assigned_what_it_had": "no name of it was stored (the class was renamed, or a name was assigned the object it had)",
+        "mul_stored_behind_the_class": "torch.Tensor.__mul__ was stored in the dict of the class and not through the class",
+        "helper_stored_behind_the_class": "torch.Tensor.my_helper was stored in the dict of the class and not through the class",
+        "key_that_is_no_str_behind_the_class": "torch.Tensor has a name that is no str",
+        "bases": "torch.Tensor.__bases__ was assigned",
+        "bases_and_back": "torch.Tensor.__bases__ was assigned",
+        "name_of_the_metaclass": "torch.Tensor.mro was assigned",
+        "mul_and_back": "torch.Tensor.__mul__ was assigned",
+        "mul_of_parameter_and_back": "torch.nn.Parameter.__mul__ was assigned",
+        # Both stores are told, also with no call between them.
+        "mul_and_back_at_once": "torch.Tensor.__mul__ was assigned",
+        "helper_and_back_at_once": "torch.Tensor.my_helper was deleted",
+    }
+
+    def ran(self, cell):
+        if cell not in self.RAN:
+            command = [sys.executable, "-c", PLAIN_CLASS_CHANGES_PROGRAM, cell]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+            self.RAN[cell] = json.loads(ran.stdout.splitlines()[-1][7:])
+        found = self.RAN[cell]
+        marks = found["marks"].split()
+        # Every call computes what eager computes, and a region ran before
+        # the change.
+        self.assertEqual("".join(m[0] for m in marks), "s" * 14, msg=cell)
+        self.assertEqual("".join(m[1] for m in marks[4:7]), "RRR", msg=cell)
+        return found, "".join(m[1] for m in marks[7:])
+
+    @parametrize("cell", NOTHING)
+    def test_what_changes_nothing_leaves_the_regions(self, cell):
+        # Also what the program sees of the class: dir(tensor),
+        # dir(torch.Tensor) and vars of both classes are eager's in every
+        # call, the first included (the engine writes no name onto a class).
+        found, behind = self.ran(cell)
+        self.assertEqual(behind, "R" * 7)
+        self.assertEqual((found["told"], found["changed"]), ([], None))
+
+    @parametrize("cell", ASKED)
+    def test_a_name_asked_for_while_it_was_missing_is_traced_again(self, cell):
+        # The region read that the class had no such name: the call behind
+        # the change misses on that read, and the next ones run a region
+        # traced with the name there.
+        found, behind = self.ran(cell)
+        self.assertEqual(behind, "-" + "R" * 6)
+        self.assertEqual((found["told"], found["changed"]), ([], None))
+
+    def test_a_name_handed_out_while_it_was_missing(self):
+        # getattr(x, name, None) of a name that then exists gives a bound
+        # method: eager's value in every call (no region holds one).
+        found, behind = self.ran("getattr_with_a_default")
+        self.assertIsNone(found["changed"])
+
+    @parametrize("cell", sorted(ENDS))
+    def test_what_could_change_an_instruction_ends_the_regions(self, cell):
+        found, behind = self.ran(cell)
+        self.assertEqual(behind, "-" * 7)
+        # One row says so, with the class and the first name that differs.
+        self.assertEqual(len(found["told"]), 1)
+        where, kind, state, why = found["told"][0]
+        self.assertEqual((where, kind, state), ("every function", "class", "refused"))
+        named = "torch.nn.Parameter" if "parameter" in cell else "torch.Tensor"
+        self.assertTrue(
+            why.startswith(f"{named} is not as it was when the engine first looked: "),
+            why,
+        )
+        self.assertIn(self.ENDS[cell], why)
+        self.assertEqual(found["changed"], why)
+        self.assertEqual(found["explained"], 1)
+
+    @parametrize(
+        "cell,said",
+        [("helper_deleted", "was deleted"), ("helper_replaced", "was assigned")],
+    )
+    def test_a_helper_that_is_taken_away_again_ends_the_regions(self, cell, said):
+        # The helper is a name the class has once the engine looked at it.
+        found, behind = self.ran(cell)
+        self.assertEqual(behind, "RRR" + "-" * 4)
+        self.assertIn(f"torch.Tensor.my_helper {said}", found["changed"])
+        self.assertEqual(len(found["told"]), 1)
+
+    @parametrize("cell", ("between_two_looks", "between_two_looks_with_a_helper"))
+    def test_a_name_replaced_and_put_back_between_two_calls(self, cell):
+        # While it was replaced a second function ran on the executor: what
+        # was seen of it then licenses nothing once the name is back.
+        found, behind = self.ran(cell)
+        self.assertEqual(found["second"], "s" * 8)
+        self.assertEqual(behind, "-" * 7)
+        self.assertIn("torch.Tensor.__mul__ was assigned", found["changed"])
+
+    def test_a_helper_taken_off_the_class_dies_as_under_eager(self):
+        # The engine holds nothing a class has: the helper dies at the
+        # `del`, not later and not never.
+        said = []
+        for how in ("eager", "vm"):
+            command = [sys.executable, "-c", PLAIN_CLASS_HELD_PROGRAM, how]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+            said.append(ran.stdout.splitlines()[-1])
+        self.assertEqual(said[0], "REPORT [[], ['died'], ['died']]")
+        self.assertEqual(said[1], said[0])
+
+    @parametrize("what", ("function", "property", "object", "no_weakref"))
+    def test_what_the_class_had_at_the_first_look_dies_as_under_eager(self, what):
+        # Put on torch.Tensor before the first compiled call, taken off
+        # after it: the engine keeps the name's text and not the object,
+        # also not of a class that takes no weak reference.
+        said = []
+        for how in ("eager", "vm"):
+            command = [sys.executable, "-c", PLAIN_CLASS_HELD_FIRST_PROGRAM, how, what]
+            ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+            self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+            said.append(ran.stdout.splitlines()[-1])
+        self.assertEqual(said[0], "REPORT [[], ['died'], ['died']]")
+        self.assertEqual(said[1], said[0])
+
+    def test_a_class_registered_as_a_sequence_is_matched_as_eager_matches_it(self):
+        # A LIMIT, pinned: collections.abc.Sequence.register(torch.Tensor)
+        # sets a flag of the class with no store into it and no tag taken:
+        # the engine is not told. The flag is what a sequence pattern of
+        # `match` asks, and no region holds a `match`: the pattern is asked
+        # of the class in every call (the call behind the register takes
+        # the other case, as eager), and the region in front of it runs on.
+        found, behind = self.ran("registered_as_a_sequence")
+        self.assertEqual(behind, "R" * 7)
+        self.assertEqual((found["told"], found["changed"]), ([], None))
+
+    def test_no_watcher_left_is_no_region_and_a_sentence(self):
+        # torch's guards hold two of CPython's eight dict watchers.
+        command = [sys.executable, "-c", PLAIN_CLASS_NO_WATCHER_PROGRAM]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-2000:])
+        why = "CPython had no dict watcher left for the classes of plain tensors when the engine first looked; tensors are in no region in this process"
+        self.assertEqual(ran.stdout.splitlines()[-1], f"REPORT 6 True 0 [{why!r}]")
+
+
+instantiate_parametrized_tests(TestVmTensorClassChanges)
 
 
 if __name__ == "__main__":

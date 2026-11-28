@@ -64,7 +64,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
@@ -72,6 +71,7 @@ use pyo3::prelude::*;
 use super::Tmpl;
 use crate::exec::pin::Pin;
 use crate::exec::rules::Group;
+use crate::exec::locks::Once;
 
 #[derive(Clone)]
 pub enum Origin {
@@ -99,7 +99,7 @@ unsafe extern "C" fn died(_module: *mut PyObject, weak: *mut PyObject) -> *mut P
 
 // The C function every weak reference of a table calls back, made once.
 unsafe fn callback() -> *mut PyObject {
-    static MADE: OnceLock<usize> = OnceLock::new();
+    static MADE: Once<usize> = Once::plain();
     *MADE.get_or_init(|| unsafe {
         let def = Box::leak(Box::new(ffi::PyMethodDef {
             ml_name: c"_calls_died".as_ptr(),

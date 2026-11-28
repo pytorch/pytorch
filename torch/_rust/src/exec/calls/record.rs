@@ -110,7 +110,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
@@ -134,6 +133,7 @@ use crate::exec::rules::{self, Class, License, Res, Site};
 use crate::exec::tensor_key::TensorKey;
 use crate::exec::hist;
 use crate::exec::reads;
+use crate::exec::locks::Once;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -142,22 +142,26 @@ enum Mode {
     Replaces,
 }
 
-static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var_os("TORCH_RUST_CALLS") {
-    Some(v) if v == "shadow" => Mode::Shadow,
-    Some(v) if v == "1" => Mode::Replaces,
-    _ => Mode::Off,
-});
+static MODE: Once<Mode> = Once::plain();
+
+fn mode() -> Mode {
+    *MODE.get_or_init(|| match std::env::var_os("TORCH_RUST_CALLS") {
+        Some(v) if v == "shadow" => Mode::Shadow,
+        Some(v) if v == "1" => Mode::Replaces,
+        _ => Mode::Off,
+    })
+}
 
 #[inline]
 pub fn on() -> bool {
-    *MODE != Mode::Off
+    mode() != Mode::Off
 }
 
 // Whether the recorder takes the run today's engine would trace, in place of
 // the trace.
 #[inline]
 pub fn replaces() -> bool {
-    *MODE == Mode::Replaces
+    mode() == Mode::Replaces
 }
 
 thread_local! {

@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use pyo3::ffi;
 use pyo3::prelude::*;
@@ -16,6 +15,7 @@ use crate::exec::ffi::{
     EvalFrameFn, Frame as InterpreterFrame, _PyInterpreterState_GetEvalFrameFunc,
     _PyInterpreterState_SetEvalFrameFunc,
 };
+use crate::exec::locks::Mutex;
 
 unsafe extern "C" {
     fn PyUnstable_InterpreterFrame_GetCode(frame: *mut InterpreterFrame) -> *mut ffi::PyObject;
@@ -103,8 +103,13 @@ impl PrintingGuard {
             SEEN.with_borrow_mut(HashMap::clear);
         }
         DEPTH.set(DEPTH.get() + 1);
-        let mut installed = INSTALLED.lock().unwrap();
-        if *installed == 0 {
+        // (The hook is set behind the lock, by the thread that counted
+        // first: it holds the GIL, so none runs between count and store.)
+        let first = INSTALLED.locked(|installed| {
+            *installed += 1;
+            *installed == 1
+        });
+        if first {
             unsafe {
                 let interp = ffi::PyInterpreterState_Get();
                 let prev = _PyInterpreterState_GetEvalFrameFunc(interp);
@@ -112,23 +117,23 @@ impl PrintingGuard {
                 _PyInterpreterState_SetEvalFrameFunc(interp, eval_frame);
             }
         }
-        *installed += 1;
         PrintingGuard
     }
 }
 
 impl Drop for PrintingGuard {
     fn drop(&mut self) {
-        let mut installed = INSTALLED.lock().unwrap();
-        *installed -= 1;
-        if *installed == 0 {
+        let last = INSTALLED.locked(|installed| {
+            *installed -= 1;
+            *installed == 0
+        });
+        if last {
             unsafe {
                 let prev: EvalFrameFn =
                     std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
                 _PyInterpreterState_SetEvalFrameFunc(ffi::PyInterpreterState_Get(), prev);
             }
         }
-        drop(installed);
         DEPTH.set(DEPTH.get() - 1);
         if DEPTH.get() == 0 {
             SEEN.with_borrow_mut(HashMap::clear);

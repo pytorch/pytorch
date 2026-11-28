@@ -570,6 +570,17 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
     that is entered runs on CPython, so that the tool is told of it: one row
     with ``where`` ``"every function"`` says how many frames that were.
 
+    Once ``torch.Tensor`` or ``torch.nn.Parameter`` was changed between
+    calls in a way that could change what an operator or a method of a
+    tensor is (a name the class had is replaced or deleted, a new
+    ``__dunder__``, a new name that a base has, other bases), no tensor is
+    in a region for the rest of the process: one row with ``where``
+    ``"every function"``, ``kind`` ``"class"``, ``state`` ``"refused"`` and
+    ``why`` naming the class and the first name that differs. A name that
+    is new on the class and that nothing could have asked for (a helper
+    method, what ``copy.copy`` of a tensor caches on its class) changes
+    nothing.
+
     The executor's switches are process-wide (one function on the VM per
     process), and so is this report: it covers every function the VM ran.
     """
@@ -691,6 +702,18 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
                 "lines": (line, line),
                 "state": "on CPython",
                 "why": why,
+            }
+        )
+    changed = rust._tensor_classes_changed()
+    if changed is not None:
+        out.append(
+            {
+                "where": "every function",
+                "function": "*",
+                "kind": "class",
+                "lines": (0, 0),
+                "state": "refused",
+                "why": changed,
             }
         )
     return out

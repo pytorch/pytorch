@@ -2627,24 +2627,74 @@ def _tree_holders(args, plan):
     return out
 
 
-def _two_ways(reads, holders) -> str | None:
-    """Why a trace is no region, or None: the traced run came two ways by
-    one of ``holders``, the containers inside its arguments that a region
-    finds again by where they are (_tree_holders). The trace knows an object
-    by its identity: what the run read of it the other way (an item, its
-    length, that it is the same object) is the argument's to the graph and
-    to the outputs, and on a later call the two ways may lead to two objects.
-    Two ways: what is left of the reads once those made from the holders are
-    dropped (``reads``, after ``forget``) still leads to the holder (a
-    global, an attribute, an item of something else, a cell)."""
-    read = reads.values(holders)
-    if not read:
-        return None
-    return (
-        f"its run came by a {type(holders[read[0]]).__name__} inside its arguments "
-        "another way too, and a region finds an argument's by where it is: "
-        "on a later call the two ways may lead to two objects"
-    )
+def _places(args, plan):
+    """Where the holders of _tree_holders are inside the args as the call
+    hands them over, for those a region can come by again without running
+    code of the program: ``(holder, arg, steps)`` for each way to one through
+    exact lists, tuples and dicts alone, a step being ``(0, n)`` for item n of
+    a list or a tuple and ``(1, n)`` for the n-th value of a dict (see
+    exec/identity.rs). And the ids of the holders that are (also) somewhere
+    with no such way to it: inside a pytree node, a namedtuple or a function
+    made of parts, a cell, a node's own ``__dict__``."""
+    placed: list[tuple[Any, int, list[tuple[int, int]]]] = []
+    inside: list[Any] = []
+    unplaced: set[int] = set()
+    todo: list[tuple[Any, int, tuple[tuple[int, int], ...]]] = [
+        (a, i, ())
+        for i, (a, p) in enumerate(zip(args, plan))
+        if p is not None and p[0] == "tree"
+    ]
+    while todo:
+        x, i, steps = todo.pop()
+        t = type(x)
+        if t is list or t is tuple:
+            todo.extend((y, i, (*steps, (0, n))) for n, y in enumerate(x))
+        elif t is dict:
+            todo.extend((y, i, (*steps, (1, n))) for n, y in enumerate(x.values()))
+        elif (made := _made_of(x)) is not None:
+            if t is types.FunctionType:
+                unplaced.update(map(id, x.__closure__ or ()))
+            inside.extend(made[1])
+        elif _is_tree(x):
+            node = pytree.SUPPORTED_NODES.get(t)
+            attrs = getattr(x, "__dict__", None)
+            if attrs is not None:
+                unplaced.add(id(attrs))
+            inside.extend(node.flatten_fn(x)[0] if node is not None else _flatten(x)[0])
+        else:
+            continue
+        if t is not tuple:
+            placed.append((x, i, list(steps)))
+    unplaced.update(map(id, _tree_holders(inside, [("tree",)] * len(inside))))
+    return placed, unplaced
+
+
+def _one_or_two(reads, holders, placed, unplaced):
+    """``(why the trace is no region or None, what func asks or None)`` for
+    the ``holders`` inside the arguments that a region finds again by where
+    they are (_tree_holders), once the reads made from them are dropped
+    (``reads``, after ``forget``). The trace knows an object by its identity:
+    of a holder that what is left of the reads still leads to (a global, an
+    attribute, an item of something else, a cell), what the run read the
+    other way (an item, its length, that it is the same object) is the
+    argument's to the graph and to the outputs. That holds on a call whose
+    argument holds that very object there, and of a holder the reads did not
+    lead to on a call where it is none of the objects they led to: an
+    Identity (exec/identity.rs) of the holders at their places (``placed``,
+    see _places), which func asks of every call. A holder the reads lead to
+    that is somewhere func cannot come by without running code of the
+    program (``unplaced``), or that came into the arguments during the run,
+    is no region."""
+    at_places = {id(h) for h, _, _ in placed}
+    for k in reads.values(holders):
+        if id(holders[k]) in unplaced or id(holders[k]) not in at_places:
+            return (
+                f"its run came by a {type(holders[k]).__name__} inside its arguments "
+                "another way too, and a region finds an argument's by where it is: "
+                "on a later call the two ways may lead to two objects"
+            ), None
+    identity = _rust().Identity(placed, reads) if placed else None
+    return None, identity if identity is not None and identity.needed else None
 
 
 # The tensors the traced regions gave the program, by id: (a weak reference,
@@ -3301,6 +3351,8 @@ def _trace_region(
     }
     old.update(dict.fromkeys(unpinned, False))
     old.update(_paths(args, plan))
+    # The holders inside the args, where the call hands them over.
+    placed, unplaced = _places(args, plan)
     n_floats = sum(1 for p in plan if p is not None and p[0] == "float") + sum(
         1
         for p in plan
@@ -3322,7 +3374,7 @@ def _trace_region(
     # What was there before the run for sure: the arguments, and what a
     # tuple or a list among them holds.
     roots = [*args, *(i for a in args if isinstance(a, (tuple, list)) for i in a)]
-    keep((old, unpinned, tuple(as_given), roots))
+    keep((old, unpinned, tuple(as_given), roots, placed))
     in_vm = block_pipeline is not None
     _skip_tracer_frames()
     # The trace records below autocast: the graph holds the casts autocast
@@ -3633,6 +3685,7 @@ def _trace_region(
         return None
     checked = False
     bound: Any = None
+    identity: Any = None
     if reads is not None:
         # A constant the program binds anew (`m.seen = m.seen + y`) is no
         # longer what the body would read: its home is one of the reads,
@@ -3646,8 +3699,10 @@ def _trace_region(
         holders = _tree_holders(args, plan)
         unled = reads.forget([*holders, *rebuilt, *its_dicts])
         # What is forgotten is forgotten of an object: of one the run came
-        # by a second way, the reads of that way would be gone with it.
-        unled = unled or _two_ways(reads, holders)
+        # by a second way, the reads of that way are gone with it, and are
+        # the argument's only on a call that brings that object.
+        if unled is None:
+            unled, identity = _one_or_two(reads, holders, placed, unplaced)
         rebuilt.clear()
         if unled is not None:
             stats["refused"] += 1
@@ -3724,6 +3779,9 @@ def _trace_region(
             return None
         why = [] if DEBUG else None
         inputs = _inputs(region_args, plan, why)
+        if inputs is not None and identity is not None:
+            if not identity.holds(region_args):
+                inputs, why = None, ["which of its arguments' objects are one object"]
         if inputs is not None and overlap is not None and not overlap.holds(inputs):
             inputs, why = None, ["how its tensors share memory"]
         if (

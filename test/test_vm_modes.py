@@ -7152,19 +7152,21 @@ class TestVmAskedDomain(TestCase):
     @isolated
     def test_tensor_that_no_read_leads_to_refuses_the_trace(self, device, ask):
         # A callable of C the program declared to only compute hands out a
-        # tensor held by a deque, which no read of the call stands for: a
-        # question about that tensor (or handing it on to C code) cannot be
+        # tensor held by an iterator of C (which the callable may be handed:
+        # it only takes an item), and no read of the call stands for that
+        # tensor: a question about it (or handing it on to C code) cannot be
         # checked on a later call, so no region is formed.
         global MODES_UNLED
-        MODES_UNLED = collections.deque([torch.ones(8, device=device)])
+        held = torch.ones(8, device=device)
+        MODES_UNLED = itertools.cycle((held,))
         fn = modes_unled_asked if ask == "attribute" else modes_unled_handed
-        pure = {"pure": (operator.getitem,)}
+        pure = {"pure": (next,)}
         compiled = vm(fn, passes=vm.configure(EARLY, pure_calls=pure))
         for call in range(13):
             if call in (5, 9):
-                MODES_UNLED[0].resize_(13 - MODES_UNLED[0].shape[0])
+                held.resize_(13 - held.shape[0])
             torch.manual_seed(call)
-            x = torch.randn(4, MODES_UNLED[0].shape[0], device=device)
+            x = torch.randn(4, held.shape[0], device=device)
             self.assertEqual(compiled(x), fn(x), atol=0, rtol=0, msg=f"call {call}")
         rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
         reasons = [str(r.get("why")) for r in rows if r["state"] == "refused"]
@@ -7298,8 +7300,13 @@ class TestVmHandedUnseen(TestCase):
             self.assertGreater(torch._rust._region_read_misses(), 0, msg=str(rows))
         else:
             reasons = [str(r.get("why")) for r in rows if r["state"] == "refused"]
-            unseen = "into C code, whose members no check covers"
-            self.assertTrue(any(unseen in r for r in reasons), msg=str(rows))
+            # (A deque is refused where it is first handed to C code: by
+            # the instruction that stars it.)
+            unseen = (
+                "into C code, whose members no check covers",
+                "whose state no check covers",
+            )
+            self.assertTrue(any(u in r for u in unseen for r in reasons), msg=str(rows))
 
 
 instantiate_device_type_tests(TestVmHandedUnseen, globals())
@@ -7310,13 +7317,13 @@ MODES_UNLED = None
 
 def modes_unled_asked(x):
     y = modes_work(x)
-    t = operator.getitem(MODES_UNLED, 0)
+    t = next(MODES_UNLED)
     return modes_work(y * float(t.shape[0]))
 
 
 def modes_unled_handed(x):
     y = modes_work(x)
-    t = operator.getitem(MODES_UNLED, 0)
+    t = next(MODES_UNLED)
     return modes_work(y * t)
 
 

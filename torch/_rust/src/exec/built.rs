@@ -26,7 +26,6 @@
 //! that a tensor with one reference was made by the call (one taken out of
 //! a container has one too: that errs towards a refusal, and such a call
 //! is a write).
-use std::sync::OnceLock;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -34,38 +33,40 @@ use pyo3::prelude::*;
 
 use super::ffi::tr_bound_function;
 use crate::bindings::ffi as tffi;
+use super::locks::Table;
 
 // torch.Tensor's C base class, then the callables that fill a new tensor
 // from the numbers of Python data: by address (a method by its descriptor).
-static FILLERS: OnceLock<Vec<usize>> = OnceLock::new();
+static FILLERS: Table<Vec<usize>> = Table::new(|py| {
+    let torch = py.import("torch")?;
+    let base = torch.getattr("_C")?.getattr("TensorBase")?;
+    let methods = base.getattr("__dict__")?;
+    let mut out = vec![base.as_ptr() as usize];
+    for name in ["tensor", "as_tensor", "asarray"] {
+        out.push(torch.getattr(name)?.as_ptr() as usize);
+    }
+    for name in ["new_tensor", "new"] {
+        out.push(methods.get_item(name)?.as_ptr() as usize);
+    }
+    for class in torch.getattr("_tensor_classes")?.try_iter()? {
+        out.push(class?.as_ptr() as usize);
+    }
+    Ok(out)
+});
 
-// Looks the callables up: called where a trace starts, outside the executor
-// (not a read of the body's).
+// Looks the callables up: where a function goes onto the executor.
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    FILLERS.ready(py)
+}
+
+// ... and where a trace starts, outside the executor (not a read of the
+// body's): they are there by then.
 pub(super) fn init() {
-    FILLERS.get_or_init(|| {
-        let py = unsafe { Python::assume_attached() };
-        let found = || -> PyResult<Vec<usize>> {
-            let torch = py.import("torch")?;
-            let base = torch.getattr("_C")?.getattr("TensorBase")?;
-            let methods = base.getattr("__dict__")?;
-            let mut out = vec![base.as_ptr() as usize];
-            for name in ["tensor", "as_tensor", "asarray"] {
-                out.push(torch.getattr(name)?.as_ptr() as usize);
-            }
-            for name in ["new_tensor", "new"] {
-                out.push(methods.get_item(name)?.as_ptr() as usize);
-            }
-            for class in torch.getattr("_tensor_classes")?.try_iter()? {
-                out.push(class?.as_ptr() as usize);
-            }
-            Ok(out)
-        };
-        found().unwrap_or_default()
-    });
+    FILLERS.get_or_make();
 }
 
 unsafe fn fills(callee: *mut PyObject) -> bool {
-    let Some(known) = FILLERS.get() else { return false };
+    let Some(known) = FILLERS.made() else { return false };
     let Some(base) = known.first() else { return false };
     known[1..].contains(&(callee as usize))
         || known[1..].contains(&(tr_bound_function(callee) as usize))

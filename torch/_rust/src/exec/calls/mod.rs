@@ -94,7 +94,6 @@ mod slots;
 mod spec;
 pub mod witness;
 
-use std::sync::Mutex;
 
 use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
@@ -103,6 +102,7 @@ use pyo3::types::{PyDict, PyString, PyTuple};
 use crate::cfg::ir::{BINARY_OPS, COMPARE_OPS};
 use crate::cfg::opcodes;
 use crate::exec::tensor_key::TensorKey;
+use crate::exec::locks::Mutex;
 
 pub use run::{_calls_run, _witness, Stop};
 pub use spec::_calls_make;
@@ -241,10 +241,10 @@ impl List {
     /// (the temporaries went with the stop) until the next run or `release()`.
     #[getter]
     fn stopped<'py>(&self, py: Python<'py>) -> PyResult<Option<(usize, &'static str, bool, Bound<'py, PyDict>)>> {
-        let held = self.stopped.lock().unwrap().as_ref().map(|s| (s.entry, s.what.text(), s.restartable, s.live.iter().map(|(j, x)| (*j, x.clone_ref(py))).collect::<Vec<_>>()));
+        let held = self.stopped.locked(|s| s.as_ref().map(|s| (s.entry, s.what.text(), s.restartable, s.live.clone())));
         let Some((entry, what, restartable, slots)) = held else { return Ok(None) };
         let live = PyDict::new(py);
-        for (j, x) in slots {
+        for (j, x) in slots.iter() {
             live.set_item(j, x)?;
         }
         Ok(Some((entry, what, restartable, live)))
@@ -252,8 +252,8 @@ impl List {
 
     /// Releases the locals a stopped run left, in slot order.
     fn release(&self) {
-        let live = self.stopped.lock().unwrap().as_mut().map(|s| std::mem::take(&mut s.live));
-        live.into_iter().flatten().for_each(drop);
+        let live = self.stopped.locked(|s| s.as_mut().map(|s| std::mem::take(&mut s.live)));
+        drop(live);
     }
 }
 

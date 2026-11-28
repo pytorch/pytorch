@@ -108,12 +108,14 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::left::_cfg_fail_plans, m)?)?;
     m.add_function(wrap_pyfunction!(exec::live::_cfg_takes_all, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_impure, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::_locks, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pass_hook, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque_site, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_scalar_reads, m)?)?;
     m.add_function(wrap_pyfunction!(exec::exact::_same, m)?)?;
     m.add_function(wrap_pyfunction!(exec::ambient::_not_neutral, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::_tensor_classes_changed, m)?)?;
     m.add_function(wrap_pyfunction!(exec::ambient::_ambient_word, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_region_entry_door, m)?)?;
     m.add_function(wrap_pyfunction!(bindings::tensor::_bridge_answers, m)?)?;
@@ -132,6 +134,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::reads::_region_read_misses, m)?)?;
     m.add_class::<exec::reads::Reads>()?;
     m.add_class::<exec::overlap::Overlap>()?;
+    m.add_class::<exec::identity::Identity>()?;
     m.add_function(wrap_pyfunction!(exec::graph::_run_aten_graph, m)?)?;
     m.add_function(wrap_pyfunction!(exec::hist::_gate_report, m)?)?;
     m.add_function(wrap_pyfunction!(exec::rules::dump::_rules_dump, m)?)?;

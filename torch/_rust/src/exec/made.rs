@@ -35,6 +35,11 @@
 //     allocates and `type` hands out: such a call gives a new object every
 //     time (its __init__ ran under the run, whose records refer to the
 //     object by then: no count is asked);
+//   - new_instance(o) is true only if o is such an object AND still the one
+//     that call gave: is() goes by address, and an object that died leaves
+//     its address to the next. It is told by a weak reference taken when
+//     the call returned (which keeps nothing alive and runs nothing when the
+//     object dies); an object of a class that takes none is never one;
 //   - own_cell(c) is true only for a cell the run made or stored into: what
 //     it holds is the run's, not something that was there before.
 // What it may not assume
@@ -56,8 +61,8 @@
 //     instance for all, a pool).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -65,12 +70,16 @@ use pyo3::ffi::PyObject;
 use super::ffi::tr_bound_function;
 use crate::cfg::ir::Op;
 use crate::cfg::opcodes;
+use super::locks::Once;
 
 #[derive(Default)]
 struct Made {
     // Containers, iterators and objects of classes.
     objects: HashSet<usize>,
     cells: HashSet<usize>,
+    // A weak reference to each object a call of its class made, by address
+    // (see new_instance).
+    instances: HashMap<usize, pyo3::Py<pyo3::PyAny>>,
 }
 
 thread_local! {
@@ -122,7 +131,7 @@ unsafe fn constructs(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) -> b
 // view or a range, which makes a new iterator on every call (a class of
 // Python that iterates by its own __iter__ does not).
 unsafe fn iterable(x: *mut PyObject) -> bool {
-    static SLOTS: OnceLock<HashSet<usize>> = OnceLock::new();
+    static SLOTS: Once<HashSet<usize>> = Once::plain();
     let slots = SLOTS.get_or_init(|| {
         let classes = [&raw mut ffi::PyList_Type, &raw mut ffi::PyTuple_Type, &raw mut ffi::PyDict_Type, &raw mut ffi::PyDictKeys_Type, &raw mut ffi::PyDictValues_Type, &raw mut ffi::PyDictItems_Type, &raw mut ffi::PyRange_Type];
         classes.iter().filter_map(|c| unsafe { (**c).tp_iter }).map(|f| f as usize).collect()
@@ -130,12 +139,32 @@ unsafe fn iterable(x: *mut PyObject) -> bool {
     !x.is_null() && (*ffi::Py_TYPE(x)).tp_iter.is_some_and(|f| slots.contains(&(f as usize)))
 }
 
+// Whether `f` is the interpreter's own `iter`: a builtin function, of that
+// exact class, which the C definition of the module `builtins` names `iter`.
+// Read off the object: nothing is looked up, so no namespace that a program
+// can write is asked (a look-up of `builtins.iter` goes through the class of
+// whatever stands in the table of modules under that name, and finds what
+// the program put there). A function the program put in the place of `iter`
+// is not this one: its call makes no iterator here, and the call of the real
+// one inside it is an instruction of its own frame.
+unsafe fn builtin_iter(f: *mut PyObject) -> bool {
+    if f.is_null() || ffi::Py_TYPE(f) != &raw mut ffi::PyCFunction_Type {
+        return false;
+    }
+    let f = f as *mut ffi::PyCFunctionObject;
+    let owner = (*f).m_self;
+    if owner.is_null() || ffi::Py_TYPE(owner) != &raw mut ffi::PyModule_Type || CStr::from_ptr((*(*f).m_ml).ml_name) != c"iter" {
+        return false;
+    }
+    let def = ffi::PyModule_GetDef(owner);
+    !def.is_null() && CStr::from_ptr((*def).m_name) == c"builtins"
+}
+
 // The iterators instruction `op`, handed `operands`, made with its result
 // `o`: `o` itself, and for a zip or an enumerate object those inside it that
 // its class made over an argument (one that was handed in as an iterator is
 // that iterator).
 unsafe fn iterators(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) -> Vec<*mut PyObject> {
-    static ITER: OnceLock<usize> = OnceLock::new();
     let (callee, args, keywords) = match op {
         Op::GetIter => return if operands.first().is_some_and(|x| iterable(*x)) { vec![o] } else { vec![] },
         Op::Call { kw_names, .. } if operands.len() >= 2 => {
@@ -146,15 +175,7 @@ unsafe fn iterators(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) -> Ve
     };
     let class = ffi::Py_TYPE(o);
     let zip = class == &raw mut ffi::PyZip_Type;
-    // Looked up without running Python code: a traced run is under way.
-    let iter = *ITER.get_or_init(|| {
-        let builtins = ffi::PyImport_AddModule(c"builtins".as_ptr());
-        let f = if builtins.is_null() { builtins } else { ffi::PyObject_GetAttrString(builtins, c"iter".as_ptr()) };
-        ffi::PyErr_Clear();
-        ffi::Py_XDECREF(f);
-        f as usize
-    });
-    if callee as usize == iter {
+    if builtin_iter(callee) {
         return if args.len() == 1 && !keywords && iterable(args[0]) { vec![o] } else { vec![] };
     }
     if callee != class as *mut PyObject || !(zip || class == &raw mut ffi::PyEnum_Type) {
@@ -218,7 +239,16 @@ pub unsafe fn result(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) {
             MADE.with_borrow_mut(|m| m.objects.extend(made.into_iter().map(|x| x as usize)));
         }
     } else if instance(op, operands, o) {
-        MADE.with_borrow_mut(|m| m.objects.insert(o as usize));
+        let weak = ffi::PyWeakref_NewRef(o, std::ptr::null_mut());
+        if weak.is_null() {
+            ffi::PyErr_Clear();
+        }
+        MADE.with_borrow_mut(|m| {
+            m.objects.insert(o as usize);
+            if !weak.is_null() {
+                m.instances.insert(o as usize, pyo3::Py::from_owned_ptr(pyo3::Python::assume_attached(), weak));
+            }
+        });
     }
 }
 
@@ -231,6 +261,12 @@ pub fn cell(c: *mut PyObject) {
 // iterator or the object `o`.
 pub fn is(o: *mut PyObject) -> bool {
     MADE.with_borrow(|m| m.objects.contains(&(o as usize)))
+}
+
+// Whether `o` is an object that a call of its class under the run of the
+// trace on this thread made, and not another one at its address.
+pub unsafe fn new_instance(o: *mut PyObject) -> bool {
+    MADE.with_borrow(|m| m.instances.get(&(o as usize)).is_some_and(|w| ffi::PyWeakref_GetObject(w.as_ptr()) == o))
 }
 
 // Whether the run of the trace on this thread made or stored into cell `c`.

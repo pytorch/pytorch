@@ -13,10 +13,15 @@
 //! entered with it. `key.holds(o)` is true only if `o` has a key now and it
 //! is `key` in every field: the class, dtype, device, sizes, strides,
 //! requires_grad, the conjugate and the negative bit, whether it is an
-//! inference tensor, and the names of the attributes the object has of
-//! its own (the keys of its `__dict__`, `own_names`; an object whose
-//! `__dict__` has a key that is no exact str has no key). No Python code
-//! runs in either, and no `__dict__` is made for an object that has none.
+//! inference tensor, whether its memory is pinned, and the names of the
+//! attributes the object has of its own (the keys of its `__dict__`,
+//! `own_names`; an object whose `__dict__` has a key that is no exact str
+//! has no key). No Python code runs in either, and no `__dict__` is made
+//! for an object that has none.
+//!
+//! Pinned memory is a field because an operator answers by it without
+//! leaving a trace: `x.pin_memory()` is `x` itself for a pinned `x` (the
+//! traced graph has no node for it) and a pinned copy of any other.
 //!
 //! The last field is what every lookup of a name on a tensor rests on: a
 //! name in the object's `__dict__` is found in front of a method and of
@@ -24,6 +29,12 @@
 //! that looks up a name the tensor does not have of its own reads the
 //! class alone (reads.rs `attr`), and the key keeps every tensor that has
 //! that name of its own out of the region.
+//!
+//! WHAT THE CLASS HAS UNDER A NAME (an operator, a method, a getter) is no
+//! field of a key: `of` and `holds` say which class the object is of, by
+//! address. That the two classes still have what they had is asked once
+//! for all tensors, those a region is given and those it makes, with the
+//! state a region is traced and entered under (ambient.rs `region_state`).
 //!
 //! May not assume: anything a key does not name. Which object the tensor
 //! is, where its data is and what it shares with other tensors
@@ -106,7 +117,7 @@ impl std::fmt::Display for TensorKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let k = &self.facts;
         write!(f, "tensor({} {} {:?} stride {:?})", tffi::dtype_name(k.dtype), tffi::device_name(k.device_type, k.device_index), self.sizes, self.strides)?;
-        let flags = [(self.parameter, "Parameter"), (k.bits & 1 != 0, "requires_grad"), (k.bits & 2 != 0, "conj"), (k.bits & 4 != 0, "neg"), (k.bits & 8 != 0, "inference")];
+        let flags = [(self.parameter, "Parameter"), (k.bits & 1 != 0, "requires_grad"), (k.bits & 2 != 0, "conj"), (k.bits & 4 != 0, "neg"), (k.bits & 8 != 0, "inference"), (k.bits & 16 != 0, "pinned")];
         flags.iter().filter(|(on, _)| *on).try_for_each(|(_, name)| write!(f, " {name}"))?;
         if self.own.is_empty() { Ok(()) } else { write!(f, " attributes {}", self.own.join(",")) }
     }

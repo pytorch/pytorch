@@ -26,6 +26,16 @@
 //! recorded one by one, which a region's replay is not: no trace starts and
 //! no region is entered, and the code runs as written.
 //!
+//! A REGION (region.rs) is traced and entered under one thing more, which
+//! is no state of the thread: the two classes of plain tensors are as they
+//! were when the engine first looked (exec/mod.rs plain_tensor_class). What
+//! a tensor's class has under a name decides every operator, method and
+//! getter a region's graph stands for, on the tensors it is given and on
+//! those it makes, and no check of a region names a class's content.
+//! `region_state()` is `state()` with that; a call list checks the classes
+//! its own entries were resolved on, by version (calls/check.rs), and asks
+//! `state()`.
+//!
 //! Given: the thread's state, read under the GIL. No Python code runs.
 //!
 //! Guarantees: `state()` gives a word only if all of the above holds. It
@@ -78,9 +88,16 @@ pub fn state() -> Result<tffi::Word, &'static str> {
     })
 }
 
-// What is not neutral, if anything is.
+// What a region is traced and entered under (see the module): the state
+// of the thread, asked once, where both classes of plain tensors are as
+// they were at the first look; else which class is not.
+pub fn region_state() -> Result<tffi::Word, &'static str> {
+    super::plain_tensors_changed().map_or_else(state, Err)
+}
+
+// Why no region is traced or entered now, if anything says so.
 pub fn not_neutral() -> Option<&'static str> {
-    state().err()
+    region_state().err()
 }
 
 /// The ambient word of the thread, as two ints (see the module), or None if
@@ -90,7 +107,9 @@ pub fn _ambient_word() -> Option<(u64, u64)> {
     word().map(|w| (w.a, w.b))
 }
 
-/// What of the thread's state is not neutral (see the module), or None.
+/// What keeps a region from being traced or entered now, or None: what of
+/// the thread's state is not neutral, or which class of plain tensors was
+/// assigned to since the engine first looked (see the module).
 #[pyfunction]
 pub fn _not_neutral() -> Option<&'static str> {
     not_neutral()

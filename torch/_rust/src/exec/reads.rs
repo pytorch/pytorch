@@ -167,6 +167,9 @@ const MAX_ITEMS: usize = 1 << 12;
 // something a round dropped goes in the next (a call's arguments, held by the
 // cells of a closure, held by the closure).
 const SWEEP_ROUNDS: usize = 64;
+// How deep what C code is handed is walked (a tuple in a tuple, a slice in a
+// slice): one that nests deeper refuses the trace.
+const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Want {
@@ -413,6 +416,65 @@ struct Trace {
     // The dicts found to hold only keys that are a str or an int (see
     // looks_up), each with the version tag it had then.
     plain: HashMap<usize, u64>,
+    // What the instruction or the callee does with what is being handed
+    // over (see Use).
+    how: Use,
+    // How deep the walk of what is being handed over is (see MAX_DEPTH).
+    depth: usize,
+    // What is being handed on is an item of a container or a member of a
+    // slice (see handed).
+    inside: bool,
+    // The iterators of C the run made that give only values (see
+    // Trace::yielded), by address.
+    gives_values: HashSet<usize>,
+    // Those that give pairs whose first is a value (a zip whose first
+    // operand holds values, an enumerate).
+    gives_pairs: HashSet<usize>,
+    // Per depth of frames under the body: when (as frames() counts) a
+    // frame at that depth last gave something that is no value to whatever
+    // resumed or called it, and of which class; and the same for
+    // something that is neither a value nor a pair whose first is one
+    // (see frame_gives).
+    given: HashMap<u32, [Option<(u64, String)>; 2]>,
+}
+
+// What an instruction or a callee of C does with what it is handed, as far
+// as that is less than reading it: each says which objects WITH state (see
+// stateful) do not refuse the trace there. With none of them an operand is
+// read, by code nothing here knows: the default.
+#[derive(Clone, Copy, Default)]
+struct Use {
+    // It asks only WHICH object, or of which class, an operand is (and an
+    // item of a container among them): none refuses.
+    apart: bool,
+    // It compares or hashes an operand (and an item): one whose class does
+    // both by which object it is does not refuse.
+    compares: bool,
+    // It compares an operand with None: one whose class answers that
+    // without reading the object (see Builtins::blind) does not refuse.
+    none: bool,
+    // It takes the items of an operand that is an iterator of C: such an
+    // operand does not refuse. (What it gives is told as before: an
+    // iterator the run made is over what was read when it was made, a
+    // generator gives by frames.)
+    iterates: bool,
+    // It calls an operand that is a function, a class or a method object,
+    // and the call is told as any call: such an operand does not refuse.
+    calls: bool,
+    // It moves what a container among the operands holds and reads nothing
+    // of an item: the items are not handed on.
+    moves: bool,
+    // The operand is held as an item is (see handed): not at all, if the
+    // run made it. The key of a membership test, which was not handed
+    // before items were.
+    item: bool,
+    // It reads what an operand that it iterates gives it, or what a
+    // function it calls returns (a truth test, a comparison, a hash, a
+    // sum): what it is given there is to be values (see Trace::yielded).
+    yields: bool,
+    // Of what it is given so, a pair, it reads the first and moves the
+    // second (a dict made of pairs).
+    pairs: bool,
 }
 
 // What a stale read was read from: a cell, a function (its code and
@@ -441,6 +503,37 @@ thread_local! {
     // between instrs (a finalizer or a weakref callback, run when the
     // executor drops a value) isn't the body's, and isn't recorded.
     static IN_INSTR: Cell<bool> = const { Cell::new(false) };
+    // How many frames the executor is running on this thread, one inside
+    // the other.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+// The executor starts to run a frame (or to run one on: a generator).
+#[inline]
+pub fn frame_begins() {
+    DEPTH.set(DEPTH.get() + 1);
+}
+
+// The frame the executor ran gives `value` (NULL: it raised) to whatever
+// called or resumed it. Under a trace, with an instruction in flight, that
+// may be C code that reads what it is given where no instruction shows it
+// (any, sorted with a key): something that is no value is noted, by the
+// frame's depth, for the callee to ask about (see Trace::yielded). Nothing
+// is held: the note is a class's name.
+#[inline]
+pub unsafe fn frame_gives(value: *mut PyObject) {
+    let depth = DEPTH.get();
+    DEPTH.set(depth.saturating_sub(1));
+    if ON.get() && !value.is_null() && !plain_value(value, 0) {
+        let pair = ffi::PyTuple_CheckExact(value) != 0 && ffi::PyTuple_GET_SIZE(value) == 2 && plain_value(ffi::PyTuple_GET_ITEM(value, 0), 0);
+        with(|t| {
+            let at = t.given.entry(depth).or_default();
+            at[0] = Some((FRAMES.get(), type_name(value)));
+            if !pair {
+                at[1] = at[0].clone();
+            }
+        });
+    }
 }
 
 // Whether a frame entered now is to record what it reads.
@@ -1346,6 +1439,53 @@ impl Trace {
         }
     }
 
+    // An instruction or a callee that does `how` with its operands was
+    // handed `objs`.
+    unsafe fn handing(&mut self, how: Use, objs: &[*mut PyObject]) {
+        self.how = how;
+        objs.iter().for_each(|o| self.used(*o, false));
+        self.how = Use::default();
+    }
+
+    // A callee or an instruction that reads what it is yielded (Use::yields)
+    // was handed `objs`, with `since` frames entered before it ran. What it
+    // was given where no instruction shows it is to be values:
+    //   - by an operand that is an iterator of C: one the run made that
+    //     gives only values (plain: see sourced); any other (one that was
+    //     there before, a zip over a list of bytearrays, a map of a function
+    //     of C) is refused. A container among the operands is walked, and
+    //     its items are handed as any operand's (see used);
+    //   - by a frame directly under it (a generator it resumes, a key
+    //     function, the function of a map it takes from): a frame at that
+    //     depth that gave something else since refuses the trace.
+    // `pairs`: the callee reads only the first of each pair it is given
+    // (Use::pairs).
+    unsafe fn yielded(&mut self, objs: &[*mut PyObject], since: u64, pairs: bool) {
+        for o in objs {
+            if !o.is_null() && iterator(*o) && ffi::PyGen_Check(*o) == 0 && !self.gives_values.contains(&(*o as usize)) && !(pairs && self.gives_pairs.contains(&(*o as usize))) {
+                self.refused = Some(format!("it hands a {} to C code that reads what that gives it, which no instruction shows", type_name(*o)));
+                return;
+            }
+        }
+        if let Some((_, what)) = self.given.get(&(DEPTH.get() + 1)).and_then(|at| at[pairs as usize].as_ref()).filter(|(at, _)| *at > since) {
+            self.refused = Some(format!("it calls C code that reads what a frame under it gave it (a {what}), where no check covers it"));
+        }
+    }
+
+    // Whether `o`, an operand of a callee that makes an iterator over its
+    // operands, gives that iterator only values (plain_value): a str, a
+    // range or a number, a tuple or a container of values, or an iterator
+    // that is plain itself.
+    unsafe fn sourced(&self, o: *mut PyObject) -> bool {
+        if let Some((h, kind)) = Self::container(o) {
+            return ordered_ok(h, kind) && size(h, kind) <= MAX_ITEMS as isize && snapshot(h, kind).into_iter().all(|x| plain_value(x, 0));
+        }
+        if let Some(items) = fixed(o) {
+            return items.into_iter().all(|x| plain_value(x, 0));
+        }
+        if iterator(o) { self.gives_values.contains(&(o as usize)) } else { plain_value(o, 0) }
+    }
+
     // `bound`: `o` is what C code came by through something it was handed
     // (an item, the self of a builtin method), not an operand itself.
     unsafe fn used(&mut self, o: *mut PyObject, bound: bool) {
@@ -1354,9 +1494,19 @@ impl Trace {
         }
         if !bound {
             self.walked.clear();
+            self.depth = 0;
+            self.inside = self.how.item;
         }
+        // (Every way down goes through here: a container's items, a
+        // slice's members, what a builtin method is bound to.)
+        if self.depth >= MAX_DEPTH {
+            self.refused = Some(format!("it hands C code something that nests deeper than {MAX_DEPTH} (a {})", type_name(o)));
+            return;
+        }
+        self.depth += 1;
         if let Some((h, kind)) = Self::container(o) {
             self.whole(h, kind);
+            self.factory(o);
             self.through(h, Some(kind));
         } else if fixed(o).is_some() {
             self.through(o, None);
@@ -1365,7 +1515,32 @@ impl Trace {
         } else if !bound {
             self.used(tr_builtin_self(o), true);
         }
-        self.handed(o);
+        self.handed(o, !bound);
+        self.depth -= 1;
+    }
+
+    // A defaultdict holds, besides its items, the factory it makes a
+    // missing item with, which C code that is handed it reads (its repr, a
+    // copy): read as a slot is (see given), of one that was there before
+    // the run. One whose class has something of its own under the name is
+    // refused: the check would run that.
+    unsafe fn factory(&mut self, o: *mut PyObject) {
+        let b = builtins();
+        if b.defaultdict == 0 || ffi::PyObject_TypeCheck(o, b.defaultdict as *mut ffi::PyTypeObject) == 0 || super::made::is(o) {
+            return;
+        }
+        let name = ffi::PyUnicode_InternFromString(c"default_factory".as_ptr());
+        let descr = if name.is_null() { name } else { tr_type_lookup(ffi::Py_TYPE(o), name) };
+        let get = if descr.is_null() || descr as usize != b.default_factory { None } else { (*ffi::Py_TYPE(descr)).tp_descr_get };
+        let value = get.map_or(std::ptr::null_mut(), |get| get(descr, o, ffi::Py_TYPE(o) as *mut PyObject));
+        if value.is_null() {
+            ffi::PyErr_Clear();
+            self.refused = Some(format!("it hands C code a {}, whose factory it cannot read", type_name(o)));
+        } else {
+            self.given(o, name, value, Want::Is);
+            ffi::Py_DECREF(value);
+        }
+        ffi::Py_XDECREF(name);
     }
 
     // C code that is handed a tuple or a frozenset (`kind` None) or a
@@ -1385,38 +1560,111 @@ impl Trace {
         }
         let items = match kind {
             None => fixed(o).unwrap_or_default(),
-            // One that cannot be walked is refused by whole(), now or when the trace is over.
             Some(kind) if ordered_ok(o, kind) && size(o, kind) <= MAX_ITEMS as isize => snapshot(o, kind),
-            Some(_) => vec![],
+            // One that cannot be walked: whole() refuses it now or when the
+            // trace is over, but not one the run made (its entries are
+            // dropped), so what it holds would be handed on unseen.
+            Some(_) => {
+                if !self.how.moves {
+                    self.refused = Some(format!("it hands C code a {} that cannot be walked in the order C code reads it (an OrderedDict with a key that is neither a str nor an int, or more than {MAX_ITEMS} items)", type_name(o)));
+                }
+                vec![]
+            }
         };
         for x in items {
             if tensor(x) {
                 self.keyed(x);
             } else if ffi::PyTuple_Check(x) != 0 || ffi::PyList_Check(x) != 0 || ffi::PyDict_Check(x) != 0 || ffi::PyAnySet_Check(x) != 0 {
                 self.used(x, true);
+            } else if !self.how.moves {
+                // C code that is handed a container comes by what it holds
+                // (the repr of a list is of its items).
+                let outer = std::mem::replace(&mut self.inside, true);
+                self.handed(x, false);
+                self.inside = outer;
             }
         }
     }
 
-    // C code was handed `o`: what it does with an object of a Python class
-    // is what the class says (see special.rs). The object's class by
-    // identity, and what the class has under each name C code resolves. A
-    // tensor is asked (see keyed): its class is in its key, or the guard's;
-    // a class that cannot change needs none.
-    unsafe fn handed(&mut self, o: *mut PyObject) {
+    // C code was handed `o` (`top`: as an operand, not inside one).
+    //
+    // What is recorded: for an object of a class that can change, what the
+    // class has under each name C code resolves (see special.rs), and that
+    // the object is of that class, by identity. That entry counts a
+    // reference until the trace is over, so for an ITEM of a container or a
+    // member of a slice (which no entry held before items were handed on):
+    //   - none, if a call of its class under this run made it (made.rs): it
+    //     is of the class that was called, which the run read, and no later
+    //     call finds it again;
+    //   - else the entry, if the object is already held by one (seen), or
+    //     its class takes a weak reference (then the run did not make it by
+    //     a class call: made.rs would know), or its class has no finalizer
+    //     (nothing runs when it dies, and no weak reference tells);
+    //   - else (a finalizer and no weak reference: an object of a class
+    //     with __slots__ and __del__) the trace is refused: whether the run
+    //     made it cannot be told (made.rs tells by a weak reference; an
+    //     address says only that what is there now was allocated after the
+    //     call returned, not by what), and the entry would run its
+    //     finalizer when the trace is over instead of where the program
+    //     lets go of it.
+    // (An operand itself is held as it was before items were handed on:
+    // the entries of typed and special hold it too.)
+    // A tensor is asked (see keyed): its class is in its key, or the
+    // guard's. A slice hands on its three members.
+    //
+    // What is refused: an object WITH state (see stateful) wherever the
+    // instruction or the callee is not known to leave that state unread
+    // (see Use), and a function of C that reads by which operand is which,
+    // which the code it is handed to calls with operands no instruction
+    // shows (map, reduce).
+    unsafe fn handed(&mut self, o: *mut PyObject, top: bool) {
         let tp = ffi::Py_TYPE(o);
+        // (A refused trace records nothing more: an entry made now would
+        // only hold `o`.)
+        if self.refused.is_some() {
+            return;
+        }
         if tensor(o) {
             self.keyed(o);
             return;
         }
-        if tr_type_immutable(tp) != 0 {
-            return;
-        }
-        self.of_class(o);
-        if self.seen.insert((tp as usize, usize::MAX - 1)) {
-            for name in special::names() {
-                self.looked(tp, *name as *mut PyObject);
+        if ffi::PySlice_Check(o) != 0 {
+            let s = o as *mut ffi::PySliceObject;
+            let outer = std::mem::replace(&mut self.inside, true);
+            for member in [(*s).start, (*s).stop, (*s).step] {
+                self.used(member, true);
             }
+            self.inside = outer;
+        }
+        if tr_type_immutable(tp) == 0 {
+            if !self.inside || self.seen.contains(&(o as usize, 0)) || (!super::made::new_instance(o) && ((*tp).tp_weaklistoffset != 0 || !finalized(tp))) {
+                self.of_class(o);
+            } else if !super::made::new_instance(o) {
+                self.refused = Some(format!("it hands C code a container that holds a {}, an object with a finalizer that takes no weak reference: whether the run made it cannot be told, and holding it would move its finalizer", type_name(o)));
+                return;
+            }
+            if self.seen.insert((tp as usize, usize::MAX - 1)) {
+                for name in special::names() {
+                    self.looked(tp, *name as *mut PyObject);
+                }
+            }
+        }
+        let how = self.how;
+        if stateful(o)
+            && !how.apart
+            && !(how.compares && by_identity(tp))
+            && !(how.none && (by_identity(tp) || (*tp).tp_richcompare.is_some_and(|f| builtins().blind.contains(&(f as usize)))))
+            && !(top && how.iterates && iterator(o))
+            && !(top && how.calls && code(o))
+            // (A class that is subscripted or iterated: its class's own
+            // __getitem__ or __iter__, a frame, or a __class_getitem__
+            // looked up by name as before; `type` has neither.)
+            && !(top && (how.moves || how.iterates) && ffi::PyType_Check(o) != 0)
+        {
+            self.refused = Some(format!("it hands C code a {}, whose state no check covers", type_name(o)));
+        }
+        if ffi::PyType_Check(o) == 0 && tr_calls_builtin(o) != 0 && unseen(tr_bound_function(o) as usize) {
+            self.refused = Some("it hands C code a C function that reads by which operand is which (a lookup by name, a question about a class, a format), which that code calls with operands no instruction shows".into());
         }
     }
 
@@ -1444,6 +1692,19 @@ impl Trace {
             self.entries.typed.push(Typed { obj: counted(obj), class: counted(tp as *mut PyObject) });
         } else if self.typed_as.get(&(obj as usize)) != Some(&(tp as usize)) {
             self.refused = Some(format!("the class of a {} changed while it was traced", type_name(obj)));
+        }
+    }
+
+    // C code was handed the class `c` to work on (the class a builtin is
+    // bound to, the class a __new__ is to make an object of): what the
+    // class has under each name C code resolves (see special.rs), as for
+    // the class of an object that is handed over.
+    unsafe fn class_told(&mut self, c: *mut PyObject) {
+        let tp = c as *mut ffi::PyTypeObject;
+        if ffi::PyType_Check(c) != 0 && tr_type_immutable(tp) == 0 && self.seen.insert((tp as usize, usize::MAX - 1)) {
+            for name in special::names() {
+                self.looked(tp, *name as *mut PyObject);
+            }
         }
     }
 
@@ -1518,6 +1779,24 @@ impl Trace {
         c.differing().find(|(n, now)| !self.bound(*now) && !(body && c.names[*n].1.as_ref().is_some_and(|had| self.bound(had.as_ptr()))))
     }
 
+    // The order the class `of` resolves its bases in decided something (a
+    // question about a class, the match of an exception): that order, once
+    // per class; a later one is to find it (as the class of an object: see
+    // of_class), or the trace is refused (false).
+    unsafe fn resolved_as(&mut self, of: *mut ffi::PyTypeObject) -> bool {
+        if tr_type_immutable(of) == 0 {
+            if self.seen.insert((of as usize, usize::MAX)) {
+                self.count += 1;
+                self.mro_at.insert(of as usize, self.entries.mros.len());
+                self.entries.mros.push(Mro { class: counted(of as *mut PyObject), mro: own((*of).tp_mro) });
+            } else if !self.mro_at.get(&(of as usize)).and_then(|i| self.entries.mros.get(*i)).is_some_and(|m| m.class.as_ptr() == of as *mut PyObject && m.holds()) {
+                self.refused = Some(format!("the bases of {} changed while it was traced", std::ffi::CStr::from_ptr((*of).tp_name).to_string_lossy()));
+                return false;
+            }
+        }
+        true
+    }
+
     // The traced run asked a question about a class (see asked.rs): what the
     // answer depends on besides the operands themselves.
     unsafe fn asked(&mut self, q: asked::Question) {
@@ -1547,18 +1826,8 @@ impl Trace {
         if self.refused.is_some() || q.against.is_null() {
             return;
         }
-        // The order the class resolves its bases in, once per class; a
-        // later question about the class is to find that order (as the
-        // class of an object: see of_class).
-        if tr_type_immutable(of) == 0 {
-            if self.seen.insert((of as usize, usize::MAX)) {
-                self.count += 1;
-                self.mro_at.insert(of as usize, self.entries.mros.len());
-                self.entries.mros.push(Mro { class: counted(of as *mut PyObject), mro: own((*of).tp_mro) });
-            } else if !self.mro_at.get(&(of as usize)).and_then(|i| self.entries.mros.get(*i)).is_some_and(|m| m.class.as_ptr() == of as *mut PyObject && m.holds()) {
-                self.refused = Some(format!("the bases of {} changed while it was traced", std::ffi::CStr::from_ptr((*of).tp_name).to_string_lossy()));
-                return;
-            }
+        if !self.resolved_as(of) {
+            return;
         }
         let special = if q.instance { c"__instancecheck__" } else { c"__subclasscheck__" };
         let mut against = vec![];
@@ -1621,8 +1890,8 @@ impl Trace {
     unsafe fn hands_to_c(&mut self, f: *mut PyObject, of: &str) -> bool {
         let method = ffi::Py_TYPE(f) == &raw mut super::ffi::PyMethod_Type;
         let c = if method { tr_bound_function(f) } else { f };
-        if tr_calls_builtin(c) != 0 && by_operands(tr_bound_function(c) as usize) {
-            self.refused = Some(format!("it calls {of} a C function that reads by which operand is which (a lookup by name, a question about a class), with operands that are put together where no instruction shows them"));
+        if tr_calls_builtin(c) != 0 && unseen(tr_bound_function(c) as usize) {
+            self.refused = Some(format!("it calls {of} a C function that reads by which operand is which (a lookup by name, a question about a class, a format), with operands that are put together where no instruction shows them"));
         }
         if tr_calls_builtin(f) != 0 {
             // (A method of C bound to an object: the object is handed too.)
@@ -1655,8 +1924,8 @@ impl Trace {
         }
         if ffi::Py_TYPE(obj) == &raw mut super::ffi::PyMethod_Type {
             if tr_calls_builtin(tr_bound_function(obj)) != 0 {
-                if by_operands(tr_bound_function(tr_bound_function(obj)) as usize) {
-                    self.refused = Some("it calls a method object of a C function that reads by which operand is which (a lookup by name, a question about a class), with operands that are put together where no instruction shows them".into());
+                if unseen(tr_bound_function(tr_bound_function(obj)) as usize) {
+                    self.refused = Some("it calls a method object of a C function that reads by which operand is which (a lookup by name, a question about a class, a format), with operands that are put together where no instruction shows them".into());
                 }
                 self.used(tr_bound_self(obj), false);
             }
@@ -1686,8 +1955,15 @@ impl Trace {
                 }
                 ffi::Py_XDECREF(n);
             }
-        } else if super::effects::lru_cache_wrapper(obj) && !super::user_pure(obj) {
-            self.refused = Some("it calls a function behind functools.lru_cache, whose cache it cannot check".into());
+        } else if super::effects::lru_cache_wrapper(obj) {
+            if !super::user_pure(obj) {
+                self.refused = Some("it calls a function behind functools.lru_cache, whose cache it cannot check".into());
+            }
+        } else if !tensor(obj) && !code(obj) && stateful(obj) {
+            // An operator.attrgetter, a weak reference: what the call
+            // gives is read from state no check covers. (A function, a
+            // class and a method object are called as an instruction says.)
+            self.refused = Some(format!("it calls a {}, whose state no check covers", type_name(obj)));
         }
     }
 
@@ -1880,6 +2156,345 @@ impl Trace {
     }
 }
 
+// WHICH OBJECTS C CODE MAY BE HANDED. Two closed lists, and the default of
+// both is to refuse the trace.
+//
+// (1) VALUES: the classes of C whose objects hold nothing that C code can
+// read differently on a later call. Any callee may be handed one. Each is
+// here by an argument:
+//   - object: an object of it holds nothing (what a class of Python
+//     inherits from it compares, hashes and prints an object by which
+//     object it is; the methods that take an object's state,
+//     __reduce_ex__ and its kin, are named: reads_whole);
+//   - int, bool, float, complex, str, bytes, None, Ellipsis,
+//     NotImplemented, range: values that cannot change;
+//   - code: what it holds is set when it is made;
+//   - the functions and descriptors of C (a builtin, a method or slot
+//     wrapper, a getset, a member): the definition and the object one is
+//     bound to are set when it is made, and what it is bound to is handed
+//     with it (see used);
+//   - torch's dtype, device, layout and memory format: values;
+//   - torch's Generator: the one entry WITH state. Its state moves by the
+//     draws, which have rows of their own (rules/torch), and it compares,
+//     hashes and prints by which object it is;
+//   - the record that a function of torch's C++ code is bound to
+//     (pybind11's): the program has no way into it;
+//   - numpy's numbers (Builtins::numbers): values;
+//   - typing.Generic: a class of C whose objects are the size of object's
+//     and hold nothing (it has two methods, both of the class): an object
+//     of a class of Python over it is one over `object`;
+//   - re.Pattern: what a compiled pattern holds (the pattern, the flags,
+//     the groups) is set when it is compiled, its members cannot be
+//     stored into, and it prints, compares and hashes by them.
+// And a class that cannot change (a builtin class, `float` as a dtype):
+// CPython refuses every store on it.
+// A tuple or a frozenset, a container, a view of a dict, a class's namespace
+// and a slice are no values: they are read whole or walked (see used), and
+// what they hold is handed on. A tensor has its key.
+//
+// Every other object is one WITH state (stateful): a module, a function, a
+// method object, a class that can change, an alias or a union of classes, a
+// functools.partial, a namespace, an exception, a deque, an iterator of C,
+// an array, and any object of a class nothing here knows. `str` of a
+// function prints its __qualname__, of a module its __name__ and __spec__,
+// of a class its __module__ and __qualname__, of a method object what it is
+// bound to: no entry of the reads covers those.
+//
+// (2) THE CALLEES AND INSTRUCTIONS THAT LEAVE STATE UNREAD (Use, and the
+// table in Builtins::callees): an object with state may be handed to these,
+// each for the stated kind of operand, and to nothing else.
+//   - told apart (which object, which class): `is`, the match of an
+//     exception against a handler's classes, a raise and what a handler
+//     does with the exception it has (told_apart); isinstance, issubclass,
+//     type of one operand, callable, and the functions the first two end
+//     in (asked.rs), whose reads of the class are recorded there;
+//   - compared or hashed, for an object whose class does both by which
+//     object it is (by_identity): a comparison, a membership test, the key
+//     of a subscript and of dict.get;
+//   - compared with None, for an object whose class answers an operand of
+//     another class without reading itself (Builtins::blind);
+//   - a truth test of an object whose class has neither a truth nor a
+//     length of its own (truth): the answer is yes for every object of it;
+//   - iterated, for an iterator of C: a loop, an unpacking, a star, the
+//     callees marked `I` in CALLEES, and the iterator's own __next__,
+//     __iter__, send, throw and close;
+//   - called, for a function, a class and a method object: the callees
+//     marked `C` (the call is told as any call);
+//   - a call of the object itself (state_called);
+//   - a class that is subscripted, iterated, measured or tested for truth:
+//     what its own class has under the special name runs, a frame;
+//   - the class a builtin is bound to (a classmethod of C, a method of
+//     `type`) and the class a `__new__` of C is asked to make an object
+//     of: told as before there was this list (what such a callee looks up
+//     on the class by name is in no check: not closed here).
+// A callee that is not in the table reads what it is handed.
+//
+// "A class of Python" is said in four places, which must agree where they
+// overlap: python_class here (a class statement's class, by how CPython
+// lets go of its objects), shown.rs's python_defined (a heap class whose C
+// methods are object's or a listed class's), tr_calls_builtin (a class
+// that is not a heap class is C code that reads what it is handed: a deque
+// and a partial, heap classes of C, are therefore told as Python classes
+// there, and state_called refuses a call of their objects) and
+// tr_type_immutable (a class no store can change). shown.rs's table of
+// classes whose objects are read without effect is wider than VALUES on
+// purpose: it says that a read WRITES nothing, not that it reads nothing.
+// TestVmHandedLists.test_every_entry_of_the_lists_has_a_program reads the
+// two lists (and the instructions of run.rs's note_read) from the source
+// and fails for an entry that has no program in its table.
+const VALUES: &[&std::ffi::CStr] = &[
+    c"object",
+    c"int",
+    c"bool",
+    c"float",
+    c"complex",
+    c"str",
+    c"bytes",
+    c"type(None)",
+    c"type(...)",
+    c"type(NotImplemented)",
+    c"range",
+    c"__import__('types').CodeType",
+    c"__import__('types').BuiltinFunctionType",
+    c"__import__('types').MethodDescriptorType",
+    c"__import__('types').WrapperDescriptorType",
+    c"__import__('types').MethodWrapperType",
+    c"__import__('types').ClassMethodDescriptorType",
+    c"__import__('types').GetSetDescriptorType",
+    c"__import__('types').MemberDescriptorType",
+    c"__import__('torch').dtype",
+    c"__import__('torch').device",
+    c"__import__('torch').layout",
+    c"__import__('torch').memory_format",
+    c"__import__('torch').Generator",
+    c"type(__import__('torch')._C._dispatch_has_kernel.__self__)",
+    c"__import__('typing').Generic",
+    c"__import__('re').Pattern",
+];
+
+// The callees of C that leave the state of an operand unread, each with
+// what it does instead (see Use): `T` tells its operands apart, `C` calls
+// an operand that is a function, a class or a method object, `I` iterates
+// an operand that is an iterator, `H` hashes or compares what it is handed
+// and what its containers hold, `M` only moves what its containers hold,
+// `Y` reads what an iterator among its operands, or a function it calls,
+// gives it (Trace::yielded: values only), `P` of each pair it is given so
+// only the first. Row by row:
+//   - isinstance, issubclass, callable, id, type's and abc's checks: which
+//     object, of which class (asked.rs records the class's side);
+//   - functools.partial: it keeps its operands and reads none, but for one
+//     that is a partial itself, whose function and arguments it copies
+//     (call_read refuses that one);
+//   - hash, list.index, list.count, tuple.index, tuple.count: a hash or a
+//     comparison of each operand and item;
+//   - map, functools.reduce: they call their function, a frame; what a
+//     map gives is the consumer's to ask about (yielded);
+//   - sorted, min, max: a comparison of the items, or of what the key
+//     function returns; sum, math.prod: an addition, a product; any, all:
+//     a truth test; set, frozenset, dict.fromkeys: a hash and a
+//     comparison; dict, OrderedDict: the same of the first of each pair
+//     they are given, and the second is moved;
+//   - next, list, tuple, zip, enumerate, iter, reversed, itertools.chain,
+//     chain.from_iterable, islice, zip_longest, dict.items, keys, values,
+//     dict.copy, list.copy: the items are moved (OrderedDict's items,
+//     keys and values have no row: a call of them ends a region today,
+//     and a row that is never asked says nothing);
+//   - str.join: it takes the text of each item, which is fixed, and raises
+//     for an item that is no str.
+// filter is not here: it tests what its function returns when whatever
+// takes from it asks for the next item, which is no call of filter's.
+// torch's has_torch_function family is not here: its answer under a trace
+// is not eager's for an object that is no tensor.
+const CALLEES: &[(&std::ffi::CStr, &str)] = &[
+    (c"isinstance", "T"),
+    (c"issubclass", "T"),
+    (c"callable", "T"),
+    (c"id", "T"),
+    (c"hash", "H"),
+    (c"type.__dict__['__instancecheck__']", "T"),
+    (c"type.__dict__['__subclasscheck__']", "T"),
+    (c"__import__('_abc')._abc_instancecheck", "T"),
+    (c"__import__('_abc')._abc_subclasscheck", "T"),
+    (c"__import__('functools').partial", "T"),
+    (c"map", "CI"),
+    (c"sorted", "CIHY"),
+    (c"min", "CIHY"),
+    (c"max", "CIHY"),
+    (c"__import__('functools').reduce", "CI"),
+    (c"sum", "IY"),
+    (c"any", "IY"),
+    (c"all", "IY"),
+    (c"set", "IHY"),
+    (c"frozenset", "IHY"),
+    (c"dict", "IHYP"),
+    (c"__import__('collections').OrderedDict", "IHYP"),
+    (c"dict.__dict__['fromkeys']", "IHY"),
+    (c"next", "I"),
+    (c"str.__dict__['join']", "I"),
+    (c"__import__('math').prod", "IY"),
+    (c"list", "IM"),
+    (c"tuple", "IM"),
+    (c"zip", "IM"),
+    (c"enumerate", "IM"),
+    (c"iter", "IM"),
+    (c"reversed", "IM"),
+    (c"__import__('itertools').chain", "IM"),
+    (c"__import__('itertools').chain.__dict__['from_iterable']", "IM"),
+    (c"__import__('itertools').islice", "IM"),
+    (c"__import__('itertools').zip_longest", "IM"),
+    (c"dict.__dict__['items']", "M"),
+    (c"dict.__dict__['keys']", "M"),
+    (c"dict.__dict__['values']", "M"),
+    (c"dict.__dict__['copy']", "M"),
+    (c"list.__dict__['copy']", "M"),
+    (c"list.__dict__['index']", "H"),
+    (c"list.__dict__['count']", "H"),
+    (c"tuple.__dict__['index']", "H"),
+    (c"tuple.__dict__['count']", "H"),
+];
+
+// Whether `tp` is a class of Python: one a class statement (or a call of a
+// metaclass) made, whose objects hold, on top of what its base holds, only
+// a __dict__ and slots, which C code reads by name. Not every class that
+// can change is one: C code makes such classes too, with state of their
+// own (a deque, a functools.partial). Told by how CPython lets go of the
+// objects: a class statement's class by the one function it has for all of
+// them, a class of C with state by its own.
+unsafe fn python_class(tp: *mut ffi::PyTypeObject) -> bool {
+    let dealloc = builtins().dealloc;
+    tr_type_heap(tp) != 0 && dealloc != 0 && (*tp).tp_dealloc.is_some_and(|f| f as usize == dealloc)
+}
+
+// Whether `o` is an object WITH state: one that C code which is handed it
+// can read differently on a later call, where no entry of the reads says
+// so. Not: an object of one of VALUES or of a class of Python whose first
+// base of C is one (C code asks such an object by its class's special
+// methods, which are frames or that base's: see handed); a class that
+// cannot change; and what `used` read whole or walked before it came here.
+// Everything else is, a class nothing here knows first of all.
+unsafe fn stateful(o: *mut PyObject) -> bool {
+    let tp = ffi::Py_TYPE(o);
+    if ffi::PyType_Check(o) != 0 {
+        return tr_type_immutable(o as *mut ffi::PyTypeObject) == 0 || tr_type_immutable(tp) == 0;
+    }
+    // The first base that is a class of C (the class itself, for an object
+    // of one).
+    let mut base = tp;
+    while !base.is_null() && python_class(base) {
+        base = (*base).tp_base;
+    }
+    let held = ffi::PyTuple_Check(o) != 0 || ffi::PyAnySet_Check(o) != 0 || Trace::container(o).is_some() || ffi::PySlice_Check(o) != 0;
+    let b = builtins();
+    let value = b.values.contains(&(base as usize)) || b.numbers.iter().any(|n| *n != 0 && ffi::PyType_IsSubtype(base, *n as *mut ffi::PyTypeObject) != 0);
+    !held && !value
+}
+
+// Whether an object of class `tp` is compared and hashed by which object it
+// is: the class has for both what `object` has (a function, a module, a
+// class, an exception, a generator; not a namespace, a deque, a method
+// object or an alias, which compare what they hold).
+unsafe fn by_identity(tp: *mut ffi::PyTypeObject) -> bool {
+    let object = &raw mut ffi::PyBaseObject_Type;
+    let same = |a: Option<usize>, b: Option<usize>| a.is_some() && a == b;
+    same((*tp).tp_richcompare.map(|f| f as usize), (*object).tp_richcompare.map(|f| f as usize)) && same((*tp).tp_hash.map(|f| f as usize), (*object).tp_hash.map(|f| f as usize))
+}
+
+// Whether something runs when an object of class `tp` dies: the class (or a
+// base) has a __del__ or a finalizer of C.
+unsafe fn finalized(tp: *mut ffi::PyTypeObject) -> bool {
+    (*tp).tp_finalize.is_some() || (*tp).tp_del.is_some()
+}
+
+// Whether `x` is a value as C code that compares, hashes, adds or tests it
+// reads it: a tensor (which has its key), an object of one of VALUES itself
+// (not of a class of Python over one: C code asks such a class's special
+// methods, which nothing has recorded for an object no instruction handed
+// over), or a tuple of such. A list, a dict, a set and anything with state
+// are none.
+unsafe fn plain_value(x: *mut PyObject, depth: usize) -> bool {
+    if tensor(x) {
+        return true;
+    }
+    // (A tuple itself, or of a class of C that cannot change: torch.Size.)
+    if ffi::PyTuple_CheckExact(x) != 0 || (ffi::PyTuple_Check(x) != 0 && tr_type_immutable(ffi::Py_TYPE(x)) != 0) {
+        return depth < 8 && (0..ffi::PyTuple_GET_SIZE(x)).all(|i| plain_value(ffi::PyTuple_GET_ITEM(x, i), depth + 1));
+    }
+    Trace::container(x).is_none() && fixed(x).is_none() && ffi::PySlice_Check(x) == 0 && !python_class(ffi::Py_TYPE(x)) && !stateful(x)
+}
+
+// Whether `o` is an iterator of C (a generator, a zip or a map object, the
+// iterator of a list): what a callee that iterates takes its items from.
+unsafe fn iterator(o: *mut PyObject) -> bool {
+    !python_class(ffi::Py_TYPE(o)) && ffi::PyIter_Check(o) != 0
+}
+
+// Whether `o` is code that a call enters as an instruction says: a Python
+// function, a class, a method object.
+unsafe fn code(o: *mut PyObject) -> bool {
+    ffi::PyFunction_Check(o) != 0 || ffi::PyType_Check(o) != 0 || ffi::Py_TYPE(o) == &raw mut super::ffi::PyMethod_Type
+}
+
+// Whether a truth test (or len) of an object of class `tp` reads nothing of
+// the object: the class has no truth and no length of its own, so every
+// object of it is true (and has no length).
+unsafe fn no_truth(tp: *mut ffi::PyTypeObject) -> bool {
+    let (number, mapping, sequence) = ((*tp).tp_as_number, (*tp).tp_as_mapping, (*tp).tp_as_sequence);
+    (number.is_null() || (*number).nb_bool.is_none()) && (mapping.is_null() || (*mapping).mp_length.is_none()) && (sequence.is_null() || (*sequence).sq_length.is_none())
+}
+
+// The text of the str `o`, or None where it has none (a lone surrogate).
+unsafe fn utf8(o: *mut PyObject) -> Option<String> {
+    let mut n: ffi::Py_ssize_t = 0;
+    let p = ffi::PyUnicode_AsUTF8AndSize(o, &mut n);
+    if p.is_null() {
+        ffi::PyErr_Clear();
+        return None;
+    }
+    Some(String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, n as usize)).into_owned())
+}
+
+// Whether the format string `s` of str.format has a replacement field that
+// goes on from its argument to an attribute or an item of it ("{0.t}",
+// "{a[k]}"): a '.' or a '[' in a field before its conversion ('!') and its
+// format spec (':'). As str.format reads it: a doubled brace outside a
+// field is text, and a brace inside a format spec opens a field of its own
+// ("{:{.t}}"). Anything it does not parse is taken for such a field.
+fn names_a_member(s: &str) -> bool {
+    let b = s.as_bytes();
+    // Per open field: whether its name is still being read.
+    let mut open: Vec<bool> = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' if open.is_empty() && b.get(i + 1) == Some(&b'{') => i += 1,
+            b'{' => open.push(true),
+            b'}' => {
+                open.pop();
+            }
+            b'!' | b':' => {
+                if let Some(name) = open.last_mut() {
+                    *name = false;
+                }
+            }
+            b'.' | b'[' if open.last() == Some(&true) => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+// Whether the builtin `f` (as tr_bound_function gives it) reads the object
+// it is called on whole, where no check follows it: vars and dir, and the
+// methods of object (or of another class of C) that take an object's
+// state: __reduce_ex__, __reduce__, __getstate__, __dir__.
+unsafe fn reads_whole(f: usize) -> bool {
+    let b = builtins();
+    let tp = ffi::Py_TYPE(f as *mut PyObject);
+    let method = tp == &raw mut ffi::PyMethodDescr_Type || tp == &raw mut ffi::PyWrapperDescr_Type;
+    f == b.vars || f == b.dir || (method && matches!(text(tr_descr_name(f as *mut PyObject)).as_str(), "__reduce_ex__" | "__reduce__" | "__getstate__" | "__dir__"))
+}
+
 // The builtins whose reads are recorded by item rather than whole.
 struct Builtins {
     partial: usize,
@@ -1890,24 +2505,106 @@ struct Builtins {
     dict_get: usize,
     dict_getitem: usize,
     dict_contains: usize,
+    str_format: usize,
+    str_format_map: usize,
+    vars: usize,
+    dir: usize,
+    // The classes of C whose objects C code reads nothing of (VALUES).
+    values: HashSet<usize>,
+    // The callees that leave the state of an operand unread, each with
+    // what it does instead (CALLEES).
+    callees: HashMap<usize, Use>,
+    type_: usize,
+    bool_: usize,
+    map: usize,
+    // The comparisons of C that answer an operand of another class without
+    // reading their own: a namespace's (both operands are to be
+    // namespaces, or it says it does not know).
+    blind: [usize; 1],
+    // collections.defaultdict and the descriptor of its default_factory.
+    defaultdict: usize,
+    default_factory: usize,
+    // How CPython lets go of an object of a class made by a class
+    // statement (see python_class).
+    dealloc: usize,
+    // numpy's numbers and its bool, the bases of its scalar classes (0:
+    // there is no numpy): values, as int and float are.
+    numbers: [usize; 2],
+    // What a class has as tp_new and tp_init where its __new__ and its
+    // __init__ are functions of Python: a call of it enters a frame (see
+    // made_in_c).
+    frames: [usize; 2],
 }
 
-fn builtins() -> &'static Builtins {
-    static B: std::sync::OnceLock<Builtins> = std::sync::OnceLock::new();
-    B.get_or_init(|| {
-        let py = unsafe { Python::assume_attached() };
-        let at = |code: &std::ffi::CStr| py.eval(code, None, None).map_or(0, |o| o.as_ptr() as usize);
-        Builtins {
-            partial: at(c"__import__('functools').partial"),
-            getattr: at(c"getattr"),
-            hasattr: at(c"hasattr"),
-            getattribute: at(c"object.__getattribute__"),
-            len: at(c"len"),
-            dict_get: at(c"dict.__dict__['get']"),
-            dict_getitem: at(c"dict.__dict__['__getitem__']"),
-            dict_contains: at(c"dict.__dict__['__contains__']"),
-        }
+// What the expression `code` gives where its names are the builtins' own:
+// never in a namespace of the program (a script that binds `type` or `str`
+// at its top level has them in __main__, where a bare eval looks first).
+// The objects asked for here live as long as the interpreter.
+// The module of the builtins is taken from the loaded modules, not imported:
+// an import asks the `__builtins__` of the frame that is running for
+// `__import__`, and a namedtuple's `__new__` runs with an empty one.
+pub(super) fn among_builtins<'py>(py: Python<'py>, code: &std::ffi::CStr) -> PyResult<Bound<'py, PyAny>> {
+    let names = pyo3::types::PyDict::new(py);
+    let builtins = unsafe { Bound::from_borrowed_ptr_or_err(py, ffi::PyImport_AddModule(c"builtins".as_ptr()))? };
+    names.set_item("__builtins__", builtins)?;
+    py.eval(code, Some(&names), None)
+}
+
+// Makes the tables of this file and of asked.rs: where a function goes
+// onto the executor (and asked for again where a trace begins).
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    B.ready(py)?;
+    asked::ready(py)
+}
+
+static B: super::locks::Table<Builtins> = super::locks::Table::new(|py| {
+    let at = |code: &std::ffi::CStr| among_builtins(py, code).map(|o| o.as_ptr() as usize);
+    // 0 where the module is not there to import: any other failure is the
+    // making's, and nothing is published.
+    let absent = |e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyImportError>(py) { Ok(0) } else { Err(e) };
+    let uses = |flags: &str| Use { apart: flags.contains('T'), calls: flags.contains('C'), iterates: flags.contains('I'), compares: flags.contains('H'), moves: flags.contains('M'), yields: flags.contains('Y'), pairs: flags.contains('P'), ..Use::default() };
+    Ok(Builtins {
+        partial: at(c"__import__('functools').partial")?,
+        getattr: at(c"getattr")?,
+        hasattr: at(c"hasattr")?,
+        getattribute: at(c"object.__getattribute__")?,
+        len: at(c"len")?,
+        dict_get: at(c"dict.__dict__['get']")?,
+        dict_getitem: at(c"dict.__dict__['__getitem__']")?,
+        dict_contains: at(c"dict.__dict__['__contains__']")?,
+        str_format: at(c"str.__dict__['format']")?,
+        str_format_map: at(c"str.__dict__['format_map']")?,
+        vars: at(c"vars")?,
+        dir: at(c"dir")?,
+        values: VALUES.iter().map(|code| at(code)).collect::<PyResult<_>>()?,
+        callees: CALLEES.iter().map(|(code, flags)| Ok((at(code)?, uses(flags)))).collect::<PyResult<_>>()?,
+        type_: at(c"type")?,
+        bool_: at(c"bool")?,
+        map: at(c"map")?,
+        blind: [match at(c"__import__('types').SimpleNamespace")? {
+            0 => 0,
+            ns => unsafe { (*(ns as *mut ffi::PyTypeObject)).tp_richcompare.map_or(0, |f| f as usize) },
+        }],
+        defaultdict: at(c"__import__('collections').defaultdict")?,
+        default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']")?,
+        numbers: [at(c"__import__('numpy').number").or_else(absent)?, at(c"__import__('numpy').bool_").or_else(absent)?],
+        frames: match at(c"type('C', (), {'__new__': lambda cls: None, '__init__': lambda self: None})")? {
+            0 => [0, 0],
+            // (The class is kept: these are read once.)
+            c => unsafe {
+                ffi::Py_INCREF(c as *mut PyObject);
+                [(*(c as *mut ffi::PyTypeObject)).tp_new.map_or(0, |f| f as usize), (*(c as *mut ffi::PyTypeObject)).tp_init.map_or(0, |f| f as usize)]
+            },
+        },
+        dealloc: match at(c"__import__('abc').ABC")? {
+            0 => 0,
+            abc => unsafe { (*(abc as *mut ffi::PyTypeObject)).tp_dealloc.map_or(0, |f| f as usize) },
+        },
     })
+});
+
+fn builtins() -> &'static Builtins {
+    B.get_or_make()
 }
 
 // ---- For writes.rs: what the run's own writes mean for its reads -----------
@@ -2119,8 +2816,10 @@ pub unsafe fn subscript(container: *mut PyObject, key: *mut PyObject, ran: bool)
                 t.whole(container, Holder::List);
             }
         } else {
-            t.used(container, false);
-            t.used(key, false);
+            // (The item is handed out, and nothing of the others is read;
+            // the key is hashed and compared, or read as an index.)
+            t.handing(Use { moves: true, ..Use::default() }, &[container]);
+            t.handing(Use { compares: true, ..Use::default() }, &[key]);
             t.special(container, c"__getitem__");
         }
     });
@@ -2136,7 +2835,16 @@ pub unsafe fn contains(container: *mut PyObject, key: *mut PyObject, ran: bool) 
                 t.dict_item(container, key, true);
             }
         } else {
-            t.used(container, false);
+            // What the container holds is compared with the key, by C code
+            // that is handed both; an iterator is asked for its items.
+            // (An iterator's items are compared where no instruction
+            // shows them: only one that gives values. A generator's are a
+            // frame's, which is not asked here: refused.)
+            if iterator(container) && !t.gives_values.contains(&(container as usize)) {
+                t.refused = Some(format!("it looks for something in a {}, whose items are compared where no instruction shows them", type_name(container)));
+            }
+            t.handing(Use { compares: true, iterates: true, ..Use::default() }, &[container]);
+            t.handing(Use { compares: true, item: true, ..Use::default() }, &[key]);
             t.special(container, c"__contains__");
         }
     });
@@ -2145,7 +2853,8 @@ pub unsafe fn contains(container: *mut PyObject, key: *mut PyObject, ran: bool) 
 // obj was iterated.
 pub unsafe fn iterated(obj: *mut PyObject) {
     with(|t| {
-        t.used(obj, false);
+        // (Its items are moved, not read.)
+        t.handing(Use { moves: true, iterates: true, ..Use::default() }, &[obj]);
         t.special(obj, c"__iter__");
     });
 }
@@ -2173,7 +2882,78 @@ pub unsafe fn cell(cell: *mut PyObject, value: *mut PyObject) {
 // An instruction that ran C code was handed these: the containers among them
 // are read whole.
 pub unsafe fn used(objs: &[*mut PyObject]) {
-    with(|t| objs.iter().for_each(|o| t.used(*o, false)));
+    with(|t| t.handing(Use::default(), objs));
+}
+
+// An instruction that hashes and compares what its operands hold (a set
+// that is updated from an iterable).
+pub unsafe fn hashed(objs: &[*mut PyObject]) {
+    with(|t| {
+        if let Some(o) = objs.iter().find(|o| !o.is_null() && iterator(**o) && !t.gives_values.contains(&(**o as usize))) {
+            t.refused = Some(format!("it puts what a {} gives into a set, which hashes and compares it where no instruction shows it", type_name(*o)));
+        }
+        t.handing(Use { compares: true, iterates: true, ..Use::default() }, objs);
+    });
+}
+
+// `a == b` (or another comparison) ran: C code that compares what it is
+// handed, and what a container among them holds.
+pub unsafe fn compared(a: *mut PyObject, b: *mut PyObject) {
+    with(|t| {
+        t.handing(Use { compares: true, none: b == ffi::Py_None(), ..Use::default() }, &[a]);
+        t.handing(Use { compares: true, none: a == ffi::Py_None(), ..Use::default() }, &[b]);
+    });
+}
+
+// An instruction that asks only WHICH object, or of which class, its
+// operands are: `is`, the match of an exception against a handler's
+// classes, a raise and what a handler does with the exception it has. The
+// operands are recorded as any (see used: for an object of a class that can
+// change, which class it is of and what that class has under the special
+// names), but the state of an object is not read there, so none refuses
+// the trace.
+pub unsafe fn told_apart(objs: &[*mut PyObject]) {
+    with(|t| t.handing(Use { apart: true, ..Use::default() }, objs));
+}
+
+// The exception `exc` was matched against a handler's classes: it matches
+// by the order its class resolves its bases in (no __instancecheck__ and no
+// __class__ is asked). Which class the exception is of is recorded as for
+// any operand that is told apart; here the order too.
+pub unsafe fn matched(exc: *mut PyObject, classes: *mut PyObject) {
+    told_apart(&[exc, classes]);
+    if !exc.is_null() {
+        let of = if ffi::PyType_Check(exc) != 0 { exc as *mut ffi::PyTypeObject } else { ffi::Py_TYPE(exc) };
+        with(|t| {
+            t.resolved_as(of);
+        });
+    }
+}
+
+// `a + b`, `a * b` or `a | b` (`op`: 0, 5, 7 as BINARY_OP counts) ran. Two
+// lists or two tuples joined, a list or a tuple repeated and two dicts
+// merged only move what they hold (the dicts' keys keep their hashes, and
+// are compared where two are equal, as when the dicts were filled): the
+// containers are read whole and nothing of an item. Anything else is C
+// code that reads its operands.
+pub unsafe fn binary(op: u32, a: *mut PyObject, b: *mut PyObject) {
+    let (list, tuple, dict, int) = (|o| ffi::PyList_CheckExact(o) != 0, |o| ffi::PyTuple_CheckExact(o) != 0, |o| ffi::PyDict_CheckExact(o) != 0, |o| ffi::PyLong_CheckExact(o) != 0);
+    let moves = match op {
+        0 => (list(a) && list(b)) || (tuple(a) && tuple(b)),
+        5 => ((list(a) || tuple(a)) && int(b)) || (int(a) && (list(b) || tuple(b))),
+        7 => dict(a) && dict(b),
+        _ => false,
+    };
+    if moves { moved(&[a, b]) } else { used(&[a, b]) }
+}
+
+// An instruction that only MOVES what its operands hold: a loop over a
+// container, an unpacking, a list extended, the operands of a starred call
+// (which the callee is told one by one). The containers are read whole, as
+// any operand (see used), and nothing is read of an item they hold: an item
+// whose class keeps state in C does not refuse the trace.
+pub unsafe fn moved(objs: &[*mut PyObject]) {
+    with(|t| t.handing(Use { moves: true, iterates: true, ..Use::default() }, objs));
 }
 
 // `f(*o)` ran with a callee of C, which reads what it is handed. A lone
@@ -2203,7 +2983,13 @@ pub unsafe fn starred(o: *mut PyObject) {
         if let Some((h, kind)) = Trace::container(o) {
             t.whole(h, kind);
         }
-        t.handed(o);
+        // (The instruction takes its items, and reads nothing of them. An
+        // operand, not an item: `inside` is whatever the handing before
+        // this one left.)
+        t.how = Use { moves: true, iterates: true, ..Use::default() };
+        t.inside = false;
+        t.handed(o, true);
+        t.how = Use::default();
     });
 }
 
@@ -2223,6 +3009,12 @@ pub unsafe fn truth(obj: *mut PyObject) {
         } else {
             if tensor(obj) {
                 t.keyed(obj);
+            } else if stateful(obj) && !no_truth(ffi::Py_TYPE(obj)) && ffi::PyType_Check(obj) == 0 {
+                // (A class with neither a truth nor a length of its own:
+                // every object of it is true, whatever it holds. And a
+                // class object answers by its class's __bool__ and __len__,
+                // which are frames: `type` has neither.)
+                t.refused = Some(format!("it measures a {}, whose state no check covers", type_name(obj)));
             }
             t.special(obj, c"__bool__");
             t.special(obj, c"__len__");
@@ -2233,17 +3025,19 @@ pub unsafe fn truth(obj: *mut PyObject) {
 // `callee` (a builtin: a C function, a method of a builtin type, a builtin
 // type) was called with these positional arguments (then keyword values)
 // and returned `result` (null: it raised; the exception set is kept).
-pub unsafe fn call(callee: *mut PyObject, args: &[*mut PyObject], result: *mut PyObject, ran: bool) {
+// `since`: frames() before it ran.
+pub unsafe fn call(callee: *mut PyObject, args: &[*mut PyObject], result: *mut PyObject, since: u64) {
     let raised = if result.is_null() { ffi::PyErr_GetRaisedException() } else { std::ptr::null_mut() };
-    call_read(callee, args, result, ran);
+    call_read(callee, args, result, since);
     built(callee, args, result);
     if !raised.is_null() {
         ffi::PyErr_SetRaisedException(raised);
     }
 }
 
-unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut PyObject, ran: bool) {
+unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut PyObject, since: u64) {
     let b = builtins();
+    let ran = frames() != since;
     let f = tr_bound_function(callee) as usize;
     let me = tr_builtin_self(callee);
     let mut all = vec![];
@@ -2269,13 +3063,105 @@ unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut 
         }
     } else if (f == b.dict_get || f == b.dict_getitem || f == b.dict_contains) && all.len() >= 2 && ffi::PyDict_Check(all[0]) != 0 && key_ok(all[1]) {
         with(|t| t.dict_item(all[0], all[1], f == b.dict_contains));
-    } else if f == b.len && all.len() == 1 {
+    } else if (f == b.dict_get || f == b.dict_getitem || f == b.dict_contains) && all.len() >= 2 && ffi::PyDict_Check(all[0]) != 0 {
+        // A key of another class: the dict is read whole, its items are
+        // handed out unread, and the key is hashed and compared.
+        with(|t| {
+            t.handing(Use { moves: true, ..Use::default() }, &all[..1]);
+            t.handing(Use { compares: true, ..Use::default() }, &all[1..2]);
+            t.handing(Use { moves: true, ..Use::default() }, &all[2..]);
+        });
+    } else if (f == b.len || callee as usize == b.bool_) && all.len() == 1 {
+        // (`bool(x)` is the truth test of x.)
         truth(all[0]);
     } else {
         if let Some(q) = asked::question(f, &all).or_else(|| asked::question(callee as usize, &all)) {
             with(|t| t.asked(q));
         }
-        used(&all);
+        if reads_whole(f) {
+            refuse("it calls C code that reads an object whole (vars, dir, __reduce_ex__ and its kin), where no check follows it".into());
+        }
+        // A replacement field that goes on to an attribute or an item is a
+        // read str.format makes itself, of whatever the argument is.
+        // (A format string that cannot be read, a lone surrogate in it, is
+        // taken to have one.)
+        if (f == b.str_format || f == b.str_format_map) && all.first().is_some_and(|s| ffi::PyUnicode_Check(*s) != 0 && utf8(*s).is_none_or(|s| names_a_member(&s))) {
+            refuse("it formats with a field that reads an attribute or an item of its argument (\"{0.t}\"), which no check covers".into());
+        }
+        // What the callee does with its operands, if it is one of those
+        // that leave their state unread (`type` only with one operand:
+        // with three it makes a class).
+        let how = [f, callee as usize].iter().find_map(|c| b.callees.get(c)).copied();
+        let how = how.or((all.len() == 1 && (f == b.type_ || callee as usize == b.type_)).then_some(Use { apart: true, ..Use::default() })).unwrap_or_default();
+        // A partial made of a partial copies that one's function and
+        // arguments, which no entry covers.
+        if callee as usize == b.partial && all.iter().any(|o| ffi::PyObject_TypeCheck(*o, b.partial as *mut ffi::PyTypeObject) != 0) {
+            refuse("it makes a functools.partial of a functools.partial, whose function and arguments it copies where no check covers them".into());
+        }
+        if how.yields {
+            with(|t| t.yielded(&all, since, how.pairs));
+        }
+        // An iterator the callee made over its operands: whether it gives
+        // only values. By address: every iterator a call of C returns is
+        // judged here, so one that takes the address of a plain one that
+        // died is taken out again.
+        if !result.is_null() && iterator(result) {
+            let python = |f: *mut PyObject| ffi::PyFunction_Check(f) != 0 || (ffi::Py_TYPE(f) == &raw mut super::ffi::PyMethod_Type && ffi::PyFunction_Check(tr_bound_function(f)) != 0);
+            with(|t| {
+                // (What a map of a Python function gives is a frame's:
+                // see yielded.)
+                let moves = me.is_null() && how.moves && how.iterates;
+                let plain = if callee as usize == b.map { all.first().is_some_and(|f| python(*f)) } else { moves && all.iter().all(|o| t.sourced(*o)) };
+                let class = ffi::Py_TYPE(result);
+                let pairs = moves && (class == &raw mut ffi::PyEnum_Type || (class == &raw mut ffi::PyZip_Type && all.len() == 2 && t.sourced(all[0])));
+                if plain {
+                    t.gives_values.insert(result as usize);
+                } else {
+                    t.gives_values.remove(&(result as usize));
+                }
+                if pairs {
+                    t.gives_pairs.insert(result as usize);
+                } else {
+                    t.gives_pairs.remove(&(result as usize));
+                }
+            });
+        }
+        if me.is_null() {
+            with(|t| t.handing(how, &all));
+        } else {
+            // What the callee is bound to: a class is told as before (see
+            // the list), and so is the class a `__new__` is to make an
+            // object of; an iterator is advanced by its own methods.
+            let class = ffi::PyType_Check(me) != 0;
+            let tp = ffi::Py_TYPE(f as *mut PyObject);
+            let named = tp == &raw mut ffi::PyMethodDescr_Type || tp == &raw mut ffi::PyWrapperDescr_Type;
+            let steps = named && matches!(text(tr_descr_name(f as *mut PyObject)).as_str(), "__next__" | "__iter__" | "send" | "throw" | "close");
+            let makes = class && ffi::PyCFunction_Check(callee) != 0 && std::ffi::CStr::from_ptr((*(*(callee as *mut ffi::PyCFunctionObject)).m_ml).ml_name) == c"__new__";
+            let told = Use { apart: true, ..Use::default() };
+            with(|t| {
+                t.handing(Use { apart: how.apart || class, iterates: how.iterates || steps, ..how }, &all[..1]);
+                let rest = if makes && all.len() > 1 { 2 } else { 1 };
+                t.handing(told, &all[1..rest]);
+                t.handing(how, &all[rest..]);
+                // What the callee asks of the class it is bound to, or is
+                // to make an object of, by the class's slots (a
+                // dict.fromkeys of a subclass stores by its __setitem__,
+                // object.__new__ refuses an abstract class): recorded as
+                // for the class of an object. What it looks up on the
+                // class by a name of its own is in no check.
+                if class {
+                    t.class_told(me);
+                }
+                if rest == 2 && ffi::PyType_Check(all[1]) != 0 && tr_type_immutable(all[1] as *mut ffi::PyTypeObject) == 0 {
+                    t.class_told(all[1]);
+                    let name = ffi::PyUnicode_InternFromString(c"__abstractmethods__".as_ptr());
+                    if !name.is_null() {
+                        t.looked(all[1] as *mut ffi::PyTypeObject, name);
+                        ffi::Py_DECREF(name);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -2284,11 +3170,11 @@ unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut 
 // plain call, and is told them the same way. Only a tuple or a list is
 // spread in an order that is known here: of anything else (a set, a dict)
 // a callee that reads by which operand is which is refused.
-pub unsafe fn call_starred(callee: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject, result: *mut PyObject, ran: bool) {
+pub unsafe fn call_starred(callee: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject, result: *mut PyObject, since: u64) {
     if ffi::PyTuple_Check(args) == 0 && ffi::PyList_Check(args) == 0 && by_operands(tr_bound_function(callee) as usize) {
         refuse(format!("it stars a {} into a C function that reads by which operand is which", type_name(args)));
     }
-    call(callee, &super::built::spread(args, kwargs), result, ran);
+    call(callee, &super::built::spread(args, kwargs), result, since);
 }
 
 // Whether the builtin `f` (as tr_bound_function gives it) looks a name up on
@@ -2309,6 +3195,15 @@ unsafe fn by_name(f: usize) -> bool {
 // operands are put together in C), the trace is refused.
 unsafe fn by_operands(f: usize) -> bool {
     by_name(f) || asked::asks(f)
+}
+
+// Whether the builtin `f` may only be called where an instruction shows its
+// operands: one that reads by which operand is which (by_operands), and
+// str.format and str.format_map, whose first operand says what they read of
+// the others (names_a_member).
+unsafe fn unseen(f: usize) -> bool {
+    let b = builtins();
+    by_operands(f) || f == b.str_format || f == b.str_format_map
 }
 
 // `callee`, which is no Python function, was handed `args` (positional, then
@@ -2696,6 +3591,12 @@ impl Reads {
     // that failed): the region can never be entered again.
     pub fn dead(&self) -> bool {
         self.dead.get()
+    }
+
+    // The objects the entries lead to as they are now, by address (see led):
+    // for exec/identity.rs, which asks once, when the trace is over.
+    pub(super) unsafe fn led_now(&self) -> HashSet<usize> {
+        led(&*self.entries.get(), Start::Entries)
     }
 
     // Whether everything the trace read is as it was. No Python code runs
@@ -3455,8 +4356,20 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
 
 // Whether the builtin `callee` reads the containers it is handed (a call
 // that enters a Python frame for the callee itself hands them on unread).
+// And a class whose objects C code makes or sets up from the operands: one
+// whose __new__ or __init__ is a function of C other than object's
+// (itertools.chain, a deque, a subclass of list without an __init__ of its
+// own). A class whose two are object's or functions of Python hands its
+// operands to a frame, or to nothing.
 pub unsafe fn reads_args(callee: *mut PyObject) -> bool {
-    tr_calls_builtin(callee) != 0
+    tr_calls_builtin(callee) != 0 || (ffi::PyType_Check(callee) != 0 && made_in_c(callee as *mut ffi::PyTypeObject))
+}
+
+unsafe fn made_in_c(tp: *mut ffi::PyTypeObject) -> bool {
+    let object = &raw mut ffi::PyBaseObject_Type;
+    let [new, init] = builtins().frames;
+    let is = |f: Option<usize>, own: Option<usize>, frame: usize| f == own || (frame != 0 && f == Some(frame));
+    !(is((*tp).tp_new.map(|f| f as usize), (*object).tp_new.map(|f| f as usize), new) && is((*tp).tp_init.map(|f| f as usize), (*object).tp_init.map(|f| f as usize), init))
 }
 
 // ---- Whose the reads of this thread are -------------------------------------

@@ -718,7 +718,7 @@ pub struct SpanState {
     // earlier run took): after MAX_GAVE_UP it isn't traced again.
     pub gave_up: std::sync::atomic::AtomicU32,
     // The types of its args over its runs while observing.
-    pub types: std::sync::Mutex<Vec<crate::exec::types::Slot>>,
+    pub types: crate::exec::locks::Mutex<Vec<crate::exec::types::Slot>>,
 }
 
 impl std::fmt::Debug for SpanState {

@@ -82,8 +82,6 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::ffi;
@@ -101,6 +99,7 @@ use super::wrote::How;
 use super::{Prepared, types};
 use crate::cfg::ir::{Instr, Op, RegionOut, ValueId};
 use crate::cfg::opcodes;
+use super::locks::{Mutex, Table};
 
 // ---- Which writes a region takes --------------------------------------
 
@@ -127,28 +126,29 @@ pub fn _set_cfg_effects(on: bool) {
 #[pyfunction]
 #[pyo3(signature = (code, origin, take=None))]
 pub fn _cfg_write_site(code: usize, origin: u32, take: Option<bool>) {
-    let mut s = SITES.lock().unwrap();
-    s.retain(|(site, _)| *site != (code, origin));
-    if let Some(take) = take {
-        s.push(((code, origin), take));
-    }
-    SITES_ANY.store(!s.is_empty(), Ordering::Relaxed);
+    SITES.locked(|s| {
+        s.retain(|(site, _)| *site != (code, origin));
+        if let Some(take) = take {
+            s.push(((code, origin), take));
+        }
+        SITES_ANY.store(!s.is_empty(), Ordering::Relaxed);
+    });
 }
 
 // Whether a region takes the write at code unit `origin` of `code`, if it is
 // one that can be recorded.
 pub(super) fn wanted(code: usize, origin: u32) -> bool {
     if SITES_ANY.load(Ordering::Relaxed)
-        && let Some((_, take)) = SITES.lock().unwrap().iter().find(|(site, _)| *site == (code, origin))
+        && let Some(take) = SITES.locked(|s| s.iter().find(|(site, _)| *site == (code, origin)).map(|(_, take)| *take))
     {
-        return *take;
+        return take;
     }
     ALL.load(Ordering::Relaxed)
 }
 
 // Whether the pass list takes some write into a region.
 fn taking() -> bool {
-    ALL.load(Ordering::Relaxed) || (SITES_ANY.load(Ordering::Relaxed) && SITES.lock().unwrap().iter().any(|(_, take)| *take))
+    ALL.load(Ordering::Relaxed) || (SITES_ANY.load(Ordering::Relaxed) && SITES.locked(|s| s.iter().any(|(_, take)| *take)))
 }
 
 // The traced run is about to change `container`. Where no write is taken, a
@@ -180,7 +180,7 @@ pub(super) fn type_question(f: *mut PyObject) -> bool {
 // Whether a cfg pass left the write at code unit `origin` of `code` as a
 // boundary: the instruction there sits in no region.
 pub(super) fn left(code: usize, origin: u32) -> bool {
-    SITES_ANY.load(Ordering::Relaxed) && SITES.lock().unwrap().iter().any(|(site, take)| *site == (code, origin) && !*take)
+    SITES_ANY.load(Ordering::Relaxed) && SITES.locked(|s| s.iter().any(|(site, take)| *site == (code, origin) && !*take))
 }
 
 // The stores and deletions that are recorded, by instruction.
@@ -288,29 +288,34 @@ struct Writers {
     asked: [Py<PyAny>; 4],
 }
 
-fn writers() -> &'static Writers {
-    static W: OnceLock<Writers> = OnceLock::new();
-    W.get_or_init(|| {
-        let py = unsafe { Python::assume_attached() };
-        let at = |code: &std::ffi::CStr| py.eval(code, None, None).expect("a builtin").unbind();
-        Writers {
-            setattr: at(c"object.__setattr__"),
-            delattr: at(c"object.__delattr__"),
-            dict_setitem: at(c"dict.__dict__['__setitem__']"),
-            dict_delitem: at(c"dict.__dict__['__delitem__']"),
-            list_setitem: at(c"list.__dict__['__setitem__']"),
-            list_delitem: at(c"list.__dict__['__delitem__']"),
-            list_append: at(c"list.__dict__['append']"),
-            list_pop: at(c"list.__dict__['pop']"),
-            list_insert: at(c"list.__dict__['insert']"),
-            set_add: at(c"set.__dict__['add']"),
-            set_discard: at(c"set.__dict__['discard']"),
-            cell: at(c"__import__('types').CellType"),
-            defaultdict: at(c"__import__('collections').defaultdict"),
-            default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']"),
-            asked: [at(c"'__setattr__'"), at(c"'__delattr__'"), at(c"'__setitem__'"), at(c"'__delitem__'")],
-        }
+// Makes the table: where a function goes onto the executor.
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    W.ready(py)
+}
+
+static W: Table<Writers> = Table::new(|py| {
+    let at = |code: &std::ffi::CStr| super::reads::among_builtins(py, code).map(|o| o.unbind());
+    Ok(Writers {
+        setattr: at(c"object.__setattr__")?,
+        delattr: at(c"object.__delattr__")?,
+        dict_setitem: at(c"dict.__dict__['__setitem__']")?,
+        dict_delitem: at(c"dict.__dict__['__delitem__']")?,
+        list_setitem: at(c"list.__dict__['__setitem__']")?,
+        list_delitem: at(c"list.__dict__['__delitem__']")?,
+        list_append: at(c"list.__dict__['append']")?,
+        list_pop: at(c"list.__dict__['pop']")?,
+        list_insert: at(c"list.__dict__['insert']")?,
+        set_add: at(c"set.__dict__['add']")?,
+        set_discard: at(c"set.__dict__['discard']")?,
+        cell: at(c"__import__('types').CellType")?,
+        defaultdict: at(c"__import__('collections').defaultdict")?,
+        default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']")?,
+        asked: [at(c"'__setattr__'")?, at(c"'__delattr__'")?, at(c"'__setitem__'")?, at(c"'__delitem__'")?],
     })
+});
+
+fn writers() -> &'static Writers {
+    W.get_or_make()
 }
 
 // What a call of C code writes, for the calls this module records.

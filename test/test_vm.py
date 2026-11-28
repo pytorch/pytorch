@@ -10990,8 +10990,9 @@ class TestVmGraphResults(TestCase):
         VM_KLASS_TO[0] = VmKlassPlain
         self.assertTrue(lied != calls(vm_klass_case_shape, False))
 
-    # With an attribute put on the tensor class, the results differ from eager's.
-    @unittest.expectedFailure
+    # From the first attribute put on the tensor class every call is eager's:
+    # nothing stands for a read of a class that is not as the engine first
+    # saw it (no region is traced or entered from then on).
     @isolated
     def test_what_is_put_on_the_tensor_class_is_called_wherever_a_pass_stands_for_a_read(
         self, device

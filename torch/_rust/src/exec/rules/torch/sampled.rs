@@ -17,7 +17,7 @@ pub(super) struct Domain {
     report: Option<String>,
 }
 
-pub(super) static DOMAIN: OnceLock<Domain> = OnceLock::new();
+pub(super) static DOMAIN: crate::exec::locks::Once<Domain> = crate::exec::locks::Once::plain();
 
 pub(super) fn domain_switches() -> &'static Domain {
     DOMAIN.get_or_init(|| Domain { enforced: std::env::var("TORCH_RUST_RULES_DOMAIN").is_ok_and(|v| v == "1"), report: std::env::var("TORCH_RUST_RULES_UNSAMPLED").ok().filter(|f| !f.is_empty()) })

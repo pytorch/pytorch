@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyModule, PyTuple};
 
 use crate::cfg::ir::*;
@@ -53,9 +52,9 @@ impl Joint {
 
 // trace.py as torch._rust._trace.
 pub fn trace_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
-    static MODULE: PyOnceLock<Py<PyModule>> = PyOnceLock::new();
+    static MODULE: super::locks::Once<Py<PyModule>> = super::locks::Once::lazy();
     MODULE
-        .get_or_try_init(py, || {
+        .get_or_try_init(|| {
             let code = CString::new(include_str!("trace.py")).expect("no NUL in trace.py");
             Ok(PyModule::from_code(py, &code, c"torch/_rust/src/exec/trace.py", c"torch._rust._trace")?.unbind())
         })

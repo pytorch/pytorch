@@ -19,9 +19,9 @@ use super::{Compiled, Prepared};
 // torch._rust_inductor._opaque_call (see Act::opaque_call), once looked up.
 fn opaque_helper(py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Bound<'_, pyo3::PyAny>> {
     use pyo3::types::PyAnyMethods;
-    static HELPER: pyo3::sync::PyOnceLock<pyo3::Py<pyo3::PyAny>> = pyo3::sync::PyOnceLock::new();
+    static HELPER: super::locks::Once<pyo3::Py<pyo3::PyAny>> = super::locks::Once::lazy();
     HELPER
-        .get_or_try_init(py, || Ok::<_, pyo3::PyErr>(py.import("torch._rust_inductor")?.getattr("_opaque_call")?.unbind()))
+        .get_or_try_init(|| Ok::<_, pyo3::PyErr>(py.import("torch._rust_inductor")?.getattr("_opaque_call")?.unbind()))
         .map(|h| h.bind(py).clone())
 }
 
@@ -1575,7 +1575,7 @@ impl Act<'_> {
         if !super::region::enabled() {
             if super::region::observing() && !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) {
                 let args = self.span_args(sp)?;
-                super::region::observe(&mut sp.state.types.lock().unwrap(), &args);
+                self.span_observe(sp, &args);
                 args.into_iter().for_each(|a| ffi::Py_XDECREF(a));
             }
             return None;
@@ -1588,7 +1588,7 @@ impl Act<'_> {
         let traced = match called {
             None if !sp.state.off.load(std::sync::atomic::Ordering::Relaxed) && sp.state.regions.room(&args) => {
                 if super::region::observing() {
-                    super::region::observe(&mut sp.state.types.lock().unwrap(), &args);
+                    self.span_observe(sp, &args);
                 }
                 if super::region::due(&sp.state.runs, &sp.state.off) {
                     self.span_trace(sp, &args)
@@ -1608,6 +1608,19 @@ impl Act<'_> {
             }),
             None => traced,
         }
+    }
+
+    // Joins the kinds of `args` into what span sp's inputs were seen as.
+    // No arg is looked at under the lock: the table is taken out, joined
+    // into behind the lock and put back. (The kind of an object is read
+    // from its class and, for a tensor, asked of torch: not code to hold a
+    // lock over. Were another thread to run in between, it would find an
+    // empty table, which reads as "nothing seen yet", and one of the two
+    // joins would be kept.)
+    unsafe fn span_observe(&self, sp: &Span, args: &[*mut PyObject]) {
+        let mut types = sp.state.types.locked(std::mem::take);
+        super::region::observe(&mut types, args);
+        sp.state.types.locked(|there| *there = types);
     }
 
     // Span sp's args (owned), or None (no exception set) if an attribute
@@ -1711,7 +1724,7 @@ impl Act<'_> {
             }
             Err(())
         };
-        let types = sp.state.types.lock().unwrap().clone();
+        let types = sp.state.types.locked(|types| types.clone());
         let passed: Vec<u32> = sp.passed.iter().map(|k| sp.inputs.len() as u32 + k).collect();
         // A span is traced MAX_GAVE_UP times at most, whatever gave it up.
         super::covered::place(sp.state.gave_up.load(std::sync::atomic::Ordering::Relaxed));
@@ -2345,9 +2358,10 @@ impl Act<'_> {
     // Reports what the generic instruction `ins` (just run; `ran`: it entered
     // a Python frame; `result`: its one result, or NULL) read to the trace's
     // reads (see reads.rs).
-    unsafe fn note_read(&self, opcode: u8, oparg: u32, ins: &Instr, ran: bool, result: *mut PyObject) {
+    unsafe fn note_read(&self, opcode: u8, oparg: u32, ins: &Instr, since: u64, result: *mut PyObject) {
         use crate::cfg::opcodes::*;
         let a = |k: usize| self.val(ins.args[k]);
+        let ran = reads::frames() != since;
         match opcode {
             BINARY_SUBSCR => reads::subscript(a(0), a(1), ran),
             CONTAINS_OP => reads::contains(a(1), a(0), ran),
@@ -2361,17 +2375,51 @@ impl Act<'_> {
             // They build or change a container: no read of it.
             BUILD_LIST | BUILD_MAP | BUILD_SET | BUILD_STRING | BUILD_SLICE | BUILD_CONST_KEY_MAP | LIST_APPEND | SET_ADD | MAP_ADD
             | STORE_SUBSCR | DELETE_SUBSCR | STORE_SLICE | STORE_GLOBAL | DELETE_GLOBAL | DELETE_ATTR => {}
-            // They read their last operand into the container before it.
-            LIST_EXTEND | SET_UPDATE | DICT_UPDATE | DICT_MERGE => reads::used(&[a(ins.args.len() - 1)]),
+            // They ask which object, or of which class, an operand is, and
+            // read nothing it holds.
+            IS_OP | CHECK_EG_MATCH | PUSH_EXC_INFO | POP_EXCEPT | RERAISE | RAISE_VARARGS | CLEANUP_THROW => {
+                let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
+                reads::told_apart(&all);
+            }
+            // The match of an exception against a handler's classes goes
+            // by the bases of the exception's class.
+            CHECK_EXC_MATCH => reads::matched(a(0), a(1)),
+            // `not x` is the truth test of x.
+            UNARY_NOT => reads::truth(a(0)),
+            // An import hands on the module it found: what it reads of it
+            // is the import rows' to say (rules/imports.rs).
+            IMPORT_NAME | IMPORT_FROM => {
+                let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
+                reads::told_apart(&all);
+            }
+            // They move what an operand holds and read nothing of it.
+            LIST_EXTEND => reads::moved(&[a(ins.args.len() - 1)]),
+            UNPACK_SEQUENCE | UNPACK_EX => {
+                let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
+                reads::moved(&all);
+            }
+            // They put what their last operand holds into the container
+            // before it: its items are moved (a set hashes them).
+            DICT_UPDATE | DICT_MERGE => reads::moved(&[a(ins.args.len() - 1)]),
+            SET_UPDATE => reads::hashed(&[a(ins.args.len() - 1)]),
+            // The list of a starred call's operands made into a tuple, and
+            // a slice of a container: the items are moved.
+            CALL_INTRINSIC_1 if oparg == 6 => reads::moved(&[a(0)]),
+            BINARY_SLICE => {
+                reads::moved(&[a(0)]);
+                reads::used(&[a(1), a(2)]);
+            }
             CALL_FUNCTION_EX => {
                 let kwargs = if ins.args.len() > 2 { a(2) } else { std::ptr::null_mut() };
                 if reads::reads_args(a(0)) {
-                    let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
-                    reads::used(&all);
+                    // (The callee is not handed to itself; what it is bound
+                    // to is told with its operands: call_starred.)
+                    let all: Vec<*mut PyObject> = ins.args.iter().skip(1).map(|x| self.val(*x)).collect();
+                    reads::moved(&all);
                     reads::spread(a(1));
                     // What the callee reads by its operands, as a plain
                     // call of it is told (and what it built).
-                    reads::call_starred(a(0), a(1), kwargs, result, ran);
+                    reads::call_starred(a(0), a(1), kwargs, result, since);
                 } else {
                     reads::called(a(0));
                     reads::starred(a(1));
@@ -2531,7 +2579,7 @@ impl Act<'_> {
                     let given = &all[if all[0].is_null() { 2 } else { 1 }..];
                     // A call that raised read what it was handed too (a
                     // lookup that found nothing).
-                    reads::call(callee, given, r, reads::frames() != before);
+                    reads::call(callee, given, r, before);
                     // C code that was handed a stand-in for a scalar input
                     // (see scalars.rs).
                     let r = if scalars::handed(callee, given) { scalars::called(callee, given, kw, r) } else { r };
@@ -2560,7 +2608,7 @@ impl Act<'_> {
             Op::Binary(k) => {
                 let r = check(tr_binary_op(*k as c_int, a(0), a(1)))?;
                 if self.reading {
-                    reads::used(&[a(0), a(1)]);
+                    reads::binary(*k, a(0), a(1));
                 }
                 r
             }
@@ -2609,7 +2657,7 @@ impl Act<'_> {
             Op::Compare(k) => {
                 let r = check(ffi::PyObject_RichCompare(a(0), a(1), *k as c_int))?;
                 if self.reading {
-                    reads::used(&[a(0), a(1)]);
+                    reads::compared(a(0), a(1));
                 }
                 r
             }
@@ -2743,7 +2791,7 @@ impl Act<'_> {
                     // An instruction that raised read its operands too (a
                     // key that isn't there): the exception is kept.
                     let raised = if rc != 0 { pyo3::ffi::PyErr_GetRaisedException() } else { std::ptr::null_mut() };
-                    self.note_read(*opcode, *arg, ins, reads::frames() != before, if rc == 0 && n == 1 { out[0] } else { std::ptr::null_mut() });
+                    self.note_read(*opcode, *arg, ins, before, if rc == 0 && n == 1 { out[0] } else { std::ptr::null_mut() });
                     if !raised.is_null() {
                         pyo3::ffi::PyErr_SetRaisedException(raised);
                     }

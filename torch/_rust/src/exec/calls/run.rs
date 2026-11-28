@@ -36,6 +36,7 @@
 
 use std::cell::RefCell;
 use std::os::raw::c_int;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyRecursionError, PyRuntimeError, PySystemError, PyValueError};
 use pyo3::ffi::{self, PyObject};
@@ -91,7 +92,9 @@ pub struct Stop {
     pub what: What,
     pub restartable: bool,
     // (slot, its result) of every local that held one, in slot order.
-    pub live: Vec<(u32, Py<PyAny>)>,
+    // (Shared: who shows them takes a second holder under the list's lock,
+    // where no reference count of an object is touched.)
+    pub live: Arc<Vec<(u32, Py<PyAny>)>>,
 }
 
 struct Run<'a> {
@@ -406,7 +409,7 @@ impl List {
         });
         if let Some(error) = refused {
             error.restore(py);
-            return Err(Stop { entry: 0, what: What::Refused, restartable: true, live: Vec::new() });
+            return Err(Stop { entry: 0, what: What::Refused, restartable: true, live: Arc::default() });
         }
         let _entered = Entered;
         unsafe {
@@ -453,7 +456,7 @@ impl List {
             run.unwind();
             let slots = std::mem::take(&mut run.slots);
             let live = slots.into_iter().enumerate().filter(|(_, s)| !s.is_null()).map(|(j, s)| (j as u32, Py::from_owned_ptr(py, s))).collect();
-            Err(Stop { entry, what, restartable, live })
+            Err(Stop { entry, what, restartable, live: Arc::new(live) })
         }
     }
 }
@@ -467,7 +470,7 @@ impl List {
 pub fn _calls_run<'py>(list: &Bound<'py, List>, inputs: &Bound<'py, PyAny>, pins: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let (py, l) = (list.py(), list.get());
     // Out of the lock first: releasing a slot can run code that reads `stopped`.
-    let before = l.stopped.lock().unwrap().take();
+    let before = l.stopped.locked(|s| s.take());
     drop(before);
     unsafe {
         let given = |o: &Bound<'py, PyAny>, n: u32, what: &str| {
@@ -484,7 +487,7 @@ pub fn _calls_run<'py>(list: &Bound<'py, List>, inputs: &Bound<'py, PyAny>, pins
                 let raised = stop.what == What::Raised || stop.what == What::Refused;
                 // Another thread's stop may be there: out under the lock,
                 // dropped outside it (its locals' finalizers read `stopped`).
-                let before = l.stopped.lock().unwrap().replace(stop);
+                let before = l.stopped.locked(|s| s.replace(stop));
                 drop(before);
                 match PyErr::take(py) {
                     Some(error) => Err(error),

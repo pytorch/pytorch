@@ -620,8 +620,13 @@ bool key_of(const Tensor& t, TensorFacts& out) {
   out.dtype = static_cast<int8_t>(t.scalar_type());
   out.device_type = static_cast<int8_t>(d.type());
   out.device_index = d.index();
+  // What Tensor.is_pinned() answers, asked without the dispatcher (no mode
+  // of the thread is called): only memory of the CPU is pinned, and none
+  // is for an accelerator that is not initialized.
+  const bool pinned = d.type() == c10::DeviceType::CPU &&
+      at::globalContext().isPinnedPtr(t.storage().data());
   out.bits = (t.requires_grad() ? 1 : 0) | (t.is_conj() ? 2 : 0) |
-      (t.is_neg() ? 4 : 0) | (t.is_inference() ? 8 : 0);
+      (t.is_neg() ? 4 : 0) | (t.is_inference() ? 8 : 0) | (pinned ? 16 : 0);
   return true;
 }
 

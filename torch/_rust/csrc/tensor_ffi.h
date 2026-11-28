@@ -137,8 +137,10 @@ struct TensorFacts;
 // The one definition of what a region compares of a tensor it is entered
 // with (see src/exec/tensor_key.rs, which adds the Python class): fills in
 // the dtype and the device (c10's enums) and, in `bits`, requires_grad (1),
-// the conjugate bit (2), the negative bit (4) and whether it is an inference
-// tensor (8); the sizes and strides are the tensor's own. False for a tensor
+// the conjugate bit (2), the negative bit (4), whether it is an inference
+// tensor (8) and whether its memory is pinned (16: what `is_pinned()`
+// answers, which `pin_memory()` goes by: it returns a pinned tensor itself);
+// the sizes and strides are the tensor's own. False for a tensor
 // that has no key and so enters no region: one that is not a plain dense
 // strided tensor with concrete sizes.
 bool tensor_key(const Tensor& t, TensorFacts& out) noexcept;

@@ -38,12 +38,12 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
 
 use pyo3::ffi::PyObject;
 
 use super::types::{self, Ty};
 use super::{opcodes, scalars, Op, Prepared, ValueId};
+use super::locks::Mutex;
 
 // The kinds of every operand of one instruction, as one verdict found them
 // (None: never computed).
@@ -102,11 +102,12 @@ pub struct Shown(Mutex<HashMap<u32, Vec<Seen>>>);
 
 impl Shown {
     pub fn add(&self, unit: u32, seen: Seen) {
-        let mut all = self.0.lock().unwrap();
-        let known = all.entry(unit).or_default();
-        if known.len() < MAX_SEEN && !known.contains(&seen) {
-            known.push(seen);
-        }
+        self.0.locked(|all| {
+            let known = all.entry(unit).or_default();
+            if known.len() < MAX_SEEN && !known.contains(&seen) {
+                known.push(seen);
+            }
+        });
     }
 
     // The class of the first operand among `objs` (borrowed, NULL allowed)
@@ -115,18 +116,20 @@ impl Shown {
     pub unsafe fn unseen(&self, unit: u32, op: &Op, objs: &[*mut PyObject], taker: bool) -> Option<String> {
         let at = taken(op, objs.len(), taker, objs.first().is_some_and(|o| o.is_null()));
         let inplace = matches!(op, Op::Binary(_));
-        let all = self.0.lock().unwrap();
-        let known = all.get(&unit).map_or(&[][..], |k| &k[..]);
-        for i in at {
-            let obj = objs[i];
-            if obj.is_null() || scalars::stand_in(obj) || !types::by_class(obj, inplace) {
-                continue;
-            }
-            let saw = |s: &Seen| s.len() == objs.len() && s[i].as_ref().is_some_and(|t| t.saw(obj));
-            if !known.iter().any(saw) {
-                return Some(types::class_name(obj));
-            }
+        // No operand is looked at under the lock: which of them go by their
+        // class is found first (the stand-in's class is found by an import
+        // on a thread's first float that is no exact float, which is Python
+        // code: scalars.rs), then what the verdicts saw is copied out under
+        // the lock, plain data, and compared behind it. (A verdict another
+        // thread adds after the copy is not in it: the operand is then
+        // named, and the trace refused, as if this thread had asked a
+        // moment earlier.)
+        let by_class: Vec<usize> = at.filter(|i| !objs[*i].is_null() && !scalars::stand_in(objs[*i]) && types::by_class(objs[*i], inplace)).collect();
+        if by_class.is_empty() {
+            return None;
         }
-        None
+        let known: Vec<Seen> = self.0.locked(|all| all.get(&unit).cloned().unwrap_or_default());
+        let saw = |i: usize| known.iter().any(|s| s.len() == objs.len() && s[i].as_ref().is_some_and(|t| t.saw(objs[i])));
+        by_class.into_iter().find(|i| !saw(*i)).map(|i| types::class_name(objs[i]))
     }
 }

@@ -71,7 +71,6 @@
 //! nothing in PyTorch knows of it.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -138,18 +137,9 @@ struct Relation {
 // One step per tensor and two sorts, by storage and by address. `fixed`:
 // with where in its storage each tensor of a run starts.
 fn relation(places: &[Place], fixed: bool) -> Relation {
-    let mut out = Relation::default();
-    let mut first: HashMap<usize, u32> = HashMap::with_capacity(places.len());
-    let mut objects: Vec<u32> = Vec::with_capacity(places.len());
-    for (i, p) in places.iter().enumerate() {
-        let i = i as u32;
-        let k = *first.entry(p.obj).or_insert(i);
-        if k != i {
-            out.same.push((i, k));
-        } else {
-            objects.push(i);
-        }
-    }
+    // Which of them are one object: the one answer (exec/identity.rs).
+    let (same, objects) = super::identity::same(places.len(), |i| places[i].obj);
+    let mut out = Relation { same, ..Relation::default() };
     let at = |i: u32| &places[i as usize];
     // The first tensor of the run each tensor is in (itself: in none).
     let mut run_of: Vec<u32> = (0..places.len() as u32).collect();

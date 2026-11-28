@@ -165,7 +165,7 @@ pub fn _rules_kinds() -> Vec<(String, String)> {
 pub fn _rules_groups(obj: &Bound<'_, PyAny>) -> Vec<String> {
     // (Some groups compare with classes that are found where a function
     // goes onto the executor; a test may ask before any did.)
-    super::ready();
+    super::init();
     let tp = unsafe { ffi::Py_TYPE(obj.as_ptr()) };
     groups::GROUPS.iter().filter(|g| unsafe { g.holds(tp) }).map(|g| format!("{g:?}")).collect()
 }
@@ -224,7 +224,7 @@ pub fn _rules_hear(
     if make {
         // (The tables a callee is told by are made where a function goes
         // onto the executor; a test may ask before any did.)
-        super::ready();
+        super::init();
     }
     let operands: Vec<*mut ffi::PyObject> = operands.iter().map(|o| o.as_ptr()).collect();
     let names: Vec<*mut ffi::PyObject> = names.iter().map(|o| o.as_ptr()).collect();
@@ -253,6 +253,6 @@ pub fn _rules_hear(
 /// has a line for it (a kind of ``exec/rules/callees.rs``).
 #[pyfunction]
 pub fn _rules_callee_kind(callee: &Bound<'_, PyAny>) -> String {
-    super::ready();
+    super::init();
     unsafe { callees::kind_name(callee.as_ptr()) }.to_string()
 }

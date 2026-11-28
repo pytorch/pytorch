@@ -31,9 +31,9 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use super::ffi::Frame;
+use super::locks::Mutex;
 
 // By address, only touched with the GIL held. A frame's address is its
 // generator object's, which is not reused while the generator lives.
@@ -43,9 +43,11 @@ static MARKS: AtomicUsize = AtomicUsize::new(0);
 
 // The executor has suspended `frame`.
 pub fn suspended(frame: *mut Frame) {
-    let mut own = OWN.lock().unwrap();
-    own.get_or_insert_with(HashSet::new).insert(frame as usize);
-    MARKS.store(own.as_ref().map_or(0, |s| s.len()), Ordering::Relaxed);
+    let at = frame as usize;
+    OWN.locked(|own| {
+        own.get_or_insert_with(HashSet::new).insert(at);
+        MARKS.store(own.as_ref().map_or(0, |s| s.len()), Ordering::Relaxed);
+    });
 }
 
 // Whether the executor suspended `frame` and nothing has resumed it since;
@@ -54,10 +56,12 @@ pub fn take(frame: *mut Frame) -> bool {
     if MARKS.load(Ordering::Relaxed) == 0 {
         return false;
     }
-    let mut own = OWN.lock().unwrap();
-    let was = own.as_mut().is_some_and(|s| s.remove(&(frame as usize)));
-    MARKS.store(own.as_ref().map_or(0, |s| s.len()), Ordering::Relaxed);
-    was
+    let at = frame as usize;
+    OWN.locked(|own| {
+        let was = own.as_mut().is_some_and(|s| s.remove(&at));
+        MARKS.store(own.as_ref().map_or(0, |s| s.len()), Ordering::Relaxed);
+        was
+    })
 }
 
 // Whether the executor has suspended frames to resume.
@@ -68,8 +72,10 @@ pub fn any() -> bool {
 // The hook is being uninstalled: resumes are not seen from now on.
 pub fn forget_all() {
     if MARKS.load(Ordering::Relaxed) != 0 {
-        *OWN.lock().unwrap() = None;
-        MARKS.store(0, Ordering::Relaxed);
+        OWN.locked(|own| {
+            *own = None;
+            MARKS.store(0, Ordering::Relaxed);
+        });
     }
 }
 

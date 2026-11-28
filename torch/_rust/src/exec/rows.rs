@@ -25,10 +25,10 @@
 //     it, so rows are kept by the Compiled's address.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 use super::{Compiled, Prepared};
 use crate::cfg::ir::{BlockId, ENTRY, ValueId};
+use super::locks::Mutex;
 
 const MAX_ROWS: usize = 4096;
 
@@ -44,26 +44,33 @@ pub(super) fn planned(c: &Compiled, prep: &Prepared, blocks: &[BlockId], movable
     let (cfg, types) = (&prep.cfg, unsafe { &*prep.types.get() });
     let ran = |v: &ValueId| types.get(v.idx()).is_some_and(|t| t.ty.is_some());
     let (compiled, name) = (c as *const Compiled as usize, format!("{}@{}", c.qualname, c.depth));
-    let mut rows = ROWS.lock().unwrap();
-    if whole {
-        rows.retain(|(at, ..)| *at != compiled);
-    }
+    // The plan's rows first, from what the caller holds; then into the
+    // table, under its lock.
+    let mut found: Vec<(i32, &String)> = vec![];
     for b in blocks.iter().filter(|b| b.idx() < cfg.blocks.len()) {
         let body = cfg[*b].versions.first().map_or(&[][..], |ver| &ver.body[..]);
         let entered = *b == ENTRY || cfg[*b].params.iter().any(ran) || body.iter().any(ran);
         for v in body.iter().filter(|v| !movable.contains(v) && (entered || super::is_call(&cfg[**v].op))) {
             let Some(why) = refused.get(&(prep as *const Prepared as usize, v.0)) else { continue };
-            let line = c.line(cfg[*v].origin);
+            found.push((c.line(cfg[*v].origin), why));
+        }
+    }
+    ROWS.locked(|rows| {
+        if whole {
+            rows.retain(|(at, ..)| *at != compiled);
+        }
+        for (line, why) in found {
             if rows.len() < MAX_ROWS && !rows.iter().any(|(at, _, l, w)| *at == compiled && *l == line && w == why) {
                 rows.push((compiled, name.clone(), line, why.clone()));
             }
         }
-    }
+    });
 }
 
 // The rows of the Compileds at `live`.
 pub(super) fn all(live: &HashSet<usize>) -> Vec<(String, i32, String)> {
-    let mut rows = ROWS.lock().unwrap();
-    rows.retain(|(c, ..)| live.contains(c));
-    rows.iter().map(|(_, name, line, why)| (name.clone(), *line, why.clone())).collect()
+    ROWS.locked(|rows| {
+        rows.retain(|(c, ..)| live.contains(c));
+        rows.iter().map(|(_, name, line, why)| (name.clone(), *line, why.clone())).collect()
+    })
 }

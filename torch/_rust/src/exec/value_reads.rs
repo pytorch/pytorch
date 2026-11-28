@@ -44,7 +44,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use pyo3::prelude::*;
 
@@ -52,6 +51,7 @@ use super::effects::Effect;
 use super::types::{Kind, Ty};
 use super::{Compiled, Prepared};
 use crate::cfg::ir::{Site, ValueId};
+use super::locks::{Mutex, Table};
 
 const READS: &str = "reads a tensor's value";
 const NEEDED: &str = "reads a tensor's value, which the traced run needed in Python";
@@ -78,23 +78,30 @@ fn hands_value(op: &str) -> bool {
 
 // Tensor.item, and the methods that hand out a tensor's values with no
 // torch op, by address.
-fn readers(py: Python<'_>) -> &'static (usize, Vec<usize>) {
-    static READERS: OnceLock<(usize, Vec<usize>)> = OnceLock::new();
-    READERS.get_or_init(|| {
-        let of = |name: &str| py.import("torch").and_then(|m| m.getattr("Tensor")?.getattr(name)).map_or(0, |f| f.as_ptr() as usize);
-        (of("item"), ["tolist", "numpy", "__array__"].into_iter().map(of).collect())
-    })
+static READERS: Table<(usize, Vec<usize>)> = Table::new(|py| {
+    let tensor = py.import("torch")?.getattr("Tensor")?;
+    let of = |name: &str| tensor.getattr(name).map(|f| f.as_ptr() as usize);
+    Ok((of("item")?, ["tolist", "numpy", "__array__"].into_iter().map(of).collect::<PyResult<_>>()?))
+});
+
+fn readers() -> &'static (usize, Vec<usize>) {
+    READERS.get_or_make()
+}
+
+// Makes the table: where a function goes onto the executor.
+pub fn ready(py: Python<'_>) -> PyResult<()> {
+    READERS.ready(py)
 }
 
 // Why instr v of `prep`'s Cfg, an instruction of `code`, is where a region
 // ends for a read of a tensor's value, if it is.
 pub(super) fn seen(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId) -> Option<String> {
     let ins = &prep.cfg[v];
-    if ANY.load(Ordering::Relaxed) && MARKED.lock().unwrap().contains(&(code, ins.origin)) {
+    if ANY.load(Ordering::Relaxed) && MARKED.locked(|marked| marked.contains(&(code, ins.origin))) {
         return Some(NEEDED.into());
     }
     let callee = if super::is_call(&ins.op) { unsafe { &*prep.callees.get() }.get(&v).and_then(|c| c.get(py)).map_or(0, |f| f.as_ptr() as usize) } else { 0 };
-    let (item, out) = readers(py);
+    let (item, out) = readers();
     if callee != 0 && out.contains(&callee) {
         return Some(READS.into());
     }
@@ -140,18 +147,20 @@ pub fn _region_value_needed() -> bool {
     if code == 0 || units.is_empty() {
         return false;
     }
-    let mut marked = MARKED.lock().unwrap();
-    let before = marked.len();
-    for unit in units {
-        if !marked.contains(&(code, unit)) {
-            marked.push((code, unit));
+    let newly = MARKED.locked(|marked| {
+        let before = marked.len();
+        for unit in units {
+            if !marked.contains(&(code, unit)) {
+                marked.push((code, unit));
+            }
         }
-    }
-    if marked.len() == before {
+        marked.len() != before
+    });
+    if !newly {
         return false;
     }
     ANY.store(true, Ordering::Relaxed);
-    PLAN.lock().unwrap().push(compiled);
+    PLAN.locked(|plan| plan.push(compiled));
     true
 }
 
@@ -160,8 +169,10 @@ pub(super) fn again(c: &Compiled) -> bool {
     if !ANY.load(Ordering::Relaxed) {
         return false;
     }
-    let mut plan = PLAN.lock().unwrap();
-    let n = plan.len();
-    plan.retain(|p| *p != c as *const Compiled as usize);
-    plan.len() != n
+    let at = c as *const Compiled as usize;
+    PLAN.locked(|plan| {
+        let n = plan.len();
+        plan.retain(|p| *p != at);
+        plan.len() != n
+    })
 }
