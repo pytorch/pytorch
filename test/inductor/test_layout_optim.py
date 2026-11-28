@@ -9,6 +9,7 @@ from torch._dynamo.utils import same
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
 from torch.testing._internal.common_cuda import tf32_off
+from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 
 
@@ -33,6 +34,7 @@ class Model2Conv(nn.Module):
         return (torch.rand(2, 3, 16, 16),)
 
 
+@skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6433")
 class TestLayoutOptim(TestCase):
     @classmethod
     def setUpClass(cls):
@@ -48,7 +50,7 @@ class TestLayoutOptim(TestCase):
                 if GPU_TYPE == "cuda":
                     backend = "nccl"
                 elif GPU_TYPE == "xpu":
-                    backend = "xccl"
+                    backend = "ccl"
                 dist.init_process_group(
                     backend=backend,
                     init_method=f"tcp://localhost:{port}",
