@@ -52,6 +52,7 @@ from torch.testing._internal.common_utils import (
     TEST_XPU,
     TestCase,
 )
+from torch.utils._foreach_utils import _device_has_foreach_support
 from torch.utils._pytree import tree_leaves, tree_map_only
 
 
@@ -207,6 +208,34 @@ class TestOptimRenewed(TestCase):
             self.assertEqual(optimizer.step(lambda: loss), loss)
         else:
             self.assertIsNone(optimizer.step())
+
+    @parametrize("shape", [(0,), (0, 3), (3, 0), (2, 0, 3)])
+    @parametrize("with_nonempty", [False, True])
+    @optims(optim_db, dtypes=[torch.float32])
+    def test_step_with_empty_params(
+        self, device, dtype, optim_info, shape, with_nonempty
+    ):
+        optim_cls = optim_info.optim_cls
+        if optim_cls.__name__ == "Muon" and len(shape) != 2:
+            self.skipTest("Muon only supports 2D parameters")
+
+        foreach_options = [None]
+        if "foreach" in optim_info.supported_impls and _device_has_foreach_support(
+            torch.device(device)
+        ):
+            foreach_options = [False, True]
+        for foreach in foreach_options:
+            params = [Parameter(torch.empty(shape, device=device, dtype=dtype))]
+            if with_nonempty:
+                params.append(Parameter(torch.ones(2, 3, device=device, dtype=dtype)))
+            for p in params:
+                grad = torch.zeros_like(p)
+                p.grad = (
+                    grad.to_sparse() if optim_info.only_supports_sparse_grads else grad
+                )
+            kwargs = {} if foreach is None else {"foreach": foreach}
+            loss = torch.zeros((), device=device, dtype=dtype)
+            optim_cls(params, **kwargs).step(lambda: loss)
 
     @parametrize("contiguous", [True, False])
     @parametrize("with_lrsched", [True, False])
