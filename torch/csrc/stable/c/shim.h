@@ -386,6 +386,8 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+// Python interop below follows the libtorch_python / GIL contract above.
+
 // Read the layout out of a Python torch.layout object. The returned code uses
 // the same encoding as aoti_torch_layout_*().
 AOTI_TORCH_EXPORT AOTITorchError
@@ -450,11 +452,13 @@ AOTI_TORCH_EXPORT AOTITorchError torch_string_to_pyobject(
     size_t length,
     void** ret); // returns new reference
 
-// Whether py_obj is Python None. A null py_obj is an error, not None.
+// Whether borrowed py_obj is Python None. The caller keeps it alive for the
+// call. A null py_obj is an error, not None.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_is_none_pyobject(void* py_obj, bool* ret);
 
-// Return Python None.
+// Return a new owning reference to Python None. The caller releases or
+// transfers the reference.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_new_none_pyobject(void** ret); // returns new reference
 
@@ -462,13 +466,14 @@ torch_new_none_pyobject(void** ret); // returns new reference
 // *_pyobject shim.
 AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj);
 
-// Read the length of a Python list or tuple (subclasses included). Other
-// objects error.
+// Read the length of a borrowed Python list or tuple (py_obj; subclasses
+// included). Other objects error.
 AOTI_TORCH_EXPORT AOTITorchError
 torch_sequence_size_pyobject(void* py_obj, size_t* ret_size);
 
-// Return the item at index of a Python list or tuple. Errors if index is out of
-// range, which can happen if a list shrank after its length was read.
+// Return the item at index of a borrowed Python list or tuple (py_obj). Errors
+// if index is out of range, which can happen if a list shrank after its length
+// was read.
 AOTI_TORCH_EXPORT AOTITorchError torch_sequence_get_item_pyobject(
     void* py_obj,
     size_t index,
