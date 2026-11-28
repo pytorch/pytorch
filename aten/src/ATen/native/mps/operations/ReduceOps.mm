@@ -376,11 +376,15 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
     int num_reduced = 0;
     int64_t first_reduced = input.dim();
     int64_t reduced_dim = -1;
+    int64_t largest_reduced = -1;
     for (const auto d : c10::irange(input.dim())) {
       if (input.size(d) != output.size(d)) {
         num_reduced++;
         first_reduced = std::min(first_reduced, d);
         reduced_dim = d;
+        if (largest_reduced < 0 || input.size(d) > input.size(largest_reduced)) {
+          largest_reduced = d;
+        }
       }
     }
     const bool reduced_dims_adjacent = num_reduced == (reduced_dim - first_reduced + 1);
@@ -398,7 +402,9 @@ static ReductionPlan select_reduction_plan(const Tensor& input, const Tensor& ou
     } else if (input.is_contiguous()) {
       // reaching this branch means that we are reducing on 2 or more dims and those dims are not adjacent
       // and of course input is contiguous
-      plan.peel_dim = reduced_dim;
+      const bool reduces_last_dim = reduced_dim == input.dim() - 1;
+      const bool peel_last_dim = reduces_last_dim && input.size(reduced_dim) >= PEEL_LAST_DIM_MIN_SIZE;
+      plan.peel_dim = peel_last_dim ? reduced_dim : largest_reduced;
     }
   }
   // Generic single-pass fallback.
