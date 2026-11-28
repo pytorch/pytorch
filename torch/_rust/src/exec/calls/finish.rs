@@ -90,6 +90,12 @@ impl Rec {
                     (Some(position), _) => Some(Out::Input(position)),
                     // The block hands on an OBJECT: a value known by its
                     // class and value only says nothing of which.
+                    // A method the run made of a function and a receiver it
+                    // knows as objects: a method of those two.
+                    (None, _) if left.made => {
+                        why = "a method of a function or a receiver that no weak reference can be made to".into();
+                        Out::bound(o)
+                    }
                     (None, _) if immutable && left.object => Some(Out::Const(Py::from_borrowed_ptr(py, o))),
                     (None, _) if immutable => {
                         why = if left.value { "known by its value only: which object the block hands on is not".into() } else { format!("a value that is not known: {}", left.maker) };

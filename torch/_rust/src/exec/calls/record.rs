@@ -69,7 +69,9 @@
 //     value that is no constant of the code; the callee of an entry that
 //     is not known as an object (the list calls the recorded one whatever
 //     a later arrival has there: a parameter, a default, the result of a
-//     load that is not known); a conditional jump under the
+//     load that is not known); an attribute load from a receiver that is
+//     not known as an object (known.rs ATTRIBUTES); a conditional jump
+//     under the
 //     body on a value that is not known; reads that are no check of a later
 //     arrival (reading.rs: one that no check covers, one of a cell the
 //     body's frame made for the call); an output that the list does not
@@ -193,8 +195,8 @@ enum Pending {
     // told), and whether by identity or by value only; what is asked
     // behind it if its result is what a recorded read found, and the reason
     // it is if that read is not held (known.rs Found); for a method load,
-    // how its receiver is known as an operand (known.rs PARTS).
-    Other { what: String, makes: bool, why: Option<String>, operands: Vec<usize>, frames: Frames, known: Option<Option<bool>>, found: Option<(Found, Option<String>)>, method: Option<Option<Kind>> },
+    // its receiver and how that is known as an operand (known.rs PARTS).
+    Other { what: String, makes: bool, why: Option<String>, operands: Vec<usize>, frames: Frames, known: Option<Option<bool>>, found: Option<(Found, Option<String>)>, method: Option<(usize, Option<Kind>)> },
 }
 
 // An instruction in flight: with the operators the run's witness had seen
@@ -423,8 +425,8 @@ impl Rec {
             if let Op::Project(k) = ins.op {
                 self.origins.known.project(depth, v, ins.args[0].0, k);
             }
-            let method = matches!(ins.op, Op::LoadMethod(_)).then(|| self.origins.known.kind((depth, ins.args[0].0)));
-            let mut found = Found::of(&ins.op, row, site, &ins.args, depth, &self.origins.known).map(|f| (f, None));
+            let method = matches!(ins.op, Op::LoadMethod(_)).then(|| (all[0] as usize, self.origins.known.kind((depth, ins.args[0].0))));
+            let mut found = Found::of(&ins.op, row, site, &ins.args, depth, &self.origins.known, |o| self.keyed(o)).map(|f| (f, None));
             match row {
                 None if fact => {}
                 None => {
@@ -439,6 +441,14 @@ impl Rec {
                 Some(row) => {
                     let unread = format!("a read with no check, or a kind the recorder does not list: {name} (its row reads {:?})", row.reads);
                     match (found.as_mut(), truth) {
+                        // Reads of a receiver that is not known as an object
+                        // say nothing of what a later arrival loads from.
+                        // (Where: no origin is carried into a frame under
+                        // the body, so every load from a parameter there is one.)
+                        (Some((Found::Attr { known: false, .. }, why)), _) => {
+                            let (frame, maker) = (if body { "of the body" } else { "in a frame under the body" }, self.origins.known.maker((depth, ins.args[0].0)));
+                            *why = Some(format!("an attribute load from a receiver that is not known as an object: {name} {frame}, from {maker}"));
+                        }
                         // (A kind of known.rs's FOUND: decided behind it.)
                         (Some(found), _) => found.1 = Some(unread),
                         // A truth test of known.rs's TRUTH whose result is
@@ -493,20 +503,24 @@ impl Rec {
                     // reads.rs holds that read; the list then rests on it.
                     let result = results.get(place).copied().unwrap_or(std::ptr::null_mut());
                     let held = match found {
-                        Some((found, unread)) => match found.holds(result).filter(|_| ok) {
-                            Some(kind) => Some(kind),
-                            None => {
-                                unread.into_iter().for_each(|unread| self.reasons.add(unread));
+                        Some((found, unread)) => match found.holds(result, method.is_some() && results.len() == 2 && place == 0) {
+                            Ok(kind) if ok => Some(kind),
+                            // (With what the door of an attribute load says
+                            // is not held.)
+                            not_held => {
+                                let what = not_held.err().filter(|what| !what.is_empty());
+                                unread.into_iter().for_each(|unread| self.reasons.add(what.map_or(unread.clone(), |what| format!("{unread}: {what}"))));
                                 None
                             }
                         },
                         None => None,
                     };
-                    if let Some(operand) = method.filter(|_| results.len() == 2) {
-                        // (The receiver is handed back as it was handed in.)
+                    if let Some((receiver, operand)) = method.filter(|_| results.len() == 2) {
+                        // The receiver is handed back as it was handed in:
+                        // known as the operand was, if it is that object.
                         let mut parts = vec![None, None];
                         parts[place] = held;
-                        if place == 0 && ok {
+                        if place == 0 && ok && results[1] as usize == receiver {
                             parts[1] = operand;
                         }
                         self.origins.known.parted(at, parts);

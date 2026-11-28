@@ -9657,7 +9657,7 @@ class TestVmRulesTorch(TestCase):
 
 
 SHADOW_PROGRAM = """
-import collections, functools, gc, hashlib, json, sys, weakref, torch, torch.nn.functional as F
+import abc, collections, functools, gc, hashlib, json, sys, weakref, torch, torch.nn.functional as F
 from torch import vm
 
 torch.manual_seed(0)
@@ -10467,8 +10467,258 @@ def make_known_cell():
     return known_callee_cell, known_operand_cell, rebind
 
 known_callee_cell, known_operand_cell, CELL_REBIND = make_known_cell()
+
+# What a recorded run knows of what it loads from an object: by which object
+# the receiver is, and by where the name is found: what the receiver's class
+# or its own dict has under it, the bound method a load makes.
+class Carrier:
+    scale = 2.0
+    def __init__(self, k):
+        self.k = k
+        self.w = torch.full((8,), float(k))
+    def double(self, y):
+        return y * 2
+
+class Heavier(Carrier):
+    scale = 5.0
+    def double(self, y):
+        return y * 3
+
+def tripled(self, y):
+    return y * 3
+
+CARRIER = CARRIER0 = Carrier(1)
+HEAVIER = Heavier(7)
+CARRIER_SCALE0, CARRIER_DOUBLE0, CARRIER_W0 = Carrier.scale, Carrier.double, CARRIER0.w
+LIB = LIB0 = type(sys)("lib")
+OTHER_LIB = type(sys)("other_lib")
+LIB.act, OTHER_LIB.act, OTHER_LIB.relu = torch.sigmoid, torch.relu, torch.sigmoid
+
+def known_receiver_param(x, mod):
+    f = mod.relu
+    return f(x) + 1
+
+def known_receiver_param_method(x, mod):
+    return mod.relu(x) + 1
+
+def known_receiver_default(x, mod=torch):
+    f = mod.relu
+    return f(x) + 1
+
+def known_class_value(x):
+    return x * CARRIER.scale + 1
+
+def known_class_value_param(x, c):
+    return x * c.scale + 1
+
+def known_value_of_class(x):
+    return x * Carrier.scale + 1
+
+def known_item_value(x):
+    return x * CARRIER.k + 1
+
+def known_item_value_param(x, c):
+    return x * c.k + 1
+
+def known_item_object(x):
+    return x * 2 + CARRIER.w
+
+def known_method(x):
+    return CARRIER.double(x * 2) + 1
+
+def known_method_param(x, c):
+    return c.double(x * 2) + 1
+
+def known_tensor_method(x):
+    return x.sin() + 1
+
+def known_bound(x):
+    g = CARRIER.double
+    y = x * 2 + 1
+    if NONE_FLAG is None:
+        y = g(y)
+    return y
+
+def known_module_alias(x):
+    f = LIB.act
+    return f(x) + 1
+
+known_class_value_on_instance = known_class_value_replaced = known_class_value_receiver = known_class_value
+known_value_of_class_replaced = known_value_of_class
+known_item_value_receiver = known_item_value
+known_item_object_replaced = known_item_object
+known_tensor_method_patched = known_tensor_method
+known_bound_replaced = known_bound_on_instance = known_bound_receiver = known_bound
+known_module_alias_replaced = known_module_alias_receiver = known_module_alias
 known_callee_global_replaced = known_callee_global
 known_callee_alias_replaced = known_callee_alias
+
+# What else the answer of a load rests on, each changed behind the recorded
+# run: the metaclass of a class that is the receiver (what it resolves names
+# by, its bases, a data descriptor it gains, which metaclass it is), the
+# bases of a class, the class of the receiver, what a class resolves names
+# by, an object of the class that becomes a descriptor; names found where
+# no recorded read holds them (a slot, `__class__`); a method of C; a
+# receiver no weak reference can be made to; an item that is -0.0 for 0.0,
+# an instance of a subclass of str for a str; a module given a
+# `__getattr__` and another class; a load from what a load gave; a tensor
+# of a subclass, with an attribute of its own, a Parameter. The classes are
+# made anew for every run of a program (known_fresh).
+class Text(str):
+    pass
+
+class Slotted:
+    __slots__ = ("a",)
+    def double(self, y):
+        return y * 2
+
+class OtherModule(type(sys)):
+    act = property(lambda self: torch.relu)
+
+class OtherTensor(torch.Tensor):
+    pass
+
+def answers(base, name, value):
+    return lambda self, n: value if n == name else base.__getattribute__(self, n)
+
+def known_fresh():
+    class Meta(type):
+        pass
+    class MetaAnswers(type):
+        def __getattribute__(cls, n):
+            return 3.0 if n == "scale" else type.__getattribute__(cls, n)
+    class MetaScaled(type):
+        scale = property(lambda cls: 3.0)
+    class BaseMeta(type):
+        pass
+    class DerivedMeta(BaseMeta):
+        pass
+    class OfMeta(metaclass=Meta):
+        scale = 2.0
+        act = torch.sigmoid
+    class OfDerived(metaclass=DerivedMeta):
+        scale = 2.0
+    class OfAbc(abc.ABC):
+        scale = 2.0
+    class Top:
+        scale = 2.0
+    class Mid(Top):
+        pass
+    class Low(Mid):
+        pass
+    class Aside:
+        scale = 3.0
+    class Node:
+        def __init__(self, k):
+            self.k = k
+    class Rooted:
+        part = Node(2)
+        tag = Node(0)
+        def __init__(self):
+            self.mid = Node(2)
+            self.tag = 2.0
+    slotted = Slotted()
+    slotted.a = 2.0
+    globals().update(Meta=Meta, MetaAnswers=MetaAnswers, MetaScaled=MetaScaled, BaseMeta=BaseMeta, OF_META=OfMeta, OF_DERIVED=OfDerived, OF_ABC=OfAbc)
+    globals().update(OF_META_OBJECT=OfMeta(), Mid=Mid, LOW=Low, LOW_OBJECT=Low(), Aside=Aside, Node=Node, Rooted=Rooted, ROOT=Rooted(), NODE9=Node(9), SLOTTED=slotted)
+
+def known_meta(x):
+    return x * OF_META.scale + 1
+
+def known_meta_callee(x):
+    return OF_META.act(x) + 1
+
+def known_meta_big(x):
+    y = x * OF_META.scale + 1
+    y = torch.relu(y)
+    y = y * 2
+    y = torch.sigmoid(y) + OF_META.scale
+    y = torch.tanh(y) * OF_META.scale
+    return y - 1
+
+def known_meta_derived(x):
+    return x * OF_DERIVED.scale + 1
+
+def known_meta_abc(x):
+    return x * OF_ABC.scale + 1
+
+def known_meta_instance(x):
+    return x * OF_META_OBJECT.scale + 1
+
+def known_base(x):
+    return x * LOW_OBJECT.scale + 1
+
+def known_base_of_class(x):
+    return x * LOW.scale + 1
+
+def known_part(x):
+    return x * ROOT.part.k + 1
+
+def known_part_of_class(x):
+    return x * Rooted.part.k + 1
+
+def known_hidden(x):
+    return x * ROOT.tag + 1
+
+def known_slot(x):
+    return x * SLOTTED.a + 1
+
+def known_class_of(x):
+    return x * CARRIER.__class__.scale + 1
+
+def known_c_method(x):
+    g = CARRIER.__sizeof__
+    return x * 2 + 1
+
+def known_no_weakref(x):
+    g = SLOTTED.double
+    y = x * 2 + 1
+    if NONE_FLAG is None:
+        y = g(y)
+    return y
+
+def known_item_zero(x):
+    return x * CARRIER.z + 1
+
+def known_item_str(x):
+    return F.gelu(x, approximate=CARRIER.mode) + 1
+
+def known_chain(x):
+    return x * ROOT.mid.k + 1
+
+def known_tensor_arg(x, t):
+    return t.sin() + x
+
+def known_tensor_class(x):
+    return torch.Tensor.sin(x) + 1
+
+def known_immutable_class(x):
+    return torch._C.TensorBase.sin(x) + 1
+
+def tensor_with(names):
+    t = OWN_W[0].clone()
+    for name in names:
+        setattr(t, name, (lambda: t.cos()) if name == "sin" else 1)
+    return t
+
+known_meta_getattribute = known_meta_getattr = known_meta_bases = known_meta_data_descriptor = known_meta_class_reassigned = known_meta
+known_meta_getattribute_callee = known_meta_callee
+known_meta_getattribute_big = known_meta_big
+known_meta_base_getattribute = known_meta_derived
+known_meta_abc_getattribute = known_meta_abc
+known_meta_instance_getattribute = known_meta_instance
+known_base_gains = known_bases_reassigned = known_base
+known_base_of_class_gains = known_base_of_class
+known_class_reassigned = known_getattribute_gained = known_class_value
+known_data_descriptor_gained = known_item_value
+known_part_gains_get = known_part
+known_part_of_class_gains_get = known_part_of_class
+known_hidden_later = known_hidden
+known_class_of_reassigned = known_class_of
+known_module_getattr_gained = known_module_class_reassigned = known_module_alias
+known_chain_mid = known_chain_last = known_chain
+known_tensor_subclass_later = known_tensor_own_later = known_tensor_parameter_later = known_tensor_own_other = known_tensor_own_name = known_tensor_arg
+known_tensor_class_patched = known_tensor_class
 
 SETUP = {"chk_deleted_global": lambda: globals().__setitem__("max", lambda a, b: 3.0)}
 LATE = ("overlap", "shifted")
@@ -10516,7 +10766,52 @@ BETWEEN = {
     "known_operand_cell": lambda: CELL_REBIND((torch.relu, 3.0)),
     "known_keyword_item": lambda: STATE.__setitem__("dim", 2),
     "known_container_item": lambda: STATE.__setitem__("rows", 3),
+    "known_receiver_default": lambda: setattr(known_receiver_default, "__defaults__", (OTHER_LIB,)),
+    "known_class_value_on_instance": lambda: setattr(CARRIER, "scale", 3.0),
+    "known_class_value_replaced": lambda: setattr(Carrier, "scale", 3.0),
+    "known_class_value_receiver": lambda: globals().__setitem__("CARRIER", HEAVIER),
+    "known_value_of_class_replaced": lambda: setattr(Carrier, "scale", 3.0),
+    "known_item_value": lambda: setattr(CARRIER, "k", True),
+    "known_item_value_receiver": lambda: globals().__setitem__("CARRIER", HEAVIER),
+    "known_item_object_replaced": lambda: setattr(CARRIER, "w", OTHER_W),
+    "known_method": lambda: setattr(Carrier, "double", tripled),
+    "known_tensor_method_patched": lambda: setattr(torch.Tensor, "sin", lambda self: self.cos()),
+    "known_bound_replaced": lambda: setattr(Carrier, "double", tripled),
+    "known_bound_on_instance": lambda: setattr(CARRIER, "double", lambda y: y * 5),
+    "known_bound_receiver": lambda: globals().__setitem__("CARRIER", HEAVIER),
+    "known_module_alias_replaced": lambda: setattr(LIB, "act", torch.relu),
+    "known_module_alias_receiver": lambda: globals().__setitem__("LIB", OTHER_LIB),
+    "known_meta_getattribute": lambda: setattr(Meta, "__getattribute__", answers(type, "scale", 3.0)),
+    "known_meta_getattribute_callee": lambda: setattr(Meta, "__getattribute__", answers(type, "act", torch.relu)),
+    "known_meta_getattribute_big": lambda: setattr(Meta, "__getattribute__", answers(type, "scale", 3.0)),
+    "known_meta_getattr": lambda: setattr(Meta, "__getattr__", lambda cls, n: 3.0),
+    "known_meta_bases": lambda: setattr(Meta, "__bases__", (MetaAnswers,)),
+    "known_meta_base_getattribute": lambda: setattr(BaseMeta, "__getattribute__", answers(type, "scale", 3.0)),
+    "known_meta_abc_getattribute": lambda: setattr(abc.ABCMeta, "__getattribute__", answers(type, "scale", 3.0)),
+    "known_meta_data_descriptor": lambda: setattr(Meta, "scale", property(lambda cls: 3.0)),
+    "known_meta_class_reassigned": lambda: setattr(OF_META, "__class__", MetaScaled),
+    "known_meta_instance_getattribute": lambda: setattr(Meta, "__getattribute__", answers(type, "scale", 3.0)),
+    "known_base_gains": lambda: setattr(Mid, "scale", 3.0),
+    "known_bases_reassigned": lambda: setattr(LOW, "__bases__", (Aside,)),
+    "known_base_of_class_gains": lambda: setattr(Mid, "scale", 3.0),
+    "known_class_reassigned": lambda: setattr(CARRIER, "__class__", Heavier),
+    "known_getattribute_gained": lambda: setattr(Carrier, "__getattribute__", answers(object, "scale", 3.0)),
+    "known_data_descriptor_gained": lambda: setattr(Carrier, "k", property(lambda self: 3)),
+    "known_part_gains_get": lambda: setattr(Node, "__get__", lambda self, o, t: NODE9),
+    "known_part_of_class_gains_get": lambda: setattr(Node, "__get__", lambda self, o, t: NODE9),
+    "known_hidden_later": lambda: (setattr(Node, "__get__", lambda self, o, t: 3.0), setattr(Node, "__set__", lambda self, o, v: None)),
+    "known_slot": lambda: setattr(SLOTTED, "a", 3.0),
+    "known_class_of_reassigned": lambda: setattr(CARRIER, "__class__", Heavier),
+    "known_item_zero": lambda: setattr(CARRIER, "z", -0.0),
+    "known_item_str": lambda: setattr(CARRIER, "mode", Text("none")),
+    "known_module_getattr_gained": lambda: LIB.__dict__.__setitem__("__getattr__", lambda n: torch.relu),
+    "known_module_class_reassigned": lambda: setattr(LIB, "__class__", OtherModule),
+    "known_chain_mid": lambda: (KEEP.append(ROOT.mid), setattr(ROOT, "mid", Node(3))),
+    "known_chain_last": lambda: setattr(ROOT.mid, "k", 3),
+    "known_tensor_class_patched": lambda: setattr(torch.Tensor, "sin", lambda self: self.cos()),
 }
+# What a program changes before its sixth call.
+LAST = {"known_item_value": lambda: setattr(CARRIER, "k", 1.0)}
 # What a program is called with besides (or in place of) the tensor, by call.
 ARGS = {"float_input": lambda i: (1.5,) if i < 4 else (2.5,)}
 ARGS.update({n: (lambda i, v=v, first=first, last=last: first(v) if i < 4 else last(v)) for n, (v, first, last) in TWO_OF.items()})
@@ -10535,6 +10830,11 @@ ARGS.update(known_callee_param=lambda i: (torch.sigmoid if i < 4 else torch.relu
 ARGS.update(known_callee_unpacked=lambda i: ((torch.sigmoid, torch.relu) if i < 4 else (torch.relu, torch.sigmoid),))
 ARGS.update(known_callee_bound=lambda i: (OWN_W[0] if i < 4 else OWN_W[1],))
 ARGS.update(known_keyword_param=lambda i: (1 if i < 4 else 2,), known_container_param=lambda i: (2 if i < 4 else 3,))
+ARGS.update(known_receiver_param=lambda i: (torch if i < 4 else OTHER_LIB,), known_receiver_param_method=lambda i: (torch if i < 4 else OTHER_LIB,))
+ARGS.update({n: (lambda i: (CARRIER0 if i < 4 else HEAVIER,)) for n in ("known_class_value_param", "known_item_value_param", "known_method_param")})
+ARGS.update(known_tensor_arg=lambda i: (OWN_W[0],), known_tensor_subclass_later=lambda i: (OWN_W[0] if i < 4 else OWN_W[0].as_subclass(OtherTensor),))
+ARGS.update(known_tensor_own_later=lambda i: (OWN_W[0] if i < 4 else tensor_with(["sin"]),), known_tensor_parameter_later=lambda i: (OWN_W[0] if i < 4 else torch.nn.Parameter(OWN_W[0].clone()),))
+ARGS.update(known_tensor_own_other=lambda i: (tensor_with(["tag"] if i < 4 else ["tag", "sin"]),), known_tensor_own_name=lambda i: (tensor_with(["sin"]),))
 KWARGS = ("in_kwargs",)
 # What a program changes before its second call: a way its first call, the
 # one the optimizer judged it by, did not take.
@@ -10560,6 +10860,20 @@ def run(f):
     CELL_REBIND((torch.sigmoid, 2.0))
     known_callee_default.__defaults__, known_operand_default.__defaults__ = (torch.sigmoid,), (2.0,)
     known_callee_kwdefault.__kwdefaults__ = {"fn": torch.sigmoid}
+    globals().update(CARRIER=CARRIER0, LIB=LIB0)
+    CARRIER0.__dict__.clear()
+    for of, gained in ((Carrier, "__getattribute__"), (Carrier, "k"), (abc.ABCMeta, "__getattribute__")):
+        if gained in of.__dict__:
+            delattr(of, gained)
+    CARRIER0.__class__, LIB0.__class__ = Carrier, type(sys)
+    LIB0.__dict__.pop("__getattr__", None)
+    CARRIER0.k, CARRIER0.w, LIB0.act = 1, CARRIER_W0, torch.sigmoid
+    CARRIER0.z, CARRIER0.mode = 0.0, "none"
+    Carrier.scale, Carrier.double = CARRIER_SCALE0, CARRIER_DOUBLE0
+    known_fresh()
+    known_receiver_default.__defaults__ = (torch,)
+    if "sin" in torch.Tensor.__dict__:
+        del torch.Tensor.sin
     GATE.on = True
     if name in DRAWS:
         torch.manual_seed(7)
@@ -10587,6 +10901,8 @@ def run(f):
             EARLY[name]()
         if i == 4 and name in BETWEEN:
             BETWEEN[name]()
+        if i == 5 and name in LAST:
+            LAST[name]()
         if i == 2 and name in LATE and f is not fn:
             torch._rust._set_cfg_regions(True, 2, 4, 64)
         if name == "collects_garbage":
@@ -10726,6 +11042,139 @@ SHADOW_HUNT = {
     "known_container_item": ("stopped", None, None),
 }  # fmt: skip
 
+# program: (the reason its list has under ``1`` where the rule table has rows
+# for attribute loads, or None for a list that is the body; what its
+# arrivals behind the program's change are there: "DIFFERENT" from the
+# block, misses by this check, or None for a program that changes nothing;
+# the reason its list has where the table has no such row). A load from a
+# parameter and from a default (a module, an object; an attribute load and a
+# method load); a value the class has, with the object gaining the name, the
+# class another value, the global another object, and with the class itself
+# as the receiver; an item of the object's own dict that is an int, changed
+# to True and then to 1.0, and one that is a tensor; a method load from an
+# object and from a tensor, with the class another function; a bound method
+# a load makes, with the class another function, the object gaining the
+# name, the global another object; an item of a module, with the module
+# another item and the global another module.
+SHADOW_NO_RECEIVER = (
+    "an attribute load from a receiver that is not known as an object: "
+)
+SHADOW_OF_CARRIER = "no row: LoadAttr (later: attributes) x __main__.Carrier"
+SHADOW_OF_MODULE = "no row: LoadAttr (later: attributes) x module"
+SHADOW_ITEM = "a read: a namespace or a container"
+SHADOW_KNOWN = {
+    "known_receiver_param": (SHADOW_NO_RECEIVER + "LoadAttr", "DIFFERENT", SHADOW_OF_MODULE),
+    "known_receiver_param_method": (SHADOW_NO_RECEIVER + "LoadMethod", "DIFFERENT", "no row: LoadMethod (later: attributes) x module"),
+    "known_receiver_default": (SHADOW_NO_RECEIVER + "LoadAttr", "DIFFERENT", SHADOW_OF_MODULE),
+    "known_class_value": (None, None, SHADOW_OF_CARRIER),
+    "known_class_value_on_instance": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_class_value_replaced": (None, "a read: a class", SHADOW_OF_CARRIER),
+    "known_class_value_receiver": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_class_value_param": (SHADOW_NO_RECEIVER + "LoadAttr", "DIFFERENT", SHADOW_OF_CARRIER),
+    "known_value_of_class": (None, None, "no row: LoadAttr (later: attributes) x type"),
+    "known_value_of_class_replaced": (None, "a read: a class", "no row: LoadAttr (later: attributes) x type"),
+    "known_item_value": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_item_value_receiver": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_item_value_param": (SHADOW_NO_RECEIVER + "LoadAttr", "DIFFERENT", SHADOW_OF_CARRIER),
+    "known_item_object": (None, None, SHADOW_OF_CARRIER),
+    "known_item_object_replaced": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_method": ("no row: call py __main__.Carrier.double (later: callees: python functions)", "a read: a class", "no row: LoadMethod (later: attributes) x __main__.Carrier"),
+    "known_method_param": (SHADOW_NO_RECEIVER + "LoadMethod", "DIFFERENT", "no row: LoadMethod (later: attributes) x __main__.Carrier"),
+    "known_tensor_method": (None, None, "no row: LoadMethod (later: attributes) x torch.Tensor"),
+    "known_tensor_method_patched": (None, "a read: a class", "no row: LoadMethod (later: attributes) x torch.Tensor"),
+    "known_bound": (None, None, SHADOW_OF_CARRIER),
+    "known_bound_replaced": (None, "a read: a class", SHADOW_OF_CARRIER),
+    "known_bound_on_instance": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_bound_receiver": (None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_module_alias": (None, None, SHADOW_OF_MODULE),
+    "known_module_alias_replaced": (None, SHADOW_ITEM, SHADOW_OF_MODULE),
+    "known_module_alias_receiver": (None, SHADOW_ITEM, SHADOW_OF_MODULE),
+}  # fmt: skip
+
+# program: (the function it runs, then as SHADOW_KNOWN). What else the answer
+# of a load rests on than the entry of what it found, each changed behind
+# the recorded run.
+# A class is the receiver, and its metaclass can change: nothing recorded
+# holds what a metaclass answers, so the load is a reason, whatever the
+# metaclass does later (it is given a `__getattribute__`, directly, through
+# a base given to it, on a base, on ABCMeta: the list is not what the block
+# makes; a `__getattr__`, nothing: it is; a data descriptor under the name,
+# the class another metaclass: the arrivals are misses of what the row
+# records). An instance of such a class is another matter: its loads do not
+# ask the metaclass.
+# The bases of the class (of an object's class, of a class that is the
+# receiver), the class of the object, what the class resolves names by, a
+# data descriptor it gains, an object of the class that becomes a
+# descriptor (what a load from an object, from a class, hands over; what
+# hides an item of the object's dict): each is an entry, and the arrivals
+# behind the change are misses.
+# A name in a slot and `__class__`: no entry that is asked holds what such a
+# load gives. A method of C that a load binds, and a method of a receiver
+# that takes no weak reference: reasons.
+# An item that is 0.0, then -0.0; a str, then an instance of a subclass of
+# str: misses. A module given a `__getattr__` (nothing asks it for a name
+# the module has) and another class. A load from what a load gave. A method
+# load from a tensor that is later of a subclass, has an attribute of its
+# own, is a Parameter, and from one that has attributes of its own under
+# other names. A class of tensors as the receiver (its metaclass cannot
+# change), and a class that cannot change.
+SHADOW_NOT_HELD = "a read with no check, or a kind the recorder does not list: "
+SHADOW_METACLASS = (
+    ": the receiver is a class whose metaclass can change, or resolves a name its own"
+    " way: nothing recorded holds what the metaclass answers"
+)
+SHADOW_ELSEWHERE = (
+    ": the name is found where no entry asked here holds it (a slot, a property, a"
+    " field of C, a class that resolves names its own way)"
+)
+SHADOW_OF_A_METACLASS = (
+    SHADOW_NOT_HELD + "LoadAttr (its row reads [Class])" + SHADOW_METACLASS
+)
+SHADOW_LOCAL = "no row: LoadAttr (later: attributes) x __main__.known_fresh.<locals>."
+SHADOW_OF_TENSOR = "no row: LoadMethod (later: attributes) x torch.Tensor"
+SHADOW_OF_TYPE = "no row: LoadAttr (later: attributes) x type"
+SHADOW_TYPED = "a read: the class of an object"
+SHADOW_RESTS = {
+    "known_meta_getattribute": ("known_meta", SHADOW_OF_A_METACLASS, "DIFFERENT", SHADOW_LOCAL + "Meta"),
+    "known_meta_getattribute_callee": ("known_meta_callee", SHADOW_NOT_HELD + "LoadMethod (its row reads [Class])" + SHADOW_METACLASS, "DIFFERENT", "no row: LoadMethod (later: attributes) x __main__.known_fresh.<locals>.Meta"),
+    "known_meta_bases": ("known_meta", SHADOW_OF_A_METACLASS, "DIFFERENT", SHADOW_LOCAL + "Meta"),
+    "known_meta_base_getattribute": ("known_meta_derived", SHADOW_OF_A_METACLASS, "DIFFERENT", SHADOW_LOCAL + "DerivedMeta"),
+    "known_meta_abc_getattribute": ("known_meta_abc", SHADOW_OF_A_METACLASS, "DIFFERENT", "no row: LoadAttr (later: attributes) x abc.ABCMeta"),
+    "known_meta_getattr": ("known_meta", SHADOW_OF_A_METACLASS, None, SHADOW_LOCAL + "Meta"),
+    "known_meta": ("known_meta", SHADOW_OF_A_METACLASS, None, SHADOW_LOCAL + "Meta"),
+    "known_meta_data_descriptor": ("known_meta", SHADOW_OF_A_METACLASS, "a read: a class", SHADOW_LOCAL + "Meta"),
+    "known_meta_class_reassigned": ("known_meta", SHADOW_OF_A_METACLASS, SHADOW_TYPED, SHADOW_LOCAL + "Meta"),
+    "known_meta_instance_getattribute": ("known_meta_instance", None, None, SHADOW_LOCAL + "OfMeta"),
+    "known_base_gains": ("known_base", None, "a read: a class", SHADOW_LOCAL + "Low"),
+    "known_bases_reassigned": ("known_base", None, "a read: a class", SHADOW_LOCAL + "Low"),
+    "known_base_of_class_gains": ("known_base_of_class", None, "a read: a class", SHADOW_OF_TYPE),
+    "known_class_reassigned": ("known_class_value", None, SHADOW_TYPED, SHADOW_OF_CARRIER),
+    "known_getattribute_gained": ("known_class_value", None, "a read: a class", SHADOW_OF_CARRIER),
+    "known_data_descriptor_gained": ("known_item_value", None, "a read: a class", SHADOW_OF_CARRIER),
+    "known_part": ("known_part", None, None, SHADOW_LOCAL + "Rooted"),
+    "known_part_gains_get": ("known_part", None, "a read: a class", SHADOW_LOCAL + "Rooted"),
+    "known_part_of_class_gains_get": ("known_part_of_class", None, "a read: a class", SHADOW_OF_TYPE),
+    "known_hidden_later": ("known_hidden", None, "a read: a class", SHADOW_LOCAL + "Rooted"),
+    "known_slot": ("known_slot", SHADOW_NOT_HELD + "LoadAttr (its row reads [Class, Attribute])" + SHADOW_ELSEWHERE, "a read: a cell or a slot", "no row: LoadAttr (later: attributes) x __main__.Slotted"),
+    "known_class_of": ("known_class_of", SHADOW_NOT_HELD + "LoadAttr (its row reads [Class])" + SHADOW_ELSEWHERE, None, SHADOW_OF_CARRIER),
+    "known_class_of_reassigned": ("known_class_of", SHADOW_NOT_HELD + "LoadAttr (its row reads [Class])" + SHADOW_ELSEWHERE, SHADOW_TYPED, SHADOW_OF_CARRIER),
+    "known_c_method": ("known_c_method", SHADOW_NOT_HELD + "LoadAttr (its row reads [Class, Attribute]): the load did not make an exact bound method", None, SHADOW_OF_CARRIER),
+    "known_no_weakref": ("known_no_weakref", "an output that is not stated: method, a method of a function or a receiver that no weak reference can be made to", None, "no row: LoadAttr (later: attributes) x __main__.Slotted"),
+    "known_item_zero": ("known_item_zero", None, SHADOW_ITEM, SHADOW_OF_CARRIER),
+    "known_item_str": ("known_item_str", None, SHADOW_ITEM, SHADOW_OF_MODULE),
+    "known_module_getattr_gained": ("known_module_alias", None, None, SHADOW_OF_MODULE),
+    "known_module_class_reassigned": ("known_module_alias", None, SHADOW_TYPED, SHADOW_OF_MODULE),
+    "known_chain_mid": ("known_chain", None, SHADOW_ITEM, SHADOW_LOCAL + "Rooted"),
+    "known_chain_last": ("known_chain", None, SHADOW_ITEM, SHADOW_LOCAL + "Rooted"),
+    "known_tensor_arg": ("known_tensor_arg", None, None, SHADOW_OF_TENSOR),
+    "known_tensor_subclass_later": ("known_tensor_arg", None, "where the inputs are found", SHADOW_OF_TENSOR),
+    "known_tensor_own_later": ("known_tensor_arg", None, "the key of an input", SHADOW_OF_TENSOR),
+    "known_tensor_parameter_later": ("known_tensor_arg", None, "the key of an input", SHADOW_OF_TENSOR),
+    "known_tensor_class": ("known_tensor_class", None, None, SHADOW_OF_MODULE),
+    "known_tensor_class_patched": ("known_tensor_class", None, "a read: a class", SHADOW_OF_MODULE),
+    "known_immutable_class": ("known_immutable_class", None, None, SHADOW_OF_MODULE),
+}  # fmt: skip
+
 # What the recorder's validation answers for a list of one entry, a slice of
 # its input, when the block made something else: (what the block made of the
 # input, the answer).
@@ -10808,6 +11257,10 @@ class TestVmCallsShadow(TestCase):
             *SHADOW_HUNT,
             "known_callee_global",
             "known_callee_alias",
+            *SHADOW_KNOWN,
+            *SHADOW_RESTS,
+            "known_tensor_own_name",
+            "known_tensor_own_other",
         }  # fmt: skip
     )
 
@@ -11345,6 +11798,124 @@ class TestVmCallsShadow(TestCase):
             elif later is not None:
                 self.assertEqual(found["missed"], [[later, 2]], found)
                 self.assertTrue(found["again"].startswith("equal on 0 later"), found)
+
+    @parametrize("name", list(SHADOW_KNOWN))
+    def test_an_attribute_load_is_known_by_its_receiver_and_where_its_name_is_found(
+        self, name
+    ):
+        place = name
+        for variant in ("_on_instance", "_replaced", "_receiver", "_patched"):
+            place = place.removesuffix(variant)
+        self.known_load(name, place, *SHADOW_KNOWN[name])
+
+    @parametrize("name", list(SHADOW_RESTS))
+    def test_a_load_is_known_only_where_all_its_answer_rests_on_is_held(self, name):
+        self.known_load(name, *SHADOW_RESTS[name])
+
+    def test_a_load_from_a_class_of_a_metaclass_in_a_longer_body(self):
+        # Three loads from the class among five entries. With the recorder in
+        # place of the trace only: beside today's engine this program is
+        # not eager's program (a region of today's engine holds nothing of
+        # a metaclass either, and this body is long enough to be one).
+        local = SHADOW_LOCAL + "Meta"
+        self.known_load("known_meta_getattribute_big", "known_meta_big", SHADOW_OF_A_METACLASS, "DIFFERENT", local, modes=("1",))  # fmt: skip
+
+    def test_a_method_load_from_a_tensor_that_has_other_attributes_of_its_own(self):
+        # The tensor has an attribute of its own under another name; from
+        # its fifth call the program hands one that has the name too. The
+        # key of an input names a tensor's own attributes, so those
+        # arrivals are misses, whether the table has a row for a method
+        # load from such a tensor (the list is the body) or has none.
+        self.program("known_tensor_own_other")
+        out = self.program("known_tensor_own_other", "1")
+        found = next(
+            s for s in out["shadow"] if s["place"].startswith("known_tensor_arg:")
+        )
+        self.assertIn(found["status"].split(":")[0], ("replayable", "partial"))
+        self.assertEqual(found["missed"], [["the key of an input", 2]], found)
+        self.assertTrue(found["again"].startswith("equal on 0 later"), found)
+
+    def test_a_method_load_from_a_tensor_that_has_the_name_of_its_own_stops(self):
+        # What an attribute of a tensor's own holds is in no key: the read
+        # is one no check covers, with rows for attribute loads or without.
+        for mode in ("shadow", "1"):
+            out = self.program("known_tensor_own_name", mode)
+            found = next(
+                s for s in out["shadow"] if s["place"].startswith("known_tensor_arg:")
+            )
+            self.assertEqual(found["status"], "stopped", found)
+            self.assertIn("it reads a tensor's .sin", found["stop"][1])
+
+    def known_load(self, name, place, reason, later, no_row, modes=("shadow", "1")):
+        rows = any(
+            line.startswith("row\tops\tLoadAttr\t")
+            for line in torch._rust._rules_dump().splitlines()
+        )
+        for mode in modes:
+            out = self.program(name, mode)
+            for s in out["shadow"]:
+                self.assertFalse(
+                    s["status"] == "replayable" and s["again"].startswith("DIFFERENT"),
+                    s,
+                )
+            found = next(s for s in out["shadow"] if s["place"].startswith(place + ":"))
+            self.assertEqual(found["stop"], None, found)
+            reasons = [why for why, _ in found["reasons"]]
+            if not rows:
+                # No row says what the load resolves to: the load is the
+                # reason, whatever is known of its receiver.
+                self.assertEqual(found["status"], "partial: " + no_row, found)
+                continue
+            # The load is a reason only for its receiver, and what it gave
+            # is known where the receiver is: no operand taken from it is
+            # baked, no callee loaded by it is unknown.
+            loads = ("no row: LoadAttr", "no row: LoadMethod", "a read with no check")
+            not_held = reason is not None and reason.startswith(SHADOW_NOT_HELD)
+            # (Or for what its answer rests on that no recorded read holds:
+            # that load alone, and the reason says what.)
+            self.assertEqual(
+                [why for why in reasons if why.startswith(loads)],
+                [reason] if not_held else [],
+            )
+            unknown = [why for why in reasons if why.startswith(SHADOW_NO_RECEIVER)]
+            if not_held:
+                pass
+            elif reason is not None and reason.startswith(SHADOW_NO_RECEIVER):
+                self.assertEqual(len(unknown), 1, reasons)
+                self.assertEqual(unknown[0], f"{reason} of the body, from {SHADOW_PARAMETER}")  # fmt: skip
+            else:
+                self.assertEqual(unknown, [])
+                consequences = (SHADOW_CALLEE, "an operand taken by value")
+                self.assertEqual(
+                    [why for why in reasons if why.startswith(consequences)], []
+                )
+            if mode == "shadow":
+                # Beside the engine a list whose checks count what a class
+                # has under a name is never run again (KEEPS).
+                if not self.armed(found, mode):
+                    self.assertEqual((found["again"], found["missed"]), ("", []))
+                continue
+            if reason is None:
+                self.assertEqual(found["status"], "replayable", found)
+            else:
+                self.assertTrue(found["status"].startswith("partial: " + reason), found)
+            if later == "DIFFERENT":
+                # The reads were of the recorded receiver: with another the
+                # list is not what the block makes, which is why the load
+                # from it is a reason.
+                self.assertTrue(found["again"].startswith("DIFFERENT"), found["again"])
+            elif later is not None:
+                self.assertEqual(found["missed"], [[later, 2]], found)
+                self.assertTrue(found["again"].startswith("equal on 0 later"), found)
+            else:
+                self.assertEqual(found["missed"], [], found)
+                self.assertTrue(found["again"].startswith("equal on 2 later"), found)
+                self.assertIn(", 0 not comparable", found["again"])
+            if name.startswith("known_bound"):
+                # The method the load made leaves the first block: stated
+                # as a method of that function and that receiver, beside
+                # the answer of the test.
+                self.assertEqual(found["stated"], 2, found)
 
     def test_a_callee_loaded_from_a_namespace_is_known_as_an_object(self):
         # The global itself, and a local the run stored it in: the list is

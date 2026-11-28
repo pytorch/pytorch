@@ -167,12 +167,16 @@ pub struct Origins {
 
 // What is known of a value the body hands on, asked where it leaves: whether
 // it is known which object it is, or its value only (known.rs Kind), the
-// input it is, what made it if it is not known, and the container its BUILD
-// made if no instruction has named it since.
+// whether a load of the run made it, the input it is, what made it if it is
+// not known, and the container its BUILD made if no instruction has named it
+// since.
 #[derive(Default)]
 pub struct Leaving {
     pub object: bool,
     pub value: bool,
+    // A bound method a load of the run made of a known function and a
+    // known receiver (known.rs Kind::Made).
+    pub made: bool,
     pub input: Option<u32>,
     pub maker: String,
     // (the template, its operands taken by value that are not known, those
@@ -407,7 +411,7 @@ impl Origins {
 
     // The value `at` of the body's activation is handed on by the block.
     pub fn leaving(&mut self, at: (u32, u32)) -> Leaving {
-        Leaving { object: self.known.object(at), value: self.known.lit(at), input: self.known.input(at), maker: self.known.maker(at).to_string(), built: self.built.remove(&at) }
+        Leaving { object: self.known.object(at), value: self.known.lit(at), made: self.known.kind(at) == Some(super::known::Kind::Made), input: self.known.input(at), maker: self.known.maker(at).to_string(), built: self.built.remove(&at) }
     }
 
     // Whether the object at `position` of what the run began on is `o`.

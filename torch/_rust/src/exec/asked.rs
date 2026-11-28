@@ -83,6 +83,12 @@ fn known() -> &'static Known {
     })
 }
 
+// What `__getattribute__` resolves to on a class that leaves it to object
+// (borrowed; NULL before init found it).
+pub(super) fn object_getattribute() -> *mut PyObject {
+    known().getattribute[0] as *mut PyObject
+}
+
 // Finds the builtins the questions are told by. Evaluates Python code: to
 // be called where no trace records (reads.rs's begin), before question.
 pub(super) fn init() {

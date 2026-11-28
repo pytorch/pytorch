@@ -23,6 +23,10 @@
 //                began on there: whatever the arrival has at that position;
 //       Led      an object the recorded reads lead to from what was there
 //                before the run, held weakly: that very object;
+//       Bound    a bound method that a load of the run made of a function
+//                and a receiver known.rs knows as objects (Kind::Made), both
+//                held weakly: a method of that function and that receiver.
+//                Every arrival makes its own: which object is not stated;
 //       Seq, Map an exact list, tuple or dict whose BUILD the run recorded
 //                and which no instruction has named since, with nothing in
 //                it taken by value that is not known: a new one of these.
@@ -36,8 +40,8 @@
 //     Ok(true) only for what it compared;
 //   - nothing kept here keeps an object of the program alive that has a
 //     finalizer or a weak reference: a Const and a kept input value are of
-//     the immutable classes, a Led and any other kept input is weak or an
-//     address.
+//     the immutable classes, a Led, the two of a Bound and any other kept
+//     input are weak or an address.
 // What it may not assume
 //   - that an object the reads lead to is the same on a later arrival: the
 //     reads are the check, asked before the list runs (again.rs), and the
@@ -57,6 +61,7 @@ pub enum Out {
     Const(Py<PyAny>),
     Input(u32),
     Led(Pin),
+    Bound(Pin, Pin),
     Seq(bool, Box<[Out]>),
     Map(Box<[Py<PyAny>]>, Box<[Out]>),
 }
@@ -95,6 +100,17 @@ impl Kept {
 }
 
 impl Out {
+    // The statement of the bound method `o` (the caller says a load of the
+    // run made it of a known function and a known receiver). None: `o` is
+    // no exact bound method, or one of the two takes no weak reference.
+    pub unsafe fn bound(o: *mut PyObject) -> Option<Out> {
+        unsafe {
+            let (function, receiver) = super::bound_method(o)?;
+            let (function, receiver) = (Pin::weak(function), Pin::weak(receiver));
+            (function.counts().is_none() && receiver.counts().is_none()).then_some(Out::Bound(function, receiver))
+        }
+    }
+
     // The statement of the container `o` that a BUILD of the run made as
     // `tmpl` (constants: `consts`). Each tensor in it becomes an output of
     // the list: its template goes to `outputs`, the tensor to `made`. None:
@@ -174,6 +190,11 @@ impl Out {
                     Some(true) => Ok(true),
                     Some(false) => differs(&format!("what the arrival began on at position {p}")),
                     None => Ok(false),
+                },
+                Out::Bound(function, receiver) if function.dead() || receiver.dead() => Ok(false),
+                Out::Bound(function, receiver) => match super::bound_method(o) {
+                    Some((f, r)) if function.is(f) && receiver.is(r) => Ok(true),
+                    _ => differs("a method of the function and the receiver its reads found"),
                 },
                 Out::Led(pin) if pin.dead() => Ok(false),
                 Out::Led(pin) => if pin.is(o) { Ok(true) } else { differs("the object its reads lead to") },

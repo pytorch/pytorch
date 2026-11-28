@@ -20,12 +20,19 @@
 //               on: a constant of the code object (the code holds it), an
 //               object a recorded read expects by identity, one of the
 //               objects there is exactly one of (None, True, False,
-//               Ellipsis, NotImplemented: singleton()). It implies Value.
+//               Ellipsis, NotImplemented: singleton()). It implies Value;
+//       Made    a bound method that an attribute load of the run made of a
+//               function and a receiver that are both known as objects:
+//               every arrival makes its own, of the same two. Its class
+//               and what it is made of are known (it implies Value: two
+//               methods of one function and one receiver are equal); which
+//               object it is, is never known.
 //     Produced: Object by a constant, by IsNone and by `is` (a bool), by a
 //     read reads.rs holds by identity; Value by an input the list is
 //     specialized on, by a read held by value (an exact int, float or str),
 //     by a key fact of a tensor; Object for any of these if the object is a
-//     singleton. A load or a store of a local keeps the kind, and so does
+//     singleton; Made by an attribute load whose row says its result is
+//     made. A load or a store of a local keeps the kind, and so does
 //     the instruction that names one result of an instruction that hands
 //     back several (PARTS).
 //     Consumed: an operand taken by value (origins.rs), the test of a
@@ -34,8 +41,9 @@
 //     dict item ask for Object: which object an operand is cannot be told
 //     from its value; the callee of an entry asks for Object too: the list
 //     calls the recorded callee, and only a callee that is the same object
-//     on every arrival is the one the body calls (record.rs). Nothing else
-//     of the neutral kinds asks about a value;
+//     on every arrival is the one the body calls (record.rs); so does the
+//     receiver of an attribute load (ATTRIBUTES). Nothing else of the
+//     neutral kinds asks about a value;
 //   - lit() is true only for a value that is a constant of the code object,
 //     a copy of one through locals the run itself stored, one record.rs
 //     set as a fact that the list checks (the key of an input or a result),
@@ -65,11 +73,48 @@
 //         itself known as an object: its row says the result is a function
 //         of the container's length and records that length before the
 //         test runs (reads::truth); asked: length_found;
+//       an attribute load (LoadAttr, LoadMethod) whose row records its own
+//         reads and says its result is an object those reads pin, or is
+//         made of one: ATTRIBUTES below; asked: attr_found;
 //     NOT in the list, with why: LoadDeref (no row says its result is what
 //     the read of the cell found; a cell the body's frame made is another
 //     on every call, and reads of it make the reads no check: reading.rs);
-//     an attribute of a module or an object, a method, a membership test
-//     (no row says what the lookup resolves to);
+//     an attribute load with no such row, a membership test (no row says
+//     what the lookup resolves to);
+//   - ATTRIBUTES. What a load of `receiver.name` gives is a function of
+//     which object the receiver is, of its class and of its dict; for a
+//     receiver that is a class, of its metaclass too. The reads recorded
+//     behind the load are reads of THAT receiver. So the result is known
+//     only where it is known which object the receiver is (a known Object;
+//     a tensor whose key the list compares or asserts: its class and the
+//     names of its own attributes are in the key), and then only where
+//     reads::attr_found says that the recorded reads hold EVERYTHING else
+//     the answer depends on (its head has the list, arm by arm):
+//       the item of the receiver's own dict or of an exact module's
+//         namespace: as the entry of that item holds it, an Object by
+//         identity, a Value for an exact int, float or str (another value
+//         there on a later arrival is a miss of that entry);
+//       what the receiver's class has under the name, handed over as it is
+//         (an object with no __get__), or handed back beside the receiver
+//         by a method load (a Python function, a method of C): an Object,
+//         held by the entry of that name of that class, beside the entry
+//         that the receiver's dict does not have the name;
+//       what a class that is itself the receiver has under the name (an
+//         object with no __get__, or one of the C classes that hand
+//         themselves over to a class): an Object, held by the entry of
+//         that name of that class, ONLY for a class whose metaclass cannot
+//         change and resolves names as `type` does: what a metaclass that
+//         can change answers (its __getattribute__, its __getattr__, a
+//         data descriptor it gains) is in no recorded read;
+//       a row whose result is Made (the load binds what the class has to
+//         the receiver): Made, if the result is an exact bound method of
+//         the receiver and of the exact Python function that entry of the
+//         class holds. A method of C bound to its receiver is not listed:
+//         a reason;
+//     a receiver that is not known is a reason that says so, and so is a
+//     load whose answer rests on anything the reads do not hold (a slot, a
+//     property, a `__getattr__`, a metaclass that can change): the reason
+//     says which;
 //   - PARTS. A method load hands back two values: (the function, the
 //     receiver) or (nothing, the attribute). What is known of each is kept
 //     by its place (parted) and taken by the instruction that names it
@@ -113,7 +158,7 @@ use pyo3::ffi::{self, PyObject};
 use crate::cfg::ir::{Op, ValueId};
 use crate::cfg::opcodes::*;
 use crate::exec::ffi::{tr_frame_builtins, tr_frame_globals};
-use crate::exec::reads;
+use crate::exec::reads::{self, Handed};
 use crate::exec::rules::{Enters, Read, Res, Row, Site};
 
 // What is asked behind an instruction of one of the kinds of FOUND (see the
@@ -128,6 +173,10 @@ pub enum Found {
     // The container a truth test measured, and whether the test is the
     // negation (UNARY_NOT).
     Length(*mut PyObject, bool),
+    // An attribute load: the receiver and the name; whether its row says
+    // the result is made of what is found; whether it is known which
+    // object the receiver is (ATTRIBUTES).
+    Attr { receiver: *mut PyObject, name: *mut PyObject, made: bool, known: bool },
 }
 
 // What the row of a truth test says its result is known by (see TRUTH at
@@ -158,11 +207,13 @@ impl Truth {
     }
 }
 
-// How a value is known (see the head of the file). Object implies Value.
+// How a value is known (see the head of the file). Object and Made imply
+// Value.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
     Value,
     Object,
+    Made,
 }
 
 // Whether there is exactly one object of what `o` is: None, True, False,
@@ -182,11 +233,16 @@ impl Kind {
 
 impl Found {
     // None: `op` is of no listed kind, or (a subscript) its dict or its key
-    // is not known.
-    pub unsafe fn of(op: &Op, row: Option<&Row>, site: &Site, args: &[ValueId], depth: u32, known: &Known) -> Option<Found> {
+    // is not known. `keyed`: whether a tensor is one whose key the list
+    // compares or asserts.
+    pub unsafe fn of(op: &Op, row: Option<&Row>, site: &Site, args: &[ValueId], depth: u32, known: &Known, keyed: impl Fn(*mut PyObject) -> bool) -> Option<Found> {
         unsafe {
             match (op, row) {
                 (Op::LoadGlobal(n), Some(row)) if row.result == Res::Pinned && matches!(row.reads, [Read::Global]) => Some(Found::Global(tr_frame_globals(site.frame), tr_frame_builtins(site.frame), *site.names.add(*n as usize))),
+                (Op::LoadAttr(n) | Op::LoadMethod(n), Some(row)) if matches!(row.result, Res::Pinned | Res::Made) && row.before.is_some() => {
+                    let receiver = *site.operands.first()?;
+                    (!receiver.is_null()).then(|| Found::Attr { receiver, name: *site.names.add(*n as usize), made: row.result == Res::Made, known: known.object((depth, args[0].0)) || keyed(receiver) })
+                }
                 (_, Some(row)) if row.result == Res::Pinned && row.before.is_some() => Some(Found::Pinned),
                 // Which container it is: a length read of another says nothing.
                 (_, Some(row)) if Truth::of(op, row) == Some(Truth::Length) => {
@@ -206,17 +262,31 @@ impl Found {
 
     // Whether reads.rs holds the read that gave `result`, and in which kind
     // that makes it known: an object, where the read expects that very
-    // object; a value, where it expects an equal one.
-    pub unsafe fn holds(&self, result: *mut PyObject) -> Option<Kind> {
+    // object; a value, where it expects an equal one. `apart`: a method
+    // load handed `result` back beside its receiver (PARTS). Err: it does
+    // not, with what is not held where the door says (an attribute load),
+    // else "".
+    pub unsafe fn holds(&self, result: *mut PyObject, apart: bool) -> Result<Kind, &'static str> {
         unsafe {
             let by_identity = match *self {
-                Found::Global(globals, builtins, name) => reads::global_found(globals, builtins, name, result)?,
-                Found::Pinned => reads::pinned(result).then_some(true)?,
-                Found::Item(dict, key) => reads::item_found(dict, key, result)?,
+                Found::Attr { known: false, .. } => return Err(""),
+                // Made of what the class has under the name, and of the
+                // receiver: that function is what the read holds.
+                Found::Attr { receiver, name, made: true, .. } => {
+                    let (function, bound_to) = super::bound_method(result).filter(|_| !apart).ok_or("the load did not make an exact bound method")?;
+                    if bound_to != receiver {
+                        return Err("the load made a method of another object than its receiver");
+                    }
+                    return reads::attr_found(receiver, name, function, Handed::Bound).map(|_| Kind::Made);
+                }
+                Found::Attr { receiver, name, .. } => reads::attr_found(receiver, name, result, if apart { Handed::Apart } else { Handed::AsItIs })?,
+                Found::Global(globals, builtins, name) => reads::global_found(globals, builtins, name, result).ok_or("")?,
+                Found::Pinned => reads::pinned(result).then_some(true).ok_or("")?,
+                Found::Item(dict, key) => reads::item_found(dict, key, result).ok_or("")?,
                 // By value: the answer is what that length makes it.
-                Found::Length(container, not) => reads::length_found(container).filter(|n| (result == ffi::Py_True()) == ((*n != 0) != not)).map(|_| false)?,
+                Found::Length(container, not) => reads::length_found(container).filter(|n| (result == ffi::Py_True()) == ((*n != 0) != not)).map(|_| false).ok_or("")?,
             };
-            Some(Kind::of(result, by_identity))
+            Ok(Kind::of(result, by_identity))
         }
     }
 }

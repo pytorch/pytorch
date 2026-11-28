@@ -308,6 +308,26 @@ pub unsafe fn immutable(x: *mut PyObject, depth: u8) -> bool {
     }
 }
 
+// The function and the receiver of `o`, if it is an exact bound method (of
+// a Python function or of anything else Python binds this way): read off the
+// object, which holds both for as long as it lives and never others.
+#[repr(C)]
+struct Method {
+    ob_base: PyObject,
+    function: *mut PyObject,
+    receiver: *mut PyObject,
+}
+
+pub unsafe fn bound_method(o: *mut PyObject) -> Option<(*mut PyObject, *mut PyObject)> {
+    unsafe {
+        if o.is_null() || ffi::Py_TYPE(o) != &raw mut crate::exec::ffi::PyMethod_Type {
+            return None;
+        }
+        let method = o as *mut Method;
+        Some(((*method).function, (*method).receiver))
+    }
+}
+
 // The repr of a plain value or of an exact tuple of those.
 unsafe fn plain_text(x: *mut PyObject) -> Option<String> {
     unsafe {

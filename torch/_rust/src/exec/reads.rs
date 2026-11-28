@@ -3583,6 +3583,244 @@ pub unsafe fn pinned(value: *mut PyObject) -> bool {
     standing().is_ok() && !value.is_null() && TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| t.entries.groups.iter().any(|g| g.items.iter().any(is))))
 }
 
+// How a load hands over what it found on a class (attr_found).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Handed {
+    // The result of the load is the object it found.
+    AsItIs,
+    // A method load handed back what it found and the receiver apart: the
+    // call behind it puts them together.
+    Apart,
+    // The load made an exact bound method of what it found and the receiver.
+    Bound,
+}
+
+// Whether no class that `tp` resolves a name through can change: itself and
+// its bases. (Python code makes no such class and assigns to none; C code
+// may make one over a base that can change.)
+unsafe fn never_changes(tp: *mut ffi::PyTypeObject) -> bool {
+    let mro = (*tp).tp_mro;
+    !mro.is_null() && ffi::PyTuple_Check(mro) != 0 && (0..ffi::PyTuple_GET_SIZE(mro)).map(|i| ffi::PyTuple_GET_ITEM(mro, i)).all(|c| ffi::PyType_Check(c) != 0 && tr_type_immutable(c as *mut ffi::PyTypeObject) != 0)
+}
+
+// The classes whose `__get__` answers the object itself where a class is
+// asked for it (no instance): a Python function, a property, and what C
+// code describes a member, a getset, a method and a slot by. The closed
+// list; none of them can change.
+unsafe fn itself_to_a_class(tp: *mut ffi::PyTypeObject) -> bool {
+    [&raw mut ffi::PyFunction_Type, &raw mut ffi::PyProperty_Type, &raw mut ffi::PyMemberDescr_Type, &raw mut ffi::PyGetSetDescr_Type, &raw mut ffi::PyMethodDescr_Type, &raw mut ffi::PyWrapperDescr_Type].contains(&tp)
+}
+
+impl Trace {
+    // Whether the entries expect the class `tp` to have `value` (NULL:
+    // nothing) under `name`: by identity always (Class::differing), through
+    // the class's bases as its lookup goes. A class that cannot change, with
+    // bases that cannot (never_changes), has no entry (looked): what it has under
+    // the name now is what it always has.
+    unsafe fn class_holds(&self, tp: *mut ffi::PyTypeObject, name: *mut PyObject, value: *mut PyObject) -> bool {
+        if tr_type_immutable(tp) != 0 {
+            return never_changes(tp) && tr_type_lookup(tp, name) == value;
+        }
+        let Some(class) = self.class_of.get(&(tp as usize)).map(|i| &self.entries.classes[*i]) else { return false };
+        class.names.iter().find(|(n, _)| n.as_ptr() == name).is_some_and(|(_, had)| pin::was(had, value))
+    }
+
+    // class_holds, for a name of the interpreter's own.
+    unsafe fn class_holds_special(&self, tp: *mut ffi::PyTypeObject, name: &std::ffi::CStr, value: *mut PyObject) -> bool {
+        let name = ffi::PyUnicode_InternFromString(name.as_ptr());
+        if name.is_null() {
+            ffi::PyErr_Clear();
+            return false;
+        }
+        let has = self.class_holds(tp, name, value);
+        ffi::Py_DECREF(name);
+        has
+    }
+
+    // Whether `d`, the object a class has under a name (NULL: nothing), is
+    // to every later arrival what it is to a load now: with `get`, an object
+    // with no `__get__` (a load hands it over as it is); without, no data
+    // descriptor (it does not hide an item of the receiver's dict). Of a
+    // class that cannot change: by the class's slots. Of one that can: only
+    // if the entries hold which class `d` is of and that this class has
+    // nothing under the names that would make `d` one. The hook behind a
+    // load does not record those: the `before` of the load's row does
+    // (reads::class_of), and a row that does not is not taken at its word.
+    unsafe fn no_descriptor(&self, d: *mut PyObject, get: bool) -> bool {
+        if d.is_null() {
+            return true;
+        }
+        let tp = ffi::Py_TYPE(d);
+        if tr_type_immutable(tp) != 0 {
+            return never_changes(tp) && if get { (*tp).tp_descr_get.is_none() } else { (*tp).tp_descr_set.is_none() };
+        }
+        let names: &[&std::ffi::CStr] = if get { &[c"__get__"] } else { &[c"__set__", c"__delete__"] };
+        self.is_typed(d) && names.iter().all(|name| self.class_holds_special(tp, name, std::ptr::null_mut()))
+    }
+
+    // Whether the entries hold which class `obj` is of: the class it is of
+    // now (of_class).
+    unsafe fn is_typed(&self, obj: *mut PyObject) -> bool {
+        self.entries.typed.iter().any(|t| t.obj.is(obj) && t.class.is(ffi::Py_TYPE(obj) as *mut PyObject))
+    }
+
+    // Whether the load handed `value`, which the class of its receiver has
+    // under the name, over in the way `handed`, and every later load that
+    // finds `value` there does: as it is, an object with no `__get__`
+    // (no_descriptor); apart, an object of a class that cannot change and
+    // that a method load does not bind (the flag the interpreter asks: a
+    // Python function, a method of C); bound, an exact Python function,
+    // which a load from an instance always binds to the instance.
+    unsafe fn hands_over(&self, value: *mut PyObject, handed: Handed) -> Result<(), &'static str> {
+        let tp = ffi::Py_TYPE(value);
+        let ok = match handed {
+            Handed::AsItIs => self.no_descriptor(value, true),
+            Handed::Apart => tr_type_immutable(tp) != 0 && never_changes(tp) && ffi::PyType_GetFlags(tp) & ffi::Py_TPFLAGS_METHOD_DESCRIPTOR != 0,
+            Handed::Bound => tp == &raw mut ffi::PyFunction_Type,
+        };
+        if ok { Ok(()) } else { Err("what the class has under the name is not surely handed over the same way by a later load") }
+    }
+
+    // attr_found for a name the class `tp` of the receiver answers alone.
+    unsafe fn on_class(&self, tp: *mut ffi::PyTypeObject, name: *mut PyObject, value: *mut PyObject, handed: Handed) -> Result<bool, &'static str> {
+        if !self.class_holds(tp, name, value) {
+            return Err("no entry expects the class of the receiver to have, under the name, what the load found");
+        }
+        self.hands_over(value, handed).map(|()| true)
+    }
+
+    // attr_found for a name the receiver's own dict (a module's) has.
+    unsafe fn in_dict(&self, tp: *mut ffi::PyTypeObject, dict: *mut PyObject, name: *mut PyObject, value: *mut PyObject, handed: Handed) -> Result<bool, &'static str> {
+        if handed != Handed::AsItIs {
+            return Err("an item of a dict is handed over as it is");
+        }
+        if !self.no_descriptor(tr_type_lookup(tp, name), false) {
+            return Err("what the class of the receiver has under the name is not surely no data descriptor on a later arrival");
+        }
+        self.found(dict, name, value).ok_or("no entry expects the receiver's dict to have, under the name, what the load found")
+    }
+}
+
+// A load of the attribute `name` from `obj` found `value` where the
+// interpreter's own lookup finds a name, and handed it over in the way
+// `handed`. Ok: the recorder's Trace holds EVERYTHING that answer depends
+// on besides which object `obj` is (the caller's to know), as entries a
+// later arrival is held to; true where they expect the same object, false
+// where the same value (an item that is an exact int, float or str). Err:
+// what is not held. Arm by arm, what the answer depends on and which entry
+// holds it. "The hook" is Trace::attr, which ran behind this very load and
+// asks where the name is found by the question asked here (tr_attr_home; a
+// tensor as there: one with no dict is not asked for one). What only the
+// `before` of the load's row records is ASKED FOR here (is_typed,
+// no_descriptor): a row is not taken at its word.
+//   A TENSOR, the name not among its own attributes (as 1). Which class it
+//     is of and the names of its own attributes: its key, which the caller
+//     knows it by, so no tensor that has the name of its own arrives (the
+//     hook refuses one that has: nothing stands). What the class has under
+//     the name: the hook's entry, asked here. What answers in the lookup's
+//     place: the hook's entry of the class under `__getattribute__`, which
+//     must expect object's own (asked here: the hook records whatever is
+//     there). `__getattr__` answers only for a name that is nowhere.
+//   0, 1: AN OBJECT WHOSE CLASS ALONE ANSWERS. Which class the object is
+//     of, what that class has under `__getattribute__` and `__getattr__`,
+//     which dict the object has and that the dict does not have the name:
+//     the hook's entries (typed, resolves, dicted, the absent item), for a
+//     class that can change; one that cannot (0: and its objects have no
+//     dict) needs none: its objects cannot be given another class. What the
+//     class has under the name: the hook's entry, asked here, which goes
+//     through the bases as the lookup does. How that object is handed over:
+//     hands_over. The metaclass of the class is not asked by a load from an
+//     instance (object's lookup reads the dicts of the class and its bases).
+//   2: THE OBJECT'S OWN DICT HAS THE NAME. The item: the entry asked here.
+//     Which class, which dict, `__getattribute__`, `__getattr__` and what
+//     the class has under the name (identity): the hook's entries. That
+//     this last is no data descriptor, which would answer in the item's
+//     place: no_descriptor.
+//   4: A MODULE'S DICT HAS THE NAME. The item: the entry asked here. A
+//     module has one dict for good. Only an exact module: the class of
+//     modules cannot change and answers as the lookup of an object does,
+//     then by the dict; that it has no data descriptor under the name is
+//     asked here. A module CAN be given another class (`m.__class__ =
+//     Sub`), and the hook records nothing of that for an exact module: the
+//     entry that the module is of the class of modules (the row's:
+//     reads::class_is) is asked for here.
+//   5: A CLASS IS THE RECEIVER. What the class and its bases have under the
+//     name: the hook's entry, asked here. The rest is the METACLASS's: its
+//     `__getattribute__` (which may answer anything), its `__getattr__`, a
+//     data descriptor it has under the name, and which metaclass the class
+//     is of. The hook records none of them, so only a metaclass that
+//     cannot change, with bases that cannot, that resolves a name by the
+//     function `type` does (tp_getattro) and has no data descriptor under
+//     the name is taken: all four are then what they always are (a class
+//     of such a metaclass cannot be given another: only a class that can
+//     change can be assigned). How the object is handed over: a class
+//     hands over as it is an object with no `__get__` (no_descriptor) and
+//     the closed list of C classes whose `__get__` answers the object
+//     itself to a class (itself_to_a_class).
+//   3, -1 AND ANY OTHER: a slot, a property, a field of C, a class that
+//     resolves names its own way: Err. No entry asked here holds what such
+//     a load gives.
+pub unsafe fn attr_found(obj: *mut PyObject, name: *mut PyObject, value: *mut PyObject, handed: Handed) -> Result<bool, &'static str> {
+    if obj.is_null() || value.is_null() {
+        return Err("the load gave nothing");
+    }
+    if standing().is_err() {
+        return Err("the reads of the run do not stand");
+    }
+    let tp = ffi::Py_TYPE(obj);
+    let is_tensor = tensor(obj);
+    // No code of the program runs here (the recorder asks behind an
+    // instruction, where a frame of the program's would be one that no
+    // instruction called): the question looks the name up in the dict of
+    // an object, and the dict's own lookup compares a key of a class of
+    // the program's by that class's `__eq__`. Only a dict whose every key
+    // is a str or an int is asked (plain); a module and a class are not
+    // looked up in by the question at all.
+    let has = if ffi::PyType_Check(obj) != 0 || ffi::PyModule_Check(obj) != 0 { std::ptr::null_mut() } else { tr_instance_dict(obj) };
+    if !has.is_null() && (ffi::PyDict_Check(has) == 0 || !plain(has)) {
+        return Err("the receiver's dict has a key that is neither a str nor an int: looking the name up in it may run code of the program");
+    }
+    let mut dict = std::ptr::null_mut();
+    let home = if is_tensor && has.is_null() { 1 } else { tr_attr_home(obj, name, &mut dict, is_tensor as std::ffi::c_int) };
+    let found = TRACE.with_borrow(|t| {
+        let t = t.as_ref().ok_or("the reads of the run are gone")?;
+        match home {
+            1 if is_tensor => {
+                let own = asked::object_getattribute();
+                if own.is_null() || !t.class_holds_special(tp, c"__getattribute__", own) {
+                    return Err("no entry expects the class of the tensor to resolve a name as object does");
+                }
+                t.on_class(tp, name, value, handed)
+            }
+            0 | 1 => t.on_class(tp, name, value, handed),
+            2 => t.in_dict(tp, dict, name, value, handed),
+            4 if tp != &raw mut ffi::PyModule_Type => Err("the receiver is a module of a class of the program's"),
+            4 if !t.is_typed(obj) => Err("no entry expects the module to be of the class of modules"),
+            4 => t.in_dict(tp, dict, name, value, handed),
+            5 => {
+                let meta = tp;
+                if tr_type_immutable(meta) == 0 || !never_changes(meta) || (*meta).tp_getattro.map(|f| f as usize) != (*(&raw mut ffi::PyType_Type)).tp_getattro.map(|f| f as usize) {
+                    return Err("the receiver is a class whose metaclass can change, or resolves a name its own way: nothing recorded holds what the metaclass answers");
+                }
+                let by_meta = tr_type_lookup(meta, name);
+                if !by_meta.is_null() && (*ffi::Py_TYPE(by_meta)).tp_descr_set.is_some() {
+                    return Err("the metaclass of the receiver answers the name itself (a data descriptor)");
+                }
+                if !t.class_holds(obj as *mut ffi::PyTypeObject, name, value) {
+                    return Err("no entry expects the class to have, under the name, what the load found");
+                }
+                if handed != Handed::AsItIs {
+                    return Err("a class hands over what it has as it is, or what its `__get__` makes of it");
+                }
+                if itself_to_a_class(ffi::Py_TYPE(value)) || t.no_descriptor(value, true) { Ok(true) } else { Err("what the class has under the name is not surely handed over the same way by a later load") }
+            }
+            _ => Err("the name is found where no entry asked here holds it (a slot, a property, a field of C, a class that resolves names its own way)"),
+        }
+    });
+    ffi::Py_XDECREF(dict);
+    found
+}
+
 // The length of the dict, list or set `holder` was read (a truth test): how
 // many items it holds now, if an entry stands for that: the length the run
 // first read of it (or what it held when it was first read whole), with
