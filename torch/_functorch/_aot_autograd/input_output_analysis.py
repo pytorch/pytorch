@@ -22,9 +22,9 @@ from torch._C._dynamo.guards import (
 )
 from torch._dynamo.source import (
     ConstantSource,
-    get_global_source_name,
-    get_local_source_name,
     GlobalSource,
+    is_from_global_source,
+    is_from_local_source,
 )
 from torch._environment import is_fbcode
 from torch._functorch._aot_autograd.schemas import PlainTensorMeta
@@ -448,6 +448,7 @@ def compute_overlapping_inputs(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
     aliased_input_indices: list[int],
+    *,
     use_partition_guard: bool,
 ) -> set[int]:
     num_aliases = len(aliased_input_indices)
@@ -548,7 +549,8 @@ def add_input_mutation_storage_overlap_partition_guard(
 
     arg_sources = aot_config.aot_autograd_arg_pos_to_source
     # AOTDedupeWrapper drops duplicated inputs but not their sources, so the
-    # positions no longer line up.
+    # positions no longer line up. Such graphs get no overlap guard at all:
+    # compute_overlapping_inputs skips StorageOverlap when this guard is on.
     if not arg_sources or len(arg_sources) != len(fwd_inputs):
         return
 
@@ -565,7 +567,7 @@ def add_input_mutation_storage_overlap_partition_guard(
             # Guards only see the frame's locals and globals, not values Dynamo
             # creates, such as nn.Parameter(x) built in the frame or
             # random.random() results.
-            or not (get_local_source_name(source) or get_global_source_name(source))
+            or not (is_from_local_source(source) or is_from_global_source(source))
         ):
             continue
         tensor_indices.append(i)
@@ -580,12 +582,13 @@ def add_input_mutation_storage_overlap_partition_guard(
     by_storage: dict[StorageWeakRef, list[int]] = {}
     for i, t in enumerate(selected_inputs):
         by_storage.setdefault(StorageWeakRef(t.untyped_storage()), []).append(i)
+    storage_groups = tuple(tuple(g) for g in by_storage.values() if len(g) > 1)
+    partition: tuple[tuple[int, ...], ...] = ()
+    # Only views of one storage can overlap.
+    if storage_groups:
+        partition = _storage_overlap_partition(aot_config, selected_inputs)
     tracing_context.guards_context.aotautograd_guards.append(
-        StorageOverlapPartition(
-            selected_sources,
-            _storage_overlap_partition(aot_config, selected_inputs),
-            tuple(tuple(g) for g in by_storage.values() if len(g) > 1),
-        )
+        StorageOverlapPartition(selected_sources, partition, storage_groups)
     )
 
 

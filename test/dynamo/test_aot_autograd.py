@@ -1914,7 +1914,12 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
 
         compiler = _AOTGuardCapture()
         args = [torch.ones(4) for _ in range(6)]
-        torch.compile(f, backend=compiler)(*args)
+        # Inputs on separate storages can't overlap, so the scan is skipped.
+        with patch(
+            "torch._functorch._aot_autograd.input_output_analysis._storage_overlap_partition"
+        ) as partition_scan:
+            torch.compile(f, backend=compiler)(*args)
+        partition_scan.assert_not_called()
 
         partition_guards = compiler.partition_guards()
         self.assertEqual(len(partition_guards), 1)
