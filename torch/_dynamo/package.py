@@ -803,7 +803,6 @@ def _get_code_source(
 
     def _find_code_source(obj: Any) -> str | None:
         nonlocal toplevel
-        nonlocal seen
         if obj in seen:
             return None
 
