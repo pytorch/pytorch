@@ -15592,10 +15592,6 @@ op_db: list[OpInfo] = [
             DecorateInfo(unittest.skip("chunked op falls back to reference under "
                                        "torch.jit.trace; covered by unchunked variant"),
                          "TestNNCOpInfo", "test_nnc_correctness"),
-            # The dot.default decomposition doesn't match the fp32-accumulated bf16 dot
-            # closely enough (hardware-dependent; seen on CUDA, reported on CPU).
-            DecorateInfo(unittest.skip("dot.default decomposition precision mismatch"),
-                         "TestDecomp", "test_comprehensive", dtypes=(torch.bfloat16,)),
             DecorateInfo(unittest.skip("Inconsistent accuracy"),
                          "TestConsistency", "test_output_match",
                          dtypes=(torch.float16, torch.bfloat16),
@@ -23391,9 +23387,6 @@ if "cutedsl" in dsl_ops_by_dsl:
             check_batched_grad=False,
             check_batched_gradgrad=False,
             skips=_cutedsl_lce_skips + (
-                # As on the "chunked_none" variant.
-                DecorateInfo(unittest.skip("dot.default decomposition precision mismatch"),
-                             "TestDecomp", "test_comprehensive", dtypes=(torch.bfloat16,)),
                 # Recompute-in-backward is not vmap-over-grad compatible, as on
                 # the "chunked_none" variant.
                 DecorateInfo(unittest.expectedFailure, "TestOperatorsDevice",
