@@ -16,6 +16,12 @@ MPSEvent::~MPSEvent() {
 
 void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
   TORCH_INTERNAL_ASSERT(!m_enable_timing || syncEvent, "Timing-enabled MPS events must commit when recorded");
+  if (m_enable_timing) {
+    // A timing event's command buffer must end at the commit below, so raise before recording anything if it cannot
+    TORCH_CHECK((stream ? stream : m_stream)->reserveCommit(),
+                "Cannot record a timing event: too many command buffers are pending behind a host signal wait on "
+                "this stream. Call torch.mps.Event.signal for the pending torch.mps.Event.wait(value=...) first.");
+  }
   if (stream) {
     m_stream = stream;
   }
@@ -54,8 +60,7 @@ void MPSEvent::recordLocked(bool syncEvent, MPSStream* stream) {
   [commandBuffer encodeSignalEvent:m_event value:signalCounter];
   m_recorded.store(true);
   if (syncEvent) {
-    // A timing event's command buffer must end here, so its commit is not deferrable
-    m_stream->synchronize(SyncType::COMMIT, !m_enable_timing);
+    m_stream->synchronize(SyncType::COMMIT);
   }
 }
 
@@ -86,7 +91,7 @@ void MPSEvent::record(bool needsLock, bool syncEvent, MPSStream* stream) {
     return;
   }
   MPSStream* dispatch_stream = stream ? stream : m_stream;
-  dispatch_sync(dispatch_stream->queue(), ^() {
+  dispatch_sync_with_rethrow(dispatch_stream->queue(), ^() {
     @autoreleasepool {
       recordLocked(syncEvent, stream);
     }

@@ -9488,6 +9488,10 @@ class TestMPS(TestCaseMPS):
         start.record()
         x = x @ x
         end.record()
+        # Timing records are never deferred, so they must raise before Metal's limit of 64 uncompleted command buffers
+        with self.assertRaisesRegex(RuntimeError, "pending behind a host signal wait"):
+            for _ in range(64):
+                torch.mps.Event(enable_timing=True).record()
         event.signal(1)
         self.assertGreater(start.elapsed_time(end), 0)
 

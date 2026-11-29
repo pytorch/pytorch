@@ -67,7 +67,11 @@ class Event:
             event recorded after the wait. Keep the event alive until it is
             signalled. If the signal does not arrive before Metal's command
             buffer timeout, the wait fails and a ``RuntimeError`` is raised at
-            a later synchronization point.
+            a later synchronization point. Each :meth:`record` of an event
+            created with ``enable_timing=True`` needs a command buffer of its
+            own, and Metal limits how many can be pending, so it raises a
+            ``RuntimeError`` once too many are pending behind an unsignalled
+            host wait.
 
         Args:
             stream (torch.mps.Stream, torch.Stream, optional): Uses ``torch.mps.current_stream()`` if no stream is specified.

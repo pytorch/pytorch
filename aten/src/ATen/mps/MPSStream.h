@@ -84,7 +84,7 @@ class TORCH_API MPSStream {
   // is only valid for the rest of that block.
   MTLComputeCommandEncoder_t commandEncoder();
   void endKernelCoalescing();
-  void synchronize(SyncType syncType, bool deferrable = true);
+  void synchronize(SyncType syncType);
   // Commits once enough kernels are encoded, so that the GPU runs them while the host keeps encoding
   void commitIfNeeded();
   void copy(MTLBuffer_t srcBuffer,
@@ -121,10 +121,14 @@ class TORCH_API MPSStream {
   }
 
   // Any caller that encodes a host signal wait into `commandBuffer` must call this function, so that the commits
-  // behind the wait stay bounded, see `commit`.
+  // behind the wait stay bounded, see `willCommit`.
   void markHostWaitEncoded() {
     _hasHostWait = true;
   }
+
+  // Makes the next commit undeferrable, for a caller whose command buffer must end at that commit. Returns false,
+  // and the caller must raise, when too many command buffers are in flight behind a host signal wait for that.
+  bool reserveCommit();
 
   /// Get the MPS device index that this stream is associated with.
   c10::DeviceIndex device_index() const {
@@ -165,12 +169,17 @@ class TORCH_API MPSStream {
   bool _enableCommitAndContinue = true;
   uint32_t _kernelsSinceCommit = 0;
   static constexpr uint32_t kMaxCommandBuffersInFlight = 32;
+  // For reserved commits. Halfway between kMaxCommandBuffersInFlight and Metal's limit of 64.
+  static constexpr uint32_t kMaxCommandBuffersBehindHostWait = 48;
   std::atomic<uint32_t> _commandBuffersInFlight{0};
-  // Whether the current command buffer has a host signal wait, and how many such command buffers are in flight
+  // Whether the current command buffer has a host signal wait, how many such command buffers are in flight, and
+  // how many command buffers in flight were committed with or behind one of those
   bool _hasHostWait = false;
   std::atomic<uint32_t> _hostWaitsInFlight{0};
-  // Whether a commit was deferred, for a completion handler to retry
+  std::atomic<uint32_t> _commandBuffersBehindHostWait{0};
+  // Whether a commit was deferred, for a completion handler to retry, and whether the next one was reserved
   std::atomic<bool> _commitDeferred{false};
+  bool _commitReserved = false;
   // Buffer that contains last raised error
   MTLBuffer_t _errorBuffer = nil;
   // First execution error reported by an asynchronously committed command buffer
@@ -184,10 +193,12 @@ class TORCH_API MPSStream {
   std::optional<CommandBufferError> _commandBufferError;
 
   // use synchronize() to access any of these commit functions outside MPSStream
-  void commit(bool deferrable = true);
+  void commit();
   void commitAndWait();
   void commitAndContinue();
   void flush();
+  // Every commit but commitAndWait's goes through here. Returns false if the commit is deferred instead.
+  bool willCommit();
   // records execution errors of the current command buffer once it completes
   void addErrorHandler();
   void recordCommandBufferError(CommandBufferError error);

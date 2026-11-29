@@ -15,12 +15,13 @@
 @end
 
 @interface MPSStreamCommandBuffer : MPSCommandBuffer
-@property(nonatomic) std::function<void()> willCommitAndContinue;
+@property(nonatomic) std::function<bool()> willCommitAndContinue;
 @end
 @implementation MPSStreamCommandBuffer
 - (void)commitAndContinue {
-  _willCommitAndContinue();
-  [super commitAndContinue];
+  if (_willCommitAndContinue()) {
+    [super commitAndContinue];
+  }
 }
 @end
 
@@ -82,9 +83,10 @@ MPSStream::~MPSStream() {
 }
 
 MPSCommandBuffer* MPSStream::commandBuffer() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (!_commandBuffer) {
     auto cb = [[MPSStreamCommandBuffer alloc] initWithCommandBuffer:[_commandQueue commandBuffer]];
-    cb.willCommitAndContinue = [this] { addErrorHandler(); };
+    cb.willCommitAndContinue = [this] { return willCommit(); };
     _commandBuffer = cb;
   }
   return _commandBuffer;
@@ -95,6 +97,7 @@ id<MTLDevice> MPSStream::device() const {
 }
 
 id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (!_commandEncoder) {
     _commandEncoder = [commandBuffer() computeCommandEncoder].retain;
   }
@@ -116,14 +119,14 @@ void MPSStream::commitIfNeeded() {
   }
 }
 
-void MPSStream::synchronize(SyncType syncType, bool deferrable) {
+void MPSStream::synchronize(SyncType syncType) {
   endKernelCoalescing();
   switch (syncType) {
     case SyncType::NONE:
       // typically in GPU to GPU copies we won't commit explicitly
       break;
     case SyncType::COMMIT:
-      commit(deferrable);
+      commit();
       break;
     case SyncType::COMMIT_ADAPTIVE:
       // the adaptive commit only commits if we hit the low watermark memory threshold
@@ -142,28 +145,36 @@ void MPSStream::synchronize(SyncType syncType, bool deferrable) {
   }
 }
 
-void MPSStream::commit(bool deferrable) {
+void MPSStream::commit() {
   _kernelsSinceCommit = 0;
-  // A command buffer committed behind a host signal wait cannot complete before the host signals, and the
-  // calling thread may be the one that has to signal (torch.mps.Event.signal). Those commits must not add up
-  // to the 64 uncompleted command buffers at which Metal blocks the caller (see commitIfNeeded), so past
-  // kMaxCommandBuffersInFlight keep encoding into the current command buffer. A completion handler retries.
-  const auto mustDefer = [this] {
-    return _hostWaitsInFlight > 0 && _commandBuffersInFlight >= kMaxCommandBuffersInFlight;
-  };
-  if (deferrable && mustDefer()) {
-    _commitDeferred = true;
-    // A handler that ran before the flag was set does not retry, so check again
-    if (mustDefer()) {
-      return;
-    }
-  }
-  _commitDeferred = false;
   if (_enableCommitAndContinue) {
     [commandBuffer() commitAndContinue];
   } else {
     flush();
   }
+}
+
+bool MPSStream::willCommit() {
+  // Nothing committed behind an unsignalled host wait completes, and the caller may be the thread that has to signal,
+  // so such commits must stay well below the 64 at which Metal blocks the caller. A completion handler retries.
+  const auto mustDefer = [this] {
+    return _hostWaitsInFlight > 0 && _commandBuffersInFlight >= kMaxCommandBuffersInFlight;
+  };
+  if (!std::exchange(_commitReserved, false) && mustDefer()) {
+    _commitDeferred = true;
+    // A handler that ran before the flag was set does not retry, so check again
+    if (mustDefer()) {
+      return false;
+    }
+  }
+  _commitDeferred = false;
+  addErrorHandler();
+  return true;
+}
+
+bool MPSStream::reserveCommit() {
+  _commitReserved = _commandBuffersBehindHostWait < kMaxCommandBuffersBehindHostWait;
+  return _commitReserved;
 }
 
 void MPSStream::commitAndWait() {
@@ -183,6 +194,8 @@ void MPSStream::commitAndWait() {
 
   if (_commandBuffer) {
     [_commandBuffer commit];
+    _hasHostWait = false;
+    _commitDeferred = false;
     [_commandBuffer waitUntilCompleted];
     // check the status directly, as the completed handlers may not have run yet
     CommandBufferError error;
@@ -194,8 +207,6 @@ void MPSStream::commitAndWait() {
     checkLastError();
   }
   _hasWorkSinceQuerySignal = false;
-  _hasHostWait = false;
-  _commitDeferred = false;
 }
 
 void MPSStream::commitAndContinue() {
@@ -205,6 +216,7 @@ void MPSStream::commitAndContinue() {
 }
 
 void MPSStream::endKernelCoalescing() {
+  dispatch_assert_queue_debug(_serialQueue);
   if (_commandEncoder) {
     [_commandEncoder endEncoding];
     [_commandEncoder release];
@@ -213,8 +225,7 @@ void MPSStream::endKernelCoalescing() {
 }
 
 void MPSStream::flush() {
-  if (_commandBuffer) {
-    addErrorHandler();
+  if (_commandBuffer && willCommit()) {
     [_commandBuffer commit];
     // if commitAndContinue is disabled (e.g., for Profiler), we keep the command
     // buffer so we could wait on it later, if required.
@@ -238,10 +249,17 @@ void MPSStream::addErrorHandler() {
   if (hasHostWait) {
     ++_hostWaitsInFlight;
   }
+  const bool behindHostWait = _hostWaitsInFlight > 0;
+  if (behindHostWait) {
+    ++_commandBuffersBehindHostWait;
+  }
   [commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
     --_commandBuffersInFlight;
     if (hasHostWait) {
       --_hostWaitsInFlight;
+    }
+    if (behindHostWait) {
+      --_commandBuffersBehindHostWait;
     }
     if (_commitDeferred) {
       dispatch_async(_serialQueue, ^() {

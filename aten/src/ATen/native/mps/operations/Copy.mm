@@ -192,7 +192,9 @@ static std::pair<id<MTLBuffer>, NSUInteger> buffer_with_offset_from_tensor(const
     // Mark the buffer so that if it is freed while this copy's blit is still in
     // flight, the allocator defers recycling it instead of handing it to a new
     // allocation that could CPU-overwrite it before the GPU is done.
-    at::mps::getIMPSAllocator()->recordEvents({pinned});
+    dispatch_sync_with_rethrow(getCurrentMPSStream()->queue(), ^() {
+      at::mps::getIMPSAllocator()->recordEvents({pinned});
+    });
     return {__builtin_bit_cast(id<MTLBuffer>, pinned), static_cast<NSUInteger>(byte_offset)};
   }
   id<MTLDevice> device = MPSDevice::getInstance()->device();
