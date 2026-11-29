@@ -3289,7 +3289,9 @@ class GraphModule(torch.nn.Module):
         views = [c.real, c.imag, torch.view_as_real(c), torch.view_as_complex(r)]
         for view in views:
             torch._dynamo.reset()
-            self.assertEqual(f(view), compiled_f(view))
+            out_ref, out_test = f(view), compiled_f(view)
+            self.assertEqual(out_ref.a, out_test.a)
+            self.assertEqual(out_ref.b, out_test.b)
 
     @parametrize("dynamic", [True, False])
     def test_mark_static_with_subclass_desugaring(self, dynamic):

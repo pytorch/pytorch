@@ -1432,9 +1432,9 @@ class MetaConverter(Generic[_TensorT]):
                     not t.is_traceable_wrapper_subclass
                     and not is_traceable_wrapper_subclass(base)
                 ):
-                    # Dense -> Dense view case uses as_strided() to construct view relationship.
-                    # TODO: Change this logic to use view replay for consistency?
-                    # It's likely there is no view func available.
+                    # as_strided() can't change dtype, so convert the base first.
+                    # The view replay path below must not do this: the view func
+                    # (e.g. view_as_real) already replays the dtype change.
                     def is_c_of_r(
                         complex_dtype: torch.dtype, real_dtype: torch.dtype
                     ) -> bool:
@@ -1444,8 +1444,8 @@ class MetaConverter(Generic[_TensorT]):
                             == real_dtype
                         )
 
-                    # Native fallback conversion excludes Fake, but dtype
-                    # replay needs fake dispatch to wrap its Meta output.
+                    # Native fallback conversion excludes Fake, but dtype conversion
+                    # and view replay (below) need fake dispatch to wrap their Meta outputs.
                     with (
                         torch._C._SetExcludeDispatchKeyGuard(
                             torch._C.DispatchKey.Fake, False
@@ -1467,6 +1467,8 @@ class MetaConverter(Generic[_TensorT]):
                             # that hasn't been handled here
                             base = self._checked_cast_tensor_t(base.view(t.dtype))
 
+                    # Dense -> Dense view case uses as_strided() to construct view relationship.
+                    # TODO: Change this logic to use view replay for consistency?
                     with maybe_suppress():
                         return self._checked_cast_tensor_t(
                             base.as_strided(sizes, strides, storage_offset)
@@ -1584,13 +1586,20 @@ class MetaConverter(Generic[_TensorT]):
                     raise AssertionError("t.view_func must not be None for view replay")
                 # NB: we do NOT suppress guards here, we need to remove ephemeral
                 # sources
-                fake_t = t.view_func.apply(
-                    t,
-                    base,
-                    # pyrefly: ignore[bad-argument-type]
-                    symint_visitor_fn,
-                    tensor_visitor_fn,
-                )
+                with (
+                    torch._C._SetExcludeDispatchKeyGuard(
+                        torch._C.DispatchKey.Fake, False
+                    )
+                    if self.cpp_fakes
+                    else contextlib.nullcontext()
+                ):
+                    fake_t = t.view_func.apply(
+                        t,
+                        base,
+                        # pyrefly: ignore[bad-argument-type]
+                        symint_visitor_fn,
+                        tensor_visitor_fn,
+                    )
 
                 # Ensure the output has symbolic shapes according to the outer symbolic context.
                 # These checks should simplify out any symbols created for closed-over view func
