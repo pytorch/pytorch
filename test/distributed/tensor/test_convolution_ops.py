@@ -48,21 +48,25 @@ def _conv_fn(
         module.register_parameter(name, dist_param)
 
 
-def _distribute(tensor, device_mesh, placements):
-    """Like distribute_tensor, but also supports one Partial("sum") placement."""
-    mesh_dim = next((i for i, p in enumerate(placements) if p.is_partial()), None)
-    if mesh_dim is None:
-        return distribute_tensor(tensor, device_mesh, placements)
-    # Summing over a sharded leading dim gives each rank a different partial value.
-    size = device_mesh.size(mesh_dim)
-    parts = torch.stack([tensor * (i + 1) for i in range(size)])
-    parts = parts / sum(range(1, size + 1))
-    shifted = [Shard(p.dim + 1) if p.is_shard() else p for p in placements]
-    shifted[mesh_dim] = Shard(0)
-    return distribute_tensor(parts, device_mesh, shifted).sum(0)
-
-
 class _ConvolutionRedistributeMixin:
+    def _distribute(self, tensor, device_mesh, placements):
+        """Like distribute_tensor, but a Partial("sum") value differs on each rank.
+
+        Supports at most one Partial placement.
+        """
+        mesh_dim = next((i for i, p in enumerate(placements) if p.is_partial()), None)
+        if mesh_dim is None:
+            return distribute_tensor(tensor, device_mesh, placements)
+        # Sum over a sharded leading dim that holds one partial value per rank.
+        size = device_mesh.size(mesh_dim)
+        parts = torch.stack([tensor * (i + 1) for i in range(size)])
+        parts = parts / sum(range(1, size + 1))
+        shifted = [Shard(p.dim + 1) if p.is_shard() else p for p in placements]
+        shifted[mesh_dim] = Shard(0)
+        result = distribute_tensor(parts, device_mesh, shifted).sum(0)
+        self.assertEqual(result.placements, tuple(placements))
+        return result
+
     def _check_dtensor(self, dt, expected):
         expected = expected.detach()
         self.assertEqual(dt.shape, expected.shape)
@@ -85,7 +89,7 @@ class _ConvolutionRedistributeMixin:
         replicate = [Replicate()] * mesh.ndim
         all_placements = (x_placements, w_placements, replicate)
         dts = [
-            _distribute(t, mesh, p).detach().requires_grad_()
+            self._distribute(t, mesh, p).detach().requires_grad_()
             for t, p in zip((x, w, b), all_placements, strict=True)
         ]
         out = conv(*dts, **kw)
@@ -483,7 +487,7 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
         op = torch.ops.aten.convolution_backward.default
         args = ([6], [1], [1], [1], False, [0], 1, output_mask)
         dts = [
-            _distribute(t, mesh, [p])
+            self._distribute(t, mesh, [p])
             for t, p in ((grad, grad_placement), (x, x_placement), (w, w_placement))
         ]
         for dt, ref in zip(op(*dts, *args), op(grad, x, w, *args), strict=True):
@@ -610,7 +614,8 @@ class DistConvolution2DMeshTest(_ConvolutionRedistributeMixin, DTensorTestBase):
             ([Replicate(), Shard(1)], [Shard(0), Replicate()], replicate),
         ):
             with self.subTest(x=x_placements, w=w_placements):
-                self._check_conv(mesh, x, w, x_placements, w_placements, out_placements)
+                placements = (x_placements, w_placements, out_placements)
+                self._check_conv(mesh, x, w, *placements, padding=1)
 
 
 class DistConvolutionCompileTest(DTensorTestBase):

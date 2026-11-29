@@ -269,11 +269,19 @@ def _propagate_and_redistribute(
     if output_sharding.needs_redistribute:
         if output_sharding.redistribute_schema is None:
             raise AssertionError("redistribute schema should not be None")
-        dispatcher.redistribute_local_args(
-            op_info,
-            output_sharding.redistribute_schema,
-            output_sharding.use_val_from_redistribute_schema,
+        # _dispatch imports this module, so import it here to avoid a cycle
+        from torch.distributed.tensor._dispatch import (
+            _ignore_fresh_unbacked_symbols_for_dtensor_tracing,
         )
+
+        with _ignore_fresh_unbacked_symbols_for_dtensor_tracing(
+            output_sharding.output_spec
+        ):
+            dispatcher.redistribute_local_args(
+                op_info,
+                output_sharding.redistribute_schema,
+                output_sharding.use_val_from_redistribute_schema,
+            )
     return op_info, output_sharding
 
 
@@ -303,8 +311,8 @@ def convolution_backward_handler(
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
-    # Redistribute grad_output tensor to the same placement as input tensor. Partial
-    # isn't a valid target, so sharding propagation places both for a Partial input.
+    # Redistribute grad_output tensor to the same placement as input tensor. Skip a
+    # Partial input: no backward strategy takes Partial, so propagation places both.
     # pyrefly: ignore [bad-assignment]
     args = list(args)
     if not (
