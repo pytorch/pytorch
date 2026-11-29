@@ -979,6 +979,7 @@ def nested_compile_region(
     Outside a ``torch.compile`` context—i.e., in standard eager execution—the
     call is a no-op, so existing workflows remain unaffected.
 
+    A custom hash must encode all dependencies. The following guarantee applies to automatic reuse.
     Note that ``nested_compile_region`` **does not** promise that a region will
     be compiled exactly once.  If the compiler detects that new input conditions
     (shape, dtype, device, stride, globals etc.) make the cached version invalid
@@ -997,8 +998,8 @@ def nested_compile_region(
             Inductor config keys {supported_config_keys}.
             Warning: this is an experimental feature under development and
             not ready for use yet.
-        max_reuse_entries: Maximum entries per code object. Automatic reuse gives functions
-            with closures, defaults or non-root globals their own budget.
+        max_reuse_entries: Exceeding the per-code-object limit raises ``RuntimeError``. Automatic
+            reuse isolates functions with closures, defaults or a different globals dictionary.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
