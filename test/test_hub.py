@@ -168,7 +168,7 @@ class TestHub(TestCase):
             torch.save({"w": torch.ones(2)}, src)
             url = pathlib.Path(src).as_uri()
 
-            with self.assertRaisesRegex(ValueError, "outside of model_dir"):
+            with self.assertRaisesRegex(ValueError, "inside model_dir"):
                 torch.hub.load_state_dict_from_url(
                     url,
                     model_dir=model_dir,
@@ -177,7 +177,7 @@ class TestHub(TestCase):
                 )
             self.assertFalse(os.path.exists(os.path.join(tmp_dir, "escaped.pth")))
 
-            with self.assertRaisesRegex(ValueError, "outside of model_dir"):
+            with self.assertRaisesRegex(ValueError, "inside model_dir"):
                 torch.hub.load_state_dict_from_url(
                     url,
                     model_dir=model_dir,
@@ -187,7 +187,7 @@ class TestHub(TestCase):
             self.assertFalse(os.path.exists(os.path.join(tmp_dir, "abs.pth")))
 
             # The model_dir itself is not a valid target either.
-            with self.assertRaisesRegex(ValueError, "outside of model_dir"):
+            with self.assertRaisesRegex(ValueError, "inside model_dir"):
                 torch.hub.load_state_dict_from_url(
                     url,
                     model_dir=model_dir,
@@ -204,6 +204,7 @@ class TestHub(TestCase):
                 weights_only=True,
             )
             self.assertEqual(state_dict["w"], torch.ones(2))
+            self.assertTrue(os.path.exists(os.path.join(model_dir, "model.pth")))
 
     def test_load_state_dict_from_url_symlinked_checkpoint_still_loads(self):
         # A cached file inside model_dir that is a symlink to a file
@@ -226,8 +227,35 @@ class TestHub(TestCase):
                 model_dir=model_dir,
                 file_name="linked.pth",
                 progress=False,
+                weights_only=True,
             )
             self.assertEqual(state_dict["w"], torch.ones(2) * 3)
+
+    def test_load_state_dict_from_url_absolute_name_in_symlinked_model_dir(self):
+        # An absolute file_name that points inside model_dir must keep
+        # working when model_dir itself is reached through a symlink
+        # (e.g. /tmp on macOS): the directory part is resolved on both
+        # sides of the containment check, so the two spellings of the
+        # same directory compare equal.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            real_dir = os.path.join(tmp_dir, "real_checkpoints")
+            os.makedirs(real_dir)
+            link_dir = os.path.join(tmp_dir, "linked_checkpoints")
+            try:
+                os.symlink(real_dir, link_dir)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available")
+            src = os.path.join(tmp_dir, "src.pth")
+            torch.save({"w": torch.ones(2)}, src)
+            state_dict = torch.hub.load_state_dict_from_url(
+                pathlib.Path(src).as_uri(),
+                model_dir=link_dir,
+                file_name=os.path.join(link_dir, "model.pth"),
+                progress=False,
+                weights_only=True,
+            )
+            self.assertEqual(state_dict["w"], torch.ones(2))
+            self.assertTrue(os.path.exists(os.path.join(real_dir, "model.pth")))
 
     @retry(Exception, tries=3)
     def test_load_legacy_zip_checkpoint(self):
