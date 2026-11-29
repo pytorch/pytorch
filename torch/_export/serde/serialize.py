@@ -22,6 +22,16 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Annotated, Any, cast, final, Optional
 
+# Optional safetensors import for safetensors format support
+try:
+    from safetensors.torch import save as safetensors_save
+    from safetensors.torch import load as safetensors_load
+    _SAFETENSORS_AVAILABLE = True
+except ImportError:
+    _SAFETENSORS_AVAILABLE = False
+    safetensors_save = None  # type: ignore[assignment]
+    safetensors_load = None  # type: ignore[assignment]
+
 import sympy
 
 import torch
@@ -403,50 +413,96 @@ def _reconstruct_fake_tensor(
 
 
 def serialize_torch_artifact(
-    artifact: Any | None, pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL
+    artifact: Any | None,
+    pickle_protocol: int = DEFAULT_PICKLE_PROTOCOL,
+    use_safetensors: bool = False,
 ) -> bytes:
     if artifact is None:
         return b""
 
-    if FakeTensor in copyreg.dispatch_table:
-        raise AssertionError("Refusing to stomp on existing FakeTensor reducer")
-    if torch.Tensor in copyreg.dispatch_table:
-        raise AssertionError("Refusing to stomp on existing Tensor reducer")
-
-    def reduce_tensor(t: torch.Tensor):
-        if is_fake_tensor(t):
-            return _reduce_fake_tensor(t)
-        return t.__reduce_ex__(pickle_protocol)
-
-    try:
-        copyreg.pickle(FakeTensor, _reduce_fake_tensor)
-        copyreg.pickle(torch.Tensor, reduce_tensor)
+    if use_safetensors:
+        if not _SAFETENSORS_AVAILABLE:
+            raise RuntimeError("safetensors is not installed. Please install safetensors to use this feature.")
         buffer = io.BytesIO()
-        # This is a workaround for backend's tensor deserialization problem:
-        # unpickleTensor() always create a tensor on the device where it was originally saved
-        # This behavior is bad for multi-gpu training, as we wish to directly load the tensor
-        # on the designated device.
-        # For now, we simply move the tensor to cpu before saving.
-        # TODO: this should be fixed by deserialization instead.
-        torch.save(artifact, buffer, pickle_protocol=pickle_protocol)
+        # safetensors_save expects a dict of tensors or a state_dict
+        if isinstance(artifact, dict):
+            # Filter to only include tensors
+            tensors = {k: v for k, v in artifact.items() if isinstance(v, torch.Tensor)}
+            if tensors:
+                safetensors_save(tensors, buffer)
+            else:
+                # No tensors to save, fallback to pickle
+                pass
+        elif isinstance(artifact, tuple) and len(artifact) == 2 and isinstance(artifact[0], dict) and isinstance(artifact[1], dict):
+            # Handle (state_dict, constants) tuple
+            tensors = {k: v for k, v in artifact[0].items() if isinstance(v, torch.Tensor)}
+            if tensors:
+                safetensors_save(tensors, buffer)
+            else:
+                pass
+        else:
+            # Fallback to pickle for unsupported types
+            use_safetensors = False
+
+    if not use_safetensors:
+        if FakeTensor in copyreg.dispatch_table:
+            raise AssertionError("Refusing to stomp on existing FakeTensor reducer")
+        if torch.Tensor in copyreg.dispatch_table:
+            raise AssertionError("Refusing to stomp on existing Tensor reducer")
+
+        def reduce_tensor(t: torch.Tensor):
+            if is_fake_tensor(t):
+                return _reduce_fake_tensor(t)
+            return t.__reduce_ex__(pickle_protocol)
+
+        try:
+            copyreg.pickle(FakeTensor, _reduce_fake_tensor)
+            copyreg.pickle(torch.Tensor, reduce_tensor)
+            buffer = io.BytesIO()
+            # This is a workaround for backend's tensor deserialization problem:
+            # unpickleTensor() always create a tensor on the device where it was originally saved
+            # This behavior is bad for multi-gpu training, as we wish to directly load the tensor
+            # on the designated device.
+            # For now, we simply move the tensor to cpu before saving.
+            # TODO: this should be fixed by deserialization instead.
+            torch.save(artifact, buffer, pickle_protocol=pickle_protocol)
+            return buffer.getvalue()
+        finally:
+            del copyreg.dispatch_table[FakeTensor]
+            del copyreg.dispatch_table[torch.Tensor]
+    else:
+        buffer.seek(0)
         return buffer.getvalue()
-    finally:
-        del copyreg.dispatch_table[FakeTensor]
-        del copyreg.dispatch_table[torch.Tensor]
 
 
 def deserialize_torch_artifact(
     serialized: dict[str, Any] | tuple[Any, ...] | bytes,
+    weights_only: bool = True,
+    use_safetensors: bool = False,
 ):
     if isinstance(serialized, (dict, tuple)):
         return serialized
     if len(serialized) == 0:
         return {}
+
+    if use_safetensors:
+        if not _SAFETENSORS_AVAILABLE:
+            raise RuntimeError("safetensors is not installed. Please install safetensors to use this feature.")
+        buffer = io.BytesIO(serialized)
+        try:
+            artifact = safetensors_load(buffer)
+            return artifact
+        except Exception as e:
+            log.warning(
+                "Failed to load safetensors format, falling back to torch.load: %s",
+                e,
+            )
+            # Fall through to torch.load
+
     buffer = io.BytesIO(serialized)
     buffer.seek(0)
-    # weights_only=False as we want to load custom objects here (e.g. ScriptObject)
     try:
-        artifact = torch.load(buffer, weights_only=True)
+        artifact = torch.load(buffer, weights_only=weights_only)
     except Exception as e:
         buffer.seek(0)
         artifact = torch.load(buffer, weights_only=False)
@@ -3723,6 +3779,7 @@ def serialize(
     serialize_state_dict: bool = True,
     serialize_constants: bool = True,
     serialize_example_inputs: bool = True,
+    use_safetensors: bool = False,
 ) -> SerializedArtifact:
     with _enable_graph_inputs_of_type_nn_module(exported_program.example_inputs):
         serialized_program = ExportedProgramSerializer(
@@ -3739,9 +3796,23 @@ def serialize(
         )
 
     json_bytes = _to_json_bytes(serialized_program.exported_program)
+    
+    # Serialize state_dict with safetensors if requested
+    if use_safetensors:
+        if not _SAFETENSORS_AVAILABLE:
+            raise RuntimeError("safetensors is not installed. Please install safetensors to use this feature.")
+        state_dict_buffer = io.BytesIO()
+        tensors = {k: v for k, v in serialized_program.state_dict.items() if isinstance(v, torch.Tensor)}
+        if tensors:
+            from safetensors.torch import save as safetensors_save
+            safetensors_save(tensors, state_dict_buffer)
+        state_dict_bytes = state_dict_buffer.getvalue()
+    else:
+        state_dict_bytes = serialize_torch_artifact(serialized_program.state_dict)
+    
     artifact = SerializedArtifact(
         json_bytes,
-        serialized_program.state_dict,
+        state_dict_bytes,
         serialized_program.constants,
         serialized_program.example_inputs,
     )
@@ -3823,6 +3894,7 @@ def deserialize(
     expected_opset_version: dict[str, int] | None = None,
     *,
     _unsafe_skip_version_check=False,
+    use_safetensors: bool = False,
 ) -> ep.ExportedProgram:
     if not isinstance(artifact.exported_program, bytes):
         raise AssertionError(
@@ -3831,9 +3903,19 @@ def deserialize(
     serialized_exported_program = _bytes_to_dataclass(
         ExportedProgram, artifact.exported_program
     )
+    
+    # Handle state_dict deserialization (supports both pickle and safetensors)
+    state_dict = artifact.state_dict
+    if use_safetensors:
+        if not _SAFETENSORS_AVAILABLE:
+            raise RuntimeError("safetensors is not installed. Please install safetensors to use this feature.")
+        state_dict = safetensors_load(io.BytesIO(artifact.state_dict))
+    else:
+        state_dict = deserialize_torch_artifact(artifact.state_dict)
+    
     return ExportedProgramDeserializer(expected_opset_version).deserialize(
         serialized_exported_program,
-        artifact.state_dict,
+        state_dict,
         artifact.constants,
         artifact.example_inputs,
         _unsafe_skip_version_check=_unsafe_skip_version_check,
