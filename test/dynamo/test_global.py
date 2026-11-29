@@ -1170,6 +1170,27 @@ fn = functools.partial(my_fn)
             self.assertTrue(same(compiled(x), x + 1))
             self.assertNotIn("flag", mod.__dict__)
 
+    def test_deleted_globals_registry_restores_with_side_effects(self):
+        # #205463 item 7: HOP tracing snapshots SideEffects and restores it
+        # after the region, so deletes recorded inside the region must not
+        # outlive the restore. The registry must therefore be carried by
+        # clone() as a copy, not shared.
+        from torch._dynamo.side_effects import SideEffects
+
+        class DummyOutputGraph:
+            pass
+
+        og = DummyOutputGraph()
+        se = SideEffects(output_graph=og)
+        gdict = {"a": 1}
+        se.deleted_globals_by_dict[id(gdict)] = (gdict, {"a"})
+
+        clone = se.clone()
+        clone.deleted_globals_by_dict[id(gdict)][1].add("b")
+
+        self.assertEqual(se.deleted_globals_by_dict[id(gdict)][1], {"a"})
+        self.assertEqual(clone.deleted_globals_by_dict[id(gdict)][1], {"a", "b"})
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

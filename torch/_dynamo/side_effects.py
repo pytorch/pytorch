@@ -275,6 +275,7 @@ class SideEffects:
             ],
         ]
         | None = None,
+        deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -291,6 +292,15 @@ class SideEffects:
         self.keepalive = keepalive or []
         self.save_for_backward = save_for_backward or []
         self.tensor_hooks = tensor_hooks or {}
+        # Names deleted in this trace, keyed by id() of the globals dict they
+        # were deleted from; the entry keeps the dict alive so the id cannot be
+        # reused. Later module-object or module-__dict__ accesses to those names
+        # graph-break (see OutputGraph.check_deleted_global_access). It lives on
+        # SideEffects so HOP clone/restore rolls deletes back with the rest of
+        # the region's effects.
+        self.deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] = (
+            deleted_globals_by_dict if deleted_globals_by_dict is not None else {}
+        )
         # Track Compiled Autograd final callbacks that must be called at the end of Compiled Autograd backward graph.
         # Only applicable if this graph is created from Dynamo tracing in Compiled Autograd.
         self.ca_final_callbacks_var: ListVariable | None = None
@@ -457,6 +467,9 @@ class SideEffects:
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
+            deleted_globals_by_dict={
+                k: (v[0], set(v[1])) for k, v in self.deleted_globals_by_dict.items()
+            },
         )
 
     def __contains__(self, item: object) -> bool:
@@ -555,8 +568,8 @@ class SideEffects:
     ) -> None:
         output_graph = self.output_graph_weakref()
         if (
-            output_graph is not None
-            and output_graph.deleted_globals_by_dict
+            self.deleted_globals_by_dict
+            and output_graph is not None
             and not isinstance(value, variables.DeletedVariable)
             and isinstance(item, variables.PythonModuleVariable)
             and not self.has_pending_mutation_of_attr(item, name)
