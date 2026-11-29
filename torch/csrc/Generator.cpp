@@ -181,7 +181,7 @@ static PyObject* THPGenerator_cloneState(
 static PyObject* THPGenerator_manualSeed(PyObject* _self, PyObject* seed) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
-  auto generator = self->cdata;
+  auto& generator = self->cdata;
   TORCH_CHECK(
       THPUtils_checkLong(seed),
       "manual_seed expected a long, "
@@ -198,7 +198,7 @@ static PyObject* THPGenerator_manualSeed(PyObject* _self, PyObject* seed) {
 static PyObject* THPGenerator_setOffset(PyObject* _self, PyObject* offset) {
   HANDLE_TH_ERRORS
   auto self = reinterpret_cast<THPGenerator*>(_self);
-  auto generator = self->cdata;
+  auto& generator = self->cdata;
   TORCH_CHECK(
       THPUtils_checkLong(offset),
       "manual_offset expected a long, "
