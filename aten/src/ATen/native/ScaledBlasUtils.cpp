@@ -3,6 +3,7 @@
 #include <c10/util/typeid.h>
 #include <c10/util/Exception.h>
 #include <c10/util/SmallVector.h>
+#include <c10/core/DispatchKey.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
@@ -726,6 +727,33 @@ void validate_scaled_mm_v2_inputs(
   }
 }
 
+int unswizzled_grouped_block_size(
+    const Tensor& mat_a,
+    const Tensor& mat_b,
+    IntArrayRef recipe_a,
+    IntArrayRef swizzle_a,
+    IntArrayRef recipe_b,
+    IntArrayRef swizzle_b) {
+  const auto no_swizzle = [](IntArrayRef swizzle) {
+    return swizzle.empty() ||
+        (swizzle.size() == 1 && swizzle[0] == static_cast<int64_t>(SwizzleType::NO_SWIZZLE));
+  };
+  if (mat_a.dim() != 2 || mat_b.dim() != 3 ||
+      mat_a.scalar_type() != mat_b.scalar_type() || recipe_a.size() != 1 ||
+      recipe_a != recipe_b || !no_swizzle(swizzle_a) || !no_swizzle(swizzle_b)) {
+    return 0;
+  }
+  if (recipe_a[0] == static_cast<int64_t>(ScalingType::BlockWise1x16) &&
+      mat_a.scalar_type() == ScalarType::Float4_e2m1fn_x2) {
+    return 16;
+  }
+  if (recipe_a[0] == static_cast<int64_t>(ScalingType::BlockWise1x32) &&
+      mat_a.scalar_type() == ScalarType::Float8_e4m3fn) {
+    return 32;
+  }
+  return 0;
+}
+
 // Shape, offset, and recipe-specific output-dtype validation for v2.
 // Python meta checks output dtype and offset contiguity for FakeTensor and
 // compile. Other input checks run during execution. Scale layouts, device
@@ -800,7 +828,14 @@ void validate_scaled_grouped_mm_v2_inputs(
       (recipe_a[0] == vec128 || recipe_a[0] == block128) &&
       (recipe_b[0] == vec128 || recipe_b[0] == block128) &&
       (recipe_a[0] == vec128 || recipe_b[0] == vec128);
-  const bool bf16_only = !tensorwise && !fp32_block && !has_mnk4;
+  // FakeTensor reports a Meta device during kernel invocation, but retains its backend keys.
+  const bool cuda_or_meta = mat_a.is_cuda() || (mat_a.is_meta() &&
+      (mat_a.key_set().has_backend(c10::BackendComponent::CUDABit) ||
+       mat_a.key_set().has_backend(c10::BackendComponent::MetaBit)));
+  const bool allow_unswizzled_fp32 = out_dtype_ == ScalarType::Float &&
+      cuda_or_meta && !at::Context::hasROCM() &&
+      unswizzled_grouped_block_size(mat_a, mat_b, recipe_a, swizzle_a, recipe_b, swizzle_b) != 0;
+  const bool bf16_only = !tensorwise && !fp32_block && !has_mnk4 && !allow_unswizzled_fp32;
   TORCH_CHECK_VALUE(
       !bf16_only || out_dtype_ == ScalarType::BFloat16,
       rowwise ? "Rowwise grouped GEMM requires BFloat16 output"

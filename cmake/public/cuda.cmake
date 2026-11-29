@@ -326,6 +326,9 @@ if(DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 list(APPEND CUDA_NVCC_FLAGS ${NVCC_FLAGS_EXTRA})
+if(NVCC_FLAGS_EXTRA MATCHES "code=sm_121a(;|$)")
+  list(APPEND CUDA_NVCC_FLAGS "-DAT_CUDA_BUILD_SM121A")
+endif()
 message(STATUS "Added CUDA NVCC flags for: ${NVCC_FLAGS_EXTRA}")
 
 # disable some nvcc diagnostic that appears in boost, glog, glags, opencv, etc.

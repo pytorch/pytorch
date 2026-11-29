@@ -75,6 +75,7 @@ from torch.testing._internal.common_utils import (
     random_matrix_with_scaled_reduction_dim,
     run_tests,
     runOnRocmArch,
+    skipIfCompiledWithoutNumpy,
     skipIfRocm,
     skipIfTorchDynamo,
     TEST_CUDA,
@@ -949,6 +950,30 @@ class TestFP8MatmulGeneric(TestCase):
                     swizzle_a=swizzle_a, swizzle_b=swizzle_b, output_dtype=out_dtype,
                 )
 
+    @parametrize("fake_device", ["meta", "cpu", "mps"])
+    @parametrize("use_out", [False, True])
+    def test_sm121_scaled_grouped_mm_fp32_fake(self, fake_device, use_out):
+        dtype = torch.float8_e4m3fn
+        scale_dtype = torch.float8_e8m0fnu
+        recipe = ScalingType.BlockWise1x32
+        is_meta = fake_device == "meta"
+        with contextlib.nullcontext() if is_meta else FakeTensorMode():
+            a = torch.empty(9, 64, device=fake_device, dtype=dtype)
+            b = torch.empty(4, 16, 64, device=fake_device, dtype=dtype).mT
+            sa = torch.empty(9, 2, device=fake_device, dtype=scale_dtype)
+            sb = torch.empty(4, 16, 2, device=fake_device, dtype=scale_dtype)
+            offs = torch.empty(4, device=fake_device, dtype=torch.int32)
+            out = torch.empty((9, 16), device=fake_device, dtype=torch.float32) if use_out else None
+            accepts_fp32 = is_meta and torch.version.hip is None
+            context = contextlib.nullcontext() if accepts_fp32 else self.assertRaisesRegex(
+                ValueError, "requires BFloat16 output"
+            )
+            with context:
+                result = scaled_grouped_mm_wrap(
+                    a, b, sa, sb, recipe, recipe, offs=offs, out_dtype=torch.float32, out=out,
+                )
+                self.assertEqual(result.shape, (9, 16))
+                self.assertEqual(result.dtype, torch.float32)
 
     @parametrize("wrap_v2", [False, True])
     @parametrize("groups", [1, 2])
@@ -3993,7 +4018,111 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
         self.assertEqual(fake_result.dtype, out_dtype)
         self.assertEqual(fake_result.shape, out.shape)
 
+    def _require_sm121_scaled_grouped_mm(self, device):
+        if torch.cuda.get_device_capability(device) != (12, 1) or "sm_121a" not in torch.cuda.get_arch_list():
+            self.skipTest("requires SM12.1 and a PyTorch build targeting sm_121a")
 
+    @skipIfRocm
+    @parametrize("fp4", [False, True])
+    @parametrize("out_dtype", [torch.bfloat16, torch.float32])
+    def test_sm121_scaled_grouped_mm(self, device, fp4, out_dtype):
+        self._require_sm121_scaled_grouped_mm(device)
+        rows, groups, n = 19, 4, 48
+        k = 96 if fp4 else 128
+        block = 16 if fp4 else 32
+        recipe = ScalingType.BlockWise1x16 if fp4 else ScalingType.BlockWise1x32
+        scale_dtype = torch.float8_e4m3fn if fp4 else torch.float8_e8m0fnu
+        a_ref = torch.randint(-3, 4, (rows, k), device=device).double() * 0.5
+        b_ref = torch.randint(-3, 4, (groups, n, k), device=device).double() * 0.5
+        sa_ref = torch.exp2(torch.randint(-1, 2, (rows, k // block), device=device).double())
+        sb_ref = torch.exp2(torch.randint(-1, 2, (groups, n, k // block), device=device).double())
+        if fp4:
+            a = _bfloat16_to_float4_e2m1fn_x2(a_ref.bfloat16())
+            b = _bfloat16_to_float4_e2m1fn_x2(b_ref.bfloat16())
+        else:
+            a = a_ref.to(torch.float8_e4m3fn)
+            b = b_ref.to(torch.float8_e4m3fn)
+        ends = [0, 17, 17, rows]
+        offs = torch.tensor(ends, dtype=torch.int32, device=device)
+        b = b.transpose(-2, -1)
+        sa = sa_ref.float().to(scale_dtype)
+        sb = sb_ref.float().to(scale_dtype)
+        with torch.backends.python_native.operations_disabled("_scaled_grouped_mm_v2"):
+            result = scaled_grouped_mm(a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=out_dtype)
+        if out_dtype == torch.float32:
+            with FakeTensorMode() as mode:
+                fa, fb, fsa, fsb, foffs = (mode.from_tensor(t) for t in (a, b, sa, sb, offs))
+                fake = scaled_grouped_mm(fa, fb, fsa, recipe, fsb, recipe, offs=foffs, output_dtype=out_dtype)
+                self.assertEqual(fake.shape, result.shape)
+                self.assertEqual(fake.dtype, out_dtype)
+                out = torch.empty(result.shape, device=device, dtype=out_dtype)
+                self.assertIs(scaled_grouped_mm_wrap(
+                    fa, fb, fsa, fsb, recipe, recipe, offs=foffs, out_dtype=out_dtype, out=out,
+                ), out)
+        da = a_ref * sa_ref.repeat_interleave(block, dim=-1)
+        db = b_ref * sb_ref.repeat_interleave(block, dim=-1)
+        expected = torch.cat([da[start:end] @ db[group].t() for group, (start, end) in enumerate(zip([0] + ends[:-1], ends))])
+        self.assertEqual(result, expected.to(out_dtype), atol=0, rtol=0)
+
+    @skipIfRocm
+    @parametrize("alias", ["dense", "padded", "shifted", "dlpack"])
+    def test_sm121_scaled_grouped_mm_rejects_aliased_output(self, device, alias):
+        self._require_sm121_scaled_grouped_mm(device)
+        m, n, k = 16, 48, 192
+        storage = torch.empty(m + 1, k + (64 if alias == "padded" else 0),
+                              device=device, dtype=torch.float8_e4m3fn)
+        a = storage[:m, :k]
+        out = (storage[1:, :k] if alias == "shifted" else a).view(torch.float32)
+        if alias == "dlpack":
+            out = torch.from_dlpack(out)
+        b = torch.empty(1, n, k, device=device, dtype=a.dtype).transpose(-2, -1)
+        sa = torch.empty(m, k // 32, device=device, dtype=torch.float8_e8m0fnu)
+        sb = torch.empty(1, n, k // 32, device=device, dtype=sa.dtype)
+        offs = torch.tensor([m], dtype=torch.int32, device=device)
+        recipe = ScalingType.BlockWise1x32
+        with self.assertRaisesRegex(ValueError, "output must not overlap"):
+            scaled_grouped_mm_wrap(a, b, sa, sb, recipe, recipe, offs=offs, out_dtype=torch.float32, out=out)
+
+    @skipIfRocm
+    def test_sm121_scaled_grouped_mm_rejects_zero_k(self, device):
+        self._require_sm121_scaled_grouped_mm(device)
+        a = torch.empty_strided((16, 0), (16, 1), device=device, dtype=torch.float8_e4m3fn)
+        b = torch.empty_strided((1, 0, 16), (256, 1, 16), device=device, dtype=a.dtype)
+        sa = torch.empty(16, 0, device=device, dtype=torch.float8_e8m0fnu)
+        sb = torch.empty(1, 16, 0, device=device, dtype=sa.dtype)
+        offs = torch.tensor([16], dtype=torch.int32, device=device)
+        recipe = ScalingType.BlockWise1x32
+        with torch.backends.python_native.operations_disabled("_scaled_grouped_mm_v2"):
+            with self.assertRaisesRegex(ValueError, "positive K"):
+                scaled_grouped_mm(a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32)
+
+    @skipIfRocm
+    @skipIfCompiledWithoutNumpy
+    def test_sm121_scaled_grouped_mm_rejects_unaligned_offsets(self, device):
+        self._require_sm121_scaled_grouped_mm(device)
+        m, n, k = 16, 16, 32
+        a = torch.empty((m, k), device=device, dtype=torch.float8_e4m3fn)
+        b = torch.empty((1, n, k), device=device, dtype=a.dtype).mT
+        sa = torch.empty((m, 1), device=device, dtype=torch.float8_e8m0fnu)
+        sb = torch.empty((1, n, 1), device=device, dtype=sa.dtype)
+        out = torch.empty((m, n), device=device, dtype=torch.float32)
+        aligned = torch.tensor([m], device=device, dtype=torch.int32)
+        storage = torch.empty(1 + aligned.element_size(), device=device, dtype=torch.uint8)
+        storage[1:].copy_(aligned.view(torch.uint8))
+
+        class UnalignedOffsets:
+            __cuda_array_interface__ = {
+                "data": (storage.data_ptr() + 1, False),
+                "shape": (1,),
+                "typestr": "<i4",
+                "version": 2,
+            }
+
+        offs = torch.as_tensor(UnalignedOffsets(), device=device)
+        self.assertEqual(offs.data_ptr(), storage.data_ptr() + 1)
+        recipe = ScalingType.BlockWise1x32
+        with self.assertRaisesRegex(ValueError, "requires offsets aligned to 4 bytes"):
+            scaled_grouped_mm_wrap(a, b, sa, sb, recipe, recipe, offs=offs, out_dtype=out.dtype, out=out)
 
     @unittest.skipIf(PLATFORM_SUPPORTS_CUBLASLT_FP8_GROUPED_GEMM, "cuBLASLt FP8 grouped GEMM is supported")
     def test_scaled_grouped_mm_cublaslt_unsupported_platform(self, device):

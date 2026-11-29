@@ -9337,9 +9337,28 @@ def meta_scaled_grouped_mm_v2(
         and scale_recipe_b[0] in (vec128, block128)
         and vec128 in (scale_recipe_a[0], scale_recipe_b[0])
     )
+    no_swizzle = ([], [SwizzleType.NO_SWIZZLE.value])
+    allow_unswizzled_fp32 = (
+        _out_dtype == torch.float32
+        and torch.version.hip is None
+        and device_hint(mat_a) in ("cuda", "meta")
+        and mat_a.ndim == 2
+        and mat_b.ndim == 3
+        and scale_recipe_a == scale_recipe_b
+        and swizzle_a in no_swizzle
+        and swizzle_b in no_swizzle
+        and (
+            (mat_a.dtype == mat_b.dtype == torch.float8_e4m3fn and scale_recipe_a == [vec32])
+            or (
+                mat_a.dtype == mat_b.dtype == torch.float4_e2m1fn_x2
+                and scale_recipe_a == [ScalingType.BlockWise1x16.value]
+            )
+        )
+    )
     bf16_only = (
         not fp32_block
         and not has_mnk4
+        and not allow_unswizzled_fp32
         and (scale_recipe_a != tensorwise or scale_recipe_b != tensorwise)
     )
     message = "Grouped scaling configuration requires BFloat16 output"
