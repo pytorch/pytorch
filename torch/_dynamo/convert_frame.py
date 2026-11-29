@@ -1013,6 +1013,18 @@ def trace_frame(
         check_inst_exn_tab_entries_valid(instructions)
         instructions[:] = remove_dead_code(instructions)
     except Exception as e:
+        if (
+            isinstance(e, Unsupported)
+            and e.skip_frame
+            and e.preserve_skip_frame_after_inline
+            and not e.apply_to_code
+            and not (one_graph or tracer.error_on_graph_break or export)
+            and package is None
+            and not config.caching_precompile
+        ):
+            # Keep the original bytecode and cache eager execution under the
+            # guards collected before this input-specific whole-frame refusal.
+            return DynamoTracerOutput(tracer)
         e._torch_dynamo_tracer_output = DynamoTracerOutput(tracer, error=True)  # type: ignore[attr-defined]
         raise
     return tracer_output
