@@ -85,6 +85,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
 )
 from torch.utils import _pytree as pytree
+from torch.utils.data import DataLoader
 
 
 @dataclasses.dataclass
@@ -993,11 +994,11 @@ class _PayloadConsumer(TokenConsumer):
             raise ValueError("Missing constructor payload")
 
 
-class _RegisteredConsumer(_PayloadConsumer):
+class _ViaCopyreg(_PayloadConsumer):
     __reduce_ex__ = object.__reduce_ex__
 
 
-class _DynamicConsumer(_RegisteredConsumer):
+class _ViaGetattr(_ViaCopyreg):
     def __getattr__(self, name):
         if name == "__setstate__" and "token" not in vars(self):
             return lambda state: self.__init__(state["token"])
@@ -1806,11 +1807,13 @@ class _NormalizingODict(collections.OrderedDict):
         super().__setitem__(key.lower() if isinstance(key, str) else key, value)
 
 
-class _ODictGetState(collections.OrderedDict):
+class _ODictCustomInit(collections.OrderedDict):
     def __init__(self):
         super().__init__(constructor=0)
         self.__dict__ = _DictState(recreated="constructor", saved=0)
 
+
+class _ODictGetState(_ODictCustomInit):
     def __getstate__(self):
         return {"saved": self.saved} if self.saved is not None else None
 
@@ -1871,11 +1874,11 @@ class _ODictSlotsState(_ODictSubclass):
         return {"saved": self.saved}, {"slot": self.slot}
 
 
-class _ODictViewStateLookup(collections.OrderedDict):
+class _ODictLookup(collections.OrderedDict):
     __getattribute__ = _DictLookup.__getattribute__
 
 
-class _ODictViewStateGetattr(collections.OrderedDict):
+class _ODictGetattr(collections.OrderedDict):
     __getattr__ = _DictLookup.__getattribute__
 
 
@@ -1954,25 +1957,35 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             self.assertIsInstance(saved["unused"][name], _Missing)
 
     @parametrize("proxy_first", [False, True])
-    @parametrize("source", ["list", "instance", "dict"])
+    @parametrize("source", ["list", "instance", "dict", "constructor"])
     def test_mapping_proxy_custom_copy(self, proxy_first, source):
         token = DictionaryToken(value=3, payload=["required"])
         slot = 0 if source == "list" else "token"
         items = [token] if source == "list" else {slot: token}
         consumer = _MappingCallable(items) if source == "dict" else TokenConsumer(token)
-        backing = PlainDict()
-        backing.copy = mock.Mock(
-            side_effect=lambda: {"nested": [consumer], "rank": backing.copy.call_count}
-        )
-        inputs = {"items": items} | ({"token": token} if source == "instance" else {})
-        proxy = {"proxy": types.MappingProxyType(backing)}
+        backing = PlainDict(token=DictionaryToken(value=1))
+
+        def copy():
+            return dict(backing, nested=[consumer], rank=backing.copy.call_count)
+
+        backing.copy = mock.Mock(side_effect=copy)
+        inputs = {"items": items}
+        if source in ("constructor", "instance"):
+            inputs["token"] = token
+        view = types.MappingProxyType(backing)
+        proxy = {"proxy": _MappingCallable(view) if source == "constructor" else view}
         scope = proxy | inputs if proxy_first else inputs | proxy
         consumer.ignored = types.MappingProxyType(backing)
-        scope["second"] = types.MappingProxyType(backing)
+        second = backing
+        if source == "constructor":
+            second = PlainDict()
+            second.copy = lambda: {"rank": backing.copy.call_count + 1}
+        scope["second"] = types.MappingProxyType(second)
         saved = self._roundtrip_pruned(scope, [] if source == "list" else [items])
-        self.assertEqual((saved["proxy"]["rank"], saved["second"]["rank"]), (1, 2))
-        self.assertEqual(backing.copy.call_count, 2)
-        restored = saved["proxy"]["nested"][0]
+        first = saved["proxy"].cfg if source == "constructor" else saved["proxy"]
+        self.assertEqual((first["rank"], saved["second"]["rank"]), (1, 2))
+        self.assertEqual(backing.copy.call_count, 1 if source == "constructor" else 2)
+        restored = first["nested"][0]
         if source == "dict":
             self.assertIs(restored.cfg, saved["items"])
         else:
@@ -2094,6 +2107,23 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         loaded, attrs = self._roundtrip_ordered_dict((mapping, vars(mapping)), mapping)
         self.assertIs(vars(loaded), attrs)
         self.assertIs(gc.get_referents(loaded.view)[0], loaded)
+
+    @parametrize("kind", [dict, OrderedDict])
+    def test_late_keys_view_owner(self, kind):
+        module = torch.nn.Module()
+        module.hidden = kind(a=1)
+        view = module.hidden.keys()
+        roots = {"module": module, "payload": _CopyregToItself()}
+        reducers = {_CopyregToItself: lambda _: (list, ([view],))}
+        with mock.patch.dict(copyreg.dispatch_table, reducers):
+            with self.assertRaisesRegex(PackageError, f"requires {kind.__name__}"):
+                self._roundtrip_pruned(roots, [])
+            payload_first = dict(reversed(roots.items()))
+            for scope, owners in ((payload_first, []), (roots, [module.hidden])):
+                saved = self._roundtrip_pruned(scope, owners, *owners)
+                (restored,) = saved["payload"]
+                self.assertIs(gc.get_referents(restored)[0], saved["module"].hidden)
+                self.assertIs(type(restored), type(view))
 
     def test_ordered_dict_unlinked_storage_uses_native_pickle(self):
         mapping = collections.OrderedDict(a=1)
@@ -3824,15 +3854,18 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
     @parametrize(
         "consumer_type",
-        [_PayloadConsumer, _NewConsumer, _RegisteredConsumer, _DynamicConsumer],
+        [_PayloadConsumer, _NewConsumer, _ViaCopyreg, _ViaGetattr, DataLoader],
     )
     def test_custom_constructor_keeps_guarded_arguments(self, consumer_type):
         def fn(x, consumer, token):
+            if isinstance(consumer, DataLoader):
+                return x + consumer.dataset.token.scale
             return x + consumer.scale + token.scale
 
         token = _PayloadToken(scale=3, payload=["required"])
-        inputs = dict(x=torch.ones(1), consumer=consumer_type(token), token=token)
-        reducers = {_RegisteredConsumer: lambda obj: (type(obj), (obj.token,))}
+        arg = _PayloadConsumer(token) if consumer_type is DataLoader else token
+        inputs = dict(x=torch.ones(1), consumer=consumer_type(arg), token=token)
+        reducers = {_ViaCopyreg: lambda obj: (type(obj), (obj.token,))}
         with mock.patch.dict(copyreg.dispatch_table, reducers):
             check = self._roundtrip_checks("CONSTANT_MATCH", fn, inputs)
         token.scale += 1
@@ -3855,7 +3888,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
         inputs = {"x": torch.ones(1), "holder": holder}
         kinds = ("TYPE_MATCH", "CONSTANT_MATCH", "TENSOR_MATCH")
         if root_type is _StateHolder:
-            # An arbitrary setter can inspect its child, as _DynamicConsumer does.
+            # An arbitrary setter can inspect its child, as _ViaGetattr does.
             with self.assertRaisesRegex(PackageError, "cannot pickle.*lock"):
                 self._test_serialization(kinds, fn, *inputs.values())
             return
@@ -5255,10 +5288,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def inputs(blocks):
             module = torch.nn.Module()
             x = SubclassWithMeta(torch.ones(3), extra=blocks)
-            module.mapping = {
-                "unused": x.a if inner_tensor else blocks,
-                "lock": threading.Lock(),
-            }
+            unused = x.a if inner_tensor else blocks
+            module.mapping = dict(unused=unused, lock=threading.Lock())
             holder = LockHolder(2)
             holder.cfg = module.mapping
             return {"holder": holder, "module": module, "x": x}
@@ -5284,19 +5315,17 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def fn(x, owner, other):
             return x + len(owner), tuple(other)
 
-        def inputs():
+        def inputs(key="unused"):
             shared = ["saved"]
             owner = mapping(a=1, b=shared)
             owner.tag = "saved"
             owner.slot = owner
-            return {"x": torch.ones(1), "owner": owner, "other": {"unused": shared}}
+            return {"x": torch.ones(1), "owner": owner, "other": {key: shared}}
 
         kinds = ("TYPE_MATCH", "DICT_KEYS_MATCH", "TENSOR_MATCH")
         check = self._roundtrip_checks(kinds, fn, inputs())
         check(inputs(), True)
-        invalid = inputs()
-        invalid["other"] = {"changed": invalid["other"]["unused"]}
-        check(invalid, False)
+        check(inputs("changed"), False)
         scope = self._saved_scope
         owner = scope["owner"]
         self.assertEqual(owner["b"], ["saved"])
@@ -6927,10 +6956,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
     @parametrize("walk", [False, True])
     @parametrize(
         "kind",
-        [OrderedDict, _ODictSubclass, _ODictViewStateLookup, _ODictViewStateGetattr],
+        [OrderedDict, _ODictSubclass, _ODictNoKeys, _ODictLookup, _ODictGetattr],
     )
     def test_ordered_owner_keys_input_serialization(self, view_cls, empty, walk, kind):
-        preserve = kind is not collections.OrderedDict
+        preserve = kind is not OrderedDict
 
         def fn(x, view, owner):
             return x + len(owner), tuple(view) if walk else len(view)
@@ -6938,31 +6967,38 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def inputs():
             value = ["saved"] if preserve else threading.Lock()
             owner = kind() if empty else kind(a=1, b=value)
+            view = view_cls.keys(owner)
+            if not empty:
+                owner.move_to_end("a")
             if preserve:
-                owner.tag, owner.slot = "saved", owner
-            return {"x": torch.ones(3), "view": view_cls.keys(owner), "owner": owner}
+                owner.tag, owner.slot = view, owner
+            return {"x": torch.ones(3), "view": view, "owner": owner}
 
         structure = ("TYPE_MATCH", "DICT_KEYS_MATCH", "SEQUENCE_LENGTH")
         guards = (*structure, "DUPLICATE_INPUT", "ORDERED_DICT_ORDER_MATCH")
         valid = inputs()
         check = self._roundtrip_checks(guards, fn, valid)
         check(inputs(), True)
-        saved = self._saved_scope
-        saved_owner = saved["owner"]
-        self.assertIs(gc.get_referents(saved["view"])[0], saved_owner)
+        scope = self._saved_scope
+        saved, view = scope["owner"], scope["view"]
+        self.assertIs(gc.get_referents(view)[0], saved)
+        self.assertIs(type(view), type(valid["view"]))
+        self.assertEqual(list(view), list(valid["view"]))
         if preserve:
-            self.assertEqual(saved_owner.tag, "saved")
-            self.assertIs(saved_owner.slot, saved_owner)
-        check({**valid, "owner": kind(dict.items(valid["owner"]))}, False)
+            self.assertIs(saved.tag, view)
+            self.assertIs(saved.slot, saved)
+        owner = valid["owner"]
+        check({**valid, "owner": kind(dict.items(owner))}, False)
         if not empty:
+            self.assertEqual(list(dict.keys(saved)), ["a", "b"])
             if preserve:
-                self.assertEqual(saved_owner["b"], ["saved"])
+                self.assertEqual(saved["b"], ["saved"])
             else:
-                self.assertIsInstance(saved_owner["b"], _Missing)
-            valid["owner"].move_to_end("a")
+                self.assertIsInstance(saved["b"], _Missing)
+            owner.move_to_end("b")
             check(valid, view_cls is dict or not walk)
-            valid["owner"].move_to_end("b")
-            valid["owner"]["c"] = valid["owner"].pop("b")
+            owner.move_to_end("a")
+            owner["c"] = owner.pop("b")
             check(valid, False)
 
     @unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
@@ -6986,8 +7022,13 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertIs(type(gc.get_referents(view)[0]), builtins.frozendict)
         self.assertEqual(list(view), [1, 3])
 
-    def test_dict_keys_serialization(self):
-        d = {1: 2, 3: 4}
+    @parametrize("custom", [False, True])
+    def test_dict_keys_serialization(self, custom):
+        d = _ODictCustomInit() if custom else {}
+        d.clear()
+        d.update(dict.fromkeys((1, 3), threading.Lock()))
+        if custom:
+            d.move_to_end(1)
 
         def foo(x, y):
             for k in y:
@@ -7003,6 +7044,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
             {"x": torch.randn(3, 2), "y": d.keys()},
             True,
         )
+        saved = self._saved_scope["y"]
+        self.assertIs(type(gc.get_referents(saved)[0]), type(d))
+        self.assertIs(type(saved), type(d.keys()))
+        self.assertEqual(list(saved), list(d))
 
     @unittest.skipIf(
         not torch.distributed.is_available(), "Torch distributed is not available"

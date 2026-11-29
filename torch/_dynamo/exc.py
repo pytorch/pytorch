@@ -844,6 +844,7 @@ def unimplemented_identity(context: str, *, skip_frame: bool = False) -> NoRetur
         hints=["Pass the computed result as an input to the compiled function."],
         skip_frame=skip_frame,
         preserve_skip_frame_after_inline=skip_frame,
+        apply_to_code=not skip_frame,
     )
 
 
