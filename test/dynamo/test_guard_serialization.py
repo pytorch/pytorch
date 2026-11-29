@@ -84,6 +84,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
 )
 from torch.utils import _pytree as pytree
+from torch.utils.data import DataLoader
 
 
 @dataclasses.dataclass
@@ -992,11 +993,11 @@ class _PayloadConsumer(TokenConsumer):
             raise ValueError("Missing constructor payload")
 
 
-class _RegisteredConsumer(_PayloadConsumer):
+class _ViaCopyreg(_PayloadConsumer):
     __reduce_ex__ = object.__reduce_ex__
 
 
-class _DynamicConsumer(_RegisteredConsumer):
+class _ViaGetattr(_ViaCopyreg):
     def __getattr__(self, name):
         if name == "__setstate__" and "token" not in vars(self):
             return lambda state: self.__init__(state["token"])
@@ -1945,25 +1946,35 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             self.assertIsInstance(saved["unused"][name], _Missing)
 
     @parametrize("proxy_first", [False, True])
-    @parametrize("source", ["list", "instance", "dict"])
+    @parametrize("source", ["list", "instance", "dict", "constructor"])
     def test_mapping_proxy_custom_copy(self, proxy_first, source):
         token = DictionaryToken(value=3, payload=["required"])
         slot = 0 if source == "list" else "token"
         items = [token] if source == "list" else {slot: token}
         consumer = _MappingCallable(items) if source == "dict" else TokenConsumer(token)
-        backing = PlainDict()
-        backing.copy = mock.Mock(
-            side_effect=lambda: {"nested": [consumer], "rank": backing.copy.call_count}
-        )
-        inputs = {"items": items} | ({"token": token} if source == "instance" else {})
-        proxy = {"proxy": types.MappingProxyType(backing)}
+        backing = PlainDict(token=DictionaryToken(value=1))
+
+        def copy():
+            return dict(backing, nested=[consumer], rank=backing.copy.call_count)
+
+        backing.copy = mock.Mock(side_effect=copy)
+        inputs = {"items": items}
+        if source in ("constructor", "instance"):
+            inputs["token"] = token
+        view = types.MappingProxyType(backing)
+        proxy = {"proxy": _MappingCallable(view) if source == "constructor" else view}
         scope = proxy | inputs if proxy_first else inputs | proxy
         consumer.ignored = types.MappingProxyType(backing)
-        scope["second"] = types.MappingProxyType(backing)
+        second = backing
+        if source == "constructor":
+            second = PlainDict()
+            second.copy = lambda: {"rank": backing.copy.call_count + 1}
+        scope["second"] = types.MappingProxyType(second)
         saved = self._roundtrip_pruned(scope, [] if source == "list" else [items])
-        self.assertEqual((saved["proxy"]["rank"], saved["second"]["rank"]), (1, 2))
-        self.assertEqual(backing.copy.call_count, 2)
-        restored = saved["proxy"]["nested"][0]
+        first = saved["proxy"].cfg if source == "constructor" else saved["proxy"]
+        self.assertEqual((first["rank"], saved["second"]["rank"]), (1, 2))
+        self.assertEqual(backing.copy.call_count, 1 if source == "constructor" else 2)
+        restored = first["nested"][0]
         if source == "dict":
             self.assertIs(restored.cfg, saved["items"])
         else:
@@ -3805,15 +3816,18 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
     @parametrize(
         "consumer_type",
-        [_PayloadConsumer, _NewConsumer, _RegisteredConsumer, _DynamicConsumer],
+        [_PayloadConsumer, _NewConsumer, _ViaCopyreg, _ViaGetattr, DataLoader],
     )
     def test_custom_constructor_keeps_guarded_arguments(self, consumer_type):
         def fn(x, consumer, token):
+            if isinstance(consumer, DataLoader):
+                return x + consumer.dataset.token.scale
             return x + consumer.scale + token.scale
 
         token = _PayloadToken(scale=3, payload=["required"])
-        inputs = dict(x=torch.ones(1), consumer=consumer_type(token), token=token)
-        reducers = {_RegisteredConsumer: lambda obj: (type(obj), (obj.token,))}
+        arg = _PayloadConsumer(token) if consumer_type is DataLoader else token
+        inputs = dict(x=torch.ones(1), consumer=consumer_type(arg), token=token)
+        reducers = {_ViaCopyreg: lambda obj: (type(obj), (obj.token,))}
         with mock.patch.dict(copyreg.dispatch_table, reducers):
             check = self._roundtrip_checks("CONSTANT_MATCH", fn, inputs)
         token.scale += 1
@@ -3836,7 +3850,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
         inputs = {"x": torch.ones(1), "holder": holder}
         kinds = ("TYPE_MATCH", "CONSTANT_MATCH", "TENSOR_MATCH")
         if root_type is _StateHolder:
-            # An arbitrary setter can inspect its child, as _DynamicConsumer does.
+            # An arbitrary setter can inspect its child, as _ViaGetattr does.
             with self.assertRaisesRegex(PackageError, "cannot pickle.*lock"):
                 self._test_serialization(kinds, fn, *inputs.values())
             return
@@ -5212,10 +5226,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def inputs(blocks):
             module = torch.nn.Module()
             x = SubclassWithMeta(torch.ones(3), extra=blocks)
-            module.mapping = {
-                "unused": x.a if inner_tensor else blocks,
-                "lock": threading.Lock(),
-            }
+            unused = x.a if inner_tensor else blocks
+            module.mapping = dict(unused=unused, lock=threading.Lock())
             holder = LockHolder(2)
             holder.cfg = module.mapping
             return {"holder": holder, "module": module, "x": x}
@@ -5241,19 +5253,17 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def fn(x, owner, other):
             return x + len(owner), tuple(other)
 
-        def inputs():
+        def inputs(key="unused"):
             shared = ["saved"]
             owner = mapping(a=1, b=shared)
             owner.tag = "saved"
             owner.slot = owner
-            return {"x": torch.ones(1), "owner": owner, "other": {"unused": shared}}
+            return {"x": torch.ones(1), "owner": owner, "other": {key: shared}}
 
         kinds = ("TYPE_MATCH", "DICT_KEYS_MATCH", "TENSOR_MATCH")
         check = self._roundtrip_checks(kinds, fn, inputs())
         check(inputs(), True)
-        invalid = inputs()
-        invalid["other"] = {"changed": invalid["other"]["unused"]}
-        check(invalid, False)
+        check(inputs("changed"), False)
         scope = self._saved_scope
         owner = scope["owner"]
         self.assertEqual(owner["b"], ["saved"])
