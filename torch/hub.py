@@ -856,12 +856,14 @@ def load_state_dict_from_url(
             digits of the SHA256 hash of the contents of the file. The hash is used to
             ensure unique names and to verify the contents of the file.
             Default: False
-        file_name (str, optional): name for the downloaded file. Filename from ``url`` will be used if not set. The name must resolve to a location inside ``model_dir``.
+        file_name (str, optional): name for the downloaded file. Filename from ``url`` will be used
+            if not set. The name must resolve to a location inside ``model_dir``.
         weights_only(bool, optional): If True, only weights will be loaded and no complex pickled objects.
             Recommended for untrusted sources. See :func:`~torch.load` for more details.
 
     Raises:
-        ValueError: If ``file_name`` would place the downloaded file outside of ``model_dir``.
+        ValueError: If the download name (``file_name``, or the name taken from ``url`` when
+            ``file_name`` is not set) does not resolve to a file inside ``model_dir``.
 
     Example:
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_HUB)
@@ -887,17 +889,20 @@ def load_state_dict_from_url(
     filename = os.path.basename(parts.path)
     if file_name is not None:
         filename = file_name
-    cached_file = os.path.join(model_dir, filename)
-    # A caller-supplied file_name must not be able to place the downloaded
-    # file outside of model_dir (e.g. "../escaped.pth" or an absolute path).
-    # Only model_dir itself is resolved; the final component is checked
-    # lexically, so a cached file that is a symlink keeps working as before.
+    # The downloaded file must stay inside model_dir: a caller-supplied
+    # file_name (or the name derived from the URL) such as
+    # "../escaped.pth" or an absolute path must not redirect the download
+    # elsewhere. Only the directory part of the target is resolved, so a
+    # cached file inside model_dir that is a symlink to a file elsewhere
+    # still loads, while a directory component that resolves outside of
+    # model_dir is rejected.
+    joined = Path(os.path.normpath(Path(model_dir) / filename))
     root = Path(model_dir).resolve()
-    target = Path(os.path.normpath(root / filename))
+    target = joined.parent.resolve() / joined.name
     if not target.is_relative_to(root) or target == root:
         raise ValueError(
-            f"file_name '{filename}' would place the downloaded file "
-            f"outside of model_dir '{model_dir}'"
+            f"file_name '{filename}' does not resolve to a file "
+            f"inside model_dir '{model_dir}'"
         )
     cached_file = str(target)
     if not os.path.exists(cached_file):
