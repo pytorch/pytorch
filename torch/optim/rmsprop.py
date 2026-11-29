@@ -12,6 +12,7 @@ from .optimizer import (
     _differentiable_doc,
     _disable_dynamo_if_unsupported,
     _foreach_doc,
+    _functional_api_doc,
     _get_capturable_supported_devices,
     _get_scalar_dtype,
     _maximize_doc,
@@ -52,7 +53,7 @@ class RMSprop(Optimizer):
             raise ValueError(f"Invalid momentum value: {momentum}")
         if not 0.0 <= weight_decay:
             raise ValueError(f"Invalid weight_decay value: {weight_decay}")
-        if not 0.0 <= alpha:
+        if not 0.0 <= alpha <= 1.0:
             raise ValueError(f"Invalid alpha value: {alpha}")
 
         defaults = {
@@ -246,7 +247,7 @@ RMSprop.__doc__ = (
     Args:
         {_params_doc}
         lr (float, Tensor, optional): learning rate (default: 1e-2)
-        alpha (float, optional): smoothing constant (default: 0.99)
+        alpha (float, optional): smoothing constant in [0, 1] (default: 0.99)
         eps (float, optional): term added to the denominator to improve
             numerical stability (default: 1e-8)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
@@ -498,10 +499,6 @@ def rmsprop(
     momentum: float,
     centered: bool,
 ) -> None:
-    r"""Functional API that performs rmsprop algorithm computation.
-
-    See :class:`~torch.optim.RMSProp` for details.
-    """
     # this check is slow during compilation, so we skip it
     # if it's strictly needed we can add this check back in dynamo
     if not torch.compiler.is_compiling() and not all(
@@ -542,3 +539,6 @@ def rmsprop(
         differentiable=differentiable,
         has_complex=has_complex,
     )
+
+
+rmsprop.__doc__ = _functional_api_doc.format(optimizer="RMSprop")
