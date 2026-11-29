@@ -192,6 +192,11 @@ pub struct Window {
     here: PhantomData<*const ()>,
 }
 
+// How many records the thread's open window holds (0: none is open).
+pub fn count() -> usize {
+    OPEN.with_borrow(|o| o.as_ref().map_or(0, |log| log.ops.len()))
+}
+
 // Opens the thread's window. Needs the GIL (the ambient word is read).
 pub fn open() -> Result<Window, &'static str> {
     if OPEN.with_borrow(|o| o.is_some()) {

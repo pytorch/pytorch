@@ -292,6 +292,10 @@ struct Keyed {
     key: TensorKey,
     // See Asked.
     ours: bool,
+    // The tensor is also a constant of the region with this very key (set
+    // by Reads::constants): `check` leaves the question to the constant,
+    // which it asks first and which counts the object.
+    constant: Cell<bool>,
 }
 
 // A tensor the run asked something of, while the trace runs: most are the
@@ -3648,8 +3652,10 @@ impl Reads {
             "the __dict__ of an object"
         } else if let Some(why) = self.constants_fail() {
             why
-        } else if !e.keyed.iter().all(|k| live(&k.obj).is_none_or(|o| k.key.holds(o))) {
-            // Behind the constants: a tensor that is both is a constant's miss.
+        } else if !e.keyed.iter().all(|k| k.constant.get() || live(&k.obj).is_none_or(|o| k.key.holds(o))) {
+            // Behind the constants: a tensor that is both is a constant's
+            // miss, and one whose constant has the same key was asked there
+            // (constants_fail compared every constant before it said None).
             "the class, shape, dtype, device or requires_grad of a tensor read from state"
         } else {
             return true;
@@ -3827,6 +3833,15 @@ impl Reads {
             let home = unsafe { tffi::tensor_by_type(x.as_ptr() as usize).as_ref() }.map_or((0, 0), home);
             list.push(Constant { obj: x.unbind(), key, home: Cell::new(home), unwritten });
         }
+        // A tensor the run asked about that is one of the constants, with
+        // the key that constant has, is compared once per entry: by the
+        // constant. (A pin that died has no address; one that lives at a
+        // constant's address is that constant, which is counted here for as
+        // long as the entries live.)
+        let both: HashSet<(usize, &TensorKey)> = list.iter().map(|c| (c.obj.as_ptr() as usize, &c.key)).collect();
+        for k in unsafe { &(*self.entries.get()).keyed } {
+            k.constant.set(k.constant.get() || both.contains(&(k.obj.as_ptr() as usize, &k.key)));
+        }
         list.len()
     }
 
@@ -3896,7 +3911,7 @@ impl Reads {
         let show = |p: &Pin| unsafe { Bound::from_borrowed_ptr_or_opt(py, p.as_ptr()) }.map_or("<an object that died>".into(), |o| shown(&o.unbind()));
         let mut out = vec![];
         out.extend(unsafe { &*self.consts.get() }.iter().map(|c| format!("{} stays a {}", shown(&c.obj), c.key)));
-        out.extend(e.keyed.iter().map(|k| format!("{}, which was asked about, stays a {}", show(&k.obj), k.key)));
+        out.extend(e.keyed.iter().map(|k| format!("{}, which was asked about, stays a {}{}", show(&k.obj), k.key, if k.constant.get() { " (compared as the constant it is)" } else { "" })));
         out.extend(e.typed.iter().map(|t| format!("type({}) is {}", show(&t.obj), show(&t.class))));
         for c in &e.classes {
             let class = show(&c.class);
@@ -4307,7 +4322,7 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
             if a.changed {
                 return stale(&format!("the class, dtype, device, shape or requires_grad of a {}, or the names of its own attributes, which is another when the traced run ends", type_name(o)));
             }
-            e.keyed.push(Keyed { obj: counted(o), key, ours: a.ours });
+            e.keyed.push(Keyed { obj: counted(o), key, ours: a.ours, constant: Cell::new(false) });
         }
         // An object the entries alone held would die where they let go of
         // it: every reference they count is parked first.

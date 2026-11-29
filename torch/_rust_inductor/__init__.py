@@ -3781,7 +3781,9 @@ def _region_of_graph(
     ``example``: the graph's inputs, the first ``n_tensors`` of them
     tensors. ``result``: of the traced call, "tensors" (its results),
     "outputs" and "objects" (their description), and where given
-    "undeclared", "values", "arithmetic", "repeatable". The other
+    "undeclared", "values", "arithmetic", "repeatable", "floats" (the
+    graph's scalar inputs computed from a call's float arguments, or None:
+    a miss; logtrace.py). The other
     arguments are what the trace read before its body ran, by the names
     ``_trace_region`` has for them."""
     lowered = block_pipeline is None or not block_pipeline.as_traced
@@ -3915,6 +3917,7 @@ def _region_of_graph(
         name = f"{name} {n_ops}ops"
 
     arithmetic = result.get("arithmetic")
+    scalars = result.get("floats")
     # The graph as traced: what a pass made of it raises errors of its own.
     as_traced = block_pipeline is not None and block_pipeline.as_traced
     repeatable = as_traced and result.get("repeatable", False)
@@ -3938,6 +3941,12 @@ def _region_of_graph(
             and not arithmetic(inputs[n_tensors:])
         ):
             inputs, why = None, ["a number its arithmetic does not take"]
+        if inputs is not None and scalars is not None:
+            made = scalars(inputs[n_tensors:])
+            if made is None:
+                inputs, why = None, ["a number its arithmetic does not take"]
+            else:
+                inputs = inputs[:n_tensors] + made
         if inputs is not None:
             for i in unread:
                 inputs[i] = inputs[i].detach()

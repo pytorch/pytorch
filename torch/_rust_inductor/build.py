@@ -210,6 +210,16 @@ class Built:
     # Per node of a call that is no operator: how its result was made up
     # (``shape``) and the records of the tensors in it.
     calls: dict[torch.fx.Node, tuple[Any, list[dict[str, Any]]]]
+    # The scalar inputs (placeholders ``s0``.. behind the tensors'): their
+    # values in the logged run, and per node that takes one, (the place
+    # among its operator's arguments, the input).
+    values: list[float] = dataclasses.field(default_factory=list)
+    takes: dict[torch.fx.Node, list[tuple[int, int]]] = dataclasses.field(
+        default_factory=dict
+    )
+    # Filled by ``normalize``: the scalar inputs its graph does not show in
+    # the place the log has them.
+    lost: list[int] = dataclasses.field(default_factory=list)
 
 
 class _Stop(Exception):
@@ -244,7 +254,9 @@ class _Builder:
     here closes over the records it reads, so nothing of a log (and no
     tensor a log's data names) is kept by a cycle once ``build`` returns."""
 
-    def __init__(self, log, inputs, led, python_allowed: bool, calls) -> None:
+    def __init__(
+        self, log, inputs, led, python_allowed: bool, calls, scalars, values
+    ) -> None:
         ident = torch._rust._oplog_id
         self.word = log["word"]
         self.python_allowed = python_allowed
@@ -266,6 +278,11 @@ class _Builder:
             # One tensor given twice is its first placeholder.
             placeholder = self.graph.placeholder(f"in{k}")
             self.node.setdefault(key, placeholder)
+        # (record, argument position) -> the scalar input that float is.
+        self.scalars: dict[tuple[int, int], int] = scalars
+        self.scalar = [self.graph.placeholder(f"s{j}") for j in range(len(values))]
+        self.taken: list[tuple[int, int]] = []
+        self.takes: dict[torch.fx.Node, list[tuple[int, int]]] = {}
         self.reads = {ident(t): t for t in led}
         self.consts: list[torch.Tensor] = []
         self.const_facts: list[dict[str, Any]] = []
@@ -305,7 +322,7 @@ class _Builder:
         self.last[key], self.since[key] = t, at
         return self.node[key]
 
-    def value(self, v, at, position):
+    def value(self, v, at, position, top=True):
         kind = v[0]
         if kind == "tensor":
             return self.tensor(v[1], at)
@@ -313,6 +330,10 @@ class _Builder:
             return None
         if kind in ("int", "float", "bool", "complex", "str", "number"):
             if isinstance(v[1], float):
+                j = self.scalars.get((at, position)) if top else None
+                if j is not None:
+                    self.taken.append((position, j))
+                    return self.scalar[j]
                 self.floats.append((at, position, v[1]))
             return v[1]
         if kind in ("dtype", "layout", "memory_format", "device"):
@@ -320,7 +341,7 @@ class _Builder:
                 raise _Stop("unreadable-operator", f"a {kind} torch has no object for")
             return v[1]
         if kind == "list":
-            return [self.value(m, at, position) for m in v[1]]
+            return [self.value(m, at, position, top=False) for m in v[1]]
         if kind == "generator":
             raise _Stop("generator", "a generator handed to an operator")
         raise _Stop("unreadable-operator", f"a value of kind {kind}: {v[1:]}")
@@ -439,6 +460,7 @@ class _Builder:
                 f"{name}: {len(op['args'])} values for {len(schema)} arguments",
             )
         args, kwargs = [], {}
+        self.taken = []
         for k, (v, declared) in enumerate(zip(op["args"], schema)):
             made = self.value(v, at, k)
             if declared.kwarg_only:
@@ -461,6 +483,8 @@ class _Builder:
         for _, t in mine:
             self.took[t["storage"]] = at
         made = self.graph.call_function(target, tuple(args), kwargs)
+        if self.taken:
+            self.takes[made] = self.taken
         outs = op["outs"]
         if len(outs) == 1:
             self.returned(outs[0], made, at)
@@ -475,7 +499,14 @@ class _Builder:
 
 
 def build(
-    log, inputs, outputs, led=(), python_allowed=False, calls=()
+    log,
+    inputs,
+    outputs,
+    led=(),
+    python_allowed=False,
+    calls=(),
+    scalars=None,
+    values=(),
 ) -> Built | Refused:
     """See the module. ``inputs``, ``outputs`` and ``led`` are tensors:
     the place's inputs in order, what the graph hands on in order, and what
@@ -483,11 +514,17 @@ def build(
     operator is no refusal (for a log taken beside a tracer whose modes run
     under every operator). ``calls``: per call that is no operator, by the
     number its record has: (the node's target, its arguments and its
-    keywords as ``shape`` made them up, its result likewise)."""
+    keywords as ``shape`` made them up, its result likewise). ``scalars``:
+    {(record, argument position): j} for the floats of the log that are the
+    graph's scalar input j (a float that is an operator's argument itself,
+    not one inside a list), and ``values`` those inputs' values in the
+    logged run: the graph has a placeholder ``s<j>`` for each behind the
+    tensors', and the node of such a record takes the placeholder where
+    the record has the float."""
     if log["abandoned"] is not None:
         return Refused("abandoned", None, log["abandoned"])
     ident = torch._rust._oplog_id
-    b = _Builder(log, inputs, led, python_allowed, calls)
+    b = _Builder(log, inputs, led, python_allowed, calls, scalars or {}, values)
     at = None
     try:
         # Before the records are read in order: the forward of such a
@@ -523,6 +560,8 @@ def build(
         floats=b.floats,
         below=sum(op["below"] for op in log["ops"]),
         calls=b.called,
+        values=list(values),
+        takes=b.takes,
     )
 
 
@@ -568,6 +607,40 @@ class _Call:
         return track_tensor_tree(out, proxy, constant=None, tracer=tracer)
 
 
+class _Walk(torch.fx.Interpreter):
+    """Runs a graph under ``make_fx`` node by node and keeps, for each node
+    of ``watched``, the nodes its call put into the graph being made."""
+
+    def __init__(self, gm, watched, traced) -> None:
+        super().__init__(gm)
+        self.watched = watched
+        self.traced = traced
+
+    def run_node(self, n):
+        if n not in self.watched:
+            return super().run_node(n)
+        graph = get_proxy_mode().tracer.graph
+        before = len(graph.nodes)
+        out = super().run_node(n)
+        self.traced[n] = list(graph.nodes)[before:]
+        return out
+
+
+def _argument(node: torch.fx.Node, position: int):
+    """Where ``node`` (a call of an operator) has the argument that stands
+    at ``position`` of the operator's schema, and the float it has there:
+    ("args", index, value) or ("kwargs", name, value). None: it has no
+    exact float there."""
+    declared = node.target._schema.arguments[position]
+    if not declared.kwarg_only and position < len(node.args):
+        place = ("args", position, node.args[position])
+    elif declared.name in node.kwargs:
+        place = ("kwargs", declared.name, node.kwargs[declared.name])
+    else:
+        return None
+    return place if type(place[2]) is float else None
+
+
 def normalize(built: Built) -> torch.fx.GraphModule:
     """The built graph as ``make_fx`` gives one: the operators the top-level
     calls come to below autograd and autocast, with ``meta["val"]``.
@@ -581,8 +654,18 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     wrappers on ``torch.nn.Module``. The thread's grad mode, autocast and
     default dtype must be the window's: the casts autocast makes are in the
     result. The node of a call that is no operator is carried over as it
-    is (``_Call``): nothing is called for it."""
+    is (``_Call``): nothing is called for it.
+
+    A SCALAR INPUT is a Python float while this runs (the dispatcher hands
+    ``make_fx`` a new float for every one an operator is given), so the
+    result has a placeholder for it that nothing reads. It is put back
+    where the log has it: the call of a node that takes one is watched,
+    and where that call traced exactly ONE node of the same operator that
+    holds the float bit for bit in the same argument, that argument
+    becomes the placeholder. Anywhere else the input is in ``built.lost``
+    and the result is not to be used: the caller builds again without it."""
     n = len(built.inputs)
+    m = len(built.values)
     source = built.gm.graph
     flat = torch.fx.Graph()
     env: dict[torch.fx.Node, torch.fx.Node] = {}
@@ -599,18 +682,42 @@ def normalize(built: Built) -> torch.fx.GraphModule:
             if x in built.calls:
                 env[x].target = _Call(x.target, *built.calls[x])
     flat_gm = torch.fx.GraphModule(torch.nn.Module(), flat)
+    watched = {env[x]: taken for x, taken in built.takes.items()}
+    traced: dict[torch.fx.Node, list[torch.fx.Node]] = {}
 
     def run(*xs):
-        if built.calls:
+        if built.calls or watched:
             # (A stand-in is no name the graph's own code could call.)
-            return torch.fx.Interpreter(flat_gm).run(*xs)
+            return _Walk(flat_gm, watched, traced).run(*xs)
         return flat_gm.forward(*xs)
 
     with FakeTensorMode():
-        fakes = [_fake(f) for f in (*built.inputs, *built.const_facts)]
-    gm = make_fx(run, decomposition_table={}, tracing_mode="fake")(*fakes)
+        fakes = [_fake(f) for f in built.inputs]
+        consts = [_fake(f) for f in built.const_facts]
+    gm = make_fx(run, decomposition_table={}, tracing_mode="fake")(
+        *fakes, *built.values, *consts
+    )
     placeholders = list(gm.graph.find_nodes(op="placeholder"))
-    for k, x in enumerate(placeholders[n:]):
+    built.lost = []
+    for j, x in enumerate(placeholders[n : n + m]):
+        x.meta["val"] = built.values[j]
+    alive = set(gm.graph.nodes)
+    for x, taken in watched.items():
+        made = [
+            y
+            for y in traced.get(x, ())
+            if y in alive and y.op == "call_function" and y.target is x.target
+        ]
+        for position, j in taken:
+            place = _argument(made[0], position) if len(made) == 1 else None
+            if place is None or float.hex(place[2]) != float.hex(built.values[j]):
+                built.lost.append(j)
+            elif place[0] == "args":
+                node, k = made[0], place[1]
+                node.args = (*node.args[:k], placeholders[n + j], *node.args[k + 1 :])
+            else:
+                made[0].kwargs = {**made[0].kwargs, place[1]: placeholders[n + j]}
+    for k, x in enumerate(placeholders[n + m :]):
         name = f"_tensor_constant{k}"
         setattr(gm, name, built.consts[k])
         with gm.graph.inserting_before(x):

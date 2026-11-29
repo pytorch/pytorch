@@ -34,6 +34,7 @@ from torch.vm._graph import (
     copy_graph_module,
     data_reads,
     direct,
+    Notes,
     run_of,
     specialize_floats,
 )
@@ -258,14 +259,19 @@ class Pipeline:
         an operator that may write to an input ``gm`` does not write (its
         edits dropped)."""
         work = _copy(gm)
+        # What the pass says about the region (vm.note): rows of explain,
+        # whether its graph is taken or not.
+        said = work.meta["vm_notes"] = Notes()
         try:
             new = p(work, input_types)
             if not isinstance(new, torch.fx.GraphModule):
                 raise TypeError(
                     f"a block pass returns a GraphModule, not {type(new).__name__} (vm.lower_to wraps a callable)"
                 )
+            new.meta.pop("vm_notes", None)
             lifted = _guards.lift(new, raw(gm))
         except Exception as e:
+            report.notes.extend(f"{_name(p)} ({stage}): {text}" for text in said)
             report.notes.append(
                 f"{_name(p)} ({stage}): raised {type(e).__name__}: {e}; dropped"
             )
@@ -276,6 +282,7 @@ class Pipeline:
             return None
         from torch._rust_inductor import inputs_written
 
+        report.notes.extend(f"{_name(p)} ({stage}): {text}" for text in said)
         more = inputs_written(new, raw(gm)) - inputs_written(gm, raw(gm))
         if more:
             # The region hands out copies of such a graph's results: a

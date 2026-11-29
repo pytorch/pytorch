@@ -996,9 +996,18 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
             if let Err(why) = &window {
                 super::trace_switch::abandon(why, false);
             }
+            // Where the body's floats come from and go (floats.rs).
+            if window.is_ok() {
+                super::floats::open(&objs);
+            }
             let outs = (*body)(&objs);
+            if let Ok(outs) = &outs {
+                outs.iter().for_each(|o| super::floats::output(*o));
+            }
             (outs, window.ok().map(super::oplog::Window::close))
         };
+        // (Taken on every way out: the table holds floats of the run.)
+        let floats = super::floats::take(py);
         STOOD.set(outs.is_ok());
         let gone = super::trace_switch::why();
         let (why, later) = gone.map_or((None, false), |(why, later)| (Some(why), later));
@@ -1028,7 +1037,9 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
             _ => None,
         };
         let why = why.or_else(|| log.as_ref().and_then(|log| log.abandoned.clone()));
-        tracer.call_method1("end", (open, handed, plain, why, later, left, super::trace_switch::has_written()))
+        // (Only where a graph may come of the log.)
+        let floats = if plain.is_some() { floats? } else { None };
+        tracer.call_method1("end", (open, handed, plain, why, later, left, super::trace_switch::has_written(), floats))
     });
     let made = {
         let _releasing = super::foreign::Releasing::start();

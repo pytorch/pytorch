@@ -21,12 +21,18 @@ end its trace is for, ``left`` says how), the log as plain data (None where
 no graph can come of it), ``why`` / ``later``: the reason the trace was
 abandoned on the way (exec/trace_switch.rs) and whether its place is left
 open, and ``wrote``: a row of the rule table said the run writes an operand
-or draws. It returns what ``trace_region`` returns: (func, outputs, objects,
+or draws, and ``floats``: the executor's table of the body's floats (None
+where no graph can come of the log). It returns what ``trace_region`` returns: (func, outputs, objects,
 checks, reads, quick checks, keys, writes), or None.
 
-FLOATS. There are no stand-ins: a float argument is a value the region
+FLOATS. There are no stand-ins. A float argument is a value the region
 compares at its entry, and a float an operator was handed is a constant of
-the graph (``Built.floats``), as an int is.
+the graph (``Built.floats``), as an int is, UNLESS the executor's table of
+the body's floats (exec/floats.rs, floats.py) shows that the body did
+nothing with the argument but arithmetic on numbers and handing the results
+to operators: the entry then checks that the argument is a float, does that
+arithmetic again on the call's value and hands the results to the graph as
+scalar inputs (``_End.graph``, ``Floats.at_entry``).
 
 WHAT IS A COPY, AND OF WHAT. Until the trace under make_fx is deleted, the
 code below repeats parts of ``_trace_region`` in ``__init__.py`` (lines as
@@ -66,7 +72,7 @@ import torch._rust_inductor as _t
 import torch.fx
 from torch.vm import _writes
 
-from . import build as _build, stays as _stays
+from . import build as _build, floats as _floats, stays as _stays
 
 
 class _Open:
@@ -255,11 +261,13 @@ class _End:
     has no region."""
 
     def __init__(
-        self, o: _Open, outs: tuple[Any, ...], log, wrote: bool, calls
+        self, o: _Open, outs: tuple[Any, ...], log, wrote: bool, calls, table
     ) -> None:
         self.o = o
         self.outs = outs
         self.log = log
+        # The body's floats by where each came from (floats.py).
+        self.floats = _floats.Floats(table if table is not None else ([], []))
         # See ``merged``.
         self.calls = calls
         # A row of the rule table said the run writes an operand or draws.
@@ -350,13 +358,37 @@ class _End:
         # graph only where what the run read leads to it.
         led = [t for t in self.handed if reads.knows(t, o.roots)]
         self.handed = []
-        built = _build.build(
-            self.log, o.example, self.tensor_outs, led, calls=self.calls
-        )
-        if isinstance(built, _build.Refused):
-            at = "" if built.at is None else f" at operator {built.at}"
-            return f"the operator log of its run is no graph{at}: {built.reason} ({built.detail})"
-        gm = _build.normalize(built)
+        floats = self.floats
+        floats.shown(self.log)
+        floats.settle()
+        while True:
+            built = _build.build(
+                self.log,
+                o.example,
+                self.tensor_outs,
+                led,
+                calls=self.calls,
+                scalars=floats.at,
+                values=floats.values(),
+            )
+            if isinstance(built, _build.Refused):
+                at = "" if built.at is None else f" at operator {built.at}"
+                return f"the operator log of its run is no graph{at}: {built.reason} ({built.detail})"
+            gm = _build.normalize(built)
+            if not built.lost:
+                break
+            # A scalar input the normalized graph does not show where the
+            # log has it is known by value, and the graph is built again
+            # (each round takes at least one input away).
+            floats.lost(built.lost)
+        # The arguments the body only computed with: the entry reads each as
+        # a float of whatever value (``_inputs``) where it compared a value.
+        read = set(floats.arguments())
+        if read:
+            o.checks = [c for c in o.checks if not (c[0] == "value" and c[1] in read)]
+            for i in read:
+                o.plan[i] = ("float", None)
+            o.own_checks = _t._span_checks(o.checks) if o.span else []
         # Whether the place's code may run in the region's stead when its
         # graph raises: not where the run wrote what outlives it or drew (a
         # write no schema declares is only in the rule table's rows), nor
@@ -401,11 +433,13 @@ class _End:
             "repeatable": self.repeatable,
             # A write no schema declares is only in the rule table's rows.
             "undeclared": True,
+            # The graph's scalar inputs from the float arguments of a call.
+            "floats": self.floats.at_entry if self.floats.inputs else None,
         }
         return _t._region_of_graph(
             name=o.name,
             gm=self.gm,
-            example=o.example,
+            example=[*o.example, *self.floats.values()],
             n_tensors=len(o.example),
             args=o.args,
             plan=o.plan,
@@ -435,6 +469,7 @@ def end(
     later: bool,
     left: str | None,
     wrote: bool,
+    floats=None,
 ):
     """Behind the body. See the module."""
     rust = _t._rust()
@@ -462,16 +497,16 @@ def end(
     collecting = gc.isenabled()
     gc.disable()
     try:
-        return _made(o, outs, log, wrote, calls)
+        return _made(o, outs, log, wrote, calls, floats)
     finally:
         if collecting:
             gc.enable()
 
 
-def _made(o: _Open, outs: tuple[Any, ...], log, wrote: bool, calls):
+def _made(o: _Open, outs: tuple[Any, ...], log, wrote: bool, calls, floats):
     name = o.name
     with _t._OwnModules():
-        step = _End(o, outs, log, wrote, calls)
+        step = _End(o, outs, log, wrote, calls, floats)
         refused = step.settle() or step.graph()
         if refused is not None:
             _no_region(name, "refused", refused)

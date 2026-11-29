@@ -959,6 +959,171 @@ def _differs(want: Any, have: Any, rtol: float, atol: float) -> str | None:
 SWAP_RTOL, SWAP_ATOL = 1e-4, 1e-6
 
 
+class Notes(list):
+    """What a pass says about a region while it runs on it (``note``): one
+    list for every graph the pass makes of the one it was given."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Notes":
+        return self
+
+
+def note(gm: torch.fx.GraphModule, text: str) -> None:
+    """A row about this region in ``torch.vm.explain``, said by the block
+    pass that was given ``gm``: what it left as it was and why."""
+    gm.meta.setdefault("vm_notes", Notes()).append(text)
+
+
+def tolerance(dtype: torch.dtype) -> float:
+    """How far a kernel's result may be from the operators it replaces,
+    relative to the larger of the element and the largest magnitude of the
+    result: 1e-4, or four units in the last place of ``dtype`` where that
+    is more. The operators round after each of them and a fused kernel
+    rounds once: in bfloat16 (8 bits) a convolution, a batch norm and an
+    add are three roundings of half a unit each against one, and a
+    cancellation between two of them leaves a result that is small beside
+    what was rounded, hence the largest magnitude."""
+    if not dtype.is_floating_point:
+        return 0.0
+    return max(SWAP_RTOL, 4 * torch.finfo(dtype).eps)
+
+
+@dataclasses.dataclass
+class Kernel:
+    """A call a pass wants in the place of a run of a graph's nodes:
+    ``target(*args)`` for the value of ``nodes[-1]``. ``args`` are nodes of
+    the graph outside ``nodes``, lists of them and constants; nothing else
+    may use the value of another of ``nodes``."""
+
+    nodes: list[torch.fx.Node]
+    target: Callable
+    args: tuple[Any, ...]
+    # How far its result may be from the nodes' (see swap_checked), where
+    # the pass knows better than ``tolerance`` of the dtype.
+    rtol: float | None = None
+
+
+def _args_nodes(a: Any) -> list[torch.fx.Node]:
+    if isinstance(a, torch.fx.Node):
+        return [a]
+    if isinstance(a, (list, tuple)):
+        return [n for x in a for n in _args_nodes(x)]
+    return []
+
+
+def swap_checked(
+    gm: torch.fx.GraphModule,
+    kernels: Sequence[Kernel],
+    *,
+    rtol: float | None = None,
+) -> list[torch.fx.Node | None]:
+    """Puts each kernel in the place of its nodes where it gives what they
+    gave, and leaves the nodes where it does not: for a block pass that
+    swaps subgraphs for kernels of its own.
+
+    The graph runs once on the traced run's inputs, as the region ran it.
+    Where the last node of a kernel has its value, ``target(*args)`` is
+    called on the values its ``args`` have in that run. A kernel that
+    raises, gives another type, shape, dtype or device, or values further
+    from the node's than the kernel's ``rtol`` (else ``rtol``, else
+    ``tolerance`` of the value's dtype) times the larger of the element
+    and the result's largest magnitude, is not put in: its nodes stay, and ``torch.vm.explain`` has
+    a row naming the node and the reason. So is a kernel one of whose
+    nodes is used outside them. Returns the new node of each kernel, None
+    where the nodes stayed.
+
+    The values are computed from the region's weights: as with
+    ``run_until``, what the pass list returns is then the output for these
+    weights only."""
+    inputs = raw(gm)
+    if not inputs:
+        raise ValueError(
+            "swap_checked needs the graph the VM gave the pass, while the pass runs (it carries the traced run's inputs until the passes are done)"
+        )
+    examples = gm.meta.get("vm_example_inputs")
+    if isinstance(examples, Examples):
+        examples.weights_read()
+    why: list[str | None] = [None] * len(kernels)
+    needs: dict[torch.fx.Node, set[int]] = {}
+    last: dict[torch.fx.Node, list[int]] = {}
+    for i, k in enumerate(kernels):
+        inside = set(k.nodes)
+        if any(u not in inside for n in k.nodes[:-1] for u in n.users):
+            why[i] = "a value inside the run it replaces is used elsewhere"
+            continue
+        for n in [*_args_nodes(k.args), k.nodes[-1]]:
+            needs.setdefault(n, set()).add(i)
+        last.setdefault(k.nodes[-1], []).append(i)
+    held: dict[torch.fx.Node, Any] = {}
+
+    def value(a: Any) -> Any:
+        if isinstance(a, torch.fx.Node):
+            return held[a]
+        return type(a)(value(x) for x in a) if isinstance(a, (list, tuple)) else a
+
+    def checked(i: int) -> str | None:
+        k = kernels[i]
+        want = held[k.nodes[-1]]
+        try:
+            have = k.target(*value(k.args))
+        except Exception as e:
+            return f"it raised {type(e).__name__}: {e}"
+        r = rtol if k.rtol is None else k.rtol
+        if r is None:
+            r = tolerance(want.dtype) if isinstance(want, torch.Tensor) else 0.0
+        top = want.detach().abs().max().item() if _numbers(want) else 0.0
+        how = _differs(want, have, r, r * top)
+        return None if how is None else f"its result {how}"
+
+    class Run(torch.fx.Interpreter):
+        def run_node(self, n: torch.fx.Node) -> Any:
+            v = super().run_node(n)
+            if n in needs:
+                held[n] = v
+            for i in last.get(n, ()):
+                why[i] = checked(i)
+                for a in [*_args_nodes(kernels[i].args), n]:
+                    needs[a].discard(i)
+                    if not needs[a]:
+                        held.pop(a, None)
+            return v
+
+    from torch._rust_inductor import autocast_on
+
+    with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
+        Run(gm).run(*inputs)
+    out: list[torch.fx.Node | None] = []
+    # An argument that an earlier kernel of the list stood in for is that
+    # kernel's node by now.
+    stands: dict[torch.fx.Node, torch.fx.Node] = {}
+    for k, reason in zip(kernels, why):
+        name = getattr(k.target, "__name__", type(k.target).__name__)
+        if reason is not None:
+            note(
+                gm,
+                f"{name} is not put in the place of {k.nodes[-1].name} ({len(k.nodes)} nodes from {k.nodes[0].name}), which run as traced: {reason}",
+            )
+            out.append(None)
+            continue
+        args = torch.fx.node.map_arg(k.args, lambda n: stands.get(n, n))
+        with gm.graph.inserting_after(k.nodes[-1]):
+            new = gm.graph.call_function(k.target, args)
+        new.meta = dict(k.nodes[-1].meta)
+        k.nodes[-1].replace_all_uses_with(new)
+        stands[k.nodes[-1]] = new
+        for n in reversed(k.nodes):
+            gm.graph.erase_node(n)
+        _replacements(gm).append((k.target, 0.0, k.rtol or rtol or SWAP_RTOL, "same"))
+        out.append(new)
+    if any(n is not None for n in out):
+        gm.graph.lint()
+        gm.recompile()
+    return out
+
+
+def _numbers(want: Any) -> bool:
+    return isinstance(want, torch.Tensor) and want.numel() > 0 and not want.is_complex()
+
+
 def _as_target(fn: Callable, name: str) -> Callable:
     """``fn`` as a graph node's target: a graph's code calls a function of a
     torch module by its qualified name, so it gets a name of its own here."""

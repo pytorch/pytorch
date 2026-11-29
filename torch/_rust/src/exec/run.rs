@@ -677,10 +677,18 @@ impl Act<'_> {
                 if let Some(why) = super::which::asks(&cfg[v], None, &operands) {
                     super::trace_switch::abandon(why, false);
                 }
+                // What a guard read is handed, no instruction of the kinds
+                // the table of floats lists was handed (floats.rs).
+                operands.iter().for_each(|o| super::floats::came(*o));
             }
             if self.exec(v, &cfg[v]).is_err() {
                 ffi::PyErr_Clear();
                 return false;
+            }
+            // What a guard read leaves came into the frame in no
+            // instruction the table of floats is told (floats.rs).
+            if self.reading && super::trace_switch::log() {
+                super::floats::came(self.val(v));
             }
         }
         true
@@ -700,6 +708,13 @@ impl Act<'_> {
     unsafe fn check(&self, c: &Check, o: *mut PyObject) -> bool {
         if o.is_null() && !c.global() {
             return *c == Check::Null;
+        }
+        // TORCH_RUST_TRACE=log: a guard of a version that a frame under a
+        // traced body selects looks at `o` in no instruction (the version's
+        // code may have none where the plain code compares or branches):
+        // unless it asks for the class alone, the table of floats is told.
+        if self.reading && !matches!(c, Check::Exact(_)) && super::trace_switch::log() {
+            super::floats::came(o);
         }
         let tensor = |o: *mut PyObject| tffi::tensor_by_type(o as usize).as_ref();
         match c {
@@ -1319,6 +1334,9 @@ impl Act<'_> {
             let code = &self.p.code[b.idx()][vi];
             let fast = self.rec.is_null();
             let counted = self.reading && super::hist::on();
+            // TORCH_RUST_TRACE=log: a constant a frame under a traced body
+            // loads is told to the table of floats (floats.rs `came`).
+            let told = self.reading && super::trace_switch::log();
             let traceable = first == 0 && vi + 1 == blk.versions.len() && blk.origin.is_some() && self.c.is_some();
             if traceable && !super::region::tracing() && super::foreign::closing() {
                 // A trace is being closed on this thread, and this is code
@@ -1421,6 +1439,9 @@ impl Act<'_> {
                         Fast::Const(k) => {
                             debug_assert!(self.vals[step.v.idx()].is_null());
                             *vals.add(step.v.idx()) = xincref(self.konst(k));
+                            if told {
+                                super::floats::came(self.konst(k));
+                            }
                         }
                         Fast::LoadLocal(slot) => {
                             debug_assert!(self.vals[step.v.idx()].is_null());
@@ -2512,7 +2533,25 @@ impl Act<'_> {
                             super::trace_switch::abandon(why, false);
                         }
                         let _trusted = trusted.then(super::covered::Trusted::enter);
-                        self.exec(v, ins)
+                        if !log {
+                            return self.exec(v, ins);
+                        }
+                        // Where the floats of the body come from and go
+                        // (floats.rs): told before and behind.
+                        let seen = super::floats::before(ins, callee, &operands, kwnames);
+                        let done = self.exec(v, ins);
+                        if seen.is_some() {
+                            let made = &self.p.projects[v.idx()];
+                            let results: Vec<*mut PyObject> = if done.is_err() {
+                                Vec::new()
+                            } else if made.is_empty() {
+                                vec![self.val(v)]
+                            } else {
+                                made.iter().map(|x| x.map_or(std::ptr::null_mut(), |x| self.val(x))).collect()
+                            };
+                            super::floats::after(seen, &results, done.is_ok());
+                        }
+                        done
                     }
                     // TORCH_RUST_TRACE=log: nothing is raised into the
                     // program; the trace is abandoned and the instruction

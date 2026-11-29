@@ -27460,6 +27460,11 @@ LOCKS_PY_KNOWN = {
     # other threads interleave with anyway.
     ("vm/_native.py", "import ctypes"): 1,
     ("vm/_native.py", "ctypes.CDLL"): 1,
+    # torch.vm.cudnn_fused's binding of cuDNN's backend API: loaded with
+    # PyDLL, so a call into cuDNN keeps the GIL (no two interleave), and a
+    # cuDNN handle and its kernels belong to one (device, stream).
+    ("vm/_cudnn.py", "import ctypes"): 1,
+    ("vm/_cudnn.py", "ctypes.PyDLL"): 1,
 }
 LOCKS_PY_CACHES = {"_rust_inductor/__init__.py": 1}
 
@@ -36751,15 +36756,22 @@ class TestVmLogTraceWhich(TestCase):
 
     # The entry compares bits: a region traced for 0.0 is not entered with
     # -0.0, which gets a variant of its own.
-    @parametrize(
-        "case", ["zero_sign", "zero_text", "zero_div", "zero_item", "zero_attr"]
-    )
+    @parametrize("case", ["zero_sign", "zero_text", "zero_item", "zero_attr"])
     def test_a_zero_of_the_other_sign_is_another_value(self, case):
         said = logtrace_which(case)
         self.assertEqual(said["same"], [True] * 8, msg=str(said))
         self.assertEqual(said["regions"][0][:2], ["region", 2], msg=str(said))
         self.assertEqual(said["runs"][4], 0, msg=str(said))
         self.assertGreaterEqual(sum(said["runs"]), 3, msg=str(said))
+
+    # A zero the body only hands to an operator is an input of the graph:
+    # one variant, entered with either sign, and each call divides by its
+    # own zero.
+    def test_a_zero_handed_to_an_operator_is_an_input_of_either_sign(self):
+        said = logtrace_which("zero_div")
+        self.assertEqual(said["same"], [True] * 8, msg=str(said))
+        self.assertEqual(said["regions"][0][:2], ["region", 1], msg=str(said))
+        self.assertEqual(said["runs"][4:], [1] * 4, msg=str(said))
 
     # A NaN in arithmetic, a float that is no NaN in a list, `id` of a
     # float (no instruction of a region) and two equal ints that are two
@@ -37452,6 +37464,1050 @@ class TestVmLogTraceForeach(TestCase):
         steps = [row for row in said["rows"] if row[0] == "region"]
         self.assertEqual([(ops, misses) for _, ops, _, misses, _ in steps], [(3, {})])
         self.assertGreater(steps[0][2], 0, msg=str(said))
+
+
+# A module whose forward asks about three tensors of its state (their shape,
+# their dtype; two are also handed to operators, so the region's graph reads
+# them as constants; `mark` is asked about only). The function is called 40
+# times, then the member named on the command line changes the module, then
+# three more calls: whether each returned eager's values, the region's rows
+# before and after ([runs, variants, misses]), how many tensors the region
+# keeps a key of because the run asked about them, and how many of those it
+# compares as the constants they are.
+ASKED_CONSTANTS_PROGRAM = r"""
+import json
+import sys
+
+import torch
+import torch.nn.functional as F
+from torch import vm
+
+
+class Holder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(4, 3))
+        self.register_buffer("b", torch.randn(3))
+        self.register_buffer("mark", torch.zeros(3))
+
+    def forward(self, x):
+        # w and b: asked about and read by the graph. mark: asked about only.
+        y = F.linear(x, self.w) * self.w.shape[0]
+        if self.b.shape[0] == 3 and self.b.dtype == torch.float32:
+            y = y + self.b.sum()
+        if self.mark.shape[0] == 3:
+            y = y * 2
+        return y.sum(-1, keepdim=True) + x
+
+
+def written(net):
+    net.w.mul_(2.0)
+    net.b.add_(1.0)
+
+
+def data_written(net):
+    net.w.data.mul_(2.0)
+
+
+def data_moved(net):
+    net.w.data = torch.randn(4, 3)
+
+
+def data_other_shape(net):
+    net.w.data = torch.randn(6, 3)
+
+
+def data_other_dtype(net):
+    net.b.data = net.b.data.double()
+
+
+def replaced(net):
+    net.w = torch.nn.Parameter(torch.randn(2, 3))
+
+
+def replaced_by_an_equal(net):
+    net.w = torch.nn.Parameter(net.w.detach().clone())
+
+
+def buffer_replaced_by_an_equal(net):
+    net.b = net.b.clone()
+
+
+def requires_grad(net):
+    net.w.requires_grad_(False)
+
+
+def own_attribute(net):
+    net.w.tag = 1
+
+
+def asked_only(net):
+    net.mark.data = torch.zeros(4)
+
+
+def nothing(net):
+    pass
+
+
+def rows(fn):
+    return [
+        [r["runs"], r["variants"], dict(sorted(r["misses"].items()))]
+        for r in vm.regions(fn)
+        if r["state"] == "region"
+    ]
+
+
+torch.manual_seed(0)
+net, x = Holder(), torch.randn(5, 3)
+fn = vm(lambda x: net(x))
+with torch.no_grad():
+    for _ in range(40):
+        fn(x)
+    lines = [line for t in torch._rust_inductor.traces if t.reads is not None for line in t.reads.describe()]
+    asked = [line for line in lines if "which was asked about" in line]
+    before = rows(fn)
+    globals()[sys.argv[1]](net)
+    same = [torch.equal(fn(x), net(x)) for _ in range(3)]
+print(json.dumps({"same": same, "before": before, "after": rows(fn), "asked": len(asked), "once": sum("compared as the constant it is" in line for line in asked)}))
+"""
+ASKED_CONSTANTS_OF_A_CONSTANT = (
+    "read: the class, shape, dtype, device or requires_grad of a constant"
+)
+ASKED_CONSTANTS_OF_STATE = (
+    "read: the class, shape, dtype, device or requires_grad of a tensor read from state"
+)
+ASKED_CONSTANTS_CONTAINER = "read: a namespace or a container"
+# What the change does to the region, by member: None, it is entered on (the
+# graph reads the tensor where it is); else what its check misses on.
+ASKED_CONSTANTS_CASES = {
+    "nothing": None,
+    "written": None,
+    "data_written": None,
+    "data_moved": None,
+    "data_other_shape": ASKED_CONSTANTS_OF_A_CONSTANT,
+    "data_other_dtype": ASKED_CONSTANTS_OF_A_CONSTANT,
+    "requires_grad": ASKED_CONSTANTS_OF_A_CONSTANT,
+    "own_attribute": ASKED_CONSTANTS_OF_A_CONSTANT,
+    "replaced": ASKED_CONSTANTS_CONTAINER,
+    "replaced_by_an_equal": ASKED_CONSTANTS_CONTAINER,
+    "buffer_replaced_by_an_equal": ASKED_CONSTANTS_CONTAINER,
+    "asked_only": ASKED_CONSTANTS_OF_STATE,
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmAskedConstants(TestCase):
+    """A tensor the traced run asked about that is also a constant of the
+    region, with the same key, is compared once when the region is entered:
+    by the constant. What the two comparisons were for stays: a call after
+    the tensor's key changed, or after another tensor took its place (an
+    equal one too), is not the region's, and one after a write in place
+    is. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def asked_constants_cell(self, member):
+        command = [sys.executable, "-c", ASKED_CONSTANTS_PROGRAM, member]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    def test_a_constant_that_was_asked_about_is_compared_once(self):
+        said = self.asked_constants_cell("nothing")
+        # w, b and mark were asked about; w and b are constants of the graph.
+        self.assertEqual((said["asked"], said["once"]), (3, 2), msg=str(said))
+
+    def test_what_a_change_of_the_module_does_to_the_region(self):
+        for member, misses_on in ASKED_CONSTANTS_CASES.items():
+            with self.subTest(member=member):
+                said = self.asked_constants_cell(member)
+                self.assertEqual(said["same"], [True] * 3, msg=str(said))
+                ((runs, variants, misses),) = said["before"]
+                self.assertEqual((variants, misses), (1, {}), msg=str(said))
+                self.assertGreater(runs, 0, msg=str(said))
+                ((runs_after, _, misses),) = said["after"]
+                if misses_on is None:
+                    self.assertEqual(
+                        (runs_after, misses), (runs + 3, {}), msg=str(said)
+                    )
+                else:
+                    self.assertEqual(list(misses), [misses_on], msg=str(said))
+                    self.assertGreater(misses[misses_on], 0, msg=str(said))
+
+
+# torch.vm.cudnn_fused on a small stack (conv + batch norm + activation
+# three times, the second with a residual add, and a 1x1 head with a bias)
+# or on a pyramid of max pools: `CASE DEVICE DTYPE`. 40 calls, the case's
+# change of the module, three more calls. Per comparison with eager: the
+# same bits, within three kernels' tolerance, the same layout. Also: kernel
+# launches per call before and after the change and in all, kernels and
+# pools in the region's graph, the rows the passes left in explain, the
+# region's runs.
+FUSED_KERNELS_PROGRAM = r"""
+import json
+import sys
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.vm.cudnn_fused as fused
+from torch import vm
+
+CASE, DEVICE, DTYPE = sys.argv[1], sys.argv[2], getattr(torch, sys.argv[3])
+
+
+class Stack(nn.Module):
+    def __init__(self, groups=1, dilation=1, mode="zeros", relu=False):
+        super().__init__()
+        self.relu = relu
+        self.c1 = nn.Conv2d(3, 16, 3, padding=1, bias=False, padding_mode=mode)
+        self.b1 = nn.BatchNorm2d(16)
+        self.c2 = nn.Conv2d(16, 16, 3, padding=dilation, bias=False, groups=groups, dilation=dilation)
+        self.b2 = nn.BatchNorm2d(16)
+        self.c3 = nn.Conv2d(16, 32, 3, stride=2, padding=1, bias=False)
+        self.b3 = nn.BatchNorm2d(32)
+        self.head = nn.Conv2d(32, 5, 1)
+
+    def act(self, y):
+        return F.relu(y) if self.relu else F.leaky_relu(y, 0.1)
+
+    def forward(self, x):
+        y = self.act(self.b1(self.c1(x)))
+        y = self.act(self.b2(self.c2(y))) + y
+        y = self.act(self.b3(self.c3(y)))
+        return self.head(y)
+
+
+class Pools(nn.Module):
+    def forward(self, x):
+        y = x * 2
+        pooled = [F.max_pool2d(y, k, 1, k // 2) for k in (5, 9, 13)]
+        return torch.cat([y, *pooled], 1) + 1
+
+
+def settled(net, seed):
+    torch.manual_seed(seed)
+    for m in net.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.running_mean.normal_(0, 0.5)
+            m.running_var.uniform_(0.5, 2.0)
+            m.weight.data.uniform_(0.5, 1.5)
+            m.bias.data.normal_(0, 0.5)
+    return net.eval().to(DEVICE, DTYPE)
+
+
+def in_place(net, x):
+    net.c1.weight.mul_(1.5)
+    net.b1.running_mean.add_(0.3)
+    net.b2.weight.mul_(0.7)
+    net.head.bias.add_(1.0)
+
+
+def through_data(net, x):
+    net.c1.weight.data = torch.randn_like(net.c1.weight) * 0.2
+    net.b1.running_var.data = torch.rand_like(net.b1.running_var) + 0.5
+    net.c2.weight.data.mul_(0.5)
+
+
+def load_state_dict(net, x):
+    net.load_state_dict(settled(Stack(), 7).state_dict())
+
+
+def eps_edited(net, x):
+    net.b1.eps = 0.05
+
+
+def train_then_eval(net, x):
+    net.train()
+    fn(x)
+    net.eval()
+
+
+def module_replaced(net, x):
+    other = settled(Stack(), 11)
+    net.b1, net.c3 = other.b1, other.c3
+
+
+def nothing(net, x):
+    pass
+
+
+CHANGES = (in_place, through_data, load_state_dict, eps_edited, train_then_eval, module_replaced)
+net = settled(Pools() if CASE == "pools" else Stack(groups=4 if CASE == "groups" else 1, dilation=2 if CASE == "dilation" else 1, mode="reflect" if CASE == "reflect" else "zeros", relu=CASE == "relu"), 0)
+x = torch.randn(2, 3, 16, 24, device=DEVICE).to(DTYPE)
+if CASE == "strided_input":
+    x = torch.randn(2, 3, 32, 48, device=DEVICE).to(DTYPE)[:, :, ::2, ::2]
+if CASE == "channels_last_input":
+    x, net = x.contiguous(memory_format=torch.channels_last), net.to(memory_format=torch.channels_last)
+# (Two of cuDNN's engines are timed instead of ten: the cells are about values.)
+fused._cudnn.ENGINES = 0 if CASE == "no_engine" else 2
+launches = [0]
+run = fused._cudnn.Kernel.run
+
+
+def counted(self, x, w, b, y, s=None, z=None):
+    launches[0] += 1
+    run(self, x, w, b, y, s, z)
+    if CASE == "wrong_kernel":
+        y.mul_(1.5)
+
+
+fused._cudnn.Kernel.run = counted
+if CASE == "tf32_off":
+    torch.backends.cudnn.allow_tf32 = False
+# What one kernel may differ by (as the pass holds it), three in a row.
+TF32 = DTYPE == torch.float32 and torch.backends.cudnn.allow_tf32
+RTOL = 3 * (4 * 2.0**-10 if TF32 else vm.tolerance(DTYPE))
+passes = (*vm.DEFAULT_PASSES, fused.cascade_pools, fused.fuse_convolutions)
+if CASE == "cuda_graphs":
+    inductor = vm.passes.Inductor({"triton.cudagraphs": True})
+    passes = (*passes, vm.passes.static_parameters, inductor)
+fn = vm(lambda x: net(x), passes=passes)
+
+
+def compare():
+    have, want = fn(x), net(x)
+    top = want.abs().max().item()
+    return [torch.equal(have, want), (have.float() - want.float()).abs().max().item() <= RTOL * top, have.is_contiguous() == want.is_contiguous()]
+
+
+with torch.no_grad():
+    for _ in range(40):
+        fn(x)
+    first = compare()
+    before = launches[0]
+    fn(x)
+    per_call = launches[0] - before
+    change = {f.__name__: f for f in CHANGES}.get(CASE, in_place if CASE == "cuda_graphs" else nothing)
+    change(net, x)
+    after = [compare() for _ in range(3)]
+    before = launches[0]
+    fn(x)
+    per_call_after = launches[0] - before
+text = vm.explain(fn, view="fx")
+notes = sorted({line.strip() for line in text.splitlines() if "note:" in line and ("fuse_convolutions" in line or "cascade_pools" in line)})
+rows = [[r["runs"], r["ops"]] for r in vm.regions(fn) if r["state"] == "region"]
+print(json.dumps({"first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches[0], "kernels": text.count("conv_affine_leaky.default("), "pools": text.count("max_pool2d_with_indices.default("), "notes": notes, "rows": rows}))
+"""
+FUSED_KERNELS_ON_CPU = "note: fuse_convolutions (forward): the graph is left as it is: no convolution of it is on CUDA, and the kernel is cuDNN's"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmFusedKernels(TestCase):
+    """torch.vm.cudnn_fused: a kernel stands in for a convolution and what
+    follows it only where it gives what they gave on the traced run's
+    values; what stays as traced has a row in explain; nothing derived from
+    a weight is kept. One program per process."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def fused_cell(self, case, device, dtype="bfloat16", on="cuda"):
+        kind = torch.device(device).type
+        if kind != on:
+            self.skipTest(f"a cell of {on}")
+        command = [sys.executable, "-c", FUSED_KERNELS_PROGRAM, case, kind, dtype]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertTrue(any(runs > 0 for runs, _ in said["rows"]), msg=str(said))
+        return said
+
+    def fused_agrees(self, said, kernels, launches=None):
+        """Within tolerance and in eager's layout on every call, with this
+        many kernels in the graph, launched on each call."""
+        for _, close, layout in [said["first"], *said["after"]]:
+            self.assertTrue(close and layout, msg=str(said))
+        launches = kernels if launches is None else launches
+        found = (said["kernels"], said["per_call"], said["per_call_after"])
+        self.assertEqual(found, (kernels, launches, launches), msg=str(said))
+
+    def fused_as_traced(self, said):
+        """No kernel: eager's bits on every call."""
+        self.assertEqual(
+            [said["first"], *said["after"]], [[True] * 3] * 4, msg=str(said)
+        )
+        found = (said["kernels"], said["per_call"], said["per_call_after"])
+        self.assertEqual(found, (0, 0, 0), msg=str(said))
+
+    def test_on_the_cpu_the_graph_is_left_alone_and_says_why(self, device):
+        said = self.fused_cell("nothing", device, "float32", on="cpu")
+        self.fused_as_traced(said)
+        self.assertEqual(said["notes"], [FUSED_KERNELS_ON_CPU])
+
+    def test_cascaded_pools_are_the_same_bits(self, device):
+        said = self.fused_cell("pools", device, "float32", on="cpu")
+        self.fused_as_traced(said)
+        # Each of the three pools is two one-dimensional pools.
+        self.assertEqual((said["pools"], said["notes"]), (6, []), msg=str(said))
+
+    def test_kernels_stand_in_and_agree(self, device):
+        for case, dtype in (
+            ("nothing", "bfloat16"),
+            ("nothing", "float32"),
+            ("relu", "bfloat16"),
+        ):
+            with self.subTest(case=case, dtype=dtype):
+                said = self.fused_cell(case, device, dtype)
+                self.fused_agrees(said, 4)
+                self.assertEqual(said["notes"], [], msg=str(said))
+
+    def test_a_write_to_a_weight_is_followed_by_the_kernel(self, device):
+        # In place, through .data (one moved), load_state_dict: no new
+        # trace is needed, and the kernels read what is there on each call.
+        for case in ("in_place", "through_data", "load_state_dict"):
+            with self.subTest(case=case):
+                self.fused_agrees(self.fused_cell(case, device), 4)
+
+    def test_what_the_trace_baked_in_is_traced_again(self, device):
+        # eps, training mode and which module it is are the trace's: after
+        # the change the values are eager's, with the kernels again.
+        # (The rows of explain are the first trace's and the second's.)
+        for case, graphs in (
+            ("eps_edited", 2),
+            ("train_then_eval", 1),
+            ("module_replaced", 2),
+        ):
+            with self.subTest(case=case):
+                said = self.fused_cell(case, device)
+                self.fused_agrees(said, 4 * graphs, launches=4)
+
+    def test_other_layouts_of_the_input(self, device):
+        for case in ("strided_input", "channels_last_input", "reflect", "pools"):
+            with self.subTest(case=case):
+                said = self.fused_cell(case, device)
+                if case == "pools":
+                    self.fused_as_traced(said)
+                    self.assertEqual(said["pools"], 6, msg=str(said))
+                else:
+                    self.fused_agrees(said, 4)
+
+    def test_forms_the_kernel_is_not_for_stay_as_traced(self, device):
+        said = self.fused_cell("nothing", device, "float64")
+        self.fused_as_traced(said)
+        self.assertEqual(len(said["notes"]), 1, msg=str(said))
+        self.assertIn(
+            "4 convolution(s) stay as traced (torch.float64)", said["notes"][0]
+        )
+        for case, why in (("groups", "groups 4"), ("dilation", "dilation [2, 2]")):
+            with self.subTest(case=case):
+                said = self.fused_cell(case, device)
+                self.fused_agrees(said, 3)
+                self.assertEqual(len(said["notes"]), 1, msg=str(said))
+                self.assertIn("1 convolution(s) stay as traced", said["notes"][0])
+                self.assertIn(why, said["notes"][0])
+
+    def test_a_kernel_that_fails_its_check_is_not_put_in(self, device):
+        # cuDNN offers no engine; the kernel gives other values (the cell
+        # scales what cuDNN wrote by 1.5): the nodes run as traced, with a
+        # row per node, and the program never sees the kernel's values.
+        for case, why in (
+            ("no_engine", "it raised KernelError: cuDNN has no engine"),
+            ("wrong_kernel", "its result differs by up to"),
+        ):
+            with self.subTest(case=case):
+                said = self.fused_cell(case, device)
+                self.assertEqual([said["first"], *said["after"]], [[True] * 3] * 4)
+                self.assertEqual(said["kernels"], 0, msg=str(said))
+                self.assertEqual(len(said["notes"]), 4, msg=str(said))
+                for row in said["notes"]:
+                    self.assertIn("which run as traced: " + why, row)
+
+    def test_under_cuda_graphs_the_kernels_replay(self, device):
+        # Inductor's CUDA graphs with the weights read in place: the four
+        # kernels are launched while the graph is warmed and recorded, then
+        # none from Python (they replay), and a weight written in place is
+        # followed. (The region's graph is Inductor's by then: 0 nodes.)
+        said = self.fused_cell("cuda_graphs", device)
+        self.fused_agrees(said, 0)
+        self.assertGreaterEqual(said["launched"], 4, msg=str(said))
+        self.assertEqual(said["notes"], [], msg=str(said))
+
+    def test_with_tf32_off_no_kernel_that_rounds_so_is_put_in(self, device):
+        # float32 with torch.backends.cudnn.allow_tf32 off: each kernel is
+        # held to 1e-4, and one that is not within it stays as traced.
+        said = self.fused_cell("tf32_off", device, "float32")
+        for _, close, layout in [said["first"], *said["after"]]:
+            self.assertTrue(close and layout, msg=str(said))
+        self.assertEqual(said["kernels"] + len(said["notes"]), 4, msg=str(said))
+
+
+instantiate_device_type_tests(TestVmFusedKernels, globals())
+
+
+# TORCH_RUST_TRACE=log: a float argument of a place, by what the place's body
+# does with it. `python -c PROGRAM MEMBER`: twelve calls of the member with
+# three values in turn (or what ARGS says), each against eager bit for bit
+# (an exception by its class), then the rows of its regions: the function of
+# the place, variants, the values it is checked on, runs, misses.
+LOGTRACE_FLOATS_PROGRAM = r"""
+import json
+import math
+import sys
+
+import torch
+from torch import vm
+
+
+def work(x, k):
+    return ((x.sin() * k).cos() + 1).tanh().exp()
+
+
+def helper(t):
+    return math.sqrt(t) * 2.0
+
+
+def arithmetic(x, t):
+    return work(x, ((t * 2.0 + 1) / 3 - t**2) % 7 + t // 0.25)
+
+
+def negated(x, t):
+    return work(x, -t)
+
+
+def math_of_one(x, t):
+    return work(x, 1 / math.sqrt(t) + math.exp(-t) + math.log(t + 1.0))
+
+
+def math_of_two(x, t):
+    return work(x, math.pow(t, 2) + math.atan2(t, 2.0) + math.hypot(t, 1.0))
+
+
+def in_a_callee(x, t):
+    return work(x, helper(t))
+
+
+def keyword(x, t):
+    return work(torch.clamp(x, min=t), t)
+
+
+def in_place(x, t):
+    y = x.clone()
+    y.add_(x, alpha=-t)
+    y.mul_(t)
+    return work(y, 1.5)
+
+
+def reflected(x, t):
+    return work(t * x + t, 1.5)
+
+
+def class_asked(x, t):
+    k = t * 2.0 if isinstance(t, float) and type(t) is float else 3.0
+    return work(x, k)
+
+
+def compared(x, t):
+    return work(x, max(t, 0.6))
+
+
+def converted(x, t):
+    return work(x, float(int(t * 4)))
+
+
+def in_a_list(x, t):
+    return work(x, math.fsum([t, 1.0]))
+
+
+def attribute(x, t):
+    return work(x, t.real)
+
+
+def formatted(x, t):
+    return work(x, float(f"{t:.3f}"))
+
+
+def decides_a_size(x, t):
+    return work(x, 1.5) * torch.arange(0.0, t * 4).sum()
+
+
+def frame_on_cpython(x, t):
+    return work(x, t * (2.0 + float(torch.overrides.is_tensor_like(t))))
+
+
+def merged_constant(x, t):
+    return work(x, t) * 0.5
+
+
+def one_object_twice(x, t, u):
+    return work(x, t) * u
+
+
+def an_int(x, n):
+    return work(x, n * 0.5)
+
+
+def root(x, t):
+    return work(x, math.sqrt(t))
+
+
+def quotient(x, t):
+    return work(x, 1.0 / t)
+
+
+def doubled(x, t):
+    return work(x, t * 2.0)
+
+
+def through_equal(y, *rates):
+    if rates == (0.5,):
+        return y * 2.0
+    return y * 3.0
+
+
+def star_equal(x, t):
+    y = x.sin() * t
+    return (through_equal(y.cos(), t) + 1).tanh().exp()
+
+
+def through_contains(y, *rates):
+    if 0.5 in rates:
+        return y * 2.0
+    return y * 3.0
+
+
+def star_contains(x, t):
+    y = x.sin() * t
+    return (through_contains(y.cos(), t) + 1).tanh().exp()
+
+
+def through_no_branch(y, *rates):
+    k = rates == (0.5,)
+    return y * (2.0 + k)
+
+
+def star_no_branch(x, t):
+    y = x.sin() * t
+    return (through_no_branch(y.cos(), t) + 1).tanh().exp()
+
+
+def through_less(y, *rates):
+    if rates < (0.6,):
+        return y * 2.0
+    return y * 3.0
+
+
+def star_less(x, t):
+    y = x.sin() * t
+    return (through_less(y.cos(), t) + 1).tanh().exp()
+
+
+SEEN = {(0.5,)}
+
+
+def through_a_set(y, *rates):
+    if rates in SEEN:
+        return y * 2.0
+    return y * 3.0
+
+
+def star_in_a_set(x, t):
+    y = x.sin() * t
+    return (through_a_set(y.cos(), t) + 1).tanh().exp()
+
+
+def through_whole(y, rates):
+    if rates == (0.5,):
+        return y * 2.0
+    return y * 3.0
+
+
+def through_handed_on(y, *rates):
+    return through_whole(y, rates)
+
+
+def star_handed_on(x, t):
+    y = ((x.sin() * t).cos() + t).tanh()
+    return through_handed_on(y, t).exp()
+
+
+def through_two(y, *more):
+    if more == ((0.5,),):
+        return y * 2.0
+    return y * 3.0
+
+
+def through_packed_twice(y, *rates):
+    return through_two(y, rates)
+
+
+def star_packed_twice(x, t):
+    y = x.sin() * t
+    return (through_packed_twice(y.cos(), t) + 1).tanh().exp()
+
+
+def through_two_later(y, *more):
+    y = y + 1.0
+    k = more == ((0.5,),)
+    return y * (2.0 + k)
+
+
+def through_packed_twice_later(y, *rates):
+    return through_two_later(y, rates)
+
+
+def star_packed_twice_later(x, t):
+    y = x.sin() * t
+    return (through_packed_twice_later(y.cos(), t) + 1).tanh().exp()
+
+
+def through_keywords(y, **named):
+    if named == {"rates": (0.5,)}:
+        return y * 2.0
+    return y * 3.0
+
+
+def through_named(y, *rates):
+    return through_keywords(y, rates=rates)
+
+
+def star_in_keywords(x, t):
+    y = x.sin() * t
+    return (through_named(y.cos(), t) + 1).tanh().exp()
+
+
+class Kept:
+    pass
+
+
+KEPT = Kept()
+
+
+def through_an_object(y, kept):
+    if kept.rate == 0.5:
+        return y * 2.0
+    return y * 3.0
+
+
+def stored_on_an_object(x, t):
+    y = x.sin() * t
+    setattr(KEPT, "rate", t)
+    return (through_an_object(y.cos(), KEPT) + 1).tanh().exp()
+
+
+def through_a_cell(y, t):
+    def inner(v):
+        if t == 0.5:
+            return v * 2.0
+        return v * 3.0
+
+    return inner(y)
+
+
+def kept_in_a_cell(x, t):
+    y = x.sin() * t
+    return (through_a_cell(y.cos(), t) + 1).tanh().exp()
+
+
+REAL_SQRT = math.sqrt
+
+
+def held_function(x, t):
+    return work(x, REAL_SQRT(t + 1.0))
+
+
+def held_function_replaced(x, t):
+    return work(x, REAL_SQRT(t + 1.0))
+
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+THREE = (0.5, 0.75, 1.0)
+# Per member: the arguments behind x of call `call`.
+ARGS = {
+    "one_object_twice": lambda call: (THREE[call % 3], THREE[call % 3]),
+    "an_int": lambda call: ((2, 3, 4)[call % 3],),
+    "root": lambda call: (-1.0 if call == 10 else THREE[call % 3],),
+    "quotient": lambda call: (0.0 if call == 10 else THREE[call % 3],),
+    "doubled": lambda call: (math.nan if call == 10 else THREE[call % 3],),
+}
+# Per member: what the program does in front of call `call`. `math.sqrt` is
+# another function on calls 5 to 8, or from the first traced call on (one
+# that computes the same).
+PREP = {
+    "held_function": lambda call: setattr(math, "sqrt", (lambda v: 1.0) if 5 <= call < 9 else REAL_SQRT),
+    "held_function_replaced": lambda call: setattr(math, "sqrt", (lambda v: REAL_SQRT(v)) if call >= 3 else REAL_SQRT),
+}
+
+
+def outcome(f, x, args):
+    try:
+        return f(x, *args).numpy().tobytes().hex()
+    except (ArithmeticError, ValueError) as e:
+        return type(e).__name__
+
+
+member = sys.argv[1]
+fn = globals()[member]
+compiled = vm(fn, passes=EARLY)
+x = torch.linspace(0.1, 0.9, 5)
+same = []
+for call in range(12):
+    args = ARGS.get(member, lambda call: (THREE[call % 3],))(call)
+    PREP.get(member, lambda call: None)(call)
+    same.append(outcome(compiled, x, args) == outcome(fn, x, args))
+rows = [
+    [r["where"].split(":")[0], r.get("variants"), sorted(r.get("values") or []), r.get("runs"), r.get("misses")]
+    for r in vm.regions(compiled)
+    if r["state"] == "region"
+]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "rows": rows}))
+"""
+
+# TORCH_RUST_TRACE=log: `optimizer.step()` under a learning rate that is
+# another float on every step. `python -c PROGRAM KIND DEVICE`: twenty steps
+# beside the same optimizer in eager on a twin net: whether the parameters
+# and the optimizer's state are eager's at the end, how many regions ran per
+# call, and of each region the function of its place, the values it is
+# checked on and its misses.
+LOGTRACE_FLOATS_STEPS_PROGRAM = r"""
+import copy
+import json
+import sys
+
+import torch
+from torch import vm
+
+kind, device = sys.argv[1], sys.argv[2]
+torch.manual_seed(0)
+net = torch.nn.Sequential(torch.nn.Linear(6, 8), torch.nn.Tanh(), torch.nn.Linear(8, 4)).to(device)
+twin = copy.deepcopy(net)
+MAKE = {
+    "sgd": lambda p: torch.optim.SGD(p, lr=0.1, momentum=0.9),
+    "sgd_momentum_to_zero": lambda p: torch.optim.SGD(p, lr=0.1, momentum=0.9),
+    "sgd_foreach": lambda p: torch.optim.SGD(p, lr=0.1, momentum=0.9, foreach=True),
+    "adam": lambda p: torch.optim.Adam(p, lr=1e-2, capturable=True, foreach=True),
+    "adamw": lambda p: torch.optim.AdamW(p, lr=1e-2, weight_decay=1e-2, capturable=True, foreach=True),
+}
+mine, theirs = MAKE[kind](net.parameters()), MAKE[kind](twin.parameters())
+# The learning rate is another float on every step.
+schedules = [torch.optim.lr_scheduler.LambdaLR(o, lambda s: 1.0 / (1.0 + 0.25 * s)) for o in (mine, theirs)]
+xs, ys = torch.randn(5, 6, device=device), torch.randn(5, 4, device=device)
+
+
+def step():
+    mine.step()
+
+
+def regions():
+    return [r for r in vm.regions(compiled) if r["state"] == "region"]
+
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+compiled = vm(step, passes=EARLY)
+ran = []
+for call in range(20):
+    if kind == "sgd_momentum_to_zero" and call == 14:
+        for opt in (mine, theirs):
+            opt.param_groups[0]["momentum"] = 0.0
+    for model, opt in ((net, mine), (twin, theirs)):
+        opt.zero_grad(True)
+        torch.nn.functional.mse_loss(model(xs), ys).backward()
+    before = sum(r["runs"] for r in regions())
+    compiled()
+    theirs.step()
+    ran.append(sum(r["runs"] for r in regions()) - before)
+    for schedule in schedules:
+        schedule.step()
+weights = all(torch.equal(a, b) for a, b in zip(net.parameters(), twin.parameters()))
+state = all(
+    torch.equal(a, b) if isinstance(a, torch.Tensor) else a == b
+    for sa, sb in zip(mine.state.values(), theirs.state.values())
+    for a, b in zip(sa.values(), sb.values())
+)
+rows = [[r["where"].split(":")[0], sorted(r.get("values") or []), r.get("misses")] for r in regions()]
+said = {"mode": torch._rust._trace_mode(), "weights": weights, "state": state}
+print(json.dumps({**said, "ran": ran, "rows": rows}))
+"""
+
+
+def logtrace_floats_said(test, program, *argv):
+    """What ``program`` (one of the two above) prints under
+    TORCH_RUST_TRACE=log, in a process of its own."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env["TORCH_RUST_TRACE"] = "log"
+    command = [sys.executable, "-c", program, *argv]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+    said = json.loads(ran.stdout.strip().splitlines()[-1])
+    test.assertEqual(said["mode"], "log")
+    return said
+
+
+def logtrace_floats_steps(test, kind, device):
+    """Of twenty steps of the optimizer ``kind``: the regions run per call
+    and the one region's row; the parameters and the state are eager's."""
+    said = logtrace_floats_said(test, LOGTRACE_FLOATS_STEPS_PROGRAM, kind, device)
+    test.assertTrue(said["weights"] and said["state"], msg=str(said))
+    (row,) = said["rows"]
+    return said["ran"], row
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceFloats(TestCase):
+    """TORCH_RUST_TRACE=log: a float argument that a place's body only does
+    arithmetic with and hands to operators is checked by its TYPE at the
+    region's entry; the entry does the arithmetic again on the call's value
+    and the graph takes the results as inputs. Any other use, and anything
+    the trace does not see the whole of, keeps the check of the value. An
+    int is always checked by value."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    THREE = [f"arg 1 (float) == {t!r}" for t in (0.5, 0.75, 1.0)]
+    MISS = "a number its arithmetic does not take"
+
+    def row(self, member):
+        said = logtrace_floats_said(self, LOGTRACE_FLOATS_PROGRAM, member)
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        (row,) = said["rows"]
+        self.assertEqual(row[0], member, msg=str(said))
+        return row[1:]
+
+    def test_arithmetic_and_operators_read_the_argument_by_its_type(self):
+        members = [
+            "arithmetic",
+            "negated",
+            "math_of_one",
+            "math_of_two",
+            "in_a_callee",
+            "keyword",
+            "in_place",
+            "reflected",
+            "class_asked",
+        ]
+        for member in members:
+            with self.subTest(member=member):
+                # One variant for the three values, run on every call behind
+                # its trace, checked on no value.
+                self.assertEqual(self.row(member), [1, [], 8, {}])
+
+    def test_any_other_use_keeps_the_check_of_the_value(self):
+        members = [
+            "compared",
+            "converted",
+            "in_a_list",
+            "attribute",
+            "formatted",
+            "decides_a_size",
+            "frame_on_cpython",
+        ]
+        for member in members:
+            with self.subTest(member=member):
+                self.assertEqual(self.row(member), [3, self.THREE, 6, {}])
+
+    def test_an_object_that_came_a_second_way_is_known_by_value(self):
+        # The module's constant 0.5 is the object the caller hands over on
+        # the calls with 0.5: that variant is checked on the value, and the
+        # other two values share one that is not.
+        self.assertEqual(self.row("merged_constant"), [2, self.THREE[:1], 7, {}])
+        both = sorted(self.THREE + [v.replace("arg 1", "arg 2") for v in self.THREE])
+        self.assertEqual(self.row("one_object_twice"), [3, both, 6, {}])
+
+    def test_an_int_is_checked_by_value(self):
+        self.assertEqual(self.row("an_int"), [3, [], 6, {}])
+
+    def test_a_number_the_arithmetic_does_not_take_is_a_miss(self):
+        # Call 10 hands -1.0 to a square root, 0.0 to a division, a NaN to a
+        # product: eager raises (or computes a NaN) and so does the call,
+        # which the region's entry turned down.
+        for member in ("root", "quotient", "doubled"):
+            with self.subTest(member=member):
+                variants, values, runs, misses = self.row(member)
+                self.assertEqual(values, [])
+                self.assertGreaterEqual(misses.get(self.MISS, 0), 1, msg=str(misses))
+                self.assertGreaterEqual(runs, 7)
+
+    def test_a_learning_rate_schedule_costs_sgd_no_variant(self):
+        for kind in ("sgd", "sgd_foreach"):
+            with self.subTest(kind=kind):
+                ran, (_, values, misses) = logtrace_floats_steps(self, kind, "cpu")
+                # The momentum is compared with zero: by value. The learning
+                # rate is negated and handed to add_: by type.
+                self.assertEqual([v.split(" == ")[1] for v in values], ["0.9"])
+                self.assertEqual(misses, {})
+                self.assertEqual(ran[8:], [1] * 12, msg=str(ran))
+
+    def test_a_float_a_guard_read_compares_is_known_by_value(self):
+        # `if momentum != 0` is no instruction of the step's body: the
+        # comparison is one of the block's guard reads, which the executor
+        # runs to choose the block's version. The momentum is 0.9 until it
+        # is set to 0.0 before call 14: no region of 0.9 runs then.
+        ran, (_, values, _) = logtrace_floats_steps(self, "sgd_momentum_to_zero", "cpu")
+        self.assertEqual([v.split(" == ")[1] for v in values], ["0.0", "0.9"])
+        self.assertEqual(ran[14], 0, msg=str(ran))
+
+    def test_a_float_tested_through_what_a_call_packed_is_known_by_value(self):
+        # The callee has the float in the tuple its call packed (*rates) and
+        # tests the tuple, not the float: compared, looked for, ordered,
+        # looked up in a set, handed whole to a second callee that compares
+        # it, packed a second time (into *more, into **named) and compared
+        # there, at the head of a block (a guard read) or behind an
+        # instruction. 0.5 takes one branch and the other two values the
+        # other.
+        members = [
+            "star_equal",
+            "star_contains",
+            "star_no_branch",
+            "star_less",
+            "star_in_a_set",
+            "star_handed_on",
+            "star_packed_twice",
+            "star_packed_twice_later",
+            "star_in_keywords",
+        ]
+        for member in members:
+            with self.subTest(member=member):
+                self.assertEqual(self.row(member), [3, self.THREE, 6, {}])
+
+    def test_a_float_tested_where_the_table_does_not_look_is_not_by_type(self):
+        # The table opens containers, not instances or cells. A float in a
+        # cell is loaded from it where it is tested (an inner function's
+        # guard read), and what a load leaves is looked at: by value.
+        self.assertEqual(self.row("kept_in_a_cell"), [3, self.THREE, 6, {}])
+        # A float that `setattr` stores on an object (the call is handed the
+        # float) and a callee tests through the object: the block that
+        # stores is no region, and to the region behind it the attribute is
+        # a read, compared at every entry: a variant for each value of it.
+        variants, values, _, misses = self.row("stored_on_an_object")
+        self.assertEqual((variants, values), (3, []))
+        self.assertGreaterEqual(sum(misses.values()), 1, msg=str(misses))
+
+    def test_the_entry_calls_the_function_the_body_called(self):
+        # The body holds the square root under a name of its own. While
+        # `math.sqrt` is another function (calls 5 to 8) the region runs and
+        # computes with the one the body calls.
+        self.assertEqual(self.row("held_function"), [1, [], 8, {}])
+        # `math.sqrt` is another function when a trace ends (from call 3
+        # on): the table takes no function to do the arithmetic again with,
+        # and the argument is by value.
+        self.assertEqual(self.row("held_function_replaced"), [3, self.THREE, 6, {}])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceFloatsAdam(TestCase):
+    """TORCH_RUST_TRACE=log: the step of a capturable Adam and AdamW (the
+    form whose step count is a tensor; it needs an accelerator) under a
+    learning rate that is another float on every step: the learning rate is
+    checked by its type, the region runs on every call, and the parameters
+    and the optimizer's state are eager's bit for bit."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    def test_a_learning_rate_schedule_costs_no_variant(self, device):
+        if torch.device(device).type not in ("cuda", "xpu"):
+            self.skipTest("capturable Adam is for CUDA and XPU")
+        for kind in ("adam", "adamw"):
+            with self.subTest(kind=kind):
+                ran, (_, values, misses) = logtrace_floats_steps(self, kind, device)
+                # The betas (and AdamW's weight decay) by value, never the
+                # learning rate.
+                held = {v.split(" == ")[1] for v in values}
+                self.assertLessEqual(held, {"0.9", "0.999", "0.01"}, msg=str(values))
+                self.assertEqual(misses, {})
+                self.assertEqual(ran[9:], [1] * 11, msg=str(ran))
+
+
+instantiate_device_type_tests(TestVmLogTraceFloatsAdam, globals())
 
 
 if __name__ == "__main__":

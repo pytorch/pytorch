@@ -15,6 +15,7 @@ pub mod effects;
 pub mod exact;
 pub mod ffi;
 mod first_seen;
+pub mod floats;
 pub mod foreign;
 pub mod graph;
 pub mod hist;
@@ -1218,6 +1219,10 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         } else {
             pyo3::ffi::PyErr_SetRaisedException(thrown);
         }
+    }
+    // None of its instructions is told to a traced body's table of floats.
+    if matches!(runs, Runs::CPython { .. } | Runs::Hook) {
+        floats::unseen();
     }
     match runs {
         Runs::CPython { deep: false } => {
