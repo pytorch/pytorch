@@ -2910,9 +2910,7 @@ class _AutogradBackwardCompiler:
                 and bool(self.fw_metadata.bw_donated_idxs)
                 and (self.fw_metadata.num_symints_saved_for_bw or 0) > 0
                 and self.bw_compiler is not None
-                and isinstance(
-                    self.lazy_backward_info, AutogradLazyBackwardCompileInfo
-                )
+                and isinstance(self.lazy_backward_info, AutogradLazyBackwardCompileInfo)
             )
             if not can_recompile_without_donations:
                 return self.compiled_bw
