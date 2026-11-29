@@ -2008,10 +2008,10 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
         self.assertNotIn("__setstate__", calls)
         self.assertIsInstance(load_guards_state(buf.getvalue()).lock, _Missing)
         self.assertEqual(calls.count("__setstate__"), 1)
-        error = RuntimeError("__setstate__")
-        with mock.patch.object(RaisingNameProxy, "__getattr__", side_effect=error):
-            with self.assertRaisesRegex(RuntimeError, "__setstate__"):
-                load_guards_state(buf.getvalue())
+        lookup = mock.Mock(side_effect=RuntimeError)
+        with mock.patch.object(RaisingNameProxy, "__getattr__", lookup):
+            self.assertRaises(RuntimeError, load_guards_state, buf.getvalue())
+        lookup.assert_called_once_with("__setstate__")
 
     def test_state_traversal_bypasses_user_attribute_lookup_and_equality(self):
         class Meta(type):
