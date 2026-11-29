@@ -145,60 +145,40 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         super().tearDown()
         torch._dynamo.config.enable_trace_unittest = self._u_prev
 
-    @parametrize("created", [False, True])
-    @parametrize("name", ["__name__", "__qualname__", "__mro__", "mro", "missing"])
-    def test_iterable_attribute_error_metadata(self, created, name):
-        def fn(x, iterator):
-            obj = zip([1], [2]) if created else next(iterator)
-            missing = hasattr(obj, name)
-            try:
-                obj.missing
-            except AttributeError as error:
-                return x + 1, missing, error.name, error.obj is obj
-
-        x = torch.ones(1)
-        for run in (fn, torch.compile(fn, backend="eager", fullgraph=True)):
-            self.assertEqual(
-                run(x, iter((bytearray(b"a"),))), (x + 1, False, "missing", True)
-            )
-
     @parametrize(
-        "factory, args",
-        [
-            (bytearray, ()),
-            (itertools.chain, ()),
-            (itertools.count, ()),
-            (itertools.repeat, (1,)),
-            (deque, ()),
-            (torch.Size, ([],)),
-        ],
+        "factory",
+        [None, zip, bytearray, deque, itertools.chain, itertools.count]
+        + [lambda: itertools.repeat(1), lambda: torch.Size([])],
     )
     @parametrize("call_method", [False, True])
-    def test_builtin_iterable_missing_attribute_message(
-        self, factory, args, call_method
-    ):
-        def fn(x):
-            obj = factory(*args)
+    def test_iterable_missing_attributes(self, factory, call_method):
+        def fn(x, iterator):
+            if factory is zip:
+                obj = zip([1], [2])
+            else:
+                obj = next(iterator) if factory is None else factory()
+            names = ("__name__", "__qualname__", "__mro__", "mro", "missing")
             try:
                 if call_method:
                     obj.sort()
                 else:
                     obj.missing
-            except AttributeError as exc:
-                return x + 1, str(exc)
+            except AttributeError as err:
+                if factory is None or factory is zip:
+                    found = [hasattr(obj, name) for name in names]
+                    return x + 1, found, err.name, err.obj is obj
+                return x + 1, str(err)
 
         x = torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        actual = compiled(x, iter((bytearray(b"a"),)))
+        self.assertEqual(actual, fn(x, iter((bytearray(b"a"),))))
 
-    @parametrize("kind", ["dict", "values", "items", "ordered", "set"])
+    @parametrize("kind", ["dict", "values", "items", "ordered", "set", "reversed"])
     def test_escaped_iterator_attribute_error(self, kind):
         def fn(x, owner):
-            if kind == "values":
-                iterator = iter(owner.values())
-            elif kind == "items":
-                iterator = iter(owner.items())
-            else:
-                iterator = iter(owner)
+            view = getattr(owner, kind)() if kind in ("values", "items") else owner
+            iterator = reversed(owner.values()) if kind == "reversed" else iter(view)
             try:
                 iterator.missing
             except AttributeError as error:
@@ -207,6 +187,9 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         owner = {1, 2} if kind == "set" else {1: 10, 2: 20}
         if kind == "ordered":
             owner = OrderedDict(owner)
+        elif kind == "reversed":
+            owner = OrderedDict(a=1, b=2, c=3)
+            owner.move_to_end("a")
         x = torch.ones(1)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         result, iterator, error = compiled(x, owner)
@@ -215,27 +198,16 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         self.assertIs(type(iterator), type(eager_iterator))
         self.assertEqual(error.name, "missing")
         self.assertIs(error.obj, iterator)
+        if kind == "reversed":
+            owner["a"] = 4
+            self.assertEqual(list(iterator), [4, 3, 2])
+            return
         owner.clear()
         with self.assertRaises(RuntimeError) as expected:
             next(eager_iterator)
         with self.assertRaises(RuntimeError) as actual:
             next(iterator)
         self.assertEqual(actual.exception.args, expected.exception.args)
-
-    def test_escape_reversed_ordered_view(self):
-        def fn(x, mapping):
-            return x + 1, reversed(mapping.values())
-
-        mapping = OrderedDict(a=1, b=2, c=3)
-        mapping.move_to_end("a")
-        x = torch.ones(1)
-        result, iterator = torch.compile(fn, backend="eager", fullgraph=True)(
-            x, mapping
-        )
-        self.assertEqual(result, x + 1)
-        self.assertIs(type(iterator), type(reversed(mapping.values())))
-        mapping["a"] = 4
-        self.assertEqual(list(iterator), [4, 3, 2])
 
     def _assert_iterator_fallback(
         self, fn, *args, reason="Cannot reconstruct a live container iterator"
