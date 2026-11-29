@@ -1106,8 +1106,8 @@ def _rand_like(
         ).to(memory_format=memory_format)
 
     if utils.is_non_overlapping_and_dense_or_false(self):
-        # Draw in physical (memory) order to match eager RNG under
-        # functionalize_rng_ops / align_random_eager, then only adjust strides.
+        # Draw in physical (memory) order (matching the non-dense branch)
+        # then only adjust strides for preserve_format.
         rand_kwargs = kwargs
         if requires_grad:
             rand_kwargs = kwargs.copy()
