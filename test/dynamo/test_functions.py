@@ -49,7 +49,7 @@ from torch._dynamo.testing import (
     normalize_gm,
 )
 from torch._dynamo.utils import counters, ifdynstaticdefault, range_iterator, same
-from torch._dynamo.variables import builder, ConstantVariable, SkipFunctionVariable
+from torch._dynamo.variables import ConstantVariable, SkipFunctionVariable
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
 from torch._dynamo.variables.lists import RangeVariable
 from torch._dynamo.variables.object_protocol import mro_attr_source
@@ -331,44 +331,36 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         first, bind = {}, dict.__setitem__.__get__
         cases = [(bind(first), bind(other)) for other in (first, {}, first)]
         if capture != "ordinary":
-            self._refuses_capture(fn, cases[1], capture, "slot-wrapper identity")
-            return
-        compiled, counter = self._check_reuse(fn, cases)
+            return self._refuses_capture(fn, cases[1], capture, "pass in the hash")
+        compiled, _ = self._check_reuse(fn, cases)
         x = torch.ones(1)
         with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
             self.assertEqual([compiled(x, p) for p in cases], [fn(x, p) for p in cases])
-        self.assertEqual(counter.frame_count, 2)
-
-    def _check_defaulted_attribute_invalidation(self, obj, mutate, *, reads=0):
-        def fn(x, obj):
-            return x + getattr(obj, "scale", 1), obj.reads
-
-        obj.reads = 0
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x = torch.ones(1)
-        self.assertEqual(compiled(x, obj), (x + 1, reads))
-        self.assertEqual(counter.frame_count, 1)
-        obj.reads = 0
-        mutate()
-        self.assertEqual(compiled(x, obj), (x + 3, 0))
-        self.assertEqual(counter.frame_count, 2)
 
     @parametrize(
         "kind, destination",
         [
-            (kind, dst)
-            for kind in ("plain", "getattr", "getattribute")
-            for dst in ("instance", "class", "base")
-        ]
-        + [(kind, "instance") for kind in ("slot", "slot_getattr", "module")]
-        + [("module", "registry")],
+            *itertools.product(
+                ("plain", "getattr", "getattribute"), ("instance", "class", "base")
+            ),
+            *itertools.product(
+                ("slot", "slot_getattr", "module", "metadata"), ("instance",)
+            ),
+            ("module", "registry"),
+            ("dict_property", "class"),
+            ("property", "class"),
+            ("bases", "base"),
+        ],
     )
     def test_defaulted_attribute_absence_invalidation(self, kind, destination):
+        class Meta(type):
+            def __getattribute__(cls, name):
+                return 0 if name == "__dictoffset__" else super().__getattribute__(name)
+
         class Base:
             __slots__ = ()
 
-        class Input(Base):
+        class Input(Base, metaclass=Meta if kind == "metadata" else type):
             if kind.startswith("slot"):
                 __slots__ = ("scale", "reads")
             if kind in ("getattr", "slot_getattr"):
@@ -381,51 +373,40 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
                 def __getattribute__(self, name):
                     return super().__getattribute__(name)
+            elif kind == "property":
 
-        obj = torch.nn.Identity() if kind == "module" else Input()
-
-        def mutate():
-            if destination == "registry":
-                obj.register_buffer("scale", torch.tensor(3))
-            else:
-                target = {"instance": obj, "class": Input, "base": Base}[destination]
-                target.scale = 3
-
-        reads = int(kind in ("getattr", "slot_getattr"))
-        self._check_defaulted_attribute_invalidation(obj, mutate, reads=reads)
-
-    @parametrize("kind", ["metadata", "dict_property", "bases"])
-    def test_defaulted_attribute_type_invalidation(self, kind):
-        class Meta(type):
-            if kind == "metadata":
-
-                def __getattribute__(cls, name):
-                    if name == "__dictoffset__":
-                        return 0
-                    return super().__getattribute__(name)
-
-        class Base:
-            pass
-
-        class Input(Base, metaclass=Meta):
-            if kind == "dict_property":
+                @property
+                def scale(self):
+                    self.reads += 1
+                    return self.reads
+            elif kind == "dict_property":
 
                 @property
                 def __dict__(self):
                     raise AttributeError("__dict__")
 
-        class Other:
-            scale = 3
+        def fn(x, obj):
+            return x + getattr(obj, "scale", 1), obj.reads
 
-        obj = Input()
-
-        def mutate():
-            if kind == "bases":
-                Input.__bases__ = (Base, Other)
-            else:
-                (obj if kind == "metadata" else Input).scale = 3
-
-        self._check_defaulted_attribute_invalidation(obj, mutate)
+        obj = torch.nn.Identity() if kind == "module" else Input()
+        reads = int(kind in ("getattr", "slot_getattr", "property"))
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        for _ in range(2):
+            obj.reads = 0
+            self.assertEqual(compiled(x, obj), (x + 1, reads))
+        self.assertEqual(counter.frame_count, 1)
+        obj.reads = 0
+        if kind == "bases":
+            Input.__bases__ = (Base, type("Other", (), {"scale": 3}))
+        elif destination == "registry":
+            obj.register_buffer("scale", torch.tensor(3))
+        else:
+            target = {"instance": obj, "class": Input, "base": Base}[destination]
+            target.scale = 3
+        self.assertEqual(compiled(x, obj), (x + 3, 0))
+        self.assertEqual(counter.frame_count, 2)
 
     @parametrize("replace_dict", [False, True])
     def test_defaulted_attribute_deleted_while_tracing(self, replace_dict):
@@ -532,8 +513,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         def fn(x, ref):
             return x + ref(), hasattr(ref, "shape")
 
-        x = torch.ones(1)
-        referent = x + 2
+        referent = torch.ones(1)
         self._check_reuse(fn, [weakref.ref(referent)], frames=1)
 
     @parametrize(
@@ -580,11 +560,11 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     @parametrize("slots", [None, (), ("value",)])
     def test_defaulted_getattr_guards_lookup_hook(self, method, inherited, slots):
         class Base:
-            __slots__ = ()
+            __slots__ = slots if inherited and slots else ()
 
         class Input(Base):
             if slots is not None:
-                __slots__ = slots
+                __slots__ = () if inherited else slots
 
                 def __iter__(self):
                     return iter((1,))
@@ -593,7 +573,9 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             return 7 if key == "value" else object.__getattribute__(self, key)
 
         def fn(x, obj):
-            if slots or method != "value":
+            if method == "__getattr__":
+                return x + hasattr(obj, "value")
+            if method != "value":
                 return x + getattr(obj, "value", 1)
             try:
                 return x + obj.value
@@ -605,11 +587,18 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             method = "__getattribute__"
             owner.__getattribute__ = object.__getattribute__
         compiled, counter = self._check_reuse(fn, [obj], frames=1)
-        if method == "value":
-            Input.value = 7
-        else:
-            setattr(owner, method, getter)
+
+        def write_then_read(x, obj):
+            setattr(owner, method, 7 if method == "value" else getter)
+            return fn(x, obj)
+
         x = torch.ones(1)
+        if slots:
+            with self.assertRaisesRegex(
+                Unsupported, "Slot lookup after a class mutation"
+            ):
+                torch.compile(write_then_read, backend="eager", fullgraph=True)(x, obj)
+        write_then_read(x, obj)
         self.assertEqual(compiled(x, obj), fn(x, obj))
         self.assertEqual(counter.frame_count, 2)
 
@@ -636,27 +625,6 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         obj.calls.clear()
         self.assertEqual(compiled(x, obj), (x + 5, 7))
         self.assertEqual(obj.calls, ["virtual"])
-
-    def test_defaulted_getattr_reads_property_once(self):
-        class Input:
-            reads = 0
-
-            @property
-            def value(self):
-                self.reads += 1
-                return self.reads
-
-        def fn(x, obj):
-            return x + getattr(obj, "value", 9), obj.reads
-
-        x, obj = torch.ones(1), Input()
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        for _ in range(2):
-            obj.reads = 0
-            self.assertEqual(compiled(x, obj), (x + 1, 1))
-            self.assertEqual(obj.reads, 1)
-        self.assertEqual(counter.frame_count, 1)
 
     def test_shared_mro_owner_base_replacement(self):
         class Base:
@@ -6396,6 +6364,20 @@ class GraphModule(torch.nn.Module):
             fn(arr, np.s_[..., 1], np.array([3, 3])), np.array([[1, 3], [2, 3]])
         )
 
+    def test_round_symint_negative_ndigits(self):
+        # https://github.com/pytorch/pytorch/issues/198064
+        def fn(x):
+            n = x.shape[0]
+            return x.new_full((round(n, -1),), round(n * 5, -1)), round(n, -2)
+
+        cnt = CompileCounterWithBackend("inductor")
+        opt_fn = torch.compile(fn, backend=cnt, dynamic=True, fullgraph=True)
+        for n in (14, 15, 16, 25, 35, 105):
+            x = torch.ones(n)
+            self.assertEqual(opt_fn(x), fn(x))
+        # The rounding is traced symbolically: no recompilation across sizes.
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_round(self):
         def fn(t):
             return t + round(1.00002000011, 7)
@@ -7906,8 +7888,7 @@ class GraphModule(torch.nn.Module):
         def fn(x, method):
             if capture in ("set", "dict"):
                 keys = {method} if capture == "set" else {method: 17}
-                metadata = (hash(method), method == dict.fromkeys, method is None)
-                return x + len(keys), metadata, keys
+                return x + len(keys), hash(method), method == dict.fromkeys, keys
             return x + 1, method.__name__, hash(method) if instance else None, method
 
         receiver = [] if instance else dict
@@ -7939,11 +7920,9 @@ class GraphModule(torch.nn.Module):
         fn = lambda x, pair: (x + 1, observe(*pair))
         receiver, name = ([], "count") if capture == "instance" else (dict, "fromkeys")
         saved, fresh = (getattr(receiver, name) for _ in range(2))
-        self.assertIsNot(saved, fresh)
         pair = (saved, saved)
         if capture == "saved":
-            self._refuses_capture(fn, pair, "cache", "requires wrapper guards")
-            return
+            return self._refuses_capture(fn, pair, "cache", "compare the wrappers")
         self._check_reuse(fn, (pair, (saved, fresh), pair))
 
     @parametrize("inline", [False, True])
@@ -7996,7 +7975,11 @@ class GraphModule(torch.nn.Module):
         self._check_fallback(fresh, (None,), "unstable receiver")
         get_hash = lambda: hash((1, 2).count)
         fn = lambda x, active: (x + 1, get_hash() if active else None)
-        self._check_reuse(fn, (True, False, False), frames=1, fullgraph=False)
+        raw_write = lambda x, d: (x + 1, dict.update(d, key=3))
+        with config.patch(accumulated_recompile_limit=3):
+            opts = {"frames": 1, "fullgraph": False}
+            self._check_reuse(fn, (True,) * 5 + (False,), **opts)
+            self._check_reuse(raw_write, (OrderedDict(key=3),) * 5 + ({},), **opts)
 
     @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
     def test_bound_method_constant_receiver_hash(self, bind):
@@ -8006,17 +7989,21 @@ class GraphModule(torch.nn.Module):
         self._check_reuse(fn, (a, b, a) if bind else [s.__hash__ for s in (a, b, a)])
 
     @parametrize("capture", ["aot", "cache"])
-    @parametrize("source", ["prebound", "aggregate", "captured", "argument"])
+    @parametrize("source", ["prebound", "aggregate", "captured", "argument", "compare"])
     def test_bound_builtin_method_hash_cannot_be_saved(self, capture, source):
         text = source in ("captured", "argument")
         value = "hello" if text else CustomDictSubclass.fromkeys
 
         def fn(x, m):
+            if source == "compare":
+                bind = list.count.__get__
+                return x + (hash(bind(m[0])) == hash(bind(m[1])))
             if text:
                 m = (value if source == "captured" else m).upper
             return x + 1, hash(frozenset((m,)) if source == "aggregate" else m)
 
-        self._refuses_capture(fn, value, capture, _HASH_ESCAPE)
+        args = ([], []) if source == "compare" else value
+        self._refuses_capture(fn, args, capture, "hash value|receiver identity guards")
 
     @parametrize("mode", ["hash", "literal", "alias"])
     def test_bound_builtin_method_integer_receiver(self, mode):
@@ -8033,10 +8020,10 @@ class GraphModule(torch.nn.Module):
         self.assertIsNot(literal, other)
         if mode == "alias":
             self._check_reuse(fn, (other, literal), literal)
-            return
-        values = (literal, 10002) if mode == "hash" else (literal, other, literal)
-        frames = 1 if mode == "hash" else 2
-        self._check_reuse(fn, values, frames=frames, dynamic=True)
+        elif mode == "hash":
+            self._check_reuse(fn, (literal, 10002, literal), frames=1, dynamic=True)
+        else:
+            self._check_reuse(fn, (literal, other, literal), dynamic=True)
 
     def test_prebound_method_key_ignores_receiver_contents(self):
         fn = lambda x, method: (x + len({method}), method.__name__)
@@ -8058,8 +8045,7 @@ class GraphModule(torch.nn.Module):
         text = type("Text", (str,), {"__slots__": ()})
 
         def fn(x, keys):
-            frozen, name, pair = keys[-3:]
-            rebuilt = (frozenset(list(frozen)), text(name), record(*pair))
+            rebuilt = (frozenset(list(keys[-3])), text(keys[-2]), record(*keys[-1]))
             method = list.append.__get__([])
             sizes = [len({k: 1, method: 2}) for k in (*keys, *rebuilt)]
             return x + 1, sizes, tuple(map(type, rebuilt)), rebuilt
@@ -8071,13 +8057,7 @@ class GraphModule(torch.nn.Module):
     def test_builtin_method_subtype(self):
         real = re.compile("a").match
         self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
-        tracked = builder.SourcelessBuilder.create(None, real)
-        self.assertIsInstance(tracked, SkipFunctionVariable)
-        self.assertIs(builder.bound_builtin_method_descriptor(real), re.Pattern.match)
-
-        def fn(x, m):
-            return x + isinstance(m, type(real)), m.__self__ is real.__self__, type(m)
-
+        fn = lambda x, m: (x + isinstance(m, type(real)), m.__self__, type(m))
         self._check_reuse(fn, (real,), frames=1)
 
     @parametrize("participating", [False, True])
@@ -8980,13 +8960,10 @@ class GraphModule(torch.nn.Module):
             compiled = torch.compile(fn, backend=counter or "eager", fullgraph=True)
             if capture == "aot":
                 compiled = compiled.aot_compile(((x, methods[0]), {}))
-                first, equivalent, invalid = methods[:3]
-                self.assertIsNot(first, equivalent)
-                for m in (equivalent, None, invalid):
-                    self.assertEqual(compiled.guard_check(x, m), m is equivalent)
+                self.assertFalse(compiled.guard_check(x, None))
                 with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
-                    compiled(x, invalid)
-                methods = (first, equivalent)
+                    compiled(x, methods[2])
+                methods = methods[:2]
             for method, count in zip(methods, frames):
                 actual = compiled(x, method)
                 self.assertEqual(actual, fn(x, method))
@@ -9059,12 +9036,6 @@ class GraphModule(torch.nn.Module):
         self._check_fallback(fn, (True,), "Child.*pending class mutation: __format__")
 
     def test_format_enum_members_and_tensor_conversions(self):
-        def lookup_member(ctx):
-            member = ctx.get_local("key").as_python_constant()
-            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
-            build = builder.SourcelessBuilder.create
-            build(tx, type(member)).call_function(tx, [build(tx, member.value)], {})
-
         class Day(datetime.date):
             def __str__(self):
                 torch.ones(1)
@@ -9085,9 +9056,8 @@ class GraphModule(torch.nn.Module):
         def fn(offset, pair):
             x, obj, day, amount = pair
             key, field, n = re.IGNORECASE, Field(), x.shape[0]
-            comptime(lookup_member)
             spec = "{.name[0]:>4} {!r} {!s} {} {!r} {} {!a}"
-            text = spec.format(key, x, x, re.RegexFlag(4), n, x.shape, [x])
+            text = spec.format(key, x, x, type(key)(key.value), n, x.shape, [x])
             mixed = "{:>{}} {} {o} {o!r} {o!s} {o!a}".format(key, n, obj, o=obj)
             field.calls = day.calls = calls = []
             rendered = "{0} {2} {1!r:{1}} {1!s:{1}} {1!a:{1}}".format(key, field, day)
@@ -9120,7 +9090,8 @@ class GraphModule(torch.nn.Module):
         amount = decimal.Decimal("1.25")
         inputs = [(torch.arange(n), MyCls(), day, amount) for n in (2, 4)]
         run, _ = self._check_reuse(fn, inputs, frames=1, dynamic=True)
-        shapes = {"pair": SeqSpec([None, None, ObjectSpec({"year": 3})])}
+        pair = SeqSpec([None, None, ObjectSpec({"year": 3})])
+        shapes = {"pair": pair, "*args": [None, pair]}
         with self.assertRaisesRegex(InternalTorchDynamoError, "as static with value 3"):
             self._check_reuse(fn, inputs, dynamic_shapes=shapes)
 

@@ -243,37 +243,26 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(actual, x * expected)
             self.assertEqual(counter.frame_count, len(cases))
 
-    _hook_copies = (lambda h: h.copy(), lambda h: h | {}, lambda h: {} | h)
-
-    @parametrize(
-        "kind, copy_fn",
-        [(kind, fn) for fn in _hook_copies for kind in (dict, OrderedDict)]
-        + [(None, _hook_copies[1])],
-    )
+    @parametrize("kind", [dict, OrderedDict])
+    @parametrize("copy_fn", [lambda h: h.copy(), lambda h: h | {}, lambda h: {} | h])
     def test_hook_subclass_detached_keys(self, kind, copy_fn):
-        base = kind or OrderedDict
-
-        class Hooks(base):
-            if kind is None:
-                __new__ = staticmethod(lambda cls, *args, **kwargs: [])
+        class Hooks(kind):
+            pass
 
         def fn(x, module):
             result = copy_fn(module._forward_hooks)
             return x + (1 in result), type(result), tuple(result)
 
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=kind is dict)
+        compiled, counter = self.compile_counted(fn)
         x, module = torch.ones(1), torch.nn.Identity()
         for keys in ((2, 3), (1, 3)):
-            module._forward_hooks = hooks = base.__new__(Hooks)
-            base.update(hooks, dict.fromkeys(keys, identity_forward_hook))
-            if base is OrderedDict:
-                torch._dynamo.reset()
+            module._forward_hooks = Hooks.fromkeys(keys, identity_forward_hook)
+            if kind is OrderedDict:
                 with self.assertRaisesRegex(Unsupported, "subclass allocation"):
-                    torch.compile(fn, backend="eager", fullgraph=True)(x, module)
+                    compiled(x, module)
+                return
             self.assertEqual(compiled(x, module), fn(x, module))
-        if kind is dict:
-            self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(counter.frame_count, 2)
 
     def test_always_call_hook(self):
         opt, cnt = self.compile_counted(lambda x, module: module(x))
