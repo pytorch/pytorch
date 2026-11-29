@@ -206,8 +206,7 @@ def _convolution_full_mesh_strategy_filter(
     ]
     if not last_dim_mesh_dims:
         return True
-    # _tp_conv converts placements to dim_map, which cannot represent one tensor
-    # dimension sharded over multiple mesh dimensions.
+    # The alignment check below only handles one mesh dimension sharding last_dim.
     if len(last_dim_mesh_dims) != 1:
         return False
 
