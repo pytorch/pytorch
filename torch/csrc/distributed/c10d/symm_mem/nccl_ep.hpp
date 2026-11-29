@@ -105,27 +105,23 @@ TORCH_API void nccl_ep_dispatch(
     const at::Tensor& topk_weights,
     at::Tensor& out_tokens,
     std::optional<at::Tensor> out_topk_weights,
-    std::optional<at::Tensor> out_topk_idx,
-    bool async_op = false);
+    std::optional<at::Tensor> out_topk_idx);
 
 TORCH_API void nccl_ep_dispatch_backward(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& grad_tokens,
-    at::Tensor& out_tokens,
-    bool async_op = false);
+    at::Tensor& out_tokens);
 
 TORCH_API void nccl_ep_combine(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& expert_tokens,
-    at::Tensor& out_tokens,
-    bool async_op = false);
+    at::Tensor& out_tokens);
 
 TORCH_API void nccl_ep_combine_backward(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& grad_tokens,
     const at::Tensor& grad_topk_weights,
     at::Tensor& out_tokens,
-    at::Tensor& out_topk_weights,
-    bool async_op = false);
+    at::Tensor& out_topk_weights);
 
 } // namespace c10d::nccl_ep
