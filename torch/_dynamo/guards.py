@@ -252,7 +252,7 @@ from .utils import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
     GuardCheckGetMetadataFn = Callable[[Guard, Any], Any]
     GuardCheckEvalFn = Callable[[Any, Any], bool]
@@ -401,14 +401,11 @@ def _method_identity_guards_filtered(
     guards = tx.output.tracing_context.guards_context
     if guards.skip_install:
         return not (binding_only and guards.tracing_reuse_hash)
-    if tx.output.package is not None:
-        return True
-    if tx.export or torch.compiler.is_exporting():
-        # Export can call a bound method on the captured module. Its graph
-        # still cannot preserve observations of process-local wrapper identities.
+    if tx.output.package is None and (tx.export or torch.compiler.is_exporting()):
+        # Export can call a bound method on the captured module.
         return not binding_only
     context = CompileContext.try_get()
-    return context is not None and context.is_aot_capture
+    return tx.output.package is not None or bool(context and context.is_aot_capture)
 
 
 def install_builtin_method_guard(
@@ -4981,17 +4978,6 @@ def _namedtuple_pickle_code(
     return template.__new__.__code__, template.__getnewargs__.__code__
 
 
-def _has_shadowed_dict(cls: type) -> bool:
-    for base_cls, namespace in iter_mro_static_dicts(cls):
-        if "__dict__" in namespace and (
-            type(desc := namespace["__dict__"]) is not types.GetSetDescriptorType
-            or desc.__name__ != "__dict__"
-            or (desc.__objclass__ is not object and desc.__objclass__ is not base_cls)
-        ):
-            return True
-    return False
-
-
 def _pickle_state(value: object, *, base: type = object) -> _PickleState:
     """Which state reconstruction can inspect beyond explicitly guarded values."""
     cls = type(value)
@@ -5008,8 +4994,15 @@ def _pickle_state(value: object, *, base: type = object) -> _PickleState:
         )
     ):
         return _PickleState.OPAQUE
-    if any(cls is t for t in copyreg.dispatch_table) or _has_shadowed_dict(cls):
+    if any(cls is t for t in copyreg.dispatch_table):
         return _PickleState.OPAQUE
+    for base_cls, namespace in iter_mro_static_dicts(cls):
+        if "__dict__" in namespace and (
+            type(desc := namespace["__dict__"]) is not types.GetSetDescriptorType
+            or desc.__name__ != "__dict__"
+            or (desc.__objclass__ is not object and desc.__objclass__ is not base_cls)
+        ):
+            return _PickleState.OPAQUE
     if (
         base is object
         and lookup(cls, "__slots__", None) is not None
@@ -5181,12 +5174,12 @@ class GuardsStatePickler(FunctionPicklerBase):
         self._constructor_reductions: dict[int, tuple[object, Any]] = {}
 
     @classmethod
-    def _is_user_instance(cls, value: object) -> bool:
+    def _instance_package(cls, value: object) -> str | None:
         typ = type(value)
         if issubclass(typ, cls._STATE_LEAF_TYPES):
-            return False
+            return None
         module = get_type_dict_no_user_code(typ).get("__module__")
-        return type(module) is str and module.partition(".")[0] != "torch"
+        return module.partition(".")[0] if type(module) is str else None
 
     def _collect_required_state(self) -> None:
         """Retain whole-compared state, custom pickle state and inner tensors."""
@@ -5200,7 +5193,8 @@ class GuardsStatePickler(FunctionPicklerBase):
         ]
         # An arbitrary setter may inspect even a separately guarded child's state.
         for obj in self.guard_tree_values.values():
-            if type(obj) is collections.defaultdict or not self._is_user_instance(obj):
+            package = self._instance_package(obj)
+            if type(obj) is collections.defaultdict or package in (None, "torch"):
                 continue
             policy = _pickle_state(obj)
             self._instance_policies[id(obj)] = policy
@@ -5235,27 +5229,13 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._collect_required_state()
         super().dump(obj)
 
-    def _constructor_referents(self, obj: Any) -> collections.abc.Iterable[Any]:
+    def _constructor_referents(self, obj: Any) -> Iterable[Any]:
         """Visit carried attributes and reductions. Cache only reductions that survive pruning."""
         typ = type(obj)
         if typ is types.MappingProxyType:
-            if (cached := self._constructor_reductions.get(id(obj))) is not None:
-                return cached[1][1]
-            backing = _mapping_proxy_mapping(obj)
-            cls = type(backing)
-            # Builtin dict.copy carries only entries. A custom copy may execute user code.
-            if (
-                issubclass(cls, dict)
-                and type(cls) is type
-                and is_generic_getattr(cls)
-                and not _has_shadowed_dict(cls)
-                and next(iter_mro_static_attrs(cls, "copy"), None) is dict.copy
-                and next(iter_mro_static_attrs(cls, "__iter__"), None) is dict.__iter__
-            ):
-                attrs = getattr(backing, "__dict__", {})
-                if all(type(k) is str and k != "copy" for k in dict.keys(attrs)):
-                    entries = dict.items(cast(dict[Any, Any], backing))
-                    return itertools.chain.from_iterable(entries)
+            # The backing object can carry private fields omitted by copy().
+            cached = self._constructor_reductions.get(id(obj))
+            return cached[1][1] if cached is not None else ()
         function = typ is types.FunctionType
         if function or (issubclass(typ, torch.Tensor) and self._keep(obj)):
             if id(obj) in self.missing_values or id(obj) in self.empty_values:
@@ -5274,15 +5254,22 @@ class GuardsStatePickler(FunctionPicklerBase):
             return (v for k, v in vars(obj).items() if k not in skipped)
         return () if issubclass(typ, self._STATE_LEAF_TYPES) else gc.get_referents(obj)
 
-    def _retain_required_state(
-        self, values: collections.abc.Iterable[Any], *, late_copy: bool = False
-    ) -> None:
+    def _constructor_state(
+        self, values: Iterable[Any], seen: dict[int, Any], skip: Collection[int] = ()
+    ) -> Iterator[Any]:
         stack = list(values)
         while stack:
             value = stack.pop()
+            if (key := id(value)) not in seen and key not in skip:
+                seen[key] = value
+                yield value
+                stack.extend(self._constructor_referents(value))
+
+    def _retain_required_state(
+        self, values: Iterable[Any], *, late_copy: bool = False
+    ) -> None:
+        for value in self._constructor_state(values, self._whole_compared_values):
             obj_id = id(value)
-            if obj_id in self._whole_compared_values:
-                continue
             if late_copy and obj_id in self._dropped_state:
                 paths = (
                     f" at {scope}[{name!r}]"
@@ -5295,10 +5282,8 @@ class GuardsStatePickler(FunctionPicklerBase):
                     f"{next(paths, '')} after its state was pruned. "
                     "Expose the dependency as a guarded input."
                 )
-            self._whole_compared_values[obj_id] = value
             self.missing_values.pop(obj_id, None)
             self.empty_values.pop(obj_id, None)
-            stack.extend(self._constructor_referents(value))
 
     @classmethod
     def _unpickle_module(cls, state: Any) -> torch.nn.Module:
@@ -5533,7 +5518,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         self,
         local_scope: dict[str, Any],
         global_scope: dict[str, Any],
-        dictionaries: collections.abc.Collection[dict[Any, Any]],
+        dictionaries: Collection[dict[Any, Any]],
         *,
         modes: collections.abc.Sequence[torch.overrides.TorchFunctionMode] = (),
         annotation: dict[str, Any] | None = None,
@@ -5553,18 +5538,13 @@ class GuardsStatePickler(FunctionPicklerBase):
         if annotation:
             self._retain_required_state((annotation,))
         self._prune_local_scope(local_scope)
-        if (
-            dictionaries
-            or self.missing_values
-            or self.empty_values
-            or any(
-                issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)
-                for v in tracked
-            )
+        pruned = dictionaries or self.missing_values or self.empty_values
+        if pruned or any(
+            issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)
+            for v in tracked
         ):
-            self._retain_dict_aliases(
-                itertools.chain(local_scope.values(), global_scope.values(), modes)
-            )
+            roots = itertools.chain(local_scope.values(), global_scope.values(), modes)
+            self._retain_dict_aliases(itertools.chain(roots, (annotation,)))
         for value in dictionaries:
             if type(value) is dict:
                 # Freeze slots before other reducers run. Rehash user keys only at load.
@@ -5574,11 +5554,11 @@ class GuardsStatePickler(FunctionPicklerBase):
                 )
 
     def _retain_dict_aliases(
-        self, roots: collections.abc.Iterable[Any], *, late_copy: bool = False
+        self, roots: Iterable[Any], *, late_copy: bool = False
     ) -> None:
         """Retain constructor dependencies. Reject late copies that need pruned state."""
         opaque: list[Any] = []
-        copies: list[Any] = []  # visit nested proxies before retaining snapshots
+        no_proxy: dict[int, Any] = {}
         pending = list(roots)
         pending.reverse()
         seen: set[int] = set()
@@ -5590,18 +5570,14 @@ class GuardsStatePickler(FunctionPicklerBase):
             seen.add(obj_id)
             if obj_id in self.missing_values or obj_id in self.empty_values:
                 continue
-            if self._instance_policies.get(obj_id) is _PickleState.OPAQUE:
-                self._retain_required_state((value,), late_copy=late_copy)
-            elif typ is types.MappingProxyType:
+            if typ is types.MappingProxyType:
                 # A custom copy may reveal a constructor dependency absent from the backing mapping.
                 if (cached := self._constructor_reductions.get(obj_id)) is None:
                     reduced = type(self)._unpickle_mapping_proxy, (value.copy(),)
                     cached = self._constructor_reductions[obj_id] = value, reduced
                 if obj_id in self._whole_compared_values:
-                    copies.extend(cached[1][1])
+                    self._retain_required_state(cached[1][1], late_copy=late_copy)
                 pending.extend(cached[1][1])
-            elif obj_id in self._whole_compared_values:
-                continue
             elif obj_id in self._pruned_dictionary_ids:
                 pending.extend(filter(self._kept_element, dict.values(value)))
                 if typ is collections.defaultdict:
@@ -5612,8 +5588,8 @@ class GuardsStatePickler(FunctionPicklerBase):
                     pending.extend((attrs,) if state is attrs else state.values())
             elif typ is types.FunctionType or issubclass(typ, torch.Tensor):
                 pending.extend(self._constructor_referents(value))
-            elif typ is dict or typ is list or typ is tuple:
-                pending.extend(gc.get_referents(value))
+            elif typ is dict:
+                pending.extend(reversed(gc.get_referents(value)))
             elif issubclass(typ, torch.nn.Module):
                 if not self._keep(value):
                     continue
@@ -5628,10 +5604,31 @@ class GuardsStatePickler(FunctionPicklerBase):
                 pruned = self._unguarded_attributes(value)
                 pending.extend(v for k, v in attrs.items() if k not in pruned)
                 pending.extend(v for v in gc.get_referents(value) if v is not attrs)
-            elif self._is_user_instance(value):
+            elif self._instance_package(value) is not None:
                 policy = self._instance_policies.get(obj_id) or _pickle_state(value)
-                target = opaque if policy is _PickleState.OPAQUE else pending
-                target.extend(gc.get_referents(value))
+                if policy is not _PickleState.OPAQUE:
+                    pending.extend(gc.get_referents(value))
+                    continue
+                if obj_id in self._instance_policies:
+                    self._retain_required_state((value,), late_copy=late_copy)
+                else:
+                    opaque.extend(gc.get_referents(value))
+                scanned: dict[int, Any] = {}
+                refs = self._constructor_state((value,), scanned, no_proxy)
+                if not any(type(v) is types.MappingProxyType for v in refs):
+                    no_proxy.update(scanned)
+                else:
+                    # Only a proxy in the actual reduction may run a copy callback.
+                    reduced = self.reducer_override(value)
+                    if reduced is NotImplemented:
+                        if (reduce := copyreg.dispatch_table.get(typ)) is None:
+                            reduced = value.__reduce_ex__(_GUARDS_PROTOCOL)
+                        else:
+                            reduced = reduce(value)
+                    self._constructor_reductions[obj_id] = value, reduced
+                    if isinstance(reduced, tuple):
+                        self._retain_required_state(reduced[1:3], late_copy=late_copy)
+                        pending.extend(reversed(reduced[1:3]))
             elif issubclass(typ, (list, tuple, set, frozenset, dict)) or typ in (
                 types.MethodType,
                 types.BuiltinMethodType,
@@ -5641,22 +5638,11 @@ class GuardsStatePickler(FunctionPicklerBase):
             ):
                 pending.extend(gc.get_referents(value))
         dependencies: dict[int, Any] = {} if late_copy else self._module_dependencies
-        while opaque:
-            value = opaque.pop()
+        for value in self._constructor_state(opaque, dependencies):
             key = id(value)
-            if key in dependencies or key in self._whole_compared_values:
-                continue
-            dependencies[key] = value
-            if (
-                late_copy
-                or key in self.missing_values
-                or key in self.empty_values
-                or key in self._pruned_dictionary_ids
-            ):
+            pruned_value = key in self.missing_values or key in self.empty_values
+            if late_copy or pruned_value or key in self._pruned_dictionary_ids:
                 self._retain_required_state((value,), late_copy=late_copy)
-            else:
-                opaque.extend(self._constructor_referents(value))
-        self._retain_required_state(copies, late_copy=late_copy)
 
     def _kept_element(self, value: object) -> bool:
         return self._keep(value) or id(value) in self._verbatim_elements
@@ -5682,9 +5668,7 @@ class GuardsStatePickler(FunctionPicklerBase):
                 return {k: missing if k in pruned else v for k, v in state.items()}
         return state
 
-    def _dictionary_items(
-        self, value: dict[Any, Any]
-    ) -> collections.abc.Iterator[tuple[Any, Any]]:
+    def _dictionary_items(self, value: dict[Any, Any]) -> Iterator[tuple[Any, Any]]:
         for key, item in dict.items(value):
             if id(value) in self._pruned_dictionary_ids and self._can_prune_value(item):
                 self._dropped_state[id(value)] = value
@@ -5932,11 +5916,6 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._dropped_state[id(obj)] = obj
             return type(obj).__new__, (type(obj),)
 
-        if type(obj) is types.MethodWrapperType:
-            # Pickle's getattr(receiver, name) can select a different subclass slot.
-            args = (obj.__objclass__, obj.__name__, obj.__self__)
-            return type(self)._unpickle_method_wrapper, args
-
         if obj is dict_keys:
             return type, (dict[Any, Any]().keys(),)
 
@@ -5949,6 +5928,10 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if (cached := self._constructor_reductions.get(id(obj))) is not None:
             return cached[1]
+        if type(obj) is types.MethodWrapperType:
+            # Pickle's getattr(receiver, name) can select a different subclass slot.
+            args = (obj.__objclass__, obj.__name__, obj.__self__)
+            return type(self)._unpickle_method_wrapper, args
 
         if (
             issubclass(type(obj), collections.OrderedDict)
