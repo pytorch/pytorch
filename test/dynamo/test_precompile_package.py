@@ -363,22 +363,24 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         fresh_globals[name] = object
         self.assertFalse(loaded.guard_check(x))
 
+    @torch._dynamo.config.patch(strict_precompile=True)
     def test_native_method_guards_survive_serialization(self):
         def fn(x, left, right, method):
             equal = list.count.__get__(left) == list.count.__get__(right)
-            return x + equal, x + 1, method.__qualname__
+            return x + equal, x + left[0][0], method.__qualname__
 
         receiver = collections.OrderedDict()
         base = dict.__setitem__.__get__(receiver)
-        derived = type(receiver).__setitem__.__get__(receiver)
-        x, left, right = torch.ones(1), [], []
-        compiled = _aot_compile(fn, x, [], [], base)
+        # Unused list and tuple elements must not serialize their receivers.
+        left = [(1, threading.Lock().__eq__), threading.Lock().__eq__]
+        x, right = torch.ones(1), left.copy()
+        compiled = _aot_compile(fn, x, left.copy(), right.copy(), base)
         data = AOTCompiledFunction.serialize(compiled).serialized_data
         loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
         self.assertTrue(loaded.guard_check(x, left, right, base))
         self.assertEqual(loaded(x, left, right, base), fn(x, left, right, base))
         self.assertFalse(loaded.guard_check(x, left, left, base))
-        self.assertFalse(loaded.guard_check(x, left, right, derived))
+        self.assertFalse(loaded.guard_check(x, left, right, receiver.__setitem__))
 
     def test_constant_mro_length_changed_before_reload(self):
         x = torch.ones(1)
@@ -811,14 +813,14 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # from Python 3.11 on; before that it is a _SpecialForm, guarded by an
         # ID_MATCH that is kept because it pickles as the global typing.Any.
         any_is_class = isinstance(pytree.Any, type)
-        # The tensor type and TreeSpec's MRO base also need class identity guards.
-        class_matches, id_matches = (4, 2) if any_is_class else (3, 3)
+        # The object entry in TreeSpec's MRO also needs a class identity guard.
+        class_matches, id_matches = (3, 2) if any_is_class else (2, 3)
         self.assertEqual(
             counts - control_counts,
             {
                 "DICT_KEYS_MATCH": 1,
                 "MODULE_MATCH": 1,
-                "CLASS_MATCH": class_matches,
+                "CLASS_MATCH": class_matches + 1,  # include the tensor type
                 "ID_MATCH": id_matches,
                 "FUNCTION_CODE_MATCH": 4,
             },
