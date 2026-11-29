@@ -1830,8 +1830,8 @@ def use_deterministic_algorithms(
         * :class:`torch.nn.ConvTranspose3d` when called on CUDA tensor
         * :class:`torch.nn.ReplicationPad1d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.ReplicationPad2d` when attempting to differentiate a CUDA tensor
-        * :class:`torch.nn.ReflectionPad2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.ReplicationPad3d` when attempting to differentiate a CUDA tensor
+        * :class:`torch.nn.ReflectionPad2d` when attempting to differentiate a CUDA tensor
         * :func:`torch.bmm` when called on sparse-dense CUDA tensors, except for a sparse
           CSR tensor on ROCm
         * :func:`torch.mm`, :func:`torch.addmm`, :func:`torch.sparse.mm` and

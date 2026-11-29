@@ -18626,14 +18626,16 @@ if __name__ == '__main__':
                 ref_out.backward(grad.cpu())
                 self.assertEqual(x.grad, ref_x.grad, atol=0, rtol=0)
 
-            # Only the backward op itself can get an empty grad_output; the gradient is then zero.
+            # Only the backward op itself can get an empty grad_output; it must still write zeros into grad_input.
             backward, shape, pad, grad_shape = {
                 1: (torch.ops.aten.reflection_pad1d_backward, (2, 3, 4), [-4, 0], (2, 3, 0)),
                 3: (torch.ops.aten.reflection_pad3d_backward, (2, 3, 4, 5, 6), [0, 0, -5, 0, 0, 0], (2, 3, 4, 0, 6)),
             }[ndim]
             x = torch.randn(shape, device=device, dtype=torch.double)
             grad = torch.empty(grad_shape, device=device, dtype=torch.double)
-            self.assertEqual(backward(grad, x, pad), torch.zeros_like(x), atol=0, rtol=0)
+            grad_input = torch.full_like(x, float('nan'))
+            backward.grad_input(grad, x, pad, grad_input=grad_input)
+            self.assertEqual(grad_input, torch.zeros_like(x), atol=0, rtol=0)
 
 
 class TestFunctionalPickle(TestCase):
