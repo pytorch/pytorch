@@ -17220,6 +17220,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
 
     @skip_if_device(lambda device: device == "cpu", f"requires {GPU_TYPE}")
+    @skip_if_cpp_wrapper("checks the Python wrapper's buffer strides")
     def test_effn_attn_bias_padding(self):
         batch_size, num_heads, seq_len, head_dim = 2, 32, 512, 128
 
