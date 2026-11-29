@@ -35,6 +35,7 @@ import logging
 import math
 import operator
 import sys
+import time
 import types
 import typing
 from collections.abc import Callable, Iterable, Sequence
@@ -3044,8 +3045,7 @@ class BuiltinVariable(TypeVariable):
     @classmethod
     def check_format_slots(cls, tx, field, names):
         if cls.has_pending_format_slots(tx, names):
-            owner = field._class_vt(tx)
-            if isinstance(owner, UserDefinedClassVariable):
+            if isinstance(owner := field._class_vt(tx), UserDefinedClassVariable):
                 for name in names:
                     if owner.pending_setattr_owner(tx, name):
                         cls.unsupported_format(field, f"pending class mutation: {name}")
@@ -3053,11 +3053,10 @@ class BuiltinVariable(TypeVariable):
         if id(typ) in tx.output.created_enum_classes:
             if _method_identity_guards_filtered(tx):
                 cls.unsupported_format(field, "Enum identity guards are filtered")
-            global_name = tx.output.install_global_by_id("__compiled_enum", typ)
-            source = GlobalSource(global_name)
+            src = GlobalSource(tx.output.install_global_by_id("__compiled_enum", typ))
             # EnumMeta copies slots onto new classes, including slots inherited from a base.
             mro = get_type_mro_no_user_code(typ)
-            owners = [(b, _mro_entry_source(typ, source, i)) for i, b in enumerate(mro)]
+            owners = [(b, _mro_entry_source(typ, src, i)) for i, b in enumerate(mro)]
         else:
             owners = ((typ, field.cls_source),) if field.cls_source else ()
         for owner, source in owners:
@@ -3130,6 +3129,13 @@ class BuiltinVariable(TypeVariable):
             reject("cannot defer a formatting callback")
         return StringFormatVariable.create(tx, "{0:{1}}", [value, spec], {})
 
+    @staticmethod
+    def _format_call(tx, fn, *args):
+        try:
+            return fn(*args)
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+
     def _format_field(self, tx, value, spec=None, *, conv=None, nonempty=False):
         value = value.realize()
         const, render = ConstantVariable.create, StringFormatVariable.create
@@ -3162,6 +3168,23 @@ class BuiltinVariable(TypeVariable):
                 native = True
             if spec is not None and not native:
                 return self._format_object(tx, value, spec, guarded, nonempty)
+            if spec is not None and (spec_text := spec.guard_as_python_constant()):
+                if typ in (datetime.date, datetime.time, datetime.datetime):
+                    # datetime dispatches through the replaceable time.strftime.
+                    module = VariableTracker.build(tx, time, tx.import_source("time"))
+                    target = generic_getattr(tx, module, "strftime")
+                    fn = target.get_real_python_backed_value()
+                    if (
+                        fn is not time.strftime
+                        or type(fn) is not types.BuiltinFunctionType
+                        or fn.__self__ is not time
+                        or fn.__name__ != "strftime"
+                    ):
+                        self.unsupported_format(value, "custom time.strftime")
+                if typ is decimal.Decimal and spec_text.endswith("N"):
+                    self.unsupported_format(value, "deprecated Decimal format spec")
+                # Validate before later fields or mutations, even if the result is discarded.
+                self._format_call(tx, format, clock, spec_text)
         elif type(value) in (ListVariable, TupleVariable, ConstDictVariable):
             if spec is not None and not spec.is_constant_match(""):
                 self.unsupported_format(value, "nonempty container format spec")
@@ -3211,28 +3234,34 @@ class BuiltinVariable(TypeVariable):
         auto, manual = "automatic field numbering", "manual field specification"
         render, const = StringFormatVariable.create, ConstantVariable.create
 
+        call = functools.partial(self._format_call, tx)
+
+        def parsed(items):
+            return iter(lambda: call(next, items, None), None)
+
         def expand(template, depth):
             nonlocal position
             if depth == 0:
-                raise ValueError("Max string recursion exceeded")
+                raise_value_error(tx, "Max string recursion exceeded")
             parts: list[VariableTracker] = []
-            for literal, name, spec, conv in _string.formatter_parser(template):
+            for literal, name, spec, conv in parsed(_string.formatter_parser(template)):
                 parts.append(const(literal))
                 if name is None:
                     continue
-                key, path = _string.formatter_field_name_split(name)
+                key, path = call(_string.formatter_field_name_split, name)
                 if key == "":
                     if position is None:
-                        raise ValueError(f"cannot switch from {manual} to {auto}")
+                        raise_value_error(tx, f"cannot switch from {manual} to {auto}")
                     key, position = position, position + 1
                 elif isinstance(key, int):
                     if position:
-                        raise ValueError(f"cannot switch from {auto} to {manual}")
+                        raise_value_error(tx, f"cannot switch from {auto} to {manual}")
                     position = None
                 if isinstance(key, int) and key >= len(args):
-                    f"{{{key}}}".format(*args)  # raise CPython's positional index error
-                field = args[key] if isinstance(key, int) else kwargs[key]
-                for is_attr, index in path:
+                    call(f"{{{key}}}".format, *args)  # CPython's positional index error
+                values = args if isinstance(key, int) else kwargs
+                field = call(operator.getitem, values, key)
+                for is_attr, index in parsed(path):
                     if is_attr:
                         field = generic_getattr(tx, field, index)
                     else:
@@ -3240,16 +3269,13 @@ class BuiltinVariable(TypeVariable):
                 if conv in ("s", "r", "a"):
                     field = self._format_field(tx, field, conv=conv)
                 elif conv and conv != "\0":
-                    ("{!" + conv + "}").format(None)
+                    call(("{!" + conv + "}").format, None)
                 fmt = expand(spec, depth - 1) if "{" in spec else const(spec)
                 nonempty = bool(spec) and not spec.startswith("{")
                 parts.append(self._format_field(tx, field, fmt, nonempty=nonempty))
             return render(tx, "{}" * len(parts), parts, {})
 
-        try:
-            return expand(template, 2)
-        except (ValueError, IndexError, KeyError) as exc:
-            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        return expand(template, 2)
 
     def call_format(
         self,
@@ -3260,15 +3286,11 @@ class BuiltinVariable(TypeVariable):
         **kwargs: VariableTracker,
     ) -> VariableTracker | None:
         if self.fn is format:
-            if kwargs or len(args) > 1:
-                return None
-            if isinstance(_format_string, FakeIdVariable):
-                _format_string.guard_as_python_constant()
-            if not isinstance(_format_string, UserDefinedObjectVariable):
-                return None
-            spec = args[0] if args else ConstantVariable.create("")
-            if spec.python_type() is str:
-                return self._format_field(tx, _format_string, spec)
+            tracked = (UserDefinedObjectVariable, FakeIdVariable)
+            if not kwargs and len(args) <= 1 and isinstance(_format_string, tracked):
+                spec = args[0] if args else ConstantVariable.create("")
+                if spec.python_type() is str:
+                    return self._format_field(tx, _format_string, spec)
             return None
         if _format_string.python_type() is str and (
             any(
@@ -3680,7 +3702,7 @@ class DictBuiltinVariable(TypeVariable):
         if resolved_fn is not None and resolved_fn in dict_methods:
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
-                obj.check_base_dict_mutation(tx, name)
+                obj.check_base_dict_mutation(name)
             if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(

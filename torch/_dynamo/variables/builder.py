@@ -47,6 +47,7 @@ from typing import Any, cast, NamedTuple, NoReturn, overload, TYPE_CHECKING, Uni
 import sympy
 
 import torch
+import torch._dynamo.guards as dynamo_guards
 from torch import SymInt
 from torch._custom_class_base import CustomClassBase
 from torch._dispatch.python import enable_python_dispatcher
@@ -124,13 +125,7 @@ from torch.utils.weak import TensorWeakRef
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
 from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
-from ..guards import (
-    GuardBuilder,
-    install_builtin_method_guard,
-    install_guard,
-    make_dupe_guard,
-    record_lexical_alias,
-)
+from ..guards import GuardBuilder, install_guard, make_dupe_guard, record_lexical_alias
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -1952,9 +1947,8 @@ class VariableBuilder:
         ):
             # handle aliased autograd function `apply` calls
             if isinstance(value, types.BuiltinMethodType):
-                obj = VariableBuilder(self.tx, AttrSource(self.source, "__self__"))(
-                    value.__self__
-                )
+                obj_source = AttrSource(self.source, "__self__")
+                obj = VariableBuilder(self.tx, obj_source)(value.__self__)
                 self.install_guards(GuardBuilder.BUILTIN_MATCH)
                 descriptor = cast(Any, find_bound_builtin_method_descriptor(value))
                 if descriptor is None:
@@ -2366,7 +2360,7 @@ class VariableBuilder:
                         explanation="Dynamo cannot safely wrap the class receiver without invoking metaclass hooks.",
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
-            install_builtin_method_guard(self.tx, self.source, value)
+            dynamo_guards.install_builtin_method_guard(self.tx, self.source, value)
             obj_source = self.source and AttrSource(self.source, "__self__")
             obj_vt = VariableTracker.build(self.tx, method_self, obj_source)
             return BoundBuiltinMethodVariable(
