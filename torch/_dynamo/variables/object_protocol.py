@@ -99,8 +99,7 @@ def vt_identity_compare(
         if (
             isinstance(left, variables.BoundBuiltinMethodVariable)
             and isinstance(right, variables.BoundBuiltinMethodVariable)
-            and type(left.value) is types.BuiltinMethodType
-            and type(right.value) is types.BuiltinMethodType
+            and type(left.value) is type(right.value) is types.BuiltinMethodType
             and left.value == right.value
         ):
             from ..symbolic_convert import InstructionTranslator

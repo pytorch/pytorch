@@ -726,7 +726,9 @@ class FakeIdVariable(VariableTracker):
         return hash(self.value), True
 
     def tp_repr_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
-        return ConstantVariable.create(repr(self.guard_as_python_constant()))
+        if self.kind is FakeValueKind.HASH:
+            unimplemented_identity("Conversion of compile-time-only hash value")
+        return ConstantVariable.create(repr(self.value))
 
     def nb_bool_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
         # Mirrors long_bool. The fake value is only meaningful at compile time,
