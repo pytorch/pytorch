@@ -16,12 +16,6 @@ def _is_sm121(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) == (12, 1)
 
 
-@functools.cache
-def _has_native_sm121() -> bool:
-    # Match AT_CUDA_BUILD_SM121A; querying arch flags at import affects fork.
-    return "sm_121a" in torch.cuda.get_arch_list()
-
-
 def _eligible(
     self: torch.Tensor,
     mat2: torch.Tensor,
@@ -74,8 +68,6 @@ def _eligible(
         or torch._C._is_cow_tensor(t)
         for t in (self, mat2, sa, sb, offs)
     ):
-        return False
-    if _has_native_sm121():
         return False
 
     rows, packed_k = self.shape
@@ -169,4 +161,6 @@ def register_to_dispatch() -> None:
     # ATen handles .out resizing, overlap checks and padded output views.
     version = cu.runtime_version()
     if version is not None and version >= _MIN_CUTEDSL_VERSION:
-        cu.register_op_override("aten", "_scaled_grouped_mm_v2", "CUDA", _eligible, _impl)
+        cu.register_op_override(
+            "aten", "_scaled_grouped_mm_v2", "CUDA", _eligible, _impl
+        )

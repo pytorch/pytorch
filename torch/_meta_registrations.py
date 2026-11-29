@@ -9342,15 +9342,25 @@ def meta_scaled_grouped_mm_v2(
         _out_dtype == torch.float32
         and torch.version.hip is None
         and device_hint(mat_a) in ("cuda", "meta")
+        and not use_fast_accum
+        and bias is None
+        and offs is not None
+        and (not contraction_dim or tuple(contraction_dim) == (-1, -2))
+        and len(scale_a) == len(scale_b) == 1
         and mat_a.ndim == 2
         and mat_b.ndim == 3
         and scale_recipe_a == scale_recipe_b
         and swizzle_a in no_swizzle
         and swizzle_b in no_swizzle
         and (
-            (mat_a.dtype == mat_b.dtype == torch.float8_e4m3fn and scale_recipe_a == [vec32])
+            (
+                mat_a.dtype == mat_b.dtype == torch.float8_e4m3fn
+                and scale_a[0].dtype == scale_b[0].dtype == torch.float8_e8m0fnu
+                and scale_recipe_a == [vec32]
+            )
             or (
                 mat_a.dtype == mat_b.dtype == torch.float4_e2m1fn_x2
+                and scale_a[0].dtype == scale_b[0].dtype == torch.float8_e4m3fn
                 and scale_recipe_a == [ScalingType.BlockWise1x16.value]
             )
         )

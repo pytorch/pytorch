@@ -9,7 +9,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.cute.testing as cute_testing
-from cutlass import Float32, Int32, Int64, Uint8, const_expr
+from cutlass import const_expr, Float32, Int32, Int64, Uint8
 from cutlass.cute.nvgpu import warp
 
 import torch
@@ -131,9 +131,15 @@ def sm121_ragged_blockscaled_gemm(
                 bw[1] = _load_word(b_col, word_hi, has_second_half)
                 if const_expr(nvfp4):
                     scale_k = ki * scale_count
-                    _load_nvfp4_scales(sa_row, scale_k, sa_bytes, live_scale, has_second_half)
                     _load_nvfp4_scales(
-                        sb_col, scale_k, sb_bytes, cutlass.Boolean(True), has_second_half
+                        sa_row, scale_k, sa_bytes, live_scale, has_second_half
+                    )
+                    _load_nvfp4_scales(
+                        sb_col,
+                        scale_k,
+                        sb_bytes,
+                        cutlass.Boolean(True),
+                        has_second_half,
                     )
                 else:
                     sa_bytes[0] = Uint8(127)  # E8M0 encodes 1.0 as 127.

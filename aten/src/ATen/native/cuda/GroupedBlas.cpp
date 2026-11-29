@@ -13,7 +13,6 @@
 #include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
-#include <ATen/EmptyTensor.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/TensorUtils.h>
@@ -931,43 +930,6 @@ TORCH_IMPL_FUNC(_scaled_grouped_mm_cuda_v2_out)(
             (out.dim() != 3 || (out.stride(0) % alignment == 0 && out.stride(0) >= out.size(1) * out.stride(1))),
         "Expected out to be row-major with a 16-byte-aligned data pointer and strides, got strides ", out.strides());
   }
-
-#if !defined(USE_ROCM)
-  const int block_size = scaled_blas::unswizzled_grouped_block_size(
-      mat_a, mat_b, scale_recipe_a, swizzle_a, scale_recipe_b, swizzle_b);
-  if (block_size != 0) {
-    const auto* props = at::cuda::getCurrentDeviceProperties();
-    const bool sm121 = props->major == 12 && props->minor == 1;
-    if (sm121) {
-      TORCH_CHECK_VALUE(!use_fast_accum, "SM121 block-scaled grouped GEMM requires use_fast_accum=False");
-      TORCH_CHECK_VALUE(scale_a_list.size() == 1 && scale_b_list.size() == 1,
-          "SM121 block-scaled grouped GEMM requires exactly one scale per input");
-      const Tensor& scale_a = scale_a_list.front();
-      const Tensor& scale_b = scale_b_list.front();
-      if (out.numel() != 0) {
-        // Compare byte spans: imported tensors can share memory but not Storage.
-        const auto byte_span = [](const Tensor& tensor) {
-          const auto begin = reinterpret_cast<uintptr_t>(tensor.const_data_ptr());
-          const auto bytes = at::detail::computeStorageNbytes(
-              tensor.sizes(), tensor.strides(), tensor.element_size());
-          return std::pair{begin, begin + bytes};
-        };
-        const auto [out_begin, out_end] = byte_span(out);
-        for (const Tensor* input : {&mat_a, &mat_b, &scale_a, &scale_b, &*offs}) {
-          if (input->numel() != 0) {
-            const auto [input_begin, input_end] = byte_span(*input);
-            TORCH_CHECK_VALUE(out_end <= input_begin || input_end <= out_begin,
-                "SM121 block-scaled grouped GEMM output must not overlap inputs, scales, or offsets");
-          }
-        }
-      }
-      at::cuda::detail::sm121_block_scaled_grouped_mm(
-          mat_a, mat_b, scale_a, scale_b, *offs, block_size, out);
-      return;
-    }
-    TORCH_CHECK_VALUE(out.scalar_type() != kFloat, "Unswizzled block-scaled grouped GEMM with FP32 output requires SM12.1");
-  }
-#endif
 
   // Materialize the scale lists so the existing acceptance helpers (which take
   // ArrayRef<Tensor>) work unchanged.

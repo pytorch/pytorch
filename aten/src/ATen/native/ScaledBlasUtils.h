@@ -260,15 +260,4 @@ void validate_scaled_grouped_mm_v2_inputs(
     ArrayRef<int64_t> contraction_dim,
     std::optional<c10::ScalarType> out_dtype);
 
-// Returns the logical K block size for unswizzled 2D x 3D grouped MXFP8 or
-// single-level NVFP4, or zero for other configurations.
-TORCH_API
-int unswizzled_grouped_block_size(
-    const Tensor& mat_a,
-    const Tensor& mat_b,
-    IntArrayRef recipe_a,
-    IntArrayRef swizzle_a,
-    IntArrayRef recipe_b,
-    IntArrayRef swizzle_b);
-
 } // namespace at::native::scaled

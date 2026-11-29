@@ -7815,10 +7815,9 @@ def scaled_grouped_mm(
     for B, where K is the unpacked contraction dimension and must be positive
     and divisible by 32. Offsets are the non-decreasing group end indices, with
     the last equal to M. Swizzles must be omitted or ``NO_SWIZZLE``.
-    Builds targeting ``sm_121a`` use the native CUDA kernel. Other CUDA builds
-    can use the functional CuTeDSL fallback when Python-native operations are
-    enabled and a supported CuTeDSL version (4.8.1 or later) is installed.
-    The ATen ``out=`` overload requires the native kernel for these recipes.
+    These recipes require the Python-native CuTeDSL implementation to be enabled
+    and a supported CuTeDSL version (4.8.1 or later) to be installed. They
+    are supported only by the functional overload, not the ATen ``out=`` overload.
     These recipes accept bfloat16 and float32 outputs and require
     ``use_fast_accum=False``. Apply any additional scales to a float32 result
     before converting to a lower output precision.

@@ -12,15 +12,4 @@ TORCH_API void f8f8bf16_grouped_mm(
     std::optional<at::Tensor> bias, // BF16
     bool use_fast_accum,
     at::Tensor& out);
-
-#if !defined(USE_ROCM)
-void sm121_block_scaled_grouped_mm(
-    const at::Tensor& mat_a,
-    const at::Tensor& mat_b,
-    const at::Tensor& scale_a,
-    const at::Tensor& scale_b,
-    const at::Tensor& offs,
-    int block_size,
-    const at::Tensor& out);
-#endif
 } // namespace at::cuda::detail

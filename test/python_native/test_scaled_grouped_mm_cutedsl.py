@@ -36,7 +36,11 @@ class TestScaledGroupedMMCuTeDSL(TestCase):
             self.skipTest("CuTeDSL scaled grouped MM override is disabled")
         version = cutedsl_utils.runtime_version()
         min_version = cutedsl_impl._MIN_CUTEDSL_VERSION
-        if version is None or version < min_version or not cutedsl_utils._version_is_ok():
+        if (
+            version is None
+            or version < min_version
+            or not cutedsl_utils._version_is_ok()
+        ):
             self.skipTest(f"requires a supported CuTeDSL version >= {min_version}")
         self.assertIn(op, python_native.get_dsl_operations("cutedsl"))
 
@@ -69,22 +73,29 @@ class TestScaledGroupedMMCuTeDSL(TestCase):
         expected[:2] = k
         expected *= row_scales[:, None]
 
+        with self.assertRaisesRegex(ValueError, "requires BFloat16 output"):
+            F.scaled_grouped_mm(
+                a.to("meta"),
+                b.to("meta"),
+                sa.to("meta"),
+                recipe,
+                sb.to("meta"),
+                recipe,
+                offs=offs.to("meta"),
+                output_dtype=torch.float32,
+                use_fast_accum=True,
+            )
+
         def grouped_mm():
             return F.scaled_grouped_mm(
                 a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32
             )
 
-        # Verify dispatch as well as numerics: both paths accept frozen scales.
+        # Verify dispatch as well as numerics: the override accepts frozen scales.
         with mock.patch.object(
             cutedsl_kernel, "launch", wraps=cutedsl_kernel.launch
         ) as launch:
             self.assertEqual(grouped_mm(), expected, atol=0, rtol=0)
-            if "sm_121a" in torch.cuda.get_arch_list():
-                launch.assert_not_called()
-                with mock.patch.object(
-                    cutedsl_impl, "_has_native_sm121", return_value=False
-                ):
-                    self.assertEqual(grouped_mm(), expected, atol=0, rtol=0)
             launch.assert_called_once()
 
 
