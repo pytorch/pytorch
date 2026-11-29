@@ -1410,6 +1410,32 @@ def forward(self, x_1, y_1):
     empty = torch.ops.aten.empty.memory_format([sym_size_int], device = device(type='cpu'), pin_memory = False)
     return ((sym_size_int, sym_size_int_1), empty)""")
 
+    def test_sym_expr_hash_eq_agrees_with_hash(self):
+        # _SymExprHash.__hash__ includes type(sym_obj); __eq__ must
+        # compare the same fields so equal objects hash equal.
+        from torch._inductor.fx_passes.dedupe_symint_uses import _SymExprHash
+        from torch.fx.experimental.sym_node import SymNode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv, SymInt, SymFloat
+        import sympy
+
+        env = ShapeEnv()
+        x = sympy.Symbol("u0", integer=True)
+
+        int_a = _SymExprHash(SymInt(SymNode(x, env, int, None)))
+        int_b = _SymExprHash(SymInt(SymNode(x, env, int, None)))
+        float_a = _SymExprHash(SymFloat(SymNode(x, env, float, None)))
+
+        # Same type and expr: equal and hash equal
+        self.assertTrue(int_a == int_b)
+        self.assertEqual(hash(int_a), hash(int_b))
+        # Different sym type, same expr: not equal (type is part of the key)
+        self.assertFalse(int_a == float_a)
+        # Dict keeps both entries because hashes differ
+        self.assertEqual(len({int_a: 1, float_a: 2}), 2)
+        # Same-type equal keys collapse to one entry
+        self.assertEqual(len({int_a: 1, int_b: 2}), 1)
+
+
     def test_unary(self):
         def f(x):
             if x.shape[0] >= 20:

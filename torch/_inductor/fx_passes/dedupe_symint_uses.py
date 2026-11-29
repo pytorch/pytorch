@@ -11,18 +11,22 @@ from torch.utils._ordered_set import OrderedSet
 @dataclass
 class _SymExprHash:
     """
-    Hash for a py_sym_types that will use the underlying sympy expression
+    Hash for a py_sym_types that uses the sym type and the underlying sympy expression.
+    __eq__ must compare the same fields __hash__ uses (Python invariant).
     """
 
     sym_obj: SymInt | SymFloat | SymBool
 
+    def _key(self):
+        return (type(self.sym_obj), self.sym_obj.node.expr)
+
     def __hash__(self) -> int:
-        return hash((type(self.sym_obj), self.sym_obj.node.expr))
+        return hash(self._key())
 
     def __eq__(self, value) -> bool:
         if not isinstance(value, _SymExprHash):
             return False
-        return self.sym_obj.node.expr == value.sym_obj.node.expr
+        return self._key() == value._key()
 
 
 class _SymHashingDict:
