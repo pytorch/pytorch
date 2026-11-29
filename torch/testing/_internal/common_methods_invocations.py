@@ -11876,9 +11876,8 @@ foreach_other_op_db: list[ForeachFuncInfo] = [
         supports_autograd=True,
         dtypes=floating_types_and(torch.bfloat16, torch.float16),
         skips=(
-            # _foreach_mm decomposes into per-element at::mm; meta output
-            # storage_offset/strides may differ from the real implementation
-            DecorateInfo(unittest.skip("decomposed op"), "TestMeta"),
+            # bool matmul is unsupported on CPU, but the decomposed meta path accepts it
+            DecorateInfo(unittest.skip("decomposed op"), "TestMeta", dtypes=(torch.bool,)),
             DecorateInfo(unittest.skip("decomposed op"), "TestMetaCudaRef"),
             DecorateInfo(unittest.skip("decomposed op"), "TestMetaCore"),
         ),
