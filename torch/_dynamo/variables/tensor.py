@@ -3838,11 +3838,8 @@ class TensorSubclassVariable(UserDefinedClassVariable):
         if init_func is not torch.Tensor.__init__:
             VariableTracker.build(tx, init_func).call_function(tx, [var], kwargs)
 
-        if not tx.output.side_effects.is_attribute_mutation(var):
-            # See NOTE [Side effect tracking for newly constructed tensor]
-            tx.output.side_effects._track_obj(
-                object(), var, mutation_type_cls=AttributeMutationNew
-            )
+        # See NOTE [Side effect tracking for newly constructed tensor]
+        tx.output.side_effects.track_attribute_mutation_new(var)
         return var
 
     def as_python_constant(self) -> type:

@@ -2093,14 +2093,17 @@ class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase
 
         x = torch.randn(3)
         opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        ref_res, ref_tag = f(x)
         res, tag = opt_f(x)
-        self.assertEqual(res, x * 2)
-        self.assertEqual(tag, 1)
+        self.assertIsInstance(res, SubWithAttr)
+        self.assertEqual(res, ref_res)
+        self.assertEqual(tag, ref_tag)
 
         def f_unpack(x):
             s = SubWithAttr(x)
             a, b, c = s
-            return a + b + c
+            a.foo = 2
+            return a + b + c, a.foo
 
         opt_unpack = torch.compile(f_unpack, backend="eager", fullgraph=True)
         self.assertEqual(f_unpack(x), opt_unpack(x))
@@ -2117,7 +2120,10 @@ class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase
             return s * 2
 
         x = torch.randn(3, requires_grad=False)
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"Unsupported Tensor\.requires_grad_\(\) call",
+        ):
             torch.compile(f_req_grad, backend="eager", fullgraph=True)(x)
 
         def f_req_grad_setattr(x):
@@ -2125,7 +2131,10 @@ class SubclassTests(_SubclassCompileCheckMixin, torch._dynamo.test_case.TestCase
             s.requires_grad = True
             return s * 2
 
-        with self.assertRaises(torch._dynamo.exc.Unsupported):
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"setattr\(\) on Tensor\.requires_grad",
+        ):
             torch.compile(f_req_grad_setattr, backend="eager", fullgraph=True)(x)
 
     def test_subclass_method_override(self):

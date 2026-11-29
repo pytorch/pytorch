@@ -631,11 +631,9 @@ class TensorWithTFOverrideVariable(TensorVariable):
         kwargs.pop("mutation_type", None)
         var = cls(class_type=class_type, **kwargs)
         var.install_global(tx)
-        from torch._dynamo.side_effects import AttributeMutationNew
-
-        tx.output.side_effects._track_obj(
-            object(), var, mutation_type_cls=AttributeMutationNew
-        )
+        # See NOTE [Side effect tracking for newly constructed tensor];
+        # registered here so callers do not need to register it again.
+        tx.output.side_effects.track_attribute_mutation_new(var)
         return var
 
     def install_global(self, tx: "InstructionTranslatorBase") -> None:
