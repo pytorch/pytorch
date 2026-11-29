@@ -344,41 +344,28 @@ def _register_threshold() -> None:
         args: ArgsType,
         kwargs: KwargsType,
     ) -> list[list[Placement | _ShardingPlaceholder]]:
-        threshold = args[1] if len(args) > 1 else kwargs.get("threshold")
-        value = args[2] if len(args) > 2 else kwargs.get("value")
-        is_non_decreasing = False
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        threshold = args[1]
+        value = args[2]
+        dtype = args[0].dtype
+        # Unsigned dtypes wrap negative scalars in C++ kernels (e.g. -1 -> 255 for uint8),
+        # which can invert value <= threshold; fall back to non-monotone when negative.
         if (
-            threshold is not None
-            and value is not None
-            and not isinstance(threshold, TensorMeta)
-            and not isinstance(value, TensorMeta)
+            not dtype.is_floating_point
+            and not dtype.is_signed
+            and (guard_or_false(value < 0) or guard_or_false(threshold < 0))
         ):
-            try:
-                # Cast threshold and value according to input tensor dtype to match C++ kernel semantics
-                if isinstance(args[0], TensorMeta) and args[0].dtype is not None:
-                    t_casted = torch.tensor(threshold, dtype=args[0].dtype).item()
-                    v_casted = torch.tensor(value, dtype=args[0].dtype).item()
-                    is_non_decreasing = bool(v_casted <= t_casted)
-                else:
-                    is_non_decreasing = bool(value <= threshold)
-            except Exception:
-                is_non_decreasing = False
+            is_non_decreasing = False
+        else:
+            is_non_decreasing = guard_or_false(value <= threshold)
 
         fn = inner_non_dec if is_non_decreasing else inner_default
-        strategies = fn(op, args, kwargs)
-        kw_names = [k for k, v in kwargs.items() if isinstance(v, TensorMeta)]
-        if not kw_names:
-            return strategies
-        return [
-            s + [s[0] if name == "out" else Replicate() for name in kw_names]
-            for s in strategies
-        ]
+        return fn(op, args, kwargs)
 
     register_single_dim_strategy(
         aten.threshold.default,
-        schema_info=RuntimeSchemaInfo(
-            static_argnum=1, static_kwargkey=["threshold", "value"]
-        ),
+        schema_info=RuntimeSchemaInfo(static_argnum=1),
         allow_uneven_sharding=True,
         allow_unbacked_sharding=True,
     )(threshold_strategy_fn)
