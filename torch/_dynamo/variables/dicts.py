@@ -132,7 +132,7 @@ if TYPE_CHECKING:
     from .functions import UserFunctionVariable
 
 
-_FAST_DICT_KEY_TYPES = (str, int, bool, bytes, type(None))
+_ATOMIC_DICT_TYPES = (str, int, bool, bytes, type(None))
 
 # [Adding a new supported class within the keys of ConstDictVariable]
 # - Implement tp_hash_impl(self, tx) on the VariableTracker subclass (or rely on the
@@ -140,16 +140,16 @@ _FAST_DICT_KEY_TYPES = (str, int, bool, bytes, type(None))
 # - Implement tp_richcompare_impl() for key equality
 
 
-def _is_fast_dict_key(key: VariableTracker) -> bool:
+def _is_atomic_dict_value(value: VariableTracker) -> bool:
     # Type identity avoids user metaclass hash and equality callbacks.
-    key = key.unwrap()
-    if isinstance(key, variables.LazyVariableTracker):
-        key_type = key.peek_type()
-    elif ConstantVariable.is_constant_vt(key):
-        key_type = type(key.value)
+    value = value.unwrap()
+    if isinstance(value, variables.LazyVariableTracker):
+        value_type = value.peek_type()
+    elif ConstantVariable.is_constant_vt(value):
+        value_type = type(value.value)
     else:
         return False
-    return any(key_type is kind for kind in _FAST_DICT_KEY_TYPES)
+    return any(value_type is kind for kind in _ATOMIC_DICT_TYPES)
 
 
 def _get_literal_key(key: VariableTracker) -> Any:
@@ -647,15 +647,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return id(value.realize()) != id(other.realize())
         return id(value) != id(other)
 
-    def reconstruct_kvs_into_new_dict(
-        self, codegen: "PyCodegen", *, use_dict_storage: bool = False
-    ) -> None:
+    def reconstruct_kvs_into_new_dict(self, codegen: "PyCodegen") -> None:
         # Build a dictionary that contains the keys and values.
         num_args = 0
         guard_order = self.should_reconstruct_all and isinstance(
             self.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
         )
-        items = dict.items(self.items) if use_dict_storage else self.items.items()
+        items = (
+            dict.items(self.items)
+            if isinstance(self.items, dict)
+            else self.items.items()
+        )
         for key, value in items:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
@@ -783,6 +785,24 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         *,
         bound: bool = False,
     ) -> None:
+        if (
+            name == "__setitem__"
+            and type(self) is OrderedDictVariable
+            and len(args) == 2
+            and not kwargs
+            and _is_atomic_dict_value(args[0])
+            and _is_atomic_dict_value(args[1])
+            and all(_is_atomic_dict_value(k.vt) for k in self.items)
+            and (old := self.items.get(self._hashable_key(args[0]))) is not None
+            and _is_atomic_dict_value(old)
+        ):
+            # Replacement adds no link. Guard both values against finalizers during
+            # deferred writeback, and reject malformed inputs with unlinked keys.
+            for value in (old, args[1]):
+                if value.source and not is_constant_source(value.source):
+                    install_guard(value.source.make_guard(GuardBuilder.TYPE_MATCH))
+            self.install_dict_order_guard(tx)
+            return
         if issubclass(self.python_type(), collections.OrderedDict):
             if name in ("clear", "pop", "popitem", "setdefault", "update"):
                 owner = self.python_type() if bound else dict
@@ -1256,7 +1276,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                     return False
                 if not istype(pair, seqs) or len(pair.items) != 2:
                     return False
-                if not _is_fast_dict_key(pair.items[0]):
+                if not _is_atomic_dict_value(pair.items[0]):
                     return False
             return True
         # Exact containers can rehash keys; this shortcut requires scalar keys.
@@ -1264,7 +1284,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             exact
             and isinstance(other, ConstDictVariable)
             and (pydict_checkexact(other) or pyodict_checkexact(other))
-            and all(_is_fast_dict_key(key.vt) for key in other.items)
+            and all(_is_atomic_dict_value(key.vt) for key in other.items)
         )
 
     def dict_merge(
@@ -1370,7 +1390,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dict.__reversed__: reverse insertion-order key iterator.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c (dict___reversed___impl)
-        keys = DictKeysVariable.create(self, is_ordered=is_ordered)
+        keys = DictKeysVariable.create(self)
+        keys.is_ordered = is_ordered
         return keys.dict_view_reversed(tx, args, kwargs)
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
@@ -2001,7 +2022,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
 
             codegen.append_output(create_dup_top())
             codegen.load_method("update")
-            self.reconstruct_kvs_into_new_dict(codegen, use_dict_storage=True)
+            self.reconstruct_kvs_into_new_dict(codegen)
             codegen.extend_output(
                 [
                     *create_call_method(1),
@@ -2009,7 +2030,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 ]
             )
         else:
-            self.reconstruct_kvs_into_new_dict(codegen, use_dict_storage=True)
+            self.reconstruct_kvs_into_new_dict(codegen)
             codegen.extend_output(create_call_function(1, False))
 
         # Rebuild raw storage first, then restore the independently mutable linked order.
@@ -2749,12 +2770,9 @@ class DictViewVariable(VariableTracker):
 
     @classmethod
     def create(
-        cls,
-        dv_dict: ConstDictVariable | FrozenDictVariable,
-        *,
-        is_ordered: bool = False,
+        cls, dv_dict: ConstDictVariable | FrozenDictVariable
     ) -> "DictViewVariable":
-        return cls(dv_dict, is_ordered=is_ordered)
+        return cls(dv_dict)
 
     @property
     def view_items(self) -> Any:

@@ -997,19 +997,18 @@ def nested_compile_region(
             Inductor config keys {supported_config_keys}.
             Warning: this is an experimental feature under development and
             not ready for use yet.
-        max_reuse_entries: Maximum entries per reuse cache before raising an error.
-            Explicit hash keys share a budget per code object. Automatic reuse also
-            groups by code object, except when closures, defaults or a globals dict
-            distinct from the root frame's require a cache per function.
+        max_reuse_entries: Maximum entries per code object. Automatic reuse gives functions
+            with closures, defaults or non-root globals their own budget.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
             and uses it as the cache key for subgraph reuse, bypassing the
-            automatic fingerprint/guard machinery. Calls with the same code object
-            and hash key share a subgraph. Include relevant defaults, aliases, globals and
-            closure state, including branches on captured tensor shapes. The hash function
+            automatic fingerprint/guard machinery. Two calls that produce the
+            same hash key reuse the same cached subgraph. The hash function
             must be fully traceable (no graph breaks) and must return a
             constant integer.
+            Reuse is scoped to a code object. Encode relevant defaults, aliases, globals,
+            closures and branches on captured shapes in the returned key.
     """
 
     if options is not None:
