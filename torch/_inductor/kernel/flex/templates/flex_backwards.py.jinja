@@ -197,7 +197,7 @@
         # ~~~~~~~~~~~ fully unmasked blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # KV_IDX and KV_NUM_BLKS are always contiguous.
         kv_indices = KV_IDX + sparse_kv_idx_offset
-        kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE # first kv block we're loading
+        kv_start = tl.load(kv_indices).to(INDEX_DTYPE) * SPARSE_KV_BLOCK_SIZE # first kv block we're loading
         sparse_kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
 
         dq = bwd_dq_inner(
@@ -215,7 +215,7 @@
             # ~~~~~~~~~~~ partial unmasked blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
             # FULL_KV_IDX and FULL_KV_NUM_BLKS are always contiguous.
             kv_indices = FULL_KV_IDX + sparse_full_kv_idx_offset
-            kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE # first kv block we're loading
+            kv_start = tl.load(kv_indices).to(INDEX_DTYPE) * SPARSE_KV_BLOCK_SIZE # first kv block we're loading
             sparse_kv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_full_kv_num_blks_offset)
 
             offs_n2 = kv_start + tl.arange(0, BLOCK_N2)
@@ -318,7 +318,7 @@
             # ~~~~~~~~~~~~~~~ fully unmasked blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
             # Q_IDX and Q_NUM_BLKS are always contiguous.
             q_indices = Q_IDX + sparse_q_idx_offset
-            q_start = tl.load(q_indices) * SPARSE_Q_BLOCK_SIZE # first q block we're loading
+            q_start = tl.load(q_indices).to(INDEX_DTYPE) * SPARSE_Q_BLOCK_SIZE # first q block we're loading
             sparse_q_num_blocks = tl.load(Q_NUM_BLKS + sparse_q_num_blks_offset)
 
             offs_m1 = q_start + tl.arange(0, BLOCK_M1)
@@ -355,7 +355,7 @@
                 # ~~~~~~~~~~~~~~~ fully unmasked blocks ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                 # FULL_Q_IDX and FULL_Q_NUM_BLKS are always contiguous.
                 q_indices = FULL_Q_IDX + sparse_full_q_idx_offset
-                q_start = tl.load(q_indices) * SPARSE_Q_BLOCK_SIZE # first q block we're loading
+                q_start = tl.load(q_indices).to(INDEX_DTYPE) * SPARSE_Q_BLOCK_SIZE # first q block we're loading
                 sparse_q_num_blocks = tl.load(FULL_Q_NUM_BLKS + sparse_full_q_num_blks_offset)
 
                 offs_m1 = q_start + tl.arange(0, BLOCK_M1)
