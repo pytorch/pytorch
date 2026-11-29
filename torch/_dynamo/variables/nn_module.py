@@ -38,7 +38,6 @@ from .. import graph_break_hints, trace_rules, variables
 from ..exc import (
     handle_observed_exception,
     ObservedAttributeError,
-    ObservedException,
     raise_observed_exception,
     raise_type_error,
     unimplemented,
@@ -331,6 +330,43 @@ def guard_to_detect_forward_partial_value(
         install_guard(value_source.make_guard(GuardBuilder.ID_MATCH))
 
 
+def module_property_getattr(
+    tx: "InstructionTranslatorBase",
+    module: VariableTracker,
+    cls_source: Source | None,
+    name: str,
+    prop: property,
+) -> VariableTracker | None:
+    # A property's AttributeError skips the instance dictionary and invokes __getattr__.
+    cls = module.python_type()
+
+    def member(key: str, value: object) -> VariableTracker:
+        source = cls_source and mro_attr_source(
+            tx, cls, cls_source, key, raw_metadata=True
+        )
+        return VariableTracker.build(tx, value, source, realize=True)
+
+    getter = member(name, prop).tp_getattro_impl(tx, "fget").realize()
+    if not getter.is_constant_none():
+        try:
+            return getter.call_function(tx, [module], {})
+        except ObservedAttributeError:
+            handle_observed_exception(tx)
+    cls_vt = VariableTracker.build(tx, cls, cls_source, realize=True)
+    if isinstance(cls_vt, variables.UserDefinedClassVariable) and (
+        owner := cls_vt.pending_setattr_owner(tx, "__getattr__")
+    ):
+        fallback = tx.output.side_effects.load_attr(owner, "__getattr__")
+    else:
+        hook = mro_lookup(cls, "__getattr__")
+        fallback = member("__getattr__", hook)
+        if hook is torch.nn.Module.__getattr__ and isinstance(module, NNModuleVariable):
+            return None  # Keep registered tensors on the specialized module.
+    if hasattr(fallback.python_type(), "__get__"):
+        fallback = fallback.tp_descr_get_impl(tx, module, cls_vt)
+    return fallback.call_function(tx, [VariableTracker.build(tx, name)], {})
+
+
 class NNModuleVariable(VariableTracker):
     _nonvar_fields = {
         "module_type",
@@ -597,30 +633,9 @@ class NNModuleVariable(VariableTracker):
         cls, cls_source = type(base), TypeSource(self.source)
         class_attr = mro_lookup(cls, name)
         if istype(class_attr, property):
-            # A property's AttributeError skips the instance dict and invokes __getattr__.
-            attr_source = mro_attr_source(tx, cls, cls_source, name, raw_metadata=True)
-            prop = VariableTracker.build(tx, class_attr, attr_source, realize=True)
-            getter = prop.tp_getattro_impl(tx, "fget").realize()
-            if not getter.is_constant_none():
-                try:
-                    return getter.call_function(tx, [self], {})
-                except ObservedException:
-                    if not issubclass(
-                        tx.exn_vt_stack.get_raised_exception().exc_type, AttributeError
-                    ):
-                        raise
-                    handle_observed_exception(tx)
-            hook = mro_lookup(cls, "__getattr__")
-            hook_source = mro_attr_source(
-                tx, cls, cls_source, "__getattr__", raw_metadata=True
-            )
-            fallback = VariableTracker.build(tx, hook, hook_source, realize=True)
-            if hook is not torch.nn.Module.__getattr__:
-                if hasattr(type(hook), "__get__"):
-                    fallback = fallback.tp_descr_get_impl(
-                        tx, self, VariableTracker.build(tx, cls, cls_source)
-                    )
-                return fallback.call_function(tx, [VariableTracker.build(tx, name)], {})
+            out = module_property_getattr(tx, self, cls_source, name, class_attr)
+            if out is not None:
+                return out
             subobj = NO_SUCH_SUBOBJ
         elif subobj is NO_SUCH_SUBOBJ and class_attr is not NO_SUCH_SUBOBJ:
             subobj = class_attr
@@ -636,7 +651,10 @@ class NNModuleVariable(VariableTracker):
                     continue
                 registry = base_dict[field]
                 registry_source = AttrSource(self.source, field)
-                if not istype(registry, (dict, collections.OrderedDict)):
+                effects = tx.output.side_effects
+                if not istype(registry, (dict, collections.OrderedDict)) or (
+                    registry in effects and effects.is_modified(effects[registry])
+                ):
                     # Keep stored tensors on the module while tracing the registry's lookup.
                     specialized_source = NNModuleSource(registry_source)
                     mapping = VariableBuilder(tx, specialized_source)(registry)
