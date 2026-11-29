@@ -57,8 +57,9 @@ class PointwiseSubgraphLowering(torch.fx.Interpreter):
         self.additional_lowerings = additional_lowerings
         self._current_op = None
 
-        # Used to track buffers created during lowering
+        # Seeded from the root graph so we don't inline buffers it mutated
         self.mutated_buffers = OrderedSet(root_graph_lowering.mutated_buffers)
+        # Used to track buffers created during lowering
         self.buffers = []
 
     @contextmanager
