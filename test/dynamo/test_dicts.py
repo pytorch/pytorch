@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 
+import contextlib
 import copy
 import enum
 import inspect
@@ -421,8 +422,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return x + len(list(make().items()))
 
         x = torch.ones(1)
-        fallback = copy_state and shadow
-        if fallback:
+        if fallback := copy_state and shadow:
             with self.assertRaisesRegex(Unsupported, "OrderedDict.*instance state"):
                 torch.compile(fn, backend="eager", fullgraph=True)(x)
         compiled = torch.compile(fn, backend="eager", fullgraph=not fallback)
@@ -710,8 +710,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x, other), fn(x, other))
             self.assertEqual(counter.frame_count, frames + 1)
         elif binding == "input" and not new:
-            counts = (1, 2) if method == "__len__" else (2, 3)
-            for keys, count in zip(("ba", "cd"), counts):
+            for count, keys in enumerate(("ba", "cd"), 1 if method == "__len__" else 2):
                 view = dict.fromkeys(keys).keys()
                 self.assertEqual(compiled(x, view), fn(x, view))
                 self.assertEqual(counter.frame_count, count)
@@ -731,30 +730,30 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return getattr(owner, name)(self)
 
         method = view if wrapped else getattr(owner, name)
-        Mapping = type("Mapping", (OrderedDict,), {name: method})
+        Mapping = type("Mapping", (OrderedDict,), {name: method, "view_calls": 0})
         view_type = type(getattr(owner(), name)())
         names = ("mapping", "__len__", "isdisjoint", "__contains__", "__or__")
 
         def fn(x, mapping):
             view = getattr(mapping, name)()
-            attributes = tuple(hasattr(view, attr) for attr in (*names, "missing"))
-            attributes += (view.__len__() == len(mapping),)
+            attrs = tuple(hasattr(view, attr) for attr in (*names, "missing"))
+            attrs += (view.__len__() == len(mapping), getattr(view, "missing", None))
             try:
                 view.missing
-            except AttributeError as error:
-                absent = error.name == "missing" and error.obj is view
-            absent = absent and getattr(view, "missing", None) is None
-            return x + 1, view, isinstance(view, view_type), attributes, absent
+            except AttributeError as e:
+                absent = e.name == "missing" and e.obj is view
+            return x + 1, view, isinstance(view, view_type), attrs, absent
 
         x = torch.ones(1)
         mapping = Mapping(a=x + 1, b=x + 2)
         mapping.move_to_end("a")
-        mapping.view_calls = 0
-        expected = fn(x, mapping)
-        mapping.view_calls = 0
-        actual = torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        actual = compiled(x, mapping)
         self.assertEqual(mapping.view_calls, int(wrapped))
+        expected = fn(x, mapping)
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
+        setattr(mapping, name, lambda: {}.keys())
+        self.assertEqual(list(compiled(x, mapping)[1]), [])
         self._check_live_view(mapping, actual[1], mapping, expected[1])
 
     @parametrize(
@@ -773,11 +772,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 mapping.move_to_end("a")
             view = getattr(base or dict, name)(mapping)
             if base is dict and name == "keys":
-                try:
+                with contextlib.suppress(TypeError):
                     mapping.keys()
-                except TypeError:
-                    pass
-                else:
                     raise AssertionError("OrderedDict.keys accepted a dict receiver")
             if graph_break:
                 torch._dynamo.graph_break()
@@ -1936,7 +1932,6 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        x = torch.ones(1)
 
         def run(call, keys, reorder):
             mapping = kind((key, ord(key)) for key in keys)
@@ -1944,7 +1939,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 mapping.move_to_end("a")
             elif reorder:
                 mapping["a"] = mapping.pop("a")
-            value, key, linked, raw = call(x, mapping)
+            value, key, linked, raw = call(torch.ones(1), mapping)
             before = list(dict.keys(mapping))
             mapping["d"] = 4
             return value, key, before, list(linked), list(raw)
@@ -4508,6 +4503,88 @@ class DictTests(torch._dynamo.test_case.TestCase):
         ):
             torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
         self.assertEqual(list(mapping.items()), [("a", 1), ("b", 2)])
+
+    @parametrize("binding", ["direct", "prebound", "move"])
+    def test_raw_dict_replaces_existing_ordered_key(self, binding):
+        def fn(x, mapping, setter):
+            if binding == "prebound":
+                setter("a", 4)
+            else:
+                dict.__setitem__(mapping, "a", 4)
+            if binding == "move":
+                mapping.move_to_end("b")
+                return x + 1, tuple(dict.items(mapping)), tuple(mapping)
+            return x + 1
+
+        x = torch.ones(1)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+
+        def run(call, mapping):
+            return call(x, mapping, dict.__setitem__.__get__(mapping))
+
+        good = OrderedDict(b=2, a=0)
+        for old in (0, 3):
+            data = good.copy()
+            data["a"] = old
+            self.assertEqual(run(compiled, data), run(fn, good.copy()))
+            self.assertEqual(dict.__getitem__(data, "a"), 4)
+        broken = OrderedDict(b=2)
+        dict.__setitem__(broken, "a", 0)  # same storage, missing linked key
+        with self.assertRaisesRegex(Unsupported, "storage differs from linked keys"):
+            run(compiled, broken)
+        self.assertEqual(tuple(broken), ("b",))
+        self.assertEqual(run(compiled, good.copy()), run(fn, good.copy()))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_raw_ordered_replacement_preserves_custom_key_callback(self):
+        calls = []
+
+        class Key(str):
+            __slots__ = ()
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                calls.append(other)
+                return str.__eq__(self, other)
+
+        def fn(x, mapping):
+            dict.__setitem__(mapping, "a", 4)
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(1)
+        for key in ("a", Key("a"), "a"):
+            mapping = OrderedDict([(key, None)])
+            self.assertEqual(compiled(x, mapping), x + 1)
+            self.assertIs(next(iter(mapping)), key)
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("replace_old", [False, True])
+    def test_raw_ordered_replacement_preserves_finalizer(self, replace_old):
+        seen = []
+
+        class Value:
+            def __del__(self):
+                seen.append(True)
+
+        def fn(x, mapping, values):
+            dict.__setitem__(mapping, "a", values.pop())
+            mapping["a"] = 0
+            return x + len(seen)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(1)
+        for unsafe in (False, True, False):
+            mapping = OrderedDict(a=Value() if unsafe and replace_old else 0)
+            values = [Value() if unsafe and not replace_old else 1]
+            seen.clear()
+            self.assertEqual(compiled(x, mapping, values), x + int(unsafe))
+            self.assertEqual(len(seen), int(unsafe))
+        self.assertEqual(counter.frame_count, 1)
 
     @parametrize("populate", [False, True])
     def test_move_to_end_last_mutates_mapping(self, populate):
