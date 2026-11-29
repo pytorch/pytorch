@@ -14,16 +14,21 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import Max
 
-from .. import config
+from .. import config, ir
+from ..stream_constants import DEFAULT_STREAM_IDX
 from ..utils import _align, align, cache_on_self, CachedMethod, IndentedBuffer
 from ..virtualized import V
 from .wrapper import (
     AllocateLine,
     BufferLike,
+    EnterCudaStreamContextLine,
+    ExitCudaStreamContextLine,
     FreeIfNotReusedLine,
     MemoryPlanningLine,
     NullLine,
+    ReinterpretLine,
     ReuseLine,
+    WorkspaceArg,
 )
 
 
@@ -154,6 +159,8 @@ class Allocation(AllocationTreeNode):
     pool: AllocationPool | None = None
     offset: sympy.Expr | None = None
     earliest_available: float | None = None
+    stream_idx: int = DEFAULT_STREAM_IDX
+    private: bool = False  # never shares a pool
 
     @property
     def device(self):
@@ -508,17 +515,20 @@ class AllocationPool:
 @dataclasses.dataclass
 class AllocationPools:
     """
-    Collection of many AllocationPool objects grouped by device.
+    Collection of many AllocationPool objects grouped by device and stream.
+
+    Live ranges follow the order the wrapper launches work, which doesn't order work
+    on different streams, so a shared pool only holds buffers allocated and used on
+    one stream.
     """
 
-    device_to_pools: dict[torch.device, list[AllocationPool]] = dataclasses.field(
-        default_factory=dict
+    key_to_pools: dict[tuple[torch.device, int, str | None], list[AllocationPool]] = (
+        dataclasses.field(default_factory=dict)
     )
 
     def get_pools(self, block):
-        if block.device not in self.device_to_pools:
-            self.device_to_pools[block.device] = []
-        return self.device_to_pools[block.device]
+        name = block.node.get_name() if block.private else None
+        return self.key_to_pools.setdefault((block.device, block.stream_idx, name), [])
 
     def allocate(self, block: Allocation):
         pools = self.get_pools(block)
@@ -556,12 +566,12 @@ class AllocationPools:
     def finalize(self):
         """Called at the end of allocation process"""
         for i, pool in enumerate(
-            itertools.chain.from_iterable(self.device_to_pools.values())
+            itertools.chain.from_iterable(self.key_to_pools.values())
         ):
             pool.finalize(f"pool{i}")
 
     def pprint(self):
-        for pool in itertools.chain.from_iterable(self.device_to_pools.values()):
+        for pool in itertools.chain.from_iterable(self.key_to_pools.values()):
             print()
             print(pool.name)
             print(pool.root.get_live_ranges())
@@ -574,8 +584,10 @@ class BufferGroup:
     This tracks these collections of buffers sharing underlying memory.
     """
 
-    def __init__(self, node: BufferLike):
+    def __init__(self, node: BufferLike, stream_idx: int):
         self.node = node
+        self.stream_idx = stream_idx
+        self.private = False
         self.names = [node.get_name()]
         self.is_output = False
         self.allocation: Allocation | None = None
@@ -605,6 +617,8 @@ class BufferGroup:
             self.live_range,
             size_hint=size_hint,
             symbolic_size=nbytes,
+            stream_idx=self.stream_idx,
+            private=self.private,
         )
 
     def __repr__(self):
@@ -683,12 +697,15 @@ class MemoryPlanner:
     wrapper: Any
     pools: AllocationPools = dataclasses.field(default_factory=AllocationPools)
     buffer_groups: list[BufferGroup] | None = None
+    multi_stream: bool = False
 
     def plan(self, lines: list[Any]) -> list[Any]:
         """Call all the memory planning passes in sequence"""
         lines = [*lines]
         self.drop_removed_buffers(lines)
         self.convert_to_pool_lines(lines)
+        if self.multi_stream:
+            self.mark_private_groups(lines)
         self.compute_live_ranges(lines)
         self.allocate_groups()
         self.mark_first_last_usage(lines)
@@ -711,12 +728,20 @@ class MemoryPlanner:
         single object.
         """
         name_to_group = {}
+        # Scheduler.get_buf_stream follows mutation renames, so it may not return
+        # the stream a buffer is allocated on.
+        stream_idxs = [DEFAULT_STREAM_IDX]
         for line in lines:
-            if isinstance(line, AllocateLine):
+            if isinstance(line, EnterCudaStreamContextLine):
+                stream_idxs.append(line.stream_idx)
+                self.multi_stream = True
+            elif isinstance(line, ExitCudaStreamContextLine):
+                stream_idxs.pop()
+            elif isinstance(line, AllocateLine):
                 name = line.node.get_name()
                 if name in name_to_group:
                     raise AssertionError(f"duplicate allocation for {name}")
-                name_to_group[name] = BufferGroup(line.node)
+                name_to_group[name] = BufferGroup(line.node, stream_idxs[-1])
             elif isinstance(line, ReuseLine):
                 old_name = line.node.get_name()
                 new_name = line.reused_as.get_name()
@@ -763,6 +788,51 @@ class MemoryPlanner:
             elif isinstance(line, ReuseLine):
                 if line.node.get_name() in name_to_group:
                     line.delete_old = False
+
+    def mark_private_groups(self, lines):
+        """
+        Give a buffer its own memory unless only its allocating stream uses it.
+        Aliases are over-approximated, since a missed use is a race but an extra
+        one only costs memory.
+        """
+        sched = V.graph.scheduler
+        parent: dict[str, str] = {}
+
+        def find(name):
+            while (up := parent.get(name, name)) != name:
+                name = up
+            return name
+
+        for old, new in sched.mutation_renames.items():
+            parent[find(old)] = find(new)
+        for line in lines:
+            if isinstance(line, ReinterpretLine):
+                parent[find(line.node.get_name())] = find(line.reused_as.get_name())
+        for buf in sched.name_to_buf.values():
+            for other in (*buf.get_aliases(), *buf.get_mutations()):
+                parent[find(other)] = find(buf.get_name())
+
+        streams: dict[str, OrderedSet[int]] = collections.defaultdict(OrderedSet)
+        for node in sched.nodes:
+            # These only order work; they don't touch the buffers they depend on.
+            op = getattr(node.node, "op_overload", None)
+            if isinstance(node.node, ir.OrderingBarrier) or (
+                getattr(op, "namespace", None) == "streams"
+            ):
+                continue
+            names = OrderedSet(d.name for d in node.read_writes.reads_and_writes())
+            for name in names | node.get_buffer_names():
+                streams[find(name)].add(sched.get_node_stream(node))
+
+        if self.buffer_groups is None:
+            raise AssertionError("buffer_groups not computed")
+        for group in self.buffer_groups:
+            if isinstance(group.node, WorkspaceArg):
+                continue
+            # Buffers the scheduler doesn't know are from inlined subgraphs.
+            known = all(name in sched.name_to_buf for name in group.names)
+            used = OrderedSet(s for n in group.names for s in streams[find(n)])
+            group.private = not known or used != OrderedSet([group.stream_idx])
 
     def compute_live_ranges(self, lines):
         """Populate every BufferGroup.live_ranges field based on first/last usage"""
@@ -868,6 +938,11 @@ class MemoryPlanner:
                 if pool not in seen:
                     line.is_first_pool_usage = True
                     seen.add(pool)
+
+        if self.multi_stream:
+            # Freed memory can be reused on its allocating stream while another
+            # stream still uses it, so keep pools until the wrapper returns.
+            return
 
         seen = OrderedSet[AllocationPool]()
         for line in reversed(lines):
