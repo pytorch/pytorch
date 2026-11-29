@@ -1224,8 +1224,8 @@ WrapperType: TypeAlias = Callable[
 class SlotDef:
     """One slotdefs entry: dunder name -> (impl method, call wrapper).
 
-    ``impl`` is the VariableTracker method implementing the behavior. ``raw_wrapper``
-    adapts a generic ``(self, tx, args)`` call to it (arity + operand order).  A
+    ``impl`` names the tracker method. ``wrapper`` checks keyword support before
+    ``raw_wrapper`` adapts ``(vt, tx, impl, args, kwargs)`` to its arity and operand order. A
     reflected op reuses the forward impl with ``_wrap_binaryfunc_r``; an in-place
     op is a plain binary call into its own ``nb_inplace_*`` impl -- so no
     reverse/inplace flags are needed.
