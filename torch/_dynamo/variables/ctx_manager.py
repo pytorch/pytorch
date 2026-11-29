@@ -197,7 +197,7 @@ class GenericContextWrappingVariable(UserDefinedObjectVariable):
             raise AssertionError("cm_obj must not be None")
         super().__init__(
             value=cm_obj,
-            value_type=cm_obj.__class__,
+            value_type=type(cm_obj),
             **kwargs,
         )
         self.cm_obj = cm_obj

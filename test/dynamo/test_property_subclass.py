@@ -10,6 +10,7 @@ import torch._dynamo
 import torch._dynamo.test_case
 from torch._dynamo.test_case import run_tests
 from torch._dynamo.testing import CompileCounter
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -79,7 +80,7 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         sys.flags.optimize >= 2, "Docstrings are omitted with -O2 and above"
     )
     @unittest.skipIf(
-        sys.version_info < (3, 13), "Requires Python 3.13 property semantics"
+        sys.version_info < (3, 12), "Requires Python 3.12 property semantics"
     )
     def test_property_with_slots_and_doc_slot_docstring_present(self):
         class slotted_prop(property):
@@ -298,6 +299,18 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn(x), fn(x))
         self.assertEqual(opt_fn(x + 1), fn(x + 1))
 
+    def test_property_new_nonconstant_class(self):
+        def fn(x):
+            return property.__new__(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            "property.__new__ with non-constant class argument",
+        ):
+            opt_fn(torch.ones(2))
+
     def test_multilevel_property_subclass(self):
         class Parent(property):
             def __get__(self, obj, owner=None):
@@ -495,6 +508,130 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
         self.assertIs(returned_obj, obj)
         self.assertEqual(counter.frame_count, 1)
 
+    @parametrize("skip_init", [False, True])
+    def test_copy_uninitialized_property_subclass(self, skip_init):
+        class Sub(property):
+            def __init__(self, *args, **kwargs):
+                if not skip_init:
+                    super().__init__(*args, **kwargs)
+
+        def replacement(obj):
+            """replacement doc"""
+            return obj + 2
+
+        def fn(x):
+            prop = Sub() if skip_init else property.__new__(Sub)
+            copied = prop.getter(replacement)
+            return (
+                x + 1,
+                type(copied) is Sub,
+                copied.fget is replacement,
+                copied.fset,
+                copied.fdel,
+                copied.__doc__,
+            )
+
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1.0, 2.0):
+            x = torch.full((2,), value)
+            self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("construct", [False, True])
+    def test_property_subclass_context_manager_priority(self, construct):
+        class Sub(property):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+        class Holder:
+            def __init__(self, value):
+                self.value = value
+
+            @Sub
+            def item(self):
+                return self.value + 2
+
+        def fn(x):
+            if construct:
+                prop = Sub(lambda obj: obj + 2)
+                return prop.__get__(x)
+            return Holder(x).item
+
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1.0, 2.0):
+            x = torch.full((2,), value)
+            self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    @unittest.skipIf(sys.flags.optimize >= 2, "Requires docstrings")
+    @parametrize("escape", [False, True])
+    def test_property_custom_setattr_fallback(self, escape):
+        events = []
+
+        class Sub(property):
+            def __setattr__(self, name, value):
+                if name == "__doc__":
+                    events.append((name, value))
+                    value = "changed: " + value
+                super().__setattr__(name, value)
+
+        def getter(obj):
+            """getter doc"""
+            return obj + 2
+
+        def fn(x):
+            prop = Sub(getter)
+            return x + 1, prop.__doc__, prop if escape else None
+
+        x = torch.ones(2)
+        expected_result, expected_doc, _ = fn(x)
+        expected_events = list(events)
+        self.assertEqual(expected_events, [("__doc__", "getter doc")])
+        self.assertEqual(expected_doc, "changed: getter doc")
+        events.clear()
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        for _ in range(2):
+            result, doc, prop = opt_fn(x)
+            self.assertEqual(result, expected_result)
+            self.assertEqual(doc, expected_doc)
+            self.assertEqual(events, expected_events)
+            if escape:
+                self.assertIs(type(prop), Sub)
+                self.assertEqual(prop.__doc__, expected_doc)
+                self.assertEqual(prop.__get__(x), x + 2)
+            else:
+                self.assertIsNone(prop)
+            events.clear()
+
+    def test_property_custom_setattr_fullgraph(self):
+        events = []
+
+        class Sub(property):
+            def __setattr__(self, name, value):
+                events.append(name)
+                super().__setattr__(name, value)
+
+        def getter(obj):
+            """getter doc"""
+            return obj
+
+        def fn(x):
+            prop = Sub(getter)
+            return x + 1, prop
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "property subclass with custom __setattr__"
+        ):
+            opt_fn(torch.ones(2))
+        self.assertEqual(events, [])
+
     def test_property_subclass_graph_break(self):
         class Sub(property):
             def __init__(self, getter, events):
@@ -513,20 +650,516 @@ class PropertySubclassTests(torch._dynamo.test_case.TestCase):
             return before, after, p, alias
 
         x = torch.ones(2)
-        events = []
         counter = CompileCounter()
 
         opt_fn = torch.compile(fn, backend=counter, fullgraph=False)
 
-        before, after, p, alias = opt_fn(x, events)
+        previous = None
+        for _ in range(2):
+            expected_events = []
+            expected_before, expected_after, _, _ = fn(x, expected_events)
+            events = []
+            before, after, p, alias = opt_fn(x, events)
 
-        self.assertEqual(before, x + 2)
-        self.assertEqual(after, x + 2)
-        self.assertIs(type(p), Sub)
-        self.assertIs(p, alias)
-        self.assertEqual(p.tag, 7)
-        self.assertEqual(events, ["init"])
-        self.assertGreaterEqual(counter.frame_count, 2)
+            self.assertEqual(before, expected_before)
+            self.assertEqual(after, expected_after)
+            self.assertIs(type(p), Sub)
+            self.assertIs(p, alias)
+            self.assertIsNot(p, previous)
+            self.assertEqual(p.tag, 7)
+            self.assertEqual(p.__get__(x), x + 2)
+            self.assertEqual(events, expected_events)
+            self.assertEqual(events, ["init"])
+            self.assertEqual(counter.frame_count, 2)
+            previous = p
+
+
+class PropertySubclassDispatchTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("cls", [property, PropertySub])
+    @parametrize(
+        "args,kwargs",
+        [
+            ((), {"x": None}),
+            ((), {"fgett": None}),
+            ((), {"fget": None, "fset": None, "fdel": None, "doc": None, "x": None}),
+            ((None,) * 5, {}),
+            ((None,) * 4, {"x": None}),
+            ((None,), {"fget": None}),
+            ((None,), {"x": None, "fget": None}),
+            ((None,), {"fget": None, "x": None}),
+            ((None, None), {"fset": None, "fget": None}),
+        ],
+    )
+    def test_constructor_argument_errors(self, device, cls, args, kwargs):
+        def fn(x):
+            try:
+                cls(*args, **kwargs)
+            except TypeError as exc:
+                return x + 1, type(exc), str(exc)
+            return x + 1, None, None
+
+        x = torch.ones(2, device=device)
+        expected = fn(x)
+        self.assertIs(expected[1], TypeError)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(opt_fn(x), expected)
+        self.assertEqual(opt_fn(x), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("cls", [property, PropertySub])
+    @parametrize("positional_count", [0, 1, 2, 3, 4])
+    def test_constructor_argument_binding(self, device, cls, positional_count):
+        def getter(obj):
+            return obj + 2
+
+        def setter(obj, value):
+            pass
+
+        def deleter(obj):
+            pass
+
+        values = (getter, setter, deleter, "explicit doc")
+        names = ("fget", "fset", "fdel", "doc")
+        args = values[:positional_count]
+        kwargs = dict(zip(names[positional_count:], values[positional_count:]))
+
+        def fn(x):
+            prop = cls(*args, **kwargs)
+            return prop.__get__(x), prop.fget, prop.fset, prop.fdel, prop.__doc__
+
+        x = torch.ones(2, device=device)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("cls", [property, PropertySub])
+    @parametrize("method", ["getter", "setter", "deleter"])
+    def test_existing_property_copy_fallback(self, device, cls, method):
+        def getter(obj):
+            return obj + 2
+
+        def replacement(obj):
+            return obj + 3
+
+        def fn(x, prop):
+            copied = getattr(prop, method)(replacement)
+            return x + 1, copied
+
+        x = torch.ones(2, device=device)
+        prop = cls(getter)
+        expected, expected_prop = fn(x, prop)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Copying an existing property"
+        ) as error:
+            opt_fn(x, prop)
+        message = str(error.exception)
+        self.assertIn(f"property.{method} on an existing property", message)
+        self.assertIn("gb3143.html", message)
+
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=False)
+        for _ in range(2):
+            result, copied = opt_fn(x, prop)
+            self.assertEqual(result, expected)
+            self.assertIs(type(copied), cls)
+            self.assertIs(copied.fget, expected_prop.fget)
+            self.assertIs(copied.fset, expected_prop.fset)
+            self.assertIs(copied.fdel, expected_prop.fdel)
+            self.assertEqual(copied.__doc__, expected_prop.__doc__)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("explicit_init", [False, True])
+    def test_multilevel_initialization(self, device, explicit_init):
+        class Parent(property):
+            def __new__(cls, getter, events):
+                events.append("new")
+                return super().__new__(cls)
+
+            def __init__(self, getter, events):
+                events.append("parent init")
+                if explicit_init:
+                    property.__init__(self, getter)
+                else:
+                    super().__init__(getter)
+
+        class Child(Parent):
+            def __init__(self, getter, events):
+                events.append("child init")
+                super().__init__(getter, events)
+
+        def fn(x, events):
+            prop = Child(lambda obj: obj + 2, events)
+            return prop.__get__(x), prop
+
+        x = torch.ones(2, device=device)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            expected_events = []
+            expected, _ = fn(x, expected_events)
+            events = []
+            result, prop = opt_fn(x, events)
+            self.assertEqual(result, expected)
+            self.assertEqual(events, expected_events)
+            self.assertEqual(events, ["new", "child init", "parent init"])
+            self.assertIs(type(prop), Child)
+            self.assertEqual(prop.__get__(x), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("explicit_getter", [False, True])
+    def test_overridden_getter(self, device, explicit_getter):
+        class Sub(property):
+            def getter(self, fn):
+                return super().getter(lambda obj: fn(obj) + 3)
+
+        def replacement(obj):
+            return obj + 2
+
+        def fn(x):
+            prop = Sub(lambda obj: obj)
+            if explicit_getter:
+                prop = property.getter(prop, replacement)
+            else:
+                prop = prop.getter(replacement)
+            return prop.__get__(x), prop
+
+        x = torch.ones(2, device=device)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            expected, _ = fn(x)
+            result, prop = opt_fn(x)
+            self.assertEqual(result, expected)
+            self.assertIs(type(prop), Sub)
+            self.assertEqual(prop.__get__(x), expected)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_member_override_invalidation(self, device):
+        class Sub(property):
+            pass
+
+        def getter(obj):
+            return obj + 2
+
+        def replacement(obj):
+            return obj + 3
+
+        class Override:
+            def __get__(self, obj, owner=None):
+                return replacement
+
+        def fn(x, prop):
+            return prop.fget(x)
+
+        x = torch.ones(2, device=device)
+        prop = Sub(getter)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(counter.frame_count, 1)
+        Sub.fget = Override()
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(counter.frame_count, 2)
+        del Sub.fget
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(counter.frame_count, 2)
+
+
+class PropertyContextManagerTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("construct", [False, True])
+    @parametrize("descriptor", [False, True])
+    def test_property_context_manager(self, device, construct, descriptor):
+        class Sub(property):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fn(x, prop):
+            if construct:
+                prop = Sub(getter)
+            with prop as entered:
+                return entered.__get__(x) if descriptor else x + 2
+
+        def getter(obj):
+            return obj + 2
+
+        prop = Sub(getter)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1.0, 2.0):
+            x = torch.full((2,), value, device=device)
+            self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize(
+        "construct,copy_property", [(False, False), (True, False), (True, True)]
+    )
+    def test_property_context_manager_side_effects(
+        self, device, construct, copy_property
+    ):
+        class Sub(property):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.active = False
+
+            def __enter__(self):
+                self.events.append("enter")
+                self.active = True
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.events.append(("exit", exc_type))
+                self.active = False
+                return False
+
+        def getter(obj):
+            return obj + 2
+
+        def replacement(obj):
+            return obj + 3
+
+        def fn(x, prop, events):
+            if construct:
+                prop = Sub(getter)
+            if copy_property:
+                prop = prop.getter(replacement)
+            prop.events = events
+            with prop as entered:
+                events.append(("body", entered.active))
+                result = entered.__get__(x)
+            return result, prop, entered
+
+        prop = Sub(getter)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1.0, 2.0):
+            x = torch.full((2,), value, device=device)
+            expected_events = []
+            expected, expected_prop, _ = fn(x, Sub(getter), expected_events)
+            events = []
+            result, returned, alias = opt_fn(x, prop, events)
+            self.assertEqual(result, expected)
+            self.assertEqual(events, expected_events)
+            self.assertEqual(events, ["enter", ("body", True), ("exit", None)])
+            self.assertIs(type(returned), Sub)
+            self.assertIs(returned, alias)
+            self.assertIs(returned.events, events)
+            self.assertEqual(returned.active, expected_prop.active)
+            self.assertEqual(returned.__get__(x), expected_prop.__get__(x))
+            if not construct and not copy_property:
+                self.assertIs(returned, prop)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("suppress", [False, True])
+    def test_property_context_manager_exception(self, device, suppress):
+        class Sub(property):
+            def __enter__(self):
+                self.events.append("enter")
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self.events.append(("exit", exc_type is ValueError, str(exc_value)))
+                return suppress
+
+        def fn(x, events):
+            prop = Sub(lambda obj: obj + 2)
+            prop.events = events
+            try:
+                with prop as entered:
+                    x = entered.__get__(x)
+                    raise ValueError("body error")
+            except ValueError:
+                events.append("caught")
+                x = x + 3
+            return x
+
+        x = torch.ones(2, device=device)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            expected_events = []
+            expected = fn(x, expected_events)
+            events = []
+            self.assertEqual(opt_fn(x, events), expected)
+            self.assertEqual(events, expected_events)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("construct", [False, True])
+    @parametrize("where", ["before", "body", "enter", "exit"])
+    def test_property_context_manager_graph_break(self, device, construct, where):
+        class Sub(property):
+            def __enter__(self):
+                self.events.append("enter")
+                if where == "enter":
+                    torch._dynamo.graph_break()
+                return self
+
+            def __exit__(self, *args):
+                self.events.append("exit")
+                if where == "exit":
+                    torch._dynamo.graph_break()
+                return False
+
+        def getter(obj):
+            return obj + 2
+
+        def fn(x, prop, events):
+            if construct:
+                prop = Sub(getter)
+            prop.events = events
+            x = x + 1
+            if where == "before":
+                torch._dynamo.graph_break()
+            with prop as entered:
+                x = entered.__get__(x)
+                if where == "body":
+                    torch._dynamo.graph_break()
+                events.append("body")
+                x = x + 3
+            return x, prop
+
+        x = torch.ones(2, device=device)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=False)
+        for _ in range(2):
+            expected_events = []
+            expected, _ = fn(x, Sub(getter), expected_events)
+            events = []
+            prop = Sub(getter)
+            result, returned = opt_fn(x, prop, events)
+            self.assertEqual(result, expected)
+            self.assertEqual(events, expected_events)
+            self.assertEqual(events, ["enter", "body", "exit"])
+            self.assertIs(type(returned), Sub)
+            self.assertIs(returned.events, events)
+            self.assertEqual(returned.__get__(x), getter(x))
+            if not construct:
+                self.assertIs(returned, prop)
+        if where == "before":
+            self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("construct", [False, True])
+    def test_property_context_manager_unsupported_methods(self, device, construct):
+        events = []
+
+        class Sub(property):
+            @staticmethod
+            def __enter__():
+                events.append("enter")
+                return 2
+
+            @staticmethod
+            def __exit__(*args):
+                events.append("exit")
+                return False
+
+        def fn(x, prop):
+            if construct:
+                prop = Sub()
+            with prop as value:
+                return x + value
+
+        x = torch.ones(2, device=device)
+        prop = Sub()
+        expected = fn(x, prop)
+        expected_events = list(events)
+        events.clear()
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Unsupported context manager"
+        ):
+            opt_fn(x, prop)
+        self.assertEqual(events, [])
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        for _ in range(2):
+            self.assertEqual(opt_fn(x, prop), expected)
+            self.assertEqual(events, expected_events)
+            events.clear()
+
+    @parametrize("construct", [False, True])
+    def test_property_context_manager_class_spoof(self, device, construct):
+        class Sub(property):
+            @property
+            def __class__(self):
+                return property
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def getter(obj):
+            return obj + 2
+
+        def fn(x, prop):
+            if construct:
+                prop = Sub(getter)
+            with prop as entered:
+                return entered.__get__(x), type(entered) is Sub
+
+        x = torch.ones(2, device=device)
+        prop = Sub(getter)
+        counter = CompileCounter()
+        opt_fn = torch.compile(fn, backend=counter, fullgraph=True)
+        self.assertEqual(opt_fn(x, prop), fn(x, prop))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_property_context_manager_sourceless(self, device):
+        class Sub(property):
+            def __enter__(self):
+                self.entered += 1
+                return self
+
+            def __exit__(self, *args):
+                self.exited += 1
+                return False
+
+        def make_method(prop):
+            def method(self, x):
+                with prop as entered:
+                    return entered.__get__(x)
+
+            return method
+
+        prop = Sub(lambda obj: obj + 2)
+        prop.entered = prop.exited = 0
+
+        class Holder:
+            method = make_method(prop)
+
+        def fn(x):
+            return Holder().method(x)
+
+        x = torch.ones(2, device=device)
+        expected = fn(x)
+        self.assertEqual((prop.entered, prop.exited), (1, 1))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Unsupported context manager"
+        ):
+            opt_fn(x)
+        self.assertEqual((prop.entered, prop.exited), (1, 1))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        for count in (2, 3):
+            self.assertEqual(opt_fn(x), expected)
+            self.assertEqual((prop.entered, prop.exited), (count, count))
+
+
+instantiate_device_type_tests(PropertySubclassDispatchTests, globals())
+instantiate_device_type_tests(PropertyContextManagerTests, globals())
 
 
 if __name__ == "__main__":

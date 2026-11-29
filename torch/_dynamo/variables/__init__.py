@@ -237,7 +237,10 @@ from .user_defined import (
     UserDefinedTupleVariable,
     UserDefinedVariable,
 )
-from .user_defined_property import UserDefinedPropertyVariable
+from .user_defined_property import (
+    UserDefinedPropertyContextManagerVariable,
+    UserDefinedPropertyVariable,
+)
 
 
 __all__ = [

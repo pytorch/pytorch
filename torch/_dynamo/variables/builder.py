@@ -384,7 +384,10 @@ from .user_defined import (
     UserDefinedSetVariable,
     UserDefinedTupleVariable,
 )
-from .user_defined_property import UserDefinedPropertyVariable
+from .user_defined_property import (
+    UserDefinedPropertyContextManagerVariable,
+    UserDefinedPropertyVariable,
+)
 
 
 try:
@@ -2846,14 +2849,19 @@ class VariableBuilder:
             self.install_guards(GuardBuilder.CONSTANT_SUBCLASS_MATCH)
             vt_cls = UserDefinedConstantVariable.cls_for(type(value))
             result = vt_cls(value, source=self.source)
+        elif issubclass(type(value), property):
+            vt_cls = (
+                UserDefinedPropertyContextManagerVariable
+                if is_generic_ctx_manager_cls(type(value))
+                else UserDefinedPropertyVariable
+            )
+            result = vt_cls(value, source=self.source)
         elif is_generic_ctx_manager_cls(type(value)):
             # A generic context manager built inside the compiled region (via
             # SideEffects.get_variable_cls) must wrap the same way when it is
             # reconstructed from a source across a graph break, so a `with` on
             # the reconstructed object can still be entered.
             result = GenericContextWrappingVariable(value, source=self.source)
-        elif issubclass(type(value), property):
-            result = UserDefinedPropertyVariable(value, source=self.source)
         elif SimpleNamespaceVariable.is_matching_cls(type(value)):
             result = SimpleNamespaceVariable(value, source=self.source)
         else:
@@ -6037,6 +6045,8 @@ class SourcelessBuilder:
         elif type(value) is property:
             return PropertyVariable(value)
         elif issubclass(type(value), property):
+            # Keep sourceless properties out of the context-manager path, which
+            # needs mutation tracking to replay __enter__/__exit__ side effects.
             return UserDefinedPropertyVariable(value)
         elif isinstance(value, torch._dynamo.variables.lazy.LazySymNodeFormatString):
             try:

@@ -851,6 +851,12 @@ class SideEffects:
             user_cls, TorchFunctionMode
         ) and TorchFunctionModeVariable.is_supported_torch_function_mode(user_cls):
             variable_cls = TorchFunctionModeVariable
+        elif issubclass(user_cls, property):
+            variable_cls = (
+                variables.UserDefinedPropertyContextManagerVariable
+                if is_generic_ctx_manager_cls(user_cls)
+                else variables.UserDefinedPropertyVariable
+            )
         elif is_generic_ctx_manager_cls(user_cls):
             variable_cls = GenericContextWrappingVariable
         elif issubclass(user_cls, torch.nn.Module):
@@ -875,8 +881,6 @@ class SideEffects:
             variable_cls = variables.UserDefinedListVariable
         elif issubclass(user_cls, collections.deque):
             variable_cls = variables.UserDefinedDequeVariable
-        elif issubclass(user_cls, property):
-            variable_cls = variables.UserDefinedPropertyVariable
         elif issubclass(user_cls, MutableMapping):
             variable_cls = variables.MutableMappingVariable
         elif is_frozen_dataclass(user_cls):

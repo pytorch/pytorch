@@ -1517,6 +1517,13 @@ class PropertyVariable(VariableTracker):
         if not args:
             raise_type_error(tx, "property.__new__(): not enough arguments")
         cls = args[0]
+        if not cls.is_python_constant():
+            unimplemented(
+                gb_type="property.__new__ with non-constant class argument",
+                context=f"property.__new__({cls})",
+                explanation="property.__new__ requires a constant class argument to determine the property subclass to construct",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         target = cls.as_python_constant()
         if not isinstance(target, type):
             raise_type_error(
@@ -1550,6 +1557,18 @@ class PropertyVariable(VariableTracker):
     ) -> VariableTracker:
         from .object_protocol import generic_getattr, object_generic_setattr_str
 
+        if self.python_type() is not property and mro_lookup(
+            self.python_type(), "__setattr__"
+        ) is not mro_lookup(property, "__setattr__"):
+            unimplemented(
+                gb_type="property subclass with custom __setattr__",
+                context=f"property.__init__ on {self.python_type()}",
+                explanation=(
+                    "Dynamo cannot initialize a property subclass with a custom "
+                    "__setattr__ while preserving its side effects during reconstruction."
+                ),
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         if self.descriptor is not None or self.initialized:
             unimplemented(
                 gb_type="Reinitializing an existing property",
@@ -1558,23 +1577,17 @@ class PropertyVariable(VariableTracker):
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
         names = ("fget", "fset", "fdel", "doc")
-        if len(args) + len(kwargs) > 4:
-            raise_type_error(
-                tx,
-                f"property() takes at most 4 arguments ({len(args) + len(kwargs)} given)",
-            )
+        if len(args) + len(kwargs) > 4 or any(
+            name not in names[len(args) :] for name in kwargs
+        ):
+            # Let CPython format invalid signatures, including version-specific
+            # wording and suggestions, without evaluating user accessors.
+            try:
+                property(*([None] * len(args)), **dict.fromkeys(kwargs))
+            except TypeError as exc:
+                raise_type_error(tx, str(exc))
         fields = dict(zip(names, args))
-        for name, value in kwargs.items():
-            if name not in names:
-                raise_type_error(
-                    tx, f"'{name}' is an invalid keyword argument for property()"
-                )
-            if name in fields:
-                raise_type_error(
-                    tx,
-                    f"argument for property() given by name ('{name}') and position ({names.index(name) + 1})",
-                )
-            fields[name] = value
+        fields.update(kwargs)
         for name in names:
             fields.setdefault(name, ConstantVariable.create(None))
         fget = fields["fget"]
@@ -1629,7 +1642,7 @@ class PropertyVariable(VariableTracker):
     ) -> VariableTracker:
         if self.descriptor is not None:
             unimplemented(
-                gb_type="property.getter/setter/deleter with unsupported argument",
+                gb_type="Copying an existing property",
                 context=f"property.{name} on an existing property",
                 explanation="Dynamo cannot determine whether an existing property's docstring was copied from its getter.",
                 hints=[*graph_break_hints.SUPPORTABLE],
@@ -1645,7 +1658,7 @@ class PropertyVariable(VariableTracker):
         elif self.python_type() is property:
             doc = self._doc_getter(tx)
         elif sys.version_info < (3, 12):
-            doc = self.fields["doc"]
+            doc = self.fields.get("doc", ConstantVariable.create(None))
         else:
             doc = ConstantVariable.create(None)
 
