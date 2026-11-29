@@ -37662,11 +37662,15 @@ class TestVmAskedConstants(TestCase):
 # torch.vm.cudnn_fused on a small stack (conv + batch norm + activation
 # three times, the second with a residual add, and a 1x1 head with a bias)
 # or on a pyramid of max pools: `CASE DEVICE DTYPE`. 40 calls, the case's
-# change of the module, three more calls. Per comparison with eager: the
-# same bits, within three kernels' tolerance, the same layout. Also: kernel
-# launches per call before and after the change and in all, kernels and
-# pools in the region's graph, the rows the passes left in explain, the
-# region's runs. The cases `search` and `knob_wins` also time values of the
+# change of the module, three more calls. Per comparison with eager, over
+# every tensor of the result: the same bits, within three kernels'
+# tolerance, the same strides. Also: kernel launches per call before and
+# after the change and in all, launches of the batch norms' scale-and-shift
+# kernel per call, kernels, pools, clones and pads in the region's graph,
+# the rows the passes left in explain, the region's runs. The cases `seen`
+# and `seen_channels_last` also return the second kernel's result and
+# maxima of it (in `seen` of a view of it, which only contiguous memory has).
+# In `odd_filters` the first two convolutions have 12 filters. The cases `search` and `knob_wins` also time values of the
 # engines' knob (in `knob_wins` such a candidate reports a thousandth of its
 # time), run the region on a second stream and call the operator on shapes
 # no pass saw: how many candidates were timed until the region was lowered
@@ -37685,14 +37689,14 @@ CASE, DEVICE, DTYPE = sys.argv[1], sys.argv[2], getattr(torch, sys.argv[3])
 
 
 class Stack(nn.Module):
-    def __init__(self, groups=1, dilation=1, mode="zeros", relu=False):
+    def __init__(self, groups=1, dilation=1, mode="zeros", relu=False, width=16):
         super().__init__()
         self.relu = relu
-        self.c1 = nn.Conv2d(3, 16, 3, padding=1, bias=False, padding_mode=mode)
-        self.b1 = nn.BatchNorm2d(16)
-        self.c2 = nn.Conv2d(16, 16, 3, padding=dilation, bias=False, groups=groups, dilation=dilation)
-        self.b2 = nn.BatchNorm2d(16)
-        self.c3 = nn.Conv2d(16, 32, 3, stride=2, padding=1, bias=False)
+        self.c1 = nn.Conv2d(3, width, 3, padding=1, bias=False, padding_mode=mode)
+        self.b1 = nn.BatchNorm2d(width)
+        self.c2 = nn.Conv2d(width, width, 3, padding=dilation, bias=False, groups=groups, dilation=dilation)
+        self.b2 = nn.BatchNorm2d(width)
+        self.c3 = nn.Conv2d(width, 32, 3, stride=2, padding=1, bias=False)
         self.b3 = nn.BatchNorm2d(32)
         self.head = nn.Conv2d(32, 5, 1)
 
@@ -37702,8 +37706,12 @@ class Stack(nn.Module):
     def forward(self, x):
         y = self.act(self.b1(self.c1(x)))
         y = self.act(self.b2(self.c2(y))) + y
-        y = self.act(self.b3(self.c3(y)))
-        return self.head(y)
+        t = self.act(self.b3(self.c3(y)))
+        if CASE == "seen":
+            return y.view(y.shape[0], -1).amax(1), y, self.head(t)
+        if CASE == "seen_channels_last":
+            return y.amax(1), y, self.head(t)
+        return self.head(t)
 
 
 class Pools(nn.Module):
@@ -37735,6 +37743,8 @@ def through_data(net, x):
     net.c1.weight.data = torch.randn_like(net.c1.weight) * 0.2
     net.b1.running_var.data = torch.rand_like(net.b1.running_var) + 0.5
     net.c2.weight.data.mul_(0.5)
+    net.b2.weight.data = torch.rand_like(net.b2.weight) + 0.5
+    net.b3.bias.data.add_(0.5)
 
 
 def load_state_dict(net, x):
@@ -37761,11 +37771,11 @@ def nothing(net, x):
 
 
 CHANGES = (in_place, through_data, load_state_dict, eps_edited, train_then_eval, module_replaced)
-net = settled(Pools() if CASE == "pools" else Stack(groups=4 if CASE == "groups" else 1, dilation=2 if CASE == "dilation" else 1, mode="reflect" if CASE == "reflect" else "zeros", relu=CASE == "relu"), 0)
+net = settled(Pools() if CASE == "pools" else Stack(groups=4 if CASE == "groups" else 1, dilation=2 if CASE == "dilation" else 1, mode="reflect" if CASE == "reflect" else "zeros", relu=CASE == "relu", width=12 if CASE == "odd_filters" else 16), 0)
 x = torch.randn(2, 3, 16, 24, device=DEVICE).to(DTYPE)
 if CASE == "strided_input":
     x = torch.randn(2, 3, 32, 48, device=DEVICE).to(DTYPE)[:, :, ::2, ::2]
-if CASE == "channels_last_input":
+if CASE in ("channels_last_input", "seen_channels_last"):
     x, net = x.contiguous(memory_format=torch.channels_last), net.to(memory_format=torch.channels_last)
 # (Two of cuDNN's engines are timed instead of ten: the cells are about values.)
 fused._cudnn.ENGINES = 0 if CASE == "no_engine" else 2
@@ -37796,6 +37806,16 @@ def counted(self, x, w, b, y, s=None, z=None):
 
 
 fused._cudnn.Kernel.run = counted
+affine_launches = [0]
+launch = fused._cudnn.launch
+
+
+def counted_launch(*args, **kwargs):
+    affine_launches[0] += 1
+    launch(*args, **kwargs)
+
+
+fused._cudnn.launch = counted_launch
 if CASE == "tf32_off":
     torch.backends.cudnn.allow_tf32 = False
 # What one kernel may differ by (as the pass holds it), three in a row.
@@ -37810,8 +37830,10 @@ fn = vm(lambda x: net(x), passes=passes)
 
 def compare():
     have, want = fn(x), net(x)
-    top = want.abs().max().item()
-    return [torch.equal(have, want), (have.float() - want.float()).abs().max().item() <= RTOL * top, have.is_contiguous() == want.is_contiguous()]
+    if isinstance(want, torch.Tensor):
+        have, want = (have,), (want,)
+    close = [(h.float() - w.float()).abs().max().item() <= RTOL * w.abs().max().item() for h, w in zip(have, want)]
+    return [all(torch.equal(h, w) for h, w in zip(have, want)), all(close), [h.stride() for h in have] == [w.stride() for w in want]]
 
 
 with torch.no_grad():
@@ -37819,9 +37841,9 @@ with torch.no_grad():
         fn(x)
     first = compare()
     lowered = timed[0]
-    before = launches[0]
+    before, affine_before = launches[0], affine_launches[0]
     fn(x)
-    per_call = launches[0] - before
+    per_call, affine_per_call = launches[0] - before, affine_launches[0] - affine_before
     change = {f.__name__: f for f in CHANGES}.get(CASE, in_place if CASE == "cuda_graphs" else nothing)
     change(net, x)
     after = [compare() for _ in range(3)]
@@ -37834,14 +37856,14 @@ with torch.no_grad():
             second = compare()
         w2, b2 = torch.randn(8, 4, 3, 3, device=DEVICE).to(DTYPE) * 0.2, torch.randn(8, device=DEVICE).to(DTYPE)
         x2 = torch.randn(1, 4, 8, 8, device=DEVICE).to(DTYPE)
-        have, want = fused.conv_affine_leaky(x2, w2, b2, [], 0.0, None, [1, 1], [1, 1], 1.0, False), F.conv2d(x2, w2, b2, padding=1)
+        have, want = fused.conv_affine_leaky(x2, w2, None, 0, b2, None, [1, 1], [1, 1], 1.0, 8), F.conv2d(x2, w2, b2, padding=1)
         direct = (have.float() - want.float()).abs().max().item() <= RTOL * want.abs().max().item()
 search = {"timed": [lowered, timed[0]], "second": second, "direct": direct, "choices": [[c.at, c.engine, c.knob] for c in fused._cudnn._choices.values()], "built": len(fused._cudnn._kernels), "workspace": max([k.size for k in fused._cudnn._kernels.values()], default=0)}
 text = vm.explain(fn, view="fx")
 notes = sorted({line.strip() for line in text.splitlines() if "note:" in line and ("fuse_convolutions" in line or "cascade_pools" in line)})
 rows = [[r["runs"], r["ops"]] for r in vm.regions(fn) if r["state"] == "region"]
 own = inductor.own_graphs if CASE == "cuda_graphs" else None
-print(json.dumps({"search": search, "own": own, "first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches[0], "kernels": text.count("conv_affine_leaky.default("), "pools": text.count("max_pool2d_with_indices.default("), "notes": notes, "rows": rows}))
+print(json.dumps({"search": search, "own": own, "first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches[0], "affine_per_call": affine_per_call, "kernels": text.count("conv_affine_leaky.default("), "affines": text.count("bn_affine.default("), "clones": text.count("clone.default("), "pads": text.count("constant_pad_nd.default("), "pools": text.count("max_pool2d_with_indices.default("), "notes": notes, "rows": rows}))
 """
 FUSED_KERNELS_ON_CPU = "note: fuse_convolutions (forward): the graph is left as it is: no convolution of it is on CUDA, and the kernel is cuDNN's"
 
@@ -37867,13 +37889,16 @@ class TestVmFusedKernels(TestCase):
         return said
 
     def fused_agrees(self, said, kernels, launches=None):
-        """Within tolerance and in eager's layout on every call, with this
-        many kernels in the graph, launched on each call."""
+        """Within tolerance and with eager's strides on every call, with
+        this many kernels in the graph, launched on each call, and ONE
+        launch per call for the scales and shifts of all the batch norms
+        (none where the kernels replay)."""
         for _, close, layout in [said["first"], *said["after"]]:
             self.assertTrue(close and layout, msg=str(said))
         launches = kernels if launches is None else launches
         found = (said["kernels"], said["per_call"], said["per_call_after"])
         self.assertEqual(found, (kernels, launches, launches), msg=str(said))
+        self.assertEqual(said["affine_per_call"], 1 if launches else 0, msg=str(said))
 
     def fused_as_traced(self, said):
         """No kernel: eager's bits on every call."""
@@ -37904,13 +37929,52 @@ class TestVmFusedKernels(TestCase):
                 said = self.fused_cell(case, device, dtype)
                 self.fused_agrees(said, 4)
                 self.assertEqual(said["notes"], [], msg=str(said))
+                # One operator for the three batch norms' scales and shifts.
+                self.assertEqual(said["affines"], 1, msg=str(said))
 
     def test_a_write_to_a_weight_is_followed_by_the_kernel(self, device):
-        # In place, through .data (one moved), load_state_dict: no new
-        # trace is needed, and the kernels read what is there on each call.
+        # In place (a convolution's weight, a batch norm's weight and
+        # running mean, a bias), through .data (a convolution's weight, a
+        # batch norm's weight and running variance moved, a batch norm's
+        # bias written), load_state_dict: no new trace is needed, and the
+        # kernels read what is there on each call; the scales and shifts
+        # are the one launch's of that call.
         for case in ("in_place", "through_data", "load_state_dict"):
             with self.subTest(case=case):
                 self.fused_agrees(self.fused_cell(case, device), 4)
+
+    def test_what_the_program_sees_has_the_traced_layout(self, device):
+        # The second kernel's result is a result of the region, is read by
+        # a view (which only contiguous memory has) and by the third
+        # kernel: each tensor of the result has eager's strides, and the
+        # view does not raise. With contiguous weights the kernel's
+        # channels-last result is copied once for the two that see it
+        # (one clone more than without them: the head's cut-off result has
+        # one in both). With channels-last weights eager's own results are
+        # channels-last: nothing between the kernels is copied, and the
+        # one clone is the head's.
+        plain = self.fused_cell("nothing", device)
+        seen = self.fused_cell("seen", device)
+        self.fused_agrees(seen, 4)
+        self.assertEqual(seen["clones"], plain["clones"] + 1, msg=str(seen))
+        for case in ("seen_channels_last", "channels_last_input"):
+            with self.subTest(case=case):
+                said = self.fused_cell(case, device)
+                self.fused_agrees(said, 4)
+                self.assertEqual(said["clones"], 1, msg=str(said))
+
+    def test_channels_are_padded_by_nodes_of_the_graph(self, device):
+        # cuDNN's fast engines want input channels in multiples of 4 and
+        # filters in multiples of 8. With 12 filters in the first two
+        # layers: the 3-channel input and the first weight, the second
+        # weight and the shortcut it adds, the head's weight and bias are
+        # padded with zeros, each by a node, and the kernels' 16 scales and
+        # shifts end in zeros; the results are eager's 12 channels.
+        said = self.fused_cell("odd_filters", device)
+        self.fused_agrees(said, 4)
+        self.assertEqual((said["pads"], said["notes"]), (6, []), msg=str(said))
+        # With 16 filters: the input, the first weight, the head's two.
+        self.assertEqual(self.fused_cell("nothing", device)["pads"], 4)
 
     def test_what_the_trace_baked_in_is_traced_again(self, device):
         # eps, training mode and which module it is are the trace's: after
@@ -39060,15 +39124,19 @@ class TestVmReplay(TestCase):
         calls = []
         run = self.replay(self.model(calls), [1], device)
         w = results_input(100, device, (8, 8))
+        big = results_input(101, device, (2048, 2048))
         other = torch.cuda.Stream(device=device)
         for call in range(12):
-            x = results_input(call, device)
-            if call % 2:
-                with torch.cuda.stream(other):
-                    got = run([x, w])[0].clone()
-                other.synchronize()
-            else:
+            # The input is made on the stream of the call, behind a long
+            # product there: the first call, the recording one and a replay
+            # read it after it is made. (Nothing orders two streams for a
+            # program: an input made on another stream is the caller's to
+            # wait for, for the function itself too.)
+            with torch.cuda.stream(other if call % 2 else torch.cuda.current_stream()):
+                big @ big
+                x = results_input(call, device)
                 got = run([x, w])[0].clone()
+            torch.cuda.synchronize(device)
             self.assertEqual(got, (x @ w).sin(), msg=f"call {call}")
         self.assertEqual(len(calls), 4)
 
@@ -39164,6 +39232,8 @@ class TestVmReplay(TestCase):
                 y = (y @ w).sin()
             return y.sum(1).cpu()
 
+        from torch.vm import _replay
+
         run = self.replay(model, [1], device)
         w = results_input(100, device, (1024, 1024)) / 64
         mine = torch.cuda.Stream()
@@ -39179,7 +39249,7 @@ class TestVmReplay(TestCase):
                     first = list(events)
                 self.assertEqual(got.sum(1).cpu(), eager(x, w), msg=f"call {call}")
         own = mine.cuda_stream
-        capture = torch.cuda.graph.default_capture_stream.cuda_stream
+        capture = _replay._capture_stream(torch.device(device).index or 0).cuda_stream
         self.assertNotIn(own, (0, capture))
         # The device is waited for, the capture stream waits for the
         # thread's, the function runs there, and the thread's stream waits
@@ -39257,7 +39327,7 @@ class TestVmReplay(TestCase):
         xs = [results_input(k, device, (256, 512)) for k in range(3)]
         with torch.no_grad():
             wants = [fn(x) for x in xs]
-            with torch.cuda.stream(_replay._capture_stream()):
+            with torch.cuda.stream(_replay._capture_stream(xs[0].device.index)):
                 fn(xs[0])
         passes = self.passes()
         compiled = vm(fn, passes=passes)
@@ -39507,8 +39577,8 @@ class TestVmReplay(TestCase):
 
     def test_what_a_capture_leaves_allocated_stays(self, device):
         self.needs_cuda(device)
-        # An allocation in the pool that is not the recording's (a library's
-        # workspace made inside the capture) is its owner's.
+        # An allocation in the pool that is not the recording's is its
+        # owner's: no recording is made beside it.
         calls, left = [], []
 
         def model(inputs):
@@ -39524,7 +39594,9 @@ class TestVmReplay(TestCase):
         for call in range(6):
             x = results_input(call, device)
             self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
-        self.assertEqual(len(calls), 2)
+        # The first call, the capture, and every call since.
+        self.assertEqual(len(calls), 7)
+        self.assertTrue(run._local.plain)
         self.assertFalse(replay_owned(left[0]))
         left[0].fill_(7.0)
         for call in range(6, 10):
@@ -39566,6 +39638,199 @@ class TestVmReplay(TestCase):
             got = run([x, w])[0]
             self.assertTrue(got.is_conj(), msg=f"call {call}")
             self.assertEqual(got, torch.conj(x * w), msg=f"call {call}")
+
+    def captures(self, device, left, raises):
+        """Two functions of 2 MiB inputs and results, the first recorded,
+        each called four times. The capture of the second allocates 2 MiB
+        that ``left`` keeps, where the first one's recording had its
+        memory (if ``left`` is a list), and then raises (if ``raises``).
+        Returns the two, their calls and the weight."""
+        calls = {"a": 0, "b": 0}
+        n = 1 << 19
+
+        def model_a(inputs):
+            calls["a"] += 1
+            x, w = inputs
+            inputs.clear()
+            return [torch.mul(x, w)]
+
+        def model_b(inputs):
+            calls["b"] += 1
+            x, w = inputs
+            inputs.clear()
+            if calls["b"] == 2:
+                if left is not None:
+                    left.append(torch.empty(n, device=device))
+                if raises:
+                    # A read of a value: no capture holds it.
+                    float(x.sum().item())
+            return [torch.add(x, w)]
+
+        w = results_input(100, device, (n,))
+        run_a = self.replay(model_a, [1], device)
+        run_b = self.replay(model_b, [1], device)
+        for call in range(4):
+            x = results_input(call, device, (n,))
+            self.assertEqual(run_a([x, w])[0], x * w, msg=f"call {call} of a")
+        for call in range(4):
+            x = results_input(10 + call, device, (n,))
+            self.assertEqual(run_b([x, w])[0], x + w, msg=f"call {call} of b")
+        # Each its first call and its capture; the second every call since.
+        self.assertEqual(calls, {"a": 2, "b": 5})
+        self.assertTrue(run_b._local.plain)
+        return run_a, run_b, calls, w
+
+    @parametrize("raises", [False, True])
+    def test_what_a_capture_left_no_earlier_recording_writes(self, device, raises):
+        self.needs_cuda(device)
+        # The allocator gave what the second capture left the place of the
+        # first recording's memory: that recording is not replayed again.
+        from torch.vm import _replay
+
+        left = []
+        run_a, run_b, calls, w = self.captures(device, left, raises)
+        self.assertFalse(replay_owned(left[0]))
+        (before,) = {rec.pool for rec in run_a._local.recordings.values()}
+        self.assertTrue(before.retired)
+        seven = torch.full((1 << 19,), 7.0, device=device)
+        left[0].fill_(7.0)
+        for call in range(20):
+            x = results_input(20 + call, device, (1 << 19,))
+            self.assertEqual(run_a([x, w])[0], x * w, msg=f"call {call} of a")
+            self.assertEqual(run_b([x, w])[0], x + w, msg=f"call {call} of b")
+            self.assertEqual(left[0], seven, msg=f"call {call}")
+        # The first is recorded once more, into another pool, and replayed.
+        self.assertEqual(calls, {"a": 3, "b": 25})
+        (after,) = {rec.pool for rec in run_a._local.recordings.values()}
+        self.assertFalse(after.retired)
+        self.assertNotEqual(after.handle, before.handle)
+        index = torch.device(device).index or 0
+        stream = torch._C._cuda_getCurrentStream(index)[0]
+        self.assertIs(_replay._pool(index, stream), after)
+
+    def test_a_capture_that_raises_and_leaves_nothing_keeps_the_pool(self, device):
+        self.needs_cuda(device)
+        run_a, run_b, calls, w = self.captures(device, None, True)
+        (before,) = {rec.pool for rec in run_a._local.recordings.values()}
+        self.assertFalse(before.retired)
+        for call in range(20):
+            x = results_input(20 + call, device, (1 << 19,))
+            self.assertEqual(run_a([x, w])[0], x * w, msg=f"call {call} of a")
+            self.assertEqual(run_b([x, w])[0], x + w, msg=f"call {call} of b")
+        # The first one's recording is the one it had.
+        self.assertEqual(calls, {"a": 2, "b": 25})
+        (after,) = {rec.pool for rec in run_a._local.recordings.values()}
+        self.assertIs(after, before)
+
+    @checks_isolated
+    def test_a_cached_cublas_workspace_is_no_allocation_left(self, device):
+        self.needs_cuda(device)
+        # With its workspaces cached cuBLAS keeps one per handle and stream.
+        # One that is made inside a capture (the cache was emptied since the
+        # first call, as Inductor's tree does around its own captures) is
+        # let go with the capture: the function is recorded, the earlier
+        # recording stays, and nothing of either is allocated between calls.
+        os.environ["TORCH_CUBLAS_WORKSPACE_CACHE"] = "1"
+        calls = {"a": [], "b": []}
+        run_a = self.replay(self.model(calls["a"]), [1], device)
+        run_b = self.replay(self.model(calls["b"]), [1], device)
+        w = results_input(100, device, (8, 8))
+        torch.cuda.synchronize(device)
+        base = torch.cuda.memory_allocated(device)
+        x = results_input(0, device)
+        want = (x @ w).sin()
+        del want
+        # The cache is on: eager's product kept a workspace.
+        cached = torch.cuda.memory_allocated(device) - base - x.nbytes
+        self.assertGreater(cached, 1 << 20)
+        for call in range(4):
+            x = results_input(call, device)
+            self.assertEqual(run_a([x, w])[0], (x @ w).sin(), msg=f"call {call} of a")
+        x = results_input(10, device)
+        self.assertEqual(run_b([x, w])[0], (x @ w).sin())
+        torch._C._cuda_clearCublasWorkspaces()
+        for call in range(1, 6):
+            x = results_input(10 + call, device)
+            self.assertEqual(run_a([x, w])[0], (x @ w).sin(), msg=f"call {call} of a")
+            self.assertEqual(run_b([x, w])[0], (x @ w).sin(), msg=f"call {call} of b")
+        self.assertEqual((len(calls["a"]), len(calls["b"])), (2, 2))
+        self.assertFalse(run_a._local.plain or run_b._local.plain)
+        del x
+        torch._C._cuda_clearCublasWorkspaces()
+        self.assertEqual(torch.cuda.memory_allocated(device), base)
+
+    @parametrize("what", ["the allocator", "the stream", "the pool"])
+    def test_what_raises_on_the_way_to_a_recording_leaves_the_function(
+        self, device, what
+    ):
+        self.needs_cuda(device)
+        # Nothing between the decision to record and the recording raises
+        # into the program: the function runs as it is, and is counted.
+        from torch.vm import _replay
+
+        def raises(*args, **kwargs):
+            raise RuntimeError("Could not find pool of id")
+
+        patched = {
+            "the allocator": (torch._C, "_cuda_checkPoolLiveAllocations"),
+            "the stream": (_replay, "_capture_stream"),
+            "the pool": (_replay, "_pool"),
+        }[what]
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        w = results_input(100, device, (8, 8))
+        with unittest.mock.patch.object(*patched, raises):
+            for call in range(6):
+                x = results_input(call, device)
+                got = run([x, w])
+                self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+                self.assertEqual(got[1], 3)
+                self.assertTrue(replay_owned(got[0]), msg=f"call {call}")
+        # The allocator is asked after the capture ran the function; a
+        # stream is asked for by the first call, a pool before the capture.
+        self.assertEqual(len(calls), 7 if what == "the allocator" else 6)
+        self.assertTrue(run._local.plain)
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+
+    def test_the_capture_stream_is_of_the_block_s_device(self, device):
+        self.needs_cuda(device)
+        from torch.vm import _replay
+
+        index = torch.device(device).index or 0
+        ran = []
+
+        def model(inputs):
+            stream = torch.cuda.current_stream()
+            ran.append((torch.cuda.current_device(), stream.device, stream.cuda_stream))
+            x, w = inputs
+            inputs.clear()
+            return [(x @ w).sin()]
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(4):
+            x = results_input(call, device)
+            self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        capture = _replay._capture_stream(index)
+        self.assertEqual(capture.device, torch.device("cuda", index))
+        # The first call and the capture ran on it, under its device.
+        self.assertEqual(ran, [(index, capture.device, capture.cuda_stream)] * 2)
+        # A stream per device, each made on its own: asked for another
+        # device, a stream is made for that one.
+        made = []
+
+        def stream(device=None, **kwargs):
+            made.append(device)
+            return ("a stream of", device)
+
+        with (
+            unittest.mock.patch.dict(_replay._streams, clear=True),
+            unittest.mock.patch.object(torch.cuda, "Stream", stream),
+        ):
+            for other in (index + 1, index, index + 1):
+                self.assertEqual(_replay._capture_stream(other), ("a stream of", other))
+        self.assertEqual(made, [index + 1, index])
+        self.assertIs(_replay._capture_stream(index), capture)
 
 
 instantiate_device_type_tests(TestVmReplay, globals())

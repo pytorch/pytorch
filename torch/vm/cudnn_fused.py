@@ -15,12 +15,14 @@ those run at memory bandwidth. The fused kernel writes the activation once.
 
 What ``fuse_convolutions`` guarantees
   Nothing derived from a weight is kept: the kernel reads the convolution's
-  weight where it is, and the batch norm's scale and shift are computed from
-  its four tensors on every call. So a weight written in place or through
-  ``.data``, ``load_state_dict`` and a running statistic that moved are
-  followed without a guard. What the graph bakes in is what the traced
-  graph baked in (``eps``, the slope, the stride, evaluation mode), which
-  the region's own checks hold.
+  weight where it is, and the scales and shifts of the batch norms are
+  computed from their four tensors on every call, by ONE operator of the
+  graph for all of them (``bn_affine``: one kernel launch per call; a
+  kernel per batch norm costs more in launches than the arithmetic). So a
+  weight written in place or through ``.data``, ``load_state_dict`` and a
+  running statistic that moved are followed without a guard. What the graph
+  bakes in is what the traced graph baked in (``eps``, the slope, the
+  stride, evaluation mode), which the region's own checks hold.
 
   Which of cuDNN's engines computes a layer is searched for where the pass
   lowers, once per process for each (device, dtype, shapes, stride,
@@ -42,86 +44,41 @@ What ``fuse_convolutions`` guarantees
   at all (the CPU, no cuDNN 9, gradients enabled) the graph is left as it
   is, with one row saying so.
 
-  The kernel is on channels-last memory and copies what it is handed in
-  another layout, on every call: a model whose convolution weights are
-  channels-last (``model.to(memory_format=torch.channels_last)``) spares
-  it a copy of each weight per call. Its result is in the layout the
-  traced node had, by a copy, unless every user is another fused kernel.
+  Layouts. The kernel is on channels-last memory and gives channels-last
+  memory. What the program can see has the layout the trace had: where a
+  kernel's result was traced in another layout, every user but a fused
+  kernel reads it through a ``clone`` to the traced layout that the pass
+  puts into the graph (so do the region's results); between two fused
+  kernels it stays channels-last. What a kernel is handed in another
+  layout is copied, on every call, by a ``clone`` node in front of it;
+  cuDNN's fast engines want input channels in multiples of 4 and filters
+  in multiples of 8, and what is not is padded with zeros by nodes of the
+  graph too (the extra filters' results are cut off). Those are nodes so
+  that a lowering can fuse them with their neighbours; the operator itself
+  copies only what it is handed in another layout or off a 16-byte
+  boundary. A model whose convolution weights are channels-last
+  (``model.to(memory_format=torch.channels_last)``) has no weight copied
+  and, as eager's own convolutions then give channels-last results, no
+  result copied either.
 
 What is not fused (the nodes stay): a convolution with groups, dilation, a
 transposed one, one that is not 2-D, float64, a batch norm in training
-mode, a convolution without a batch norm and without a bias.
+mode or with tensors of another dtype than the convolution's, a
+convolution without a batch norm and without a bias.
 """
 
+import dataclasses
 import operator
 from typing import Any
 
 import torch
 import torch.fx
 from torch.vm import _cudnn
+from torch.vm._bn_affine import bn_affine, GROUP, rows
 from torch.vm._graph import Kernel, note, swap_checked
 
 
 _CL = torch.channels_last
-_AFFINE = """
-typedef %(type)s elem;
-__device__ __forceinline__ float load(elem h) { %(load)s }
-__device__ __forceinline__ elem store(float f) { %(store)s }
-extern "C" __global__ void vm_bn_affine(const elem* g, const elem* b, const elem* m, const elem* v, elem* out, int k, int padded, float eps) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= padded) return;
-    elem scale = store(0.0f), shift = store(0.0f);
-    if (i < k) {
-        const float s = load(g[i]) * (1.0f / sqrtf(load(v[i]) + eps));
-        scale = store(s);
-        shift = store(load(b[i]) - load(m[i]) * s);
-    }
-    out[i] = scale;
-    out[padded + i] = shift;
-}
-"""
-_AFFINE_TYPES = {
-    torch.float32: ("float", "return h;", "return f;"),
-    torch.bfloat16: (
-        "unsigned short",
-        "return __uint_as_float(((unsigned int)h) << 16);",
-        # Round to nearest, ties to even, as PyTorch's conversion does; a NaN stays one.
-        "unsigned int u = __float_as_uint(f); if ((u & 0x7fffffffu) > 0x7f800000u) return (elem)0x7fc0; u += 0x7fffu + ((u >> 16) & 1u); return (elem)(u >> 16);",
-    ),
-}
-# The compiled scale-and-shift kernel per (device, dtype).
-_affine_kernels: dict[tuple[int, torch.dtype], Any] = {}
-
-
-def _affine(bn: list[torch.Tensor], eps: float, bias: torch.Tensor | None, padded: int):
-    """The scale ``gamma / sqrt(var + eps)`` and the shift ``beta + (bias -
-    mean) * scale`` of a batch norm on its running statistics, computed in
-    float32 on every call: (2, padded) in the dtype of ``gamma``, zeros
-    behind the batch norm's channels. One kernel of the module's own where
-    it has one for the dtype (float32 and bfloat16 on CUDA, no bias)."""
-    gamma, beta, mean, var = bn
-    k, dtype = gamma.numel(), gamma.dtype
-    if gamma.is_cuda and dtype in _AFFINE_TYPES and bias is None:
-        index = gamma.device.index
-        made = _affine_kernels.get((index, dtype))
-        if made is None:
-            kind, load, store = _AFFINE_TYPES[dtype]
-            source = _AFFINE % {"type": kind, "load": load, "store": store}
-            with torch.cuda.device(index):
-                made = _cudnn.compiled(source, "vm_bn_affine")
-            _affine_kernels[index, dtype] = made
-        out = torch.empty((2, padded), dtype=dtype, device=gamma.device)
-        four = [t if t.is_contiguous() else t.contiguous() for t in bn]
-        pointers = [_cudnn.address(t) for t in (*four, out)]
-        with torch.cuda.device(index):
-            _cudnn.launch(
-                made, (padded + 255) // 256, 256, pointers, [k, padded], [eps]
-            )
-        return out
-    scale = gamma.float() * torch.rsqrt(var.float() + eps)
-    centre = mean.float() if bias is None else mean.float() - bias.float()
-    both = torch.stack([scale, beta.float() - centre * scale]).to(dtype)
-    return torch.nn.functional.pad(both, [0, padded - k])
 
 
 def _laid_out(t: torch.Tensor) -> torch.Tensor:
@@ -134,18 +91,19 @@ def _laid_out(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def _per_channel(t: torch.Tensor) -> torch.Tensor:
+    return t if t.is_contiguous() and _cudnn.address(t) % 16 == 0 else t.clone()
+
+
 def _key(x, w, stride, padding, slope, residual: bool, scaled: bool) -> _cudnn.Key:
     """The key of the kernel for an input ``x`` and a weight ``w`` (tensors,
-    or what a graph knows of them), as the operator pads their channels."""
-    n, c, h, wide = x.shape
-    k, _, r, s = w.shape
-    c, k = c + -c % 4, k + -k % 8
+    or what a graph knows of them)."""
     index = x.device.index
     return _cudnn.Key(
         torch.cuda.current_device() if index is None else index,
         x.dtype,
-        (n, c, h, wide),
-        (k, c, r, s),
+        tuple(x.shape),
+        tuple(w.shape),
         (stride[0], stride[1]),
         (padding[0], padding[1]),
         float(slope),
@@ -158,67 +116,59 @@ def _key(x, w, stride, padding, slope, residual: bool, scaled: bool) -> _cudnn.K
 def conv_affine_leaky(
     x: torch.Tensor,
     w: torch.Tensor,
+    affine: torch.Tensor | None,
+    at: int,
     bias: torch.Tensor | None,
-    bn: list[torch.Tensor],
-    eps: float,
     z: torch.Tensor | None,
     stride: list[int],
     padding: list[int],
     slope: float,
-    nhwc: bool,
+    keep: int,
 ) -> torch.Tensor:
-    """``leaky_relu(batch_norm(conv2d(x, w, bias)), slope) + z`` as one
-    cuDNN kernel. ``bn``: the batch norm's weight, bias, running mean and
-    running variance, or nothing for no batch norm (``bias`` is then
-    given); ``slope`` 1.0: no activation, 0.0: relu; ``z``: None for no
-    add. The
-    result is contiguous, or with ``nhwc`` in channels-last memory.
+    """The first ``keep`` channels of ``leaky_relu(conv2d(x, w) * scale +
+    shift, slope) + z``, as one cuDNN kernel. With ``affine`` (what
+    ``bn_affine`` gives) scale and shift are its ``w.shape[0]`` columns
+    from ``at``; without it there is no scale and the shift is ``bias``.
+    ``slope`` 1.0: no activation, 0.0: relu; ``z``: None for no add.
 
-    cuDNN's fast engines want input channels in multiples of 4 and filters
-    in multiples of 8: the weight (and the input) are padded with zeros to
-    that on every call, and what the extra filters give is cut off."""
+    The result is in channels-last memory (with ``keep`` below the filters:
+    the first channels of it, a view). ``x``, ``w`` and ``z`` are read where
+    they are if they are channels-last memory at a multiple of 16 bytes,
+    and copied on every call if not."""
     filters = w.shape[0]
-    wider, more = -x.shape[1] % 4, -filters % 8
-    key = _key(x, w, stride, padding, slope, z is not None, bool(bn))
-    pad = torch.nn.functional.pad
+    key = _key(x, w, stride, padding, slope, z is not None, affine is not None)
     scale = None
-    if bn:
-        both = _affine(bn, eps, bias, filters + more)
-        scale, shift = both[0].reshape(1, -1, 1, 1), both[1].reshape(1, -1, 1, 1)
+    if affine is not None:
+        scale = _per_channel(affine[0, at : at + filters])
+        shift = _per_channel(affine[1, at : at + filters])
+    elif bias is None:
+        raise ValueError(
+            "conv_affine_leaky needs a batch norm's scale and shift or a bias"
+        )
     else:
-        if bias is None:
-            raise ValueError("conv_affine_leaky needs a batch norm or a bias")
-        shift = pad(bias, [0, more]).reshape(1, -1, 1, 1)
-    if wider or more:
-        w = pad(w, [0, 0, 0, 0, 0, wider, 0, more])
-    if wider:
-        x = pad(x, [0, 0, 0, 0, 0, wider])
+        shift = _per_channel(bias)
     with torch.cuda.device(key.device):
         kernel = _cudnn.kernel(key)
         y = torch.empty(key.y_dims, dtype=x.dtype, device=x.device, memory_format=_CL)
-        if z is not None and more:
-            z = pad(z, [0, 0, 0, 0, 0, more])
         kernel.run(
             _laid_out(x),
             _laid_out(w),
-            _laid_out(shift),
+            shift,
             y,
-            None if scale is None else _laid_out(scale),
+            scale,
             None if z is None else _laid_out(z),
         )
-    if more:
-        y = y[:, :filters]
-    return y.contiguous(memory_format=_CL) if nhwc else y.contiguous()
+    return y if keep == filters else y[:, :keep]
 
 
 @conv_affine_leaky.register_fake
-def _(x, w, bias, bn, eps, z, stride, padding, slope, nhwc):
+def _(x, w, affine, at, bias, z, stride, padding, slope, keep):
     n, _, h, wide = x.shape
     k, _, r, s = w.shape
     rows = (h + 2 * padding[0] - r) // stride[0] + 1
     dims = (n, k, rows, (wide + 2 * padding[1] - s) // stride[1] + 1)
-    layout = _CL if nhwc else torch.contiguous_format
-    return torch.empty(dims, dtype=x.dtype, device=x.device, memory_format=layout)
+    y = torch.empty(dims, dtype=x.dtype, device=x.device, memory_format=_CL)
+    return y if keep == k else y[:, :keep]
 
 
 def _static(node: Any) -> bool:
@@ -226,8 +176,28 @@ def _static(node: Any) -> bool:
     return isinstance(val, torch.Tensor) and all(type(s) is int for s in val.shape)
 
 
-def _chain(conv: torch.fx.Node) -> Kernel | str:
-    """The kernel for ``conv`` and what follows it, or why there is none."""
+@dataclasses.dataclass
+class _Layer:
+    """A convolution and what follows it, as one kernel can compute them:
+    ``nodes`` in the graph's order, the last one's value is the kernel's."""
+
+    nodes: list[torch.fx.Node]
+    x: torch.fx.Node
+    w: torch.fx.Node
+    bias: torch.fx.Node | None
+    # The batch norm's weight, bias, running mean and running variance.
+    bn: list[torch.fx.Node]
+    eps: float
+    z: torch.fx.Node | None
+    stride: list[int]
+    padding: list[int]
+    slope: float
+    rtol: float | None
+
+
+def _chain(conv: torch.fx.Node) -> _Layer | str:
+    """What one kernel computes of ``conv`` and what follows it, or why
+    there is no kernel for it."""
     aten = torch.ops.aten
     x, w, bias, stride, padding, dilation, transposed, _, groups = conv.args
     if transposed or groups != 1 or list(dilation) != [1, 1]:
@@ -239,8 +209,8 @@ def _chain(conv: torch.fx.Node) -> Kernel | str:
         return f"on {xv.device.type}"
     if xv.dtype not in _cudnn.DTYPES or wv.dtype != xv.dtype:
         return f"{xv.dtype}"
-    if bias is not None and not isinstance(bias, torch.fx.Node):
-        return "a bias that is no tensor of the graph"
+    if bias is not None and not (_static(bias) and bias.meta["val"].dtype == xv.dtype):
+        return "a bias that is no tensor of the graph in the convolution's dtype"
     nodes, last, slope, bn, eps = [conv], conv, 1.0, [], 0.0
     users = list(conv.users)
     # (The two have their arguments at the same places.)
@@ -253,6 +223,9 @@ def _chain(conv: torch.fx.Node) -> Kernel | str:
             return "its batch norm is in training mode, or in a form the pass does not know"
         if not all(isinstance(a, torch.fx.Node) and _static(a) for a in four):
             return "a batch norm without one of its four tensors"
+        vals = [a.meta["val"] for a in four]
+        if any(v.dtype != xv.dtype or tuple(v.shape) != (wv.shape[0],) for v in vals):
+            return "a batch norm whose tensors are not one per filter in the convolution's dtype"
         items = list(norm.users)
         first = [n for n in items if n.target is operator.getitem and n.args[1] == 0]
         if len(first) != 1 or any(n.users for n in items if n is not first[0]):
@@ -284,17 +257,15 @@ def _chain(conv: torch.fx.Node) -> Kernel | str:
             and other.meta["val"].dtype == xv.dtype
         )
         if same:
-            z, last = other, add
+            z = other
             nodes.append(add)
-    # In the layout the traced node had.
-    val = last.meta["val"]
-    nhwc = val.is_contiguous(memory_format=_CL) and not val.is_contiguous()
-    args = (x, w, bias, bn, eps, z, list(stride), list(padding), slope, nhwc)
     # Under allow_tf32 eager's float32 convolution rounds what it multiplies
     # to 10 bits: the kernel is held to four units of that, as for float16.
     tf32 = xv.dtype == torch.float32 and torch.backends.cudnn.allow_tf32
     rtol = 4 * 2.0**-10 if tf32 else None
-    return Kernel(nodes, conv_affine_leaky._opoverload, args, rtol)
+    return _Layer(
+        nodes, x, w, bias, bn, eps, z, list(stride), list(padding), slope, rtol
+    )
 
 
 def fuse_convolutions(
@@ -303,12 +274,13 @@ def fuse_convolutions(
     """Puts ``conv_affine_leaky`` in the place of each convolution of the
     graph it can stand for (see the module), checked against the nodes it
     replaces; ``torch.vm.explain`` has a row for what stays as traced."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
     aten = torch.ops.aten
+    graph = gm.graph
     convs = [
         n
-        for n in gm.graph.find_nodes(
-            op="call_function", target=aten.convolution.default
-        )
+        for n in graph.find_nodes(op="call_function", target=aten.convolution.default)
         if len(n.args) == 9 and not n.kwargs
     ]
     if not convs:
@@ -323,41 +295,180 @@ def fuse_convolutions(
     if why is not None:
         note(gm, f"the graph is left as it is: {why}")
         return gm
-    kernels, left = [], {}
+    layers: list[_Layer] = []
+    left: dict[str, list[str]] = {}
     for conv in convs:
         found = _chain(conv)
-        if isinstance(found, Kernel):
-            kernels.append(found)
+        if isinstance(found, _Layer):
+            layers.append(found)
         else:
             left.setdefault(found, []).append(conv.name)
     for reason, names in left.items():
         shown = ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
         note(gm, f"{len(names)} convolution(s) stay as traced ({reason}): {shown}")
-    # The engine of each layer is chosen here, before its kernel is checked
-    # (a search that fails chooses nothing: the check says what the kernel does).
-    for k in kernels:
-        x, w, _, bn, _, z, stride, padding, slope, _ = k.args
+    if not layers:
+        return gm
+
+    # The values of the nodes the pass adds, on fake tensors of a mode of
+    # its own (the graph's are of more than one).
+    mode = FakeTensorMode()
+
+    def fake(a: Any) -> Any:
+        if isinstance(a, (list, tuple)):
+            return type(a)(fake(v) for v in a)
+        v = a.meta["val"] if isinstance(a, torch.fx.Node) else a
+        if isinstance(v, torch.Tensor) and getattr(v, "fake_mode", None) is not mode:
+            with mode:
+                return torch.empty_strided(
+                    tuple(v.shape), tuple(v.stride()), dtype=v.dtype, device=v.device
+                )
+        return v
+
+    def value(node: torch.fx.Node) -> torch.Tensor:
+        with mode:
+            return node.target(*fake(node.args), **node.kwargs)
+
+    added: list[torch.fx.Node] = []
+
+    def emit(target: Any, *args: Any, **kwargs: Any) -> torch.fx.Node:
+        node = graph.call_function(target, args, kwargs)
+        node.meta["val"] = value(node)
+        added.append(node)
+        return node
+
+    # 1. The scales and shifts: one bn_affine for the batch norms whose
+    # tensors are inputs of the graph (as a module's are), in front of all.
+    pad, clone = aten.constant_pad_nd.default, aten.clone.default
+    affine: dict[int, tuple[torch.fx.Node, int]] = {}
+    together = [
+        i
+        for i, layer in enumerate(layers)
+        if layer.bn
+        and layer.bias is None
+        and all(n.op == "placeholder" for n in layer.bn)
+    ]
+    after = graph.find_nodes(op="placeholder")[-1] if together else None
+    for start in range(0, len(together), GROUP):
+        group = [layers[i] for i in together[start : start + GROUP]]
+        with graph.inserting_after(after):
+            after = emit(
+                bn_affine._opoverload,
+                [n for layer in group for n in layer.bn],
+                [layer.eps for layer in group],
+            )
+        offsets, _ = rows([layer.w.meta["val"].shape[0] for layer in group])
+        for i, at in zip(together[start : start + GROUP], offsets):
+            affine[i] = (after, at)
+
+    # 2. The kernels, each checked against the nodes it stands for. cuDNN's
+    # fast engines want input channels in multiples of 4 and filters in
+    # multiples of 8: zeros, by nodes of the graph.
+    kernels = []
+    for i, layer in enumerate(layers):
+        x, w, bias, z = layer.x, layer.w, layer.bias, layer.z
+        filters, channels = w.meta["val"].shape[:2]
+        wider, more = -channels % 4, -filters % 8
+        both, at = None, 0
+        with graph.inserting_before(layer.nodes[-1]):
+            if i in affine:
+                both, at = affine[i]
+            elif layer.bn:
+                both = emit(
+                    bn_affine._opoverload,
+                    [*layer.bn, *([] if bias is None else [bias])],
+                    [layer.eps],
+                )
+            elif more:
+                bias = emit(pad, bias, [0, more])
+            if wider:
+                x = emit(pad, x, [0, 0, 0, 0, 0, wider])
+            if wider or more:
+                w = emit(pad, w, [0, 0, 0, 0, 0, wider, 0, more])
+            if z is not None and more:
+                z = emit(pad, z, [0, 0, 0, 0, 0, more])
         key = _key(
             x.meta["val"],
             w.meta["val"],
-            stride,
-            padding,
-            slope,
+            layer.stride,
+            layer.padding,
+            layer.slope,
             z is not None,
-            bool(bn),
+            both is not None,
         )
+        # The engine of each layer is chosen here, before its kernel is checked
+        # (a search that fails chooses nothing: the check says what the kernel does).
         try:
             _cudnn.choose(key)
         except RuntimeError:
             pass
-    new = [n for n in swap_checked(gm, kernels) if n is not None]
-    # A result stays in channels-last memory only between fused kernels.
-    fused = set(new)
-    for n in new:
-        if n.users and all(u in fused and n in (u.args[0], u.args[5]) for u in n.users):
-            n.args = (*n.args[:-1], True)
-    if new:
-        gm.recompile()
+        args = (
+            x,
+            w,
+            both,
+            at,
+            None if both is not None else bias,
+            z,
+            layer.stride,
+            layer.padding,
+            layer.slope,
+            filters,
+        )
+        kernels.append(
+            Kernel(layer.nodes, conv_affine_leaky._opoverload, args, layer.rtol)
+        )
+    fused = {n for n in swap_checked(gm, kernels) if n is not None}
+    for node in reversed(added):
+        if not node.users:
+            graph.erase_node(node)
+    if not fused:
+        return gm
+
+    # 3. Layouts. A kernel's result is channels-last memory. Where the trace
+    # had another layout, what is neither a fused kernel nor a node of this
+    # pass reads it through a clone to the traced layout: so every node the
+    # trace had has its traced layout.
+    mine = fused.union(n for n in added if n.users)
+    order = [n for n in graph.nodes if n in mine]
+    traced = {n: n.meta["val"] for n in order if n in fused}
+    for node in order:
+        node.meta["val"] = value(node)
+    for node, was in traced.items():
+        if tuple(node.meta["val"].stride()) == tuple(was.stride()):
+            continue
+        others = [
+            u
+            for u in node.users
+            if u not in mine
+            or (
+                u in fused
+                and any(a is node for j, a in enumerate(u.args) if j not in (0, 5))
+            )
+        ]
+        if others:
+            n, c, h, wide = was.shape
+            last = tuple(was.stride()) == (h * wide * c, 1, wide * c, c)
+            with graph.inserting_after(node):
+                back = emit(
+                    clone, node, memory_format=_CL if last else torch.contiguous_format
+                )
+            for user in others:
+                user.replace_input_with(node, back)
+    # What a kernel is handed that is not channels-last memory is copied
+    # for it by a node, once for all the kernels that take it.
+    copies: dict[torch.fx.Node, torch.fx.Node] = {}
+    for node in traced:
+        args = list(node.args)
+        for j in (0, 1, 5):
+            a = args[j]
+            if a is None or a.meta["val"].is_contiguous(memory_format=_CL):
+                continue
+            if a not in copies:
+                with graph.inserting_before(node):
+                    copies[a] = emit(clone, a, memory_format=_CL)
+            args[j] = copies[a]
+        node.args = tuple(args)
+    graph.lint()
+    gm.recompile()
     return gm
 
 

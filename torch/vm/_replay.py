@@ -37,15 +37,15 @@ Guarantees:
   or with a static input at another address (a weight whose memory moved;
   another layer run by the same compiled function), is recorded for
   itself. The first call with a stream and a set of addresses runs the
-  function as it is, on the stream the capture will be made on
-  (``torch.cuda.graph``'s default one), so that what a library makes at
-  its first use, on each stream it meets (a cuDNN handle), is not made
-  inside a capture; the second is recorded. Around that first call the
-  streams are put in order as Inductor's tree does around its warm-up:
-  after ``torch.cuda.synchronize()`` the capture stream waits for the
-  caller's, the function runs, and the caller's stream waits for the
-  capture stream before the call returns, so what the caller does next on
-  its own stream reads finished results.
+  function as it is, on the stream the capture will be made on (one of
+  this module's own per device, made on that device), so that what a
+  library makes at its first use, on each stream it meets (a cuDNN
+  handle), is not made inside a capture; the second is recorded. Around
+  that first call the streams are put in order as Inductor's tree does
+  around its warm-up: after ``torch.cuda.synchronize()`` the capture
+  stream waits for the caller's, the function runs, and the caller's
+  stream waits for the capture stream before the call returns, so what
+  the caller does next on its own stream reads finished results.
 - The recordings of one thread and stream share one pool of memory, and
   none of them keeps any of it allocated: after its capture a recording
   lets go of the memory its inputs are copied into and of its results, and
@@ -60,6 +60,19 @@ Guarantees:
   must not be read after the last recording of its pool is gone. A result
   in the storage of an input or of a constant of the compiled code is the
   tensor the function returned.
+- A pool holds nothing but its recordings' memory. After a capture the
+  allocator is asked whether the pool's allocations are exactly the memory
+  the inputs are copied into and the fresh results; if there is another
+  (what the function, or code that ran inside the capture, allocated and
+  somebody keeps), there is no recording, and that allocation may already
+  lie where an earlier recording of the pool writes on its next replay.
+  The pool is then retired: none of its recordings is replayed again (each
+  is recorded again, into a new pool, when it is next called), and no
+  later capture is made into it, so what was left there is its owner's
+  alone. The same holds for a capture that raised and left an allocation.
+  The one allocation a library is known to keep, a cached cuBLAS
+  workspace (``TORCH_CUBLAS_WORKSPACE_CACHE=1``), is let go before and
+  after a capture as Inductor's tree does (``_no_cublas_workspaces``).
 - A call from a region that was entered while another region of the thread
   had not yet copied what its lowering returned (code the interpreter runs
   unasked between the two: a signal handler, a finalizer) runs the
@@ -69,29 +82,37 @@ Guarantees:
   tree records under, and so are the first calls: a capture of another
   thread on that stream would record what a first call launches there.
 - What is not recorded runs the compiled function as it is, without a CUDA
-  graph, and returns what it returns: a capture that raised (then every
-  later call of the thread too), a result that is neither a strided tensor
-  on the device nor a plain value, a capture after which the allocator
-  does not say of each tensor to let go that it is an allocation of the
-  pool (a result that the function did not make in the capture and that
-  is no input's and no constant's; a capture of another thread on the
-  same stream, whose pool took some), a static input the graph writes
-  that is not 16-byte aligned (the graph would write a copy of it), and a
-  set of addresses beyond ``RECORDINGS`` of them.
+  graph, and returns what it returns: whatever raised between the
+  decision to record and the recording, the capture or anything around it
+  (then every later call of the thread too; the call itself raises only
+  what the function as it is raises), a result that is neither a strided
+  tensor on the device nor a plain value, a capture after which the
+  allocator does not say that the pool's allocations are the recording's
+  and no others (a result that the function did not make in the capture
+  and that is no input's and no constant's; an allocation somebody
+  keeps), a static input the graph writes that is not 16-byte aligned
+  (the graph would write a copy of it), and a set of addresses beyond
+  ``RECORDINGS`` of them.
 
 May not assume: that a static input holds what it held (it is read on
 every replay); that its tensor object is the one of the recording (an
 address is compared, and the caller's checks hold the shape, strides and
-dtype to those of the compile).
+dtype to those of the compile); that a call waits for another stream
+(the inputs are copied, and the graph is launched, on the caller's
+current stream, where the function itself would read them: a tensor that
+another stream is still computing is the caller's to wait for, as it is
+for the function).
 
 Costs: between calls the recordings of a thread and stream keep their pool
 reserved, which is as large as the largest of them needs, and nothing
 allocated; a recording of a weight that died is not let go before its
-compiled function is.
+compiled function is, and a retired pool stays reserved until each of its
+recordings was called again or let go with its function.
 """
 
+import contextlib
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
 from typing import Any
 
 import torch
@@ -108,39 +129,86 @@ from torch.cuda.memory import caching_allocator_alloc, caching_allocator_delete
 # thread (the layers one function serves; a weight whose memory moved).
 RECORDINGS = 64
 _VALUES = (int, float, bool, type(None))
-# Per thread: `pools`, the pool of the recordings of a (device, stream).
+# Per thread: `pools`, the pool the recordings of a (device, stream) are
+# made into.
 _shared = threading.local()
+# Per device: the stream of the first calls and the captures.
+_streams: dict[int, torch.cuda.Stream] = {}
 
 
-def _pool(device_index: int, stream: int) -> Any:
+class _Pool:
+    """The memory the recordings of one thread, device and stream share."""
+
+    __slots__ = ("handle", "retired")
+
+    def __init__(self) -> None:
+        self.handle = torch.cuda.graph_pool_handle()
+        # A capture left in it what is no recording's: its recordings are
+        # not replayed again, and nothing more is captured into it.
+        self.retired = False
+
+
+def _pool(device_index: int, stream: int) -> _Pool:
     try:
         pools = _shared.pools
     except AttributeError:
         pools = _shared.pools = {}
     key = (device_index, stream)
     if key not in pools:
-        pools[key] = torch.cuda.graph_pool_handle()
+        pools[key] = _Pool()
     return pools[key]
 
 
-class _Recording:
-    __slots__ = ("copies", "graph", "odd", "outputs")
+def _retire(device_index: int, stream: int, pool: _Pool) -> None:
+    pool.retired = True
+    if _shared.pools.get((device_index, stream)) is pool:
+        del _shared.pools[device_index, stream]
 
-    def __init__(self, graph, copies, odd, outputs) -> None:
+
+class _Recording:
+    __slots__ = ("copies", "graph", "odd", "outputs", "pool")
+
+    def __init__(self, graph, copies, odd, outputs, pool) -> None:
         self.graph = graph
         # (the recording's tensor, the input's index): plain copies.
         self.copies = copies
         # The same with the dimensions an input is expanded in.
         self.odd = odd
         self.outputs = outputs
+        self.pool = pool
 
 
-def _capture_stream() -> torch.cuda.Stream:
-    # What torch.cuda.graph captures on when it is given no stream; it makes
-    # it at its first use, as here.
-    if torch.cuda.graph.default_capture_stream is None:
-        torch.cuda.graph.default_capture_stream = torch.cuda.Stream()
-    return torch.cuda.graph.default_capture_stream
+def _capture_stream(device_index: int) -> torch.cuda.Stream:
+    """The stream of ``device_index`` that this module's first calls and
+    captures run on. One per device, made on it: entering a stream makes
+    its device the current one, so a stream of another device would have a
+    block captured there. Asked for under ``graph_capture_lock``."""
+    stream = _streams.get(device_index)
+    if stream is None:
+        stream = _streams[device_index] = torch.cuda.Stream(device=device_index)
+    return stream
+
+
+@contextlib.contextmanager
+def _no_cublas_workspaces() -> Generator[None, None, None]:
+    """Around a capture: the cached cuBLAS workspaces of the process are let
+    go before and after it, as around the captures and warm-ups of
+    Inductor's tree (its ``clear_cublas_manager``). A cached workspace
+    (``TORCH_CUBLAS_WORKSPACE_CACHE=1``; without it a workspace lives for
+    one call and these do nothing) is kept by cuBLAS's handle and stream,
+    and the recorded kernels keep its address. Let go before, the capture
+    makes its own inside the pool; let go after, that one is a free block
+    of the pool like the place of any intermediate value: no allocation
+    the pool keeps, and none outside the pool that its owner could free
+    under the recording. Letting one go takes nothing from its user: it is
+    scratch of one call, whoever calls cuBLAS next makes and binds a new
+    one, and the allocator gives the freed block to the stream it was
+    made on only, behind what is queued there."""
+    torch._C._cuda_clearCublasWorkspaces()
+    try:
+        yield
+    finally:
+        torch._C._cuda_clearCublasWorkspaces()
 
 
 def _address(t: torch.Tensor) -> int:
@@ -168,19 +236,6 @@ def _over(storage: Any, like: torch.Tensor, offset: int = 0) -> torch.Tensor:
     return torch._C._construct_CUDA_Tensor_From_Storage_And_Metadata(meta, storage)
 
 
-def _allocated(device_index: int, pool: Any) -> set[int]:
-    """Where the allocations of ``pool`` are, by the allocator's snapshot."""
-    found = set()
-    for segment in torch.cuda.memory_snapshot():
-        if segment["device"] == device_index and segment["segment_pool_id"] == pool:
-            at = segment["address"]
-            for block in segment["blocks"]:
-                if block["state"] == "active_allocated":
-                    found.add(at)
-                at += block["size"]
-    return found
-
-
 def _unowned(
     outputs: list[Any], known: set[int], held: list[int], device_index: int, pool: Any
 ) -> bool:
@@ -188,10 +243,11 @@ def _unowned(
     allocated, a tensor over the same memory that owns nothing in its
     place, so that the allocation ends with the caller's last reference to
     what ``outputs`` had. False, with ``outputs`` as they were, unless the
-    allocator says that each of these and of ``held`` (the addresses
-    allocated for the inputs) is an allocation of the pool. ``known``: the
-    storages that are not the capture's (its inputs', the constants'); a
-    result in one, and one without memory, stays the tensor it is."""
+    allocator says that these and ``held`` (the addresses allocated for
+    the inputs) are the allocations of the pool, each of them and no
+    other. ``known``: the storages that are not the capture's (its
+    inputs', the constants'); a result in one, and one without memory,
+    stays the tensor it is."""
     fresh = {}
     for k, o in enumerate(outputs):
         if isinstance(o, torch.Tensor):
@@ -202,12 +258,10 @@ def _unowned(
                     return False
                 fresh[k] = (storage._cdata, torch._C._data_address(o), storage.nbytes())
     live = {*held, *(at for _, at, _ in fresh.values())}
-    # Asked the short way first: these and no others. Another allocation in
-    # the pool (the workspace a library made inside the capture) is its
-    # owner's, and stays one.
+    # These and no others: another allocation in the pool is its owner's,
+    # and the pool's memory is the recordings' to write.
     if not torch._C._cuda_checkPoolLiveAllocations(device_index, pool, live):
-        if not live <= _allocated(device_index, pool):
-            return False
+        return False
     over: dict[int, Any] = {}
     for k, (cdata, at, nbytes) in fresh.items():
         o = outputs[k]
@@ -266,6 +320,9 @@ class Replay:
         stream = torch._C._cuda_getCurrentStream(self.device_index)[0]
         key = (stream, *[_address(new_inputs[i]) for i in self.static])
         rec = recordings.get(key)
+        if rec is not None and rec.pool.retired:
+            # Its memory is not the recordings' alone any more.
+            rec = recordings[key] = None
         if rec is None:
             if local.plain:
                 return self.model(new_inputs)
@@ -292,23 +349,58 @@ class Replay:
     def _first(self, inputs: list[Any]) -> Any:
         """The call before a recording: the function as it is, run on the
         stream the capture will run on, between the caller's stream's work
-        before it and after it (see the module's docstring)."""
-        capture = _capture_stream()
+        before it and after it (see the module's docstring). Where the
+        streams cannot be put in order: the function as it is where the
+        caller is, and no recording of the thread."""
         with graph_capture_lock, torch.cuda.device(self.device_index):
-            current = torch.cuda.current_stream()
-            torch.cuda.synchronize()
-            capture.wait_stream(current)
-            with torch.cuda.stream(capture):
-                outputs = self.model(inputs)
-            current.wait_stream(capture)
-        return outputs
+            try:
+                capture = _capture_stream(self.device_index)
+                current = torch.cuda.current_stream()
+                torch.cuda.synchronize()
+                capture.wait_stream(current)
+            except Exception:
+                capture = None
+            if capture is not None:
+                with torch.cuda.stream(capture):
+                    outputs = self.model(inputs)
+                current.wait_stream(capture)
+                return outputs
+        self._local.plain = True
+        return self.model(inputs)
 
     def _record(self, inputs: list[Any], stream: int) -> _Recording | None:
         """A recording on the current stream (``stream``) for the static
-        inputs where ``inputs`` has them; None if the capture raised,
-        returned what a replay cannot stand for, or made a result outside
-        the pool. ``inputs`` is left as it is, and nothing of the recording
-        is allocated when this returns."""
+        inputs where ``inputs`` has them, or None: whatever raised on the
+        way to one, a capture that returned what a replay cannot stand for,
+        and one that left in the pool what is not the recording's. Raises
+        nothing. ``inputs`` is left as it is, and nothing of the recording
+        is allocated when this returns. A pool in which a capture without a
+        recording left an allocation is retired."""
+        try:
+            pool = _pool(self.device_index, stream)
+        except Exception:
+            return None
+        try:
+            rec = self._capture(inputs, pool)
+        except Exception:
+            # Whatever it was, the function as it is raises it again if it
+            # was the call's own.
+            rec = None
+        if rec is None:
+            # What the capture allocated and somebody keeps may lie where an
+            # earlier recording of the pool writes on its next replay.
+            try:
+                empty = torch._C._cuda_checkPoolLiveAllocations(
+                    self.device_index, pool.handle, set()
+                )
+            except Exception:
+                empty = False
+            if not empty:
+                _retire(self.device_index, stream, pool)
+        return rec
+
+    def _capture(self, inputs: list[Any], pool: _Pool) -> _Recording | None:
+        """``_record``'s recording into ``pool``, or None; may raise."""
         copied = []
         for i, x in enumerate(inputs):
             if not isinstance(x, torch.Tensor):
@@ -324,19 +416,21 @@ class Replay:
         places = {}
         held: list[int] = []
         graph = torch.cuda.CUDAGraph()
-        pool = _pool(self.device_index, stream)
-        capture = _capture_stream()
         try:
-            try:
-                # One capture at a time in the process, Inductor's tree's
-                # too: what is allocated while two overlap goes to one of
-                # their pools.
-                with (
-                    graph_capture_lock,
-                    torch.cuda.device(self.device_index),
-                    torch.cuda.graph(
-                        graph, pool=pool, capture_error_mode="thread_local"
-                    ),
+            # One capture at a time in the process, Inductor's tree's too:
+            # what is allocated while two overlap goes to one of their
+            # pools.
+            with (
+                graph_capture_lock,
+                torch.cuda.device(self.device_index),
+                _no_cublas_workspaces(),
+            ):
+                capture = _capture_stream(self.device_index)
+                with torch.cuda.graph(
+                    graph,
+                    pool=pool.handle,
+                    stream=capture,
+                    capture_error_mode="thread_local",
                 ):
                     for i in copied:
                         x = inputs[i]
@@ -357,10 +451,6 @@ class Replay:
                     known = {t.untyped_storage()._cdata for t in placed}
                     known.update(t.untyped_storage()._cdata for t in self.constants)
                     outputs = self.model(placed)
-            except Exception:
-                # Whatever it was, the function as it is raises it again if
-                # it was the call's own.
-                return None
             outputs = list(outputs) if isinstance(outputs, (list, tuple)) else [outputs]
             for o in outputs:
                 if isinstance(o, torch.Tensor):
@@ -369,7 +459,7 @@ class Replay:
                         return None
                 elif type(o) not in _VALUES:
                     return None
-            if not _unowned(outputs, known, held, self.device_index, pool):
+            if not _unowned(outputs, known, held, self.device_index, pool.handle):
                 return None
         finally:
             for at in held:
@@ -381,7 +471,7 @@ class Replay:
                 odd.append((dst, i, dims))
             else:
                 copies.append((dst, i))
-        return _Recording(graph, copies, odd, outputs)
+        return _Recording(graph, copies, odd, outputs, pool)
 
 
 class Policy(CUDAGraphPolicy):
