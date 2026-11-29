@@ -87,6 +87,16 @@ class MPSBasicTests(TestCase):
             check_lowp=False,
         )
 
+    @inductor_config.patch(cpp_wrapper=True)
+    def test_cpp_wrapper_jit_sin(self):
+        # Regression for #205433. JIT cpp_wrapper must define get_mps_lib_*_handle.
+        def fn(x):
+            return x.sin() + 1
+
+        x = torch.randn(8, device=self.device)
+        result = torch.compile(fn)(x)
+        self.assertEqual(result, fn(x))
+
     @contextlib.contextmanager
     def _lower_to_external_template(
         self, op, source, *, multi_output=False, allow_fusion=False
