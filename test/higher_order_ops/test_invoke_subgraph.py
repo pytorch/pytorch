@@ -5494,8 +5494,7 @@ class GraphModule(torch.nn.Module):
         gn = mark(gn)
 
         def fn(x):
-            other(x, 3)
-            # Three distinct constants exceed the limit of 2
+            other(x, 3)  # only function mode has a separate cache and reaches gn(x, 3)
             return gn(x, 1) + gn(x, 2) + gn(x, 3)
 
         x = torch.randn(4)
