@@ -615,12 +615,12 @@ class SourceInfo:
         )
 
     def check_unchanged(self) -> None:
-        for code in self.inlined_sources:
-            m = importlib.import_module(code.module)
-            checksum = _hash_sourcelines(m, code.firstlineno, code.lastlineno)
-            if checksum != code.checksum:
+        for inlined in self.inlined_sources:
+            m = importlib.import_module(inlined.module)
+            checksum = _hash_sourcelines(m, inlined.firstlineno, inlined.lastlineno)
+            if checksum != inlined.checksum:
                 raise RuntimeError(
-                    f"Source code changes detected for {code.module} (line {code.firstlineno} - line {code.lastlineno})"
+                    f"Source code changes detected for {inlined.module} (line {inlined.firstlineno} - line {inlined.lastlineno})"
                 )
 
 
@@ -813,7 +813,6 @@ def _get_code_source(
 
     def _find_code_source(obj: Any) -> str | None:
         nonlocal toplevel
-        nonlocal seen
         if obj in seen:
             return None
 
@@ -1331,7 +1330,8 @@ class CompilePackage:
         code_source: str | None = None,
         install_to_global: bool = False,
     ) -> None:
-        if python_code not in self._codes:
+        code = self._codes.get(python_code)
+        if code is None:
             code = _DynamoCodeCacheEntry(
                 python_code=SerializedCode.from_code_object(python_code),
                 python_module=python_module,
@@ -1344,7 +1344,6 @@ class CompilePackage:
             )
             self._codes[python_code] = code
         else:
-            code = self._codes[python_code]
             if code.python_module != python_module:
                 raise AssertionError(
                     f"python_module mismatch: {code.python_module} != {python_module}"
@@ -1833,15 +1832,14 @@ class DynamoStore(abc.ABC):
         Abstract method to write dynamo cache entry and backends to storage.
 
         Args:
-            dynamo: The dynamo cache entry to write
-            backends: Dictionary of backend content to write
+            cache_entry: The dynamo cache entry and the backend artifacts it names
             path: Path or key to identify where to write the data
         """
         ...
 
     def save_cache_entry(self, cache_entry: _DynamoCacheEntry, key: str) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Saves a cache entry under key. Grabs its backends from PrecompileContext.
         """
         from torch._dynamo.precompile_context import (
             BackendCacheArtifact,
@@ -1861,13 +1859,11 @@ class DynamoStore(abc.ABC):
                 )
             backend_content[backend_id] = serialized_backend
 
-        entry = PrecompileCacheEntry(cache_entry, backend_content)
-
-        self.write(entry, key)
+        self.write(PrecompileCacheEntry(cache_entry, backend_content), key)
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Records a package to PrecompileContext and saves its cache entry under key.
         """
         self.save_cache_entry(self.record_package(package), key)
 
@@ -1880,7 +1876,7 @@ class DynamoStore(abc.ABC):
             path: Path or key to identify where to read the data from
 
         Returns:
-            A tuple containing (dynamo_cache_entry, backend_content)
+            The PrecompileCacheEntry written under path
         """
         ...
 
@@ -1904,7 +1900,8 @@ class DynamoStore(abc.ABC):
         self, fn: Any, key: str
     ) -> tuple[CompilePackage, dict[_BackendId, Any]]:
         """
-        Loads a package from a given path and returns it plus a list of deserialized backends
+        Loads the cache entry under key into a package, and returns it plus the
+        backend artifacts to pass to its install()
         """
         entry = self.load_cache_entry(key)
         package = CompilePackage(fn, entry.dynamo)
@@ -2018,7 +2015,7 @@ class DiskDynamoCache(DiskDynamoStore):
 
     def save(self, package: CompilePackage) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Saves a package under its source id. Grabs backends from PrecompileContext.
         """
         key = package.source_id
         logger.info("Saving CompilePackage for %s", key)
@@ -2026,7 +2023,8 @@ class DiskDynamoCache(DiskDynamoStore):
 
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
-        Loads a package from a given path and returns it plus a list of deserialized backends
+        Loads the cache entry saved under fn's source id, or returns None if there
+        is none or it fails to load
         """
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)
