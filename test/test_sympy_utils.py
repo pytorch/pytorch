@@ -618,6 +618,9 @@ class TestValueRanges(TestCase):
         self.assertEqual(r, ValueRanges(0, 2))
         self.assertTrue(r.is_int)
 
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0, 10), ValueRanges.unknown())
+        self.assertEqual(r, ValueRanges.unknown())
+
     def test_mod(self):
         r = ValueRangeAnalysis.mod(ValueRanges(0.0, 100.0), ValueRanges(0.25, 0.25))
         self.assertEqual(r, ValueRanges(0.0, 0.25))
@@ -628,6 +631,10 @@ class TestValueRanges(TestCase):
                 result = math.fmod(x, y)
                 r = ValueRangeAnalysis.mod(ValueRanges(float(x), float(x)), ValueRanges(y, y))
                 self.assertIn(result, r)
+
+        for x_range in [ValueRanges(-5, -1), ValueRanges(0, 10)]:
+            r = ValueRangeAnalysis.mod(x_range, ValueRanges.unknown())
+            self.assertEqual(r, ValueRanges.unknown_int())
 
     def test_bound_sympy_mod_subtraction(self):
         s0 = sympy.Symbol("s0", integer=True)
