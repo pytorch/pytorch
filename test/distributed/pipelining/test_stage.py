@@ -3,16 +3,23 @@
 
 import copy
 import os
+import sys
 import tempfile
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError
 from unittest import mock
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from model_registry import ExampleCode, ModelWithKwargs, MultiMLP
 
 import torch
-import torch.distributed as dist
 import torch.distributed.pipelining._p2p as p2p_module
 import torch.distributed.pipelining.stage as stage_module
 from torch._dynamo.testing import CompileCounter
@@ -39,6 +46,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TEST_MULTIACCELERATOR,
     TestCase,
@@ -54,6 +62,11 @@ device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else 
 backend = dist.get_default_backend_for_device(device_type)
 
 torch.manual_seed(0)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @contextmanager

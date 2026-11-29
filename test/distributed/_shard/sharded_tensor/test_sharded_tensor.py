@@ -7,8 +7,14 @@ import math
 import pickle
 import sys
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed import distributed_c10d, rpc
 from torch.distributed._shard import sharded_tensor
 from torch.distributed._shard.api import (
@@ -48,6 +54,7 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     skipIfRocm,
     TEST_CUDA,
@@ -70,6 +77,11 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestShardedTensorMetadata(TestCase):

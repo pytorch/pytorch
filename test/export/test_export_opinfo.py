@@ -69,10 +69,20 @@ fake_export_no_gpu_failures = {
     xfail("nonzero"),
 }
 
+# of those, the ones that run on the device itself: they also fail on a build
+# with CUDA when the machine has no GPU
+fake_export_no_device_failures = {
+    xfail("geqrf"),
+    xfail("sparse.sampled_addmm"),
+    xfail("to_sparse"),
+}
+
 # CUDA-specific skip set generation
 fake_export_failures_cuda = fake_export_failures.copy()
 if not torch.backends.cuda.is_built():
     fake_export_failures_cuda |= fake_export_no_gpu_failures
+elif not torch.cuda.is_available():
+    fake_export_failures_cuda |= fake_export_no_device_failures
 
 # XPU-specific skip set generation
 fake_export_failures_xpu = fake_export_failures.copy()

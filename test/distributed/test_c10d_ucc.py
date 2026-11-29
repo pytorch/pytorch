@@ -40,9 +40,17 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (
     retry_on_connect_failures,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle,
+    subprocessTestFile,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so. It also gives each test of this file a process of its
+# own (--subprocess).
+pytestmark = serialTestFile() + subprocessTestFile()
 
 
 def simple_reduce_tests(rank, world_size):

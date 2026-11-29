@@ -17,6 +17,15 @@ themselves (as tuples), so there are no hardcoded expected values in this file.
 """
 
 # Import core pattern functions from each example module
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from example_01_basic_operations import (
     access_individual_shards,
     arithmetic_operations,
@@ -50,13 +59,18 @@ from example_05_rank_specific import (
 from example_06_multidim_mesh import create_2d_mesh, create_3d_mesh, hybrid_parallelism
 
 import torch
-import torch.distributed as dist
 from torch.distributed._local_tensor import LocalTensor
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestExample01BasicOperations(TestCase):

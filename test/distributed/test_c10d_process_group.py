@@ -5,13 +5,11 @@ import math
 import sys
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
-from torch.distributed import _functional_collectives
 
 
 if not dist.is_available():
-    print("distributed package not available, skipping tests", file=sys.stderr)
+    print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
 from c10d_backend_common import (
@@ -21,9 +19,20 @@ from c10d_backend_common import (
     skip_unsupported,
 )
 
+import torch
 from torch._C._distributed_c10d import WorkResult
+from torch.distributed import _functional_collectives
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import get_cycles_per_ms, run_tests
+from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
+    run_tests,
+    serialTestFile,
+)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class AbstractProcessGroupTest(C10dBackendTestContinuous):

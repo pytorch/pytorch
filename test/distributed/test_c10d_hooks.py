@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import HookOpName
 from torch.distributed._hooks.collective_annotations import (
     register_collective_annotation_hooks,
@@ -16,11 +23,20 @@ from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import HardwareClassification, run_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    serialTestFile,
+)
 
 
 # The annotation hooks only register on NCCL groups; let them hook these Gloo groups.
 _PGS_TO_ANNOTATE = "torch.distributed._hooks.collective_annotations._pgs_to_annotate"
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class _HooksFireForAllCollectives:

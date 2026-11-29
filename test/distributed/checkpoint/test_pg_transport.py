@@ -1,12 +1,19 @@
 # Owner(s): ["oncall: distributed"]
 
 import logging
+import sys
 import unittest
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,
@@ -32,6 +39,7 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TestCase,
 )
@@ -40,6 +48,11 @@ from torch.testing._internal.common_utils import (
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 logger = logging.getLogger(__name__)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _create_sharded_tensor_state_dict(

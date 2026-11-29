@@ -8,8 +8,14 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, IO
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed._shard import sharded_tensor
 from torch.distributed._shard.sharded_tensor import ShardedTensor, state_dict_hook
 from torch.distributed._shard.sharding_spec import (
@@ -35,6 +41,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
@@ -56,6 +63,11 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 
 _THREAD_COUNTS = {1, 2}
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def assert_state_dict_equal(

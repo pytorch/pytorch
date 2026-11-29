@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import auto, Enum
@@ -7,8 +8,14 @@ from functools import partial
 from io import BytesIO
 from typing import Any
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed.checkpoint as DCP
 import torch.distributed.checkpoint.state_dict_saver as saver
 import torch.nn as nn
@@ -43,6 +50,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     _get_device_type,
@@ -57,6 +65,11 @@ from torch.testing._internal.distributed.common_state_dict import VerifyStateDic
 
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 # Simple and boring model

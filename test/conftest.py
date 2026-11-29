@@ -149,6 +149,14 @@ def pytest_addoption(parser: Parser) -> None:
         help="run only the tests whose node ids are listed, one per line, in this file",
     )
     parser.addoption(
+        "--except-nodeid-file",
+        action="store",
+        default=None,
+        dest="except_nodeid_file",
+        metavar="path",
+        help="run every test but those whose node ids are listed, one per line, in this file",
+    )
+    parser.addoption(
         "--serial-report-file",
         action="store",
         default=None,
@@ -157,24 +165,45 @@ def pytest_addoption(parser: Parser) -> None:
         help="append the number of @serialTest tests that -m deselected from this "
         "shard to this file",
     )
+    parser.addoption(
+        "--serial-list-file",
+        action="store",
+        default=None,
+        dest="serial_list_file",
+        metavar="path",
+        help="write the node ids of the kept tests that are marked serial to this "
+        "file, one per line",
+    )
+    parser.addoption(
+        "--subprocess-report-file",
+        action="store",
+        default=None,
+        dest="subprocess_report_file",
+        metavar="path",
+        help="append the number of collected tests that are marked subprocess to "
+        "this file, whatever -m keeps of them",
+    )
     shard_addoptions(parser)
 
 
 class NodeidFilePlugin:
-    """Selects a fixed set of tests by node id (see --nodeid-file). run_test.py
-    uses it to rerun the failures of an xdist pass through its retries."""
+    """Selects a fixed set of tests by node id (see --nodeid-file), or every test
+    but those (see --except-nodeid-file). run_test.py uses the former to rerun the
+    failures of an xdist pass through its retries."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, listed: bool = True) -> None:
         with open(path) as f:
             self.nodeids = {line.strip() for line in f if line.strip()}
+        self.listed = listed
 
     def pytest_collection_modifyitems(self, config: Config, items: list[Any]) -> None:
-        selected = [item for item in items if item.nodeid in self.nodeids]
+        keep = [(item.nodeid in self.nodeids) == self.listed for item in items]
+        selected = [item for item, kept in zip(items, keep) if kept]
         if not selected:
             # An empty selection would exit 5, which run_test.py treats as success.
-            raise pytest.UsageError("--nodeid-file selected no tests")
+            raise pytest.UsageError("the file of node ids selected no tests")
         config.hook.pytest_deselected(
-            items=[item for item in items if item.nodeid not in self.nodeids]
+            items=[item for item, kept in zip(items, keep) if not kept]
         )
         items[:] = selected
 
@@ -201,6 +230,37 @@ class SerialReportPlugin:
             serial = shard.filter_items_by_shard(serial, *shard_args)
         with open(self.path, "a") as f:
             f.write(f"{len(serial)}\n")
+
+
+class SerialListPlugin:
+    """Writes the node ids of the kept tests that are marked serial, one per line
+    (see --serial-list-file). A runner that launches the test files itself reads
+    from it which tests of a file to run with none beside them."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        serial = [item for item in session.items if item.get_closest_marker("serial")]
+        with open(self.path, "w") as f:
+            f.writelines(f"{item.nodeid}\n" for item in serial)
+
+
+class SubprocessReportPlugin:
+    """Counts the collected tests that are marked subprocess, before any filter (see
+    --subprocess-report-file, subprocessTestFile). A runner that launches the test
+    files itself reads from it which of them to give --subprocess."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.marked = 0
+
+    def pytest_itemcollected(self, item: Any) -> None:
+        self.marked += item.get_closest_marker("subprocess") is not None
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        with open(self.path, "a") as f:
+            f.write(f"{self.marked}\n")
 
 
 class HardwareClassificationPytestPlugin:
@@ -270,6 +330,9 @@ def pytest_configure(config: Config) -> None:
         config.pluginmanager.register(
             NodeidFilePlugin(config.getoption("nodeid_file")), "nodeid_file_plugin"
         )
+    if config.getoption("except_nodeid_file"):
+        others = NodeidFilePlugin(config.getoption("except_nodeid_file"), listed=False)
+        config.pluginmanager.register(others, "except_nodeid_file_plugin")
     if config.getoption("hw_classification") or HW_CLASSIFICATION_EXCLUDE:
         config.pluginmanager.register(
             HardwareClassificationPytestPlugin(
@@ -281,6 +344,16 @@ def pytest_configure(config: Config) -> None:
         config.pluginmanager.register(
             SerialReportPlugin(config.getoption("serial_report_file")),
             "serial_report_plugin",
+        )
+    if config.getoption("serial_list_file"):
+        config.pluginmanager.register(
+            SerialListPlugin(config.getoption("serial_list_file")),
+            "serial_list_plugin",
+        )
+    if config.getoption("subprocess_report_file"):
+        config.pluginmanager.register(
+            SubprocessReportPlugin(config.getoption("subprocess_report_file")),
+            "subprocess_report_plugin",
         )
     if config.getoption("multigpu_min_gpus"):
         config.pluginmanager.register(
@@ -548,9 +621,21 @@ def pytest_itemcollected(item: Any) -> None:
     per-item during collection, before pytest applies `-m` deselection, so the
     distributed CI configs can partition a file into multigpu and `not
     multigpu` halves without touching the test source.
+
+    Also marks the tests of test/distributed, test/dynamo, test/export,
+    test/inductor and test/onnx with their folder's name, so that a run can leave a
+    folder out, or have one alone: -m "not distributed and not onnx", -m dynamo.
+    And a test of test/distributed that fails is not run again in the same process,
+    whatever --reruns says, as test/run_test.py has it: there the second run hid
+    failures (https://github.com/pytorch/pytorch/issues/162978).
     """
     if _spawns_multiple_processes(getattr(item, "cls", None)):
         item.add_marker("multigpu")
+    for folder in ("distributed", "dynamo", "export", "inductor", "onnx"):
+        if item.nodeid.startswith(f"test/{folder}/"):
+            item.add_marker(folder)
+    if item.nodeid.startswith("test/distributed/"):
+        item.add_marker(pytest.mark.flaky(reruns=0))
 
 
 class MultiGpuMinFilterPlugin:

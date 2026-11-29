@@ -3,7 +3,14 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from typing import Any
+
+
+if importlib.util.find_spec("transformers") is None:
+    print("transformers not installed, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import transformers
 

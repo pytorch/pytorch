@@ -5,20 +5,26 @@ import sys
 from contextlib import closing
 
 import torch.distributed as dist
-import torch.distributed.launch as launch
-from torch.distributed.elastic.utils import get_socket_with_port
 
 
 if not dist.is_available():
     print("Distributed not available, skipping tests", file=sys.stderr)
     sys.exit(0)
 
+import torch.distributed.launch as launch
+from torch.distributed.elastic.utils import get_socket_with_port
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def path(script):

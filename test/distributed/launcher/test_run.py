@@ -19,6 +19,13 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest import mock
 from unittest.mock import MagicMock, Mock, patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import pytest
 
 import torch
@@ -29,15 +36,22 @@ from torch.distributed.elastic.multiprocessing.errors import ChildFailedError
 from torch.distributed.elastic.utils import get_socket_with_port
 from torch.distributed.elastic.utils.distributed import get_free_port
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     skipIfRocmVersionInRange,
     skipIfXpu,
     TEST_WITH_DEV_DBG_ASAN,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def launch_in_proc(args):
@@ -701,6 +715,9 @@ class ElasticLaunchVirtualRankTest(TestCase):
     # the conftest heuristic (see test/conftest.py) can't detect it; mark it
     # multigpu explicitly.
     @pytest.mark.multigpu
+    # A job that does not select by the marker gets here with one GPU: rank 1 then
+    # has no device.
+    @skip_if_lt_x_gpu(2)
     @skipIfRocmVersionInRange([7, 14], [10, 2], "rocprofiler-sdk visibility conflict")
     @skipIfXpu(
         msg="--virtual-local-rank does not set ZE_AFFINITY_MASK, so XPU workers are not isolated: https://github.com/intel/torch-xpu-ops/issues/5613"

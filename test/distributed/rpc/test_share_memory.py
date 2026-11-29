@@ -15,11 +15,29 @@ if not dist.is_available():
     sys.exit(0)
 
 import torch.distributed.rpc as rpc
+
+
+# Windows has no RPC: test/run_test.py leaves this file out there (WINDOWS_BLOCKLIST).
+if not rpc.is_available():
+    print("RPC not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch.multiprocessing.reductions as TorchMpReductions
 from torch import multiprocessing
 from torch.distributed.rpc.api import _use_rpc_pickler
 from torch.distributed.rpc.internal import _InternalRPCPickler
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    run_tests,
+    serialTestFile,
+    subprocessTestFile,
+    TestCase,
+)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so. It also gives each test of this file a process of its
+# own (--subprocess).
+pytestmark = serialTestFile() + subprocessTestFile()
 
 
 @contextlib.contextmanager

@@ -3,10 +3,17 @@
 import importlib
 import json
 import os
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed.checkpoint as dist_cp
-from torch import distributed as dist
 from torch.distributed.checkpoint._consolidate_hf_safetensors import (
     consolidate_safetensors_files_on_every_rank,
 )
@@ -20,6 +27,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -37,6 +45,11 @@ from torch.testing._internal.distributed.checkpoint_utils import (
 
 
 CHECKPOINT_DIR = "checkpoint"
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class MyTestModule(torch.nn.Module):

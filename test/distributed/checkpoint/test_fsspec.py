@@ -7,6 +7,13 @@ import sys
 import threading
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import fsspec
 import fsspec.asyn
 import fsspec.implementations.memory
@@ -17,7 +24,6 @@ from fsspec.implementations.cached import (
 from fsspec.implementations.dirfs import DirFileSystem
 
 import torch
-import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 from torch.distributed._shard.metadata import ShardMetadata
@@ -43,6 +49,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.distributed._shard.sharded_tensor import (
@@ -54,6 +61,11 @@ from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 BACKEND = torch.distributed.get_default_backend_for_device(device_type)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class _AsyncMemoryFileSystem(fsspec.asyn.AsyncFileSystem):

@@ -3,7 +3,15 @@
 # To run:
 # python test/distributed/test_cupy_as_tensor.py
 
+import sys
 from dataclasses import dataclass
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
@@ -17,8 +25,14 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     requires_cuda_p2p_access,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @dataclass

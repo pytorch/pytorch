@@ -3,9 +3,16 @@
 import copy
 import dataclasses
 import functools
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
-import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch.distributed._composable.replicate_with_fsdp import replicate
@@ -30,12 +37,18 @@ from torch.testing._internal.common_fsdp import (
 )
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     skipIfRocmVersionLessThan,
     TEST_HPU,
 )
 
 
 device = torch.device(get_devtype())
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestReplicateMixedPrecisionTraining(FSDPTestContinuous):

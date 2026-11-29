@@ -1,9 +1,16 @@
 # Owner(s): ["module: c10d"]
+import sys
 import unittest
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from functorch import make_fx
 from torch._inductor.decomposition import decompositions
 from torch._inductor.fx_passes.micro_pipeline_tp import (
@@ -43,6 +50,7 @@ from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_LINUX,
     parametrize,
     run_tests,
+    serialTestFile,
     TEST_WITH_ROCM,
     TEST_WITH_TORCHINDUCTOR,
     TEST_XPU,
@@ -57,6 +65,11 @@ from torch.testing._internal.inductor_utils import HAS_GPU
 device_type = (
     acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _make_post_grad_fx(f, *inps):

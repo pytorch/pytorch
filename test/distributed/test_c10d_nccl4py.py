@@ -1,19 +1,31 @@
 # Owner(s): ["oncall: distributed"]
 
 import os
+import sys
 import unittest
 from datetime import timedelta
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import WorkResult
 from torch.testing._internal.common_distributed import (
     MultiProcContinuousTest,
     MultiProcessTestCase,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_ROCM, TestCase
+from torch.testing._internal.common_utils import (
+    run_tests,
+    serialTestFile,
+    TEST_WITH_ROCM,
+    TestCase,
+)
 
 
 try:
@@ -28,6 +40,11 @@ except ImportError:
 # nccl4py imports cleanly on ROCm but dlopens libnccl.so.2 on first use, which
 # only NVIDIA ships.
 HAS_CUDA = torch.cuda.is_available() and not TEST_WITH_ROCM
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def skip_unless_nccl4py(func):

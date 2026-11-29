@@ -5,15 +5,22 @@ import copy
 import io
 import pathlib
 import pickle
+import sys
 import tempfile
 import unittest
 from multiprocessing.reduction import ForkingPickler
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from numpy.testing import assert_array_equal
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
@@ -48,6 +55,7 @@ from torch.testing._internal.common_utils import (
     IS_FBCODE,
     parametrize,
     run_tests,
+    serialTestFile,
     skipIfHpu,
     TestCase,
 )
@@ -64,6 +72,11 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 
 
 c10d_functional = torch.ops.c10d_functional
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class DummyMLP(torch.nn.Module):

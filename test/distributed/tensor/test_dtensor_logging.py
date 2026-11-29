@@ -1,9 +1,16 @@
 # Owner(s): ["oncall: distributed"]
 
 import logging
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
-import torch.distributed as dist
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import OpSchema
@@ -11,9 +18,15 @@ from torch.distributed.tensor.debug import _clear_sharding_prop_cache
 from torch.testing._internal.common_utils import (
     requires_accelerator,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @requires_accelerator

@@ -3,9 +3,15 @@
 import sys
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.nn as nn
-from torch import distributed as dist
 from torch.distributed.fsdp import BackwardPrefetch, FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp._common_utils import _get_handle_fqns_from_root
 from torch.distributed.fsdp._flat_param import HandleTrainingState
@@ -23,6 +29,7 @@ from torch.testing._internal.common_fsdp import FSDPTestContinuous
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
@@ -68,9 +75,6 @@ ENCODER_BEGIN_INDEX_FOR_PRE = 6
 ENCODER_BEGIN_INDEX_FOR_POST = 5
 ENCODER_PREFETCH_NUM = 5
 
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(
@@ -78,6 +82,11 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestBackwardPrefetch(FSDPTestContinuous):

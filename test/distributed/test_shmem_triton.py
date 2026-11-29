@@ -4,6 +4,13 @@
 
 import sys
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch.testing._internal.common_distributed import (
@@ -26,7 +33,6 @@ if (
 import triton.language as tl
 from triton.compiler.errors import CompilationError
 
-import torch.distributed as dist
 import torch.distributed._symmetric_memory._shmem_triton as shmem_triton
 from torch._C._distributed_c10d import _ShmemCompareOp, _ShmemSignalOp
 from torch._inductor.runtime.triton_compat import triton
@@ -35,6 +41,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     skipIfRocmVersionLessThan,
     TEST_WITH_ROCM,
@@ -43,6 +50,11 @@ from torch.testing._internal.inductor_utils import IS_H100, requires_triton
 
 
 shmem_backend = shmem_triton.get_shmem_backend_module()
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def requires_h100():

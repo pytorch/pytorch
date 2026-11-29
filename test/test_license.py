@@ -40,6 +40,7 @@ def _audit_fixture(
     manifest_body: str,
     files: list[tuple[str, str]],
     git: bool = True,
+    submodule: str | None = None,
 ) -> tuple[list[str], str | None]:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -55,6 +56,12 @@ def _audit_fixture(
         if git:
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        if submodule:
+            # A submodule that the commit records and that is not checked out.
+            modules = f'[submodule "s"]\n\tpath = {submodule}\n\turl = ./s\n'
+            (root / ".gitmodules").write_text(modules, encoding="utf-8")
+            entry = ["--add", "--cacheinfo", f"160000,{'1' * 40},{submodule}"]
+            subprocess.run(["git", "update-index", *entry], cwd=root, check=True)
         with patch("tools.linter.license_files_audit._MANIFEST_PATH", manifest):
             return audit_repo_license_files(root)
 
@@ -114,6 +121,20 @@ class TestLicense(TestCase):
         )
         self.assertIsNotNone(skip_reason)
         self.assertEqual(errors, [])
+
+    def test_audit_submodule_not_checked_out_skips(self) -> None:
+        """Most license files on disk, as other submodules leave them: a skip."""
+        present = [(f"third_party/dep{i}/LICENSE", "MIT\n") for i in range(10)]
+        listed = [p for p, _ in present] + ["third_party/sub/LICENSE"]
+        paths_literal = ", ".join(f'"{p}"' for p in listed)
+        errors, skip_reason = _audit_fixture(
+            f'license = "MIT"\nlicense-files = [{paths_literal}]',
+            f'excluded = []\n\n[[spdx]]\nexpression = "MIT"\npaths = [{paths_literal}]',
+            present,
+            submodule="third_party/sub",
+        )
+        self.assertEqual(errors, [])
+        self.assertIn("not checked out", skip_reason)
 
     def test_project_license_expression_flattens_and(self) -> None:
         spdx = {

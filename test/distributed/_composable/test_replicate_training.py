@@ -4,12 +4,19 @@ import contextlib
 import copy
 import functools
 import itertools
+import sys
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed._composable import checkpoint
 from torch.distributed._composable.replicate_with_fsdp import replicate
@@ -46,6 +53,7 @@ from torch.testing._internal.common_fsdp import (
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     run_tests,
+    serialTestFile,
     TEST_HPU,
     wrapSwapTensorsTest,
 )
@@ -63,6 +71,11 @@ from torch.testing._internal.common_fsdp import get_devtype
 
 
 device = torch.device(get_devtype())
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestReplicateForwardInputs(FSDPTestMultiThread):

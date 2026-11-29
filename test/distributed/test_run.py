@@ -9,18 +9,32 @@
 
 import io
 import os
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.util import find_spec
 from unittest.mock import MagicMock, patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch.distributed.run as run
 from torch.distributed.launcher.api import launch_agent, LaunchConfig
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class RunTest(TestCase):

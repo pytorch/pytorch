@@ -4,8 +4,14 @@ import copy
 import sys
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch._utils import _get_device_module
 from torch.distributed.fsdp import BackwardPrefetch, CPUOffload, MixedPrecision
@@ -20,6 +26,7 @@ from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     TEST_CUDA,
     TEST_WITH_DEV_DBG_ASAN,
 )
@@ -27,9 +34,6 @@ from torch.testing._internal.common_utils import (
 
 device_type = torch.device(get_devtype())
 
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 if TEST_WITH_DEV_DBG_ASAN:
     print(
@@ -37,6 +41,11 @@ if TEST_WITH_DEV_DBG_ASAN:
         file=sys.stderr,
     )
     sys.exit(0)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class LinearUnusedInput(nn.Linear):

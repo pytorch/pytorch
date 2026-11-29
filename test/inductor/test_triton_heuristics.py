@@ -759,6 +759,8 @@ class TestTritonHeuristics(TestCase):
             persistent({"max_autotune": True}),
         )
 
+    # The hash of Triton's backend is part of the result: Triton needs a GPU for it.
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
     @parametrize(
         "max_autotune_pointwise,max_autotune_reduction,expected",
         [

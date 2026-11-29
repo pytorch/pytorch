@@ -1,12 +1,19 @@
 # Owner(s): ["module: c10d"]
 import gc
 import re
+import sys
 import threading
 import unittest
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 from torch._C import FileCheck
 from torch._inductor.utils import fresh_cache, run_and_get_code, run_and_get_triton_code
@@ -30,6 +37,7 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
     IS_LINUX,
     run_tests,
+    serialTestFile,
     TEST_WITH_TORCHINDUCTOR,
     TestCase,
 )
@@ -37,27 +45,32 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.inductor_utils import HAS_GPU
 
 
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
+
+
 def load_test_module(name):
+    import importlib.util
     import sys
-    from importlib.machinery import SourceFileLoader
     from pathlib import Path
     from unittest import mock
 
     testdir = Path(__file__).absolute().parent.parent
+    path = testdir / f"{name.replace('.', '/')}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
     with mock.patch("sys.path", [*sys.path, str(testdir)]):
-        return SourceFileLoader(
-            name, str(testdir / f"{name.replace('.', '/')}.py")
-        ).load_module()
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return module
 
 
 AOTIRunnerUtil = load_test_module("inductor.test_aot_inductor_utils").AOTIRunnerUtil
-
-import sys
-
-
-if not dist.is_available():
-    print("distributed package not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 
 
 @requires_accelerator_dist_backend()

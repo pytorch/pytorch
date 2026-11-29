@@ -1,0 +1,294 @@
+# Owner(s): ["module: ci"]
+#
+# One build of experimental-unstable.yml: built, then tested in each of its environments,
+# where it has any.
+name: tci-wheel
+
+on:
+  workflow_call:
+    inputs:
+      build:
+        required: true
+        type: string
+        description: The fields of the build as JSON, an entry of the table of experimental-unstable.yml.
+
+env:
+  # The compiler cache that the builds on main fill.
+  SCCACHE_BUCKET: ossci-compiler-cache-circleci-v2
+  SCCACHE_REGION: us-east-1
+  # The wheel's name among the files of the run: with its variant, where the build has
+  # one, since two wheels can be for the same Python.
+  WHEEL: wheel-${{ fromJSON(inputs.build).os }}-${{ fromJSON(inputs.build).cpu_architecture }}${{ fromJSON(inputs.build).accelerator && format('-{0}', fromJSON(inputs.build).accelerator) || '' }}${{ fromJSON(inputs.build).python_version && format('-python{0}', fromJSON(inputs.build).python_version) || '' }}${{ fromJSON(inputs.build).variant && format('-{0}', fromJSON(inputs.build).variant) || '' }}
+
+jobs:
+  pick-builder:
+    # The machine of the build, chosen right before it: one of the builders that its
+    # entry names, by their queues at this moment, as HUD and the ci database have
+    # them, and none whose clusters take no job, as during maintenance: Grafana has
+    # what they say, and the database's answers. On a
+    # machine of GitHub's, as main's job that chooses its runners is
+    # (_runner-determinator.yml), and in GitHub's environment `tci`, which holds the
+    # tokens that HUD and Grafana ask for: no job that builds or runs tests has them.
+    runs-on: ubuntu-24.04
+    environment: tci
+    outputs:
+      machines: ${{ steps.choose.outputs.machines }}
+      started: ${{ steps.clock.outputs.started }}
+    steps:
+      # When the run started, in seconds since 1970: this job is the first of the
+      # build, on a machine that GitHub hands out within seconds. The plans of the
+      # shards count their hour from it. A job that is run again without this
+      # one counts from this one's last run.
+      - id: clock
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools/tci
+          sparse-checkout-cone-mode: false
+      - id: choose
+        env:
+          BUILD: ${{ inputs.build }}
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+        run: |
+          printf '[%s]' "$BUILD" > "$RUNNER_TEMP/builds.json"
+          python3 -m tools.tci.machines builder "$RUNNER_TEMP/builds.json" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: pick-builder
+    # Also where no machine was chosen: on the first of its builders then.
+    if: ${{ !cancelled() }}
+    name: build
+    # The one of its builders that was chosen for the build, else the first.
+    runs-on: ${{ fromJSON(needs.pick-builder.outputs.machines || '{}')[join(fromJSON(inputs.build).builder, ' ')] || fromJSON(inputs.build).builder[0] }}
+    # In the image of the build. macOS and Windows have none: they build on the machine.
+    container:
+      image: ${{ fromJSON(inputs.build).image || '' }}
+    defaults:
+      run:
+        # Also on Windows, whose own shell is another.
+        shell: bash
+    steps:
+      # Windows: before the checkout, for the long paths and the links of the tree.
+      - if: fromJSON(inputs.build).os == 'windows'
+        run: |
+          git config --global core.longpaths true
+          git config --global core.symlinks true
+          git config --global core.ignorecase false
+          git config --global core.fsmonitor false
+      # Windows: the tree and the build on the machine's own disk, which is empty and
+      # writes files several times faster than the system disk, a network volume
+      # restored from the machines' image. It becomes the folder above the workspace,
+      # so that no path changes: the compiler cache has main's paths in its keys. Not
+      # the workspace itself: a new volume has a system folder, which the checkout
+      # could not delete. The workspace stays on the system disk where Python would
+      # find it under another path, and on a machine whose own disk a job has had: a
+      # machine is kept for later jobs, with a new system disk and its own as it was.
+      - if: fromJSON(inputs.build).os == 'windows'
+        shell: powershell
+        # Not in the workspace, which is deleted for a moment.
+        working-directory: ${{ runner.temp }}
+        run: |
+          $workspace = $env:GITHUB_WORKSPACE
+          $above = Split-Path $workspace
+          try {
+            $disk = Get-Disk | Where-Object FriendlyName -like '*EC2 NVMe*' |
+              Where-Object PartitionStyle -eq 'RAW' | Select-Object -First 1
+            if (-not $disk) {
+              Write-Host 'the workspace stays: the machine has no disk of its own left'
+              exit 0
+            }
+            [IO.Directory]::Delete($workspace)
+            $new = $disk | Initialize-Disk -PartitionStyle GPT -PassThru |
+              New-Partition -UseMaximumSize
+            $new | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null
+            $new | Add-PartitionAccessPath -AccessPath $above
+            $mounted = $true
+            New-Item -ItemType Directory -Path $workspace | Out-Null
+            $resolve = 'import os, sys; print(os.path.realpath(sys.argv[1]))'
+            $real = C:\Jenkins\Miniconda3\python.exe -c $resolve $workspace
+            if ($real -ne $workspace) { throw "Python finds the workspace at $real" }
+            Write-Host "the workspace is on disk $($disk.Number), $($disk.FriendlyName)"
+          } catch {
+            Write-Host "::warning::the workspace stays on the system disk: $_"
+            if ($mounted) {
+              $new | Remove-PartitionAccessPath -AccessPath $above -Confirm:$false
+            }
+          }
+          New-Item -ItemType Directory -Force -Path $workspace | Out-Null
+          # Not Python's exit code, with which GitHub would end the step.
+          exit 0
+      # Linux only: the machines of macOS and Windows have a role of their own, which
+      # reaches the compiler cache of main's builds there and the wheel's bucket.
+      - if: fromJSON(inputs.build).os == 'linux'
+        uses: aws-actions/configure-aws-credentials@8df5847569e6427dd6c4fb1cf565c83acfa8afa7
+        with:
+          role-to-assume: arn:aws:iam::308535385114:role/arc
+          aws-region: us-east-1
+      # Linux: in a container the checkout is another user's.
+      - if: fromJSON(inputs.build).os == 'linux'
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # One process per submodule, with the token that checkout left in .git/config.
+      - run: |
+          auth=$(git config --get http.https://github.com/.extraheader)
+          git submodule init -q
+          git submodule status | awk '{print $2}' |
+            xargs -P 8 -n 1 git -c "http.https://github.com/.extraheader=$auth" submodule update --init --depth=1 --recursive --
+      # macOS: the Python of main's jobs there with what they install, as their action
+      # sets it up (setup-python of pytorch/test-infra): Homebrew's Python of that
+      # version, the packages in an environment of the job's own. Not the action
+      # itself: a job fetches every action that its workflow names, also one it skips,
+      # and on Windows that repository takes 3 minutes. Then sccache as main's build has
+      # it: the compilers on PATH are the stubs that the function of
+      # .ci/pytorch/macos-build.sh writes. The build starts a compiler through sccache,
+      # and a stub runs the compiler of /usr/bin, through sccache where sccache did not
+      # start it. The key of an object in the cache has the hash of its compiler, here
+      # of the stub: main's objects are under main's stub, to the byte. Its machines
+      # are kept between jobs: a server that an earlier job left running would cache
+      # under that job's key.
+      - if: fromJSON(inputs.build).os == 'macos'
+        env:
+          PYTHON: ${{ fromJSON(inputs.build).python_version }}
+        run: |
+          brew update
+          brew install "python@$PYTHON"
+          VENV_PATH=$(mktemp -d "$RUNNER_TEMP/venv-XXXXXX")
+          "$(brew --prefix)/bin/python$PYTHON" -m venv "$VENV_PATH"
+          "$VENV_PATH/bin/python" -m pip install -r .ci/docker/requirements-ci.txt
+          echo "VENV_PATH=$VENV_PATH" >> "$GITHUB_ENV"
+          if [ "$(/usr/local/bin/sccache --version 2>/dev/null)" != "sccache 0.4.1" ]; then
+            sudo curl --retry 3 --retry-all-errors "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" --output /usr/local/bin/sccache
+            sudo chmod +x /usr/local/bin/sccache
+          fi
+          /usr/local/bin/sccache --stop-server || true
+          eval "$(sed -n '/^function write_sccache_stub() {$/,/^}$/p' .ci/pytorch/macos-build.sh)"
+          mkdir -p "$RUNNER_TEMP/tci-compilers"
+          write_sccache_stub "$RUNNER_TEMP/tci-compilers/clang"
+          write_sccache_stub "$RUNNER_TEMP/tci-compilers/clang++"
+          printf '%s\n' /usr/local/bin "$VENV_PATH/bin" "$RUNNER_TEMP/tci-compilers" >> "$GITHUB_PATH"
+      - if: fromJSON(inputs.build).packages
+        run: python -m pip install ${{ fromJSON(inputs.build).packages }}
+      - if: fromJSON(inputs.build).os != 'windows' && fromJSON(inputs.build).accelerator != 'rocm' && fromJSON(inputs.build).accelerator != 'xpu'
+        run: env ${{ fromJSON(inputs.build).flags }} python -m build --wheel --no-isolation
+      # ROCm, as .ci/pytorch/build.sh builds it on main: in the environment the image
+      # keeps for it, the sources as HIP, and beside torch the wheel of the composable
+      # kernels that the tests of inductor's CK backend import.
+      - if: fromJSON(inputs.build).accelerator == 'rocm'
+        run: |
+          # shellcheck disable=SC1091
+          . /etc/rocm_env.sh
+          unset HIP_PLATFORM
+          python tools/amd_build/build_amd.py
+          env ${{ fromJSON(inputs.build).flags }} python -m build --wheel --no-isolation
+          # shellcheck disable=SC1091
+          . .ci/pytorch/rocm_utils.sh
+          build_rocm_ck_wheel dist/
+      # XPU, as .ci/pytorch/build.sh builds it on main: in the environment of the oneAPI
+      # that the image has, and with its check that the wheel has XPU, without which a
+      # wheel builds too.
+      - if: fromJSON(inputs.build).accelerator == 'xpu'
+        run: |
+          # The flags first: oneAPI's environment puts its own folders before the prefix
+          # that they name for CMake.
+          export ${{ fromJSON(inputs.build).flags }}
+          # shellcheck disable=SC1091
+          . /opt/intel/oneapi/compiler/latest/env/vars.sh
+          # shellcheck disable=SC1091
+          . /opt/intel/oneapi/umf/latest/env/vars.sh
+          # shellcheck disable=SC1091
+          . /opt/intel/oneapi/ccl/latest/env/vars.sh
+          # shellcheck disable=SC1091
+          if [ -f /opt/intel/oneapi/mpi/latest/env/vars.sh ]; then . /opt/intel/oneapi/mpi/latest/env/vars.sh; fi
+          # shellcheck disable=SC1091
+          . /opt/intel/oneapi/pti/latest/env/vars.sh
+          # Kept for the import that ends the job: by it the wheel finds oneAPI's libraries.
+          echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          python -m build --wheel --no-isolation
+          python -m pip install --no-index --no-deps dist/*.whl
+          cd dist
+          python -c 'import torch; exit(0 if torch.xpu._is_compiled() else 1)'
+      - if: fromJSON(inputs.build).os != 'windows'
+        run: sccache --show-stats
+      # Windows, as main builds it: the Python of main's jobs there, then main's build
+      # script, which sets up Visual Studio and the compiler cache before it builds.
+      - if: fromJSON(inputs.build).os == 'windows'
+        uses: ./.github/actions/setup-win
+        with:
+          cuda-version: cpu
+      - if: fromJSON(inputs.build).os == 'windows'
+        run: env ${{ fromJSON(inputs.build).flags }} .ci/pytorch/win-build.sh
+      # The wheel is for the tests of the build: a build without tests uploads nothing.
+      - if: fromJSON(inputs.build).tests
+        uses: seemethere/upload-artifact-s3@baba72d0712b404f646cebe0730933554ebce96a # v5.1.0
+        with:
+          name: ${{ env.WHEEL }}
+          path: dist/*.whl
+          s3-bucket: gha-artifacts
+          retention-days: 1
+          if-no-files-found: error
+      # The last step of a build: its wheel is installed and imported once on the machine
+      # that built it, away from the source tree, with one operation on a tensor. Main
+      # does as much after its debug build, since a wheel that built and could not be
+      # imported (https://github.com/pytorch/pytorch/issues/164297). The jobs of the
+      # tests start when it has passed. With the build's `variables`, where it has any:
+      # what a process is started with to import this wheel.
+      - run: |
+          python -m pip install --no-index --no-deps dist/*.whl
+          cd /
+          env ${{ fromJSON(inputs.build).variables }} python -c "import torch; print(torch.__version__, torch.randn(416) + 3.14)"
+      # macOS: the job's environment is removed, as that action removes its own.
+      - if: always() && fromJSON(inputs.build).os == 'macos'
+        run: |
+          if [ -n "$VENV_PATH" ]; then sudo -n rm -rf "$VENV_PATH" || rm -rf "$VENV_PATH"; fi
+
+  pick-collectors:
+    needs: build
+    # The machines of the jobs that list the tests, chosen when the wheel is built,
+    # since they start then: not for a build without tests. As the job `pick-builder`
+    # above chooses the builder.
+    if: fromJSON(inputs.build).tests
+    runs-on: ubuntu-24.04
+    environment: tci
+    outputs:
+      machines: ${{ steps.choose.outputs.machines }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: tools/tci
+          sparse-checkout-cone-mode: false
+      - id: choose
+        env:
+          BUILD: ${{ inputs.build }}
+          HUD_API_TOKEN: ${{ secrets.HUD_API_TOKEN }}
+          GRAFANA_TOKEN: ${{ secrets.GRAFANA_TOKEN }}
+        run: |
+          printf '[%s]' "$BUILD" > "$RUNNER_TEMP/builds.json"
+          python3 -m tools.tci.machines collector "$RUNNER_TEMP/builds.json" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: [pick-builder, build, pick-collectors]
+    # After the build, when there is a wheel: not for a build without tests, nor where
+    # it failed. Also where no collector was chosen: a job then has the first of its
+    # list. GitHub lists a job that it skips by its name as it is written here, the
+    # expression not evaluated.
+    if: ${{ !cancelled() && needs.build.result == 'success' && fromJSON(inputs.build).tests }}
+    # Not the environment's name: the list of a run's jobs shows a job under its build by
+    # the last part of its name alone, so the jobs of _tci-environment.yml name their
+    # environment. With a value of the matrix: to a name without one GitHub adds the
+    # entry's fields.
+    name: ${{ matrix.device && 'test' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # An entry for each environment of the build: the tests of a device against it.
+        include: ${{ fromJSON(inputs.build).tests }}
+    # The tests of an environment are listed, then run in shards. A call for each, so
+    # that an environment's tests start when its own list is done.
+    uses: ./.github/workflows/_tci-environment.yml
+    with:
+      build: ${{ inputs.build }}
+      environment: ${{ toJSON(matrix) }}
+      machines: ${{ needs.pick-collectors.outputs.machines }}
+      started: ${{ needs.pick-builder.outputs.started }}
+    secrets: inherit

@@ -4,12 +4,19 @@ import copy
 import gc
 import inspect
 import os
+import sys
 import types
 import weakref
 from datetime import timedelta
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._C._distributed_c10d import (
     _create_work_from_future,
     ErrorType,
@@ -31,6 +38,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 
@@ -53,6 +61,11 @@ _CONFIG_COLLECTIVES = {
     "_reduce_scatter_base": "reduce_scatter_single",
     "all_to_all_single": "all_to_all_single",
 }
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _collective_inputs(name):

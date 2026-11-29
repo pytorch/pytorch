@@ -8630,14 +8630,15 @@ class TestPrecompileRuntimeCache(TestCase):
         digest = hashlib.sha256(payload).hexdigest()
         if damage == "sha":
             digest = hashlib.sha256(b"other").hexdigest()
+        frozen: dict[str, bytes] = {}
         with (
-            mock.patch.object(_runtime_cache, "_frozen_cpp_kernels", {}),
+            mock.patch.object(_runtime_cache, "_frozen_cpp_kernels", frozen),
             self.assertRaisesRegex(
                 RuntimeError, "Corrupt" if damage == "sha" else "Invalid"
             ),
         ):
             _runtime_cache.InductorCppCacheArtifact(digest, payload).populate_cache()
-        self.assertEqual(_runtime_cache._frozen_cpp_kernels, {})
+        self.assertEqual(frozen, {})
 
     @parametrize("build_separate", (False, True))
     @parametrize("precompile_headers", (False, True))
@@ -8734,7 +8735,9 @@ class TestPrecompileRuntimeCache(TestCase):
         from torch.compiler import _runtime_cache
 
         pc = torch.compiler.precompile
-        triton_cache = _runtime_cache._triton_runtime_cache()
+        # Under HAS_TRITON, as _producer_triton_cache: with the package and no GPU
+        # it leaves Triton's cache where it is, and nothing lands in "consumer".
+        triton_cache = _runtime_cache._triton_runtime_cache() if HAS_TRITON else None
         late = {}
 
         def write_late_native_dependency():

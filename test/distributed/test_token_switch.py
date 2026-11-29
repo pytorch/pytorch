@@ -9,8 +9,14 @@ import sys
 import unittest
 from dataclasses import dataclass
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed._token_switch import (
     _import_mori,
@@ -33,12 +39,18 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TestCase,
 )
 
 
 log = logging.getLogger(__name__)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _nccl_ep_available() -> bool:

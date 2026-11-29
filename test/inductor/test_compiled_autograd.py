@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import functools
+import importlib.util
 import io
 import itertools
 import logging
@@ -13,7 +14,6 @@ import sys
 import tempfile
 import unittest
 from copy import deepcopy
-from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from string import Template
 from unittest import mock
@@ -2508,10 +2508,13 @@ main()
                 f, compiler_fn=compiler_fn_with_op_check, compile_fn=False
             )
 
+    # Each test below names its autograd function for itself: the extensions that a
+    # process loads must not define the same struct. On macOS the second one would
+    # run the code of the first.
     @scoped_load_inline
     def test_autograd_cpp_node_non_traceable(self, load_inline):
         cpp_source = """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct NonTraceableFunction : public torch::autograd::Function<NonTraceableFunction> {
   static constexpr bool is_traceable = false;
 
   static torch::Tensor forward(
@@ -2528,7 +2531,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(torch::Tensor x) {
-  return CustomOpAutogradFunction::apply(x);
+  return NonTraceableFunction::apply(x);
 }
 
 TORCH_LIBRARY(test_non_traceable_autograd_cpp_node, m) {
@@ -2560,7 +2563,7 @@ TORCH_LIBRARY(test_non_traceable_autograd_cpp_node, m) {
     def test_autograd_cpp_node_basic(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct BasicFunction_$is_traceable : public torch::autograd::Function<BasicFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2577,7 +2580,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(torch::Tensor x) {
-  return CustomOpAutogradFunction::apply(x);
+  return BasicFunction_$is_traceable::apply(x);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_basic_$is_traceable, m) {
@@ -2616,7 +2619,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_basic_$is_traceable, m) {
     def test_autograd_cpp_node_id(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct IdFunction_$is_traceable : public torch::autograd::Function<IdFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2632,7 +2635,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
   }
 };
 
-struct CustomOpAutogradFunction2 : public torch::autograd::Function<CustomOpAutogradFunction2> {
+struct IdFunction2_$is_traceable : public torch::autograd::Function<IdFunction2_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2649,11 +2652,11 @@ struct CustomOpAutogradFunction2 : public torch::autograd::Function<CustomOpAuto
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(torch::Tensor x) {
-  return CustomOpAutogradFunction::apply(x);
+  return IdFunction_$is_traceable::apply(x);
 }
 
 torch::Tensor custom_op_backed_by_autograd_fn2(torch::Tensor x) {
-  return CustomOpAutogradFunction2::apply(x);
+  return IdFunction2_$is_traceable::apply(x);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_id_$is_traceable, m) {
@@ -2727,7 +2730,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_id_$is_traceable, m) {
     def test_autograd_cpp_node_saved_basic(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct SavedBasicFunction_$is_traceable : public torch::autograd::Function<SavedBasicFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2771,7 +2774,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(const torch::Tensor& x, const torch::Tensor& y, const torch::Tensor& fixed) {
-  return CustomOpAutogradFunction::apply(x, y, fixed);
+  return SavedBasicFunction_$is_traceable::apply(x, y, fixed);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_saved_basic_$is_traceable, m) {
@@ -2811,7 +2814,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_saved_basic_$is_traceable, m) {
     def test_autograd_cpp_node_saved_dynamic(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct SavedDynamicFunction_$is_traceable : public torch::autograd::Function<SavedDynamicFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2837,7 +2840,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(const torch::Tensor& x) {
-  return CustomOpAutogradFunction::apply(x);
+  return SavedDynamicFunction_$is_traceable::apply(x);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_saved_dynamic_$is_traceable, m) {
@@ -2876,7 +2879,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_saved_dynamic_$is_traceable, m) {
     def test_autograd_cpp_node_saved_int(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct SavedIntFunction_$is_traceable : public torch::autograd::Function<SavedIntFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2905,7 +2908,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(const torch::Tensor& x, int64_t y) {
-  return CustomOpAutogradFunction::apply(x, y);
+  return SavedIntFunction_$is_traceable::apply(x, y);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_saved_int_$is_traceable, m) {
@@ -2943,7 +2946,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_saved_int_$is_traceable, m) {
     def test_autograd_cpp_node_saved_float(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct SavedFloatFunction_$is_traceable : public torch::autograd::Function<SavedFloatFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
 
   static torch::Tensor forward(
@@ -2972,7 +2975,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(const torch::Tensor& x, double z) {
-  return CustomOpAutogradFunction::apply(x, z);
+  return SavedFloatFunction_$is_traceable::apply(x, z);
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_saved_float_$is_traceable, m) {
@@ -3014,7 +3017,7 @@ TORCH_LIBRARY(test_autograd_cpp_node_saved_float_$is_traceable, m) {
     def test_autograd_cpp_node_data_dependent(self, load_inline, is_traceable):
         cpp_source = Template(
             """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct DataDependentFunction_$is_traceable : public torch::autograd::Function<DataDependentFunction_$is_traceable> {
   static constexpr bool is_traceable = $is_traceable;
   static int iteration;
 
@@ -3067,14 +3070,14 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
   }
 };
 
-int CustomOpAutogradFunction::iteration = 0;
+int DataDependentFunction_$is_traceable::iteration = 0;
 
 torch::autograd::variable_list custom_op_backed_by_autograd_fn(const torch::Tensor& x, const torch::Tensor& y) {
-  return CustomOpAutogradFunction::apply(x, y);
+  return DataDependentFunction_$is_traceable::apply(x, y);
 }
 
 void reset() {
-    CustomOpAutogradFunction::iteration = 0;
+    DataDependentFunction_$is_traceable::iteration = 0;
 }
 
 TORCH_LIBRARY(test_autograd_cpp_node_data_dependent_$is_traceable, m) {
@@ -3387,7 +3390,7 @@ main()
     @requires_cuda_and_triton
     def test_cudagraphs_cpu_scalar_used_in_cpp_custom_op(self, load_inline):
         cpp_source = """
-struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutogradFunction> {
+struct CpuScalarFunction : public torch::autograd::Function<CpuScalarFunction> {
   static constexpr bool is_traceable = true;
 
   static torch::Tensor forward(
@@ -3415,7 +3418,7 @@ struct CustomOpAutogradFunction : public torch::autograd::Function<CustomOpAutog
 };
 
 torch::Tensor custom_op_backed_by_autograd_fn(const torch::Tensor& x) {
-  return CustomOpAutogradFunction::apply(x);
+  return CpuScalarFunction::apply(x);
 }
 
 TORCH_LIBRARY(test_cudagraphs_cpu_scalar_used_in_cpp_custom_op, m) {
@@ -5398,10 +5401,17 @@ copy_.default""",
 
 def load_test_module(name):
     testdir = Path(__file__).absolute().parent.parent
+    path = testdir / f"{name.replace('.', '/')}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
     with mock.patch("sys.path", [*sys.path, str(testdir)]):
-        return SourceFileLoader(
-            name, str(testdir / f"{name.replace('.', '/')}.py")
-        ).load_module()
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+    return module
 
 
 def make_wrapped(fn, ctx_fns):

@@ -2,10 +2,18 @@
 # Owner(s): ["oncall: distributed"]
 
 import os
+import sys
 import unittest
 from collections.abc import Callable
 from functools import wraps
 from typing import Any
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import numpy as np
 
@@ -18,7 +26,12 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import run_tests, serialTestFile, TestCase
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 # wrapper to check xla test requirements

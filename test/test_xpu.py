@@ -4295,10 +4295,13 @@ class TestXPUAPISanity(TestCase):
         config = torch.__config__.show()
         value = re.search(r"USE_XPU=([^,]+)", config)
         self.assertIsNotNone(value)
+        # A build without distributed has no is_xccl_available
+        dist = torch.distributed
+        has_xccl = dist.is_available() and dist.is_xccl_available()
         if torch.xpu._is_compiled():
             self.assertTrue(value.group(1) in ["ON", "1"])
             value = re.search(r"USE_XCCL=([^,]+)", config)
-            if torch.distributed.is_xccl_available():
+            if has_xccl:
                 self.assertTrue(value.group(1) in ["ON", "1"])
             else:
                 self.assertTrue(value.group(1) in ["OFF", "0"])
@@ -4306,7 +4309,7 @@ class TestXPUAPISanity(TestCase):
             self.assertEqual(value.group(1), torch.version.xpu)
         else:
             self.assertTrue(value.group(1) in ["OFF", "0"])
-            self.assertFalse(torch.distributed.is_xccl_available())
+            self.assertFalse(has_xccl)
             value = re.search(r"USE_XCCL=([^,]+)", config)
             self.assertIsNotNone(value)
             self.assertTrue(value.group(1) in ["OFF", "0"])

@@ -1,5 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 import tempfile
 import threading
 import time
@@ -8,9 +9,20 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch.multiprocessing as mp
 from torch.distributed._transport import new_transport, register_transport, Transport
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import run_tests, serialTestFile, TestCase
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class _Transport(Transport):

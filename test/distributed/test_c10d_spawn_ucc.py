@@ -1,16 +1,33 @@
 # Owner(s): ["oncall: distributed"]
 
 
+import sys
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from test_c10d_spawn import _torch_dist_nn_available, TestDistributedNNFunctions
 
 import torch.distributed as c10d
 from torch.testing._internal.common_distributed import requires_ucc, skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle,
     skip_but_pass_in_sandcastle_if,
+    subprocessTestFile,
     TEST_WITH_DEV_DBG_ASAN,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so. It also gives each test of this file a process of its
+# own (--subprocess).
+pytestmark = serialTestFile() + subprocessTestFile()
 
 
 NO_UCC = not hasattr(c10d, "ProcessGroupUCC")

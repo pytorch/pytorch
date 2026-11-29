@@ -4,13 +4,20 @@
 import copy
 import random
 import re
+import sys
 import threading
 import warnings
 from functools import partial
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch._dynamo
-import torch.distributed as dist
 import torch.testing._internal.common_methods_invocations as common_ops
 from torch.distributed._local_tensor import LocalTensorMode, reconcile_args
 from torch.distributed.tensor import (
@@ -36,6 +43,7 @@ from torch.testing._internal.common_utils import (
     np,
     run_tests,
     SEED,
+    serialTestFile,
     suppress_warnings,
     TEST_NUMPY,
     TestCase,
@@ -58,6 +66,11 @@ common_ops.L = 24
 common_ops.M = 12
 common_ops.S = 4
 common_ops.XS = 2
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def repurpose_ops(op_db, base_test_name, derived_test_name):

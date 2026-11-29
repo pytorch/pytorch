@@ -24,8 +24,15 @@ errors.
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import sys
 from typing import TYPE_CHECKING
+
+
+if importlib.util.find_spec("onnxruntime") is None:
+    print("onnxruntime not installed, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import error_reproduction
 import numpy as np

@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 import gc
+import sys
 import unittest
 
 from attn_ft import BertSelfAttention as BertSelfAttentionA, Linear
@@ -604,6 +605,10 @@ class TestMin(TestBase):
         i, j = dims(sizes=[3, 3])
         self.assertEqual((i == j).sum((i, j)), 3)
 
+    @unittest.skipIf(
+        sys.version_info >= (3, 13),
+        "functorch.dim reads no name from STORE_FAST_LOAD_FAST, which stores `z` here",
+    )
     def test_dims_with_size(self):
         x = dims(3)
         self.assertEqual(len(x), 3)

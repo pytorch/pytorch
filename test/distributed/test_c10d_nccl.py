@@ -21,6 +21,13 @@ from enum import auto, Enum
 from itertools import chain, product
 from unittest import mock, SkipTest
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch
 import torch.distributed as c10d
 import torch.distributed._functional_collectives as _functional_collectives
@@ -52,7 +59,6 @@ from test_c10d_common import (
     ModuleForDdpCommHook,
 )
 
-import torch.distributed as dist
 import torch.distributed.algorithms.ddp_comm_hooks.default_hooks as default
 import torch.distributed.algorithms.ddp_comm_hooks.powerSGD_hook as powerSGD
 import torch.nn.functional as F
@@ -104,6 +110,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     retry_on_connect_failures,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle,
     skip_but_pass_in_sandcastle_if,
     skipIfRocm,
@@ -151,6 +158,11 @@ elif device_type == "xpu":
     BACKEND_ENV_PREFIX = "TORCH_XCCL"
     FR_ENV_PREFIX = "TORCH_FR"
     EVENT_CACHE_ENV = "TORCH_XCCL_XPU_EVENT_CACHE"
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _pg_options():

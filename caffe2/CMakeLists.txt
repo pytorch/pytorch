@@ -1928,6 +1928,10 @@ if(BUILD_STATIC_RUNTIME_BENCHMARK)
   add_executable(static_runtime_test "${STATIC_RUNTIME_TEST_SRCS}")
   target_link_libraries(static_runtime_bench torch_library benchmark)
   target_link_libraries(static_runtime_test torch_library gtest_main gtest)
+  if(INSTALL_TEST)
+    set_target_properties(static_runtime_test PROPERTIES INSTALL_RPATH "${CMAKE_INSTALL_RPATH}:${_rpath_portable_origin}/../lib")
+    install(TARGETS static_runtime_test DESTINATION bin)
+  endif()
 endif()
 
 # The vec tests compare vectorized code and scalar references compiled in the

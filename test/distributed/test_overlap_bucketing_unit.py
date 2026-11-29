@@ -7,10 +7,16 @@ import unittest
 from collections.abc import Callable
 from unittest.mock import patch
 
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 import torch._dynamo
 import torch._dynamo.logging
 import torch._dynamo.test_case
-import torch.distributed as dist
 import torch.fx as fx
 
 # for some reason importing functional collectives after dynamo breaks collectives handling!
@@ -30,6 +36,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.inductor_utils import HAS_GPU
@@ -48,6 +55,11 @@ import torch._dynamo.test_case
 
 
 # for some reason importing functional collectives after dynamo breaks collectives handling!
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @requires_accelerator_dist_backend(["nccl", "xccl"])

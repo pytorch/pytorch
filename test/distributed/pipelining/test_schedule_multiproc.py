@@ -3,10 +3,18 @@
 import copy
 import logging
 import os
+import sys
 import weakref
 from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
 from unittest import mock
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from model_registry import (
     ConditionalGradStack,
@@ -24,7 +32,6 @@ from schedule_registry import (
 )
 
 import torch
-import torch.distributed as dist
 import torch.distributed.config as dist_config
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
@@ -66,6 +73,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TEST_MULTIACCELERATOR,
 )
@@ -80,6 +88,11 @@ none_grad_microbatches = 8
 torch.manual_seed(0)
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 backend = dist.get_default_backend_for_device(device_type)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @dataclass

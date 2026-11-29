@@ -2,11 +2,18 @@
 # Owner(s): ["oncall: distributed"]
 
 import itertools
+import sys
 from copy import deepcopy
 from typing import NamedTuple
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn.functional as F
 from torch.distributed._local_tensor import maybe_run_for_local_tensor
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
@@ -35,6 +42,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
@@ -55,6 +63,11 @@ reduce_scatter, all_gather, all_reduce = (
     c10d_functional.all_gather_into_tensor,
     c10d_functional.all_reduce,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class ExpCommCounts(NamedTuple):

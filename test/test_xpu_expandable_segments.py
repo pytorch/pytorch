@@ -2,9 +2,16 @@
 import pathlib
 import sys
 
+import torch
+
+
+# test_xpu.py has the class of its tests of the device only where there is one.
+if not torch.xpu.is_available():
+    print("XPU not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
 from test_xpu import TestXpu, TestXpuOpsXPU  # noqa: F401
 
-import torch
 from torch.testing._internal.common_utils import IS_WINDOWS, run_tests
 
 

@@ -1,7 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from typing import cast
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -21,9 +29,15 @@ from torch.distributed.checkpoint.metadata import (
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.distributed.checkpoint_utils import with_temp_dir
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class _TensorLikeWithoutStride:

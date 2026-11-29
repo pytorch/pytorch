@@ -1649,6 +1649,10 @@ def _run_tests(argv=None):
         )
 
         failed_tests = []
+        # With -x the first test that fails ends the run, as where the tests share a
+        # process, and its process is not started again: the runner that gave -x
+        # runs the test again itself, alone (--rs of test/conftest.py).
+        stop = "-x" in argv
 
         for test_case_full_name in test_cases:
 
@@ -1661,7 +1665,8 @@ def _run_tests(argv=None):
 
             timeout = None if RERUN_DISABLED_TESTS else 15 * 60
 
-            exitcode, _ = retry_shell(cmd, timeout=timeout, retries=0 if RERUN_DISABLED_TESTS else 1)
+            retries = 0 if RERUN_DISABLED_TESTS or stop else 1
+            exitcode, _ = retry_shell(cmd, timeout=timeout, retries=retries)
 
             if exitcode != 0:
                 # This is sort of hacky, but add on relevant env variables for distributed tests.
@@ -1673,6 +1678,8 @@ def _run_tests(argv=None):
                 # Log the command to reproduce the failure.
                 print(f"Test exited with non-zero exitcode {exitcode}. Command to reproduce: {string_cmd}")
                 failed_tests.append(test_case_full_name)
+                if stop:
+                    break
 
         if len(failed_tests) != 0:
             raise AssertionError(
@@ -2450,6 +2457,26 @@ def serialTest(condition=True):
             return pytest.mark.serial(fn)
         return fn
     return decorator
+
+def serialTestFile():
+    """
+    The value of `pytestmark` in a test file whose tests all run serially.  Requires pytest
+    """
+    return [pytest.mark.serial] if has_pytest else []
+
+def subprocessTestFile():
+    """
+    The value of `pytestmark` in a test file whose tests each need a process of their own:
+    a runner gives such a file --subprocess.  Requires pytest
+    """
+    return [pytest.mark.subprocess] if has_pytest else []
+
+def skipTestFileIfTorchDynamo(msg):
+    """
+    The value of `pytestmark` in a test file none of whose tests run with Dynamo around
+    them (PYTORCH_TEST_WITH_DYNAMO): skipIfTorchDynamo for a whole file.  Requires pytest
+    """
+    return [pytest.mark.skipif(TEST_WITH_TORCHDYNAMO, reason=msg)] if has_pytest else []
 
 def unMarkDynamoStrictTest(cls=None):
     def decorator(cls):

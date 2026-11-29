@@ -6,8 +6,14 @@ import sys
 import unittest
 from functools import partial, wraps
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as ft_c
 import torch.distributed.distributed_c10d as c10d
 import torch.distributed.tensor as dt
@@ -18,12 +24,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipIf,
 )
-
-
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
-
 from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     MultiThreadedTestCase,
@@ -33,10 +33,16 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     IS_LINUX,
     run_tests,
+    serialTestFile,
     TEST_WITH_ROCM,
     TestCase,
 )
 from torch.utils._triton import has_triton
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def new_subgroups(group_size: int, pg_tag=None):

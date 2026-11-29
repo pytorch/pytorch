@@ -1,5 +1,6 @@
 # mypy: ignore-errors
 
+import atexit
 import faulthandler
 import functools
 import inspect
@@ -9,6 +10,7 @@ import multiprocessing
 import operator
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -128,6 +130,23 @@ class DistTestCases:
 
 def requires_ddp_rank(device):
     return device in DDP_RANK_DEVICES
+
+
+def default_backend_env():
+    """For a test file that reads BACKEND, WORLD_SIZE and TEMP_DIR as it is imported:
+    sets those that a launch has not. The backend is that of the machine's accelerator,
+    with a rank for each of its devices, or three ranks where there are not several.
+    test/run_test.py sets them itself, for each backend it runs such a file with."""
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    device = accelerator.type if accelerator else "cpu"
+    os.environ.setdefault("BACKEND", c10d.get_default_backend_for_device(device))
+    devices = torch.accelerator.device_count()
+    os.environ.setdefault("WORLD_SIZE", str(devices if devices > 1 else 3))
+    if "TEMP_DIR" not in os.environ:
+        os.environ["TEMP_DIR"] = temp_dir = tempfile.mkdtemp()
+        atexit.register(shutil.rmtree, temp_dir, ignore_errors=True)
+        for name in ("barrier", "test_dir"):
+            os.mkdir(os.path.join(temp_dir, name))
 
 
 def skip_if_no_gpu(func):

@@ -1,6 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 import copy
+import sys
 import unittest
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import pytest
 
@@ -19,6 +27,7 @@ from torch.testing._internal.common_device_type import instantiate_device_type_t
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     skipIfXpu,
     TestCase,
 )
@@ -40,6 +49,11 @@ except ImportError:
     HAS_PULP = False
     get_optimal_checkpointing_policy_per_module = None  # type: ignore[assignment, misc]
     sac_milp = None  # type: ignore[assignment]
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 # TODO(multigpu-marker): These tests are single-process but their AC-decision

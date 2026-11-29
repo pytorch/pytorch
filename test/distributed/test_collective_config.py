@@ -1,12 +1,19 @@
 # Owner(s): ["oncall: distributed"]
 
 import io
+import sys
 from contextlib import contextmanager
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 from test_c10d_pybackend import create_process_group, RecordingBackend
 
 import torch
-import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 from torch._C._distributed_c10d import (
     _register_process_group,
@@ -16,8 +23,14 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TestCase,
 )
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 @instantiate_parametrized_tests

@@ -3,11 +3,18 @@
 import contextlib
 import copy
 import functools
+import sys
 import unittest
 from collections.abc import Callable
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
@@ -31,6 +38,7 @@ from torch.testing._internal.common_utils import (
     IS_LINUX,
     MI200_ARCH,
     run_tests,
+    serialTestFile,
     skipIfRocmVersionAtLeast,
     TEST_XPU,
     xfailIf,
@@ -43,6 +51,11 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 device = torch.device(get_devtype())
 device_module = torch.get_device_module(device)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _time_fn(fn: Callable):

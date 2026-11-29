@@ -125,6 +125,20 @@ def _checkout_looks_populated(repo_root: Path, included: set[str]) -> bool:
     return present / len(included) >= _POPULATED_CHECKOUT_MIN_PRESENT_FRACTION
 
 
+def _submodule_differs(repo_root: Path) -> bool:
+    # A checkout kept from another commit can have the trees of most submodules and
+    # lack one of this commit, or have one at another version. git starts the line
+    # of a submodule that is checked out at this commit's version with a space.
+    if not (repo_root / ".git").exists():
+        return False
+    command = ["git", "submodule", "status", "--recursive"]
+    try:
+        status = subprocess.run(command, cwd=repo_root, capture_output=True, text=True)
+    except FileNotFoundError:
+        return False
+    return any(not line.startswith(" ") for line in status.stdout.splitlines())
+
+
 def audit_repo_license_files(repo_root: Path) -> tuple[list[str], str | None]:
     """Return (errors, skip_reason). skip_reason is set when discovery is skipped."""
     pyproject = repo_root / "pyproject.toml"
@@ -148,6 +162,8 @@ def audit_repo_license_files(repo_root: Path) -> tuple[list[str], str | None]:
     inc = set(included)
     if not _checkout_looks_populated(repo_root, inc):
         return ([], _SKIP_REASON)
+    if _submodule_differs(repo_root):
+        return ([], "a submodule is not checked out at this commit's version")
 
     discovered, discovery_skip = discover_license_files(repo_root)
     if discovery_skip:

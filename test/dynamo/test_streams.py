@@ -40,6 +40,15 @@ from torch.testing._internal.common_utils import (
 )
 
 
+# torch.Stream() without a device is a stream of the accelerator torch was built with,
+# if any: a machine without that device cannot make one.
+requires_device_of_build = unittest.skipIf(
+    torch.accelerator.current_accelerator() is not None
+    and not torch.accelerator.is_available(),
+    "torch.Stream() needs the device of the accelerator torch was built with",
+)
+
+
 def remove_file_comment(gm_str: str) -> str:
     return remove_trailing_space(re.sub(r"File.*\n", "\n", gm_str))
 
@@ -773,6 +782,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             staticmethod(lambda: original() | set(classes)),
         )
 
+    @requires_device_of_build
     def test_stream_event_subclass_preserved_across_graph_break(self):
         # A stream/event created inside the graph is rebuilt from emitted
         # bytecode in the resumed frame. The subclass has to survive that
@@ -799,6 +809,7 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(seen, [MyStream, MyEvent])
 
+    @requires_device_of_build
     def test_stream_subclass_change_recompiles_and_reconstructs(self):
         class FirstStream(torch.Stream):
             pass

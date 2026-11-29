@@ -122,6 +122,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
+    skipTestFileIfTorchDynamo,
     TEST_MKL,
     TestCase,
     xfail_inherited_tests,
@@ -140,6 +141,10 @@ from torch.utils._python_dispatch import (
     TorchDispatchMode,
 )
 
+
+# As on main, whose runs with dynamo around every test leave this file out
+# (--exclude-aot-dispatch-tests in .ci/pytorch/test.sh).
+pytestmark = skipTestFileIfTorchDynamo("the AOT dispatch tests do not run with dynamo")
 
 USE_TORCHVISION = False
 try:

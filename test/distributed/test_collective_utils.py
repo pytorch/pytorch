@@ -1,6 +1,14 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 from unittest import mock
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch.distributed as c10d
@@ -21,9 +29,15 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
     TestCase,
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestCollectiveUtils(MultiProcessTestCase):

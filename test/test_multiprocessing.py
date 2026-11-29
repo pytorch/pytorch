@@ -31,6 +31,7 @@ from torch.testing._internal.common_utils import (
     load_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     skipIfRocmVersionLessThan,
     slowTest,
     subtest,
@@ -58,6 +59,10 @@ TEST_CUDA_IPC = (
 )
 
 TEST_MULTIGPU = TEST_CUDA_IPC and torch.cuda.device_count() > 1
+
+
+# No other test runs beside those of this file, as in test/run_test.py.
+pytestmark = serialTestFile()
 
 
 class SubProcess(mp.Process):

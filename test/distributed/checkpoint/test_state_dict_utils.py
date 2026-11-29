@@ -1,10 +1,17 @@
 # Owner(s): ["oncall: distributed"]
 import copy
 import io
+import sys
 import unittest
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.distributed._functional_collectives as funcol
 from torch.distributed._shard.sharded_tensor import (
     init_from_local_shards,
@@ -26,6 +33,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     TEST_XPU,
     TestCase,
 )
@@ -36,6 +44,11 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.two_tensor import TwoTensor
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestStateDictUtils(DTensorContinuousTestBase):

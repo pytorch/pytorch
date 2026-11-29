@@ -4,11 +4,18 @@
 import copy
 import functools
 import itertools
+import sys
 from pprint import pformat
 from typing import NamedTuple
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch._decomp import decomposition_table, register_decomposition
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import (
@@ -43,6 +50,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     subtest,
     TestCase,
 )
@@ -84,6 +92,11 @@ POOL_BACKWARD_FNS = {
 
 
 aten = torch.ops.aten
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _max_pool_idx(t):

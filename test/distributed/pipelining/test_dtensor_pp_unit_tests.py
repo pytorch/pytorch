@@ -14,10 +14,17 @@ Tests the _utils.py metadata infrastructure and microbatch DTensor operations:
 """
 
 import functools
+import sys
 import warnings
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.pipelining._utils import (
     _derive_grad_metas,
@@ -47,6 +54,7 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_utils import (
     run_tests,
+    serialTestFile,
     skip_but_pass_in_sandcastle_if,
     TEST_MULTIACCELERATOR,
 )
@@ -63,6 +71,11 @@ microbatch_size = batch_size // n_microbatches
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 backend = dist.get_default_backend_for_device(device_type)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _requires_multi_gpu(fn):

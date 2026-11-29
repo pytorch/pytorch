@@ -8,8 +8,14 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn as nn
 from torch.distributed.fsdp import CPUOffload, MixedPrecision
 from torch.distributed.fsdp._flat_param import FlatParamHandle
@@ -40,14 +46,12 @@ from torch.testing._internal.common_utils import (
     IS_LINUX,
     parametrize,
     run_tests,
+    serialTestFile,
     TEST_HPU,
     TEST_WITH_DEV_DBG_ASAN,
 )
 
 
-if not dist.is_available():
-    print("Distributed not available, skipping tests", file=sys.stderr)
-    sys.exit(0)
 if TEST_WITH_DEV_DBG_ASAN:
     print(
         "Skip dev-asan as torch + multiprocessing spawn have known issues",
@@ -71,6 +75,11 @@ test_name_mapping = {
     str(ShardingStrategy.NO_SHARD): "no_shard",
 }
 subtest_name = functools.partial(subtest_name, test_name_mapping)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class TestParityWithDDP(FSDPTest):

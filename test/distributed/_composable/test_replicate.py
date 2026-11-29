@@ -1,10 +1,17 @@
 # Owner(s): ["oncall: distributed"]
 
+import sys
 import unittest
 from copy import deepcopy
 
-import torch
 import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
+
+import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed._composable.replicate import replicate
@@ -18,6 +25,7 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (
     IS_LINUX,
     run_tests,
+    serialTestFile,
     TEST_WITH_ROCM,
     TEST_XPU,
 )
@@ -25,6 +33,11 @@ from torch.testing._internal.common_utils import (
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 device_module = torch.get_device_module(device_type)
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class Net(nn.Module):

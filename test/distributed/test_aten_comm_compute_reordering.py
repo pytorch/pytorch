@@ -1,6 +1,14 @@
 # Owner(s): ["module: inductor"]
+import sys
 import unittest
 from unittest.mock import patch
+
+import torch.distributed as dist
+
+
+if not dist.is_available():
+    print("Distributed not available, skipping tests", file=sys.stderr)
+    sys.exit(0)
 
 import torch
 import torch._dynamo
@@ -24,6 +32,7 @@ from torch.testing._internal.common_distributed import (
     at_least_x_gpu,
     DynamoDistributedMultiProcTestCase,
     requires_accelerator_dist_backend,
+    skip_if_lt_x_gpu,
 )
 from torch.utils import _pytree as pytree
 
@@ -32,8 +41,13 @@ aten = torch.ops.aten
 import functools
 
 from torch.testing._internal.common_fsdp import get_devtype
-from torch.testing._internal.common_utils import skipIfRocm
+from torch.testing._internal.common_utils import serialTestFile, skipIfRocm
 from torch.testing._internal.inductor_utils import HAS_GPU
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def estimate_aten_runtime(fx_node, override_size=None, compute_multiplier=1.0):
@@ -1406,6 +1420,9 @@ class TestComputeCommReorderingBucketing(_ComputeCommReorderingBase):
                 "No-op pad/slice may have been eliminated by remove_noop_ops.",
             )
 
+    # The ranks compare their graphs through the process group. With one GPU that is
+    # a fake one, which hands a rank its own graph back: there is no mismatch to find.
+    @skip_if_lt_x_gpu(2)
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @torch._inductor.config.patch(
         {

@@ -5,9 +5,16 @@ import torch
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
+    serialTestFile,
+    subprocessTestFile,
     TEST_CUDA_GRAPH_CONDITIONAL_NODES,
     TestCase,
 )
+
+
+# No other test runs beside those of this file, and each has a process of its own, as
+# in test/run_test.py (--subprocess).
+pytestmark = serialTestFile() + subprocessTestFile()
 
 
 @unittest.skipIf(

@@ -1,9 +1,13 @@
 # Owner(s): ["oncall: quantization"]
 
 import logging
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import run_tests, skipTestFileIfTorchDynamo
 
 log = logging.getLogger(__name__)
+
+# As on main, whose runs with dynamo around every test leave this file out
+# (--exclude-quantization-tests in .ci/pytorch/test.sh).
+pytestmark = skipTestFileIfTorchDynamo("the quantization tests do not run with dynamo")
 
 # Quantization core tests. These include tests for
 # - quantized kernels
