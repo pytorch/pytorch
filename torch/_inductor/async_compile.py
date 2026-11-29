@@ -513,13 +513,7 @@ class AsyncCompile:
         if isinstance(pool, SubprocPool):
             pool.wakeup()
 
-    def triton(
-        self,
-        kernel_name: str,
-        source_code: str,
-        device_str: str = "cuda",
-        optional: bool = False,
-    ):
+    def triton(self, kernel_name: str, source_code: str, device_str: str = "cuda"):
         """
         Async_compile.triton is more complicated than the other backends because
         we're trying to optimize compile time as much as possible for this hot callsite.
@@ -540,8 +534,6 @@ class AsyncCompile:
           in the parent lazily when we require it.
         - The AutotuneCache, if enabled, is constructed on each worker per triton config
           and pickled to us via `CachingAutotuner.save_cache_hook`.
-
-        An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
         """
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
@@ -562,7 +554,6 @@ class AsyncCompile:
                 torch._inductor.codecache.PyCodeCache.load(source_code), kernel_name
             )
 
-        from torch._precompile import PrecompileError
         from torch.compiler._no_compile import (
             check_compilation_allowed,
             is_compilation_forbidden,
@@ -593,14 +584,6 @@ class AsyncCompile:
                 # Remove the future now that we've cache hit
                 CompiledTritonKernels.remove_future(source_code)
                 future.reload_kernel_from_src = reload_kernel_in_parent
-                if optional:
-                    # The FX graph cache bundles dropped kernels too; loading one here lets its failure be returned.
-                    try:
-                        kernel = future.result()
-                    except Exception as e:
-                        return e
-                    record_triton_kernel(source_key, kernel)
-                    return kernel
                 record_triton_kernel(source_key, future.static_autotuner)
             if is_parallel:
                 return future
@@ -608,11 +591,6 @@ class AsyncCompile:
                 return future.result()
 
         # Cache miss
-        if optional and is_compilation_forbidden():
-            # An artifact holds no kernel for an optional choice its build dropped, so serving drops it too.
-            return PrecompileError(
-                f"no_compilation() holds no kernel for the optional {kernel_name}"
-            )
         check_compilation_allowed(
             "Triton kernel cache miss",
             "no_compilation() only serves Triton kernels already in Inductor's "
@@ -687,21 +665,14 @@ class AsyncCompile:
                 extra_config,
             )
 
-            def get_result() -> CachingAutotuner | Exception:
-                counters["inductor"]["async_compile_triton_get_result"] += 1
+            def get_result() -> CachingAutotuner:
                 try:
                     kernel, elapsed_us = task.result()
                 except SubprocException as e:
-                    if optional:
-                        return e.with_name(kernel_name)
                     raise e.with_name(kernel_name) from e
-                except Exception as e:
-                    # Thread-mode workers raise their compile errors unwrapped.
-                    if optional:
-                        return e
-                    raise
 
-                # Clear the future now that we've compiled
+                # Now that we've compiled, we should clear the future
+                # so it can't be used again
                 kernel.set_compile_info(compile_id, is_backward)
                 CompiledTritonKernels.remove_future(source_code)
 
@@ -710,22 +681,16 @@ class AsyncCompile:
                 if not self.should_use_thread_workers():
                     kernel.restore_after_unpickle(old_values=None)
 
-                try:
-                    kernel.precompile(
-                        warm_cache_only=False,
-                        reload_kernel=reload_kernel_in_parent,
-                        static_triton_bundle_key=CompiledTritonKernels.key(source_code),
-                    )
-                except Exception as e:
-                    if optional:
-                        return e
-                    raise
+                kernel.precompile(
+                    warm_cache_only=False,
+                    reload_kernel=reload_kernel_in_parent,
+                    static_triton_bundle_key=CompiledTritonKernels.key(source_code),
+                )
                 record_triton_kernel(source_key, kernel)
                 _emit_triton_kernel_compile_metric(kernel, kernel_name, elapsed_us)
                 return kernel
 
-            # A multi-kernel and wait() can resolve the same future; precompile each kernel once.
-            future = LambdaFuture(functools.cache(get_result), future=task)
+            future = LambdaFuture(get_result, future=task)
             CompiledTritonKernels.save(source_code, future)
             return future
         else:
@@ -753,8 +718,6 @@ class AsyncCompile:
                     return kernel
                 except Exception as e:
                     fail = str(e)
-                    if optional:
-                        return e
                     raise
                 finally:
                     log_triton_builds(fail=fail)
