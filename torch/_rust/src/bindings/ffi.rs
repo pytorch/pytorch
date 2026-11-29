@@ -54,6 +54,19 @@ pub mod ffi {
         bits: u8,
     }
 
+    // See tensor_keys_hold in tensor_ffi.h: one object's key, laid out.
+    #[derive(Clone, Copy)]
+    struct KeyRow {
+        facts: TensorFacts,
+        parameter: bool,
+        // Its sizes, then its strides, are dims[dims_at..dims_at + 2 * rank].
+        rank: usize,
+        dims_at: usize,
+        // How many names of its own, packed from names[names_at].
+        names: usize,
+        names_at: usize,
+    }
+
     // See region_word in tensor_ffi.h.
     #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
     struct Word {
@@ -94,6 +107,7 @@ pub mod ffi {
         fn saved_tensor_hooks_active() -> bool;
         fn tensor_key(t: &Tensor, out: &mut TensorFacts) -> bool;
         fn tensor_key_is(t: &Tensor, want: &TensorFacts, sizes: &[i64], strides: &[i64]) -> bool;
+        fn tensor_keys_hold(objs: &[usize], rows: &[KeyRow], dims: &[i64], names: &[u8], classes: &[usize], homes: &mut [usize]) -> usize;
 
         fn tensor_sizes(t: &Tensor) -> Result<&[i64]>;
         fn tensor_strides(t: &Tensor) -> Result<&[i64]>;

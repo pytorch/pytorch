@@ -28,6 +28,8 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include "torch_rust/src/bindings/ffi.rs.h"
 
+#include <cstring>
+
 // Force the linker to keep `PyInit__rust` reachable when this shim is
 // statically linked alongside the Rust crate into a larger Python extension
 // (`_C.so`). `-u PyInit__rust` is fragile across linker configurations
@@ -545,22 +547,29 @@ bool tensor_span(const Tensor& t, TensorSpan& out) noexcept {
   return edge(false, [&] { return span_of(t, out); });
 }
 
+namespace {
+
+// tensor_home's answer; may throw.
+bool home_of(const Tensor& t, std::uintptr_t& home, std::uintptr_t& storage) {
+  const c10::TensorImpl* impl = t.unsafeGetTensorImpl();
+  if (!t.defined() || impl->is_python_dispatch() || !impl->has_storage() ||
+      t.layout() != c10::kStrided) {
+    return false;
+  }
+  const c10::StorageImpl* s = impl->unsafe_storage().unsafeGetStorageImpl();
+  storage = reinterpret_cast<std::uintptr_t>(s);
+  home = reinterpret_cast<std::uintptr_t>(s->data()) +
+      static_cast<size_t>(impl->storage_offset()) * impl->itemsize();
+  return true;
+}
+
+} // namespace
+
 std::uintptr_t tensor_home(
     const Tensor& t,
     std::uintptr_t& storage) noexcept {
   std::uintptr_t home = 0;
-  const bool ok = edge(false, [&] {
-    const c10::TensorImpl* impl = t.unsafeGetTensorImpl();
-    if (!t.defined() || impl->is_python_dispatch() || !impl->has_storage() ||
-        t.layout() != c10::kStrided) {
-      return false;
-    }
-    const c10::StorageImpl* s = impl->unsafe_storage().unsafeGetStorageImpl();
-    storage = reinterpret_cast<std::uintptr_t>(s);
-    home = reinterpret_cast<std::uintptr_t>(s->data()) +
-        static_cast<size_t>(impl->storage_offset()) * impl->itemsize();
-    return true;
-  });
+  const bool ok = edge(false, [&] { return home_of(t, home, storage); });
   if (!ok) {
     storage = 0;
     home = 0;
@@ -595,7 +604,11 @@ bool saved_tensor_hooks_active() noexcept {
 
 namespace {
 
-bool key_of(const Tensor& t, TensorFacts& out) {
+// The accelerator memory can be pinned for: what Context::isPinnedPtr asks
+// by itself for every pointer, asked once by who compares many tensors.
+using Accelerator = std::optional<c10::DeviceType>;
+
+bool key_of(const Tensor& t, TensorFacts& out, const Accelerator& accelerator) {
   if (!t.defined()) {
     return false;
   }
@@ -624,7 +637,8 @@ bool key_of(const Tensor& t, TensorFacts& out) {
   // of the thread is called): only memory of the CPU is pinned, and none
   // is for an accelerator that is not initialized.
   const bool pinned = d.type() == c10::DeviceType::CPU &&
-      at::globalContext().isPinnedPtr(t.storage().data());
+      accelerator.has_value() &&
+      at::globalContext().isPinnedPtr(t.storage().data(), accelerator);
   out.bits = (t.requires_grad() ? 1 : 0) | (t.is_conj() ? 2 : 0) |
       (t.is_neg() ? 4 : 0) | (t.is_inference() ? 8 : 0) | (pinned ? 16 : 0);
   return true;
@@ -633,8 +647,103 @@ bool key_of(const Tensor& t, TensorFacts& out) {
 } // namespace
 
 bool tensor_key(const Tensor& t, TensorFacts& out) noexcept {
-  return edge(false, [&] { return key_of(t, out); });
+  return edge(false, [&] { return key_of(t, out, at::getAccelerator()); });
 }
+
+namespace {
+
+// Whether t has a key, and it is this one; may throw.
+bool key_is(
+    const Tensor& t,
+    const TensorFacts& want,
+    const int64_t* sizes,
+    const int64_t* strides,
+    size_t rank,
+    const Accelerator& accelerator) {
+  TensorFacts got;
+  if (!key_of(t, got, accelerator) || got.dtype != want.dtype ||
+      got.device_type != want.device_type ||
+      got.device_index != want.device_index || got.bits != want.bits) {
+    return false;
+  }
+  auto sz = t.sizes();
+  auto st = t.strides();
+  return std::equal(sz.begin(), sz.end(), sizes, sizes + rank) &&
+      std::equal(st.begin(), st.end(), strides, strides + rank);
+}
+
+// Whether the keys of obj's __dict__ are exactly the `n` names packed at
+// `want` (distinct; each its length, then its UTF-8 bytes), each key an
+// exact str: with no __dict__, whether there is no name. As many keys as
+// names, the keys of a dict are distinct and so are the names: they are
+// the same if every key is one of the names.
+bool own_names_are(PyObject* obj, const uint8_t* want, size_t n) {
+  PyObject** at = _PyObject_GetDictPtr(obj);
+  PyObject* d = at == nullptr ? nullptr : *at;
+  if (d == nullptr) {
+    return n == 0;
+  }
+  if (!PyDict_Check(d) || static_cast<size_t>(PyDict_GET_SIZE(d)) != n) {
+    return false;
+  }
+  Py_ssize_t pos = 0;
+  PyObject* key = nullptr;
+  PyObject* value = nullptr;
+  while (PyDict_Next(d, &pos, &key, &value)) {
+    if (Py_TYPE(key) != &PyUnicode_Type) {
+      return false;
+    }
+    Py_ssize_t size = 0;
+    const char* text = PyUnicode_AsUTF8AndSize(key, &size);
+    if (text == nullptr) {
+      // (A name that is no UTF-8 text.)
+      PyErr_Clear();
+      return false;
+    }
+    const uint8_t* name = want;
+    bool found = false;
+    for (size_t j = 0; j < n && !found; ++j) {
+      uint32_t length = 0;
+      std::memcpy(&length, name, sizeof(length));
+      name += sizeof(length);
+      found = static_cast<Py_ssize_t>(length) == size &&
+          std::memcmp(name, text, length) == 0;
+      name += length;
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Asks for the memory that the comparison of the tensor object at `address`
+// will read, some objects ahead of it: at step 0 the object, at step 1 its
+// tensor, at step 2 what the tensor points to (the entry of a region walks
+// hundreds of weights that are in no cache). A hint: nothing is decided by
+// it. The objects are tensors' for as long as they live: CPython lets
+// `__class__` be assigned only among classes of one layout.
+void fetch_ahead(size_t address, int step) {
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  PyObject* obj = reinterpret_cast<PyObject*>(address);
+  if (step == 0) {
+    // (An object's __dict__ is kept in front of it.)
+    __builtin_prefetch(reinterpret_cast<const char*>(obj) - 32);
+    __builtin_prefetch(obj);
+    return;
+  }
+  const c10::TensorImpl* impl = THPVariable_Unpack(obj).unsafeGetTensorImpl();
+  if (step == 1) {
+    for (size_t line = 0; line < sizeof(c10::TensorImpl); line += 64) {
+      __builtin_prefetch(reinterpret_cast<const char*>(impl) + line);
+    }
+    return;
+  }
+  __builtin_prefetch(impl->autograd_meta());
+  __builtin_prefetch(impl->unsafe_storage().unsafeGetStorageImpl());
+}
+
+} // namespace
 
 bool tensor_key_is(
     const Tensor& t,
@@ -642,17 +751,82 @@ bool tensor_key_is(
     ::rust::Slice<const int64_t> sizes,
     ::rust::Slice<const int64_t> strides) noexcept {
   return edge(false, [&] {
-    TensorFacts got;
-    if (!key_of(t, got) || got.dtype != want.dtype ||
-        got.device_type != want.device_type ||
-        got.device_index != want.device_index || got.bits != want.bits) {
-      return false;
-    }
-    auto sz = t.sizes();
-    auto st = t.strides();
-    return std::equal(sz.begin(), sz.end(), sizes.begin(), sizes.end()) &&
-        std::equal(st.begin(), st.end(), strides.begin(), strides.end());
+    return sizes.size() == strides.size() &&
+        key_is(
+            t,
+            want,
+            sizes.data(),
+            strides.data(),
+            sizes.size(),
+            at::getAccelerator());
   });
+}
+
+size_t tensor_keys_hold(
+    ::rust::Slice<const size_t> objs,
+    ::rust::Slice<const KeyRow> rows,
+    ::rust::Slice<const int64_t> dims,
+    ::rust::Slice<const uint8_t> names,
+    ::rust::Slice<const size_t> classes,
+    ::rust::Slice<size_t> homes) noexcept {
+  // (What a slice answers is asked once: each answer is a call.)
+  const size_t n = objs.size();
+  const size_t* const obj_at = objs.data();
+  const KeyRow* const row_at = rows.data();
+  const int64_t* const dim_at = dims.data();
+  const size_t dim_count = dims.size();
+  const uint8_t* const name_at = names.data();
+  const size_t name_bytes = names.size();
+  size_t* const home_at = homes.empty() ? nullptr : homes.data();
+  size_t held = 0;
+  if (rows.size() != n || classes.size() != 2 ||
+      (home_at != nullptr && homes.size() != 2 * n)) {
+    return held;
+  }
+  const size_t plain[2] = {classes[0], classes[1]};
+  // (An object at which something throws is where the count stops.)
+  edge(false, [&] {
+    const Accelerator accelerator = at::getAccelerator();
+    const size_t ahead = 4;
+    for (; held < n; ++held) {
+      for (int step = 0; step < 3; ++step) {
+        const size_t next = held + (3 - step) * ahead;
+        if (next < n) {
+          fetch_ahead(obj_at[next], step);
+        }
+      }
+      const KeyRow& row = row_at[held];
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      PyObject* obj = reinterpret_cast<PyObject*>(obj_at[held]);
+      if (row.dims_at + 2 * row.rank > dim_count ||
+          row.names_at > name_bytes ||
+          reinterpret_cast<size_t>(Py_TYPE(obj)) !=
+              plain[row.parameter ? 1 : 0] ||
+          !own_names_are(obj, name_at + row.names_at, row.names) ||
+          !THPVariableClass ||
+          !PyType_IsSubtype(Py_TYPE(obj), (PyTypeObject*)THPVariableClass)) {
+        return false;
+      }
+      const Tensor& t = THPVariable_Unpack(obj);
+      const int64_t* sizes = dim_at + row.dims_at;
+      if (!key_is(
+              t, row.facts, sizes, sizes + row.rank, row.rank, accelerator)) {
+        return false;
+      }
+      if (home_at != nullptr) {
+        std::uintptr_t home = 0;
+        std::uintptr_t storage = 0;
+        if (!home_of(t, home, storage)) {
+          home = 0;
+          storage = 0;
+        }
+        home_at[2 * held] = home;
+        home_at[2 * held + 1] = storage;
+      }
+    }
+    return true;
+  });
+  return held;
 }
 
 // For printing: no name is the empty string.

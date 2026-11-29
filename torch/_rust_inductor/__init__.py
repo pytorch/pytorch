@@ -3921,6 +3921,7 @@ def _region_of_graph(
     # The graph as traced: what a pass made of it raises errors of its own.
     as_traced = block_pipeline is not None and block_pipeline.as_traced
     repeatable = as_traced and result.get("repeatable", False)
+    lent = _results.lent
 
     def func(region_args):
         if own_checks and not _span_holds(own_checks, region_args):
@@ -3964,14 +3965,24 @@ def _region_of_graph(
                 print(f"region {name}: miss on {what}")
             return None
         call, rest = (compiled, consts) if bound is None else (bound.call, ())
-        if not below_autocast:
-            out = _run_graph(record, repeatable, call, *inputs, *rest)
-        else:
-            with torch._C._ExcludeDispatchKeyGuard(autocast):
+        # A region that copies its results out is one more of the thread
+        # that holds a lowering's memory, until it has copied or leaves
+        # another way (results.py, "Whose turn it is").
+        turn = lent.depth if handed is not None else None
+        try:
+            if turn is not None:
+                lent.depth = turn + 1
+            if not below_autocast:
                 out = _run_graph(record, repeatable, call, *inputs, *rest)
-        if handed is None or out is None:
-            return out
-        return _results.hand_out(out, (*inputs, *consts), handed)
+            else:
+                with torch._C._ExcludeDispatchKeyGuard(autocast):
+                    out = _run_graph(record, repeatable, call, *inputs, *rest)
+            if handed is None or out is None:
+                return out
+            return _results.hand_out(out, (*inputs, *consts), handed)
+        finally:
+            if turn is not None:
+                lent.depth = turn
 
     # For _dropped.
     func.record = record  # type: ignore[attr-defined]

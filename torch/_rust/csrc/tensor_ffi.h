@@ -150,6 +150,27 @@ bool tensor_key_is(
     const TensorFacts& want,
     ::rust::Slice<const int64_t> sizes,
     ::rust::Slice<const int64_t> strides) noexcept;
+// Defined by the cxx bridge (src/bindings/ffi.rs).
+struct KeyRow;
+// The keys of many objects in one pass (src/exec/tensor_key.rs `Keys`: the
+// constants of a region, on every entry; one object for `TensorKey::holds`):
+// how many of `objs` (borrowed PyObject*), from the first on, each have the
+// key of their row now. Row i says which of the two `classes` the object is
+// of (by address), where its sizes and then its strides are in `dims`, and
+// where the names of its own attributes are in `names` (each as its length,
+// a uint32, and its UTF-8 bytes): the object's `__dict__` has exactly those
+// keys, each an exact str, or there is none and the row has no name. With
+// `homes` (two per object; else empty) the home and the storage of each
+// object that holds are put there (tensor_home). No list and no Python
+// object is made, and no code of the program runs. An object at which
+// something raised does not hold; nor does any with rows that do not fit.
+size_t tensor_keys_hold(
+    ::rust::Slice<const size_t> objs,
+    ::rust::Slice<const KeyRow> rows,
+    ::rust::Slice<const int64_t> dims,
+    ::rust::Slice<const uint8_t> names,
+    ::rust::Slice<const size_t> classes,
+    ::rust::Slice<size_t> homes) noexcept;
 
 // These two may throw (a nested tensor, symbolic sizes; a Python-dispatch
 // tensor answers in Python): fallible in the bridge.

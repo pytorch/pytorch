@@ -84,13 +84,36 @@ with a bit where the program's result has none is copied to the values it
 stands for, without the bit, and raises where the program has a view of an
 argument.
 
+Whose turn it is. What a lowering returned is the lowering's memory until
+the copies are made, and a lowering may give the same memory to its next
+call (a CUDA graph's results; the tensors a recording of
+torch/vm/_replay.py copies its inputs into). No instruction of the program
+runs between a region's call of its function and its copies, but what the
+interpreter runs unasked can (a signal handler, a finalizer), and may enter
+another region. ``lent.depth`` counts, per thread, the regions that are
+between the two: one that hands out copies adds one before it calls its
+function and takes it back when it has copied, or when it leaves another
+way. A lowering that reads more than one there was called by a region
+entered inside another's turn: it must leave alone the memory it keeps
+between calls (torch/vm/_replay.py then runs the compiled function as it
+is).
+
 Imports nothing of this package.
 """
 
+import threading
 from collections.abc import Sequence
 from typing import Any
 
 import torch
+
+
+class _Lent(threading.local):
+    # See "Whose turn it is" above.
+    depth = 0
+
+
+lent = _Lent()
 
 
 class Unlowered(Exception):

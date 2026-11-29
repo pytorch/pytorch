@@ -121,7 +121,7 @@ use super::parked;
 use super::pin::{self, Pin};
 use super::special;
 use crate::bindings::ffi as tffi;
-use super::tensor_key::TensorKey;
+use super::tensor_key::{Keys, TensorKey};
 use super::wrote::{self, How, Since};
 
 // What a tensor answers about itself that a region neither checks nor
@@ -3237,6 +3237,16 @@ struct Constant {
 pub struct Reads {
     entries: GilCell<Entries>,
     consts: GilCell<Vec<Constant>>,
+    // The constants' keys, laid out for the one call that compares them
+    // (tensor_key.rs), in the order of `consts`, which holds the objects;
+    // and where that call puts their homes.
+    keys: GilCell<Keys>,
+    homes: GilCell<Vec<usize>>,
+    // The holders of the groups, in the groups' order, as the entry walks
+    // them (see groups_fail). None until a check needs them and from
+    // wherever the groups change (`lost`, `pin`, `forget`): the rows point
+    // at what the groups' pins hold.
+    rows: GilCell<Option<Vec<HolderRow>>>,
     // Called before the region's function when a constant's data moved (set
     // for a lowering bound to the constants), and whether one did.
     rebind: GilCell<Option<Py<PyAny>>>,
@@ -3585,6 +3595,7 @@ impl Reads {
     // died, first, lets go of what they still count).
     pub unsafe fn check(&self) -> bool {
         if self.lost.replace(false) {
+            *self.rows.get() = None;
             let gone = lost(&mut *self.entries.get());
             self.hot.set(0);
             drop(gone);
@@ -3641,7 +3652,7 @@ impl Reads {
             "the bases of a class"
         } else if e.abc.is_some_and(|was| asked::token() != was) {
             "a class registered with an ABC"
-        } else if let Some(i) = e.groups.iter().position(|g| !passes(g)) {
+        } else if let Some(i) = self.groups_fail(e, &passes) {
             self.hot.set(i);
             "a namespace or a container"
         } else if !e.reads.iter().all(|r| live(&r.obj).is_none() || r.holds()) {
@@ -3739,6 +3750,42 @@ impl Reads {
         None
     }
 
+    // The place of the first group that does not pass, in the groups'
+    // order: what `e.groups.iter().position(|g| !passes(g))` answers, with
+    // the same groups asked in the same order. The dicts that `passes`
+    // would pass by their version tag without looking at an item (the
+    // holder lives, is a dict, and has the tag it had when the group last
+    // held) are passed by one walk in C over rows laid out once, with no
+    // call per group; the walk stops at every other group (a list, a set,
+    // a dict whose tag is another or whose owner died or has another
+    // dict), and `passes` is asked of that one as before. A group that
+    // holds has its tag in its row from then on.
+    unsafe fn groups_fail(&self, e: &Entries, passes: &dyn Fn(&Group) -> bool) -> Option<usize> {
+        let rows = (*self.rows.get()).get_or_insert_with(|| {
+            e.groups
+                .iter()
+                .map(|g| {
+                    let (how, held, address) = g.holder.row();
+                    HolderRow { held, address, tag: g.version.get(), how: if g.kind == Holder::Dict { how } else { 4 }, whole: u32::from(g.whole.is_some()) }
+                })
+                .collect()
+        });
+        let n = rows.len() as isize;
+        let mut i = 0;
+        loop {
+            i = tr_holders_tagged(rows.as_ptr(), i, n);
+            if i >= n {
+                return None;
+            }
+            let g = &e.groups[i as usize];
+            if !passes(g) {
+                return Some(i as usize);
+            }
+            rows[i as usize].tag = g.version.get();
+            i += 1;
+        }
+    }
+
     // What a constant fails on, if one does: the metadata of the trace, or,
     // under torch.vm.Unwritten, not having been written to. For a lowering
     // bound to the constants, and for the check of how the region's tensors
@@ -3749,18 +3796,25 @@ impl Reads {
         let metadata = "the class, shape, dtype, device or requires_grad of a constant";
         let overlap = (*self.overlap.get()).as_ref();
         let watch = (*self.rebind.get()).is_some() || overlap.is_some();
-        for c in &*self.consts.get() {
-            let Some(t) = tffi::tensor_by_type(c.obj.as_ptr() as usize).as_ref() else { return Some(metadata) };
-            if !c.key.holds(c.obj.as_ptr()) {
-                return Some(metadata);
-            }
-            if let Some(version) = c.unwritten
-                && (tffi::tensor_version(t) != version || !tffi::tensor_is_cow(t))
-            {
-                return Some("a constant that was to stay unwritten");
+        let consts = &*self.consts.get();
+        // Every constant's key in one call, with its home where that is
+        // watched: how many hold, from the first on. What follows is asked
+        // of those, in their order, so that a call fails on what it failed
+        // on when each constant was asked by itself: the key of the first
+        // that does not hold, behind everything of the constants before it.
+        let homes = &mut *self.homes.get();
+        homes.clear();
+        homes.resize(if watch { 2 * consts.len() } else { 0 }, 0);
+        let held = (*self.keys.get()).hold(homes);
+        for (i, c) in consts.iter().enumerate().take(held) {
+            if let Some(version) = c.unwritten {
+                let Some(t) = tffi::tensor_by_type(c.obj.as_ptr() as usize).as_ref() else { return Some(metadata) };
+                if tffi::tensor_version(t) != version || !tffi::tensor_is_cow(t) {
+                    return Some("a constant that was to stay unwritten");
+                }
             }
             if watch {
-                let now = home(t);
+                let now = (homes[2 * i], homes[2 * i + 1]);
                 let was = c.home.replace(now);
                 if was != now {
                     self.moved.set(self.moved.get() || was.0 != now.0);
@@ -3768,7 +3822,7 @@ impl Reads {
                 }
             }
         }
-        None
+        (held < consts.len()).then_some(metadata)
     }
 
     // Has the lowering bound anew if a constant's data moved since it was
@@ -3799,6 +3853,7 @@ impl Reads {
     /// already checked.
     fn pin(&self, holder: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> bool {
         let e = unsafe { &mut *self.entries.get() };
+        unsafe { *self.rows.get() = None };
         if unsafe { ffi::PyDict_Check(holder.as_ptr()) == 0 || !key_ok(key.as_ptr()) } {
             return false;
         }
@@ -3828,9 +3883,11 @@ impl Reads {
     /// have a key.
     fn constants(&self, consts: Vec<Bound<'_, PyAny>>, unwritten: Vec<Option<i64>>) -> usize {
         let list = unsafe { &mut *self.consts.get() };
+        let keys = unsafe { &mut *self.keys.get() };
         for (x, unwritten) in consts.into_iter().zip(unwritten) {
             let Some(key) = (unsafe { TensorKey::of(x.as_ptr()) }) else { continue };
             let home = unsafe { tffi::tensor_by_type(x.as_ptr() as usize).as_ref() }.map_or((0, 0), home);
+            keys.push(x.as_ptr(), &key);
             list.push(Constant { obj: x.unbind(), key, home: Cell::new(home), unwritten });
         }
         // A tensor the run asked about that is one of the constants, with
@@ -3892,6 +3949,7 @@ impl Reads {
         // (Called before the trace's gate: see foreign.rs.)
         let _releasing = super::foreign::Releasing::start();
         let e = unsafe { &mut *self.entries.get() };
+        unsafe { *self.rows.get() = None };
         let given = |o: &Pin| holders.iter().any(|h| o.is(h.as_ptr()));
         e.groups.retain(|g| !given(&g.holder));
         e.typed.retain(|t| !given(&t.obj));
@@ -4334,6 +4392,9 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
     let reads = Reads {
         entries: GilCell::new(e.keep()),
         consts: GilCell::new(vec![]),
+        keys: GilCell::new(Keys::default()),
+        homes: GilCell::new(vec![]),
+        rows: GilCell::new(None),
         rebind: GilCell::new(None),
         moved: Cell::new(false),
         overlap: GilCell::new(None),

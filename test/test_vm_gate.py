@@ -13958,6 +13958,10 @@ BRIDGE_FUNCTIONS = {
     ),
     "tensor_key": ("edge", "a tensor's device and dtype may raise: false, no key"),
     "tensor_key_is": ("edge", "as tensor_key: false, another key"),
+    "tensor_keys_hold": (
+        "edge",
+        "as tensor_key, for many objects: the count stops at the one that raised",
+    ),
     "tensor_is_contiguous": (
         "edge",
         "a Python-dispatch tensor answers in Python: false",
@@ -14077,12 +14081,13 @@ def bridge_computes_with(x, c):
 BRIDGE_ODD_TENSORS = {
     "inference": (
         bridge_inference_tensor,
-        {"tensor_version": -1, "tensor_key": True},
+        {"tensor_version": -1, "tensor_key": True, "tensor_keys_hold": True},
     ),
     "nested": (
         lambda: torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]),
         {
             "tensor_key": False,
+            "tensor_keys_hold": False,
             "tensor_key_is": False,
             "tensor_sizes": None,
             "tensor_strides": None,
@@ -14092,11 +14097,21 @@ BRIDGE_ODD_TENSORS = {
     ),
     "sparse": (
         lambda: torch.randn(4, 8).to_sparse(),
-        {"tensor_key": False, "tensor_span": False, "tensor_home": False},
+        {
+            "tensor_key": False,
+            "tensor_keys_hold": False,
+            "tensor_span": False,
+            "tensor_home": False,
+        },
     ),
     "mkldnn": (
         lambda: torch.randn(4, 8).to_mkldnn(),
-        {"tensor_key": False, "tensor_span": False, "tensor_home": False},
+        {
+            "tensor_key": False,
+            "tensor_keys_hold": False,
+            "tensor_span": False,
+            "tensor_home": False,
+        },
     ),
     "sizes_in_python": (
         lambda: torch.Tensor._make_wrapper_subclass(
@@ -14104,6 +14119,7 @@ BRIDGE_ODD_TENSORS = {
         ),
         {
             "tensor_key": False,
+            "tensor_keys_hold": False,
             "tensor_sizes": None,
             "tensor_strides": None,
             "tensor_span": False,
@@ -27465,6 +27481,14 @@ LOCKS_PY_KNOWN = {
     # cuDNN handle and its kernels belong to one (device, stream).
     ("vm/_cudnn.py", "import ctypes"): 1,
     ("vm/_cudnn.py", "ctypes.PyDLL"): 1,
+    # torch.vm._replay: what a compiled block's own CUDA graphs keep per
+    # thread (the recordings, their pool) is in two thread-locals. It makes
+    # no lock: a capture is made under the one Inductor's tree of CUDA
+    # graphs records under.
+    ("vm/_replay.py", "threading"): 3,
+    # torch._rust_inductor.results: how many regions of the thread are
+    # between the call of their lowering and their copies, a thread-local.
+    ("_rust_inductor/results.py", "threading"): 2,
 }
 LOCKS_PY_CACHES = {"_rust_inductor/__init__.py": 1}
 
@@ -37642,7 +37666,11 @@ class TestVmAskedConstants(TestCase):
 # same bits, within three kernels' tolerance, the same layout. Also: kernel
 # launches per call before and after the change and in all, kernels and
 # pools in the region's graph, the rows the passes left in explain, the
-# region's runs.
+# region's runs. The cases `search` and `knob_wins` also time values of the
+# engines' knob (in `knob_wins` such a candidate reports a thousandth of its
+# time), run the region on a second stream and call the operator on shapes
+# no pass saw: how many candidates were timed until the region was lowered
+# and in all, the engines chosen, the largest workspace of a kernel.
 FUSED_KERNELS_PROGRAM = r"""
 import json
 import sys
@@ -37741,6 +37769,21 @@ if CASE == "channels_last_input":
     x, net = x.contiguous(memory_format=torch.channels_last), net.to(memory_format=torch.channels_last)
 # (Two of cuDNN's engines are timed instead of ten: the cells are about values.)
 fused._cudnn.ENGINES = 0 if CASE == "no_engine" else 2
+SEARCH = CASE in ("search", "knob_wins")
+fused._cudnn.KNOBS = 3 if SEARCH else 0
+if CASE == "workspace":
+    fused._cudnn.WORKSPACE = -1
+timed = [0]
+replayed = fused._cudnn._replayed
+
+
+def counted_timing(kernel, tensors, limit=float("inf")):
+    timed[0] += 1
+    took = replayed(kernel, tensors, limit)
+    return took / 1000 if CASE == "knob_wins" and kernel.choice.knob is not None else took
+
+
+fused._cudnn._replayed = counted_timing
 launches = [0]
 run = fused._cudnn.Kernel.run
 
@@ -37775,6 +37818,7 @@ with torch.no_grad():
     for _ in range(40):
         fn(x)
     first = compare()
+    lowered = timed[0]
     before = launches[0]
     fn(x)
     per_call = launches[0] - before
@@ -37784,10 +37828,20 @@ with torch.no_grad():
     before = launches[0]
     fn(x)
     per_call_after = launches[0] - before
+    second = direct = None
+    if SEARCH:
+        with torch.cuda.stream(torch.cuda.Stream()):
+            second = compare()
+        w2, b2 = torch.randn(8, 4, 3, 3, device=DEVICE).to(DTYPE) * 0.2, torch.randn(8, device=DEVICE).to(DTYPE)
+        x2 = torch.randn(1, 4, 8, 8, device=DEVICE).to(DTYPE)
+        have, want = fused.conv_affine_leaky(x2, w2, b2, [], 0.0, None, [1, 1], [1, 1], 1.0, False), F.conv2d(x2, w2, b2, padding=1)
+        direct = (have.float() - want.float()).abs().max().item() <= RTOL * want.abs().max().item()
+search = {"timed": [lowered, timed[0]], "second": second, "direct": direct, "choices": [[c.at, c.engine, c.knob] for c in fused._cudnn._choices.values()], "built": len(fused._cudnn._kernels), "workspace": max([k.size for k in fused._cudnn._kernels.values()], default=0)}
 text = vm.explain(fn, view="fx")
 notes = sorted({line.strip() for line in text.splitlines() if "note:" in line and ("fuse_convolutions" in line or "cascade_pools" in line)})
 rows = [[r["runs"], r["ops"]] for r in vm.regions(fn) if r["state"] == "region"]
-print(json.dumps({"first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches[0], "kernels": text.count("conv_affine_leaky.default("), "pools": text.count("max_pool2d_with_indices.default("), "notes": notes, "rows": rows}))
+own = inductor.own_graphs if CASE == "cuda_graphs" else None
+print(json.dumps({"search": search, "own": own, "first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches[0], "kernels": text.count("conv_affine_leaky.default("), "pools": text.count("max_pool2d_with_indices.default("), "notes": notes, "rows": rows}))
 """
 FUSED_KERNELS_ON_CPU = "note: fuse_convolutions (forward): the graph is left as it is: no convolution of it is on CUDA, and the kernel is cuDNN's"
 
@@ -37919,6 +37973,10 @@ class TestVmFusedKernels(TestCase):
         # followed. (The region's graph is Inductor's by then: 0 nodes.)
         said = self.fused_cell("cuda_graphs", device)
         self.fused_agrees(said, 0)
+        # The CUDA graph is the pass's own (torch/vm/_replay.py): its first
+        # call ran on the stream of its capture, where each kernel made its
+        # cuDNN handle, so the capture held.
+        self.assertEqual(said["own"], 1, msg=str(said))
         self.assertGreaterEqual(said["launched"], 4, msg=str(said))
         self.assertEqual(said["notes"], [], msg=str(said))
 
@@ -37929,6 +37987,45 @@ class TestVmFusedKernels(TestCase):
         for _, close, layout in [said["first"], *said["after"]]:
             self.assertTrue(close and layout, msg=str(said))
         self.assertEqual(said["kernels"] + len(said["notes"]), 4, msg=str(said))
+
+    def test_the_engine_is_searched_for_where_the_pass_lowers_only(self, device):
+        # Candidates are timed until the region is lowered (per layer: two
+        # of the heuristic's, three values of the knob) and none after: not
+        # by a call of the region, not on a second stream (where each
+        # kernel is built again, from the choice), not by the operator on
+        # shapes no pass chose an engine for (the heuristic's first).
+        said = self.fused_cell("search", device)
+        self.fused_agrees(said, 4)
+        search = said["search"]
+        self.assertGreaterEqual(search["timed"][0], 8, msg=str(said))
+        self.assertEqual(search["timed"][0], search["timed"][1], msg=str(said))
+        self.assertEqual(search["second"][1:], [True, True], msg=str(said))
+        self.assertTrue(search["direct"], msg=str(said))
+        self.assertEqual((len(search["choices"]), search["built"]), (5, 9))
+        self.assertEqual(search["choices"][4], [0, None, None], msg=str(said))
+        self.assertLessEqual(search["workspace"], 1 << 28, msg=str(said))
+
+    def test_a_knob_value_that_is_fastest_is_the_engine_that_runs(self, device):
+        # Each layer's kernel is the engine with a value of its knob (the
+        # cell makes those the fastest), on both streams, with eager's
+        # values within tolerance: the check ran on that engine.
+        said = self.fused_cell("knob_wins", device)
+        self.fused_agrees(said, 4)
+        search = said["search"]
+        for at, engine, knob in search["choices"][:4]:
+            self.assertFalse(engine is None or knob is None, msg=str(said))
+        self.assertEqual(search["second"][1:], [True, True], msg=str(said))
+        self.assertEqual(search["timed"][0], search["timed"][1], msg=str(said))
+
+    def test_a_candidate_over_the_workspace_bound_is_not_built(self, device):
+        # With a bound below every candidate's workspace there is no engine:
+        # each kernel's nodes run as traced, with a row.
+        said = self.fused_cell("workspace", device)
+        self.assertEqual([said["first"], *said["after"]], [[True] * 3] * 4)
+        self.assertEqual((said["kernels"], len(said["notes"])), (0, 4), msg=str(said))
+        for row in said["notes"]:
+            self.assertIn("it raised KernelError: cuDNN has no engine", row)
+        self.assertEqual(said["search"]["timed"], [0, 0], msg=str(said))
 
 
 instantiate_device_type_tests(TestVmFusedKernels, globals())
@@ -38508,6 +38605,2026 @@ class TestVmLogTraceFloatsAdam(TestCase):
 
 
 instantiate_device_type_tests(TestVmLogTraceFloatsAdam, globals())
+
+
+# Programs for the CUDA graphs the fast list runs itself (torch/vm/_replay.py):
+# each is one region under torch.no_grad().
+class ReplayLayers(torch.nn.Module):
+    """Three layers of one shape: one compiled function, three sets of weights."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.layers = torch.nn.ModuleList(torch.nn.Linear(8, 8) for _ in range(3))
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = replay_layer(layer, x)
+        return x
+
+
+def replay_layer(layer, x):
+    y = torch.nn.functional.linear(x, layer.weight, layer.bias).sin() * 2 + 1
+    return y.cos().tanh()
+
+
+class ReplayOne(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.a = torch.nn.Linear(8, 8)
+
+    def forward(self, x):
+        y = self.a(x).sin() * 2 + 1
+        return (y @ y.t()).cos().tanh().exp()
+
+
+def replay_two(x, w):
+    y = (x @ w).sin() * 2 + 1
+    return (y @ y.t()).cos().tanh().exp()
+
+
+def replay_twice(gm, input_types):
+    """A block pass for behind a lowering: its function calls the lowered
+    block a second time, on a shifted input, before it hands on what the
+    first call returned."""
+    (call,) = [n for n in gm.graph.nodes if n.op == "call_function"]
+    lowered = call.target
+
+    def run(*args):
+        out = lowered(*args)
+        lowered(args[0] + 0.5, *args[1:])
+        return out
+
+    return vm.lower_to(gm, run)
+
+
+class ReplayDraws(torch.nn.Module):
+    """Three layers of one shape that each draw: one compiled function,
+    three sets of weights."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.layers = torch.nn.ModuleList(torch.nn.Linear(8, 8) for _ in range(3))
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = replay_draw(layer, x)
+        return x
+
+
+def replay_draw(layer, x):
+    y = torch.nn.functional.linear(x, layer.weight, layer.bias).sin() * 2 + 1
+    return (y + torch.rand_like(y)).cos().tanh()
+
+
+def replay_tree_functions(device):
+    """How many functions Inductor's tree of CUDA graphs holds in this
+    process, on the device."""
+    from torch._inductor import cudagraph_trees
+
+    index = torch.device(device).index or 0
+    manager = cudagraph_trees.get_manager(index, create_if_none_exists=False)
+    return 0 if manager is None else len(manager.ids_to_funcs)
+
+
+class ReplayRow(torch.nn.Module):
+    """Layers of one shape in a row: one compiled function, a recording
+    for each layer. Returns what every layer's block made."""
+
+    def __init__(self, blocks, width):
+        super().__init__()
+        torch.manual_seed(0)
+        self.layers = torch.nn.ModuleList(
+            torch.nn.Linear(width, width) for _ in range(blocks)
+        )
+
+    def forward(self, x):
+        made = ()
+        for layer in self.layers:
+            x = replay_layer(layer, x)
+            made += (x,)
+        return made
+
+
+class ReplayView(torch.nn.Module):
+    """Two blocks whose input is a view of a weight, made in front of them."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.w = torch.nn.Parameter(torch.randn(9, 8) * 0.3)
+
+    def forward(self, x):
+        v = self.w[1:]
+        print(end="")
+        y = (x @ v).sin() * 2 + 1
+        print(end="")
+        return (y @ v.t()).cos().tanh() + y
+
+
+def replay_block(x, w):
+    y = (x @ w).sin() * 2 + 1
+    return (y * 0.5).cos().tanh() + x * 0.1
+
+
+def replay_recurse(x, w, n):
+    if n == 0:
+        return x
+    y = (x @ w).sin() * 2 + 1
+    y = (y * 0.5).cos().tanh() + x * 0.1
+    return replay_recurse(y, w, n - 1) + y
+
+
+def replay_loop(x, w):
+    kept = []
+    for _ in range(5):
+        x = (x @ w).sin() * 2 + 1
+        x = (x * 0.5).cos().tanh()
+        print(end="")
+        kept.append(x)
+    return kept
+
+
+def replay_gen(x, w):
+    a = (x @ w).sin() * 2 + 1
+    a = (a * 0.5).cos().tanh()
+    yield a
+    b = (a @ w).cos() * 3 - 1
+    b = (b * 0.5).sin().tanh() + a
+    yield b
+
+
+def replay_drive(run_gen, run_block, x, w):
+    # The generator is suspended between its two blocks while the other
+    # function runs its own.
+    it = run_gen(x, w)
+    a = next(it)
+    other = run_block(a + 1, w)
+    b = next(it)
+    return a, other, b
+
+
+def replay_owned(t):
+    """Whether ``t``'s storage starts at an allocation of the allocator's
+    own pool: memory the tensor owns, and no part of a CUDA graph's pool."""
+    start = torch._C._data_address(t)
+    for segment in torch.cuda.memory_snapshot():
+        at = segment["address"]
+        if segment["device"] != t.device.index:
+            continue
+        if not at <= start < at + segment["total_size"]:
+            continue
+        if tuple(segment["segment_pool_id"]) != (0, 0):
+            return False
+        for block in segment["blocks"]:
+            if at == start:
+                return block["state"] == "active_allocated"
+            at += block["size"]
+    return False
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmReplay(TestCase):
+    """Under the fast list a block that makes no autograd history runs a
+    CUDA graph of the pass's own, not one of Inductor's tree: what a region
+    hands out is eager's on every call, whatever the program kept of an
+    earlier call, wherever its weights are, and whichever thread calls."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def needs_cuda(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("a CUDA graph is a CUDA matter")
+
+    def passes(self):
+        return results_passes("fast")
+
+    def walk(self, fn, compiled, inputs, close=RESULTS_CLOSE):
+        for call, x in enumerate(inputs):
+            with torch.no_grad():
+                got, want = compiled(x), fn(x.clone())
+            self.assertEqual(got, want, msg=f"call {call}", **close)
+
+    @checks_isolated
+    def test_no_function_of_the_tree(self, device):
+        self.needs_cuda(device)
+        fn = ReplayOne().to(device).eval()
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        self.walk(fn, compiled, [results_input(k, device) for k in range(12)])
+        runs = sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+        self.assertGreaterEqual(runs, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        self.assertEqual(passes[-1].own_graphs, 1)
+        self.assertEqual(replay_tree_functions(device), 0)
+
+    @checks_isolated
+    def test_with_grad_the_tree_runs_it(self, device):
+        self.needs_cuda(device)
+        # The block of a call that makes history is Inductor's own to run,
+        # as it was, and a call without is not: both ways in one function.
+        fn = ReplayOne().to(device).eval()
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        for call in range(12):
+            x, same = (results_input(call, device).requires_grad_() for _ in range(2))
+            got, want = compiled(x), fn(same)
+            self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+            got.sum().backward()
+            want.sum().backward()
+            self.assertEqual(x.grad, same.grad, msg=f"call {call}", **RESULTS_CLOSE)
+            fn.zero_grad()
+        self.assertEqual(passes[-1].own_graphs, 0)
+        self.assertGreater(replay_tree_functions(device), 0)
+        self.walk(fn, compiled, [results_input(k, device) for k in range(12)])
+        self.assertEqual(passes[-1].own_graphs, 1)
+        x, same = (results_input(40, device).requires_grad_() for _ in range(2))
+        got, want = compiled(x), fn(same)
+        self.assertTrue(got.requires_grad)
+        got.sum().backward()
+        want.sum().backward()
+        self.assertEqual(x.grad, same.grad, **RESULTS_CLOSE)
+
+    @parametrize("held", list(RESULTS_HELD))
+    @checks_isolated
+    def test_what_the_program_kept_stays(self, device, held):
+        self.needs_cuda(device)
+        # The recording returns the same memory on every call: what a holder
+        # of an earlier result reads is that call's result.
+        fn = ReplayOne().to(device).eval()
+        compiled = vm(fn, passes=self.passes())
+        hold, read = RESULTS_HELD[held]
+        kept = []
+        for call in range(12):
+            x = results_input(call, device)
+            with torch.no_grad():
+                got, want = compiled(x), fn(x.clone())
+            self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+            kept.append((hold(got), hold(want)))
+            del got
+        for call, (mine, theirs) in enumerate(kept):
+            self.assertEqual(
+                read(mine), read(theirs), msg=f"call {call}", **RESULTS_CLOSE
+            )
+
+    @checks_isolated
+    def test_one_function_of_several_layers(self, device):
+        self.needs_cuda(device)
+        fn = ReplayLayers().to(device).eval()
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        self.walk(fn, compiled, [results_input(k, device) for k in range(12)])
+        self.assertEqual(replay_tree_functions(device), 0)
+        self.assertGreaterEqual(passes[-1].own_graphs, 1)
+
+    @parametrize("change", ["in_place", "data", "data_and_back", "parameter"])
+    @checks_isolated
+    def test_a_weight_is_read_where_it_is(self, device, change):
+        self.needs_cuda(device)
+        fn = ReplayOne().to(device).eval()
+        compiled = vm(fn, passes=self.passes())
+        self.walk(fn, compiled, [results_input(k, device) for k in range(8)])
+        first = fn.a.weight.data
+        other = torch.full_like(first, 0.25)
+        with torch.no_grad():
+            if change == "in_place":
+                fn.a.weight.mul_(-0.5)
+            elif change == "parameter":
+                fn.a.weight = torch.nn.Parameter(other)
+            else:
+                fn.a.weight.data = other
+        self.walk(fn, compiled, [results_input(k, device) for k in range(8, 16)])
+        if change == "data_and_back":
+            fn.a.weight.data = first
+            self.walk(fn, compiled, [results_input(k, device) for k in range(16, 24)])
+
+    def behind(self, what):
+        """The fast list with nothing behind its lowering, with a pass
+        behind it (``replay_twice``; ``same``: one that hands on what it is
+        given), or with a pass in the lowering's place that calls it and
+        wraps what it returns; and the list's Inductor."""
+        *front, inductor = RESULTS_LOWERINGS["fast"]
+
+        def wraps(gm, input_types):
+            return replay_twice(inductor(gm, input_types), input_types)
+
+        tail = {
+            "nothing": (inductor,),
+            "same": (inductor, lambda gm, input_types: gm),
+            "a_pass": (inductor, replay_twice),
+            "a_pass_that_calls_it": (wraps,),
+        }[what]
+        passes = (*vm.DEFAULT_PASSES, *front, *tail)
+        return vm.configure(
+            passes, regions={"at": 3, "observe": 1}, pure_calls=1
+        ), inductor
+
+    @parametrize("what", ["nothing", "a_pass", "a_pass_that_calls_it"])
+    @checks_isolated
+    def test_a_pass_behind_the_lowering_keeps_the_tree(self, device, what):
+        self.needs_cuda(device)
+        # The pass's own graph returns the same tensors on every call. A
+        # pass that wraps the lowering and calls it a second time reads the
+        # first call's results after that: they are what they were only
+        # under Inductor's tree, which is what runs such a list.
+        passes, inductor = self.behind(what)
+        compiled = vm(replay_two, passes=passes)
+        w = results_input(100, device, (8, 8))
+        for call in range(12):
+            x = results_input(call, device)
+            with torch.no_grad():
+                got, want = compiled(x, w), replay_two(x.clone(), w)
+            self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+        runs = sum(r["runs"] for r in vm.regions(compiled) if r["state"] == "region")
+        self.assertGreaterEqual(runs, 6)
+        self.assertNotIn("; dropped", vm.explain(compiled))
+        own = what == "nothing"
+        self.assertEqual(inductor.own_graphs, 1 if own else 0)
+        self.assertEqual(replay_tree_functions(device) == 0, own)
+
+    @checks_isolated
+    def test_several_sets_of_weights_draw_what_the_tree_draws(self, device):
+        self.needs_cuda(device)
+        # The first call with a set of weights runs the function without a
+        # graph, where the tree records at once: the draws of a block that
+        # serves three layers are the same numbers either way.
+        said = []
+        for what in ("nothing", "same"):
+            fn = ReplayDraws().to(device).eval()
+            passes, inductor = self.behind(what)
+            before = inductor.own_graphs
+            compiled = vm(fn, passes=passes)
+            x = torch.full((4, 8), 0.5, device=device)
+            torch.manual_seed(7)
+            with torch.no_grad():
+                said.append([compiled(x) for _ in range(12)])
+            self.assertEqual(inductor.own_graphs > before, what == "nothing")
+            runs = sum(
+                r["runs"] for r in vm.regions(compiled) if r["state"] == "region"
+            )
+            self.assertGreaterEqual(runs, 6)
+        own, tree = said
+        self.assertGreater(replay_tree_functions(device), 0)
+        for call, (a, b) in enumerate(zip(own, tree)):
+            self.assertEqual(a, b, msg=f"call {call}", atol=0, rtol=0)
+        # Each call drew anew.
+        self.assertNotEqual(own[10], own[11])
+
+    def model(self, calls=None):
+        def model(inputs):
+            if calls is not None:
+                calls.append(len(inputs))
+            x, w = inputs
+            inputs.clear()
+            return [(x @ w).sin(), 3]
+
+        return model
+
+    def replay(self, model, static, device, written=()):
+        from torch.vm._replay import Replay
+
+        return Replay(model, static, torch.device(device).index or 0, written)
+
+    def test_a_recording_is_of_its_static_addresses(self, device):
+        self.needs_cuda(device)
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        weights = [results_input(100 + k, device, (8, 8)) for k in range(3)]
+        outs = []
+        for call in range(12):
+            w = weights[call % 3]
+            x = results_input(call, device)
+            got = run([x, w])
+            self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+            self.assertEqual(got[1], 3)
+            outs.append(got[0])
+        # Two calls of each weight ran the function; the others replayed, and
+        # returned the tensor of their recording.
+        self.assertEqual(len(calls), 6)
+        self.assertIs(outs[6], outs[9])
+        self.assertIsNot(outs[6], outs[7])
+        # A weight written in place is read where it is.
+        weights[0].mul_(2)
+        x = results_input(50, device)
+        self.assertEqual(run([x, weights[0]])[0], (x @ weights[0]).sin())
+        self.assertEqual(len(calls), 6)
+
+    @parametrize("what", ["unaligned_weight", "expanded_input", "strided_input"])
+    def test_inputs_as_they_come(self, device, what):
+        self.needs_cuda(device)
+        run = self.replay(self.model(), [1], device)
+        base = results_input(7, device, (65,))
+        for call in range(8):
+            if what == "unaligned_weight":
+                x = results_input(call, device)
+                w = base[1:].view(8, 8)
+                at = torch._C._data_address(w) + w.storage_offset() * w.element_size()
+                self.assertNotEqual(at % 16, 0)
+            elif what == "expanded_input":
+                x = results_input(call, device, (1, 8)).expand(4, 8)
+                w = results_input(100, device, (8, 8))
+            else:
+                x = results_input(call, device, (8, 8))[::2]
+                w = results_input(100, device, (8, 8))
+            got = run([x, w])
+            self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+
+    @parametrize("aligned", [True, False])
+    def test_a_static_input_is_written_where_it_is(self, device, aligned):
+        self.needs_cuda(device)
+        calls = []
+
+        def model(inputs):
+            calls.append(len(inputs))
+            x, w = inputs
+            inputs.clear()
+            w.add_(x.sum(0))
+            return [(x * w).sin()]
+
+        run = self.replay(model, [1], device, written=[1])
+        base = torch.zeros(9, device=device)
+        w, same = (base[:8] if aligned else base[1:]), torch.zeros(8, device=device)
+        for call in range(8):
+            x = results_input(call, device)
+            got = run([x, w])[0].clone()
+            same.add_(x.sum(0))
+            self.assertEqual(got, (x * same).sin(), msg=f"call {call}")
+            self.assertEqual(w, same, msg=f"call {call}")
+        # Where the graph would write a copy of the input, the function runs.
+        self.assertEqual(len(calls), 2 if aligned else 8)
+
+    def test_a_recording_is_of_its_stream(self, device):
+        self.needs_cuda(device)
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        w = results_input(100, device, (8, 8))
+        other = torch.cuda.Stream(device=device)
+        for call in range(12):
+            x = results_input(call, device)
+            if call % 2:
+                with torch.cuda.stream(other):
+                    got = run([x, w])[0].clone()
+                other.synchronize()
+            else:
+                got = run([x, w])[0].clone()
+            self.assertEqual(got, (x @ w).sin(), msg=f"call {call}")
+        self.assertEqual(len(calls), 4)
+
+    def test_recordings_share_memory_between_replays_only(self, device):
+        self.needs_cuda(device)
+        # What a call returned is copied before the thread's next replay, as
+        # a region does: two functions in turns, each right at every call.
+        first = self.replay(self.model(), [1], device)
+        second = self.replay(self.model(), [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(12):
+            x, y = results_input(call, device), results_input(50 + call, device)
+            a = first([x, w])[0].clone()
+            b = second([y, w])[0].clone()
+            self.assertEqual(a, (x @ w).sin(), msg=f"call {call}")
+            self.assertEqual(b, (y @ w).sin(), msg=f"call {call}")
+
+    def test_beyond_the_recordings_the_function_runs(self, device):
+        self.needs_cuda(device)
+        from torch.vm import _replay
+
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        weights = [results_input(100 + k, device, (8, 8)) for k in range(4)]
+        with unittest.mock.patch.object(_replay, "RECORDINGS", 2):
+            for call in range(16):
+                w = weights[call % 4]
+                x = results_input(call, device)
+                self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        # Two weights: two calls each. The other two: every call.
+        self.assertEqual(len(calls), 4 + 8)
+
+    @checks_isolated
+    def test_a_capture_that_raises_leaves_the_function(self, device):
+        self.needs_cuda(device)
+        calls = []
+
+        def model(inputs):
+            calls.append(len(inputs))
+            x, w = inputs
+            inputs.clear()
+            # A read of a value: no capture holds it.
+            return [(x @ w).sin() * float((w.sum() * 0 + 1).item())]
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(8):
+            x = results_input(call, device)
+            self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        # The first call, the capture that raised, and every call since.
+        self.assertEqual(len(calls), 9)
+        # The thread is in no capture, and records the next function.
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        outs = []
+        for call in range(6):
+            x = results_input(20 + call, device)
+            got = run([x, w])
+            self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+            outs.append(got[0])
+        self.assertEqual(len(calls), 2)
+        self.assertIs(outs[2], outs[5])
+
+    def test_the_first_call_runs_on_the_stream_of_the_capture(self, device):
+        self.needs_cuda(device)
+        # What a library makes at its first use on a stream is made in the
+        # first call, on the stream the capture then runs on. The thread's
+        # own stream is another one: what the call is handed is still in
+        # flight there, and what it returns is read there at once.
+        events = []
+        wait, synchronize = torch.cuda.Stream.wait_stream, torch.cuda.synchronize
+
+        def model(inputs):
+            events.append(("runs", torch.cuda.current_stream().cuda_stream))
+            y, w = inputs
+            inputs.clear()
+            for _ in range(24):
+                y = (y @ w).sin()
+            return [y]
+
+        def waits(self, other):
+            events.append(("waits", self.cuda_stream, other.cuda_stream))
+            return wait(self, other)
+
+        def synchronizes(*args, **kwargs):
+            events.append(("synchronize",))
+            return synchronize(*args, **kwargs)
+
+        def eager(x, w):
+            y = (x @ x.t()).cos()
+            for _ in range(24):
+                y = (y @ w).sin()
+            return y.sum(1).cpu()
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (1024, 1024)) / 64
+        mine = torch.cuda.Stream()
+        with (
+            unittest.mock.patch.object(torch.cuda.Stream, "wait_stream", waits),
+            unittest.mock.patch.object(torch.cuda, "synchronize", synchronizes),
+            torch.cuda.stream(mine),
+        ):
+            for call in range(6):
+                x = results_input(call, device, (1024, 1024))
+                got = run([(x @ x.t()).cos(), w])[0]
+                if call == 0:
+                    first = list(events)
+                self.assertEqual(got.sum(1).cpu(), eager(x, w), msg=f"call {call}")
+        own = mine.cuda_stream
+        capture = torch.cuda.graph.default_capture_stream.cuda_stream
+        self.assertNotIn(own, (0, capture))
+        # The device is waited for, the capture stream waits for the
+        # thread's, the function runs there, and the thread's stream waits
+        # for the capture stream. (Values alone do not tell a first call
+        # without its waits: on one GPU they came out right without them.)
+        order = [
+            ("synchronize",),
+            ("waits", capture, own),
+            ("runs", capture),
+            ("waits", own, capture),
+        ]
+        self.assertEqual(first, order)
+        # The first call and the capture; a replay runs no Python.
+        ran = [e for e in events if e[0] == "runs"]
+        self.assertEqual(ran, [("runs", capture)] * 2)
+
+    def test_a_recording_is_of_one_thread(self, device):
+        self.needs_cuda(device)
+        run = self.replay(self.model(), [1], device)
+        w = results_input(100, device, (8, 8))
+        failed = []
+        start = threading.Barrier(2)
+
+        def work(seed):
+            try:
+                start.wait(timeout=60)
+                for call in range(40):
+                    x = results_input(seed + call, device)
+                    got = run([x, w])[0].clone()
+                    if not torch.equal(got, (x @ w).sin()):
+                        failed.append((seed, call))
+            except Exception as e:
+                failed.append(repr(e))
+
+        threads = [threading.Thread(target=work, args=(s,)) for s in (0, 1000)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(failed, [])
+
+    def test_recordings_keep_nothing_allocated(self, device):
+        self.needs_cuda(device)
+        # Thirty functions in turns, of inputs and results of 0.25 to 1.25
+        # MiB (34 MiB together): every call right, and nothing of any
+        # recording allocated between two calls.
+        w = results_input(100, device, (8, 8))
+        runs = [self.replay(self.model(), [1], device) for _ in range(30)]
+        xs = [results_input(k, device, (8192 * (k % 5 + 1), 8)) for k in range(30)]
+        wants = [(x @ w).sin() for x in xs]
+        # What a library makes at its first use, on both streams.
+        warm = self.replay(self.model(), [1], device)
+        for _ in range(3):
+            warm([xs[0], w])
+        torch.cuda.synchronize(device)
+        base = torch.cuda.memory_allocated(device)
+        for call in range(4):
+            for k, run in enumerate(runs):
+                got = run([xs[k], w])
+                self.assertEqual(got[0], wants[k], msg=f"call {call} of {k}")
+                del got
+            self.assertEqual(
+                torch.cuda.memory_allocated(device) - base, 0, msg=f"call {call}"
+            )
+
+    @checks_isolated
+    def test_a_row_of_blocks_keeps_nothing_allocated(self, device):
+        self.needs_cuda(device)
+        # Thirty recordings of one compiled function, each of an input and a
+        # result of half a MiB. Between two calls less than one of those is
+        # allocated beyond what was before the function was compiled.
+        from torch.vm import _replay
+
+        fn = ReplayRow(30, 512).to(device).eval()
+        xs = [results_input(k, device, (256, 512)) for k in range(3)]
+        with torch.no_grad():
+            wants = [fn(x) for x in xs]
+            with torch.cuda.stream(_replay._capture_stream()):
+                fn(xs[0])
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        torch.cuda.synchronize(device)
+        base = torch.cuda.memory_allocated(device)
+        for call in range(12):
+            with torch.no_grad():
+                got = compiled(xs[call % 3])
+            self.assertEqual(got, wants[call % 3], msg=f"call {call}", **RESULTS_CLOSE)
+            del got
+            if call >= 6:
+                kept = torch.cuda.memory_allocated(device) - base
+                self.assertLess(kept, xs[0].nbytes, msg=f"call {call}")
+        self.assertEqual(replay_tree_functions(device), 0)
+        self.assertGreaterEqual(passes[-1].own_graphs, 1)
+
+    @checks_isolated
+    def test_what_a_region_hands_out_owns_its_memory(self, device):
+        self.needs_cuda(device)
+        fn = ReplayRow(4, 8).to(device).eval()
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        for call in range(10):
+            x = results_input(call, device)
+            with torch.no_grad():
+                got, want = compiled(x), fn(x.clone())
+            self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+            for k, t in enumerate(got):
+                self.assertTrue(replay_owned(t), msg=f"call {call} result {k}")
+        self.assertGreaterEqual(passes[-1].own_graphs, 1)
+        # What a recording itself returns does not: the question can tell.
+        run = self.replay(self.model(), [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(3):
+            lent = run([results_input(call, device), w])[0]
+        self.assertFalse(replay_owned(lent))
+
+    @checks_isolated
+    def test_an_input_that_is_a_view_of_a_weight(self, device):
+        self.needs_cuda(device)
+        fn = ReplayView().to(device).eval()
+        passes = self.passes()
+        compiled = vm(fn, passes=passes)
+        kept = []
+        for call in range(14):
+            x = results_input(call, device)
+            with torch.no_grad():
+                got, want = compiled(x), fn(x.clone())
+                if call == 8:
+                    fn.w.mul_(1.5)
+            self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+            kept.append((got, want))
+        for call, (got, want) in enumerate(kept):
+            self.assertEqual(got, want, msg=f"kept of call {call}", **RESULTS_CLOSE)
+        self.assertGreaterEqual(passes[-1].own_graphs, 1)
+
+    @checks_isolated
+    def test_recursion_a_loop_and_a_suspended_generator(self, device):
+        self.needs_cuda(device)
+        passes = self.passes()
+        block, recurse = (
+            vm(replay_block, passes=passes),
+            vm(replay_recurse, passes=passes),
+        )
+        loop, gen = vm(replay_loop, passes=passes), vm(replay_gen, passes=passes)
+        w = results_input(100, device, (8, 8)) * 0.3
+        kept = []
+        with torch.no_grad():
+            for call in range(12):
+                x = results_input(call, device)
+                pairs = [(recurse(x, w, 4), replay_recurse(x, w, 4))]
+                pairs += zip(loop(x, w), replay_loop(x, w))
+                pairs += zip(
+                    replay_drive(gen, block, x, w),
+                    replay_drive(replay_gen, replay_block, x, w),
+                )
+                kept.append(pairs)
+        for call, pairs in enumerate(kept):
+            for k, (got, want) in enumerate(pairs):
+                self.assertEqual(
+                    got, want, msg=f"call {call} result {k}", **RESULTS_CLOSE
+                )
+        self.assertGreaterEqual(passes[-1].own_graphs, 1)
+
+    @checks_isolated
+    def test_a_block_entered_before_another_has_copied(self, device):
+        self.needs_cuda(device)
+        # What the interpreter runs unasked between a block's replay and
+        # the region's copies (a signal handler, a finalizer) may call a
+        # compiled function: here the copying itself does, each time.
+        from torch._rust_inductor import results
+
+        fn = ReplayOne().to(device).eval()
+        compiled = vm(fn, passes=self.passes())
+        z = results_input(500, device) + 3
+        with torch.no_grad():
+            want_z = fn(z.clone())
+        hand_out, inside, between = results.hand_out, [], []
+
+        def copying(made, arguments, where):
+            if not inside:
+                inside.append(True)
+                try:
+                    self.assertEqual(results.lent.depth, 1)
+                    between.append(compiled(z))
+                finally:
+                    inside.clear()
+            return hand_out(made, arguments, where)
+
+        with unittest.mock.patch.object(results, "hand_out", copying), torch.no_grad():
+            for call in range(12):
+                x = results_input(call, device)
+                got, want = compiled(x), fn(x.clone())
+                self.assertEqual(got, want, msg=f"call {call}", **RESULTS_CLOSE)
+        self.assertGreaterEqual(len(between), 6)
+        for call, got in enumerate(between):
+            self.assertEqual(got, want_z, msg=f"inside call {call}", **RESULTS_CLOSE)
+        self.assertEqual(results.lent.depth, 0)
+
+    @checks_isolated
+    def test_a_region_that_raises_gives_its_turn_back(self, device):
+        self.needs_cuda(device)
+        from torch._rust_inductor import results
+
+        fn = ReplayOne().to(device).eval()
+        compiled = vm(fn, passes=self.passes())
+        self.walk(fn, compiled, [results_input(k, device) for k in range(6)])
+        with unittest.mock.patch.object(
+            results, "hand_out", side_effect=RuntimeError("no copies")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no copies"), torch.no_grad():
+                compiled(results_input(6, device))
+        self.assertEqual(results.lent.depth, 0)
+        self.walk(fn, compiled, [results_input(k, device) for k in range(7, 12)])
+
+    @checks_isolated
+    def test_a_handler_that_calls_the_function(self, device):
+        self.needs_cuda(device)
+        import signal
+
+        fn = ReplayOne().to(device).eval()
+        compiled = vm(fn, passes=self.passes())
+        xs = [results_input(k, device) for k in range(8)]
+        z = results_input(500, device) + 3
+        with torch.no_grad():
+            wants, want_z = [fn(x) for x in xs], fn(z)
+            for x in xs:
+                compiled(x)
+        state = {"inside": False, "handled": 0, "wrong": 0}
+
+        def handler(signum, frame):
+            if state["inside"]:
+                return
+            state["inside"] = True
+            try:
+                with torch.no_grad():
+                    got = compiled(z)
+                state["handled"] += 1
+                state["wrong"] += not torch.allclose(got, want_z, **RESULTS_CLOSE)
+            finally:
+                state["inside"] = False
+
+        before = signal.signal(signal.SIGALRM, handler)
+        wrong = 0
+        signal.setitimer(signal.ITIMER_REAL, 0.002, 0.0007)
+        try:
+            with torch.no_grad():
+                for call in range(2000):
+                    got = compiled(xs[call % 8])
+                    wrong += not torch.allclose(got, wants[call % 8], **RESULTS_CLOSE)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, before)
+        self.assertGreater(state["handled"], 50)
+        self.assertEqual((wrong, state["wrong"]), (0, 0))
+
+    def test_inside_another_region_s_turn_the_function_runs(self, device):
+        self.needs_cuda(device)
+        from torch._rust_inductor import results
+
+        calls = []
+        run = self.replay(self.model(calls), [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(4):
+            x = results_input(call, device)
+            self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        self.assertEqual(len(calls), 2)
+        x = results_input(9, device)
+        results.lent.depth = 2
+        try:
+            got = run([x, w])[0]
+        finally:
+            results.lent.depth = 0
+        self.assertEqual(got, (x @ w).sin())
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(replay_owned(got))
+
+    def test_a_result_in_an_input_or_a_constant_is_that_tensor(self, device):
+        self.needs_cuda(device)
+        from torch.vm._replay import Replay
+
+        c = results_input(200, device, (8,))
+
+        def model(inputs):
+            x, w = inputs
+            inputs.clear()
+            return [(x @ w).sin(), w.t(), x[1:], c]
+
+        run = Replay(model, [1], torch.device(device).index or 0, (), (c,))
+        w = results_input(100, device, (8, 8))
+        torch.cuda.synchronize(device)
+        base = torch.cuda.memory_allocated(device)
+        for call in range(6):
+            x = results_input(call, device)
+            got = run([x, w])
+            self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+            self.assertEqual(got[1], w.t(), msg=f"call {call}")
+            self.assertEqual(got[2], x[1:], msg=f"call {call}")
+            self.assertIs(got[3], c)
+            same = got[1].untyped_storage()._cdata == w.untyped_storage()._cdata
+            self.assertTrue(same, msg=f"call {call}")
+            del got, x
+            self.assertEqual(torch.cuda.memory_allocated(device), base)
+
+    def test_a_result_from_elsewhere_is_no_recording(self, device):
+        self.needs_cuda(device)
+        # A tensor the function did not make in the capture and that is no
+        # input's and no constant's: its memory is not the pool's to share.
+        calls = []
+        c = results_input(200, device, (8,))
+
+        def model(inputs):
+            calls.append(len(inputs))
+            x, w = inputs
+            inputs.clear()
+            return [(x @ w).sin(), c]
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(6):
+            x = results_input(call, device)
+            got = run([x, w])
+            self.assertEqual(got[0], (x @ w).sin(), msg=f"call {call}")
+            self.assertIs(got[1], c)
+        # The first call, the capture, and every call since.
+        self.assertEqual(len(calls), 7)
+
+    def test_what_a_capture_leaves_allocated_stays(self, device):
+        self.needs_cuda(device)
+        # An allocation in the pool that is not the recording's (a library's
+        # workspace made inside the capture) is its owner's.
+        calls, left = [], []
+
+        def model(inputs):
+            calls.append(len(inputs))
+            x, w = inputs
+            inputs.clear()
+            if len(calls) == 2:
+                left.append(torch.empty(1024, device=x.device))
+            return [(x @ w).sin()]
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (8, 8))
+        for call in range(6):
+            x = results_input(call, device)
+            self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(replay_owned(left[0]))
+        left[0].fill_(7.0)
+        for call in range(6, 10):
+            x = results_input(call, device)
+            self.assertEqual(run([x, w])[0], (x @ w).sin(), msg=f"call {call}")
+        self.assertEqual(left[0], torch.full((1024,), 7.0, device=device))
+
+    @checks_isolated
+    def test_under_deterministic_algorithms_the_input_is_read(self, device):
+        self.needs_cuda(device)
+
+        # A new tensor is filled then: no fill is part of a recording.
+        def model(inputs):
+            x, w = inputs
+            inputs.clear()
+            return [(x * w).sin()]
+
+        run = self.replay(model, [1], device)
+        w = results_input(100, device, (4, 8))
+        with DeterministicGuard(True):
+            for call in range(6):
+                x = results_input(call, device)
+                self.assertEqual(run([x, w])[0], (x * w).sin(), msg=f"call {call}")
+
+    def test_a_result_with_a_bit(self, device):
+        self.needs_cuda(device)
+
+        def model(inputs):
+            x, w = inputs
+            inputs.clear()
+            return [torch.conj(x * w)]
+
+        run = self.replay(model, [1], device)
+        w = torch.complex(results_input(100, device), results_input(101, device))
+        for call in range(6):
+            x = torch.complex(
+                results_input(call, device), results_input(50 + call, device)
+            )
+            got = run([x, w])[0]
+            self.assertTrue(got.is_conj(), msg=f"call {call}")
+            self.assertEqual(got, torch.conj(x * w), msg=f"call {call}")
+
+
+instantiate_device_type_tests(TestVmReplay, globals())
+
+
+# torch.vm.kernels on a two-layer decoder step over a static key/value
+# cache (grouped-query attention, a SwiGLU MLP): `PASSES CASE DEVICE DTYPE`,
+# PASSES the names of the package's passes joined by +. 40 calls on one
+# input, the case's change of the module, three more comparisons with eager
+# on fresh inputs. Per comparison: the same bits, within four kernels'
+# tolerance, the caches as eager wrote them within it too. Also: kernel
+# launches per call before and after the change and in all (by kernel),
+# what the region's graphs hold, the rows the passes left in explain, the
+# region's runs. A case ending in `_unguarded` switches the passes' rules
+# about writes off; `_unowned` hands the attention kernel the cache
+# whoever else reads the repeat of its heads.
+KERNELS_PROGRAM = r"""
+import json
+import sys
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import vm
+from torch.vm import _cudnn, kernels
+
+WHICH, CASE, DEVICE, DTYPE = sys.argv[1], sys.argv[2], sys.argv[3], getattr(torch, sys.argv[4])
+HIDDEN, HEADS, MLP, SLOTS, BATCH = 256, 4, 512, 16, 2
+KV = HEADS if CASE == "no_repeat" else 2
+D = HIDDEN // HEADS
+
+
+class Layer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q = nn.Linear(HIDDEN, HIDDEN, bias=False)
+        self.k = nn.Linear(HIDDEN, KV * D, bias=False)
+        self.v = nn.Linear(HIDDEN, KV * D, bias=False)
+        self.o = nn.Linear(HIDDEN, HIDDEN, bias=False)
+        self.gate = nn.Linear(HIDDEN, MLP, bias=False)
+        self.up = nn.Linear(HIDDEN, MLP, bias=False)
+        self.down = nn.Linear(MLP, HIDDEN, bias=False)
+        self.n1, self.n2 = nn.RMSNorm(HIDDEN), nn.RMSNorm(HIDDEN)
+        self.register_buffer("keys", torch.randn(BATCH, KV, SLOTS, D))
+        self.register_buffer("values", torch.randn(BATCH, KV, SLOTS, D))
+        self.register_buffer("shadow", self.k.weight.detach().clone())
+
+    def repeated(self, cache):
+        if KV == HEADS:
+            return cache
+        return cache[:, :, None].expand(BATCH, KV, HEADS // KV, SLOTS, D).reshape(BATCH, HEADS, SLOTS, D)
+
+    def forward(self, x, position, mask):
+        h = self.n1(x)
+        q = self.q(h).view(BATCH, 1, HEADS, D).transpose(1, 2)
+        if CASE.startswith("weight_written"):
+            self.alias.copy_(self.shadow)
+        k = self.k(h).view(BATCH, 1, KV, D).transpose(1, 2)
+        v = self.v(h).view(BATCH, 1, KV, D).transpose(1, 2)
+        if CASE.startswith("written_between") or CASE.startswith("repeat_read_twice"):
+            keys = self.repeated(self.keys)
+            self.keys.index_copy_(2, position, 16 * k)
+            self.values.index_copy_(2, position, v)
+        else:
+            self.keys.index_copy_(2, position, k)
+            self.values.index_copy_(2, position, v)
+            keys = self.repeated(self.keys)
+        p = 0.1 if self.training else 0.0
+        a = F.scaled_dot_product_attention(q, keys, self.repeated(self.values), attn_mask=mask, dropout_p=p)
+        x = x + self.o(a.transpose(1, 2).reshape(BATCH, 1, HIDDEN))
+        if CASE.startswith("repeat_read_twice"):
+            x = x + keys.mean() * 0
+        h = self.n2(x)
+        return x + self.down(F.silu(self.gate(h)) * self.up(h))
+
+
+class Decoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([Layer(), Layer()])
+        self.norm = nn.RMSNorm(HIDDEN)
+        self.head = nn.Linear(HIDDEN, 96, bias=False)
+        self.register_buffer("position", torch.full((1,), 4, dtype=torch.long))
+
+    def forward(self, x):
+        mask = (torch.arange(SLOTS, device=x.device) <= self.position).view(1, 1, 1, SLOTS)
+        if CASE == "float_mask":
+            mask = torch.zeros(1, 1, 1, SLOTS, dtype=x.dtype, device=x.device).masked_fill(~mask, float("-inf"))
+        if CASE == "per_head_mask":
+            mask = mask.expand(BATCH, HEADS, 1, SLOTS)
+        if CASE == "no_mask":
+            mask = None
+        for layer in self.layers:
+            x = layer(x, self.position, mask)
+        return self.head(self.norm(x))[:, -1]
+
+
+def settled(seed):
+    torch.manual_seed(seed)
+    made = Decoder().eval().to(DEVICE, DTYPE)
+    for layer in made.layers:
+        # Another tensor on the memory of the key projection's weight.
+        layer.alias = layer.k.weight.detach()
+    return made
+
+
+def in_place(net):
+    net.layers[0].q.weight.mul_(1.5)
+    net.layers[0].keys.mul_(0.5)
+    net.layers[1].gate.weight.mul_(0.7)
+    net.layers[1].down.weight.add_(0.01)
+
+
+def through_data(net):
+    net.layers[0].q.weight.data = torch.randn_like(net.layers[0].q.weight) * 0.05
+    net.layers[1].values.data = torch.randn_like(net.layers[1].values)
+    net.layers[1].up.weight.data.mul_(0.5)
+
+
+def load_state_dict(net):
+    net.load_state_dict(settled(7).state_dict())
+
+
+def module_replaced(net):
+    other = settled(11)
+    net.layers[1].q, net.layers[0].gate = other.layers[1].q, other.layers[0].gate
+
+
+def train_then_eval(net):
+    net.train()
+    fn(fresh())
+    net.eval()
+
+
+def weight_written(net):
+    net.layers[0].shadow.mul_(0.5)
+
+
+def nothing(net):
+    pass
+
+
+CHANGES = (in_place, through_data, load_state_dict, module_replaced, train_then_eval, weight_written)
+if CASE.endswith("_unguarded"):
+    from torch.vm.kernels import attention, linear
+
+    linear.written = lambda node: False
+    linear.written_between = attention.written_between = lambda gm, nodes: None
+if CASE == "repeat_read_twice_unowned":
+    from torch.vm.kernels import attention
+
+    unrepeated = attention._unrepeated
+    attention._unrepeated = lambda node: (unrepeated(node)[0], [])
+net = settled(0)
+kinds, launches = {}, {}
+compiled, launch = _cudnn.compiled, _cudnn.launch
+
+
+def named(source, name):
+    made = compiled(source, name)
+    kinds[id(made)] = name
+    return made
+
+
+def counted(made, *args):
+    name = kinds.get(id(made), "other")
+    launches[name] = launches.get(name, 0) + 1
+    launch(made, *args)
+    if CASE == "wrong_kernel":
+        torch.cuda.synchronize()
+        raise _cudnn.KernelError("the cell's kernel fails")
+
+
+_cudnn.compiled, _cudnn.launch = named, counted
+RTOL = 4 * vm.tolerance(DTYPE)
+passes = (*vm.DEFAULT_PASSES, *[getattr(kernels, name) for name in WHICH.split("+")])
+if CASE == "cuda_graphs":
+    inductor = vm.passes.Inductor({"triton.cudagraphs": True})
+    passes = (*passes, vm.passes.static_parameters, inductor)
+fn = vm(lambda x: net(x), passes=passes)
+
+
+def fresh():
+    return torch.randn(BATCH, 1, HIDDEN, device=DEVICE).to(DTYPE)
+
+
+def caches():
+    return [t for layer in net.layers for t in (layer.keys, layer.values)]
+
+
+def compare():
+    x = fresh()
+    kept = [t.clone() for t in caches()]
+    torch.manual_seed(3)
+    have = fn(x)
+    wrote = [t.clone() for t in caches()]
+    for t, old in zip(caches(), kept):
+        t.copy_(old)
+    torch.manual_seed(3)
+    want = net(x)
+    same = all((a.float() - b.float()).abs().max().item() <= RTOL * b.float().abs().max().item() for a, b in zip(caches(), wrote))
+    top = want.float().abs().max().item()
+    net.position.add_(1)
+    if net.position.item() >= SLOTS:
+        net.position.fill_(4)
+    return [torch.equal(have, want), (have.float() - want.float()).abs().max().item() <= RTOL * top, same]
+
+
+def total():
+    return sum(launches.values())
+
+
+grad = torch.enable_grad() if CASE == "grad" else torch.no_grad()
+with grad:
+    x0 = fresh()
+    for _ in range(40):
+        fn(x0)
+    first = compare()
+    before = total()
+    fn(fresh())
+    per_call = total() - before
+    change = {f.__name__: f for f in CHANGES}.get(CASE.replace("_unguarded", ""), in_place if CASE == "cuda_graphs" else nothing)
+    with torch.no_grad():
+        change(net)
+    after = [compare() for _ in range(3)]
+    before = total()
+    fn(fresh())
+    per_call_after = total() - before
+text = vm.explain(fn, view="fx")
+notes = sorted({line.strip() for line in text.splitlines() if "note:" in line and ("fuse_attention" in line or "fuse_linears" in line)})
+rows = [[r["runs"], r["ops"]] for r in vm.regions(fn) if r["state"] == "region"]
+own = inductor.own_graphs if CASE == "cuda_graphs" else None
+graph = {name: text.count(name) for name in ("grouped_attention.default(", "small_linears.default(", "small_swiglu.default(", "_scaled_dot_product", ".mm.default(")}
+print(json.dumps({"own": own, "first": first, "after": after, "per_call": per_call, "per_call_after": per_call_after, "launched": launches, "graph": graph, "notes": notes, "rows": rows}))
+"""
+KERNELS_ON_CPU = {
+    "fuse_attention": "note: fuse_attention (forward): the graph is left as it is: no attention of it is on CUDA, and the kernel is a CUDA kernel",
+    "fuse_linears": "note: fuse_linears (forward): the graph is left as it is: no product of it is on CUDA, and the kernel is a CUDA kernel",
+}
+KERNELS_RAISED = "which run as traced: it raised KernelError: the cell's kernel fails"
+
+
+def kernels_cell(test, passes, case, device, dtype="bfloat16", on="cuda"):
+    kind = torch.device(device).type
+    if kind != on:
+        test.skipTest(f"a cell of {on}")
+    command = [sys.executable, "-c", KERNELS_PROGRAM, passes, case, kind, dtype]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+    said = json.loads(ran.stdout.strip().splitlines()[-1])
+    test.assertTrue(any(runs > 0 for runs, _ in said["rows"]), msg=str(said))
+    return said
+
+
+def kernels_agree(test, said, bits=False):
+    """Every comparison within tolerance, the caches too; with ``bits``
+    eager's bits (no kernel ran)."""
+    for same, close, caches in [said["first"], *said["after"]]:
+        test.assertTrue(close and caches and (same or not bits), msg=str(said))
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmKernelAttention(TestCase):
+    """torch.vm.kernels.fuse_attention: one kernel stands in for an attention
+    over a cache and the repeat of its heads only where it gives what they
+    gave on the traced run's values; what stays as traced has a row in
+    explain; nothing of a tensor is kept. One program per process."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def attention_in_use(self, said, graphs=1):
+        """Two kernels per traced graph, no attention of PyTorch's left,
+        two launches on each call."""
+        graph = said["graph"]
+        found = (
+            graph["grouped_attention.default("],
+            graph["_scaled_dot_product"],
+            said["per_call"],
+            said["per_call_after"],
+        )
+        self.assertEqual(found, (2 * graphs, 0, 2, 2), msg=str(said))
+
+    def attention_as_traced(self, said):
+        kernels_agree(self, said, bits=True)
+        found = (said["graph"]["grouped_attention.default("], said["per_call"])
+        self.assertEqual(found, (0, 0), msg=str(said))
+
+    def test_on_the_cpu_the_graph_is_left_alone_and_says_why(self, device):
+        said = kernels_cell(self, "fuse_attention", "nothing", device, "float32", "cpu")
+        self.attention_as_traced(said)
+        self.assertEqual(said["launched"], {}, msg=str(said))
+        self.assertEqual(said["notes"], [KERNELS_ON_CPU["fuse_attention"]])
+
+    def test_the_kernel_stands_in_and_agrees(self, device):
+        # Heads repeated under a boolean mask; heads that are not repeated;
+        # an additive mask; no mask.
+        for case in ("nothing", "no_repeat", "float_mask", "no_mask"):
+            with self.subTest(case=case):
+                said = kernels_cell(self, "fuse_attention", case, device)
+                kernels_agree(self, said)
+                self.attention_in_use(said)
+                self.assertEqual(said["notes"], [], msg=str(said))
+
+    def test_what_the_kernel_is_not_for_stays_as_traced(self, device):
+        for case, dtype, rows, why in (
+            ("nothing", "float16", 1, "2 attention(s) stay as traced (torch.float16)"),
+            ("per_head_mask", "bfloat16", 1, "stay as traced (a mask (2, 4, 1, 16))"),
+            # The model repeats the keys and then writes the cache.
+            (
+                "written_between",
+                "bfloat16",
+                2,
+                "1 attention(s) stay as traced (index_copy_",
+            ),
+        ):
+            with self.subTest(case=case, dtype=dtype):
+                said = kernels_cell(self, "fuse_attention", case, device, dtype)
+                self.attention_as_traced(said)
+                self.assertEqual(said["launched"], {}, msg=str(said))
+                self.assertEqual(len(said["notes"]), rows, msg=str(said))
+                for row in said["notes"]:
+                    self.assertIn(why, row)
+                if case == "written_between":
+                    self.assertIn(" writes between unsqueeze", said["notes"][0])
+
+    def test_a_repeat_that_is_read_elsewhere_is_what_the_kernel_reads(self, device):
+        # The model repeats the keys, writes the cache, attends and reads
+        # the repeated keys once more: the repeat stays, and the kernel is
+        # handed the repeated keys (as many heads as the query's), not the
+        # cache, which holds the write by then.
+        said = kernels_cell(self, "fuse_attention", "repeat_read_twice", device)
+        kernels_agree(self, said)
+        self.attention_in_use(said)
+        # Handed the cache instead (the cell takes the pass's knowledge of
+        # which nodes the repeat is away), the kernel differs.
+        case = "repeat_read_twice_unowned"
+        said = kernels_cell(self, "fuse_attention", case, device)
+        self.attention_in_use(said)
+        close = [near for _, near, _ in [said["first"], *said["after"]]]
+        self.assertFalse(all(close), msg=str(said))
+
+    def test_without_the_rule_about_writes_the_kernel_reads_a_later_cache(self, device):
+        # The cell of that rule with the rule switched off: on the traced
+        # run the write wrote what was there, so the kernel passes its
+        # check, and it then reads keys the model's copy was made before.
+        case = "written_between_unguarded"
+        said = kernels_cell(self, "fuse_attention", case, device)
+        self.attention_in_use(said)
+        close = [near for _, near, _ in [said["first"], *said["after"]]]
+        self.assertFalse(all(close), msg=str(said))
+
+    def test_where_no_region_holds_an_attention_nothing_is_launched(self, device):
+        # float32 on CUDA is PyTorch's products and softmax, and with
+        # gradients enabled the attention is in no region: no row, eager's bits.
+        for case, dtype in (("nothing", "float32"), ("grad", "bfloat16")):
+            with self.subTest(case=case, dtype=dtype):
+                said = kernels_cell(self, "fuse_attention", case, device, dtype)
+                self.attention_as_traced(said)
+                self.assertEqual((said["launched"], said["notes"]), ({}, []))
+
+    def test_a_write_to_what_the_kernel_reads_is_followed(self, device):
+        # A weight and a cache written in place, through .data (one moved),
+        # load_state_dict, train() then eval(): the same graph, the kernels
+        # still launched, eager's values.
+        for case in ("in_place", "through_data", "load_state_dict", "train_then_eval"):
+            with self.subTest(case=case):
+                said = kernels_cell(self, "fuse_attention", case, device)
+                kernels_agree(self, said)
+                self.attention_in_use(said)
+
+    def test_a_replaced_module_is_traced_again_with_the_kernels(self, device):
+        said = kernels_cell(self, "fuse_attention", "module_replaced", device)
+        kernels_agree(self, said)
+        self.attention_in_use(said, graphs=2)
+
+    def test_a_kernel_that_raises_is_not_put_in(self, device):
+        said = kernels_cell(self, "fuse_attention", "wrong_kernel", device)
+        self.attention_as_traced(said)
+        self.assertEqual(len(said["notes"]), 2, msg=str(said))
+        for row in said["notes"]:
+            self.assertIn(KERNELS_RAISED, row)
+
+    def test_under_cuda_graphs_the_kernels_replay(self, device):
+        # The pass's own CUDA graph takes the block: the kernels are
+        # launched while it is checked, warmed and recorded, then none from
+        # Python, and a weight and a cache written in place are followed.
+        said = kernels_cell(self, "fuse_attention", "cuda_graphs", device)
+        kernels_agree(self, said)
+        found = (said["own"], said["per_call"], said["per_call_after"], said["notes"])
+        self.assertEqual(found, (1, 0, 0, []), msg=str(said))
+        self.assertGreaterEqual(said["launched"]["vm_grouped_attention"], 2)
+
+
+instantiate_device_type_tests(TestVmKernelAttention, globals())
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmKernelLinear(TestCase):
+    """torch.vm.kernels.fuse_linears: one tensor-core kernel stands in for
+    the products of a few rows (those of one input in one launch, the gate
+    of a SwiGLU in one) only where it gives what they gave on the traced
+    run's values; what stays as traced has a row in explain; nothing of a
+    weight is kept. One program per process."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def linears_in_use(self, said, graphs=1, linears=7, launches=9):
+        """Per traced graph: q, k and v as one node per layer, the output
+        and the down projection and the head one each, the two gates; no
+        product of PyTorch's left; a launch per node on each call."""
+        graph = said["graph"]
+        found = (
+            graph["small_linears.default("],
+            graph["small_swiglu.default("],
+            graph[".mm.default("],
+            said["per_call"],
+            said["per_call_after"],
+        )
+        want = (linears * graphs, 2 * graphs, 0, launches, launches)
+        self.assertEqual(found, want, msg=str(said))
+
+    def linears_as_traced(self, said):
+        kernels_agree(self, said, bits=True)
+        graph = said["graph"]
+        found = (
+            graph["small_linears.default("],
+            graph["small_swiglu.default("],
+            said["per_call"],
+        )
+        self.assertEqual(found, (0, 0, 0), msg=str(said))
+
+    def test_on_the_cpu_the_graph_is_left_alone_and_says_why(self, device):
+        said = kernels_cell(self, "fuse_linears", "nothing", device, "float32", "cpu")
+        self.linears_as_traced(said)
+        self.assertEqual(said["launched"], {}, msg=str(said))
+        self.assertEqual(said["notes"], [KERNELS_ON_CPU["fuse_linears"]])
+
+    def test_the_kernels_stand_in_and_agree(self, device):
+        said = kernels_cell(self, "fuse_linears", "nothing", device)
+        kernels_agree(self, said)
+        self.linears_in_use(said)
+        self.assertEqual(said["notes"], [], msg=str(said))
+
+    def test_what_the_kernel_is_not_for_stays_as_traced(self, device):
+        for dtype in ("float32", "float16"):
+            with self.subTest(dtype=dtype):
+                said = kernels_cell(self, "fuse_linears", "nothing", device, dtype)
+                self.linears_as_traced(said)
+                self.assertEqual(said["launched"], {}, msg=str(said))
+                self.assertEqual(len(said["notes"]), 1, msg=str(said))
+                why = f"15 product(s) stay as traced (torch.{dtype})"
+                self.assertIn(why, said["notes"][0])
+
+    def test_with_gradients_enabled_the_graph_is_left_alone(self, device):
+        said = kernels_cell(self, "fuse_linears", "grad", device)
+        self.linears_as_traced(said)
+        self.assertEqual(said["launched"], {}, msg=str(said))
+        self.assertEqual(len(said["notes"]), 1, msg=str(said))
+        self.assertIn("gradients are enabled", said["notes"][0])
+
+    def test_a_write_to_a_weight_is_followed_by_the_kernel(self, device):
+        # In place, through .data (one moved), load_state_dict, train()
+        # then eval(): the same graph, the kernels still launched.
+        for case in ("in_place", "through_data", "load_state_dict", "train_then_eval"):
+            with self.subTest(case=case):
+                said = kernels_cell(self, "fuse_linears", case, device)
+                kernels_agree(self, said)
+                self.linears_in_use(said)
+
+    def test_a_replaced_module_is_traced_again_with_the_kernels(self, device):
+        said = kernels_cell(self, "fuse_linears", "module_replaced", device)
+        kernels_agree(self, said)
+        self.linears_in_use(said, graphs=2)
+
+    def test_a_weight_written_between_grouped_products_is_read_after(self, device):
+        # The model writes the key projection's weight, through another
+        # tensor on its memory, between the query's product and the key's:
+        # the three products of the layer's input are a kernel each (13
+        # launches a call), and the write is followed on the call that
+        # makes it.
+        said = kernels_cell(self, "fuse_linears", "weight_written", device)
+        kernels_agree(self, said)
+        self.linears_in_use(said, linears=11, launches=13)
+        # With the passes' rules about writes switched off the three are
+        # one launch that reads the weight before the write, and the keys
+        # the step stores are not eager's: the cell is about the rule.
+        said = kernels_cell(self, "fuse_linears", "weight_written_unguarded", device)
+        self.linears_in_use(said)
+        stored = [caches for _, _, caches in said["after"]]
+        self.assertFalse(all(stored), msg=str(said))
+
+    def test_a_kernel_that_raises_is_not_put_in(self, device):
+        # The grouped products are apart again, each its own node.
+        said = kernels_cell(self, "fuse_linears", "wrong_kernel", device)
+        self.linears_as_traced(said)
+        self.assertEqual(said["graph"][".mm.default("], 15, msg=str(said))
+        self.assertEqual(len(said["notes"]), 9, msg=str(said))
+        for row in said["notes"]:
+            self.assertIn(KERNELS_RAISED, row)
+
+    def test_under_cuda_graphs_the_kernels_replay(self, device):
+        said = kernels_cell(self, "fuse_linears", "cuda_graphs", device)
+        kernels_agree(self, said)
+        found = (said["own"], said["per_call"], said["per_call_after"], said["notes"])
+        self.assertEqual(found, (1, 0, 0, []), msg=str(said))
+        self.assertGreaterEqual(said["launched"]["vm_small_linears"], 9)
+
+    def test_with_the_attention_kernel_in_one_list(self, device):
+        # Both passes: two attentions and nine products are eleven launches
+        # a call, and none under the pass's own CUDA graph.
+        both = "fuse_attention+fuse_linears"
+        said = kernels_cell(self, both, "nothing", device)
+        kernels_agree(self, said)
+        self.linears_in_use(said, launches=11)
+        self.assertEqual(said["graph"]["grouped_attention.default("], 2)
+        said = kernels_cell(self, both, "cuda_graphs", device)
+        kernels_agree(self, said)
+        found = (said["own"], said["per_call"], said["per_call_after"], said["notes"])
+        self.assertEqual(found, (1, 0, 0, []), msg=str(said))
+
+
+instantiate_device_type_tests(TestVmKernelLinear, globals())
+
+
+# A module with seven constants (four parameters, three buffers; three of
+# them with an attribute of their own): `MEMBER PLACE`. 40 calls, the
+# member's change of the constant at PLACE (0, 3 or 6), three more calls,
+# each compared with eager; for "back" the change is undone and three more
+# follow. Prints whether the calls equal eager's, the region's rows before,
+# after and after the undoing, and how many constants its reads compare.
+CONSTANT_KEYS_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+MEMBER, PLACE = sys.argv[1], int(sys.argv[2])
+NAMES = ("p0", "b1", "p2", "b3", "p4", "b5", "p6")
+TAGGED = ("b1", "p4", "p6")
+
+
+class Seven(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        for name in NAMES:
+            if name[0] == "p":
+                setattr(self, name, torch.nn.Parameter(torch.randn(3)))
+            else:
+                self.register_buffer(name, torch.randn(3))
+        for name in TAGGED:
+            getattr(self, name).tag = 1
+
+    def forward(self, x):
+        y = x * self.p0 + self.b1
+        y = y * self.p2 + self.b3
+        y = y * self.p4 + self.b5
+        return y * self.p6 + x
+
+
+def at(net):
+    return getattr(net, NAMES[PLACE])
+
+
+def nothing(net):
+    pass
+
+
+def written(net):
+    at(net).mul_(2.0)
+
+
+def data_moved(net):
+    at(net).data = torch.randn(3)
+
+
+def other_shape(net):
+    at(net).data = torch.randn(1)
+
+
+def other_dtype(net):
+    at(net).data = at(net).data.double()
+
+
+def requires_grad(net):
+    at(net).requires_grad_(not at(net).requires_grad)
+
+
+def own_added(net):
+    at(net).more = 1
+
+
+def own_removed(net):
+    del at(net).tag
+
+
+def own_renamed(net):
+    del at(net).tag
+    at(net).gat = 1
+
+
+def own_longer_name(net):
+    del at(net).tag
+    at(net).tags = 1
+
+
+def own_same_name_again(net):
+    # The same name as another str object, and another value under it.
+    del at(net).tag
+    at(net).__dict__["".join(["t", "a", "g"])] = 2
+
+
+def own_key_no_str(net):
+    del at(net).tag
+    at(net).__dict__[3] = 1
+
+
+def own_emptied(net):
+    # An empty __dict__ where there was none.
+    at(net).more = 1
+    del at(net).more
+
+
+def replaced(net):
+    old = at(net)
+    setattr(net, NAMES[PLACE], torch.nn.Parameter(torch.randn(3)) if NAMES[PLACE][0] == "p" else torch.randn(3))
+    if NAMES[PLACE] in TAGGED:
+        at(net).tag = 1
+    del old
+
+
+def moved_then_other_shape(net):
+    # The data of the first constant somewhere else, and the last of another shape.
+    net.p0.data = torch.randn(3)
+    net.p6.data = torch.randn(1)
+
+
+def back(net):
+    if MEMBER == "other_shape":
+        at(net).data = torch.randn(3)
+    elif MEMBER == "other_dtype":
+        at(net).data = at(net).data.float()
+    elif MEMBER == "requires_grad":
+        requires_grad(net)
+    elif MEMBER == "own_added":
+        del at(net).more
+    elif MEMBER in ("own_removed", "own_key_no_str"):
+        at(net).__dict__.clear()
+        at(net).tag = 5
+    elif MEMBER in ("own_renamed", "own_longer_name"):
+        at(net).__dict__.clear()
+        at(net).tag = 5
+    elif MEMBER == "moved_then_other_shape":
+        net.p6.data = torch.randn(3)
+
+
+def rows(fn):
+    return [
+        [r["runs"], r["variants"], dict(sorted(r["misses"].items()))]
+        for r in vm.regions(fn)
+        if r["state"] == "region"
+    ]
+
+
+torch.manual_seed(0)
+net, x = Seven(), torch.randn(5, 3)
+fn = vm(lambda x: net(x))
+with torch.no_grad():
+    for _ in range(40):
+        fn(x)
+    lines = [line for t in torch._rust_inductor.traces if t.reads is not None for line in t.reads.describe()]
+    constants = sum(" stays a " in line and "asked about" not in line for line in lines)
+    before = rows(fn)
+    globals()[MEMBER](net)
+    same = [torch.equal(fn(x), net(x)) for _ in range(3)]
+    after = rows(fn)
+    back(net)
+    same += [torch.equal(fn(x), net(x)) for _ in range(3)]
+print(json.dumps({"same": same, "before": before, "after": after, "back": rows(fn), "constants": constants}))
+"""
+CONSTANT_KEYS_OF_A_CONSTANT = (
+    "read: the class, shape, dtype, device or requires_grad of a constant"
+)
+# Member: what its change does to the region (None: it is entered on, the
+# graph reads the tensor where it is; else what its check misses on), the
+# places it is made at, and whether the first variant runs again once the
+# change is undone.
+CONSTANT_KEYS_CASES = {
+    "nothing": (None, (0,), False),
+    "written": (None, (0, 3, 6), False),
+    "data_moved": (None, (0, 3, 6), False),
+    "own_same_name_again": (None, (1, 6), False),
+    "other_shape": (CONSTANT_KEYS_OF_A_CONSTANT, (0, 3, 6), True),
+    "other_dtype": (CONSTANT_KEYS_OF_A_CONSTANT, (0, 3, 6), True),
+    "requires_grad": (CONSTANT_KEYS_OF_A_CONSTANT, (0, 3, 6), True),
+    "own_added": (CONSTANT_KEYS_OF_A_CONSTANT, (0, 1, 6), True),
+    "own_removed": (CONSTANT_KEYS_OF_A_CONSTANT, (1, 6), True),
+    "own_renamed": (CONSTANT_KEYS_OF_A_CONSTANT, (1, 6), True),
+    "own_longer_name": (CONSTANT_KEYS_OF_A_CONSTANT, (4,), True),
+    "own_key_no_str": (CONSTANT_KEYS_OF_A_CONSTANT, (4,), True),
+    "own_emptied": (None, (0, 3), False),
+    "replaced": ("read: a namespace or a container", (0, 3, 6), False),
+    "moved_then_other_shape": (CONSTANT_KEYS_OF_A_CONSTANT, (0,), True),
+}
+
+
+def constant_keys_family():
+    """Tensors that differ from one another in one field of the key or in
+    the names of their own attributes, by name."""
+    made = {}
+
+    def named(name, t, **own):
+        for k, v in own.items():
+            t.__dict__[k] = v
+        made[name] = t
+
+    named("plain", torch.zeros(2, 3))
+    named("plain again", torch.ones(2, 3))
+    named("other size", torch.zeros(2, 4))
+    named("other rank", torch.zeros(2, 3, 1))
+    named("no dimension", torch.zeros(()))
+    named("other strides", torch.zeros(3, 2).t())
+    named("other dtype", torch.zeros(2, 3, dtype=torch.float64))
+    named("requires grad", torch.zeros(2, 3, requires_grad=True))
+    named("parameter", torch.nn.Parameter(torch.zeros(2, 3)))
+    named("parameter no grad", torch.nn.Parameter(torch.zeros(2, 3), False))
+    named("nine dimensions", torch.zeros(1, 1, 1, 1, 1, 1, 1, 1, 2))
+    named("nine dimensions again", torch.ones(1, 1, 1, 1, 1, 1, 1, 1, 2))
+    named("nine dimensions, another", torch.zeros(1, 1, 1, 1, 1, 1, 1, 2, 1))
+    named("one name", torch.zeros(2, 3), a=1)
+    named("one name again", torch.zeros(2, 3), a=None)
+    named("one name, another str", torch.zeros(2, 3), **{"".join(["a"]): 2})
+    named("another name", torch.zeros(2, 3), b=1)
+    named("a longer name", torch.zeros(2, 3), ab=1)
+    named("two names", torch.zeros(2, 3), a=1, ab=2)
+    named("two names, other order", torch.zeros(2, 3), ab=1, a=2)
+    named("two names, others", torch.zeros(2, 3), a=1, b=2)
+    named("three names", torch.zeros(2, 3), a=1, ab=2, b=3)
+    named("a name that is not ASCII", torch.zeros(2, 3), é=1)
+    named("a parameter with a name", torch.nn.Parameter(torch.zeros(2, 3)), a=1)
+    emptied = torch.zeros(2, 3)
+    emptied.a = 1
+    del emptied.a
+    made["an emptied __dict__"] = emptied
+    return made
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmConstantKeys(TestCase):
+    """The keys of a region's constants are compared by one call for all of
+    them when the region is entered, and a key says whether one object has
+    it by that same call. What it answers is what asking each constant by
+    itself answered: a call after the key of any one of them changed (its
+    shape, dtype or requires_grad, the names of its own attributes), at
+    whichever place among the constants, is not the region's and computes
+    what eager computes; one after a write in place, after its data moved,
+    or after the same names came back is the region's. One program per
+    process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def constant_keys_cell(self, member, place):
+        command = [sys.executable, "-c", CONSTANT_KEYS_PROGRAM, member, str(place)]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    def test_a_change_of_one_constant_among_seven(self):
+        for member, (misses_on, places, again) in CONSTANT_KEYS_CASES.items():
+            for place in places:
+                with self.subTest(member=member, place=place):
+                    said = self.constant_keys_cell(member, place)
+                    self.assertEqual(said["constants"], 7, msg=str(said))
+                    self.assertEqual(said["same"], [True] * 6, msg=str(said))
+                    ((runs, variants, misses),) = said["before"]
+                    self.assertEqual((variants, misses), (1, {}), msg=str(said))
+                    self.assertGreater(runs, 0, msg=str(said))
+                    ((runs_after, _, misses),) = said["after"]
+                    ((runs_back, _, _),) = said["back"]
+                    if misses_on is None:
+                        self.assertEqual(
+                            (runs_after, misses, runs_back),
+                            (runs + 3, {}, runs + 6),
+                            msg=str(said),
+                        )
+                        continue
+                    self.assertEqual(list(misses), [misses_on], msg=str(said))
+                    self.assertGreater(misses[misses_on], 0, msg=str(said))
+                    if again:
+                        # The state of the trace is back: a region runs
+                        # on each of the three calls.
+                        self.assertEqual(runs_back, runs_after + 3, msg=str(said))
+
+    def test_a_key_holds_exactly_for_the_objects_that_have_it(self):
+        from torch._rust import TensorKey
+
+        family = constant_keys_family()
+        keys = {name: TensorKey.of(t) for name, t in family.items()}
+        self.assertNotIn(None, keys.values())
+        equal = {
+            frozenset(pair)
+            for pair in (
+                ("plain", "plain again"),
+                ("plain", "an emptied __dict__"),
+                ("plain again", "an emptied __dict__"),
+                ("nine dimensions", "nine dimensions again"),
+                ("one name", "one name again"),
+                ("one name", "one name, another str"),
+                ("one name again", "one name, another str"),
+                ("two names", "two names, other order"),
+            )
+        }
+        for a, key in keys.items():
+            for b, t in family.items():
+                want = a == b or frozenset((a, b)) in equal
+                msg = f"the key of {a!r} and {b!r}"
+                self.assertEqual(key == keys[b], want, msg=msg)
+                self.assertEqual(key.holds(t), want, msg=msg)
+
+    def test_a_key_does_not_hold_for_what_has_none(self):
+        from torch._rust import TensorKey
+
+        key = TensorKey.of(torch.zeros(2, 3))
+        odd = torch.zeros(2, 3)
+        odd.__dict__[3] = 1
+
+        class Sub(torch.Tensor):
+            pass
+
+        for what in (
+            odd,
+            torch.zeros(2, 3).as_subclass(Sub),
+            torch.zeros(2, 3).to_sparse(),
+            1.0,
+            None,
+            [torch.zeros(2, 3)],
+        ):
+            with self.subTest(what=type(what).__name__):
+                self.assertFalse(key.holds(what))
+
+
+# A module whose forward reads an attribute of its own, a submodule (and so
+# the dicts of hooks nn.Module.__call__ asks), an item of a list, an item of
+# a dict and an OrderedDict whole: `MEMBER`. 40 calls, the member's change
+# of one of the holders that were read, three more calls, the change undone,
+# three more; each call compared with eager. Prints whether the calls equal
+# eager's and the region's rows before, after and after the undoing.
+READ_HOLDERS_PROGRAM = r"""
+import collections
+import json
+import sys
+import types
+
+import torch
+from torch import vm
+
+MEMBER = sys.argv[1]
+TABLE = [2.0, 3.0]
+ORDER = collections.OrderedDict(a=1.0, b=2.0)
+PLAIN = {"k": 4.0}
+KEPT = {}
+
+
+class Inner(torch.nn.Module):
+    def forward(self, x):
+        return x + 1
+
+
+class Outer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inner = Inner()
+        self.scale = 2.0
+        self.w = torch.nn.Parameter(torch.randn(3))
+
+    def forward(self, x):
+        y = self.inner(x) * self.scale * TABLE[1] + PLAIN["k"]
+        for i, v in enumerate(ORDER.values()):
+            y = y + v * (i + 1)
+        return y * self.w
+
+
+def nothing(net):
+    pass
+
+
+def hook_added(net):
+    KEPT["hook"] = net.inner.register_forward_hook(lambda m, a, o: o + 1)
+
+
+def global_hook_added(net):
+    KEPT["hook"] = torch.nn.modules.module.register_module_forward_hook(lambda m, a, o: o + 1)
+
+
+def attribute_replaced(net):
+    net.scale = 3.0
+
+
+def attribute_touched(net):
+    net.scale = 3.0
+    net.scale = 2.0
+
+
+def attribute_added(net):
+    net.other = 1
+
+
+def forward_shadowed(net):
+    net.inner.forward = types.MethodType(lambda self, x: x + 2, net.inner)
+
+
+def dict_assigned_equal(net):
+    net.inner.__dict__ = dict(net.inner.__dict__)
+
+
+def dict_assigned_other(net):
+    KEPT["dict"] = net.__dict__
+    net.__dict__ = dict(net.__dict__, scale=3.0)
+
+
+def list_item(net):
+    TABLE[1] = 5.0
+
+
+def list_grown(net):
+    TABLE.append(1.0)
+
+
+def order_moved(net):
+    ORDER.move_to_end("a")
+
+
+def plain_item(net):
+    PLAIN["k"] = 5.0
+
+
+def plain_other_key(net):
+    PLAIN["z"] = 1.0
+
+
+def inner_replaced(net):
+    net.inner = Inner()
+
+
+def global_rebound(net):
+    KEPT["table"] = TABLE
+    globals()["TABLE"] = [2.0, 7.0]
+
+
+def back(net):
+    if MEMBER in ("hook_added", "global_hook_added"):
+        KEPT["hook"].remove()
+    elif MEMBER == "attribute_replaced":
+        net.scale = 2.0
+    elif MEMBER == "forward_shadowed":
+        del net.inner.forward
+    elif MEMBER == "dict_assigned_other":
+        net.__dict__ = KEPT["dict"]
+    elif MEMBER == "list_item":
+        TABLE[1] = 3.0
+    elif MEMBER == "order_moved":
+        ORDER.move_to_end("b")
+        ORDER.move_to_end("a")
+        ORDER.move_to_end("b")
+    elif MEMBER == "plain_item":
+        PLAIN["k"] = 4.0
+    elif MEMBER == "global_rebound":
+        globals()["TABLE"] = KEPT["table"]
+
+
+def rows(fn):
+    return [
+        [r["runs"], r["variants"], dict(sorted(r["misses"].items()))]
+        for r in vm.regions(fn)
+        if r["state"] == "region"
+    ]
+
+
+torch.manual_seed(0)
+net, x = Outer(), torch.randn(5, 3)
+fn = vm(lambda x: net(x))
+with torch.no_grad():
+    for _ in range(40):
+        fn(x)
+    before = rows(fn)
+    globals()[MEMBER](net)
+    same = [torch.equal(fn(x), net(x)) for _ in range(3)]
+    after = rows(fn)
+    back(net)
+    same += [torch.equal(fn(x), net(x)) for _ in range(3)]
+print(json.dumps({"same": same, "before": before, "after": after, "back": rows(fn)}))
+"""
+READ_HOLDERS_CONTAINER = "read: a namespace or a container"
+# Member: what its change does to the region (None: it is entered on; a
+# kind of read: what its check misses on; "values": only that the calls
+# compute what eager computes), and whether a region runs on each call once
+# the change is undone.
+READ_HOLDERS_CASES = {
+    "nothing": (None, True),
+    "attribute_touched": (None, True),
+    "attribute_added": (None, True),
+    "list_grown": (None, True),
+    "order_moved": (None, True),
+    "plain_other_key": (None, True),
+    "hook_added": (READ_HOLDERS_CONTAINER, False),
+    "attribute_replaced": (READ_HOLDERS_CONTAINER, True),
+    "forward_shadowed": (READ_HOLDERS_CONTAINER, True),
+    "list_item": (READ_HOLDERS_CONTAINER, True),
+    "plain_item": (READ_HOLDERS_CONTAINER, True),
+    "global_rebound": (READ_HOLDERS_CONTAINER, True),
+    "dict_assigned_equal": ("read: the __dict__ of an object", True),
+    "dict_assigned_other": ("read: a cell or a slot", True),
+    "global_hook_added": ("values", False),
+    "inner_replaced": ("values", False),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmReadHolders(TestCase):
+    """The dicts a region's trace read from are passed, when the region is
+    entered, by one walk over all of them for as long as each has the
+    version tag it had when what was read from it last held; every other
+    holder (a list, a dict that changed, one whose owner has another dict
+    or died) is asked as before. What a call answers is what asking each
+    holder by itself answered: a change of what was read (an attribute, an
+    item of a list or of a dict, a hook, a method put on the instance,
+    another __dict__) is a miss of the kind it was, a change of what was
+    not read (another key, another item, the same value back) is none, and
+    every call computes what eager computes. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def read_holders_cell(self, member):
+        command = [sys.executable, "-c", READ_HOLDERS_PROGRAM, member]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    def test_a_change_of_one_holder_that_was_read(self):
+        for member, (misses_on, again) in READ_HOLDERS_CASES.items():
+            with self.subTest(member=member):
+                said = self.read_holders_cell(member)
+                self.assertEqual(said["same"], [True] * 6, msg=str(said))
+                ((runs, variants, misses),) = said["before"]
+                self.assertEqual((variants, misses), (1, {}), msg=str(said))
+                self.assertGreater(runs, 0, msg=str(said))
+                if misses_on == "values":
+                    continue
+                ((runs_after, _, misses),) = said["after"]
+                ((runs_back, _, _),) = said["back"]
+                if misses_on is None:
+                    self.assertEqual(
+                        (runs_after, misses), (runs + 3, {}), msg=str(said)
+                    )
+                else:
+                    self.assertEqual(list(misses), [misses_on], msg=str(said))
+                    self.assertGreater(misses[misses_on], 0, msg=str(said))
+                if again:
+                    self.assertEqual(runs_back, runs_after + 3, msg=str(said))
 
 
 if __name__ == "__main__":

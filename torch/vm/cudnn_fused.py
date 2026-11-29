@@ -22,6 +22,14 @@ What ``fuse_convolutions`` guarantees
   graph baked in (``eps``, the slope, the stride, evaluation mode), which
   the region's own checks hold.
 
+  Which of cuDNN's engines computes a layer is searched for where the pass
+  lowers, once per process for each (device, dtype, shapes, stride,
+  padding, slope, with or without scale and residual): the heuristic's
+  candidates and then values of the fastest one's kernel-configuration
+  knob, each timed as the replay of a CUDA graph, none that wants more
+  workspace than ``_cudnn.WORKSPACE``. A region that runs searches for
+  nothing: on another stream the kernel is built from that choice.
+
   Each kernel is checked where it is put in (``vm.swap_checked``): on the
   traced run's values it must give what the nodes it replaces gave, within
   ``vm.tolerance`` of the dtype (float32 while
@@ -126,6 +134,26 @@ def _laid_out(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def _key(x, w, stride, padding, slope, residual: bool, scaled: bool) -> _cudnn.Key:
+    """The key of the kernel for an input ``x`` and a weight ``w`` (tensors,
+    or what a graph knows of them), as the operator pads their channels."""
+    n, c, h, wide = x.shape
+    k, _, r, s = w.shape
+    c, k = c + -c % 4, k + -k % 8
+    index = x.device.index
+    return _cudnn.Key(
+        torch.cuda.current_device() if index is None else index,
+        x.dtype,
+        (n, c, h, wide),
+        (k, c, r, s),
+        (stride[0], stride[1]),
+        (padding[0], padding[1]),
+        float(slope),
+        residual,
+        scaled,
+    )
+
+
 @torch.library.custom_op("vmkernels::conv_affine_leaky", mutates_args=())
 def conv_affine_leaky(
     x: torch.Tensor,
@@ -151,6 +179,7 @@ def conv_affine_leaky(
     that on every call, and what the extra filters give is cut off."""
     filters = w.shape[0]
     wider, more = -x.shape[1] % 4, -filters % 8
+    key = _key(x, w, stride, padding, slope, z is not None, bool(bn))
     pad = torch.nn.functional.pad
     scale = None
     if bn:
@@ -164,17 +193,6 @@ def conv_affine_leaky(
         w = pad(w, [0, 0, 0, 0, 0, wider, 0, more])
     if wider:
         x = pad(x, [0, 0, 0, 0, 0, wider])
-    key = _cudnn.Key(
-        x.device.index,
-        x.dtype,
-        tuple(x.shape),
-        tuple(w.shape),
-        (stride[0], stride[1]),
-        (padding[0], padding[1]),
-        float(slope),
-        z is not None,
-        scale is not None,
-    )
     with torch.cuda.device(key.device):
         kernel = _cudnn.kernel(key)
         y = torch.empty(key.y_dims, dtype=x.dtype, device=x.device, memory_format=_CL)
@@ -315,6 +333,23 @@ def fuse_convolutions(
     for reason, names in left.items():
         shown = ", ".join(names[:5]) + (" ..." if len(names) > 5 else "")
         note(gm, f"{len(names)} convolution(s) stay as traced ({reason}): {shown}")
+    # The engine of each layer is chosen here, before its kernel is checked
+    # (a search that fails chooses nothing: the check says what the kernel does).
+    for k in kernels:
+        x, w, _, bn, _, z, stride, padding, slope, _ = k.args
+        key = _key(
+            x.meta["val"],
+            w.meta["val"],
+            stride,
+            padding,
+            slope,
+            z is not None,
+            bool(bn),
+        )
+        try:
+            _cudnn.choose(key)
+        except RuntimeError:
+            pass
     new = [n for n in swap_checked(gm, kernels) if n is not None]
     # A result stays in channels-last memory only between fused kernels.
     fused = set(new)

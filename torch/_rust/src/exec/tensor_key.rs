@@ -19,6 +19,13 @@
 //! has no key). No Python code runs in either, and no `__dict__` is made
 //! for an object that has none.
 //!
+//! `holds` is ONE comparison, made in C++ (tensor_keys_hold of
+//! csrc/tensor_ffi.h) for one object or for many: `Keys` lays the keys of
+//! many objects out once (a region's constants, when its trace is over) and
+//! `Keys::hold` asks them all in one call, in order, without making a list
+//! or any Python object, and says how many hold from the first on.
+//! `TensorKey::holds` is that call for one object.
+//!
 //! Pinned memory is a field because an operator answers by it without
 //! leaving a trace: `x.pin_memory()` is `x` itself for a pinned `x` (the
 //! traced graph has no node for it) and a pinned copy of any other.
@@ -57,6 +64,38 @@ pub struct TensorKey {
     strides: Vec<i64>,
     // The names of the object's own attributes, sorted.
     own: Vec<String>,
+    // `own` as the comparison reads it: each name's length (a u32), then
+    // its bytes.
+    names: Vec<u8>,
+}
+
+/// The keys of many objects, laid out for one comparison (see the module).
+#[derive(Default)]
+pub struct Keys {
+    objs: Vec<usize>,
+    rows: Vec<tffi::KeyRow>,
+    dims: Vec<i64>,
+    names: Vec<u8>,
+}
+
+impl Keys {
+    /// From now on `obj` is to have `key`. Whoever asks keeps the object
+    /// alive: only its address is here.
+    pub fn push(&mut self, obj: *mut PyObject, key: &TensorKey) {
+        self.rows.push(tffi::KeyRow { facts: key.facts, parameter: key.parameter, rank: key.sizes.len(), dims_at: self.dims.len(), names: key.own.len(), names_at: self.names.len() });
+        self.objs.push(obj as usize);
+        self.dims.extend(&key.sizes);
+        self.dims.extend(&key.strides);
+        self.names.extend(&key.names);
+    }
+
+    /// How many of the objects, from the first on, each have their key now:
+    /// all of them, or the place of the first that does not. With `homes`
+    /// (two per object; or empty) the home and the storage (tensor_home) of
+    /// each of those that hold are put there.
+    pub unsafe fn hold(&self, homes: &mut [usize]) -> usize {
+        tffi::tensor_keys_hold(&self.objs, &self.rows, &self.dims, &self.names, &super::plain_tensor_types(), homes)
+    }
 }
 
 /// The names of the attributes `obj` has of its own: the keys of its
@@ -100,14 +139,32 @@ impl TensorKey {
         if !tffi::tensor_key(t, &mut facts) {
             return None;
         }
+        let own = own_names(obj)?;
+        let mut names = vec![];
+        for name in &own {
+            // (No name is that long: the object would have no key.)
+            names.extend(u32::try_from(name.len()).ok()?.to_ne_bytes());
+            names.extend(name.as_bytes());
+        }
         // (A tensor that has a key has sizes and strides to read.)
-        Some(TensorKey { parameter, facts, sizes: tffi::tensor_sizes(t).ok()?.to_vec(), strides: tffi::tensor_strides(t).ok()?.to_vec(), own: own_names(obj)? })
+        Some(TensorKey { parameter, facts, sizes: tffi::tensor_sizes(t).ok()?.to_vec(), strides: tffi::tensor_strides(t).ok()?.to_vec(), own, names })
     }
 
     pub unsafe fn holds(&self, obj: *mut PyObject) -> bool {
-        pyo3::ffi::Py_TYPE(obj) as usize == super::plain_tensor_types()[self.parameter as usize]
-            && own_names(obj).as_ref() == Some(&self.own)
-            && tffi::tensor_by_type(obj as usize).as_ref().is_some_and(|t| tffi::tensor_key_is(t, &self.facts, &self.sizes, &self.strides))
+        // The sizes, then the strides, as a row finds them.
+        let rank = self.sizes.len();
+        let (mut few, many);
+        let dims: &[i64] = if rank <= 8 {
+            few = [0i64; 16];
+            few[..rank].copy_from_slice(&self.sizes);
+            few[rank..2 * rank].copy_from_slice(&self.strides);
+            &few[..2 * rank]
+        } else {
+            many = [self.sizes.as_slice(), &self.strides].concat();
+            &many
+        };
+        let row = tffi::KeyRow { facts: self.facts, parameter: self.parameter, rank, dims_at: 0, names: self.own.len(), names_at: 0 };
+        tffi::tensor_keys_hold(&[obj as usize], &[row], dims, &self.names, &super::plain_tensor_types(), &mut []) == 1
     }
 }
 

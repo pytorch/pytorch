@@ -132,6 +132,9 @@ class Pipeline:
         self.partition = partition
         # With no block pass a region runs its graph as it was traced.
         self.as_traced = not block_passes and autograd is None
+        # Whether the forward passes are the whole list: what the last of
+        # them returns is then what a region runs.
+        self.forward_only = autograd is None and len(self.forward) == len(block_passes)
         self.reports: dict[str, Report] = {}
         self.verify = verify or VERIFY
         self.step_begins = [
@@ -200,8 +203,11 @@ class Pipeline:
         traced_only = not self.as_traced and as_traced is not None
         if traced_only:
             report.notes.append(f"no block pass ran: {as_traced}")
-        for p in () if traced_only else self.forward:
-            out = self._apply(p, versions[-1].gm, input_types, inputs, report)
+        for i, p in enumerate(() if traced_only else self.forward):
+            last = self.forward_only and i == len(self.forward) - 1
+            out = self._apply(
+                p, versions[-1].gm, input_types, inputs, report, last=last
+            )
             if out is None:
                 continue
             new, lifted = out
@@ -253,12 +259,20 @@ class Pipeline:
             self._verify(versions, inputs, report)
         return _dispatch(versions), report.const_read, taken_over
 
-    def _apply(self, p, gm, input_types, inputs, report, stage="forward"):
+    def _apply(self, p, gm, input_types, inputs, report, stage="forward", last=False):
         """Runs pass p on a copy of gm: (its graph, its guards), or None if it
         raised, added a guard that never holds here, or made a graph with
         an operator that may write to an input ``gm`` does not write (its
-        edits dropped)."""
+        edits dropped). ``last``: no block pass of the list is given what p
+        returns."""
+        from torch.vm.passes import Inductor
+
         work = _copy(gm)
+        # For vm.passes.Inductor, and only where the pass is Inductor's own
+        # call: whether nothing but the region's function calls what it
+        # lowers to. A pass that wraps Inductor and hands it this graph is
+        # not told so.
+        work.meta["vm_last_pass"] = last and type(p).__call__ is Inductor.__call__
         # What the pass says about the region (vm.note): rows of explain,
         # whether its graph is taken or not.
         said = work.meta["vm_notes"] = Notes()
@@ -269,6 +283,7 @@ class Pipeline:
                     f"a block pass returns a GraphModule, not {type(new).__name__} (vm.lower_to wraps a callable)"
                 )
             new.meta.pop("vm_notes", None)
+            new.meta.pop("vm_last_pass", None)
             lifted = _guards.lift(new, raw(gm))
         except Exception as e:
             report.notes.extend(f"{_name(p)} ({stage}): {text}" for text in said)

@@ -148,6 +148,22 @@ impl Pin {
         !now.is_null() && self.as_ptr() == now
     }
 
+    // How the pinned object is found, for a walk of many pins that makes no
+    // call per pin (csrc/exec_ops.c tr_holders_tagged, which does what
+    // `live` does): 0 the object itself, counted; 1 the object a weak
+    // reference is of; 2 the __dict__ of the object a weak reference is of;
+    // 3 the same, while it is at the address. With the object or the weak
+    // reference (borrowed: the pin's for as long as it is not weakened),
+    // and the address.
+    pub fn row(&self) -> (u32, *mut PyObject, usize) {
+        match &self.0 {
+            Held::Counted(o) => (0, o.as_ptr(), 0),
+            Held::Weak(weak) => (1, weak.as_ptr(), 0),
+            Held::DictOf(weak) => (2, weak.as_ptr(), 0),
+            Held::DictAt(weak, address) => (3, weak.as_ptr(), *address),
+        }
+    }
+
     // The reference it counts, if it counts one.
     pub fn counts(&self) -> Option<&Py<PyAny>> {
         match &self.0 {

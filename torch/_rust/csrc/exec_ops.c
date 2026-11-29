@@ -2294,6 +2294,61 @@ PyObject* tr_instance_dict(PyObject* obj) {
   return at == NULL ? NULL : *at;
 }
 
+// One holder of what a region's trace read, as the region's entry walks
+// them (src/exec/reads.rs `Reads::rows`, which says what each field is
+// made from): a dict that passes while it has its version tag, or (how 4)
+// something the caller asks about by itself.
+typedef struct {
+  // how 0: the dict; 1: a weak reference to it; 2 and 3: a weak reference
+  // to the object whose __dict__ it is.
+  PyObject* ref;
+  // how 3: the address of the dict that object had.
+  uintptr_t address;
+  // The dict's version tag when what was read from it last held (0: never).
+  uint64_t tag;
+  uint32_t how;
+  // Read whole: an OrderedDict's order changes under one tag.
+  uint32_t whole;
+} tr_holder;
+
+// The place of the first of rows[from..n] that is not a dict that lives,
+// is the one its row says and has its row's tag (n: there is none): the
+// caller asks that one by itself and goes on behind it. No code of the
+// program runs, and nothing is counted or released.
+Py_ssize_t tr_holders_tagged(const tr_holder* rows, Py_ssize_t from, Py_ssize_t n) {
+  for (Py_ssize_t i = from; i < n; i++) {
+    const tr_holder* h = &rows[i];
+    PyObject* d = h->ref;
+    if (h->how > 3) {
+      return i;
+    }
+    if (h->how != 0) {
+      // (As pin.rs reads a weak reference: None, or an object on its way
+      // out, is no object.)
+      PyObject* o = ((PyWeakReference*)d)->wr_object;
+      if (o == Py_None || Py_REFCNT(o) <= 0) {
+        return i;
+      }
+      d = o;
+      if (h->how != 1) {
+        PyObject** at = _PyObject_GetDictPtr(o);
+        d = at == NULL ? NULL : *at;
+        if (d == NULL || (h->how == 3 && (uintptr_t)d != h->address)) {
+          return i;
+        }
+      }
+    }
+    if (!PyDict_Check(d)) {
+      return i;
+    }
+    uint64_t tag = ((PyDictObject*)d)->ma_version_tag;
+    if (tag == 0 || tag != h->tag || (h->whole && PyODict_Check(d))) {
+      return i;
+    }
+  }
+  return n;
+}
+
 // The dict a view (keys, values, items) is of (borrowed), or NULL.
 PyObject* tr_view_dict(PyObject* o) {
   if (PyDictViewSet_Check(o) || PyDictValues_Check(o)) {

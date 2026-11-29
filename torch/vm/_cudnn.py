@@ -6,12 +6,17 @@ Interface
   ``unavailable()``: why no kernel can be made in this process (None: one
   can). ``kernel(key)``: the :class:`Kernel` of a :class:`Key` for the
   current stream of the key's device. ``Kernel.run(x, w, b, y, s, z)``
-  launches it there. ``KernelError``: a call of cuDNN or of the CUDA driver
-  failed (``check`` is the one place a status is read), or cuDNN has no
-  engine for the key. ``ENGINES``: how many of the engines cuDNN offers for
-  a key are timed. ``compiled(source, name)`` / ``launch(...)``: a kernel
-  of the module's own through NVRTC and the driver, with addresses handed
-  as they are.
+  launches it there. ``choose(key)``: the engine of a key, searched for now
+  if the process has none for it yet (for a pass, where it lowers).
+  ``KernelError``: a call of cuDNN or of the CUDA driver failed (``check``
+  is the one place a status is read), or cuDNN has no engine for the key.
+  ``ENGINES``: how many of the engines cuDNN offers for a key are timed;
+  ``KNOBS``: how many values of the fastest one's kernel-configuration knob
+  are timed after them; ``WORKSPACE``: the bytes of workspace above which a
+  candidate is skipped; ``SEARCH_SECONDS``: what a process spends on knob
+  values in all. ``compiled(source, name)`` / ``launch(...)``: a kernel of
+  the module's own through NVRTC and the driver, with addresses handed as
+  they are.
 
 Guarantees
   Every handle is a plain int. The library is loaded as a ``PyDLL`` of ctypes:
@@ -22,11 +27,19 @@ Guarantees
   ever launched on the stream it was made for, two launches share no
   workspace, and a kernel keeps no memory of PyTorch's allocator.
 
-  The engine for a key is chosen once per process, by time: the candidates
-  of cuDNN's heuristic are built on a stream of their own and each is timed
-  as the replay of a CUDA graph of 16 launches (the kernel's time on the
-  GPU without the launch's time on the CPU). A kernel for another stream is
-  built from that choice, untimed.
+  The engine for a key is chosen once per process and only by ``choose``:
+  the candidates of cuDNN's heuristic are built on a stream of their own
+  and each is timed as the replay of a CUDA graph of 16 launches (the
+  kernel's time on the GPU without the launch's time on the CPU: a kernel
+  of 6 microseconds hides behind a launch of 37), then the first ``KNOBS``
+  values of the fastest engine's kernel-configuration knob, which the
+  heuristic's list does not walk. A candidate that wants more than
+  ``WORKSPACE`` bytes is not built. ``kernel`` never times: for a key
+  nobody chose an engine for it takes the heuristic's first that can be
+  built and that is the key's choice from then on; a kernel for another
+  stream is built from the choice. Every candidate computes the same
+  operation graph: the choice moves time, and what a pass checks is the
+  chosen one.
 
 May not assume
   That a tensor handed to ``run`` is laid out for it: the caller hands
@@ -54,9 +67,13 @@ _E = {
     "ATTR_ENGINEHEUR_MODE": 200,
     "ATTR_ENGINEHEUR_OPERATION_GRAPH": 201,
     "ATTR_ENGINEHEUR_RESULTS": 202,
+    "ATTR_ENGINECFG_ENGINE": 300,
+    "ATTR_ENGINECFG_KNOB_CHOICES": 302,
     "ATTR_EXECUTION_PLAN_HANDLE": 400,
     "ATTR_EXECUTION_PLAN_ENGINE_CONFIG": 401,
     "ATTR_EXECUTION_PLAN_WORKSPACE_SIZE": 402,
+    "ATTR_KNOB_CHOICE_KNOB_TYPE": 600,
+    "ATTR_KNOB_CHOICE_KNOB_VALUE": 601,
     "ATTR_OPERATION_CONVOLUTION_FORWARD_ALPHA": 700,
     "ATTR_OPERATION_CONVOLUTION_FORWARD_BETA": 701,
     "ATTR_OPERATION_CONVOLUTION_FORWARD_CONV_DESC": 702,
@@ -82,11 +99,21 @@ _E = {
     "ATTR_VARIANT_PACK_UNIQUE_IDS": 1000,
     "ATTR_VARIANT_PACK_DATA_POINTERS": 1001,
     "ATTR_VARIANT_PACK_WORKSPACE": 1003,
+    "ATTR_KNOB_INFO_TYPE": 1200,
+    "ATTR_KNOB_INFO_MAXIMUM_VALUE": 1201,
+    "ATTR_KNOB_INFO_MINIMUM_VALUE": 1202,
+    "ATTR_KNOB_INFO_STRIDE": 1203,
+    "ATTR_ENGINE_OPERATION_GRAPH": 1300,
+    "ATTR_ENGINE_GLOBAL_INDEX": 1301,
+    "ATTR_ENGINE_KNOB_INFO": 1302,
     "POINTWISE_DESCRIPTOR": 0,
     "CONVOLUTION_DESCRIPTOR": 1,
+    "ENGINE_DESCRIPTOR": 2,
     "ENGINECFG_DESCRIPTOR": 3,
     "ENGINEHEUR_DESCRIPTOR": 4,
     "EXECUTION_PLAN_DESCRIPTOR": 5,
+    "KNOB_CHOICE_DESCRIPTOR": 7,
+    "KNOB_INFO_DESCRIPTOR": 8,
     "OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR": 10,
     "OPERATION_POINTWISE_DESCRIPTOR": 13,
     "OPERATIONGRAPH_DESCRIPTOR": 15,
@@ -98,6 +125,7 @@ _E = {
     "POINTWISE_ADD": 0,
     "POINTWISE_MUL": 1,
     "POINTWISE_RELU_FWD": 100,
+    "KNOB_TYPE_KERNEL_CFG": 24,
 }
 # cudnnBackendAttributeType_t, with the C type of a value of it.
 _TYPES = {
@@ -109,6 +137,7 @@ _TYPES = {
     "VOID_PTR": (6, ctypes.c_void_p),
     "CONVOLUTION_MODE": (7, ctypes.c_int),
     "HEUR_MODE": (8, ctypes.c_int),
+    "KNOB_TYPE": (9, ctypes.c_int),
     "POINTWISE_MODE": (14, ctypes.c_int),
     "BACKEND_DESCRIPTOR": (15, ctypes.c_void_p),
 }
@@ -116,6 +145,10 @@ _TYPES = {
 DTYPES = {torch.float32: 0, torch.float16: 2, torch.bfloat16: 9}
 _FLOAT = 0
 ENGINES = 10
+KNOBS = 10
+# (Some knob settings ask for gigabytes; a launch makes its workspace anew.)
+WORKSPACE = 1 << 28
+SEARCH_SECONDS = 240.0
 _CL = torch.channels_last
 
 
@@ -146,14 +179,28 @@ class Key:
         return (n, k, rows, (w + 2 * self.padding[1] - s) // self.stride[1] + 1)
 
 
+@dataclasses.dataclass(frozen=True)
+class Choice:
+    """The engine of a key: the one at ``at`` of the heuristic ``mode``'s
+    list, or, with ``knob``, the engine of global index ``engine`` with
+    that value of its kernel-configuration knob."""
+
+    mode: str
+    at: int
+    engine: int | None = None
+    knob: int | None = None
+
+
 # The loaded library; a cuDNN handle per (device, stream); the kernels per
-# (handle, key); the engine chosen per key, as (heuristic mode, position).
+# (handle, key); the engine chosen per key.
 _loaded: list[Any] = []
 _handles: dict[tuple[int, int], int] = {}
 _kernels: dict[tuple[int, Key], "Kernel"] = {}
-_choices: dict[Key, tuple[str, int]] = {}
+_choices: dict[Key, Choice] = {}
 # The stream the candidates of a device are built and timed on.
 _timing: dict[int, Any] = {}
+# The seconds this process has spent on knob values.
+_spent = [0.0]
 
 
 def unavailable() -> str | None:
@@ -231,6 +278,12 @@ def _get(desc: int, attr: str, kind: str, count: int, into: Any) -> int:
         attr,
     )
     return got.value
+
+
+def _number(desc: int, attr: str, kind: str = "INT64") -> int:
+    value = _TYPES[kind][1]()
+    _get(desc, attr, kind, 1, ctypes.cast(ctypes.byref(value), ctypes.c_void_p))
+    return value.value
 
 
 def _finalized(kind: str, attrs: list[tuple[str, str, list[Any]]]) -> int:
@@ -376,11 +429,28 @@ def _graph(handle: int, key: Key) -> tuple[int, list[int]]:
     return graph, ids
 
 
+def _plan(handle: int, config: int) -> tuple[int, int]:
+    """The execution plan of an engine configuration on ``handle`` and the
+    bytes of workspace it wants; no plan for one over ``WORKSPACE``."""
+    plan = _finalized(
+        "EXECUTION_PLAN_DESCRIPTOR",
+        [
+            ("ATTR_EXECUTION_PLAN_HANDLE", "HANDLE", [handle]),
+            ("ATTR_EXECUTION_PLAN_ENGINE_CONFIG", "BACKEND_DESCRIPTOR", [config]),
+        ],
+    )
+    size = _number(plan, "ATTR_EXECUTION_PLAN_WORKSPACE_SIZE")
+    if size > WORKSPACE:
+        _drop([plan])
+        raise KernelError(f"a plan wants {size} bytes of workspace, over {WORKSPACE}")
+    return plan, max(size, 16)
+
+
 def _plans(handle: int, graph: int, mode: str, only: int | None = None):
     """The execution plans of the engines cuDNN's heuristic ``mode`` offers
     for ``graph``, in its order, the first ``ENGINES`` of them (or the one
-    at ``only``): (position, plan, workspace bytes) of each that can be
-    built."""
+    at ``only``): (position, plan, workspace bytes, configuration) of each
+    that can be built within ``WORKSPACE``."""
     heuristic = _finalized(
         "ENGINEHEUR_DESCRIPTOR",
         [
@@ -398,40 +468,99 @@ def _plans(handle: int, graph: int, mode: str, only: int | None = None):
         if at >= got:
             return
         try:
-            plan = _finalized(
-                "EXECUTION_PLAN_DESCRIPTOR",
-                [
-                    ("ATTR_EXECUTION_PLAN_HANDLE", "HANDLE", [handle]),
-                    (
-                        "ATTR_EXECUTION_PLAN_ENGINE_CONFIG",
-                        "BACKEND_DESCRIPTOR",
-                        [configs[at]],
-                    ),
-                ],
-            )
-            size = ctypes.c_int64(0)
-            into = ctypes.cast(ctypes.byref(size), ctypes.c_void_p)
-            _get(plan, "ATTR_EXECUTION_PLAN_WORKSPACE_SIZE", "INT64", 1, into)
+            plan, size = _plan(handle, configs[at])
         except KernelError:
             continue
-        yield at, plan, max(size.value, 16)
+        yield at, plan, size, configs[at]
+
+
+def _engine(graph: int, index: int) -> int:
+    """The engine of global index ``index`` for ``graph``."""
+    return _finalized(
+        "ENGINE_DESCRIPTOR",
+        [
+            ("ATTR_ENGINE_OPERATION_GRAPH", "BACKEND_DESCRIPTOR", [graph]),
+            ("ATTR_ENGINE_GLOBAL_INDEX", "INT64", [index]),
+        ],
+    )
+
+
+def _knobs(graph: int, config: int) -> tuple[int, list[int]]:
+    """The global index of the engine of ``config`` and the first ``KNOBS``
+    values of its kernel-configuration knob (none: it has no such knob)."""
+    found = _make("ENGINE_DESCRIPTOR")
+    array = (ctypes.c_void_p * 1)(found)
+    cast = ctypes.cast(array, ctypes.c_void_p)
+    _get(config, "ATTR_ENGINECFG_ENGINE", "BACKEND_DESCRIPTOR", 1, cast)
+    index = _number(found, "ATTR_ENGINE_GLOBAL_INDEX")
+    engine = _engine(graph, index)
+    count = _get(engine, "ATTR_ENGINE_KNOB_INFO", "BACKEND_DESCRIPTOR", 0, None)
+    infos = [_make("KNOB_INFO_DESCRIPTOR") for _ in range(count)]
+    array = (ctypes.c_void_p * count)(*infos)
+    cast = ctypes.cast(array, ctypes.c_void_p)
+    got = _get(engine, "ATTR_ENGINE_KNOB_INFO", "BACKEND_DESCRIPTOR", count, cast)
+    values: list[int] = []
+    for info in infos[:got]:
+        if (
+            _number(info, "ATTR_KNOB_INFO_TYPE", "KNOB_TYPE")
+            == _E["KNOB_TYPE_KERNEL_CFG"]
+        ):
+            low = _number(info, "ATTR_KNOB_INFO_MINIMUM_VALUE")
+            high = _number(info, "ATTR_KNOB_INFO_MAXIMUM_VALUE")
+            step = max(_number(info, "ATTR_KNOB_INFO_STRIDE"), 1)
+            values = list(range(low, high + 1, step))[:KNOBS]
+    _drop([*infos, engine, found])
+    return index, values
+
+
+def _knob_plan(handle: int, graph: int, index: int, value: int) -> tuple[int, int]:
+    """The plan (and its workspace bytes) of the engine of global index
+    ``index`` with ``value`` for its kernel-configuration knob."""
+    knob = _E["KNOB_TYPE_KERNEL_CFG"]
+    choice = _finalized(
+        "KNOB_CHOICE_DESCRIPTOR",
+        [
+            ("ATTR_KNOB_CHOICE_KNOB_TYPE", "KNOB_TYPE", [knob]),
+            ("ATTR_KNOB_CHOICE_KNOB_VALUE", "INT64", [value]),
+        ],
+    )
+    config = _finalized(
+        "ENGINECFG_DESCRIPTOR",
+        [
+            ("ATTR_ENGINECFG_ENGINE", "BACKEND_DESCRIPTOR", [_engine(graph, index)]),
+            ("ATTR_ENGINECFG_KNOB_CHOICES", "BACKEND_DESCRIPTOR", [choice]),
+        ],
+    )
+    return _plan(handle, config)
 
 
 class Kernel:
-    """One execution plan of a key on one handle. It keeps no tensor: the
-    workspace is made for each launch, like any temporary of an operator
-    (so a kernel made while a CUDA graph's pool is in use leaves nothing
-    in the pool)."""
+    """One execution plan of a key on one handle, of the engine ``choice``.
+    A kernel of a region keeps no tensor: the workspace is made for each
+    launch, like any temporary of an operator (so a kernel made while a
+    CUDA graph's pool is in use leaves nothing in the pool). ``scratch``:
+    one workspace for every launch, for a candidate while it is timed."""
 
-    def __init__(self, key: Key, handle: int, plan: int, ids: list[int], size: int):
+    def __init__(
+        self,
+        key: Key,
+        handle: int,
+        plan: int,
+        ids: list[int],
+        size: int,
+        choice: Choice,
+        scratch: torch.Tensor | None = None,
+    ):
         self.key, self.handle, self.plan, self.ids = key, handle, plan, ids
-        self.size = size
+        self.size, self.choice, self.scratch = size, choice, scratch
 
     def run(self, x, w, b, y, s=None, z=None) -> None:
         """Launches the kernel on the stream of its handle: channels-last
         memory of the key's shapes, each at a multiple of 16 bytes."""
         tensors = [x, w, b, y, *([] if s is None else [s]), *([] if z is None else [z])]
-        scratch = torch.empty(self.size, dtype=torch.uint8, device=y.device)
+        scratch = self.scratch
+        if scratch is None:
+            scratch = torch.empty(self.size, dtype=torch.uint8, device=y.device)
         pack = _make("VARIANT_PACK_DESCRIPTOR")
         try:
             _set(pack, "ATTR_VARIANT_PACK_UNIQUE_IDS", "INT64", self.ids)
@@ -445,12 +574,21 @@ class Kernel:
             _drop([pack])
 
 
-def _replayed(kernel: Kernel, tensors: list[Any], launches: int = 16) -> float:
+def _replayed(
+    kernel: Kernel, tensors: list[Any], limit: float = float("inf"), launches: int = 16
+) -> float:
     """Seconds one launch takes on the GPU: the best of 12 replays of a
     CUDA graph of ``launches`` (on the current stream, which is not the
-    default one)."""
+    default one). A candidate whose one launch from Python takes more than
+    ``limit`` is not replayed: that launch's time is its time."""
     kernel.run(*tensors)
     torch.cuda.synchronize()
+    start = time.perf_counter()
+    kernel.run(*tensors)
+    torch.cuda.synchronize()
+    once = time.perf_counter() - start
+    if once > limit:
+        return once
     graph = torch.cuda.CUDAGraph()
     graph.capture_begin()
     try:
@@ -468,12 +606,12 @@ def _replayed(kernel: Kernel, tensors: list[Any], launches: int = 16) -> float:
     return best / launches
 
 
-def _choose(key: Key) -> tuple[str, int]:
-    """Which engine: the fastest of the heuristic's that run, timed on
-    tensors of the key's shapes on a stream of their own (see the module);
-    the heuristic's first where nothing can be timed (one candidate, or a
-    CUDA graph is being captured)."""
-    capturing = torch.cuda.is_current_stream_capturing()
+def _choose(key: Key, timed: bool) -> Choice:
+    """Which engine. ``timed``: the fastest of the heuristic's that run and
+    of the knob values of that one (see the module), on tensors of the
+    key's shapes on a stream of their own. Else, or while a CUDA graph is
+    being captured: the heuristic's first that can be built."""
+    timed = timed and not torch.cuda.is_current_stream_capturing()
     with torch.cuda.device(key.device):
         if key.device not in _timing:
             _timing[key.device] = torch.cuda.Stream()
@@ -489,8 +627,8 @@ def _choose(key: Key) -> tuple[str, int]:
                 break
         else:
             raise KernelError(f"cuDNN has no engine for {key}")
-        best = (0.0, found[0][0])
-        if len(found) > 1 and not capturing:
+        best, took, config = Choice(mode, found[0][0]), float("inf"), found[0][3]
+        if timed:
 
             def filled(dims):
                 t = torch.randn(dims, device=key.device).to(key.dtype)
@@ -505,33 +643,72 @@ def _choose(key: Key) -> tuple[str, int]:
                 filled(per_channel) if key.scaled else None,
                 filled(key.y_dims) if key.residual else None,
             ]
-            timed = []
-            for at, plan, size in found:
+
+            def seconds(plan: int, size: int, choice: Choice) -> float:
+                scratch = torch.empty(size, dtype=torch.uint8, device=key.device)
+                candidate = Kernel(key, handle, plan, ids, size, choice, scratch)
                 try:
-                    took = _replayed(Kernel(key, handle, plan, ids, size), tensors)
+                    return _replayed(candidate, tensors, 5 * took + 100e-6)
                 except RuntimeError:
-                    continue
-                timed.append((took, at))
-            if not timed:
+                    return float("inf")
+
+            for at, plan, size, of in found:
+                choice = Choice(mode, at)
+                spent = seconds(plan, size, choice)
+                if spent < took:
+                    best, took, config = choice, spent, of
+            if took == float("inf"):
                 raise KernelError(f"no engine of cuDNN's for {key} ran")
-            best = min(timed)
-        _drop([plan for _, plan, _ in found])
-    return mode, best[1]
+            if KNOBS > 0 and _spent[0] < SEARCH_SECONDS:
+                start = time.perf_counter()
+                try:
+                    index, values = _knobs(graph, config)
+                except KernelError:
+                    values = []
+                for value in values:
+                    try:
+                        plan, size = _knob_plan(handle, graph, index, value)
+                    except KernelError:
+                        continue
+                    choice = Choice(mode, best.at, index, value)
+                    spent = seconds(plan, size, choice)
+                    _drop([plan])
+                    if spent < took:
+                        best, took = choice, spent
+                _spent[0] += time.perf_counter() - start
+        _drop([plan for _, plan, _, _ in found])
+    return best
+
+
+def choose(key: Key) -> Choice:
+    """The engine of ``key``: searched for now, by time, if the process has
+    none for it yet. For a pass, where it lowers; nothing a region runs
+    calls it."""
+    choice = _choices.get(key)
+    if choice is None:
+        choice = _choices[key] = _choose(key, True)
+    return choice
 
 
 def kernel(key: Key) -> Kernel:
-    """The kernel of ``key`` for the current stream of its device."""
+    """The kernel of ``key`` for the current stream of its device, of the
+    key's engine. It times nothing."""
     handle = _handle(key.device)
     made = _kernels.get((handle, key))
     if made is None:
         choice = _choices.get(key)
         if choice is None:
-            choice = _choices[key] = _choose(key)
+            choice = _choices[key] = _choose(key, False)
         graph, ids = _graph(handle, key)
-        for _, plan, size in _plans(handle, graph, choice[0], choice[1]):
-            made = _kernels[handle, key] = Kernel(key, handle, plan, ids, size)
+        if choice.engine is not None and choice.knob is not None:
+            plan, size = _knob_plan(handle, graph, choice.engine, choice.knob)
+            made = Kernel(key, handle, plan, ids, size, choice)
+        else:
+            for _, plan, size, _ in _plans(handle, graph, choice.mode, choice.at):
+                made = Kernel(key, handle, plan, ids, size, choice)
         if made is None:
             raise KernelError(f"the engine chosen for {key} cannot be built again")
+        _kernels[handle, key] = made
     return made
 
 
@@ -551,10 +728,12 @@ def launch(
     pointers: list[int],
     ints: list[int],
     floats: list[float],
+    shared: int = 0,
 ) -> None:
     """Launches ``blocks`` blocks of ``threads`` threads of a kernel made
-    by ``compiled`` on the current stream. Its parameters are pointers,
-    then ints, then floats; a pointer is handed as the address it is."""
+    by ``compiled`` on the current stream, each with ``shared`` bytes of
+    dynamic shared memory. Its parameters are pointers, then ints, then
+    floats; a pointer is handed as the address it is."""
     values = [
         *map(ctypes.c_void_p, pointers),
         *map(ctypes.c_int, ints),
@@ -564,5 +743,5 @@ def launch(
     driver = torch.cuda._utils._get_gpu_runtime_library()
     stream = torch.cuda.current_stream()._as_parameter_
     grid = (blocks, 1, 1, threads, 1, 1)
-    status = driver.cuLaunchKernel(made.func, *grid, 0, stream, array, None)
+    status = driver.cuLaunchKernel(made.func, *grid, shared, stream, array, None)
     check(status, "cuLaunchKernel", "the CUDA driver did not launch the kernel")

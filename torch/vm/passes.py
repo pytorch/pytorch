@@ -243,13 +243,37 @@ class Inductor:
     they are (a CUDA graph's results lie in memory its next replay writes
     again; ``x * 1`` comes back as ``x``): a region hands out each result
     that the program has in memory of its own as a copy, made on every
-    call. The copy is paid per region that runs. Measured on one machine,
-    on a GPU with CUDA graphs (``vm.FAST``), in three sittings: a function
-    that is one region (four ``Linear`` layers on a batch of 64) took 4%
-    to 8% longer per call for it (164 to 171 microseconds, 162 to 173,
-    160 to 174), and a function of thirty small regions more than twice
-    as long (1.5 to 3.2, 3.3 and 3.5 milliseconds: 57 to 66 microseconds
-    per region).
+    call. The copy is paid per region that runs.
+
+    Who runs the CUDA graph. Since every result is copied out, nothing a
+    graph returned is alive when the next one runs, which is what
+    Inductor's tree of CUDA graphs is for. So a block compiled with grad
+    mode off, on strided tensors of one CUDA device, runs a CUDA graph the
+    pass records itself (torch/vm/_replay.py, through Inductor's
+    ``cudagraph_policy``; ``own_graphs`` counts them): the weights are read
+    where they are, the other inputs are copied in, the graph is replayed.
+    Inductor's tree runs every other block as before: one compiled with
+    grad mode on (a backward may be pending), one that writes to an input
+    that is no weight, any under a ``config`` that has ``cudagraph_policy``
+    or ``graph_partition``, and every block of a list in which a block pass
+    stands behind this one (the pass's own graph returns the same tensors on
+    every call, for a region to copy; a pass that wraps the lowering and
+    calls it twice would read the first results after the second call wrote
+    them, and the tree keeps them apart). A block of the pass's own
+    is compiled without ``graph_partition``, so one with an operator that
+    no capture can hold is compiled a second time, as before.
+
+    Measured on one machine, on a GPU, under ``torch.no_grad()``, against
+    the same list handing out what Inductor returned (no copies; wrong for
+    a result the program keeps). A function that is one region (four
+    ``Linear`` layers on a batch of 64): 165 microseconds a call then, 178
+    with the copies under Inductor's tree, 144 with the pass's own graph.
+    A function of thirty small regions: 1.61 milliseconds, 3.30 and 1.76
+    (5 microseconds more per region than without copies). With grad mode
+    on, the tree's numbers hold. In memory, the recordings of a thread
+    share one pool, which stays reserved, and keep nothing allocated
+    between calls: a BERT's peak was what it was under the tree (233 MB;
+    462 MB reserved), a decode loop's the same (1,251 MB).
 
     The copy is in pinned memory where the program's result is, has the
     version counter the program's writes in place leave, and the sizes,
@@ -285,6 +309,9 @@ class Inductor:
         # Whether this pass has compiled a graph with CUDA graphs: each call
         # of the VM's function is then a step of theirs (step_begin).
         self.compiled_with_cuda_graphs = False
+        # How many graphs it compiled whose CUDA graph it runs itself
+        # (_own_graph), not Inductor's tree.
+        self.own_graphs = 0
 
     def cuda_graphs(self) -> bool:
         """Whether Inductor compiles with CUDA graphs under this pass, as
@@ -324,6 +351,21 @@ class Inductor:
         if stage == "forward" and any(isinstance(x, float) for x in inputs):
             return _compile_without_floats(gm, inputs, patches)
         if stage == "forward":
+            # The pipeline says whether a region's function is all that
+            # calls what this returns (_pipeline.py _apply); unsaid: no.
+            last = gm.meta.get("vm_last_pass", False)
+            own = self._own_graph(inputs) if last else None
+            if own is not None:
+                # Without partitioning: with a policy set Inductor leaves an
+                # operator that no capture can hold to the partitions, which
+                # a policy is not asked for.
+                mine = {**patches, "cudagraph_policy": own, "graph_partition": False}
+                compiled = compile_fx(below_autocast(gm), inputs, config_patches=mine)
+                if own.took is not None and not own.left:
+                    self.own_graphs += 1
+                    return lower_to(gm, _callable(compiled))
+                # Inductor found a reason against CUDA graphs, or a graph
+                # that is its tree's: compiled as without a policy.
             compiled = compile_fx(
                 below_autocast(gm), inputs, config_patches=patches or None
             )
@@ -340,6 +382,34 @@ class Inductor:
             return boxed(list(args))
 
         return lower_to(gm, inductor)
+
+    def _own_graph(self, inputs: list[Any]) -> Any:
+        """The policy (torch/vm/_replay.py) under which Inductor compiles a
+        graph whose CUDA graph this pass runs itself, without Inductor's
+        tree; None where the tree stays. It is the pass's own for a graph
+        that makes no autograd history (grad mode is off, and a region is
+        entered only in the grad mode of its compile) on strided tensors of
+        one CUDA device, unless ``config`` or Inductor's own config says how
+        CUDA graphs are run or partitioned. The caller asks only for the
+        last block pass of a list."""
+        from torch._inductor import config
+
+        if not self.cuda_graphs() or torch.is_grad_enabled():
+            return None
+        if "cudagraph_policy" in self.config or "graph_partition" in self.config:
+            return None
+        if config.cudagraph_policy is not None or not inputs:
+            return None
+        devices = set()
+        for x in inputs:
+            if not isinstance(x, torch.Tensor) or x.layout is not torch.strided:
+                return None
+            devices.add(x.device)
+        if len(devices) != 1 or devices.pop().type != "cuda":
+            return None
+        from torch.vm._replay import Policy
+
+        return Policy()
 
     def step_begin(self) -> None:
         # CUDA graph trees start a new step on each Dynamo frame; regions

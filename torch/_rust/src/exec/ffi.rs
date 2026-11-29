@@ -94,6 +94,7 @@ unsafe extern "C" {
     pub fn PyDict_AddWatcher(callback: unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject, *mut PyObject) -> c_int) -> c_int;
     pub fn PyDict_Watch(watcher: c_int, dict: *mut PyObject) -> c_int;
     pub fn tr_instance_dict(obj: *mut PyObject) -> *mut PyObject;
+    pub fn tr_holders_tagged(rows: *const HolderRow, from: isize, n: isize) -> isize;
     pub fn tr_view_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_proxy_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_ordered(o: *mut PyObject) -> c_int;
@@ -146,6 +147,17 @@ impl Default for GlobalCache {
 // Per-Cfg executor state written while running, which only happens with the
 // GIL held, so a shared Prepared may hand out mutable access.
 pub struct GilCell<T>(std::cell::UnsafeCell<T>);
+
+// csrc/exec_ops.c's tr_holder: one holder of a region's reads, as
+// tr_holders_tagged walks them (see reads.rs `Reads::rows`).
+#[repr(C)]
+pub struct HolderRow {
+    pub held: *mut PyObject,
+    pub address: usize,
+    pub tag: u64,
+    pub how: u32,
+    pub whole: u32,
+}
 
 unsafe impl<T> Sync for GilCell<T> {}
 unsafe impl<T> Send for GilCell<T> {}
