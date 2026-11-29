@@ -264,7 +264,15 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
         THPUtils_checkString(obj),
         "torch_string_from_pyobject: expected str or bytes, got ",
         Py_TYPE(obj)->tp_name);
-    return THPUtils_unpackString(obj);
+    return with_python_error_message([&] {
+      if (PyUnicode_Check(obj)) {
+        Py_ssize_t size = 0;
+        const char* data = PyUnicode_AsUTF8AndSize(obj, &size);
+        TORCH_CHECK_PYTHON(data != nullptr);
+        return std::string(data, static_cast<size_t>(size));
+      }
+      return THPUtils_unpackString(obj);
+    });
   }
 
   PyObject* string_to_pyobject(std::string_view str) const override {
@@ -274,9 +282,27 @@ struct ConcretePyObjectConversion final : PyObjectConversionInterface {
     TORCH_CHECK(
         str.size() <= static_cast<size_t>(PY_SSIZE_T_MAX),
         "torch_string_to_pyobject: string is too long");
-    PyObject* py = THPUtils_packString(str);
-    TORCH_CHECK_PYTHON(py != nullptr);
-    return py;
+    return with_python_error_message([&] {
+      PyObject* py = THPUtils_packString(str);
+      TORCH_CHECK_PYTHON(py != nullptr);
+      return py;
+    });
+  }
+
+  bool is_none_pyobject(PyObject* obj) const override {
+    TORCH_CHECK(
+        PyGILState_Check(),
+        "torch_is_none_pyobject requires the GIL to be held");
+    TORCH_CHECK(obj != nullptr, "py_obj must not be null");
+    return obj == Py_None;
+  }
+
+  PyObject* new_none_pyobject() const override {
+    TORCH_CHECK(
+        PyGILState_Check(),
+        "torch_new_none_pyobject requires the GIL to be held");
+    Py_INCREF(Py_None);
+    return Py_None;
   }
 };
 
