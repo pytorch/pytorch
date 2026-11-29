@@ -1856,57 +1856,59 @@ def _codegen_ordered_dict_mutation(ctx: SideEffectReplayContext) -> None:
     var = ctx.var
     if not isinstance(var, variables.OrderedDictVariable):
         raise AssertionError(type(var))
-    if (
-        var.should_reconstruct_all
-        and var.source
-        and isinstance(
-            var.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
-        )
-    ):
+    rebuild = var.should_reconstruct_all
+    existing = isinstance(
+        var.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
+    )
+    if rebuild and existing and var.source:
         # Even an empty result must not discard untracked input keys during replay.
         var.install_dict_keys_match_guard()
         if var.items:
             cg.tx.output.guard_on_key_order.add(var.source)
             install_guard(var.make_guard(GuardBuilder.ORDERED_DICT_KEYS_MATCH))
-    cg.add_push_null(
-        lambda: cg.load_import_from(__name__, "_manual_ordered_dict_update")
-    )
-    cg(var.source)
-    # Build tuples explicitly so constant folding cannot discard key sources.
-    num_items = 0
+    constant = variables.ConstantVariable
+    updates: list[tuple[VariableTracker, VariableTracker]] = []
     for key, value in dict.items(var.items):
         key_vt = key.vt
-        if not var.should_reconstruct_all:
+        if not rebuild:
             original_value = var.original_items.get(key_vt)
             if not var.is_new_item(original_value, value):
                 continue
             key_vt = key_vt.unwrap()
             # Update lookups preserve existing key objects without positional sources.
             # Use an exact type check to avoid realizing lazy nonliteral keys.
-            if original_value is not None and variables.ConstantVariable.is_constant_vt(
-                key_vt
-            ):
+            if original_value is not None and constant.is_constant_vt(key_vt):
                 key_value = key_vt.as_python_constant()
-                if variables.ConstantVariable.is_literal(
-                    key_value
-                ) and not _contains_nan(key_value):
-                    key_vt = variables.ConstantVariable.create(key_value)
-        cg(key_vt)
+                if constant.is_literal(key_value) and not _contains_nan(key_value):
+                    key_vt = constant.create(key_value)
+        updates.append((key_vt, value))
+    if type(var) is variables.OrderedDictVariable and not rebuild and len(updates) == 1:
+        key, value = updates[0]
+        cg(var.source)
+        cg(key)
         cg(value)
-        cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
-        num_items += 1
-    cg.append_output(create_instruction("BUILD_TUPLE", arg=num_items))
-    if var.should_reconstruct_all:
-        for key in var.items:
-            cg(key.vt)
-        cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
+        suffix = [*cg.rot_n(3), create_instruction("STORE_SUBSCR")]
     else:
-        cg(variables.ConstantVariable.create(None))
-    cg(variables.ConstantVariable.create(var.has_deleted_keys))
-    cg(variables.ConstantVariable.create(var.has_reordered_keys))
-    ctx.suffixes.append(
-        [*create_call_function(5, False), create_instruction("POP_TOP")]
-    )
+        cg.add_push_null(
+            lambda: cg.load_import_from(__name__, "_manual_ordered_dict_update")
+        )
+        cg(var.source)
+        # Build tuples explicitly so constant folding cannot discard key sources.
+        for key, value in updates:
+            cg(key)
+            cg(value)
+            cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
+        cg.append_output(create_instruction("BUILD_TUPLE", arg=len(updates)))
+        if rebuild:
+            for key in var.items:
+                cg(key.vt)
+            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
+        else:
+            cg(constant.create(None))
+        cg(constant.create(var.has_deleted_keys))
+        cg(constant.create(var.has_reordered_keys))
+        suffix = [*create_call_function(5, False), create_instruction("POP_TOP")]
+    ctx.suffixes.append(suffix)
     ctx.log(var)
 
 
