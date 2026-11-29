@@ -668,8 +668,10 @@ void ProcessGroupNCCL::attachMemoryHook() {
   NCCLCachingAllocatorHook::getInstance().registerComm(this);
   NCCLMemAllocator::global()->attach(*this);
   std::lock_guard<std::mutex> lock(symm_allocator_mutex_);
-  if (symm_allocator_) {
-    symm_allocator_->attach(*this);
+  for (const auto& attached : symm_allocators_) {
+    if (auto allocator = attached.lock()) {
+      allocator->attach(*this);
+    }
   }
 }
 
@@ -677,8 +679,10 @@ void ProcessGroupNCCL::detachMemoryHook() {
   // Windows go first: deregisterComm only drops the plain registrations.
   {
     std::lock_guard<std::mutex> lock(symm_allocator_mutex_);
-    if (symm_allocator_) {
-      symm_allocator_->detach(*this);
+    for (const auto& attached : symm_allocators_) {
+      if (auto allocator = attached.lock()) {
+        allocator->detach(*this);
+      }
     }
   }
   NCCLMemAllocator::global()->detach(*this);
@@ -886,7 +890,9 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
   if (symm) {
     std::lock_guard<std::mutex> lock(symm_allocator_mutex_);
     TORCH_CHECK(
-        allocator == symm_allocator_,
+        std::ranges::any_of(
+            symm_allocators_,
+            [&](const auto& attached) { return attached.lock() == allocator; }),
         "MemPool was created by another process group's allocator; create it "
         "with ",
         fix);

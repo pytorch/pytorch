@@ -8213,3 +8213,33 @@ def _new_window(
     """
     pg = group or _get_default_group()
     return pg.new_window(tensor)
+
+
+def _new_mem_pool(
+    groups: list[ProcessGroup] | None = None,
+    symm: bool = False,
+) -> "torch.cuda.MemPool | torch.xpu.MemPool":
+    """
+    Create a ``MemPool`` on the current accelerator from the backend of
+    ``groups``, whose segments the backend can use for communication.
+
+    With ``symm=True``, each segment also gets a symmetric window on each group
+    in ``groups`` when allocated, removed when the pool frees it. That is
+    collective: every rank of those groups must allocate from the pool in the
+    same order and sizes, and free it at the same point.
+
+    Args:
+        groups (list[ProcessGroup], optional): The groups for the symmetric
+            windows. If ``None``, the default process group is used.
+        symm (bool, optional): Whether to give each segment a symmetric window
+            on each group. Default: ``False``.
+    """
+    groups = groups if groups is not None else [_get_default_group()]
+    accelerator = torch.accelerator.current_accelerator(check_available=True)
+    if accelerator is None:
+        raise RuntimeError("_new_mem_pool requires an available accelerator")
+    index = torch.accelerator.current_device_index()
+    device = torch.device(accelerator.type, index)
+    first, *others = (get_backend_impl(group, device) for group in groups)
+    allocator = first._new_mem_allocator(others, symm)
+    return torch.get_device_module(device).MemPool(allocator)

@@ -15,8 +15,6 @@ namespace c10d::nccl2 {
 
 namespace {
 
-// Window calls are collective, so issue them in group-name order, which is the
-// same on every rank.
 std::vector<ProcessGroupNCCL*> pgsForDevice(
     const std::vector<ProcessGroupNCCL*>& pgs,
     int device) {
@@ -24,7 +22,6 @@ std::vector<ProcessGroupNCCL*> pgsForDevice(
   std::ranges::copy_if(pgs, std::back_inserter(out), [&](auto* pg) {
     return pg->getDevice().index() == device;
   });
-  std::ranges::stable_sort(out, {}, [](auto* pg) { return pg->getCommName(); });
   return out;
 }
 
@@ -104,7 +101,10 @@ bool NCCLMemAllocator::ownsSegment(const void* ptr) const {
 void NCCLMemAllocator::attach(ProcessGroupNCCL& pg) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (std::ranges::find(pgs_, &pg) == pgs_.end()) {
-    pgs_.push_back(&pg);
+    pgs_.insert(
+        std::ranges::upper_bound(
+            pgs_, pg.getCommName(), {}, &ProcessGroupNCCL::getCommName),
+        &pg);
   }
   if (!symm_) {
     return;

@@ -5,8 +5,8 @@
 // every process group like any other segment. Symmetric windows are collective,
 // so they are handled here: the caching allocator calls raw_alloc/raw_delete
 // without holding its mutex. A symm allocator gives each segment a window on
-// its process group when allocated, and before ncclMemFree every allocator
-// removes the segment's windows from the attached process groups.
+// each attached process group when allocated, and before ncclMemFree every
+// allocator removes the segment's windows from the attached process groups.
 
 #pragma once
 
@@ -31,7 +31,7 @@ class TORCH_API NCCLMemAllocator final
   // that new_window gave it on any process group.
   static const std::shared_ptr<NCCLMemAllocator>& global();
 
-  // symm gives every segment a collective symmetric window on the attached
+  // symm gives every segment a collective symmetric window on each attached
   // process group, so every rank must allocate the pool's segments in the same
   // order and sizes, and free them together.
   explicit NCCLMemAllocator(bool symm);
@@ -63,6 +63,8 @@ class TORCH_API NCCLMemAllocator final
   // memory_registration_mutex_; ProcessGroupNCCL must not call attach or
   // detach while holding that mutex.
   std::mutex mutex_;
+  // In group-name order, which is the same on every rank, because window calls
+  // are collective.
   std::vector<ProcessGroupNCCL*> pgs_;
   // Written with both mutexes held; ownsSegment reads it with only this one,
   // so it can run under memory_registration_mutex_.

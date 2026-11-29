@@ -776,6 +776,18 @@ class TORCH_API Backend : public torch::CustomClassHolder {
             "Backend ", getBackendName(), " does not support getMemAllocator"));
   }
 
+  // Allocator for a MemPool on the current device, shared by this backend and
+  // others (backends of the same type). With symm, every segment also gets a
+  // symmetric window on each of them. Backs dist._new_mem_pool.
+  virtual std::shared_ptr<c10::Allocator> newMemAllocator(
+      const std::vector<c10::intrusive_ptr<Backend>>& /*others*/,
+      bool /*symm*/) {
+    TORCH_CHECK(
+        false,
+        c10::str(
+            "Backend ", getBackendName(), " does not support newMemAllocator"));
+  }
+
   // Allocate tensor (aten::empty) from backend's communication-optimized memory
   // pool
   virtual at::Tensor allocateTensor(long size, at::TensorOptions options = {}) {

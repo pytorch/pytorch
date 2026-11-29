@@ -238,6 +238,11 @@ class LazyBackend : public Backend {
   std::shared_ptr<c10::Allocator> getMemAllocator() override {
     return primary_->getMemAllocator();
   }
+  std::shared_ptr<c10::Allocator> newMemAllocator(
+      const std::vector<c10::intrusive_ptr<Backend>>& others,
+      bool symm) override {
+    return primary_->newMemAllocator(others, symm);
+  }
   at::Tensor allocateTensor(long size, at::TensorOptions options) override {
     return primary_->allocateTensor(size, options);
   }

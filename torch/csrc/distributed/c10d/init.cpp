@@ -4111,6 +4111,12 @@ Args:
               py::call_guard<py::gil_scoped_release>())
           .def_property_readonly(
               "mem_allocator", &::c10d::Backend::getMemAllocator)
+          .def(
+              "_new_mem_allocator",
+              &::c10d::Backend::newMemAllocator,
+              py::arg("others"),
+              py::arg("symm"),
+              R"(The allocator behind ``torch.distributed._new_mem_pool``.)")
           .def("suspend", &::c10d::Backend::suspend)
           .def("resume", &::c10d::Backend::resume)
           .def("memory_stats", &::c10d::Backend::getMemoryStats, R"(

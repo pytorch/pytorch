@@ -296,6 +296,12 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // group's, created on first use, which gives its segments symmetric windows
   // on this process group.
   std::shared_ptr<NCCLMemAllocator> getMemAllocator(bool symm);
+  // symm=false: the process-wide NCCLMemAllocator. symm=true: a new allocator
+  // that gives its segments symmetric windows on this process group and on
+  // others (nccl or nccl-lazy).
+  std::shared_ptr<c10::Allocator> newMemAllocator(
+      const std::vector<c10::intrusive_ptr<::c10d::Backend>>& others,
+      bool symm) override;
   at::Tensor allocateTensor(long size, at::TensorOptions options) override;
   bool supportsTensorAlloc(c10::DeviceIndex deviceIdx) override;
   void setTimeout(std::chrono::milliseconds timeout) override;
@@ -347,10 +353,10 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
       const std::optional<at::Tensor>& tensor = std::nullopt) override;
 
   // No-ops kept for existing callers: NCCLCachingAllocatorHook registers every
-  // segment, and getMemAllocator(/*symm=*/true) gives its segments windows.
-  // registerMemPool only checks that pool is on this process group's device,
-  // that a symm=true pool came from this process group's symm allocator, and
-  // that a symm=false pool did not.
+  // segment, and a symm allocator gives its segments windows. registerMemPool
+  // only checks that pool is on this process group's device, that a symm=true
+  // pool came from a symm allocator attached to this process group, and that
+  // a symm=false pool did not.
   void registerMemPool(at::cuda::MemPool* pool, bool symm = false);
   void deregisterMemPool(at::cuda::MemPool* pool);
 
@@ -745,7 +751,13 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::mutex memory_registration_mutex_;
   // getMemAllocator(/*symm=*/true).
   std::shared_ptr<NCCLMemAllocator> symm_allocator_;
+  // Every symm allocator attached to this process group, in attach order,
+  // which attachMemoryHook and detachMemoryHook follow.
+  std::vector<std::weak_ptr<NCCLMemAllocator>> symm_allocators_;
   std::mutex symm_allocator_mutex_;
+  // Caller must hold symm_allocator_mutex_.
+  void attachSymmAllocatorLocked(
+      const std::shared_ptr<NCCLMemAllocator>& allocator);
 
   // Abort hooks (c10d::Backend API; storage was in torchcomms' TorchCommBackend
   // base, folded in here). Guarded because the watchdog thread fires them while

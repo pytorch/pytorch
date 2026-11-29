@@ -2636,6 +2636,66 @@ class ProcessGroupNCCL2MemPoolTest(MultiProcContinuousTest):
 
     @requires_nccl()
     @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool(self) -> None:
+        backend = self._backend()
+        pool = dist._new_mem_pool()
+        backend.register_mem_pool(pool)
+        with self.assertRaisesRegex(RuntimeError, "created with symm=False"):
+            backend.register_mem_pool(pool, symm=True)
+        tensor = self._pool_tensor(pool)
+        dist.all_reduce(tensor)
+        torch.cuda.synchronize()
+        self.assertEqual(tensor, torch.full_like(tensor, self._all_reduced))
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_on_groups(self) -> None:
+        backend = self._backend()
+        if not backend.supports_window:
+            self.skipTest("windows unsupported")
+        self._skip_unless_symmetric(backend)
+        group = dist.new_group(device_id=self.device)
+        try:
+            other = dist.get_backend_impl(group, self.device)
+            both = dist._new_mem_pool([dist.group.WORLD, group], symm=True)
+            only_group = dist._new_mem_pool([group], symm=True)
+            backend.register_mem_pool(both, symm=True)
+            other.register_mem_pool(both, symm=True)
+            other.register_mem_pool(only_group, symm=True)
+            with self.assertRaisesRegex(RuntimeError, "another process group"):
+                backend.register_mem_pool(only_group, symm=True)
+            # new_window on a symm pool's tensor needs the segment's window on
+            # that group; failing is rank-local.
+            tensor = self._pool_tensor(both)
+            for pg in (None, group):
+                dist._new_window(tensor, group=pg).tensor_deregister()
+            only_group_tensor = self._pool_tensor(only_group)
+            dist._new_window(only_group_tensor, group=group).tensor_deregister()
+            with self.assertRaisesRegex(RuntimeError, "ncclCommWindowRegister"):
+                dist._new_window(only_group_tensor)
+            del tensor, only_group_tensor, both, only_group
+        finally:
+            dist.destroy_process_group(group)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
+    def test_new_mem_pool_other_device_raises(self) -> None:
+        self._backend()
+        # Bound to self.device, but without a communicator yet.
+        opts = ProcessGroupNCCL2LazyInitTest._lazy_opts()
+        lazy = dist.new_group(pg_options=opts, device_id=self.device)
+        try:
+            other = (self.rank + 1) % self.world_size
+            with torch.cuda.device(other):
+                for groups in (None, [lazy]):
+                    for symm in (False, True):
+                        with self.assertRaisesRegex(RuntimeError, "bound to"):
+                            dist._new_mem_pool(groups, symm=symm)
+        finally:
+            dist.destroy_process_group(lazy)
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(2)
     def test_symmetric_mem_pool_frees_segments(self) -> None:
         backend = self._backend()
         self._skip_unless_symmetric(backend)
