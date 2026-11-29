@@ -629,9 +629,9 @@ def regions(fn: Callable) -> list[dict[str, Any]]:
     - ``state``: ``"region"``, or why it is none in short: ``"too small"``,
       ``"refused"`` (the trace depends on something a region cannot hold or
       check), ``"not yet"`` (the traced call ran code that no call before
-      it ran: that code is observed as the call goes on, and the place is
-      traced again on its next call, three traces at most; ``why`` says
-      which trace it was) or ``"gave up"`` (the traced run raised, or left
+      it ran: the place's next call runs as written and is observed, and
+      the place is traced again on the call after, three traces at most;
+      ``why`` says which trace it was) or ``"gave up"`` (the traced run raised, or left
       the span by a way no earlier run took); ``why`` has the reason in
       full;
     - ``ops``, ``inputs``, ``constants`` of the graph, ``variants`` (how many

@@ -39,6 +39,7 @@ region sits: at the same place whatever the process did before.
 
 import abc
 import array
+import ast
 import collections
 import contextlib
 import copy
@@ -135,6 +136,77 @@ def isolated(test):
 def region_runs(fn):
     """How many times the regions of ``fn`` have run."""
     return sum(r["runs"] for r in vm.regions(fn) if r["state"] == "region")
+
+
+# Capture that tracing from the operator log gives up for now, by test
+# ("Class.test", or "Class.test/member" for one member of a parametrized
+# test): the reason. A test named here asserts the loss with
+# capture_given_up and keeps beside it, under `else`, what it asserted while
+# the place was a region: the day the capture is given back the test fails
+# and says so, and its entry is taken out.
+CAPTURE_GIVEN_UP = {
+    "TestVmAutocast.test_custom_function_runs_under_the_callers_autocast": "calls a custom autograd.Function",
+    "TestVmTracedTensors.test_gradients_of_the_traced_step_are_freed": "reads a value out of a tensor",
+    "TestVmTracedTensors.test_foreach_optimizer_step_is_a_region": "makes a tensor from Python data",
+    "TestVmKinds.test_operand_of_a_kind_no_call_showed/defaultdict_traced": "a subscript runs a defaultdict's factory",
+    "TestVmValueReads.test_float_item_handed_to_the_graph_stays_in_the_region": "reads a value out of a tensor",
+    "TestVmValueReads.test_float_item_the_run_needs_ends_the_region": "reads a value out of a tensor",
+    "TestVmReportRows.test_call_inside_a_region_has_no_row": "makes a tensor from Python data",
+    "TestVmScalarSizes.test_value_read_from_a_tensor": "reads a value out of a tensor",
+    "TestVmScalarSizes.test_scalars_that_stay_inputs": "a float as a fill value or keyword",
+    "TestVmData.test_write_through_data_counts_no_version": "reads .data of a tensor",
+    "TestVmData.test_write_through_data_in_a_loop": "reads .data of a tensor",
+    "TestVmData.test_result_computed_before_the_write_is_backpropagated": "reads .data of a tensor",
+    "TestVmData.test_read_through_data_stays_in_a_region": "reads .data of a tensor",
+    "TestVmData.test_tensor_saved_through_data_outlives_a_counted_write": "reads .data of a tensor",
+    "TestVmData.test_data_handed_out_is_a_tensor_of_its_own": "reads .data of a tensor",
+    "TestVmData.test_graph_that_reads_data_is_given_to_no_pass": "reads .data of a tensor",
+    "TestVmValueReadOrder.test_read_behind_a_write_through": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_read_behind_a_write_through/data": "reads .data of a tensor",
+    "TestVmValueReadOrder.test_read_in_front_of_a_write": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_read_behind_a_call_merged_as_it_is": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_read_of_an_input_behind_a_write_through_an_alias": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_read_of_an_input_behind_a_write_through_an_alias/data_of_an_input": "reads .data of a tensor",
+    "TestVmValueReadOrder.test_read_of_an_input_that_is_over_the_one_written": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_read_of_an_input_that_is_a_view_of_a_tensor_the_region_writes": "reads a value out of a tensor",
+    "TestVmValueReadOrder.test_optimizer_step_that_reads_a_value_misses_no_call": "reads a value out of a tensor",
+    "TestVmTensorClass.test_parameter_and_tensor_each_have_their_region": "reads .data of a tensor",
+    "TestVmStablePlaces.test_optimizer_step_s_region_sits_at_the_same_place": "reads a value out of a tensor",
+}
+
+# By reason: what the row of a place that is no region for it says, whole
+# (a pattern: the number of the operator is the program's). A reason
+# without a sentence leaves a region, and its test says what of it is lost.
+CAPTURE_GIVEN_UP_SAYS = {
+    "reads a value out of a tensor": r"the operator log of its run is no graph at operator \d+: reads-value \(aten::item\)",
+    "reads .data of a tensor": r"it reads \.data of a tensor, which the operator log of its run cannot see: no operator runs for it",
+    "makes a tensor from Python data": r"the operator log of its run is no graph at operator \d+: filled-without-operator \(aten::to reads a tensor no operator filled\)",
+    "calls a custom autograd.Function": r"it calls the apply of a torch\.autograd\.Function, which the operator log of its run cannot see: no operator runs for it",
+    "a subscript runs a defaultdict's factory": r"a frame that the instruction in flight does not name ran under it \(<lambda>\.<locals>\.<lambda>, line \d+\): code that a death, a callback or a signal runs is none of the body's",
+}
+
+
+def capture_given_up(test, rows=None, member=None):
+    """Whether CAPTURE_GIVEN_UP names the running test (or its ``member``):
+    what the test is to say with a loss it asserts itself, or nothing. With
+    ``rows``, the rows of the place the test is about, the loss is asserted
+    here: none is a region, and what is refused there says the sentence of
+    the reason."""
+    kind = type(test)
+    name = kind.__name__.removesuffix(getattr(kind, "device_type", "").upper())
+    key = f"{name}.{getattr(kind, test._testMethodName).__name__}"
+    reason = CAPTURE_GIVEN_UP.get(f"{key}/{member}", CAPTURE_GIVEN_UP.get(key))
+    if reason is None:
+        return ""
+    back = f"{key} is not as CAPTURE_GIVEN_UP says ({reason}): if the capture is back, take the entry out and restore the assertion kept below"
+    if rows is not None:
+        regions = [r["where"] for r in rows if r["state"] == "region"]
+        test.assertFalse(regions, msg=f"{back}: {regions}")
+        said = [str(r["why"]) for r in rows if r["state"] == "refused"]
+        test.assertTrue(said, msg=f"{key}: {rows}")
+        for why in said:
+            test.assertRegex(why, f"^(?:{CAPTURE_GIVEN_UP_SAYS[reason]})$", msg=key)
+    return back
 
 
 def keep(gm, input_types):
@@ -383,8 +455,10 @@ class TestVmAutocast(TestCase):
                     outs[-1].sum().backward()
             self.assertEqual(outs[1], outs[0], atol=0, rtol=0, msg=f"call {call}")
             self.assertEqual(xs[1].grad, xs[0].grad, atol=0, rtol=0, msg=f"call {call}")
-        self.assertGreater(region_runs(compiled), 0)
-        self.assertIn("apply_ModesProduct", vm.explain(compiled, view="fx"))
+        rows = [r for r in vm.regions(compiled) if r["function"] == "modes_function"]
+        if not capture_given_up(self, rows):
+            self.assertGreater(region_runs(compiled), 0)
+            self.assertIn("apply_ModesProduct", vm.explain(compiled, view="fx"))
 
     @isolated
     def test_call_merged_as_it_is_runs_under_the_callers_autocast(self, device):
@@ -496,8 +570,11 @@ class TestVmTracedTensors(TestCase):
         gc.collect()
         alive = [any(ref() is not None for ref in refs) for refs in alive]
         self.assertEqual(alive, [False] * 11 + [True])
-        rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
-        self.assertTrue(any("adam" in r["where"] and r["runs"] for r in rows), msg=rows)
+        spans = [r for r in vm.regions(compiled) if r["kind"] == "span"]
+        if not capture_given_up(self, [r for r in spans if "adam" in r["where"]]):
+            rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
+            ran = any("adam" in r["where"] and r["runs"] for r in rows)
+            self.assertTrue(ran, msg=rows)
 
     @parametrize("optimizer", ("Adam", "AdamW"))
     @isolated
@@ -535,13 +612,22 @@ class TestVmTracedTensors(TestCase):
         rows = [r for r in vm.regions(compiled) if "_multi_tensor_adam" in r["where"]]
         rows = [r for r in rows if r["state"] != "not movable"]
         steps = [r for r in rows if r["state"] == "region" and r["runs"]]
-        self.assertTrue(steps, msg=str(rows))
-        # A float is checked by value only where the code branches on it (the
-        # weight decay): another learning rate is no miss.
-        decay = f"(float) == {opt.defaults['weight_decay']!r}"
-        for r in steps:
-            self.assertEqual(r["misses"], {}, msg=str(r))
-            self.assertEqual([v for v in r["values"] if not v.endswith(decay)], [])
+        if capture_given_up(self, [r for r in rows if r["kind"] == "span"]):
+            # (The step count's `+= 1` makes a tensor of the 1.) Of the step
+            # two blocks behind the span are regions: two operators that
+            # three calls enter, and three with a float of the learning rate
+            # checked by value, a variant for each that no call enters.
+            parts = [r for r in rows if r["state"] == "region"]
+            found = sorted((r["ops"], r["variants"], r["runs"]) for r in parts)
+            self.assertEqual(found, [(2, 1, 3), (3, 4, 0)], msg=str(rows))
+        else:
+            self.assertTrue(steps, msg=str(rows))
+            # A float is checked by value only where the code branches on it
+            # (the weight decay): another learning rate is no miss.
+            decay = f"(float) == {opt.defaults['weight_decay']!r}"
+            for r in steps:
+                self.assertEqual(r["misses"], {}, msg=str(r))
+                self.assertEqual([v for v in r["values"] if not v.endswith(decay)], [])
 
     @isolated
     def test_foreach_sgd_step_with_momentum_is_a_region(self, device):
@@ -4242,10 +4328,9 @@ class TestVmKinds(TestCase):
                 msg=f"{rows}",
             )
         elif case not in MODES_KINDS_NO_REGION:
-            self.assertTrue(
-                any(r["state"] == "region" and r.get("runs") for r in rows),
-                msg=f"{rows}",
-            )
+            if not capture_given_up(self, rows, f"{case}_{order}"):
+                ran = any(r["state"] == "region" and r.get("runs") for r in rows)
+                self.assertTrue(ran, msg=f"{rows}")
 
 
 instantiate_device_type_tests(TestVmKinds, globals())
@@ -4521,17 +4606,22 @@ class TestVmValueReads(TestCase):
         if torch.device(device).type != "cpu":
             # Read from another device, it is a read as any other.
             return self.cut(rows, 5)
-        regions = [r for r in rows if r["state"] == "region"]
-        self.assertEqual([r["ops"] for r in regions], [ops], msg=f"{rows}")
-        self.assertGreater(regions[0]["runs"], 30)
-        self.assertEqual([r for r in rows if r["state"] == "not movable"], [])
+        if not capture_given_up(self, rows):
+            regions = [r for r in rows if r["state"] == "region"]
+            self.assertEqual([r["ops"] for r in regions], [ops], msg=f"{rows}")
+            self.assertGreater(regions[0]["runs"], 30)
+            self.assertEqual([r for r in rows if r["state"] == "not movable"], [])
 
     @parametrize("case", list(MODES_VALUE_NEEDED))
     @isolated
     def test_float_item_the_run_needs_ends_the_region(self, device, case):
         fn, front = MODES_VALUE_NEEDED[case]
         rows = self.run_both(fn, device)
-        self.cut(rows, front, needed=torch.device(device).type == "cpu")
+        # (What is behind the read has the float for an argument it branches
+        # on: a variant for each value, which no call enters.)
+        entered = [r for r in rows if r["state"] != "region" or r["runs"]]
+        if not capture_given_up(self, entered):
+            self.cut(rows, front, needed=torch.device(device).type == "cpu")
 
     @isolated
     def test_training_step_that_ends_in_a_read(self, device):
@@ -4631,7 +4721,8 @@ class TestVmReportRows(TestCase):
         # torch.tensor(...) detaches what it makes: the verdict on the call
         # alone refuses it, the rule for torch's own functions takes it.
         rows = self.rows(modes_rows_literal, device)
-        self.assertEqual([r["ops"] for r in rows if r["state"] == "region"], [11])
+        if not capture_given_up(self, rows):
+            self.assertEqual([r["ops"] for r in rows if r["state"] == "region"], [11])
         self.assertEqual([r for r in rows if r["state"] == "not movable"], [])
 
     @isolated
@@ -4870,10 +4961,11 @@ class TestVmScalarSizes(TestCase):
         fns = (sizes_scale_read_from_a_tensor, sizes_range_read_from_a_tensor)
         fn = dict(zip(("interpolate", "range"), fns))[call]
         rows = self.rows(fn, device, (1.0, 0.5, 2.0), "traced", argument=scalar)
-        ends = [r["why"] for r in rows if r["state"] == "not movable"]
-        needed = "reads a tensor's value, which the traced run needed in Python"
-        self.assertTrue(any(w.endswith(needed) for w in ends), msg=str(rows))
-        self.assertEqual([r["why"] for r in rows if r["state"] == "refused"], [])
+        if not capture_given_up(self, rows):
+            ends = [r["why"] for r in rows if r["state"] == "not movable"]
+            needed = "reads a tensor's value, which the traced run needed in Python"
+            self.assertTrue(any(w.endswith(needed) for w in ends), msg=str(rows))
+            self.assertEqual([r["why"] for r in rows if r["state"] == "refused"], [])
 
     @isolated
     def test_scalars_that_stay_inputs(self, device):
@@ -4885,7 +4977,14 @@ class TestVmScalarSizes(TestCase):
         rows = self.rows(sizes_inputs, device, (0.5, 0.75, 1.0), "in_turn", size=3)
         (row,) = (r for r in rows if r["state"] == "region")
         found = (row["variants"], row["values"], row["runs"], row["misses"])
-        self.assertEqual(found, (1, [], 8, {}), msg=str(row))
+        back = capture_given_up(self)
+        if back:
+            # The float is checked by value: a variant for each of the three
+            # values, entered by its two later calls.
+            values = [f"arg 0 (float) == {v}" for v in (0.5, 0.75, 1.0)]
+            self.assertTrue(found == (3, values, 6, {}), msg=f"{back}: {row}")
+        else:
+            self.assertEqual(found, (1, [], 8, {}), msg=str(row))
 
     @isolated
     def test_scalar_that_where_makes_a_tensor(self, device):
@@ -5129,10 +5228,12 @@ class TestVmData(TestCase):
             self.assertEqual(found[1], found[0], atol=0, rtol=0, msg=f"call {call}")
         return compiled, nets[1]
 
+    def rows(self, compiled, name):
+        return [r for r in vm.regions(compiled) if r["function"] == f"DataNet.{name}"]
+
     def region(self, compiled, name):
         # The one region of a method that is one block.
-        rows = [r for r in vm.regions(compiled) if r["function"] == f"DataNet.{name}"]
-        (row,) = (r for r in rows if r["state"] == "region")
+        (row,) = (r for r in self.rows(compiled, name) if r["state"] == "region")
         self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
         return row
 
@@ -5153,9 +5254,10 @@ class TestVmData(TestCase):
     @isolated
     def test_write_through_data_counts_no_version(self, device, name):
         compiled, net = self.calls(name, device, after=data_backward)
-        self.assertEqual(self.region(compiled, name)["ops"], self.WRITES[name])
-        self.assertIn(".data", vm.explain(compiled, view="fx"))
-        self.assertNotIn("aten.detach", vm.explain(compiled, view="fx"))
+        if not capture_given_up(self, self.rows(compiled, name)):
+            self.assertEqual(self.region(compiled, name)["ops"], self.WRITES[name])
+            self.assertIn(".data", vm.explain(compiled, view="fx"))
+            self.assertNotIn("aten.detach", vm.explain(compiled, view="fx"))
         # No write through `.data` is one of the parameter's.
         self.assertEqual((net.p._version, net.rows._version), (0, 0))
 
@@ -5166,8 +5268,14 @@ class TestVmData(TestCase):
         # writes run in regions.
         compiled, net = self.calls(name, device, after=data_backward)
         graphs = vm.explain(compiled, view="fx")
-        self.assertIn(".data", graphs)
-        self.assertIn("aten.clamp_" if "clips" in name else "aten.add_", graphs)
+        write = "aten.clamp_" if "clips" in name else "aten.add_"
+        loops = [r for r in self.rows(compiled, name) if r["kind"] == "span"]
+        if capture_given_up(self, loops):
+            # The blocks around the loop are regions: none holds a write.
+            self.assertNotIn(write, graphs)
+        else:
+            self.assertIn(".data", graphs)
+            self.assertIn(write, graphs)
         self.assertGreater(region_runs(compiled), 0)
         self.assertEqual((net.p._version, net.rows._version), (0, 0))
 
@@ -5178,7 +5286,8 @@ class TestVmData(TestCase):
         # gradient (from the values the write left).
         name = "writes_behind_a_result"
         compiled, net = self.calls(name, device, after=data_backward)
-        self.assertEqual(self.region(compiled, name)["ops"], 6)
+        if not capture_given_up(self, self.rows(compiled, name)):
+            self.assertEqual(self.region(compiled, name)["ops"], 6)
         self.assertIsNotNone(net.p.grad)
 
     READS = {"reads": 8, "reads_out_of_place": 10}
@@ -5187,7 +5296,8 @@ class TestVmData(TestCase):
     @isolated
     def test_read_through_data_stays_in_a_region(self, device, name):
         compiled, net = self.calls(name, device, after=data_backward)
-        self.assertEqual(self.region(compiled, name)["ops"], self.READS[name])
+        if not capture_given_up(self, self.rows(compiled, name)):
+            self.assertEqual(self.region(compiled, name)["ops"], self.READS[name])
 
     @parametrize("passes", ("default", "fast"))
     @isolated
@@ -5207,7 +5317,8 @@ class TestVmData(TestCase):
 
         lists = MODES_LISTS[passes]
         compiled, net = self.calls("reads_alone", device, lists, after, before)
-        self.assertEqual(self.region(compiled, "reads_alone")["ops"], 6)
+        if not capture_given_up(self, self.rows(compiled, "reads_alone")):
+            self.assertEqual(self.region(compiled, "reads_alone")["ops"], 6)
         self.assertEqual(net.p._version, 13)
 
     @isolated
@@ -5228,7 +5339,8 @@ class TestVmData(TestCase):
             return facts, net.p._version, p._version
 
         compiled, net = self.calls("returns", device, after=after, before=before)
-        self.assertEqual(self.region(compiled, "returns")["ops"], 10)
+        if not capture_given_up(self, self.rows(compiled, "returns")):
+            self.assertEqual(self.region(compiled, "returns")["ops"], 10)
         self.assertEqual(net.p._version, 13)
 
     # What counts a version in eager counts it in a region: an assignment
@@ -5256,9 +5368,10 @@ class TestVmData(TestCase):
         # What a lowering makes of the read is `aten.detach`: the graph is
         # given to no block pass, and its results are eager's bit for bit.
         compiled, net = self.calls(name, device, MODES_LISTS[passes], data_backward)
-        row = self.region(compiled, name)
-        self.assertEqual(len(row["notes"]), 1, msg=str(row["notes"]))
-        self.assertIn("no block pass ran: the graph reads .data", row["notes"][0])
+        if not capture_given_up(self, self.rows(compiled, name)):
+            row = self.region(compiled, name)
+            self.assertEqual(len(row["notes"]), 1, msg=str(row["notes"]))
+            self.assertIn("no block pass ran: the graph reads .data", row["notes"][0])
         self.assertEqual(net.p._version, 0)
 
 
@@ -5393,8 +5506,8 @@ class TestVmValueReadOrder(TestCase):
         """Thirteen calls of ReadsNet's method ``name`` on the VM and in
         eager, each on a net of its own: the result, and the values and
         ``_version`` of the count and of every tensor ``given(net, call)``
-        hands the method besides the input, are eager's. Returns the row
-        of the method's region."""
+        hands the method besides the input, are eager's. Returns the rows
+        of the method."""
         nets = [ReadsNet(device), ReadsNet(device)]
         compiled = vm(getattr(nets[1], name), passes=passes)
         for call in range(13):
@@ -5408,7 +5521,9 @@ class TestVmValueReadOrder(TestCase):
                 state = (net.count, *more)
                 found.append([out, *((t.clone(), t._version) for t in state)])
             self.assertEqual(found[1], found[0], atol=0, rtol=0, msg=f"call {call}")
-        rows = [r for r in vm.regions(compiled) if r["function"] == f"ReadsNet.{name}"]
+        return [r for r in vm.regions(compiled) if r["function"] == f"ReadsNet.{name}"]
+
+    def region(self, rows):
         (row,) = (r for r in rows if r["state"] == "region")
         return row
 
@@ -5423,14 +5538,18 @@ class TestVmValueReadOrder(TestCase):
     @isolated
     def test_read_behind_a_write_through(self, device, written, form):
         name = ("" if written == "constant" else "computed_") + f"through_{form}"
-        row = self.calls(name, device)
-        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
+        rows = self.calls(name, device)
+        if not capture_given_up(self, rows, form):
+            row = self.region(rows)
+            self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
 
     @parametrize("name", ("reads_then_writes", "reads_around_a_write"))
     @isolated
     def test_read_in_front_of_a_write(self, device, name):
-        row = self.calls(name, device)
-        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
+        rows = self.calls(name, device)
+        if not capture_given_up(self, rows):
+            row = self.region(rows)
+            self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
 
     @isolated
     def test_read_behind_a_call_merged_as_it_is(self, device):
@@ -5442,14 +5561,18 @@ class TestVmValueReadOrder(TestCase):
                 if getattr(call.callee, "__name__", None) == "bump":
                     cfg.merge_across(call)
 
-        row = self.calls("behind_a_merged_call", device, passes=(*EARLY, merge))
-        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
+        rows = self.calls("behind_a_merged_call", device, passes=(*EARLY, merge))
+        if not capture_given_up(self, rows):
+            row = self.region(rows)
+            self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
 
     @parametrize("name", ("view_of_an_input", "data_of_an_input"))
     @isolated
     def test_read_of_an_input_behind_a_write_through_an_alias(self, device, name):
-        row = self.calls(name, device, lambda net, call: (torch.rand(8),))
-        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
+        rows = self.calls(name, device, lambda net, call: (torch.rand(8),))
+        if not capture_given_up(self, rows, name):
+            row = self.region(rows)
+            self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 9, {}))
 
     # The calls on which the two tensors the method is handed share memory.
     OVERLAPPING = {
@@ -5471,9 +5594,11 @@ class TestVmValueReadOrder(TestCase):
                 return a, torch.rand(4)
             return a, (a[0:4] if how == "view" else a)
 
-        row = self.calls("writes_one_reads_another", device, given)
-        self.assertEqual(row["variants"], 2, msg=str(row))
-        self.assertGreater(row["runs"], 0)
+        rows = self.calls("writes_one_reads_another", device, given)
+        if not capture_given_up(self, rows):
+            row = self.region(rows)
+            self.assertEqual(row["variants"], 2, msg=str(row))
+            self.assertGreater(row["runs"], 0)
 
     @parametrize("when", tuple(OVERLAPPING))
     @isolated
@@ -5485,9 +5610,11 @@ class TestVmValueReadOrder(TestCase):
         def given(net, call):
             return (net.count[0:4] if self.OVERLAPPING[when](call) else torch.rand(4),)
 
-        row = self.calls("writes_the_count_reads_an_input", device, given)
-        self.assertEqual(row["variants"], 2, msg=str(row))
-        self.assertGreater(row["runs"], 0)
+        rows = self.calls("writes_the_count_reads_an_input", device, given)
+        if not capture_given_up(self, rows):
+            row = self.region(rows)
+            self.assertEqual(row["variants"], 2, msg=str(row))
+            self.assertGreater(row["runs"], 0)
 
     @isolated
     def test_optimizer_step_that_reads_a_value_misses_no_call(self, device):
@@ -5519,11 +5646,14 @@ class TestVmValueReadOrder(TestCase):
         self.assertEqual(weights, expected, atol=0, rtol=0)
         # The step's region sits in _single_tensor_adam or in a caller that
         # holds all of it (adam): whichever runs, no call misses it.
-        rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
-        steps = [r for r in rows if "adam" in r["where"] and r["runs"]]
-        self.assertTrue(steps, msg=str(rows))
-        self.assertEqual(max(r["ops"] for r in steps), 72, msg=str(rows))
-        self.assertEqual([r["misses"] for r in steps], [{}] * len(steps), msg=str(rows))
+        spans = [r for r in vm.regions(compiled) if r["kind"] == "span"]
+        if not capture_given_up(self, [r for r in spans if "adam" in r["where"]]):
+            rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
+            steps = [r for r in rows if "adam" in r["where"] and r["runs"]]
+            self.assertTrue(steps, msg=str(rows))
+            self.assertEqual(max(r["ops"] for r in steps), 72, msg=str(rows))
+            misses = [r["misses"] for r in steps]
+            self.assertEqual(misses, [{}] * len(steps), msg=str(rows))
 
 
 instantiate_device_type_tests(TestVmValueReadOrder, globals())
@@ -5692,10 +5822,22 @@ FILLS_FORMS = {
 
 # By the way a trace is given up: the callee, and what the trace says.
 FILLS_GIVEN_UP = {
-    "data_size": (fills_sized_by_data, "whose size depends on the data"),
+    "data_size": (fills_sized_by_data, "data-sized (aten::index)"),
     "new_code": (fills_runs_new_code, "which no call before it ran"),
     "popped": (fills_pops, None),
     "stopped": (fills_stopped_in_front, None),
+}
+
+# By form: the container the block fills that an earlier block began.
+FILLS_FILLED = {
+    "star": "list",
+    "keywords": "dict",
+    "forwarded": "dict",
+    "list_display": "list",
+    "dict_display": "dict",
+    "list_append": "list",
+    "map_add": "dict",
+    "comprehension": "list",
 }
 
 FILLS_CASES = [(f, h) for f in FILLS_FORMS for h in ("data_size", "new_code")]
@@ -5813,6 +5955,10 @@ class TestVmGivenUpFills(TestCase):
         # trace begins in front of a call known to be sized by data.)
         if why is not None and "set" not in form:
             names = {fn.__qualname__, fills_forward.__qualname__}
+            if how == "data_size":
+                # The trace comes to its end, and is refused for the fill
+                # before the log of its run is read.
+                why = f"it changes a {FILLS_FILLED[form]} it was given"
             self.given_up(compiled, names, why)
 
     @isolated
@@ -5843,11 +5989,10 @@ class TestVmGivenUpFills(TestCase):
     @isolated
     def test_what_others_did_to_a_given_container_stays(self, device):
         # A hook for the interpreter's events counts those raised under a
-        # dispatch mode into a dict that the function is handed as well. A
-        # trace's own machinery raises such events while its body runs,
-        # and what the hook counted then is not the body's: a trace that is
-        # given up leaves it. (The tracer plans from its args before, and
-        # they are to stay as they are until the body runs.)
+        # dispatch mode into a dict that the function is handed as well. The
+        # traced call is an ordinary run of the body: nothing of a trace
+        # raises such an event while it runs, and the hook counts none, on
+        # that call as on every other.
         counts, check = {"events": 0}, [0]
 
         def hook(event, args):
@@ -5867,7 +6012,7 @@ class TestVmGivenUpFills(TestCase):
             mine, theirs = counts["events"], check[0]
             during.append(theirs - before)
             self.assertEqual(mine, theirs, msg=f"call {call}")
-        self.assertGreater(during[self.TRACED], 0)
+        self.assertEqual(during, [0] * 8)
         self.given_up(compiled, {"fills_measured"}, FILLS_GIVEN_UP["data_size"][1])
 
     @parametrize("how", ["new_code", "data_size"], name_fn=lambda how: how)
@@ -6503,7 +6648,9 @@ class TestVmTensorClass(TestCase):
         want = self.calls(klass_parts, *args)
         compiled = vm(klass_parts, passes=EARLY)
         self.all_same(self.calls(compiled, *args), want)
-        self.assertEqual(region_runs(compiled), 8)
+        rows = [r for r in vm.regions(compiled) if r["function"] == "klass_parts"]
+        if not capture_given_up(self, rows):
+            self.assertEqual(region_runs(compiled), 8)
 
     @isolated
     def test_class_of_the_argument_object_rebound_between_calls(self, device):
@@ -6619,10 +6766,12 @@ class TestVmStablePlaces(TestCase):
         # The step of the four parameters is one region of 72 operations.
         # `adam` holds all of it, so the region that runs is adam's, not the
         # one of the function it calls for the step.
-        rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
-        ran = [(r["function"], r["kind"], r["ops"]) for r in rows if r["runs"]]
-        steps = [r for r in ran if "adam" in r[0]]
-        self.assertEqual(steps, [("adam", "span", 72)], msg=str(rows))
+        spans = [r for r in vm.regions(compiled) if r["kind"] == "span"]
+        if not capture_given_up(self, [r for r in spans if "adam" in r["where"]]):
+            rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
+            ran = [(r["function"], r["kind"], r["ops"]) for r in rows if r["runs"]]
+            steps = [r for r in ran if "adam" in r[0]]
+            self.assertEqual(steps, [("adam", "span", 72)], msg=str(rows))
 
 
 instantiate_device_type_tests(TestVmStablePlaces, globals())
@@ -7205,9 +7354,12 @@ class TestVmAskedDomain(TestCase):
             self.assertEqual(compiled(x), fn(x), atol=0, rtol=0, msg=f"call {call}")
         rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
         reasons = [str(r.get("why")) for r in rows if r["state"] == "refused"]
-        self.assertTrue(
-            any("none of its reads leads to" in r for r in reasons), msg=str(rows)
-        )
+        # Asked about, the tensor is refused by the question; handed to an
+        # operator, by the log of the run, which cannot place it.
+        said = "none of its reads leads to"
+        if ask == "operand":
+            said = "unknown-tensor (a torch.float32 tensor of sizes (8,))"
+        self.assertTrue(any(said in r for r in reasons), msg=str(rows))
 
 
 instantiate_device_type_tests(TestVmAskedDomain, globals())
@@ -7399,6 +7551,16 @@ class ModesDroppedCalled(ModesDropped):
 
 MODES_STALE_READ = None
 MODES_FOREIGN = "a frame that is not the body's ran under it"
+MODES_FOREIGN_AT_THE_DROP = "between two instructions"
+MODES_FOREIGN_LET_GO = "when the trace let go of what it held"
+
+
+def modes_foreign_dropped(moment):
+    """What a trace says that ModesDropped's finalizer ran under."""
+    line = ModesDropped.__del__.__code__.co_firstlineno
+    return (
+        f"{MODES_FOREIGN} (ModesDropped.__del__ of {__name__}, line {line}, {moment})"
+    )
 
 
 def modes_stale_reading(x):
@@ -7864,22 +8026,19 @@ def modes_stale_bases_again(step):
     return (lambda: 2.0 + float(isinstance(box, Marked)), change)
 
 
-# By name: what is read twice, and what the refusal says (the second read
-# is what found the change: when the call is over all is as it was).
+# By name: what is read twice (only the second read finds the change: when
+# the call is over all is as it was).
 MODES_STALE_AGAIN = {
-    "item": (modes_stale_item_again, "when the run reads it again"),
-    "slot": (modes_stale_slot_again, "when the run reads it again"),
-    "whole": (modes_stale_whole_again, "when the run reads it again"),
-    "length": (modes_stale_length_again, "when the run reads it again"),
-    "view_length": (modes_stale_view_length_again, "when the run reads it again"),
-    "cell": (modes_stale_cell_again, "when the run reads it again"),
-    "class_attribute": (
-        modes_stale_class_attribute_again,
-        "when the run reads the class again",
-    ),
-    "method": (modes_stale_method_again, "when the run reads the class again"),
-    "class": (modes_stale_class_again, "changed while it was traced"),
-    "bases": (modes_stale_bases_again, "changed while it was traced"),
+    "item": modes_stale_item_again,
+    "slot": modes_stale_slot_again,
+    "whole": modes_stale_whole_again,
+    "length": modes_stale_length_again,
+    "view_length": modes_stale_view_length_again,
+    "cell": modes_stale_cell_again,
+    "class_attribute": modes_stale_class_attribute_again,
+    "method": modes_stale_method_again,
+    "class": modes_stale_class_again,
+    "bases": modes_stale_bases_again,
 }
 
 
@@ -8056,16 +8215,16 @@ class TestVmStaleReads(TestCase):
         self.assertEqual(self.log(device, what, compiled), want, atol=0, rtol=0)
         rows = [r for r in vm.regions(compiled) if r["function"] == reading.__name__]
         why = [str(r.get("why") or "") for r in rows if r["state"] == "refused"]
-        self.assertTrue(why, msg=str(rows))
-        if drop == "at_the_drop":
-            # The change is there when the trace compares what it read: the
-            # comparison says so itself.
-            self.assertFalse([r for r in why if MODES_FOREIGN in r], msg=str(rows))
+        # The traced call is an ordinary run: the finalizer's frame ends the
+        # trace where it runs, before anything the call read is compared.
+        held = drop != "at_the_drop"
+        moment = MODES_FOREIGN_LET_GO if held else MODES_FOREIGN_AT_THE_DROP
+        self.assertEqual(why, [modes_foreign_dropped(moment)], msg=str(rows))
 
     def log_again(self, device, what, fn):
         global MODES_STALE_READ
         step, dropped = [0.0], [0]
-        MODES_STALE_READ, change = MODES_STALE_AGAIN[what][0](step)
+        MODES_STALE_READ, change = MODES_STALE_AGAIN[what](step)
 
         def toggle():
             dropped[0] += 1
@@ -8092,8 +8251,10 @@ class TestVmStaleReads(TestCase):
         name = modes_stale_reading_again.__name__
         rows = [r for r in vm.regions(compiled) if r["function"] == name]
         why = [str(r.get("why") or "") for r in rows if r["state"] == "refused"]
-        said = MODES_STALE_AGAIN[what][1]
-        self.assertTrue([r for r in why if said in r], msg=str(rows))
+        # The first finalizer's frame ends the trace in front of the second
+        # read.
+        said = modes_foreign_dropped(MODES_FOREIGN_AT_THE_DROP)
+        self.assertEqual(why, [said], msg=str(rows))
 
     @parametrize("what", list(MODES_VIEWS))
     @isolated
@@ -8393,9 +8554,11 @@ MODES_OWN_STALE = "no write the run recorded explains it"
 
 
 def modes_own_refused(passes, read, order, write, changed):
-    """Whether the trace of a program is refused for a read that is no longer
-    as it was read: True, False, "either" (the rule does not say), or None for
-    a program the rule does not speak about."""
+    """Whether a comparison of what a traced call read refuses a program
+    for a read that is no longer as it was read: True, False, "either" (the
+    rule does not say), or None for a program the rule does not speak about.
+    (The tests run the programs it speaks about. No trace of one comes to
+    that comparison: the finalizer's frame ends it first.)"""
     if not changed:
         return False
     if passes == "default":
@@ -8425,7 +8588,9 @@ def modes_own_refused(passes, read, order, write, changed):
 # state is set between calls), the lines of the body (they bind `k`), whether
 # the trace is refused for a stale read under the Effects pass (None: it is
 # refused, for that or for something else; "frame": it is refused for the
-# frame a death ran when the trace let go of what it held), and `late`:
+# frame a death ran when the trace let go of what it held; "drop": for the
+# frame of a finalizer that the body's own drop ran between two of its
+# instructions, before anything it read is compared), and `late`:
 # the call's own store drops an object the program put into state and reads
 # behind it what the finalizer changes.
 MODES_SETTLE_DROPPED = """
@@ -8556,20 +8721,25 @@ def modes_settle_programs():
         left = MODES_SETTLE_KEYS.format(change="pass")
         changed = MODES_SETTLE_KEYS.format(change="S[1] = 5.0 - S[1]")
         out[f"key_{name}_for_1"] = (left, body, refused, False)
-        out[f"key_{name}_for_1_changed"] = (changed, [*body, "Dropped()"], True, False)
+        out[f"key_{name}_for_1_changed"] = (
+            changed,
+            [*body, "Dropped()"],
+            "drop",
+            False,
+        )
     # Something that is no write of the call changes the item between two
     # reads of it, and the call's own store then puts back what it read.
     for name, (holder, item) in MODES_SETTLE_ITEMS.items():
         setup = MODES_SETTLE_AGAIN.format(holder=holder, item=item)
         first = [f"k = {item}", "Dropped()", f"j = {item}", f"{item} = k", "k = k + j"]
-        out[f"{name}_read_change_read_write"] = (setup, first, True, False)
+        out[f"{name}_read_change_read_write"] = (setup, first, "drop", False)
         second = [f"k = {item}", f"{item} = 7.0", "Dropped()", f"j = {item}"]
         # (A second store by index into a list is refused for the length
         # it reads behind the first.)
         out[f"{name}_write_change_read_write"] = (
             setup,
             [*second, f"{item} = k", "k = k + j"],
-            None if name == "list" else True,
+            None if name == "list" else "drop",
             False,
         )
     # An object the call makes and stores into a cell dies where the
@@ -8709,9 +8879,16 @@ class TestVmOwnWrites(TestCase):
                     third=third,
                     state=read["state"],
                 )
+                # The finalizer's frame ends a trace that holds the drop
+                # before anything the call read is compared: no trace says
+                # a read is stale, and with the Effects pass, where the body
+                # is one block, its trace says the frame.
                 stale = any(MODES_OWN_STALE in r for r in reasons)
-                if refused != "either":
-                    self.assertEqual(stale, refused, msg=f"{name}: {reasons}")
+                self.assertFalse(stale, msg=f"{name}: {reasons}")
+                if passes == "effects":
+                    foreign = [r for r in reasons if r.startswith(MODES_FOREIGN)]
+                    self.assertEqual(len(foreign), 1, msg=f"{name}: {reasons}")
+                    self.assertIn(MODES_FOREIGN_AT_THE_DROP, foreign[0])
                 # The calls compared were not all the interpreter's.
                 self.assertGreater(region_runs(compiled), 0, msg=name)
 
@@ -8777,10 +8954,12 @@ class TestVmOwnWrites(TestCase):
         )
         if passes == "effects" and refused is not None:
             stale = any(MODES_OWN_STALE in r for r in reasons)
-            if refused == "frame":
+            if refused in ("frame", "drop"):
+                held = refused == "frame"
+                moment = MODES_FOREIGN_LET_GO if held else MODES_FOREIGN_AT_THE_DROP
                 foreign = [r for r in reasons if MODES_FOREIGN in r]
                 self.assertEqual(len(foreign), 1, msg=f"{reasons}\n{source}")
-                self.assertIn("when the trace let go", foreign[0])
+                self.assertIn(moment, foreign[0])
                 self.assertFalse(stale, msg=f"{reasons}\n{source}")
             else:
                 self.assertEqual(stale, refused, msg=f"{reasons}\n{source}")
@@ -9568,6 +9747,52 @@ class TestVmUnframedDeaths(TestCase):
 
 
 instantiate_device_type_tests(TestVmUnframedDeaths, globals())
+
+
+class TestVmCaptureGivenUp(TestCase):
+    """CAPTURE_GIVEN_UP is of this file's tests: every entry names a test
+    that is there, and where it says so a member of it, the test asserts the
+    loss with capture_given_up, and the reason of a place that is no region
+    has its sentence."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_every_entry_names_a_test_that_asserts_the_loss(self):
+        with open(__file__) as f:
+            tree = ast.parse(f.read())
+        bodies = {
+            f"{c.name}.{m.name}": m
+            for c in tree.body
+            if isinstance(c, ast.ClassDef)
+            for m in c.body
+            if isinstance(m, ast.FunctionDef)
+        }
+        for key, reason in CAPTURE_GIVEN_UP.items():
+            name, _, member = key.partition("/")
+            with self.subTest(key=key):
+                self.assertTrue(name in bodies, msg="no such test")
+                asks = [
+                    n
+                    for n in ast.walk(bodies[name])
+                    if isinstance(n, ast.Call)
+                    and getattr(n.func, "id", None) == "capture_given_up"
+                ]
+                self.assertTrue(asks, msg="the test does not ask for its entry")
+                if any(n.args[1:] for n in asks):
+                    self.assertIn(reason, CAPTURE_GIVEN_UP_SAYS)
+                if not member:
+                    continue
+                # The test hands the helper its member, and has that member.
+                self.assertEqual({len(n.args) for n in asks}, {3})
+                kind, test = name.split(".")
+                names = [
+                    t[len(test) :]
+                    for k, v in globals().items()
+                    if k == kind or (k.startswith(kind) and k[len(kind) :].isupper())
+                    for t in dir(v)
+                    if getattr(getattr(v, t), "__name__", None) == test
+                ]
+                self.assertTrue([t for t in names if f"_{member}_" in f"{t}_"])
 
 
 if __name__ == "__main__":

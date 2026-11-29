@@ -1,12 +1,12 @@
 // TORCH_RUST_TRACE: how a region's graph is made. Read once per process.
-//   fx    (the default; also for a value that is none of these) today's
-//         trace: the block runs under make_fx.
-//   both  today's trace, and beside it a window of the operator log
+//   fx    the trace that runs the block under make_fx.
+//   both  the trace of `fx`, and beside it a window of the operator log
 //         (oplog.rs) over the body's run: the tracer then builds a second
 //         graph from the log and reports how it compares
 //         (torch/_rust_inductor/shadow.py). A measurement: no region is
 //         made of the second graph.
-//   log   the traced call is an ordinary run of the executor under a
+//   log   (the default: the variable unset, or a value that is none of
+//         these) the traced call is an ordinary run of the executor under a
 //         window, and the graph is built afterwards from the window's log
 //         (region.rs `trace_log`, torch/_rust_inductor/logtrace.py). A
 //         trace that cannot go on is ABANDONED (`abandon`): its log is
@@ -43,8 +43,8 @@ static MODE: Once<Mode> = Once::plain();
 pub fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("TORCH_RUST_TRACE").as_deref() {
         Ok("both") => Mode::Both,
-        Ok("log") => Mode::Log,
-        _ => Mode::Fx,
+        Ok("fx") => Mode::Fx,
+        _ => Mode::Log,
     })
 }
 
