@@ -978,8 +978,9 @@ class TestLibtorchAgnostic(TestCase):
         self.assertIsNone(roundtrip(None))
         x = torch.randn(2, device=device)
         out = roundtrip([x, None])
+        self.assertIs(type(out), list)
         self.assertEqual(len(out), 2)
-        self.assertEqual(out[0].data_ptr(), x.data_ptr())
+        self.assertIs(out[0], x)
         self.assertIsNone(out[1])
 
     @onlyCPU
