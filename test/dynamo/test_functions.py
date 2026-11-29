@@ -39,7 +39,7 @@ import torch._dynamo.testing
 from torch import sub
 from torch._dynamo import config, decorators, precompile_package, trace_rules, utils
 from torch._dynamo.comptime import comptime
-from torch._dynamo.exc import PackageError, Unsupported
+from torch._dynamo.exc import InternalTorchDynamoError, PackageError, Unsupported
 from torch._dynamo.source import GetItemSource, SkipGuardSource, TypeMROSource
 from torch._dynamo.testing import (
     CompileCounterWithBackend,
@@ -52,6 +52,7 @@ from torch._dynamo.variables import builder, ConstantVariable, SkipFunctionVaria
 from torch._dynamo.variables.functions import WrappedMethodDescriptorVariable
 from torch._dynamo.variables.lists import RangeVariable
 from torch._dynamo.variables.object_protocol import mro_attr_source
+from torch.fx.experimental.dynamic_spec import ObjectSpec, SeqSpec
 from torch.nn import functional as F
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -271,7 +272,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
 
     def _check_reuse(self, fn, inputs, *args, frames=2, **options):
         counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True, **options)
+        options.setdefault("fullgraph", True)
+        compiled = torch.compile(fn, backend=counter, **options)
         x = torch.ones(1)
         for value in inputs:
             self.assertEqual(compiled(x, value, *args), fn(x, value, *args))
@@ -308,8 +310,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     )
     def test_prebound_dict_write_ordered_fallback(self, write):
         def fn(x, mapping, setter):
-            write(mapping, setter)
-            return x + 1, list(dict.items(mapping)), list(mapping) if mapping else []
+            same = write(mapping, setter) is mapping
+            return x + same, list(dict.items(mapping)), list(mapping) if mapping else []
 
         def run(run_fn, cls):
             d = cls(a=1)
@@ -7557,8 +7559,8 @@ class GraphModule(torch.nn.Module):
             left, right = pair
             if skip:
                 comptime(skip_source)
-            descriptor = receiver_type.__dict__["count"]
-            first, second = descriptor.__get__(left), descriptor.__get__(right)
+            bind = receiver_type.count.__get__
+            first, second = bind(left), bind(right)
             return x + (len({first: 1, second: 2}) if mapping else first == second)
 
         value = 2 if receiver_type is range else [1, 2]
@@ -7672,6 +7674,9 @@ class GraphModule(torch.nn.Module):
             return x + 1, hash(method) == hash(method)
 
         self._check_fallback(fresh, (None,), "unstable receiver")
+        get_hash = lambda: hash((1, 2).count)
+        fn = lambda x, active: (x + 1, get_hash() if active else None)
+        self._check_reuse(fn, (True, False, False), frames=1, fullgraph=False)
 
     @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
     def test_bound_method_constant_receiver_hash(self, bind):
@@ -7718,13 +7723,12 @@ class GraphModule(torch.nn.Module):
         receiver = {"payload": MyCls()}
         refs = [weakref.ref(receiver["payload"])]
 
-        def inputs():
-            for key in range(3):
-                receiver[key] = key
-                refs.append(weakref.ref(method := receiver.get))
-                yield method
+        def bind(key):
+            receiver[key] = key
+            refs.append(weakref.ref(method := receiver.get))
+            return method
 
-        self._check_reuse(fn, inputs(), frames=1)
+        self._check_reuse(fn, map(bind, range(3)), frames=1)
         receiver = None
         gc.collect()
         self.assertTrue(all(ref() is None for ref in refs))
@@ -7745,17 +7749,16 @@ class GraphModule(torch.nn.Module):
         self._check_reuse(fn, (keys,), frames=1)
 
     def test_builtin_method_subtype(self):
-        method = re.compile("a").match
-        self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(method))))
-        tracked = builder.SourcelessBuilder.create(None, method)
+        real = re.compile("a").match
+        self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
+        tracked = builder.SourcelessBuilder.create(None, real)
         self.assertIsInstance(tracked, SkipFunctionVariable)
-        self.assertIs(builder.bound_builtin_method_descriptor(method), re.Pattern.match)
+        self.assertIs(builder.bound_builtin_method_descriptor(real), re.Pattern.match)
 
-        def fn(x, bound):
-            same = bound.__self__ is method.__self__
-            return x + isinstance(bound, type(method)), same, type(bound)
+        def fn(x, m):
+            return x + isinstance(m, type(real)), m.__self__ is real.__self__, type(m)
 
-        self._check_reuse(fn, (method,), frames=1)
+        self._check_reuse(fn, (real,), frames=1)
 
     @parametrize("participating", [False, True])
     def test_saved_method_key_custom_collision(self, participating):
@@ -8772,35 +8775,52 @@ class GraphModule(torch.nn.Module):
             native = spec.format(number, x, day, amount, [{0: obj}, (obj,), field])
             errors = []
             templates = ("{1!r}", "{0!é}", "{} {0.real}", "{0:{0:{}}}", "{obj:bad}")
-            for template in templates:
+            for case in (*templates, "{day.year}", obj, amount):
                 try:
-                    errors.append(template.format(key, obj=field))
+                    if isinstance(case, str):
+                        errors.append(case.format(key, obj=field, day=day))
+                    else:
+                        format(case, "Q")
+                        x.add_(7)
                 except (ValueError, IndexError, TypeError) as exc:
                     errors.append((type(exc), exc.args))
             clocks = str.format("{0} {1:%H:%M} {2:%H:%M %Z} {2}", key, stamp, clock)
             output = (format(torch._C.DispatchKey.CPU), text, mixed, native, errors)
             return x + offset, output, rendered, tuple(calls), clocks, format(day, "%Y")
 
-        class OpaqueRepr:
+        class Callback:
             __repr__ = torch.compiler.disable(Field.__repr__)
+
+            def __format__(self, spec):
+                x.add_(1)
+                return "after"
 
         day, stamp = Day(2020, 1, 1), datetime.datetime.min
         clock = datetime.time(13, 45, tzinfo=datetime.UTC)
         amount = decimal.Decimal("1.25")
         inputs = [(torch.arange(n), MyCls(), day, amount) for n in (2, 4)]
         run, _ = self._check_reuse(fn, inputs, frames=1, dynamic=True)
+        shapes = {"pair": SeqSpec([None, None, ObjectSpec({"year": 3})])}
+        with self.assertRaisesRegex(InternalTorchDynamoError, "as static with value 3"):
+            self._check_reuse(fn, inputs, dynamic_shapes=shapes)
 
         class Name(str):
             __slots__ = ()
             replace = unittest.mock.Mock(side_effect=AssertionError)
 
         clock = clock.replace(tzinfo=datetime.timezone(clock.utcoffset(), Name("Z")))
-        with self.assertRaisesRegex(Unsupported, "tzinfo callback"):
-            run(torch.ones(1), inputs[-1])
+        args = torch.ones(1), inputs[-1]
+        self.assertRaisesRegex(Unsupported, "tzinfo callback", run, *args)
         clock = clock.replace(tzinfo=None)
         day.strftime = lambda spec: "custom"
-        with self.assertRaisesRegex(Unsupported, "instance overrides strftime"):
-            run(torch.ones(1), inputs[-1])
+        self.assertRaisesRegex(Unsupported, "instance overrides strftime", run, *args)
+
+        def pending_clock(x, obj):
+            time.strftime = lambda *args: "custom"
+            return x + 1, format(obj, "%Y")
+
+        with patch.object(time, "strftime", time.strftime):
+            self._check_fallback(pending_clock, (stamp,), "custom time.strftime")
 
         def ordered(x, first, second):
             y = x + 1
@@ -8808,9 +8828,8 @@ class GraphModule(torch.nn.Module):
             return y, text, str.format("{} {} {}", re.IGNORECASE, y.sin, y.split)
 
         field, x = Field(), torch.ones(1)
-        for item in (Field(), OpaqueRepr()):
-            fullgraph = isinstance(item, Field)
-            run = torch.compile(ordered, backend="eager", fullgraph=fullgraph)
+        for item, trace in ((Field(), True), (Callback(), False)):
+            run = torch.compile(ordered, backend="eager", fullgraph=trace)
             for pair in (([item], field), (field, [item])):
                 field.calls = item.calls = []
                 expected = ordered(x, *pair)[1]
@@ -8821,13 +8840,8 @@ class GraphModule(torch.nn.Module):
                 calls = ["width", "repr"] if pair[0] is field else ["repr", "width"]
                 self.assertEqual(field.calls, calls)
 
-        class Write:
-            def __format__(self, spec):
-                x.add_(1)
-                return "after"
-
         x = torch.zeros(1)
-        text = torch.compile(ordered, backend="eager")(x, [x], Write())[1]
+        text = torch.compile(ordered, backend="eager")(x, [x], Callback())[1]
         self.assertIn("[tensor([0.])] after", text)
         self.assertEqual(x, torch.ones(1))
 
@@ -8851,14 +8865,12 @@ class GraphModule(torch.nn.Module):
             Label.__float__ = lambda self: 42.0
             return x + 1, render(member)
 
-        slot = "__format__" if render is str.format else "__repr__"
+        observe = format if render is str.format else repr
         error = r"pending class mutation: __(str|repr|format)__"
         self._check_fallback(fn, (Label(),), error)
-        delattr(Label, slot)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        delattr(Label, f"__{observe.__name__}__")
         x = torch.ones(1)
-        result = compiled(x, Stable())
-        observe = repr if slot == "__repr__" else format
+        result = torch.compile(fn, backend="eager", fullgraph=True)(x, Stable())
         self.assertEqual(observe(Label()), "changed")
         self.assertEqual(result, fn(x, Stable()))
         self._check_reuse(fn, (re.IGNORECASE,), frames=1)
