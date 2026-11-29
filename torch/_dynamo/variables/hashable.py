@@ -560,7 +560,7 @@ class HashableTracker:
                 vt.value is not None and not self._hash_is_identity
             )
             self.method_receivers = (vt.obj.source,)
-            if vt.obj.source is None and not vt.has_fresh_container_receiver():
+            if vt.obj.source is None and not vt._has_fresh_receiver():
                 self.method_receivers = ()
                 self.fixed_receiver_types = (vt.obj.python_type(),)
             self.vt = vt
