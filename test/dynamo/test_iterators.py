@@ -291,11 +291,8 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         previous = vars(obj)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         if kind == "input":
-            for target in (
-                NamespaceOwner(),
-                types.SimpleNamespace(),
-                type("Target", (), {}),
-            ):
+            target_cls = type("Target", (), {})
+            for target in (NamespaceOwner(), types.SimpleNamespace(), target_cls):
                 result, keys = compiled(x, obj, target)
                 self.assertEqual((result, vars(obj), target.b), (x + 1, {"a": 1}, 2))
                 obj.c = 3
@@ -309,11 +306,11 @@ class TestIterators(torch._dynamo.test_case.TestCase):
             torch._dynamo.reset()
             with torch._dynamo.config.patch(caching_precompile=True):
                 self._assert_iterator_fallback(
-                    fn, x, obj, target, reason="cannot guard against an alias"
+                    fn, x, obj, target_cls, reason="cannot guard against an alias"
                 )
             with self.assertRaisesRegex(Unsupported, "cannot guard against an alias"):
                 torch.compile(fn, backend="aot_eager", fullgraph=True).aot_compile(
-                    ((x, obj, target), {})
+                    ((x, obj, target_cls), {})
                 )
         target = NamespaceOwner() if kind == "chained" else obj
         reason = "'__dict__'" if kind == "chained" else "rebound instance namespace"
