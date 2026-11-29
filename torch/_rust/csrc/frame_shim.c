@@ -269,6 +269,12 @@ static PyGenObject* frame_gen(_PyInterpreterFrame* f) {
   return _PyFrame_GetGenerator(f);
 }
 
+// The generator (or coroutine) whose frame `f` is; `f` is owned by one.
+// Borrowed.
+PyObject* tr_frame_generator(_PyInterpreterFrame* f) {
+  return (PyObject*)frame_gen(f);
+}
+
 // Pushes `obj` (stolen) onto the frame's value stack.
 void tr_frame_push(_PyInterpreterFrame* f, PyObject* obj) {
   f->localsplus[f->stacktop++] = obj;

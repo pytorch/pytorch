@@ -843,6 +843,9 @@ pub unsafe fn trace(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> PyResult<Option<Traced>> {
+    if super::trace_switch::log() {
+        return trace_log(name, args, types, unread, span, asked, f, body);
+    }
     let py = Python::assume_attached();
     let null = null_sentinel(py)?;
     // The word the region is for: read here, before anything of the trace
@@ -931,6 +934,136 @@ unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unrea
         },
         None => Ok(None),
     }
+}
+
+// TORCH_RUST_TRACE=log. The trace of a place as an ORDINARY RUN of its body:
+//   1. the tracer's `begin` (torch/_rust_inductor/logtrace.py), outside the
+//      executor and before anything of the body runs: what the place's
+//      region will check of a call's args, read off the args as the call
+//      hands them over. None: the place is not traced, and `body` is not
+//      called (the caller runs its code as usual);
+//   2. `body`, called here, on the executor, on the args themselves, under
+//      a window of the operator log (oplog.rs) and with the reads and
+//      writes recorded as under any trace. No mode is on, nothing of the
+//      program is patched or stood in for, no frame of the tracer is on the
+//      stack. What it returns is the run's outcome and the caller's to
+//      act on: Ok, or Err with the program's own exception set (or none:
+//      a span left by another way). Nothing is run again and nothing is
+//      taken back, whatever becomes of the trace;
+//   3. the window is closed, and the tracer's `end` makes the region from
+//      the log and the body's outputs, or says why there is none: the body
+//      was left by an exception, the trace was abandoned on the way
+//      (trace_switch::abandon), the log is no graph (build.py), or any
+//      reason today's trace has behind its body.
+// Then the gate, as for any trace. An exception of the program's is put
+// aside while the tracer's code and the gate run and is set again as the
+// last thing: the caller finds it as the body left it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> PyResult<Option<Traced>> {
+    let py = Python::assume_attached();
+    let null = null_sentinel(py)?;
+    let word = super::ambient::word();
+    let objs: Vec<*mut PyObject> = args.to_vec();
+    let items: Vec<Bound<'_, PyAny>> = args.iter().map(|a| Bound::from_borrowed_ptr_or_opt(py, *a).unwrap_or_else(|| null.clone())).collect();
+    let n_args = args.len();
+    let args = PyTuple::new(py, items)?;
+    let types = (0..args.len())
+        .map(|i| match types.get(i).and_then(|s| s.ty.as_ref()) {
+            Some(t) => t.to_py(py),
+            None => Ok(py.None().into_bound(py)),
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let tracer = super::interp::module(py, "torch._rust_inductor.logtrace")?;
+    TRACING.set(true);
+    STOOD.set(false);
+    REFUSAL.set(None);
+    super::trace_switch::begin();
+    super::reads::begin();
+    super::backward::init();
+    super::writes::begin();
+    super::hist::begin();
+    let open = tracer.call_method1("begin", (name, &args, unread.to_vec(), span, types, asked));
+    // The program's exception, if the body was left by one (owned).
+    let mut raised: *mut PyObject = std::ptr::null_mut();
+    let r = open.and_then(|open| {
+        if open.is_none() {
+            return Ok(open);
+        }
+        let (outs, log) = {
+            let _exec = super::ExecGuard::new();
+            let _recording = super::reads::Recording::start();
+            let window = super::oplog::open();
+            if let Err(why) = &window {
+                super::trace_switch::abandon(why, false);
+            }
+            let outs = (*body)(&objs);
+            (outs, window.ok().map(super::oplog::Window::close))
+        };
+        STOOD.set(outs.is_ok());
+        let gone = super::trace_switch::why();
+        let (why, later) = gone.map_or((None, false), |(why, later)| (Some(why), later));
+        let (handed, left) = match outs {
+            Ok(outs) => {
+                // (Counted until the trace's gate, like everything the
+                // tracer's Python code is handed: foreign.rs.)
+                outs.iter().for_each(|o| super::foreign::keep(*o));
+                let items: Vec<Bound<'_, PyAny>> = outs.into_iter().map(|o| Bound::from_owned_ptr_or_opt(py, o).unwrap_or_else(|| null.clone())).collect();
+                (Some(PyTuple::new(py, items)?), None)
+            }
+            Err(()) => {
+                raised = ffi::PyErr_GetRaisedException();
+                // Its class's name as C has it: nothing of the program's is
+                // asked.
+                let left = if raised.is_null() {
+                    "its run left the span by another way than its trace is for".to_string()
+                } else {
+                    format!("its run raised a {}", std::ffi::CStr::from_ptr((*ffi::Py_TYPE(raised)).tp_name).to_string_lossy())
+                };
+                (None, Some(left))
+            }
+        };
+        // The log as plain data only where a graph may come of it.
+        let plain = match &log {
+            Some(log) if handed.is_some() && why.is_none() && log.abandoned.is_none() => Some(super::oplog_door::plain(py, log)?),
+            _ => None,
+        };
+        let why = why.or_else(|| log.as_ref().and_then(|log| log.abandoned.clone()));
+        tracer.call_method1("end", (open, handed, plain, why, later, left, super::trace_switch::has_written()))
+    });
+    let made = {
+        let _releasing = super::foreign::Releasing::start();
+        super::reads::end();
+        TRACING.set(false);
+        let made = r.and_then(|r| traced(name, r, n_args, span, f, word));
+        drop(args);
+        made
+    };
+    // THE GATE (see trace_closed).
+    let why = super::foreign::gate();
+    let made = match made {
+        Ok(Some(made)) => match why.or_else(|| made.variant.parted()) {
+            Some(why) => super::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_unmade", (made.variant.spec.func.clone_ref(py), why))).map(|_| None),
+            None => Ok(Some(made)),
+        },
+        other => other,
+    };
+    // An exception that is no Exception, out of the tracer's own code: the
+    // program's (its handler raised it there), and the program gets it,
+    // behind the body, unless the body was left by an exception of its own.
+    let made = match made {
+        Err(e) if !e.is_instance_of::<pyo3::exceptions::PyException>(py) => {
+            if raised.is_null() {
+                raised = e.into_value(py).into_ptr();
+                super::trace_switch::interrupt();
+            }
+            Ok(None)
+        }
+        other => other,
+    };
+    if !raised.is_null() {
+        ffi::PyErr_SetRaisedException(raised);
+    }
+    made
 }
 
 // The region the tracer's result `r` is (None: no region). `word`: the

@@ -120,6 +120,12 @@ pub fn is_breaker(func: *mut pyo3::ffi::PyObject) -> bool {
     TRAMPOLINES.made().is_some_and(|t| t.breaker.as_ptr() == func)
 }
 
+// Whether `func` (borrowed) is one of the executor's own functions: the
+// empty one, or one that runs an intrinsic.
+pub fn is_own(func: *mut pyo3::ffi::PyObject) -> bool {
+    TRAMPOLINES.made().is_some_and(|t| t.breaker.as_ptr() == func || t.intrinsics.values().any(|f| f.as_ptr() == func))
+}
+
 // Runs the intrinsic on `args`; NULL with an exception set on failure.
 pub unsafe fn call(opcode: u8, arg: u32, args: &[*mut pyo3::ffi::PyObject]) -> *mut pyo3::ffi::PyObject {
     Python::attach(|py| {

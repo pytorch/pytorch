@@ -42,6 +42,12 @@
 //   - `abandon(why)` from anywhere on the thread: the records go at once,
 //     nothing more is logged, and the `Window` then closes to a log that
 //     says why. The program's run is not touched by any of this.
+//   - A CALL THAT IS NO OPERATOR is one record where its caller says so
+//     (`call`: a callable that a pass merged into a region to be run as it
+//     is). Its caller pauses the window around the call (`pause`): nothing
+//     the call runs is logged and no Python frame it enters is looked at.
+//     The record holds the tensors the call was handed and returned as an
+//     operator's record holds its own, and LogFlag::Call.
 // What it cannot see, so a consumer must not take the log for the whole run
 //   - what is no operator: a tensor filled through `numpy()` or a buffer,
 //     `requires_grad_`, `.grad` set, `.data` assigned, a tensor made by
@@ -64,7 +70,7 @@ use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::ops::Range;
 
-use crate::bindings::ffi::oplog::{op_hook_log, op_hook_log_pause, oplog_let_go, oplog_word, LogBit, LogFlag, LogHead, LogTensor, LogValue};
+use crate::bindings::ffi::oplog::{op_hook_log, op_hook_log_pause, oplog_call, oplog_let_go, oplog_word, LogBit, LogFlag, LogHead, LogTensor, LogValue};
 use crate::bindings::ffi::op_hook::{op_hook_depth, op_hook_seeing};
 use crate::bindings::ffi::Word;
 
@@ -249,7 +255,10 @@ pub fn abandon(why: &str) {
 }
 
 // While it lives, the window of this thread logs nothing: for operators the
-// engine runs itself. A value of the scope that paused, like `Window`.
+// engine runs itself, and for a call that gets one record of its own
+// (`call`). A value of the scope that paused, like `Window`. Where the last
+// one ends, the window looks whether it sees the thread's operators again,
+// as it does at a Python frame.
 pub struct Paused {
     here: PhantomData<*const ()>,
 }
@@ -267,13 +276,30 @@ impl Drop for Paused {
         PAUSES.set(PAUSES.get() - 1);
         if PAUSES.get() == 0 && LIVE.get() {
             op_hook_log_pause(false);
+            let depth = op_hook_depth();
+            let under = OPEN.with_borrow(|o| o.as_ref().is_some_and(|log| depth > log.base));
+            if !under && !op_hook_seeing() {
+                abandon("the thread's operators could not be seen behind a pause");
+            }
         }
+    }
+}
+
+// One record for a call that is no operator (see the head): `index` names
+// it for the consumer, `args` and `outs` are the tensors it was handed and
+// returned (Python objects, borrowed; an object that is no tensor makes the
+// record Unreadable). Needs the GIL. A window that collects and does not
+// take the record is abandoned; with no window nothing is done.
+pub fn call(index: i64, args: &[usize], outs: &[usize]) {
+    if LIVE.get() && !unsafe { oplog_call(index, args.as_ptr(), args.len(), outs.as_ptr(), outs.len()) } {
+        abandon("a call that is no operator could not be put into the log");
     }
 }
 
 // From exec::enter, for every Python frame entered on this thread.
 pub fn frame_entered() {
-    if !LIVE.get() {
+    // (Paused: what runs is not the window's to see; `Paused` looks again.)
+    if !LIVE.get() || PAUSES.get() != 0 {
         return;
     }
     let depth = op_hook_depth();

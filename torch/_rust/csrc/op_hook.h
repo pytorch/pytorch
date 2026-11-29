@@ -68,6 +68,18 @@ std::uintptr_t oplog_object(
     std::uint8_t kind,
     std::uint32_t n,
     std::int64_t value) noexcept;
+// One record of the thread's open log for a call that is no operator (a
+// callable that a pass merged into a region to be run as it is: what it ran
+// was not logged). `index` names the call for the log's consumer; `args` and
+// `outs` are `n_args` and `n_outs` tensors as Python holds them (borrowed):
+// what the call was handed and what it returned, each held as an operator's
+// tensors are. Needs the GIL. False: no window took the record.
+bool oplog_call(
+    std::int64_t index,
+    const std::uintptr_t* args,
+    std::size_t n_args,
+    const std::uintptr_t* outs,
+    std::size_t n_outs) noexcept;
 // The identity of the tensor behind a Python object while that object lives:
 // its TensorImpl and its storage (0: none). Zeros for what is no tensor, told
 // by the object's type alone (never runs Python code).

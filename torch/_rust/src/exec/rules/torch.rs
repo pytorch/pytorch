@@ -230,7 +230,7 @@ static MEMBERS: Table<Members> = Table::new(make_members);
 
 // What identifies the C function behind a callable: for a builtin and a
 // method descriptor the definition both are made from, else the object.
-unsafe fn key(f: *mut PyObject) -> usize {
+pub(crate) unsafe fn key(f: *mut PyObject) -> usize {
     let tp = ffi::Py_TYPE(f);
     if tp == &raw mut ffi::PyCFunction_Type {
         (*(f as *mut ffi::PyCFunctionObject)).m_ml as usize

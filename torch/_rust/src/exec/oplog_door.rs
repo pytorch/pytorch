@@ -6,8 +6,10 @@
 // (int, int) | None, "frames": int, "abandoned": str | None}; an operator is
 // {"name": "aten::add", "overload": "Tensor", "serial": int, "word": int,
 // "flags": (str, ...), "below": int, "writes": (argument position, ...),
-// "args": [value, ...], "outs": [value, ...]}; a value is a tuple whose first
-// member is its kind:
+// "args": [value, ...], "outs": [value, ...]}; a call that is no operator
+// (oplog.rs `call`) is {"name": "vm::call", "flags": ("call", ...), "args":
+// [("int", its index), the tensors it was handed], "outs": [the tensors it
+// returned]}; a value is a tuple whose first member is its kind:
 //   ("none",)  ("undefined",)  ("int", 3)  ("float", 2.0)  ("bool", True)
 //   ("complex", 1j)  ("str", "mean")  ("generator", address)
 //   ("number", 2.0)       a Python number the argument parser wrapped
@@ -32,7 +34,7 @@ use super::oplog::{self, Log, Op};
 use crate::bindings::ffi::op_hook::{tensor_ident, TensorIdent};
 use crate::bindings::ffi::oplog::{oplog_alive, oplog_object, LogBit, LogFlag, LogKind, LogTensor, LogValue};
 
-const FLAGS: [(LogFlag, &str); 8] = [
+const FLAGS: [(LogFlag, &str); 9] = [
     (LogFlag::Unreadable, "unreadable"),
     (LogFlag::Draws, "draws"),
     (LogFlag::ReadsValue, "reads_value"),
@@ -41,6 +43,7 @@ const FLAGS: [(LogFlag, &str); 8] = [
     (LogFlag::Raised, "raised"),
     (LogFlag::Backward, "backward"),
     (LogFlag::Python, "python"),
+    (LogFlag::Call, "call"),
 ];
 
 const BITS: [(LogBit, &str); 6] = [
@@ -187,7 +190,16 @@ pub fn _oplog_paused<'py>(func: &Bound<'py, PyAny>, args: &Bound<'py, PyTuple>, 
     func.call(args, kwargs)
 }
 
-/// For tests: `oplog::abandon(why)` from a function that runs under `_oplog`.
+/// One record of the thread's open window for a call that is no operator
+/// (oplog.rs `call`): `args` and `outs` are lists of the tensors it was
+/// handed and returned.
+#[pyfunction]
+pub fn _oplog_call(index: i64, args: &Bound<'_, PyList>, outs: &Bound<'_, PyList>) {
+    let of = |xs: &Bound<'_, PyList>| xs.iter().map(|x| x.as_ptr() as usize).collect::<Vec<_>>();
+    oplog::call(index, &of(args), &of(outs));
+}
+
+/// The window of this thread is given up for `why` (`oplog::abandon`).
 #[pyfunction]
 pub fn _oplog_abandon(why: &str) {
     oplog::abandon(why);

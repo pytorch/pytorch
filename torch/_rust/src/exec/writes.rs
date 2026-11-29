@@ -437,6 +437,12 @@ fn recording() -> bool {
 // The trace cannot make this write again: it is not made, and the trace is
 // refused (the executor raises the refusal in the write's place).
 fn refused(why: String) -> Token {
+    // TORCH_RUST_TRACE=log: the trace is abandoned, and the write is made
+    // as the program makes it, with no record.
+    if super::trace_switch::log() {
+        super::trace_switch::abandon(&format!("it {why}"), false);
+        return 0;
+    }
     let py = unsafe { Python::assume_attached() };
     if let Err(e) = crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (format!("it {why}"),))) {
         super::region::_region_refuse(e.into_value(py).into_any());

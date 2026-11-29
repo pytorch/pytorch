@@ -44,11 +44,62 @@
 // What it may not assume, and does not see
 //   - C code run by a death (a C callable as the callback of a weak
 //     reference, a C type's deallocator): no frame is entered;
-//   - a frame run by a death inside an instruction in flight (it is recorded
-//     as that instruction's, like a frame the instruction calls), or inside
-//     the tracer's own Python code (handlers under an instruction, the code
+//   - under today's trace (TORCH_RUST_TRACE=fx), a frame run by a death
+//     inside an instruction in flight (it is recorded as that
+//     instruction's, like a frame the instruction calls), or inside the
+//     tracer's own Python code (handlers under an instruction, the code
 //     after the body) for an object that was not kept;
 //   - an object the region itself keeps alive: its finalizer never runs.
+
+//
+// INSIDE AN INSTRUCTION IN FLIGHT (TORCH_RUST_TRACE=log). C code under an
+// instruction runs a __del__, a weak reference's callback or a signal's
+// handler like a function the instruction calls: both are frames entered
+// under a C call. What tells them apart is what the instruction NAMES.
+// What this module is given
+//   - by run.rs, where an instruction of the traced body or of a frame
+//     under it begins and ends: its operands, the callable of a call among
+//     them (`InFlight::begin`);
+//   - by the eval-frame hook: every frame entered while such an instruction
+//     is in flight and the window is open (`in_flight`, `called`), and
+//     where a frame runs on CPython with the frames it enters being the
+//     executor's again (`InFlight::unjudged`).
+// What it guarantees
+//   - a frame is the instruction's only POSITIVELY: its function is, by
+//     identity, an operand; the function of a method that is one; what the
+//     class of an operand (or an operand that is a class) has under a name,
+//     as a value, in a property, a classmethod or a staticmethod, or under
+//     __get__ / __set__ of the class of such a value; or one of these of
+//     an item of an exact list or tuple among the operands (its first 256),
+//     of what a bound callable among them is bound to, or of what a
+//     functools.partial among them calls. A generator's frame: the
+//     generator is an operand, an item of such a list or tuple, or what a
+//     bound callable among the operands is bound to. NEVER what the class
+//     has under __del__ (csrc/exec_ops.c tr_instr_names);
+//   - every other frame abandons the window before it runs (`uncalled`):
+//     the finalizer of an object that died under the instruction, the
+//     callback of a weak reference, a signal's handler that C code ran, a
+//     function that C code holds and the instruction does not show (the
+//     function inside a map object or an lru_cache wrapper, the generator
+//     inside a zip). An instruction without operands names nothing;
+//   - nothing of the program runs for the answer.
+//   - the executor's own functions (trampoline.rs) and the code CPython
+//     runs for a trace (mod.rs tracer_code: importlib, contextlib, torch's
+//     operator objects) are asked of nothing: they are no code of the
+//     program's;
+//   - a hook the interpreter calls for the events it reports (one installed
+//     with sys.addaudithook: reading a function's __code__ raises such an
+//     event) is asked of nothing either: the interpreter calls it, as it
+//     calls a profiler or a trace function, and no instruction does. It
+//     runs on CPython with the window paused (mod.rs who_runs): what it
+//     runs is in no log, and the trace goes on;
+// What it does not see
+//   - a frame entered under a frame that CPython runs for the executor
+//     (contextlib, torch.overrides, torch.fx: mod.rs tracer_code): it is
+//     taken for one that frame called;
+//   - a function the instruction names that C code ran for a death all the
+//     same (a callback that is also a method of an operand's class);
+//   - C code run by a death: no frame is entered.
 
 use std::cell::{Cell, RefCell};
 
@@ -189,7 +240,79 @@ pub unsafe fn entered(frame: *mut Frame) -> Option<Own> {
             *found = Some(format!("a frame that is not the body's ran under it ({} of {of}, line {line}, {when})", super::reads::text(tr_frame_qualname(frame))));
         }
     });
+    // TORCH_RUST_TRACE=log, while the body runs: the window is abandoned
+    // before the frame runs, so that no operator of code that is not the
+    // body's is in the body's log. (The gate's answer stays what it is.)
+    if super::trace_switch::log() && RELEASING.get() == 0 {
+        let why = FOUND.with_borrow(|found| found.clone());
+        super::trace_switch::abandon(why.as_deref().unwrap_or("a frame that is not the body's ran under it"), false);
+    }
     None
+}
+
+// What the instruction in flight names (see the head).
+#[derive(Clone, Copy)]
+enum Flight {
+    // Its operands, valid while it is in flight (none: it names nothing).
+    Named { operands: *const *mut PyObject, n: usize },
+    // A frame that CPython runs is on the stack under the instruction.
+    Unjudged,
+}
+
+thread_local! {
+    // What the innermost instruction in flight names.
+    static FLIGHT: Cell<Flight> = const { Cell::new(Flight::Named { operands: std::ptr::null(), n: 0 }) };
+}
+
+// Lives while an instruction is in flight, or while CPython runs a frame
+// under one; puts back what was in flight around it.
+pub struct InFlight(Flight);
+
+impl InFlight {
+    // An instruction with these operands begins. They outlive the guard.
+    pub fn begin(operands: &[*mut PyObject]) -> InFlight {
+        InFlight(FLIGHT.replace(Flight::Named { operands: operands.as_ptr(), n: operands.len() }))
+    }
+
+    pub fn unjudged() -> InFlight {
+        InFlight(FLIGHT.replace(Flight::Unjudged))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        FLIGHT.set(self.0);
+    }
+}
+
+// Whether a frame entered now is asked about: an instruction of a body
+// traced under TORCH_RUST_TRACE=log is in flight and its window is open.
+// (Where `judged` says so, `entered` has the frame.)
+#[inline]
+pub fn in_flight(active: bool) -> bool {
+    active && super::reads::in_instr() && super::trace_switch::log() && super::region::tracing() && super::reads::on() && !super::trace_switch::gone() && !OWN.get() && RELEASING.get() == 0
+}
+
+// Whether the instruction in flight names `frame` (`generator`: it is a
+// generator's).
+pub unsafe fn called(frame: *mut Frame, generator: bool) -> bool {
+    match FLIGHT.get() {
+        Flight::Unjudged => true,
+        Flight::Named { operands, n } => {
+            let of = if generator { tr_frame_generator(frame) } else { std::ptr::null_mut() };
+            n > 0 && tr_instr_names(operands, n as isize, tr_frame_func(frame), of) != 0
+        }
+    }
+}
+
+// A frame that the instruction in flight does not name is about to run:
+// the window is abandoned first, so that no operator of code that is not
+// the body's is in the body's log.
+pub unsafe fn uncalled(frame: *mut Frame) {
+    let line = PyCode_Addr2Line(tr_frame_code(frame), 0);
+    let name = super::reads::text(tr_frame_qualname(frame));
+    let why = format!("a frame that the instruction in flight does not name ran under it ({name}, line {line}): code that a death, a callback or a signal runs is none of the body's");
+    super::trace_switch::abandon(&why, false);
 }
 
 // Counts `o` (borrowed) until the gate.

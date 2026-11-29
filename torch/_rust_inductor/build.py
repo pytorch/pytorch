@@ -23,6 +23,12 @@ What a built graph is
     schema has them (keyword-only ones by name); in-place operators and
     ``out=`` forms are calls like any other, so running the graph writes
     what the window wrote;
+  - one ``call_function`` for the record of a call that is no operator (a
+    callable a cfg pass merged into the region to be run as it is; ``calls``
+    has what the record does not hold: its target, and how its arguments
+    and its result were made up, ``shape``): the node makes the call again
+    on every run. Such a graph is not one a place may run again in the
+    region's stead (``Built.calls``);
   - a tensor argument is, in this order: the result of the LAST earlier
     record that returned that tensor, an input, a tensor of ``led``;
   - everything else is a constant of the graph BY VALUE, floats and the
@@ -42,8 +48,14 @@ from typing import Any
 
 import torch
 import torch.fx
+import torch.utils._pytree as pytree
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.proxy_tensor import (
+    disable_proxy_modes_tracing,
+    get_proxy_mode,
+    make_fx,
+    track_tensor_tree,
+)
 
 
 # Why a log is no graph. Each is told from the log alone.
@@ -99,6 +111,71 @@ _OWN = ("sizes", "strides", "offset", "storage", "dtype")
 _SHARED = ("requires_grad", "grad_fn", "version")
 
 
+# What a call that is no operator may be handed beside tensors, by exact
+# class: values that are what they are for good, so that the node may hand
+# on the one the log's run handed over.
+_PLAIN = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        complex,
+        str,
+        torch.dtype,
+        torch.device,
+        torch.layout,
+        torch.memory_format,
+    }
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Slot:
+    """Where a tensor was in what a call that is no operator was handed or
+    returned: its place among the tensors of the call's record."""
+
+    at: int
+
+
+class Unshaped(Exception):
+    """``shape`` was given what a node cannot be handed, or cannot return."""
+
+
+def shape(x, tensors: list[torch.Tensor], result: bool = False, depth: int = 0):
+    """``x`` as the node of a call can be handed it again on a later run
+    (``result``: as it can return it): a tensor is a ``Slot`` and is appended
+    to ``tensors``; a tuple (of a result: or a list) is a tuple (a list) of
+    such, 16 deep at most; an argument that is a value of ``_PLAIN`` is
+    itself; a result that is None is None. Everything else raises
+    ``Unshaped`` with what it is: a list or a dict handed over would be a
+    copy on a later run, and what a result is other than tensors is not
+    known on a later run. Asks ``x`` and what is in it for their classes,
+    nothing else."""
+    kind = type(x)
+    if issubclass(kind, torch.Tensor):
+        tensors.append(x)
+        return Slot(len(tensors) - 1)
+    if kind is tuple or (result and kind is list):
+        if depth == 16:
+            raise Unshaped(f"a {kind.__name__} inside more than 16 others")
+        return kind(shape(member, tensors, result, depth + 1) for member in x)
+    if x is None or (not result and kind in _PLAIN):
+        return x
+    raise Unshaped(f"a {kind.__name__}")
+
+
+def _filled(made, tensors):
+    """What ``shape`` made, with ``tensors[k]`` where it has ``Slot(k)``."""
+    if type(made) is Slot:
+        return tensors[made.at]
+    if type(made) in (tuple, list):
+        return type(made)(_filled(member, tensors) for member in made)
+    if type(made) is dict:
+        return {k: _filled(v, tensors) for k, v in made.items()}
+    return made
+
+
 @dataclasses.dataclass
 class Refused:
     reason: str
@@ -130,6 +207,9 @@ class Built:
     floats: list[tuple[int, int, float]]
     # How many operators ran inside the records.
     below: int
+    # Per node of a call that is no operator: how its result was made up
+    # (``shape``) and the records of the tensors in it.
+    calls: dict[torch.fx.Node, tuple[Any, list[dict[str, Any]]]]
 
 
 class _Stop(Exception):
@@ -159,106 +239,160 @@ def _tensors(values):
                 yield k, t
 
 
-def build(log, inputs, outputs, led=(), python_allowed=False) -> Built | Refused:
-    """See the module. ``inputs``, ``outputs`` and ``led`` are tensors:
-    the place's inputs in order, what the graph hands on in order, and what
-    the recorded reads lead to. ``python_allowed``: a Python frame under an
-    operator is no refusal (for a log taken beside a tracer whose modes run
-    under every operator)."""
-    if log["abandoned"] is not None:
-        return Refused("abandoned", None, log["abandoned"])
-    ident = torch._rust._oplog_id
-    graph = torch.fx.Graph()
-    root = torch.nn.Module()
-    # By a tensor's id: the node that stands for it now; its last record,
-    # and the first operator that ran behind that record was read (an
-    # argument is read in front of its operator's kernel, a result behind
-    # it). By a storage's id: the last operator that took a tensor of it.
-    node: dict[int, torch.fx.Node] = {}
-    last: dict[int, dict[str, Any]] = {}
-    since: dict[int, int] = {}
-    took: dict[int, int] = {}
-    entry = [ident(t) for t in inputs]
-    first: dict[int, dict[str, Any]] = {}
-    for k, key in enumerate(entry):
-        # One tensor given twice is its first placeholder.
-        placeholder = graph.placeholder(f"in{k}")
-        node.setdefault(key, placeholder)
-    reads = {ident(t): t for t in led}
-    consts: list[torch.Tensor] = []
-    const_facts: list[dict[str, Any]] = []
-    # Storages of the inputs and the constants, and of tensors an operator
-    # left uninitialized.
-    outside: set[int] = set()
-    unfilled: set[int] = set()
-    writes_inputs: list[int] = []
-    draws: list[int] = []
-    python: list[int] = []
-    floats: list[tuple[int, int, float]] = []
+class _Builder:
+    """The state of one ``build``. Its methods are the class's: no function
+    here closes over the records it reads, so nothing of a log (and no
+    tensor a log's data names) is kept by a cycle once ``build`` returns."""
 
-    def tensor(t, at):
+    def __init__(self, log, inputs, led, python_allowed: bool, calls) -> None:
+        ident = torch._rust._oplog_id
+        self.word = log["word"]
+        self.python_allowed = python_allowed
+        self.calls = calls
+        self.called: dict[torch.fx.Node, tuple[Any, list[dict[str, Any]]]] = {}
+        self.graph = torch.fx.Graph()
+        self.root = torch.nn.Module()
+        # By a tensor's id: the node that stands for it now; its last record,
+        # and the first operator that ran behind that record was read (an
+        # argument is read in front of its operator's kernel, a result behind
+        # it). By a storage's id: the last operator that took a tensor of it.
+        self.node: dict[int, torch.fx.Node] = {}
+        self.last: dict[int, dict[str, Any]] = {}
+        self.since: dict[int, int] = {}
+        self.took: dict[int, int] = {}
+        self.entry = [ident(t) for t in inputs]
+        self.first: dict[int, dict[str, Any]] = {}
+        for k, key in enumerate(self.entry):
+            # One tensor given twice is its first placeholder.
+            placeholder = self.graph.placeholder(f"in{k}")
+            self.node.setdefault(key, placeholder)
+        self.reads = {ident(t): t for t in led}
+        self.consts: list[torch.Tensor] = []
+        self.const_facts: list[dict[str, Any]] = []
+        # Storages of the inputs and the constants, and of tensors an operator
+        # left uninitialized.
+        self.outside: set[int] = set()
+        self.unfilled: set[int] = set()
+        self.writes_inputs: list[int] = []
+        self.draws: list[int] = []
+        self.python: list[int] = []
+        self.floats: list[tuple[int, int, float]] = []
+
+    def tensor(self, t, at):
         key = t["id"]
-        was = last.get(key)
+        was = self.last.get(key)
         if was is not None:
             moved = [f for f in _OWN if was[f] != t[f]]
-            if took.get(t["storage"], -1) < since[key]:
+            if self.took.get(t["storage"], -1) < self.since[key]:
                 moved += [f for f in _SHARED if was[f] != t[f]]
             if moved:
                 raise _Stop(
                     "changed-without-operator", f"{', '.join(moved)} of a tensor"
                 )
-        if key not in node:
-            if key not in reads:
+        if key not in self.node:
+            if key not in self.reads:
                 raise _Stop(
                     "unknown-tensor", f"a {t['dtype']} tensor of sizes {t['sizes']}"
                 )
-            name = f"c{len(consts)}"
-            setattr(root, name, reads[key])
-            consts.append(reads[key])
-            const_facts.append(t)
-            node[key] = graph.get_attr(name)
-        if key in reads or key in entry:
-            outside.add(t["storage"])
-        first.setdefault(key, t)
-        last[key], since[key] = t, at
-        return node[key]
+            name = f"c{len(self.consts)}"
+            setattr(self.root, name, self.reads[key])
+            self.consts.append(self.reads[key])
+            self.const_facts.append(t)
+            self.node[key] = self.graph.get_attr(name)
+        if key in self.reads or key in self.entry:
+            self.outside.add(t["storage"])
+        self.first.setdefault(key, t)
+        self.last[key], self.since[key] = t, at
+        return self.node[key]
 
-    def value(v, at, position):
+    def value(self, v, at, position):
         kind = v[0]
         if kind == "tensor":
-            return tensor(v[1], at)
+            return self.tensor(v[1], at)
         if kind in ("none", "undefined"):
             return None
         if kind in ("int", "float", "bool", "complex", "str", "number"):
             if isinstance(v[1], float):
-                floats.append((at, position, v[1]))
+                self.floats.append((at, position, v[1]))
             return v[1]
         if kind in ("dtype", "layout", "memory_format", "device"):
             if v[1] is None:
                 raise _Stop("unreadable-operator", f"a {kind} torch has no object for")
             return v[1]
         if kind == "list":
-            return [value(m, at, position) for m in v[1]]
+            return [self.value(m, at, position) for m in v[1]]
         if kind == "generator":
             raise _Stop("generator", "a generator handed to an operator")
         raise _Stop("unreadable-operator", f"a value of kind {kind}: {v[1:]}")
 
-    def returned(v, made, at):
+    def returned(self, v, made, at):
         if v[0] == "tensor":
             t = v[1]
             if t["layout"] is not torch.strided:
                 raise _Stop("not-strided", f"a result of layout {t['layout']}")
-            node[t["id"]] = made
-            last[t["id"]], since[t["id"]] = t, at + 1
+            self.node[t["id"]] = made
+            self.last[t["id"]], self.since[t["id"]] = t, at + 1
         elif v[0] == "list":
             for k, member in enumerate(v[1]):
-                returned(member, graph.call_function(operator.getitem, (made, k)), at)
+                item = self.graph.call_function(operator.getitem, (made, k))
+                self.returned(member, item, at)
         elif v[0] not in ("none", "undefined"):
             raise _Stop("reads-value", f"a result that is a {v[0]}")
 
-    def record(at, op):
+    def call(self, at, op):
+        """The record of a call that is no operator: one node that makes
+        the call again. What the call ran is not in the log; of what it may
+        have done to a tensor the log does see, the next record that names
+        the tensor tells (``tensor``), and the call is taken to read what
+        it is handed."""
+        if "unreadable" in op["flags"]:
+            raise _Stop("unreadable-operator", "a call handed what is no tensor")
+        if op["word"] != self.word:
+            raise _Stop(
+                "word-changed",
+                "a call ran under another grad mode, autocast or default dtype",
+            )
+        which, handed, outs = op["args"][0], op["args"][1:], op["outs"]
+        if (
+            which[0] != "int"
+            or not 0 <= which[1] < len(self.calls)
+            or any(v[0] != "tensor" for v in (*handed, *outs))
+        ):
+            raise _Stop("unreadable-operator", "a record that names no call")
+        target, args, kwargs, result = self.calls[which[1]]
+        mine = [v[1] for v in handed]
+        if any(t["layout"] is not torch.strided for t in mine):
+            raise _Stop("not-strided", "a call takes a tensor that is not strided")
+        nodes = [self.tensor(t, at) for t in mine]
+        if any(t["storage"] in self.unfilled for t in mine):
+            raise _Stop(
+                "filled-without-operator", "a call reads a tensor no operator filled"
+            )
+        for t in mine:
+            self.took[t["storage"]] = at
+        made = self.graph.call_function(
+            target, _filled(args, nodes), _filled(kwargs, nodes)
+        )
+        # (As an operator's results: a list is a ("list", members).)
+        self.returned(self.value_of(result, outs), made, at)
+        self.called[made] = (result, [v[1] for v in outs])
+
+    def value_of(self, made, outs):
+        if type(made) is Slot:
+            return outs[made.at]
+        if made is None:
+            return ("none",)
+        return ("list", [self.value_of(member, outs) for member in made])
+
+    def record(self, at, op):
         flags = op["flags"]
         name = op["name"]
+        if "call" in flags:
+            return self.call(at, op)
+        # A value an operator reads for its own kernel (the mean inside
+        # `std`) stays inside the operator, which the graph calls again: a
+        # read is one where a value comes OUT of the operator.
+        plain = all(v[0] in ("tensor", "list", "none", "undefined") for v in op["outs"])
         for flag, reason in (
             ("unreadable", "unreadable-operator"),
             ("unknown", "unreadable-operator"),
@@ -267,13 +401,17 @@ def build(log, inputs, outputs, led=(), python_allowed=False) -> Built | Refused
             ("reads_value", "reads-value"),
             ("python", "python-under-operator"),
         ):
-            if flag in flags and not (flag == "python" and python_allowed):
+            if flag == "python" and self.python_allowed:
+                continue
+            if flag == "reads_value" and plain:
+                continue
+            if flag in flags:
                 raise _Stop(reason, name)
         if "python" in flags:
-            python.append(at)
+            self.python.append(at)
         if name.startswith(_COLLECTIVE):
             raise _Stop("collective", name)
-        if op["word"] != log["word"]:
+        if op["word"] != self.word:
             raise _Stop(
                 "word-changed",
                 f"{name} ran under another grad mode, autocast or default dtype",
@@ -302,7 +440,7 @@ def build(log, inputs, outputs, led=(), python_allowed=False) -> Built | Refused
             )
         args, kwargs = [], {}
         for k, (v, declared) in enumerate(zip(op["args"], schema)):
-            made = value(v, at, k)
+            made = self.value(v, at, k)
             if declared.kwarg_only:
                 kwargs[declared.name] = made
             else:
@@ -310,29 +448,46 @@ def build(log, inputs, outputs, led=(), python_allowed=False) -> Built | Refused
         # After the arguments are known: what it reads must have been filled,
         # and what it writes is filled from here.
         written = {t["storage"] for k, t in mine if k in op["writes"]}
-        if any(t["storage"] in unfilled for k, t in mine if k not in op["writes"]):
+        unread = [t["storage"] for k, t in mine if k not in op["writes"]]
+        if any(storage in self.unfilled for storage in unread):
             raise _Stop(
                 "filled-without-operator", f"{name} reads a tensor no operator filled"
             )
-        unfilled.difference_update(written)
-        if written & outside:
-            writes_inputs.append(at)
+        self.unfilled.difference_update(written)
+        if written & self.outside:
+            self.writes_inputs.append(at)
         if "draws" in flags:
-            draws.append(at)
+            self.draws.append(at)
         for _, t in mine:
-            took[t["storage"]] = at
-        made = graph.call_function(target, tuple(args), kwargs)
+            self.took[t["storage"]] = at
+        made = self.graph.call_function(target, tuple(args), kwargs)
         outs = op["outs"]
         if len(outs) == 1:
-            returned(outs[0], made, at)
+            self.returned(outs[0], made, at)
         else:
             for k, v in enumerate(outs):
-                returned(v, graph.call_function(operator.getitem, (made, k)), at)
+                item = self.graph.call_function(operator.getitem, (made, k))
+                self.returned(v, item, at)
         if name.startswith(_UNFILLED):
-            unfilled.update(
+            self.unfilled.update(
                 t["storage"] for _, t in _tensors(outs) if t["storage"] not in written
             )
 
+
+def build(
+    log, inputs, outputs, led=(), python_allowed=False, calls=()
+) -> Built | Refused:
+    """See the module. ``inputs``, ``outputs`` and ``led`` are tensors:
+    the place's inputs in order, what the graph hands on in order, and what
+    the recorded reads lead to. ``python_allowed``: a Python frame under an
+    operator is no refusal (for a log taken beside a tracer whose modes run
+    under every operator). ``calls``: per call that is no operator, by the
+    number its record has: (the node's target, its arguments and its
+    keywords as ``shape`` made them up, its result likewise)."""
+    if log["abandoned"] is not None:
+        return Refused("abandoned", None, log["abandoned"])
+    ident = torch._rust._oplog_id
+    b = _Builder(log, inputs, led, python_allowed, calls)
     at = None
     try:
         # Before the records are read in order: the forward of such a
@@ -344,29 +499,30 @@ def build(log, inputs, outputs, led=(), python_allowed=False) -> Built | Refused
                     "a tensor with the node of a torch.autograd.Function",
                 )
         for at, op in enumerate(log["ops"]):
-            record(at, op)
+            b.record(at, op)
         at = None
         handed = []
         for t in outputs:
             key = ident(t)
-            if key not in node:
+            if key not in b.node:
                 raise _Stop(
                     "unknown-output", "an output no operator of the window returned"
                 )
-            handed.append(node[key])
+            handed.append(b.node[key])
     except _Stop as stop:
         return Refused(stop.reason, at, stop.detail)
-    graph.output(tuple(handed))
+    b.graph.output(tuple(handed))
     return Built(
-        gm=torch.fx.GraphModule(root, graph),
-        inputs=[first.get(key) for key in entry],
-        consts=consts,
-        const_facts=const_facts,
-        writes_inputs=writes_inputs,
-        draws=draws,
-        python=python,
-        floats=floats,
+        gm=torch.fx.GraphModule(b.root, b.graph),
+        inputs=[b.first.get(key) for key in b.entry],
+        consts=b.consts,
+        const_facts=b.const_facts,
+        writes_inputs=b.writes_inputs,
+        draws=b.draws,
+        python=b.python,
+        floats=b.floats,
         below=sum(op["below"] for op in log["ops"]),
+        calls=b.called,
     )
 
 
@@ -387,6 +543,31 @@ def _fake(facts):
     )
 
 
+class _Call:
+    """What stands for the target of a call that is no operator while its
+    graph is normalized: under ``make_fx`` it puts a node that calls
+    ``target`` into the graph being made and hands on tensors as the log
+    read the call's results. The target itself is not called."""
+
+    def __init__(self, target, result, facts) -> None:
+        self.target = target
+        self.result = result
+        self.facts = facts
+        self.__name__ = self.__qualname__ = "call"
+
+    def __call__(self, *args, **kwargs):
+        tracer = get_proxy_mode().tracer
+        proxy = tracer.create_proxy(
+            "call_function",
+            self.target,
+            tuple(pytree.tree_map(tracer.unwrap_proxy, args)),
+            pytree.tree_map(tracer.unwrap_proxy, kwargs),
+        )
+        with disable_proxy_modes_tracing():
+            out = _filled(self.result, [_fake(f) for f in self.facts])
+        return track_tensor_tree(out, proxy, constant=None, tracer=tracer)
+
+
 def normalize(built: Built) -> torch.fx.GraphModule:
     """The built graph as ``make_fx`` gives one: the operators the top-level
     calls come to below autograd and autocast, with ``meta["val"]``.
@@ -399,7 +580,8 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     it runs, ``make_fx`` (through ``torch.fx.Tracer.trace``) has its two
     wrappers on ``torch.nn.Module``. The thread's grad mode, autocast and
     default dtype must be the window's: the casts autocast makes are in the
-    result."""
+    result. The node of a call that is no operator is carried over as it
+    is (``_Call``): nothing is called for it."""
     n = len(built.inputs)
     source = built.gm.graph
     flat = torch.fx.Graph()
@@ -414,9 +596,14 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     for x in source.nodes:
         if x.op not in ("placeholder", "get_attr"):
             env[x] = flat.node_copy(x, env.__getitem__)
+            if x in built.calls:
+                env[x].target = _Call(x.target, *built.calls[x])
     flat_gm = torch.fx.GraphModule(torch.nn.Module(), flat)
 
     def run(*xs):
+        if built.calls:
+            # (A stand-in is no name the graph's own code could call.)
+            return torch.fx.Interpreter(flat_gm).run(*xs)
         return flat_gm.forward(*xs)
 
     with FakeTensorMode():

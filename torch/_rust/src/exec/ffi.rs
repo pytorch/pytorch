@@ -20,6 +20,7 @@ unsafe extern "C" {
     pub fn tr_frame_func(f: *mut Frame) -> *mut PyObject;
     pub fn tr_event_hook(func: *mut PyObject) -> c_int;
     pub fn tr_frame_owned_by_generator(f: *mut Frame) -> c_int;
+    pub fn tr_frame_generator(f: *mut Frame) -> *mut PyObject;
     pub fn tr_frame_unstarted(f: *mut Frame) -> c_int;
     pub fn tr_frame_prev_instr_slot(f: *mut Frame) -> *mut *mut u16;
     pub fn tr_frame_code_units(f: *mut Frame) -> *mut u16;
@@ -55,6 +56,7 @@ unsafe extern "C" {
     pub fn tr_partial_is(class: *mut PyObject);
     pub fn tr_partial_func(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_function(obj: *mut PyObject, getattr: c_int) -> *mut PyObject;
+    pub fn tr_instr_names(operands: *const *mut PyObject, n: isize, func: *mut PyObject, generator: *mut PyObject) -> c_int;
     pub static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
     // The classes of cells, of a slot wrapper bound to an object, of
     // namespaces and of ordered dicts: type objects of the interpreter's.

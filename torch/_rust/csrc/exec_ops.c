@@ -280,6 +280,132 @@ PyObject* tr_bound_function(PyObject* callable) {
   return PyMethod_Check(callable) ? PyMethod_GET_FUNCTION(callable) : callable;
 }
 
+// property, classmethod and staticmethod as CPython 3.12 lays them out
+// (descrobject.c, funcobject.c): what each holds.
+typedef struct {
+  PyObject_HEAD
+  PyObject* prop_get;
+  PyObject* prop_set;
+  PyObject* prop_del;
+} tr_propertyobject;
+
+typedef struct {
+  PyObject_HEAD
+  PyObject* cm_callable;
+} tr_methodobject;
+
+// Whether `func` is, by identity, what the class `tp` has under a name: in
+// the namespace of one of the classes it resolves names in, a value, what a
+// property, a classmethod or a staticmethod there holds, or what the class
+// of a value there, one written in Python, has under __get__ or __set__.
+// Never what `tp` has under __del__. The namespaces are read as C
+// containers: runs no Python code.
+static int type_names(PyTypeObject* tp, PyObject* func) {
+  static PyObject* names[3];
+  if (names[0] == NULL) {
+    PyObject* del = PyUnicode_InternFromString("__del__");
+    PyObject* get = PyUnicode_InternFromString("__get__");
+    PyObject* set = PyUnicode_InternFromString("__set__");
+    if (del == NULL || get == NULL || set == NULL) {
+      PyErr_Clear();
+      return 0;
+    }
+    names[1] = get;
+    names[2] = set;
+    names[0] = del;
+  }
+  PyObject* mro = tp->tp_mro;
+  if (mro == NULL || !PyTuple_Check(mro) || _PyType_Lookup(tp, names[0]) == func) {
+    return 0;
+  }
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(mro); i++) {
+    PyObject* dict = PyType_GetDict((PyTypeObject*)PyTuple_GET_ITEM(mro, i));
+    if (dict == NULL) {
+      PyErr_Clear();
+      continue;
+    }
+    Py_ssize_t pos = 0;
+    PyObject* key;
+    PyObject* value;
+    int found = 0;
+    while (!found && PyDict_Next(dict, &pos, &key, &value)) {
+      if (value == func) {
+        found = 1;
+      } else if (PyObject_TypeCheck(value, &PyProperty_Type)) {
+        tr_propertyobject* p = (tr_propertyobject*)value;
+        found = p->prop_get == func || p->prop_set == func || p->prop_del == func;
+      } else if (PyObject_TypeCheck(value, &PyClassMethod_Type) || PyObject_TypeCheck(value, &PyStaticMethod_Type)) {
+        found = ((tr_methodobject*)value)->cm_callable == func;
+      } else if (PyType_HasFeature(Py_TYPE(value), Py_TPFLAGS_HEAPTYPE)) {
+        found = _PyType_Lookup(Py_TYPE(value), names[1]) == func || _PyType_Lookup(Py_TYPE(value), names[2]) == func;
+      }
+    }
+    Py_DECREF(dict);
+    if (found) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Whether `o` names the frame that is entered: with `generator`, the frame
+// of that generator: `o` is it; else a frame of the Python function `func`:
+// `o` is it, a method of it, an object whose class has it under a name
+// (type_names), or a class that has. `inner`: `o` is an item of an operand,
+// or what an operand is bound to or calls, and is asked no further.
+static int operand_names(PyObject* o, PyObject* func, PyObject* generator, int inner) {
+  if (o == NULL) {
+    return 0;
+  }
+  if (generator != NULL) {
+    if (o == generator) {
+      return 1;
+    }
+  } else if (o == func || (Py_IS_TYPE(o, &PyMethod_Type) && PyMethod_GET_FUNCTION(o) == func) ||
+             type_names(Py_TYPE(o), func) || (PyType_Check(o) && type_names((PyTypeObject*)o, func))) {
+    return 1;
+  }
+  if (inner) {
+    return 0;
+  }
+  // The items of an exact list or tuple, each asked as itself (C code
+  // that is handed a container compares, orders and adds up its items).
+  if (PyList_CheckExact(o) || PyTuple_CheckExact(o)) {
+    Py_ssize_t n = PyList_CheckExact(o) ? PyList_GET_SIZE(o) : PyTuple_GET_SIZE(o);
+    for (Py_ssize_t i = 0; i < n && i < 256; i++) {
+      PyObject* item = PyList_CheckExact(o) ? PyList_GET_ITEM(o, i) : PyTuple_GET_ITEM(o, i);
+      if (operand_names(item, func, generator, 1)) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  // What a bound callable is bound to, and what a partial calls.
+  PyObject* held = NULL;
+  if (Py_IS_TYPE(o, &PyMethod_Type)) {
+    held = PyMethod_GET_SELF(o);
+  } else if (PyCFunction_Check(o)) {
+    held = PyCFunction_GET_SELF(o);
+  } else if (Py_IS_TYPE(o, &_PyMethodWrapper_Type)) {
+    held = ((tr_wrapperobject*)o)->self;
+  } else {
+    held = tr_partial_func(o);
+  }
+  return operand_names(held, func, generator, 1);
+}
+
+// Whether an instruction with these operands names the frame that is
+// entered under it: a frame of the function `func`, or, with `generator`,
+// that generator's. See exec/foreign.rs. Runs no Python code.
+int tr_instr_names(PyObject* const* operands, Py_ssize_t n, PyObject* func, PyObject* generator) {
+  for (Py_ssize_t i = 0; i < n; i++) {
+    if (operand_names(operands[i], func, generator, 0)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 // The Python function obj's type runs for obj(...) (its __call__) or, with
 // getattr, for an attribute the generic lookup misses (its __getattr__), if
 // obj's type is a class defined in Python and that's a plain function.

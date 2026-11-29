@@ -36,6 +36,18 @@
 //     frame has run the instruction the trace was refused for, FRAMES
 //     frames at most. If that frame did more than compute, the code keeps
 //     no place open any more;
+//   - TORCH_RUST_TRACE=log: THE NEXT ARRIVAL IS OBSERVED. A trace that is
+//     abandoned runs nothing again: its frame goes on, under the trace, and
+//     no frame under it is observed. So the place is owed one arrival that
+//     runs as written and is observed: named() says for which code (the
+//     place's owner keeps it in an Owed, with the place), and while that
+//     arrival runs (a Watch lives) no place under it is traced, that code's
+//     frames are observed anew, all of them until the arrival is over (and
+//     FRAMES frames behind it), and the arrival after it is traced again.
+//     One Owed per
+//     abandoned trace that leaves its place open: LATER - 1 per place at
+//     most. A place whose trace was not abandoned so has no Owed, and asks
+//     for nothing;
 //   - THE BOUND. later() says whether the place is left open ("not yet" in
 //     torch.vm.regions, with which trace of LATER it was): the first
 //     LATER - 1 traces of a place that are refused here, unless the code
@@ -93,7 +105,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -212,7 +224,76 @@ fn called(c: &Compiled, unit: u32, g: *mut PyObject) -> bool {
     at(c) || at(unsafe { own(c) })
 }
 
+// What a place is owed whose trace was abandoned under TORCH_RUST_TRACE=log
+// for code no call ran before: one arrival that is observed. `code`: the
+// address of that code's own Compiled (0: nothing is owed), `unit`: the
+// instruction. The address is compared with that of a frame's code and never
+// read through: the code may be gone by then, and another at its address is
+// observed for FRAMES frames, which changes nothing a program can see.
+#[derive(Default)]
+pub struct Owed {
+    code: AtomicUsize,
+    unit: AtomicU32,
+}
+
+impl Owed {
+    pub fn set(&self, named: (usize, u32)) {
+        self.unit.store(named.1, Ordering::Relaxed);
+        self.code.store(named.0, Ordering::Relaxed);
+    }
+
+    // What is owed, once.
+    pub fn take(&self) -> Option<(usize, u32)> {
+        if self.code.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let code = self.code.swap(0, Ordering::Relaxed);
+        (code != 0).then(|| (code, self.unit.load(Ordering::Relaxed)))
+    }
+
+    // As a new plan of the place's code takes over what `from` holds.
+    pub fn follow(&self, from: &Owed) {
+        self.set((from.code.load(Ordering::Relaxed), from.unit.load(Ordering::Relaxed)));
+    }
+}
+
+// While it lives, the arrival a place was owed runs on this thread: as
+// written, with no trace of a place under it.
+pub struct Watch {
+    before: (usize, u32),
+}
+
+impl Watch {
+    pub fn begin(owed: (usize, u32)) -> Watch {
+        WATCHING.set(WATCHING.get() + 1);
+        // observes() looks at REARM only while some code is wanted.
+        WANTED.fetch_add(1, Ordering::Relaxed);
+        Watch { before: REARM.replace(owed) }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        REARM.set(self.before);
+        WANTED.fetch_sub(1, Ordering::Relaxed);
+        WATCHING.set(WATCHING.get() - 1);
+    }
+}
+
+// Whether a Watch lives on this thread: no trace begins.
+#[inline]
+pub fn watching() -> bool {
+    WATCHING.get() > 0
+}
+
 thread_local! {
+    // How many Watches live on this thread.
+    static WATCHING: Cell<u32> = const { Cell::new(0) };
+    // The code the innermost Watch observes anew, until a frame of it comes.
+    static REARM: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+    // The code the last refusal of step() on this thread marked, with the
+    // instruction (see named).
+    static NAMED: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
     // How many calls taken at another's word are running.
     static TRUSTED: Cell<u32> = const { Cell::new(0) };
     // Whether another tracer keeps a function whole, by its address (those
@@ -235,6 +316,7 @@ thread_local! {
 pub fn place(tried: u32) {
     TRIED.set(tried);
     AGAIN.set(false);
+    NAMED.set((0, 0));
     FILLED.with_borrow_mut(|f| f.clear());
     raises::begin();
 }
@@ -256,6 +338,12 @@ pub fn later() -> bool {
     AGAIN.replace(false)
 }
 
+// The code that the trace that just failed on this thread was refused for,
+// if later() was true for it: what the place's Owed holds.
+pub fn named() -> (usize, u32) {
+    NAMED.take()
+}
+
 // Whether the refusal step() just made leaves its place open.
 pub fn pending() -> bool {
     AGAIN.get()
@@ -265,7 +353,21 @@ pub fn pending() -> bool {
 // plan that records, whatever else would run it.
 pub unsafe fn observes(c: &Compiled) -> bool {
     raises::over();
-    WANTED.load(Ordering::Relaxed) != 0 && own(c).covered.wanted.load(Ordering::Relaxed) != 0
+    if WANTED.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let o = own(c);
+    let (code, unit) = REARM.get();
+    if code != 0 && code == o as *const Compiled as usize {
+        // The arrival its place was owed has come to this code: its frames
+        // are observed from here, as behind the refusal.
+        REARM.set((0, 0));
+        if o.covered.wanted.swap(unit + 1, Ordering::Relaxed) == 0 {
+            WANTED.fetch_add(1, Ordering::Relaxed);
+        }
+        o.covered.frames.store(FRAMES, Ordering::Relaxed);
+    }
+    o.covered.wanted.load(Ordering::Relaxed) != 0
 }
 
 // The frame of `c` that observes() was true for is over (`returned`: by a
@@ -284,7 +386,12 @@ pub unsafe fn observed(c: &Compiled, returned: bool) {
     if ran && judged == Some(false) {
         units.more.store(true, Ordering::Relaxed);
     }
-    if (ran || units.frames.fetch_sub(1, Ordering::Relaxed) <= 1) && units.wanted.swap(0, Ordering::Relaxed) != 0 {
+    // (Under a Watch the arrival is the bound: every frame of the code is
+    // observed until the arrival is over, and FRAMES count behind it. The
+    // instruction a trace was abandoned for can be far behind the first
+    // frames of a function this hot: the raise at the end of
+    // nn.Module.__getattr__.)
+    if (ran || (!watching() && units.frames.fetch_sub(1, Ordering::Relaxed) <= 1)) && units.wanted.swap(0, Ordering::Relaxed) != 0 {
         WANTED.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -421,7 +528,8 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
             judged(py, c, block.into_iter().map(|u| (u, None, None)));
             return Ok(false);
         }
-        let units = &own(c).covered;
+        let o = own(c);
+        let units = &o.covered;
         let more = under && units.more.load(Ordering::Relaxed);
         // Judged now, if its frames ran since: asking runs no code of the
         // body's. The body's own instruction is judged as the optimizer
@@ -453,6 +561,7 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
             }
             if again {
                 units.frames.store(FRAMES, Ordering::Relaxed);
+                NAMED.set((o as *const Compiled as usize, unit));
             }
             AGAIN.set(again);
             let what = match &kind {

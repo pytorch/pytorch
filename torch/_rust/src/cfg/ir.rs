@@ -717,6 +717,9 @@ pub struct SpanState {
     // How many of its traces gave up (the traced run left it by a way no
     // earlier run took): after MAX_GAVE_UP it isn't traced again.
     pub gave_up: std::sync::atomic::AtomicU32,
+    // Under TORCH_RUST_TRACE=log: the observed arrival it is owed behind a
+    // trace that was abandoned for code no call ran before (covered.rs).
+    pub owed: crate::exec::covered::Owed,
     // The types of its args over its runs while observing.
     pub types: crate::exec::locks::Mutex<Vec<crate::exec::types::Slot>>,
 }

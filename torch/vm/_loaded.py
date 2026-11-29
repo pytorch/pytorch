@@ -35,6 +35,7 @@ import torch
 import torch._C
 import torch._dynamo.trace_rules
 import torch._rust_inductor
+import torch._rust_inductor.logtrace
 import torch.nn
 import torch.nn.functional
 import torch.utils._python_dispatch

@@ -49,6 +49,13 @@ pub(super) unsafe fn writing_call(row: &Row, what: &What, site: &Site) -> Result
 // call then runs under no trace.
 pub unsafe fn hand_over(row: &Row, what: &What, site: &Site) -> Result<(), String> {
     let Some((tensors, declared)) = writes_of(row, what, site)? else { return Ok(()) };
+    // TORCH_RUST_TRACE=log: nothing is undone, so no tensor is handed
+    // over; the trace is told that its run writes or draws.
+    if crate::exec::trace_switch::log() {
+        let _ = (tensors, declared);
+        crate::exec::trace_switch::wrote();
+        return Ok(());
+    }
     let py = Python::assume_attached();
     let handed = pyo3::types::PyList::new(py, tensors.into_iter().map(|t| Bound::from_borrowed_ptr(py, t))).map_err(|_| "the tensors it writes could not be listed".to_string())?;
     let flag = |b: bool| pyo3::types::PyBool::new(py, b).to_owned().into_any();

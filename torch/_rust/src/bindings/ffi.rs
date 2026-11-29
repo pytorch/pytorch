@@ -260,6 +260,10 @@ pub mod oplog {
         Backward = 64,
         // A Python frame was entered while it ran (set by exec/oplog.rs).
         Python = 128,
+        // No operator: a call the window was paused for (oplog_call). Its
+        // values: an Int that names the call, the tensors it was handed;
+        // then the tensors it returned.
+        Call = 256,
     }
 
     #[derive(Clone, Copy)]
@@ -285,6 +289,7 @@ pub mod oplog {
         fn oplog_let_go(tensor: &LogTensor);
         fn oplog_alive(weak: usize) -> usize;
         fn oplog_object(kind: u8, n: u32, value: i64) -> usize;
+        unsafe fn oplog_call(index: i64, args: *const usize, n_args: usize, outs: *const usize, n_outs: usize) -> bool;
     }
 
     extern "Rust" {

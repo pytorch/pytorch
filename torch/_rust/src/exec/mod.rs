@@ -10,7 +10,7 @@ mod backward;
 mod built;
 pub mod calls;
 mod compilers;
-mod covered;
+pub(crate) mod covered;
 pub mod effects;
 pub mod exact;
 pub mod ffi;
@@ -50,7 +50,9 @@ pub mod trace_switch;
 pub mod torch_ops;
 mod trampoline;
 pub mod types;
+pub mod unlogged;
 pub mod value_reads;
+mod which;
 mod wrote;
 pub mod writes;
 
@@ -224,6 +226,9 @@ pub struct Prepared {
     // By block: how many of its traces were refused for code no call ran
     // before and left it to be traced again (see covered.rs).
     pub region_later: Box<[AtomicU32]>,
+    // By block, under TORCH_RUST_TRACE=log: the observed arrival it is owed
+    // behind a trace that was abandoned for such code (covered.rs).
+    pub region_owed: Box<[covered::Owed]>,
     // By block: the types of its last version's params then inputs over its
     // runs while observing (see Program::observing; torch.vm's input_types).
     pub region_types: Box<[ffi::GilCell<Vec<types::Slot>>]>,
@@ -404,6 +409,7 @@ impl Prepared {
             region_runs: (0..cfg_blocks).map(|_| AtomicU32::new(0)).collect(),
             region_off: (0..cfg_blocks).map(|_| AtomicBool::new(false)).collect(),
             region_later: (0..cfg_blocks).map(|_| AtomicU32::new(0)).collect(),
+            region_owed: (0..cfg_blocks).map(|_| covered::Owed::default()).collect(),
             region_types: (0..cfg_blocks).map(|_| ffi::GilCell::new(vec![])).collect(),
             region_lineage: ffi::GilCell::new(vec![]),
             kept: AtomicBool::new(false),
@@ -1101,6 +1107,10 @@ enum Runs<'a> {
     // frame it enters (outside the executor), else those are the
     // executor's again.
     CPython { deep: bool },
+    // A hook the interpreter calls for the events it reports, entered while
+    // a region's body is traced: as CPython { deep: true }, and the window
+    // of the operator log is paused while it runs.
+    Hook,
     // An exception is set that came while its code's first plan was made
     // and says nothing of the code (Lookup::Error): the frame raises it.
     Failed,
@@ -1189,6 +1199,14 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     if ACTIVE.get() == 0 {
         return prev(tstate, frame, throwflag);
     }
+    // TORCH_RUST_TRACE=log: a frame inside an instruction in flight that
+    // the instruction does not name, and that is neither the executor's
+    // own function, nor of the code CPython runs for a trace, nor a hook
+    // the interpreter itself calls for an event (who_runs), abandons the
+    // window before it runs (foreign.rs).
+    if foreign::in_flight(true) && !foreign::called(frame, gen_frame) && !trampoline::is_own(tr_frame_func(frame)) && tracer_code(tr_frame_code(frame)).is_none() && (gen_frame || tr_event_hook(tr_frame_func(frame)) == 0) {
+        foreign::uncalled(frame);
+    }
     // An exception thrown into the frame is put aside while the entry
     // decides: what the entry calls must find nothing pending (a lookup
     // that fails and is forgiven would take the thrown exception with it).
@@ -1202,8 +1220,17 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         }
     }
     match runs {
-        Runs::CPython { deep: false } => prev(tstate, frame, throwflag),
+        Runs::CPython { deep: false } => {
+            // What this frame enters is its own to call (foreign.rs).
+            let _under = foreign::InFlight::unjudged();
+            prev(tstate, frame, throwflag)
+        }
         Runs::CPython { deep: true } => outside_executor(|| prev(tstate, frame, throwflag)),
+        Runs::Hook => {
+            // What it runs is none of a traced body's operators.
+            let _paused = oplog::pause();
+            outside_executor(|| prev(tstate, frame, throwflag))
+        }
         Runs::Failed if gen_frame => {
             tr_frame_enter(tstate, frame);
             leave(tstate, frame, gen_frame, run::Outcome::Error)
@@ -1266,9 +1293,24 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
     // of the instr running then: a collection's callback, and, while a
     // region's body is traced, a hook for the events the interpreter
     // reports (the trace's own machinery raises some: it compiles code).
-    if !gen_frame && (gc_callback(frame) || tracing && tr_event_hook(tr_frame_func(frame)) != 0) {
+    let hook = !gen_frame && tracing && tr_event_hook(tr_frame_func(frame)) != 0;
+    if hook || (!gen_frame && gc_callback(frame)) {
         if shadow {
             calls::record::frame(frame, false);
+        }
+        // A hook for the interpreter's events (sys.addaudithook) is called
+        // by the interpreter, as a profiler or a trace function is: a
+        // region runs no instruction, so it raises none of the events its
+        // body's instructions raised, under either way of tracing. The
+        // trace goes on; what the hook runs is not logged (Runs::Hook).
+        if hook {
+            return Runs::Hook;
+        }
+        // TORCH_RUST_TRACE=log: what a collection's callback runs is no
+        // operator of the traced body's: the body's window is abandoned
+        // before it runs.
+        if tracing && trace_switch::log() && reads::on() {
+            trace_switch::abandon("a callback of the collector ran while its body ran: its operators are none of the body's", false);
         }
         return Runs::CPython { deep: true };
     }
@@ -2478,6 +2520,7 @@ fn add_region_to(c: &Compiled, prep: usize, b: BlockId, traced: region::Traced) 
     for (i, flag) in plan.prep.region_off.iter().enumerate() {
         new.region_off[i].store(flag.load(Ordering::Relaxed), Ordering::Relaxed);
         new.region_later[i].store(plan.prep.region_later[i].load(Ordering::Relaxed), Ordering::Relaxed);
+        new.region_owed[i].follow(&plan.prep.region_owed[i]);
         unsafe { *new.region_types[i].get() = (*plan.prep.region_types[i].get()).clone() };
     }
     unsafe { *new.region_lineage.get() = lineage.iter().copied().chain([here]).collect() };
@@ -4341,6 +4384,7 @@ fn make_tables(py: Python<'_>) -> PyResult<()> {
     reads::ready(py)?;
     writes::ready(py)?;
     value_reads::ready(py)?;
+    unlogged::ready(py)?;
     built::ready(py)?;
     backward::ready(py)
 }

@@ -1,5 +1,6 @@
 #include <torch/_rust/csrc/oplog.h>
 #include <torch/_rust/csrc/op_hook.h>
+#include <torch/_rust/csrc/tensor_ffi.h>
 
 #include <ATen/autocast_mode.h>
 #include <c10/core/AutogradState.h>
@@ -12,6 +13,7 @@
 #include <torch/csrc/utils/tensor_memoryformats.h>
 
 #include <cstring>
+#include <stdexcept>
 #include <typeinfo>
 
 namespace torch::rust {
@@ -69,7 +71,7 @@ OpLogged::OpLogged(
     const c10::OperatorHandle& op,
     const torch::jit::Stack& stack,
     std::uint64_t serial) noexcept
-    : op_(op) {
+    : op_(&op) {
   head_.serial = serial;
   try {
     arguments(stack);
@@ -122,11 +124,11 @@ void OpLogged::arguments(const torch::jit::Stack& stack) {
   if (torch::autograd::get_current_node()) {
     head_.flags |= flag(LogFlag::Backward);
   }
-  if (!op_.hasSchema()) {
+  if (!op_->hasSchema()) {
     head_.flags |= flag(LogFlag::Unreadable);
     return;
   }
-  const c10::FunctionSchema& schema = op_.schema();
+  const c10::FunctionSchema& schema = op_->schema();
   const auto& args = schema.arguments();
   // `writes` has a bit per argument.
   if (schema.is_vararg() || stack.size() < args.size() || args.size() > 64) {
@@ -141,13 +143,13 @@ void OpLogged::arguments(const torch::jit::Stack& stack) {
       head_.writes |= std::uint64_t(1) << i;
     }
   }
-  if (op_.hasTag(at::Tag::nondeterministic_seeded)) {
+  if (op_->hasTag(at::Tag::nondeterministic_seeded)) {
     head_.flags |= flag(LogFlag::Draws);
   }
-  if (op_.hasTag(at::Tag::data_dependent_output)) {
+  if (op_->hasTag(at::Tag::data_dependent_output)) {
     head_.flags |= flag(LogFlag::ReadsValue);
   }
-  if (op_.hasTag(at::Tag::dynamic_output_shape)) {
+  if (op_->hasTag(at::Tag::dynamic_output_shape)) {
     head_.flags |= flag(LogFlag::DataSized);
   }
 }
@@ -156,7 +158,7 @@ void OpLogged::results(const torch::jit::Stack& stack) {
   if (head_.flags & flag(LogFlag::Unreadable)) {
     return;
   }
-  const c10::FunctionSchema& schema = op_.schema();
+  const c10::FunctionSchema& schema = op_->schema();
   const auto& returns = schema.returns();
   if (schema.is_varret() || stack.size() < returns.size()) {
     head_.flags |= flag(LogFlag::Unreadable);
@@ -363,14 +365,53 @@ void OpLogged::tensor(const at::Tensor& t) {
   values_.push_back(out);
 }
 
-void OpLogged::send() noexcept {
+bool OpLogged::call(
+    std::int64_t index,
+    const std::uintptr_t* args,
+    std::size_t n_args,
+    const std::uintptr_t* outs,
+    std::size_t n_outs) noexcept {
+  OpLogged record;
+  try {
+    record.head_.word = word();
+    record.head_.flags |= flag(LogFlag::Call);
+    LogValue which{};
+    which.kind = LogKind::Int;
+    which.i = index;
+    record.values_.push_back(which);
+    for (std::size_t i = 0; i < n_args + n_outs; i++) {
+      if (i == n_args) {
+        record.head_.args = static_cast<std::uint32_t>(record.values_.size());
+      }
+      // (By its type alone: no code of the program runs for the answer.)
+      const at::Tensor* t = tensor_by_type(i < n_args ? args[i] : outs[i - n_args]);
+      if (t == nullptr) {
+        throw std::invalid_argument("no tensor");
+      }
+      record.tensor(*t);
+    }
+    if (n_outs == 0) {
+      record.head_.args = static_cast<std::uint32_t>(record.values_.size());
+    }
+  } catch (...) {
+    record.head_.flags |= flag(LogFlag::Unreadable);
+  }
+  return record.send();
+}
+
+bool OpLogged::send() noexcept {
   sent_ = true;
   bool taken = false;
   try {
-    const c10::OperatorName& name = op_.operator_name();
+    ::rust::Str name("vm::call");
+    ::rust::Str overload("");
+    if (op_ != nullptr) {
+      name = ::rust::Str(op_->operator_name().name);
+      overload = ::rust::Str(op_->operator_name().overload_name);
+    }
     taken = on_oplog_op(
-        name.name,
-        name.overload_name,
+        name,
+        overload,
         head_,
         ::rust::Slice<const LogValue>(values_.data(), values_.size()),
         ::rust::Slice<const LogTensor>(tensors_.data(), tensors_.size()),
@@ -384,6 +425,20 @@ void OpLogged::send() noexcept {
     for (const LogTensor& t : tensors_) {
       oplog_let_go(t);
     }
+  }
+  return taken;
+}
+
+bool oplog_call(
+    std::int64_t index,
+    const std::uintptr_t* args,
+    std::size_t n_args,
+    const std::uintptr_t* outs,
+    std::size_t n_outs) noexcept {
+  try {
+    return OpLogged::call(index, args, n_args, outs, n_outs);
+  } catch (...) {
+    return false;
   }
 }
 

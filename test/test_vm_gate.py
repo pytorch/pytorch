@@ -167,6 +167,7 @@ class TestVmGateCallSites(TestCase):
         "exec/shown.rs",
         "exec/torch_ops.rs",
         "exec/trampoline.rs",
+        "exec/unlogged.rs",
         "exec/value_reads.rs",
         "exec/writes.rs",
     ]
@@ -14022,6 +14023,7 @@ BRIDGE_FUNCTIONS = {
     "oplog_let_go": ("edge", "two weak counts given back: nothing to answer"),
     "oplog_alive": ("edge", "a wrapper that cannot be made is 0: not alive"),
     "oplog_object": ("edge", "an enumerator torch has no object for: 0"),
+    "oplog_call": ("edge", "a record that cannot be made is not taken: false"),
 }
 BRIDGE_HELPERS = {"sync": "bf1f8374d407", "identify": "64695ad972a4"}
 # The other way: what C++ calls of Rust. A panic in one ends the process.
@@ -30126,7 +30128,13 @@ instantiate_parametrized_tests(TestVmTensorClassChanges)
 
 
 if CHECKS_HAS_VM:
-    from torch._rust import _oplog, _oplog_abandon, _oplog_id, _oplog_paused
+    from torch._rust import (
+        _oplog,
+        _oplog_abandon,
+        _oplog_call,
+        _oplog_id,
+        _oplog_paused,
+    )
 
 
 def oplog_shape(log, inputs):
@@ -30594,6 +30602,45 @@ class TestVmOpLog(TestCase):
         # A paused window logs nothing, and goes on behind the pause.
         _, log = _oplog(lambda: _oplog_paused(torch.neg, x + 1) * 2)
         self.assertEqual([op["name"] for op in log["ops"]], ["aten::add", "aten::mul"])
+
+    def test_a_call_that_is_no_operator_is_one_record(self):
+        x, y = self.inputs()
+        kept = []
+
+        def callee(t):
+            # Python frames and operators under the pause: none is the log's.
+            kept.append(t.cos().sum().item())
+            return t * 2, t
+
+        def body():
+            a = x + y
+            b, same = _oplog_paused(callee, a)
+            _oplog_call(7, [a], [b, same])
+            return b.sin(), a, b
+
+        (_, a, b), log = _oplog(body)
+        self.assertIsNone(log["abandoned"])
+        self.assertEqual(len(kept), 1)
+        add, call, sin = log["ops"]
+        self.assertEqual(
+            (add["name"], call["name"], sin["name"]),
+            ("aten::add", "vm::call", "aten::sin"),
+        )
+        self.assertEqual(
+            (call["flags"], call["below"], call["writes"]), (("call",), 0, ())
+        )
+        self.assertEqual(call["word"], log["word"])
+        self.assertEqual(call["args"][0], ("int", 7))
+        ids = [
+            [v[1]["id"] for v in values] for values in (call["args"][1:], call["outs"])
+        ]
+        self.assertEqual(ids, [[_oplog_id(a)], [_oplog_id(b), _oplog_id(a)]])
+        self.assertEqual(sin["args"][0][1]["id"], _oplog_id(b))
+        self.assertEqual(call["outs"][0][1]["sizes"], tuple(b.shape))
+        # What is no tensor makes the record unreadable; no window: nothing.
+        _, log = _oplog(lambda: _oplog_call(0, [x, 3], []))
+        self.assertEqual([op["flags"] for op in log["ops"]], [("unreadable", "call")])
+        self.assertIsNone(_oplog_call(0, [x], [y]))
 
     def test_a_second_window_is_refused_and_an_abandoned_one_is_empty(self):
         x, y = self.inputs()
@@ -35909,6 +35956,1502 @@ class TestVmResultsAskForNoPointer(TestCase):
 
 
 instantiate_device_type_tests(TestVmResultsAskForNoPointer, globals())
+
+
+# One program per cell: `f` and, for a cell with state, `make()`; `extra(call)`
+# gives what `f` is handed behind the tensor. LOG is the program's record of
+# what it saw and when (cleared before each call, compared with eager's).
+LOGTRACE_HEAD = """
+import collections, gc, traceback
+import numpy, torch
+import torch.nn.functional as F
+LOG = []
+ORIG_APPLY = torch.autograd.Function.__dict__["apply"]
+def look():
+    from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+    return [len(_get_current_dispatch_mode_stack()), torch._C._len_torch_function_stack(),
+            torch._C._has_torch_function((1.0,)), torch.autograd.Function.__dict__["apply"] is ORIG_APPLY,
+            "__init__" in torch.autograd.function.BackwardCFunction.__dict__]
+class Dies:
+    def __init__(self, t, s):
+        self.t = t
+        self.s = s
+    def __del__(self):
+        LOG.append(["del", hasattr(self, "t"), type(getattr(self, "s", None)).__name__, look()])
+class Twice(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        LOG.append(["forward", look()])
+        return x * 2
+    @staticmethod
+    def backward(ctx, g):
+        return g * 2
+W = torch.linspace(-1, 1, 64).reshape(8, 8)
+torch.manual_seed(0)
+LIN = torch.nn.Linear(8, 8)
+"""
+LOGTRACE_TAIL = "\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+# Each must get a region that RUNS, with eager's results on new inputs.
+LOGTRACE_ORDINARY = {
+    "arithmetic": "def f(x):\n    z = x.sin() * 2 + 1",
+    "matmul": "def f(x):\n    z = (x @ W).relu() + x",
+    "linear": "def f(x):\n    z = F.gelu(LIN(x)) * 2",
+    "views": "def f(x):\n    z = x.t()[1:, :].reshape(-1, 4) * 2",
+    "narrow": "def f(x):\n    z = x.narrow(1, 1, 3).sum(1, keepdim=True) * x + x.select(0, 0)",
+    "inplace_made": "def f(x):\n    z = x * 2\n    z.add_(1).mul_(x)",
+    "reduce": "def f(x):\n    z = x - x.mean(1, keepdim=True) / (x.std() + 1)",
+    "cat": "def f(x):\n    z = torch.cat([x, x * 2], 0).sum(0, keepdim=True) + x",
+    "stack": "def f(x):\n    z = torch.stack([x, x.cos()]).max(0).values * 2",
+    "where": "def f(x):\n    z = torch.where(x > 0, x, x * 0.1).clamp(-1, 1)",
+    "softmax": "def f(x):\n    z = x.softmax(-1) * x.log_softmax(0)",
+    "dtype": "def f(x):\n    z = (x.double() * 2).float() + x.int().float()",
+    "float_arg": "def f(x, rate):\n    z = x.sin() * rate + rate * 2.0\nEXTRA = lambda call: (0.5,)",
+    "int_arg": "def f(x, n):\n    z = x.sin().roll(n, 1) * n\nEXTRA = lambda call: (3,)",
+    "shape": "def f(x):\n    n = x.shape[1]\n    z = x.reshape(n, -1).sin() * n",
+    "loop": "def f(x):\n    z = x\n    for k in range(3):\n        z = z.sin() * 2 + k",
+    "constant": "def f(x):\n    z = x * W + W.sum()",
+    "bmm": "def f(x):\n    z = torch.bmm(x.unsqueeze(0), W.unsqueeze(0)).squeeze(0) + x",
+    "no_grad": "def f(x):\n    with torch.no_grad():\n        z = x.sin() * 2 + 1\n        z = z.cos() * z",
+    "module_buffer": "def f(x):\n    z = F.batch_norm(x, W[0].clone(), W[1].abs() + 1, training=False) * 2",
+}  # fmt: skip
+# The families a trace as an ordinary run ends by construction, and what the
+# operator log cannot see. Each: eager's results, eager's LOG, per call.
+LOGTRACE_CELLS = {
+    # An object with a finalizer made and dropped in a block that is no
+    # region: it dies once, whole, in the program's own state.
+    "dies_once": "def f(x, s):\n    y = x * 2.0 + 1.0\n    d = Dies(y, s * 2.0)\n    del d\n    z = (y * s).relu() + y\nEXTRA = lambda call: (0.5 + call,)",
+    # A float a block is handed and stores: a float, never a stand-in.
+    "float_stored": "class S:\n    rate = 0.0\ndef f(x, s):\n    S.rate = s * 2.0\n    LOG.append([type(S.rate).__name__, S.rate])\n    z = x.sin() * S.rate\nEXTRA = lambda call: (0.5 + call,)",
+    "float_in_list": "KEPT = []\ndef f(x, s):\n    KEPT.append(s * 2.0)\n    LOG.append([type(KEPT[-1]).__name__, len(KEPT)])\n    z = x.sin() * KEPT[-1]\nEXTRA = lambda call: (0.5 + call,)",
+    # Writes in front of something no region does: made once, never undone.
+    "dict_then_read": "D = {}\ndef f(x):\n    D['n'] = D.get('n', 0) + 1\n    D.setdefault('k', []).append(D['n'])\n    k = x.sum().item()\n    LOG.append([D['n'], list(D['k'])])\n    z = x.sin() * k",
+    "ordered_then_read": "D = collections.OrderedDict()\ndef f(x):\n    D[len(D)] = 1\n    D.move_to_end(0)\n    k = x.sum().item()\n    LOG.append(list(D))\n    z = x.sin() * k",
+    "list_then_read": "L = []\ndef f(x):\n    L.append(len(L))\n    L.insert(0, -1)\n    k = x.sum().item()\n    LOG.append(list(L))\n    z = x.sin() * k",
+    "set_then_read": "S = set()\ndef f(x):\n    S.add(len(S))\n    S.discard(1)\n    k = x.sum().item()\n    LOG.append(sorted(S))\n    z = x.sin() * k",
+    # An exception of the program's inside a traced body: caught where the
+    # program catches it, with nothing of the engine in its traceback.
+    "raises_caught": "def g(x, k):\n    if k == 3:\n        raise ValueError(k)\n    return x * 2\ndef f(x, k):\n    z = x.sin()\n    try:\n        z = g(z, k) + 1\n    except ValueError as e:\n        LOG.append([n.name for n in traceback.extract_tb(e.__traceback__)])\n        z = z - 1\nEXTRA = lambda call: (call,)",
+    "raises_out": "def f(x, k):\n    z = x.sin() * 2\n    if k == 3:\n        raise KeyboardInterrupt\n    z = z + 1\nEXTRA = lambda call: (call,)",
+    # No tracer state is on while the program's code runs.
+    "no_tracer_state": "def f(x):\n    z = x.sin() * 2\n    LOG.append(look())\n    z = z + 1",
+    "custom_function": "def f(x):\n    z = Twice.apply(x.sin()) + 1\n    LOG.append(look())",
+    # A tensor's value read with no operator, or by one the log refuses:
+    # never a constant of a graph.
+    "tolist": "def f(x):\n    k = x[0].tolist()[0]\n    z = x.sin() * k",
+    "numpy": "def f(x):\n    k = float(x.numpy()[0, 0])\n    z = x.sin() * k",
+    "array": "def f(x):\n    k = float(numpy.asarray(x)[0, 0])\n    z = x.sin() * k",
+    "array_method": "def f(x):\n    k = float(x.__array__()[0, 0])\n    z = x.sin() * k",
+    "item": "def f(x):\n    k = x.sum().item()\n    z = x.sin() * k",
+    "float_of": "def f(x):\n    k = float(x[0, 0])\n    z = x.sin() * k",
+    "bool_of": "def f(x):\n    k = 2.0 if x[0, 0] > 0 else 3.0\n    z = x.sin() * k",
+    "index_of": "def f(x):\n    k = [2.0, 3.0][(x[0, 0] > 0).long()]\n    z = x.sin() * k",
+    "bytes_of": "def f(x):\n    k = float(bytes((x[0, :2] > 0).to(torch.uint8))[0])\n    z = x.sin() * (k + 1)",
+    "memoryview_of": "def f(x):\n    try:\n        k = float(memoryview(x)[0])\n    except TypeError:\n        k = float(x[0, 0])\n    z = x.sin() * k",
+    "dlpack": "def f(x):\n    k = float(torch.from_dlpack(x.__dlpack__())[0, 0])\n    z = x.sin() * k",
+    "to_dlpack": "def f(x):\n    k = float(torch.from_dlpack(torch.utils.dlpack.to_dlpack(x))[0, 0])\n    z = x.sin() * k",
+    "data": "def f(x):\n    k = x.data[0, 0] * 1.0\n    z = x.sin() * k",
+    "storage": "def f(x):\n    k = float(x.untyped_storage()[0])\n    z = x.sin() * (k + 1)",
+    # The same reads on a way no call took before the traced one: the trace
+    # is abandoned where it meets them, and the instruction runs.
+    "late_tolist": "def read(y, how):\n    if how:\n        return y[0].tolist()[0]\n    return 2.0\ndef f(x, how):\n    z = x.sin() * read(x, how) + 1\nEXTRA = lambda call: (call >= 3,)",
+    "late_numpy": "def read(y, how):\n    if how:\n        return float(y.numpy()[0, 0])\n    return 2.0\ndef f(x, how):\n    z = x.sin() * read(x, how) + 1\nEXTRA = lambda call: (call >= 3,)",
+    "late_data": "def read(y, how):\n    if how:\n        return y.data[0, 0] * 1.0\n    return 2.0\ndef f(x, how):\n    z = x.sin() * read(x, how) + 1\nEXTRA = lambda call: (call >= 3,)",
+    "late_write": "def poke(y, how):\n    if how:\n        y.numpy()[0, 0] += 1.0\n    return y\ndef f(x, how):\n    z = poke(x.sin() * 2, how) + 1\nEXTRA = lambda call: (call >= 3,)",
+    "late_requires_grad": "def mark(y, how):\n    if how:\n        y.requires_grad_()\n    return y\ndef f(x, how):\n    z = mark(x.sin() * 2, how) + 1\n    LOG.append(z.requires_grad)\nEXTRA = lambda call: (call >= 3,)",
+    # A tensor made from Python data is no constant of a graph (v1).
+    "from_data": "def f(x):\n    z = x.sin() + torch.tensor([float(x.shape[1])] * 8)",
+}  # fmt: skip
+LOGTRACE_CHILD = """
+import json, sys
+import torch
+import torch.vm as vm
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+# The program twice, each with a state of its own: eager's and the engine's.
+eager, ns = {}, {}
+exec(sys.argv[1], eager)
+exec(sys.argv[1], ns)
+g = torch.vm(ns["f"], passes=EARLY)
+
+def run(of, fn, call):
+    of["LOG"].clear()
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    try:
+        out = fn(x, *of.get("EXTRA", lambda call: ())(call))
+        out = out.detach().tolist() if isinstance(out, torch.Tensor) else out
+    except BaseException as e:
+        out = type(e).__name__
+    return out, json.loads(json.dumps(of["LOG"]))
+
+same, moments = [], []
+for call in range(10):
+    want, wanted = run(eager, eager["f"], call)
+    got, seen = run(ns, g, call)
+    same.append(want == got)
+    moments.append(wanted == seen)
+places = [[r["where"], r["state"], r.get("why"), r.get("runs", 0)] for r in vm.regions(g)]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "moments": moments, "places": places}))
+"""
+
+
+def logtrace_child(source, mode="log"):
+    """What a child process under TORCH_RUST_TRACE=``mode`` says of one
+    program: per call whether its result and its LOG are eager's, and the
+    places of every function it ran."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env.update({"TORCH_RUST_TRACE": mode} if mode else {})
+    command = [sys.executable, "-c", LOGTRACE_CHILD, LOGTRACE_HEAD + source]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(f"under {mode}: {ran.stderr[-2000:]}")
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTrace(TestCase):
+    """TORCH_RUST_TRACE=log: a place is traced by an ORDINARY run of its
+    body under a window of the operator log, and its graph is built from
+    the log afterwards. Nothing runs twice, nothing is taken back, no code
+    of the program runs in a tracer's state, and what the log cannot see is
+    no region. Each cell is one program in a process of its own, compared
+    with eager call by call on new inputs."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("program", list(LOGTRACE_ORDINARY))
+    def test_a_region_runs_with_eagers_results(self, program):
+        source = LOGTRACE_ORDINARY[program]
+        head, _, rest = source.partition("\nEXTRA")
+        said = logtrace_child(head + LOGTRACE_TAIL + ("EXTRA" + rest if rest else ""))
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 10)
+        ran = [p for p in said["places"] if p[1] == "region" and p[3] > 0]
+        self.assertTrue(ran, msg=str(said["places"]))
+
+    @parametrize("program", list(LOGTRACE_CELLS))
+    def test_what_eager_does(self, program):
+        source = LOGTRACE_CELLS[program]
+        head, _, rest = source.partition("\nEXTRA")
+        said = logtrace_child(head + LOGTRACE_TAIL + ("EXTRA" + rest if rest else ""))
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 10, msg=str(said["places"]))
+        self.assertEqual(said["moments"], [True] * 10, msg=str(said["places"]))
+
+    @parametrize("program", ["late_tolist", "late_numpy", "late_data", "late_write"])
+    def test_an_abandoned_trace_says_why(self, program):
+        source = LOGTRACE_CELLS[program]
+        head, _, rest = source.partition("\nEXTRA")
+        said = logtrace_child(head + LOGTRACE_TAIL + "EXTRA" + rest)
+        whys = [p[2] or "" for p in said["places"] if p[1] != "region"]
+        self.assertTrue(
+            any("no call before it" in w or "operator log" in w for w in whys),
+            msg=str(said["places"]),
+        )
+
+    def test_the_default_is_todays_trace(self):
+        source = LOGTRACE_ORDINARY["arithmetic"] + LOGTRACE_TAIL
+        for mode in (None, "fx"):
+            said = logtrace_child(source, mode)
+            self.assertEqual((said["mode"], said["same"]), ("fx", [True] * 10))
+
+
+instantiate_parametrized_tests(TestVmLogTrace)
+
+
+INFLIGHT_HEAD = "\nimport gc, weakref\nimport torch\nLOG = []\nRAN = [0]\nOUT = []\nG = [1.0]\nACC = torch.zeros(8)\nA = torch.linspace(0, 1, 8)\nB = torch.ones(8)\nclass Fin:\n    def __init__(self, t):\n        self.t = t\n    def __del__(self):\n        RAN[0] += 1\n        ACC.add_(1.0)\nclass FinT:\n    # Only an operator: no store of its own.\n    def __init__(self, t):\n        self.t = t\n    def __del__(self):\n        ACC.add_(1.0)\nclass FinG:\n    # Changes a global the block reads behind the death.\n    def __init__(self, t):\n        self.t = t\n    def __del__(self):\n        RAN[0] += 1\n        G[0] = G[0] + 1.0\nclass Plain:\n    pass\nclass Holder:\n    def __init__(self):\n        self.items = []\n        self.d = {}\n        self.o = None\nH = Holder()\nKEEP = []\ndef new(kind, call):\n    return kind(A * (call + 1))\ndef cb(ref):\n    RAN[0] += 1\n    ACC.add_(1.0)\n# Which calls the object dies in: the observed calls, the traced one, and every second call behind it.\ndef armed(call):\n    return call < 5 or call % 2 == 0\n"
+INFLIGHT_TAIL = "\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+# The pass list each program of INFLIGHT_DEATHS runs under: with the pass
+# that takes writes, a store that kills is inside a place.
+INFLIGHT_EFFECTS = ['del_attr', 'del_attr_op', 'dict_pop', 'dict_store', 'dict_store_op', 'list_clear', 'list_setitem', 'list_setitem_op', 'made_list_store', 'made_obj_store', 'setattr_call', 'store_attr', 'store_attr_op']  # fmt: skip
+# An object dies inside an instruction of the function: its finalizer (or the\n# callback of a weak reference to it) runs an operator, counts, or changes a\n# global the function reads. PREP arms what dies before a call; `armed` says\n# in which calls.
+INFLIGHT_DEATHS = {
+    'list_clear': 'def PREP(call):\n    H.items.append(new(Fin, call) if armed(call) else None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1',
+    'list_clear_global': 'def PREP(call):\n    H.items.append(new(FinG, call) if armed(call) else None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y * G[0] + 1',
+    'list_clear_alive': 'def PREP(call):\n    o = new(Fin, call)\n    H.items.append(o)\n    if not armed(call):\n        KEEP.append(o)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1',
+    'dict_pop': "def PREP(call):\n    H.d['k'] = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d.pop('k')\n    z = y + 1",
+    'dict_clear': "def PREP(call):\n    H.d['k'] = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d.clear()\n    z = y + 1",
+    'dict_store': "def PREP(call):\n    H.d['k'] = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d['k'] = None\n    z = y + 1",
+    'del_attr': 'def PREP(call):\n    H.o = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    del H.o\n    z = y + 1',
+    'store_attr': 'def PREP(call):\n    H.o = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.o = None\n    z = y + 1',
+    'setattr_call': "def PREP(call):\n    H.o = new(Fin, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    setattr(H, 'o', None)\n    z = y + 1",
+    'with_end': 'class Ctx:\n    def __init__(self, o):\n        self.o = o\n    def __enter__(self):\n        return self\n    def __exit__(self, *a):\n        self.o = None\n        return False\ndef PREP(call):\n    pass\ndef f(x, on):\n    y = x.sin() * 2\n    with Ctx(Fin(y) if on else None):\n        y = y + 1\n    z = y + 1\nEXTRA = lambda call: (armed(call),)',
+    'weakref_cb': 'def PREP(call):\n    if armed(call):\n        o = Plain()\n        H.o = weakref.ref(o, cb)\n        H.items.append(o)\n    else:\n        H.items.append(None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1',
+    'tensor_weakref_cb': 'def PREP(call):\n    if armed(call):\n        t = A.clone()\n        H.o = weakref.ref(t, cb)\n        H.items.append(t)\n    else:\n        H.items.append(None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1',
+    'list_setitem': 'def PREP(call):\n    H.items[:] = [new(Fin, call) if armed(call) else None]\ndef f(x):\n    y = x.sin() * 2\n    H.items[0] = None\n    z = y + 1',
+    'arg_temp': 'def take(o, y):\n    return y + 1\ndef PREP(call):\n    pass\ndef f(x, on):\n    y = x.sin() * 2\n    z = take(Fin(y) if on else None, y)\nEXTRA = lambda call: (armed(call),)',
+    'list_clear_op': 'def PREP(call):\n    H.items.append(new(FinT, call) if armed(call) else None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1',
+    'dict_pop_op': "def PREP(call):\n    H.d['k'] = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d.pop('k')\n    z = y + 1",
+    'dict_clear_op': "def PREP(call):\n    H.d['k'] = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d.clear()\n    z = y + 1",
+    'dict_store_op': "def PREP(call):\n    H.d['k'] = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.d['k'] = None\n    z = y + 1",
+    'del_attr_op': 'def PREP(call):\n    H.o = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    del H.o\n    z = y + 1',
+    'store_attr_op': 'def PREP(call):\n    H.o = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    H.o = None\n    z = y + 1',
+    'setattr_call_op': "def PREP(call):\n    H.o = new(FinT, call) if armed(call) else None\ndef f(x):\n    y = x.sin() * 2\n    setattr(H, 'o', None)\n    z = y + 1",
+    'list_setitem_op': 'def PREP(call):\n    H.items[:] = [new(FinT, call) if armed(call) else None]\ndef f(x):\n    y = x.sin() * 2\n    H.items[0] = None\n    z = y + 1',
+    'made_list_store': 'def PREP(call):\n    H.o = new(FinT, call) if armed(call) else None\ndef take():\n    o, H.o = H.o, None\n    return o\ndef f(x):\n    y = x.sin() * 2\n    box = [None]\n    box[0] = take()\n    box[0] = None\n    z = y + 1',
+    'made_list_clear': 'def PREP(call):\n    pass\ndef f(x, on):\n    y = x.sin() * 2\n    box = [FinT(y)] if on else [None]\n    box.clear()\n    z = y + 1\nEXTRA = lambda call: (armed(call),)',
+    'made_obj_store': 'def PREP(call):\n    pass\ndef f(x, on):\n    y = x.sin() * 2\n    p = Plain()\n    p.o = FinT(y) if on else None\n    p.o = None\n    z = y + 1\nEXTRA = lambda call: (armed(call),)',
+    'temp_in_call': 'def PREP(call):\n    pass\ndef f(x):\n    y = x.sin() * 2\n    n = len([FinT(y)])\n    z = y + n',
+    'temp_arg_op': 'def take(o, y):\n    return y + 1\ndef PREP(call):\n    pass\ndef f(x):\n    y = x.sin() * 2\n    z = take(FinT(y), y)',
+    'temp_in_tuple': 'def PREP(call):\n    pass\ndef f(x):\n    y = x.sin() * 2\n    n = isinstance((FinT(y), 1), tuple)\n    z = y + n',
+}  # fmt: skip
+# A frame the instruction in flight names: each must get a region that RUNS.
+INFLIGHT_NAMED = {
+    'function': 'def g(y):\n    return y * 2\ndef f(x):\n    y = x.sin() * 2\n    z = g(y) + 1',
+    'method': 'class P:\n    def m(self, y):\n        return y * 2\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = Q.m(y) + 1',
+    'instance_call': 'class P:\n    def __call__(self, y):\n        return y * 2\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = Q(y) + 1',
+    'module_call': 'torch.manual_seed(0)\nM = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Tanh())\ndef f(x):\n    y = x.sin() * 2\n    z = M(y) + 1',
+    'class_init': 'class P:\n    def __init__(self, y):\n        self.y = y * 2\ndef f(x):\n    y = x.sin() * 2\n    z = P(y).y + 1',
+    'property': 'class P:\n    def __init__(self):\n        self.k = 2.0\n    @property\n    def twice(self):\n        return self.k * 2\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = y * Q.twice + 1',
+    'getattr_hook': 'class P:\n    def __getattr__(self, name):\n        return 3.0\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = y * Q.absent + 1',
+    'classmethod': 'class P:\n    @classmethod\n    def c(cls, y):\n        return y * 2\n    @staticmethod\n    def s(y):\n        return y + 1\ndef f(x):\n    y = x.sin() * 2\n    z = P.s(P.c(y)) + 1',
+    'partial': 'import functools\ndef g(k, y):\n    return y * k\nH2 = functools.partial(g, 2.0)\ndef f(x):\n    y = x.sin() * 2\n    z = H2(y) + 1',
+    'key_function': 'def k(v):\n    return -v\ndef f(x):\n    y = x.sin() * 2\n    z = y * sorted([1.0, 3.0, 2.0], key=k)[0] + 1',
+    'items_compare': 'class P:\n    def __init__(self, v):\n        self.v = v\n    def __lt__(self, other):\n        return self.v < other.v\ndef f(x):\n    y = x.sin() * 2\n    z = y * sorted([P(2.0), P(1.0)])[0].v + 1',
+    'length_and_item': 'class P:\n    def __len__(self):\n        return 3\n    def __getitem__(self, i):\n        return 2.0 + i\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = y * len(Q) + Q[1]',
+    'descriptor': 'class D:\n    def __get__(self, obj, cls):\n        return 2.0\nclass P:\n    d = D()\nQ = P()\ndef f(x):\n    y = x.sin() * 2\n    z = y * Q.d + 1',
+}  # fmt: skip
+# A frame C code enters for a function the instruction does not show.
+INFLIGHT_UNNAMED = {
+    'map_object': 'def g(v):\n    return v * 2.0\ndef f(x):\n    y = x.sin() * 2\n    z = y * sum(map(g, (1.0, 2.0))) + 1',
+    'zip_of_generators': 'def gen(n):\n    for k in range(n):\n        yield k + 1.0\ndef f(x):\n    y = x.sin() * 2\n    z = y\n    for a, b in zip(gen(2), gen(2)):\n        z = z * a + b',
+}  # fmt: skip
+INFLIGHT_CHILD = """
+import json, sys
+import torch
+import torch.vm as vm
+
+LIST = (*vm.DEFAULT_PASSES, vm.passes.Effects()) if sys.argv[2] == "effects" else vm.DEFAULT_PASSES
+EARLY = vm.configure(LIST, regions={"at": 3, "observe": 1}, pure_calls=1)
+# The program twice, each with a state of its own: eager's and the engine's.
+eager, ns = {}, {}
+exec(sys.argv[1], eager)
+exec(sys.argv[1], ns)
+g = torch.vm(ns["f"], passes=EARLY)
+
+def run(of, fn, call):
+    of.get("PREP", lambda call: None)(call)
+    x = torch.randn(8, generator=torch.Generator().manual_seed(call))
+    try:
+        out = fn(x, *of.get("EXTRA", lambda call: ())(call))
+        out = out.detach().tolist() if isinstance(out, torch.Tensor) else out
+    except BaseException as e:
+        out = type(e).__name__
+    return [out, of["RAN"][0], of["ACC"].tolist(), of["G"][0]]
+
+same = []
+for call in range(10):
+    want = run(eager, eager["f"], call)
+    got = run(ns, g, call)
+    same.append([a == b for a, b in zip(want, got)])
+places = [[r["where"], r["state"], r.get("why"), r.get("runs", 0)] for r in vm.regions(g)]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "places": places}))
+"""
+
+
+def inflight_child(source, effects=False):
+    """What a child process under TORCH_RUST_TRACE=log says of one program:
+    per call whether its result, the finalizer's count, the tensor the
+    finalizer adds to and the global it changes are eager's, and the places
+    of every function it ran."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env["TORCH_RUST_TRACE"] = "log"
+    head, _, rest = source.partition("\nEXTRA")
+    program = INFLIGHT_HEAD + head + INFLIGHT_TAIL + ("EXTRA" + rest if rest else "")
+    command = [
+        sys.executable,
+        "-c",
+        INFLIGHT_CHILD,
+        program,
+        "effects" if effects else "plain",
+    ]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(f"under log: {ran.stderr[-2000:]}")
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceFramesInFlight(TestCase):
+    """TORCH_RUST_TRACE=log: a frame entered inside an instruction in
+    flight is the instruction's only where the instruction names its
+    function (exec/foreign.rs). The finalizer of an object that dies under
+    the instruction, the callback of a weak reference and a function C code
+    holds are not named: the window is abandoned before the frame runs, and
+    no operator of theirs is in a region. Each cell is one program in a
+    process of its own, compared with eager call by call."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("program", list(INFLIGHT_DEATHS))
+    def test_a_death_inside_an_instruction_is_eagers(self, program):
+        said = inflight_child(INFLIGHT_DEATHS[program], program in INFLIGHT_EFFECTS)
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [[True] * 4] * 10, msg=str(said["places"]))
+
+    def test_a_region_runs_where_nothing_dies(self):
+        source = "def PREP(call):\n    H.items.append(None)\ndef f(x):\n    y = x.sin() * 2\n    H.items.clear()\n    z = y + 1"
+        said = inflight_child(source)
+        self.assertEqual(said["same"], [[True] * 4] * 10, msg=str(said["places"]))
+        ran = [p for p in said["places"] if p[1] == "region" and p[3] > 0]
+        self.assertTrue(ran, msg=str(said["places"]))
+
+    @parametrize("program", list(INFLIGHT_NAMED))
+    def test_a_named_frame_is_in_a_region_that_runs(self, program):
+        said = inflight_child(INFLIGHT_NAMED[program])
+        self.assertEqual(said["same"], [[True] * 4] * 10, msg=str(said["places"]))
+        ran = [
+            p
+            for p in said["places"]
+            if p[0].startswith("f:") and p[1] == "region" and p[3] > 0
+        ]
+        self.assertTrue(ran, msg=str(said["places"]))
+        whys = [p[2] or "" for p in said["places"]]
+        self.assertFalse(
+            [w for w in whys if "does not name" in w], msg=str(said["places"])
+        )
+
+    @parametrize("program", list(INFLIGHT_UNNAMED))
+    def test_an_unnamed_frame_abandons_and_says_why(self, program):
+        said = inflight_child(INFLIGHT_UNNAMED[program])
+        self.assertEqual(said["same"], [[True] * 4] * 10, msg=str(said["places"]))
+        whys = [p[2] or "" for p in said["places"]]
+        self.assertTrue(
+            [w for w in whys if "does not name" in w], msg=str(said["places"])
+        )
+
+
+instantiate_parametrized_tests(TestVmLogTraceFramesInFlight)
+
+
+# Run in a child process: every C member of torch.Tensor and of its C base
+# (methods, slots, getsets, members) and every C function of torch._C is
+# called on small tensors under an open window of the operator log, with
+# arguments tried from a fixed list until a call is taken. Per member: was
+# it called; and did it, with no record of the log that accounts for it,
+# hand out a value that depends on the tensor's values ("value"), a tensor
+# on the tensor's memory ("shares"), something that is no tensor and follows
+# a write to the tensor ("follows"), or change what the tensor is
+# ("changed").
+UNLOGGED_PROBE = """
+import json, sys, warnings
+import torch
+warnings.simplefilter("ignore")
+oplog, ident = torch._rust._oplog, torch._rust._oplog_id
+C_KINDS = ("method_descriptor", "wrapper_descriptor", "classmethod_descriptor", "builtin_function_or_method")
+C_LOADS = ("getset_descriptor", "member_descriptor")
+SKIP = set(json.loads(sys.argv[1]))
+
+def fresh(seed, shape):
+    if shape == 0:
+        return torch.arange(12, dtype=torch.float32).reshape(3, 4) * 0.5 + seed
+    if shape == 1:
+        return torch.tensor(1.5 + seed)
+    if shape == 2:
+        return torch.arange(9, dtype=torch.float32).reshape(3, 3) * 0.5 + seed + torch.eye(3)
+    if shape == 3:
+        return torch.arange(4) + int(seed) + 1
+    return torch.tensor([True, False, True]) if seed == 0.0 else torch.tensor([False, True, True])
+
+def state(t):
+    return (tuple(t.shape), str(t.dtype), str(t.device), t.requires_grad, t.grad_fn is None, t.is_leaf, t._version, t.grad is None)
+
+def leaves(r, found, depth=0):
+    if isinstance(r, (tuple, type([]))) and depth < 3:
+        for x in r:
+            leaves(x, found, depth + 1)
+    else:
+        found.append(r)
+
+def shown(r):
+    # A picture of what is no tensor in a result, values included.
+    found = []
+    leaves(r, found)
+    out = []
+    for x in found:
+        if isinstance(x, torch.Tensor):
+            out.append("tensor")
+        elif isinstance(x, (int, float, bool, complex, str, bytes, type(None))):
+            out.append(x)
+        elif type(x).__name__ == "ndarray":
+            out.append(x.tolist())
+        elif type(x).__name__.endswith("Storage"):
+            out.append(x.tolist())
+        elif isinstance(x, (torch.Size, torch.dtype, torch.device, torch.layout, torch.memory_format)):
+            out.append(repr(x))
+        else:
+            out.append(type(x).__name__)
+    return out
+
+def candidates(t):
+    idx = torch.tensor([0, 1])
+    mask = t > 1
+    return [(), (t.clone(),), (0,), (1,), (0, 0), (0, 1), (2.0,), (True,), ((3, 4),), (3, 4), (12,), (torch.float64,), ("cpu",), (0, idx), (0, idx, t.clone().reshape(-1)[:2]), (mask,), (mask, 1.0), (idx,), ([0, 1],), (t.clone(), 0), (0, t.clone()), (None,), (1, 0, 1), (0, 0, 1), (t.clone(), t.clone()), (0, 1, 1), ((0,),)]
+
+def ids_of(outs, found):
+    for o in outs:
+        if o[0] == "tensor":
+            found.add(o[1]["id"])
+        elif o[0] == "list":
+            ids_of(o[1], found)
+
+def probe(get, shapes, patterns):
+    for shape in range(shapes):
+        for k in range(patterns):
+            t1, t2 = fresh(0.0, shape), fresh(100.0, shape)
+            before = state(t1)
+            try:
+                r1, log = oplog(get, t1, candidates(t1)[k])
+                r2, _ = oplog(get, t2, candidates(t2)[k])
+            except Exception:
+                continue
+            ops = log["ops"]
+            made = set()
+            for op in ops:
+                ids_of(op["outs"], made)
+            reads = any("reads_value" in op["flags"] or any(o[0] not in ("tensor", "list", "none") for o in op["outs"]) for op in ops)
+            what = []
+            if shown(r1) != shown(r2) and not reads:
+                what.append("value")
+            found = []
+            leaves(r1, found)
+            for x in found:
+                if isinstance(x, torch.Tensor) and x is not t1 and x.layout == torch.strided and t1.layout == torch.strided:
+                    if x.untyped_storage()._cdata == t1.untyped_storage()._cdata and ident(x) not in made:
+                        what.append("shares")
+            if state(t1) != before and not ops:
+                what.append("changed")
+            if any(type(x).__name__ == "ndarray" or type(x).__name__.endswith("Storage") for x in found):
+                a = shown(r1)
+                t1.add_(7)
+                if shown(r1) != a:
+                    what.append("follows")
+            return sorted(set(what))
+    return None
+
+flagged, uncalled, done = {}, [], set()
+for cls in (torch._C.TensorBase, torch.Tensor):
+    for name, member in vars(cls).items():
+        kind = type(member).__name__
+        if name in done or kind not in C_KINDS + C_LOADS:
+            continue
+        done.add(name)
+        if kind in C_LOADS:
+            what = probe(lambda t, a, name=name: getattr(t, name), 5, 1)
+        else:
+            what = probe(lambda t, a, name=name: getattr(t, name)(*a), 5, 27)
+        if what is None:
+            uncalled.append(name)
+        elif what:
+            flagged[name] = what
+functions = 0
+for name in sorted(vars(torch._C)):
+    member = vars(torch._C)[name]
+    if type(member).__name__ != "builtin_function_or_method" or name in SKIP:
+        continue
+    functions += 1
+    what = probe(lambda t, a, member=member: member(t), 1, 1)
+    if what:
+        flagged[name] = what
+print(json.dumps({"flagged": flagged, "uncalled": sorted(uncalled), "members": len(done), "functions": functions}))
+"""
+# Functions of torch._C that end the process, or leave it in another state,
+# when they are handed a tensor alone: not called by the probe.
+UNLOGGED_NOT_CALLED = [
+    "_any_output_is_alias_to_input_or_output", "_commit_update", "_cuda_tunableop_set_filename", "_get_value_trace",
+    "_jit_assert_is_instance", "_push_on_torch_dispatch_stack", "_push_on_torch_function_stack", "_replace_",
+    "_set_thread_name", "_set_value_trace", "_unsafe_reset_storage",
+]  # fmt: skip
+# The C members of torch.Tensor that no call of the probe's argument list
+# reaches (sparse, quantized and nested receivers, another device, a Python
+# callable, several tensors of fitting shapes). One that appears here anew
+# is looked at by hand: what it hands out is not held against the table.
+UNLOGGED_UNCALLED = [
+    "__delitem__", "__index__", "__new__", "__torch_dispatch__", "_autocast_to_full_precision",
+    "_autocast_to_reduced_precision", "_coalesced_", "_conj", "_dimI", "_dimV", "_indices", "_nested_tensor_size",
+    "_nested_tensor_storage_offsets", "_nested_tensor_strides", "_nnz", "_philox_normal_", "_philox_randint_",
+    "_philox_uniform_", "_sparse_mask_projection", "_to_dense", "_values", "addbmm", "addbmm_", "addmv", "addmv_",
+    "apply_", "as_strided", "as_strided_", "as_strided_scatter", "as_subclass", "baddbmm", "baddbmm_", "bmm",
+    "ccol_indices", "coalesce", "col_indices", "crow_indices", "cuda", "diagonal_scatter", "dsplit", "float_power_",
+    "geometric_", "imag", "index_fill", "index_fill_", "index_put", "index_put_", "index_reduce", "index_reduce_",
+    "indices", "int_repr", "ipu", "is_coalesced", "istft", "lu_solve", "map2_", "map_", "mtia", "mv",
+    "new_empty_strided", "new_full", "nonzero_static", "orgqr", "ormqr", "pin_memory", "put", "put_",
+    "q_per_channel_axis", "q_per_channel_scales", "q_per_channel_zero_points", "q_scale", "q_zero_point", "qscheme",
+    "record_stream", "resize_as_sparse_", "retain_grad", "row_indices", "scatter_reduce", "scatter_reduce_",
+    "select_scatter", "smm", "sparse_mask", "sparse_resize_", "sparse_resize_and_clear_", "split_with_sizes",
+    "sspaddmm", "stft", "to_padded_tensor", "unflatten", "unsafe_split_with_sizes", "values", "xpu",
+]  # fmt: skip
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceUnlogged(TestCase):
+    """What the operator log cannot see is ONE table (exec/unlogged.rs,
+    handed out by torch._rust._unlogged), and the table is whole: a C
+    member of torch.Tensor or a C function of torch._C that hands out a
+    tensor's values or memory, or changes the tensor, with no record of the
+    log that accounts for it, is listed there."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_what_hands_out_values_or_memory_with_no_record_is_listed(self):
+        command = [
+            sys.executable,
+            "-c",
+            UNLOGGED_PROBE,
+            json.dumps(UNLOGGED_NOT_CALLED),
+        ]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=1500)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        listed = {name for _, name, _ in torch._rust._unlogged()}
+        # (The same tensor handed back inside a tuple is no second tensor.)
+        unlisted = {
+            name: what
+            for name, what in said["flagged"].items()
+            if name not in listed and name != "_jit_flatten"
+        }
+        self.assertEqual(unlisted, {})
+        self.assertEqual(said["uncalled"], sorted(UNLOGGED_UNCALLED))
+        # The probe did see what the table is about.
+        for name in (
+            "tolist",
+            "numpy",
+            "untyped_storage",
+            "data_ptr",
+            "requires_grad_",
+            "data",
+            "_cdata",
+            "_pickle_save",
+        ):
+            self.assertIn(name, said["flagged"])
+        self.assertGreater(said["members"], 600)
+        self.assertGreater(said["functions"], 800)
+
+    def test_every_entry_is_of_this_torch(self):
+        base = vars(torch._C.TensorBase)
+        for how, name, why in torch._rust._unlogged():
+            self.assertTrue(why)
+            if how == "method":
+                self.assertIn(
+                    type(base[name]).__name__,
+                    ("method_descriptor", "wrapper_descriptor"),
+                    msg=name,
+                )
+            elif how == "load":
+                self.assertEqual(
+                    type(base[name]).__name__, "getset_descriptor", msg=name
+                )
+            else:
+                self.assertEqual(how, "function")
+                self.assertEqual(
+                    type(vars(torch._C)[name]).__name__,
+                    "builtin_function_or_method",
+                    msg=name,
+                )
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceRaiseOnly(TestCase):
+    """TORCH_RUST_TRACE=log: the last lines of nn.Module.__getattr__ (it
+    makes an AttributeError and raises it) are code like any other that a
+    trace is abandoned for: the place's next call runs them observed, and
+    a lookup that fails, which C code catches (hasattr), is in the region
+    of the call after. One program in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_a_failing_lookup_on_a_module_is_in_a_region(self):
+        source = "def f(x):\n    z = LIN(x.sin() * 2)\n    z = z + (1.0 if hasattr(LIN, 'absent') else 2.0)"
+        said = logtrace_child(source + LOGTRACE_TAIL)
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 10)
+        ran = [
+            p
+            for p in said["places"]
+            if p[0].startswith("f:") and p[1] == "region" and p[3] > 0
+        ]
+        self.assertTrue(ran, msg=str(said["places"]))
+        whys = [p[2] or "" for p in said["places"]]
+        self.assertFalse(
+            [w for w in whys if "Module.__getattr__" in w], msg=str(said["places"])
+        )
+
+
+# TORCH_RUST_TRACE=log: programs whose answer rests on WHICH object a float
+# is, or on its bits, walked over eight calls (the case is named on the
+# command line); in calls 4 to 6 the floats are other objects (or of other
+# bits) than in the rest. Per call: whether the result is eager's and how
+# many regions ran; then the places.
+LOGTRACE_WHICH_PROGRAM = r"""
+import json
+import math
+import sys
+
+import torch
+from torch import vm
+
+
+def body(x, a, b):
+    return ((x.sin() * a).cos() + b).tanh()
+
+
+def id_float(x, a, b):
+    y = ((x.sin() * a).cos() + b).tanh()
+    return y * (id(a) == id(b)) + 1
+
+
+def in_list(x, a, b):
+    y = ((x.sin() * 2.0).cos() + 1.0).tanh()
+    return y * (a in [b]) + 1
+
+
+def list_eq(x, a, b):
+    y = ((x.sin() * 2.0).cos() + 1.0).tanh()
+    return y * ([a] == [b]) + 1
+
+
+def dict_key(x, a, b):
+    y = ((x.sin() * 2.0).cos() + 1.0).tanh()
+    d = {a: 2.0}
+    return y * d.get(b, 0.0) + 1
+
+
+def pair_in(x, p):
+    y = ((x.sin() * 2.0).cos() + 1.0).tanh()
+    return y * (p[0] in [p[1]]) + 1
+
+
+def pair_is(x, p):
+    y = ((x.sin() * p[0]).cos() + p[1]).tanh()
+    return y * (p[0] is p[1]) + 1
+
+
+class Holder:
+    pass
+
+
+def attr_is(x, o):
+    y = ((x.sin() * o.a).cos() + o.b).tanh()
+    return y * (o.a is o.b) + 1
+
+
+def sign(x, a):
+    y = ((x.sin() * 2.0).cos() + a).tanh()
+    return y + math.copysign(1.0, a)
+
+
+def text(x, a):
+    y = ((x.sin() * 2.0).cos() + a).tanh()
+    return y * len(str(a))
+
+
+def div(x, a):
+    y = ((x.sin() * 2.0).cos() + 2.0).tanh()
+    return y / a
+
+
+def sign_item(x, p):
+    y = ((x.sin() * 2.0).cos() + p[0]).tanh()
+    return y + math.copysign(1.0, p[0])
+
+
+def sign_attr(x, o):
+    y = ((x.sin() * 2.0).cos() + o.a).tanh()
+    return y + math.copysign(1.0, o.a)
+
+
+def big_is(x, a, b):
+    y = ((x.sin() * a).cos() + b).tanh()
+    return y * (a is b) + (a is not b)
+
+
+F15, G15 = float("1.5"), float("1.5")
+N1, N2 = float("nan"), float("nan")
+Z, MZ = float("0.0"), float("-0.0")
+BIG, BIG2 = int("1099511627776"), int("1099511627776")
+HA, HB, HZ, HMZ = Holder(), Holder(), Holder(), Holder()
+HA.a, HA.b = F15, F15
+HB.a, HB.b = F15, G15
+HZ.a, HMZ.a = Z, MZ
+other = lambda i: 4 <= i <= 6
+CASES = {
+    "id_float": (id_float, lambda i: (F15, G15) if other(i) else (F15, F15)),
+    "nan_in_list": (in_list, lambda i: (N1, N2) if other(i) else (N1, N1)),
+    "nan_list_eq": (list_eq, lambda i: (N1, N2) if other(i) else (N1, N1)),
+    "nan_dict_key": (dict_key, lambda i: (N1, N2) if other(i) else (N1, N1)),
+    "nan_pair_in": (pair_in, lambda i: ([N1, N2],) if other(i) else ([N1, N1],)),
+    "pair_is": (pair_is, lambda i: ([F15, G15],) if other(i) else ([F15, F15],)),
+    "attr_is": (attr_is, lambda i: (setattr(HA, "b", G15 if other(i) else F15), HA)[1:]),
+    "nan_tuple_eq": (list_eq, lambda i: ((N1, 1), (N2, 1)) if other(i) else ((N1, 1), (N1, 1))),
+    "nan_arith": (body, lambda i: (N1, N2) if other(i) else (N1, N1)),
+    "zero_sign": (sign, lambda i: (MZ,) if other(i) else (Z,)),
+    "zero_text": (text, lambda i: (MZ,) if other(i) else (Z,)),
+    "zero_div": (div, lambda i: (MZ,) if other(i) else (Z,)),
+    "zero_item": (sign_item, lambda i: ([MZ],) if other(i) else ([Z],)),
+    "zero_attr": (sign_attr, lambda i: (HMZ,) if other(i) else (HZ,)),
+    "ints": (big_is, lambda i: (BIG, BIG2) if other(i) else (BIG, BIG)),
+    "ints_late": (big_is, lambda i: (BIG, BIG2) if i >= 6 else (BIG, BIG)),
+    "float_in_list": (in_list, lambda i: (F15, G15) if other(i) else (F15, F15)),
+}
+fn, args = CASES[sys.argv[1]]
+g = vm(fn, passes=vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1))
+same, runs = [], []
+for i in range(8):
+    x = torch.full((4,), i + 1.0)
+    want = fn(x, *args(i))
+    before = sum(r["runs"] for r in vm.regions(g) if r["state"] == "region")
+    same.append(torch.equal(want, g(x, *args(i))) or bool(torch.isnan(want).all()))
+    runs.append(sum(r["runs"] for r in vm.regions(g) if r["state"] == "region") - before)
+rows = [[r["state"], r.get("variants"), str(r.get("why"))] for r in vm.regions(g)]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "runs": runs, "regions": rows}))
+"""
+
+
+def logtrace_which(case):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env["TORCH_RUST_TRACE"] = "log"
+    command = [sys.executable, "-c", LOGTRACE_WHICH_PROGRAM, case]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(ran.stderr[-2000:])
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmLogTraceWhich(TestCase):
+    """TORCH_RUST_TRACE=log: a region knows a float it is handed by its
+    bits and by nothing else. A trace whose body asks which object a float
+    is (`is` between two floats; a NaN handed to a container's comparison
+    or to a hash, which go by identity first) is abandoned and the code
+    runs as written; 0.0 and -0.0 are two values; two equal ints that are
+    two objects are told apart as before. Each cell is one program in a
+    process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "case",
+        [
+            "pair_is",
+            "attr_is",
+            "nan_in_list",
+            "nan_list_eq",
+            "nan_dict_key",
+            "nan_pair_in",
+            "nan_tuple_eq",
+        ],
+    )
+    def test_which_object_a_float_is_is_no_region(self, case):
+        said = logtrace_which(case)
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 8, msg=str(said))
+        self.assertEqual(said["runs"], [0] * 8, msg=str(said))
+        self.assertEqual(said["regions"][0][0], "refused", msg=str(said))
+        self.assertIn("a region knows a float by its value", said["regions"][0][2])
+
+    # The entry compares bits: a region traced for 0.0 is not entered with
+    # -0.0, which gets a variant of its own.
+    @parametrize(
+        "case", ["zero_sign", "zero_text", "zero_div", "zero_item", "zero_attr"]
+    )
+    def test_a_zero_of_the_other_sign_is_another_value(self, case):
+        said = logtrace_which(case)
+        self.assertEqual(said["same"], [True] * 8, msg=str(said))
+        self.assertEqual(said["regions"][0][:2], ["region", 2], msg=str(said))
+        self.assertEqual(said["runs"][4], 0, msg=str(said))
+        self.assertGreaterEqual(sum(said["runs"]), 3, msg=str(said))
+
+    # A NaN in arithmetic, a float that is no NaN in a list, `id` of a
+    # float (no instruction of a region) and two equal ints that are two
+    # objects: eager's results, and a region that runs.
+    @parametrize(
+        "case", ["nan_arith", "float_in_list", "id_float", "ints", "ints_late"]
+    )
+    def test_what_the_value_decides_stays_a_region(self, case):
+        said = logtrace_which(case)
+        self.assertEqual(said["same"], [True] * 8, msg=str(said))
+        self.assertEqual(said["regions"][0][0], "region", msg=str(said))
+        self.assertGreaterEqual(sum(said["runs"]), 3, msg=str(said))
+
+
+# TORCH_RUST_TRACE=log: a program (argv[1]) whose traced call comes to code
+# no call ran before, over twelve calls against eager on a state of its own.
+# Per call: whether the result and the LOG are eager's, how many traces the
+# place of `f` has had, and how often its region has run.
+LOGTRACE_OBSERVED_CHILD = """
+import json, sys
+import torch
+import torch.vm as vm
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+eager, ns = {}, {}
+exec(sys.argv[1], eager)
+exec(sys.argv[1], ns)
+g = torch.vm(ns["f"], passes=EARLY)
+
+def run(of, fn, call):
+    of["LOG"].clear()
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    return fn(x, *of["EXTRA"](call)).tolist(), json.loads(json.dumps(of["LOG"]))
+
+same, moments, traces, runs = [], [], [], []
+for call in range(12):
+    want, wanted = run(eager, eager["f"], call)
+    got, seen = run(ns, g, call)
+    same.append(want == got)
+    moments.append(wanted == seen)
+    mine = [r for r in vm.regions(g) if r["where"].startswith("f:")]
+    traces.append(sum(len(r.get("traces", [])) for r in mine))
+    runs.append(sum(r.get("runs", 0) for r in mine))
+said = [[t[0], t[1]] for r in vm.regions(g) if r["where"].startswith("f:") for t in r.get("traces", [])]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "moments": moments, "traces": traces, "runs": runs, "said": said}))
+"""
+LOGTRACE_OBSERVED = {
+    # The branch is first taken by the traced call, and by every call after.
+    "computes": (
+        "LOG = []\ndef helper(y, late):\n    if late:\n        y = y + 1\n    return y * 2\n"
+        "def f(x, late):\n    z = helper(x.sin() * 2, late)\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+        "EXTRA = lambda call: (call >= 3,)\n"
+    ),
+    # The same, and the branch appends to a log of the program's.
+    "writes": (
+        "LOG = []\ndef helper(y, late):\n    if late:\n        LOG.append('late')\n        y = y + 1\n    return y * 2\n"
+        "def f(x, late):\n    z = helper(x.sin() * 2, late)\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+        "EXTRA = lambda call: (call >= 3,)\n"
+    ),
+    # Each traced call takes a branch that no call took, and the call
+    # between two of them takes none.
+    "thrice": (
+        "LOG = []\ndef helper(y, kind):\n    if kind == 3:\n        y = y + 1\n    elif kind == 5:\n        y = y + 2\n"
+        "    elif kind == 7:\n        y = y + 3\n    return y * 2\n"
+        "def f(x, kind):\n    z = helper(x.sin() * 2, kind)\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+        "EXTRA = lambda call: ({3: 3, 5: 5, 7: 7}.get(call, 0),)\n"
+    ),
+}  # fmt: skip
+
+
+def logtrace_observed(program):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    env["TORCH_RUST_TRACE"] = "log"
+    command = [
+        sys.executable,
+        "-c",
+        LOGTRACE_OBSERVED_CHILD,
+        LOGTRACE_OBSERVED[program],
+    ]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(ran.stderr[-2000:])
+    said = json.loads(ran.stdout.strip().splitlines()[-1])
+    # The calls in which the place of `f` was traced.
+    said["at"] = [
+        i for i in range(12) if said["traces"][i] > (said["traces"][i - 1] if i else 0)
+    ]
+    return said
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceObserved(TestCase):
+    """TORCH_RUST_TRACE=log: a trace that comes to code no call ran before
+    is abandoned and runs nothing again, so the place's NEXT call runs as
+    written with that code's frames observed, and the call after it is
+    traced again: a region two calls behind the first trace, eager's
+    results and the program's own writes once on every call, and a place
+    that three traces were abandoned for stays closed. Each cell is one
+    program in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_the_region_comes_two_calls_later(self):
+        said = logtrace_observed("computes")
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        first, second = said["at"]
+        self.assertEqual(second, first + 2, msg=str(said))
+        self.assertEqual([state for state, _ in said["said"]], ["not yet", "region"])
+        self.assertIn("which no call before it ran (trace 1 of 3", said["said"][0][1])
+        # The region runs from the call behind its trace on, in every call.
+        self.assertEqual(said["runs"][second:], list(range(12 - second)), msg=str(said))
+
+    def test_what_the_observed_code_writes_is_written_once_a_call(self):
+        said = logtrace_observed("writes")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        self.assertEqual(said["moments"], [True] * 12, msg=str(said))
+        first, second = said["at"]
+        self.assertEqual(second, first + 2, msg=str(said))
+        self.assertEqual([state for state, _ in said["said"]], ["not yet", "refused"])
+        self.assertIn("did more than compute when it was observed", said["said"][1][1])
+        self.assertEqual(said["runs"][-1], 0, msg=str(said))
+
+    def test_three_abandoned_traces_close_the_place(self):
+        said = logtrace_observed("thrice")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        first, second, third = said["at"]
+        self.assertEqual([second, third], [first + 2, first + 4], msg=str(said))
+        self.assertEqual(
+            [state for state, _ in said["said"]], ["not yet", "not yet", "refused"]
+        )
+        self.assertIn("(trace 3 of 3)", said["said"][2][1])
+        self.assertEqual(said["runs"][-1], 0, msg=str(said))
+
+
+# TORCH_RUST_TRACE=log: a program (argv[1]) whose function BRANCHES on which
+# object a float is, in a function the compiled one calls, in a span, on the
+# items of a list argument, or on a NaN's containment. Fourteen calls; calls
+# 7, 9, 10 and 12 hand an equal float that is another object. Per call:
+# whether the result is eager's; and the places.
+LOGTRACE_BRANCH_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+DEFAULT = 0.5
+
+
+def scale(y, rate):
+    if rate is DEFAULT:
+        return y * 0.25
+    return y * rate
+
+
+def callee_is(x, rate):
+    z = scale(x.sin() * 2, rate) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def span_is(x, flag, s):
+    z = x * 2 if flag else x * 3
+    z = z + (1 if s is DEFAULT else 2)
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def pick(y, pair):
+    if pair[0] is pair[1]:
+        return y * 2
+    return y * 3
+
+
+def callee_items_is(x, pair):
+    z = pick(x.sin() * 2, pair) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def found(y, a, known):
+    if a in known:
+        return y * 2
+    return y * 3
+
+
+def callee_nan_in(x, a, known):
+    z = found(x.sin() * 2, a, known) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+case = sys.argv[1]
+other = lambda call: call in (7, 9, 10, 12)
+half, nan = float("0.5"), float("nan")
+given = {
+    "callee_is": lambda call: (float("0.5") if other(call) else DEFAULT,),
+    "span_is": lambda call: (True, float("0.5") if other(call) else DEFAULT),
+    "callee_items_is": lambda call: ([half, float("0.5") if other(call) else half],),
+    "callee_nan_in": lambda call: (float("nan") if other(call) else nan, [nan, 1.5]),
+}[case]
+fn = globals()[case]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+g = vm(fn, passes=EARLY)
+same = []
+for call in range(14):
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    args = given(call)
+    same.append(torch.equal(fn(x, *args), g(x, *args)))
+rows = [[r["state"], str(r.get("why"))] for r in vm.regions(g)]
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "regions": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmLogTraceWhichBranch(TestCase):
+    """TORCH_RUST_TRACE=log: a BRANCH on which object a float is. The
+    condition of a branch is run as a read of the block's version, not as
+    one of its instructions, and is asked the same question there: the
+    trace is abandoned, and a later call that hands an equal float that is
+    another object takes the branch eager takes. Each cell is one program
+    in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("case", ["callee_is", "span_is", "callee_items_is", "callee_nan_in"])
+    def test_a_branch_on_which_object_a_float_is(self, case):
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")
+        }
+        env["TORCH_RUST_TRACE"] = "log"
+        command = [sys.executable, "-c", LOGTRACE_BRANCH_PROGRAM, case]
+        ran = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=600
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        whys = [why for state, why in said["regions"] if state == "refused"]
+        self.assertTrue(
+            any("a region knows a float by its value" in w for w in whys), msg=str(said)
+        )
+
+
+# TORCH_RUST_TRACE=log: functions whose callee is merged into its caller's
+# region by a cfg pass, to be run as it is (the callee has an effect: an
+# append to a module-level list; one raises on calls 7 and 9, some return
+# tensors computed with a number that changes from call 6 on). Twelve calls
+# on two shapes in turn. Per call: whether the outcome (the result, or the
+# exception) is eager's, whether the list behind the call is eager's, and
+# how many regions ran. argv: the function, and "unmerged" for the same
+# program without the pass's word.
+LOGTRACE_MERGED_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+seen = []
+FLAG = [False]
+SCALE = [2.0]
+W = torch.linspace(-1, 1, 64).reshape(8, 8)
+
+
+def note(y):
+    seen.append(tuple(y.shape))
+
+
+def inner(y):
+    note(y)
+    return y.tanh() * 2
+
+
+def effect(x):
+    return inner(x.sin() + 1).cos().exp()
+
+
+def between(x):
+    y = (x.sin() + 1).tanh() * 2
+    note(y)
+    return (y.cos() + 1).exp() * 3
+
+
+def check(y):
+    seen.append(tuple(y.shape))
+    if FLAG[0]:
+        raise ValueError(f"no tensor of {tuple(y.shape)} here")
+
+
+def raises(x):
+    y = (x.sin() + 1).tanh() * 2
+    check(y)
+    return (y.cos() + 1).exp() * 3
+
+
+def scaled(y):
+    seen.append(tuple(y.shape))
+    return y * SCALE[0]
+
+
+def returns(x):
+    z = scaled(x.sin() + 1)
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def halves(y):
+    seen.append(tuple(y.shape))
+    return y * SCALE[0], [y + SCALE[0], None]
+
+
+def returns_some(x):
+    a, (b, _) = halves(x.sin() + 1)
+    return ((a * 3).cos() + b).tanh().exp()
+
+
+def typed(y, w):
+    seen.append(str(torch.mm(y, w).dtype))
+
+
+def autocast(x):
+    y = x.sin() + 1
+    typed(y, W)
+    return (torch.mm(y, W).float().tanh() * 2).cos().exp()
+
+
+def marked(y):
+    seen.append(tuple(y.shape))
+    return (y * 2).tanh()
+
+
+def traced(x):
+    return (marked(x.sin() + 1).cos() + 1).exp()
+
+
+def keeps(y, into):
+    into.append(tuple(y.shape))
+
+
+def handed_a_list(x):
+    y = (x.sin() + 1).tanh() * 2
+    keeps(y, seen)
+    return (y.cos() + 1).exp() * 3
+
+
+def keeps_one(y, inside):
+    seen.append(tuple(y.shape))
+
+
+DEEP = (1.5,)
+for _ in range(40):
+    DEEP = (DEEP,)
+
+
+def handed_a_deep_tuple(x):
+    y = (x.sin() + 1).tanh() * 2
+    keeps_one(y, DEEP)
+    return (y.cos() + 1).exp() * 3
+
+
+def counts(y):
+    seen.append(tuple(y.shape))
+    return len(seen)
+
+
+def returns_a_number(x):
+    y = (x.sin() + 1).tanh() * 2
+    n = counts(y)
+    return (y.cos() + n).exp() * 3
+
+
+case = sys.argv[1]
+fn = globals()[case]
+callee = {
+    "effect": note,
+    "between": note,
+    "raises": check,
+    "returns": scaled,
+    "returns_some": halves,
+    "autocast": typed,
+    "traced": marked,
+    "handed_a_list": keeps,
+    "handed_a_deep_tuple": keeps_one,
+    "returns_a_number": counts,
+}[case]
+merges = len(sys.argv) < 3 or sys.argv[2] != "unmerged"
+
+
+def merge(cfg: vm.Cfg) -> None:
+    for call in cfg.calls():
+        if call.callee is callee and merges:
+            cfg.merge_across(call, trace=case == "traced")
+
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=3)
+g = vm(fn, passes=(*EARLY, merge))
+
+
+def outcome(f, call):
+    del seen[:]
+    FLAG[0] = call in (7, 9)
+    SCALE[0] = 2.0 if call < 6 else float(call)
+    x = torch.randn(4 + call % 2, 8, generator=torch.Generator().manual_seed(call))
+    try:
+        if case == "autocast":
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out = f(x)
+        else:
+            out = f(x)
+        out = out.tolist()
+    except ValueError as e:
+        out = f"{type(e).__name__}: {e}"
+    return out, [*seen]
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g))
+
+
+same, noted, ran = [], [], []
+for call in range(12):
+    want = outcome(fn, call)
+    before = total()
+    got = outcome(g, call)
+    ran.append(total() - before)
+    same.append(want[0] == got[0])
+    noted.append(want[1] == got[1])
+rows = [
+    [r["function"], r["state"], r.get("ops"), r.get("variants"), str(r.get("why"))]
+    for r in vm.regions(g)
+]
+said = {"mode": torch._rust._trace_mode(), "same": same, "noted": noted, "ran": ran}
+print(json.dumps({**said, "regions": rows}))
+"""
+LOGTRACE_MERGED_OPS = {
+    "effect": 7,
+    "raises": 9,
+    "returns": 8,
+    "returns_some": 8,
+    "autocast": 11,
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmLogTraceMergedCall(TestCase):
+    """TORCH_RUST_TRACE=log: a call that a cfg pass merges into a region to
+    be run as it is (``cfg.merge_across(call)``) is ONE node of the graph
+    built from the operator log. The traced run makes the call with the
+    log's window paused; every run of the region makes it again, with that
+    run's tensors and under its caller's autocast: what the callee does (an
+    append, an exception, tensors it returns) is eager's on every call. A
+    call a node cannot make again as the body made it is no region. Each
+    cell is one program in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, *argv):
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")
+        }
+        env["TORCH_RUST_TRACE"] = "log"
+        command = [sys.executable, "-c", LOGTRACE_MERGED_PROGRAM, *argv]
+        ran = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=600
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        return said
+
+    def sizes(self, said):
+        return sorted(
+            ops for _, state, ops, _, _ in said["regions"] if state == "region"
+        )
+
+    @parametrize("case", list(LOGTRACE_MERGED_OPS))
+    def test_a_merged_call_is_made_by_every_run_of_its_region(self, case):
+        said = self.said(case)
+        # What the callee did is eager's on every call (where it raises:
+        # its append once, and eager's exception), the last four of which
+        # each ran the one region that holds the call.
+        self.assertEqual(said["noted"], [True] * 12, msg=str(said))
+        self.assertEqual(said["ran"][8:], [1] * 4, msg=str(said))
+        self.assertEqual(self.sizes(said), [LOGTRACE_MERGED_OPS[case]], msg=str(said))
+
+    def test_two_blocks_around_a_merged_call_are_one_region(self):
+        merged, apart = self.said("between"), self.said("between", "unmerged")
+        for said in (merged, apart):
+            self.assertEqual(said["noted"], [True] * 12, msg=str(said))
+        self.assertEqual((self.sizes(merged), self.sizes(apart)), ([9], [4, 4]))
+        self.assertEqual((merged["ran"][8:], apart["ran"][8:]), ([1] * 4, [2] * 4))
+
+    def test_a_call_merged_to_be_traced_has_its_operators_in_the_region(self):
+        # merge_across(call, trace=True): the pass's word that the callee
+        # only computes. Its operators are the region's; no node calls it.
+        merged, apart = self.said("traced"), self.said("traced", "unmerged")
+        self.assertEqual((self.sizes(merged), self.sizes(apart)), ([7], []))
+        self.assertEqual(merged["ran"][8:], [1] * 4, msg=str(merged))
+
+    @parametrize("case", ["handed_a_list", "handed_a_deep_tuple", "returns_a_number"])
+    def test_a_merged_call_a_node_cannot_make_again_is_no_region(self, case):
+        said = self.said(case)
+        self.assertEqual(said["noted"], [True] * 12, msg=str(said))
+        self.assertEqual(said["ran"], [0] * 12, msg=str(said))
+        whys = [why for _, state, _, _, why in said["regions"] if state == "refused"]
+        held = "a call that a pass merged into it to be run as it is, and the call"
+        self.assertTrue(any(held in why for why in whys), msg=str(said))
+
+
+# TORCH_RUST_TRACE=log: a function that reads `fn.__code__` between its
+# tensor operators (the interpreter reports the read to the hooks installed
+# with sys.addaudithook), in a program that has such a hook of its own: it
+# keeps the events the program raises around every call. Twelve calls on
+# two shapes in turn; per call whether the result is eager's, whether the
+# hook's list is eager's (and holds the call's two events), and how many
+# regions ran. argv: "unhooked" for the same program without the hook.
+LOGTRACE_HOOK_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+events = []
+
+
+def chunk(y):
+    return y * 2
+
+
+def hook(event, args):
+    # Called for every event the interpreter reports: reading a function's
+    # __code__ is one. It keeps the program's own.
+    if event == "cell.step":
+        events.append(args)
+
+
+def stepped(fn, x):
+    y = x.sin() + 1
+    n = fn.__code__.co_argcount
+    return fn(y).tanh().cos().exp() * n
+
+
+if len(sys.argv) < 2 or sys.argv[1] != "unhooked":
+    sys.addaudithook(hook)
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=3)
+g = vm(stepped, passes=EARLY)
+
+
+def outcome(f, call):
+    del events[:]
+    x = torch.randn(4 + call % 2, 8, generator=torch.Generator().manual_seed(call))
+    sys.audit("cell.step", call)
+    out = f(chunk, x).tolist()
+    sys.audit("cell.step", -call)
+    return out, [*events]
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g))
+
+
+same, noted, ran = [], [], []
+for call in range(12):
+    want = outcome(stepped, call)
+    before = total()
+    got = outcome(g, call)
+    ran.append(total() - before)
+    same.append(want[0] == got[0])
+    noted.append(want[1] == got[1] and len(got[1]) == 2 * (len(sys.argv) < 2))
+rows = [
+    [r["function"], r["state"], r.get("ops"), r.get("variants"), str(r.get("why"))]
+    for r in vm.regions(g)
+]
+said = {"mode": torch._rust._trace_mode(), "same": same, "noted": noted, "ran": ran}
+print(json.dumps({**said, "regions": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceInterpreterHook(TestCase):
+    """TORCH_RUST_TRACE=log: a hook the interpreter calls for the events it
+    reports is the interpreter's, as a profiler or a trace function is. Its
+    frame under an instruction of a traced body is neither the
+    instruction's nor a death's: the trace goes on, and the place is the
+    region it is without the hook. The hook goes on being called for the
+    program's own events."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, *argv):
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")
+        }
+        env["TORCH_RUST_TRACE"] = "log"
+        command = [sys.executable, "-c", LOGTRACE_HOOK_PROGRAM, *argv]
+        ran = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=600
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        self.assertEqual(said["noted"], [True] * 12, msg=str(said))
+        return said
+
+    def test_a_hook_of_the_programs_costs_the_place_no_region(self):
+        hooked, plain = self.said(), self.said("unhooked")
+        for said in (hooked, plain):
+            sizes = [
+                ops for _, state, ops, _, _ in said["regions"] if state == "region"
+            ]
+            # sin, add, the callee's mul, tanh, cos, exp, mul: the read of
+            # __code__ is inside.
+            self.assertEqual(sizes, [7], msg=str(said))
+            self.assertEqual(said["ran"][8:], [1] * 4, msg=str(said))
+
+
+# TORCH_RUST_TRACE=log: a training step whose optimizer is SGD with momentum
+# in its foreach form (three `_foreach_*` operators over every parameter).
+# Twelve steps against eager's on a net of its own: per step whether the loss
+# is eager's, at the end whether every parameter is, and the rows of the
+# optimizer's code.
+LOGTRACE_FOREACH_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+
+def make():
+    torch.manual_seed(0)
+    layers = [torch.nn.Linear(64, 64), torch.nn.Tanh(), torch.nn.Linear(64, 8)]
+    net = torch.nn.Sequential(*layers)
+    opt = torch.optim.SGD(net.parameters(), lr=0.01, momentum=0.9, foreach=True)
+
+    def step(x):
+        opt.zero_grad(set_to_none=True)
+        loss = net(x).square().mean()
+        loss.backward()
+        opt.step()
+        return loss.detach()
+
+    return net, step
+
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+(net, step), (eager_net, eager_step) = make(), make()
+compiled = vm(step, passes=EARLY)
+same = []
+for call in range(12):
+    x = torch.randn(8, 64, generator=torch.Generator().manual_seed(call))
+    same.append(torch.equal(compiled(x), eager_step(x)))
+weights = all(torch.equal(a, b) for a, b in zip(net.parameters(), eager_net.parameters()))
+rows = [
+    [r["state"], r.get("ops"), r.get("runs", 0), r.get("misses"), str(r.get("why"))]
+    for r in vm.regions(compiled)
+    if "_multi_tensor_sgd" in r["where"] and r["state"] != "not movable"
+]
+said = {"mode": torch._rust._trace_mode(), "same": same, "weights": weights}
+print(json.dumps({**said, "rows": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceForeach(TestCase):
+    """TORCH_RUST_TRACE=log: where a place's minimum of operators is
+    counted, a ``_foreach_*`` operator counts as one per tensor of the list
+    it is handed. The foreach SGD step is three such nodes over four
+    parameters: a region, with eager's losses and parameters."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_the_foreach_sgd_step_is_a_region(self):
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")
+        }
+        env["TORCH_RUST_TRACE"] = "log"
+        command = [sys.executable, "-c", LOGTRACE_FOREACH_PROGRAM]
+        ran = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=600
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["mode"], "log")
+        self.assertEqual(said["same"], [True] * 12, msg=str(said))
+        self.assertTrue(said["weights"], msg=str(said))
+        steps = [row for row in said["rows"] if row[0] == "region"]
+        self.assertEqual([(ops, misses) for _, ops, _, misses, _ in steps], [(3, {})])
+        self.assertGreater(steps[0][2], 0, msg=str(said))
 
 
 if __name__ == "__main__":

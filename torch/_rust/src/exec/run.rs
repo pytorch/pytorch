@@ -669,6 +669,15 @@ impl Act<'_> {
         while *done <= upto {
             let v = cfg[b].reads[*done];
             *done += 1;
+            // TORCH_RUST_TRACE=log: a version's guard reads run here, past
+            // `guarded`. One that asks which object a float is (which.rs)
+            // abandons the trace before it runs, as an instruction there.
+            if self.reading && super::trace_switch::log() && !super::trace_switch::gone() {
+                let operands: Vec<*mut PyObject> = cfg[v].args.iter().map(|x| self.val(*x)).collect();
+                if let Some(why) = super::which::asks(&cfg[v], None, &operands) {
+                    super::trace_switch::abandon(why, false);
+                }
+            }
             if self.exec(v, &cfg[v]).is_err() {
                 ffi::PyErr_Clear();
                 return false;
@@ -1324,17 +1333,34 @@ impl Act<'_> {
                     self.region_observe(b, vi);
                 }
                 let replaces = super::calls::record::replaces();
+                // TORCH_RUST_TRACE=log: under an arrival that is observed
+                // no place is traced, and none is counted (covered::Watch);
+                // the arrival this place is owed runs in place of a trace.
+                let watching = super::covered::watching();
+                let owed = if watching || replaces { None } else { self.p.region_owed[b.idx()].take() };
                 if self.program().enabled()
+                    && !watching
                     && !self.p.region_off[b.idx()].load(std::sync::atomic::Ordering::Relaxed)
-                    && self.region_room(b, vi)
-                    && self.program().due(&self.p.region_runs[b.idx()], &self.p.region_off[b.idx()])
-                    && self.region_worthy(b, vi)
+                    && (owed.is_some() || (self.region_room(b, vi) && self.program().due(&self.p.region_runs[b.idx()], &self.p.region_off[b.idx()]) && self.region_worthy(b, vi)))
                 {
                     if !replaces {
-                        match self.region_trace(b, vi) {
+                        let ran = match owed {
+                            Some(owed) => self.region_watched(b, vi, owed),
+                            None => self.region_trace(b, vi),
+                        };
+                        match ran {
                             Ok(true) => i = code.steps.len(),
                             Ok(false) => {}
-                            Err(()) => match self.unwind(b, vi, 0, Exc::Error) {
+                            // TORCH_RUST_TRACE=log: the traced run was left
+                            // at one of its instructions, which unwound
+                            // there as in any run.
+                            Err(Some(Next::Block(h))) => {
+                                b = h;
+                                continue 'blocks;
+                            }
+                            Err(Some(Next::Done(outcome))) => return outcome,
+                            Err(Some(Next::Step)) => i = code.steps.len(),
+                            Err(None) => match self.unwind(b, vi, 0, Exc::Error) {
                                 Unwound::Block(h) => {
                                     b = h;
                                     continue 'blocks;
@@ -1598,7 +1624,13 @@ impl Act<'_> {
                 if self.program().observing() {
                     self.span_observe(sp, &args);
                 }
-                if self.program().due(&sp.state.runs, &sp.state.off) {
+                // TORCH_RUST_TRACE=log: no trace under an arrival that is
+                // observed; the arrival this span is owed in place of one.
+                if super::covered::watching() {
+                    None
+                } else if let Some(owed) = sp.state.owed.take() {
+                    Some(self.span_watched(sp, owed))
+                } else if self.program().due(&sp.state.runs, &sp.state.off) {
                     self.span_trace(sp, &args)
                 } else {
                     None
@@ -1672,15 +1704,41 @@ impl Act<'_> {
         }
     }
 
+    // TORCH_RUST_TRACE=log. The last trace of span sp was abandoned for
+    // code no call ran before (`owed`: covered.rs's Owed): this arrival runs
+    // its blocks as written to wherever they leave the span, with no trace
+    // of a place under it, so that the frames of that code are observed; the
+    // next arrival is traced again. Where the frame goes on.
+    unsafe fn span_watched(&mut self, sp: &Span, owed: (usize, u32)) -> Result<BlockId, Outcome> {
+        sp.state.runs.store(self.program().after() - 1, std::sync::atomic::Ordering::Relaxed);
+        let _watch = super::covered::Watch::begin(owed);
+        if std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some() {
+            eprintln!("region {}: the observed arrival", sp.name);
+        }
+        let before = std::mem::replace(&mut self.stop, sp);
+        let out = self.run_blocks(sp.entry, None);
+        self.stop = before;
+        match out {
+            Outcome::Stopped(x) => Ok(x),
+            other => Err(other),
+        }
+    }
+
     // Runs span sp's blocks under a trace (see region.rs), stopping at its
     // exit, and adds the region traced. Some(where the frame goes on) if it
     // ran them to the exit; None if it didn't run them (or gave up partway,
     // having put back the locals it read: they only compute, so running them
     // again from the start is the same).
     unsafe fn span_trace(&mut self, sp: &Span, args: &[*mut PyObject]) -> Option<Result<BlockId, Outcome>> {
-        let held: Vec<*mut PyObject> = sp.live_in.iter().map(|s| xincref(*self.local(*s))).collect();
+        // TORCH_RUST_TRACE=log: the traced run IS the span's run. Nothing is
+        // held for a second run, the locals, cells and stack values are the
+        // frame's own as they are, and however the run leaves the span is
+        // where the frame goes on.
+        let log = super::trace_switch::log();
+        let held: Vec<*mut PyObject> = if log { vec![] } else { sp.live_in.iter().map(|s| xincref(*self.local(*s))).collect() };
         // The cells it reads hold what the trace passes while it runs.
-        let cells: Vec<(*mut PyObject, *mut PyObject)> = sp.inputs.iter().filter(|(_, a)| *a == Some(CELL)).map(|(s, _)| (*self.local(*s), PyCell_Get(*self.local(*s)))).collect();
+        let cells: Vec<(*mut PyObject, *mut PyObject)> =
+            if log { vec![] } else { sp.inputs.iter().filter(|(_, a)| *a == Some(CELL)).map(|(s, _)| (*self.local(*s), PyCell_Get(*self.local(*s)))).collect() };
         let mut ran = false;
         let mut ended: Option<Outcome> = None;
         let this = self as *mut Self;
@@ -1688,6 +1746,28 @@ impl Act<'_> {
             let this = &mut *this;
             ran = true;
             this.reading = reads::on();
+            if log {
+                this.stop = sp;
+                let out = this.run_blocks(sp.entry, None);
+                this.stop = std::ptr::null();
+                this.reading = false;
+                let done = match &out {
+                    Outcome::Stopped(x) => Some(*x) == sp.exit && !sp.never.contains(x),
+                    Outcome::Return(_) => sp.exit.is_none(),
+                    _ => false,
+                };
+                let outs = done.then(|| {
+                    let mut outs: Vec<*mut PyObject> = sp.live_out.iter().map(|s| xincref(*this.local(*s))).collect();
+                    match &out {
+                        Outcome::Stopped(x) => outs.extend(this.cfg.explicit_params(*x).into_iter().map(|q| xincref(this.val(q)))),
+                        Outcome::Return(v) => outs.push(xincref(*v)),
+                        _ => {}
+                    }
+                    outs
+                });
+                ended = Some(out);
+                return outs.ok_or(());
+            }
             for ((s, attr), o) in sp.inputs.iter().zip(objs) {
                 if attr.is_none() {
                     let old = std::mem::replace(&mut *this.local(*s), xincref(*o));
@@ -1750,6 +1830,52 @@ impl Act<'_> {
         }
         let debug = std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some();
         sp.state.runs.store(0, std::sync::atomic::Ordering::Relaxed);
+        if log && super::trace_switch::interrupted() {
+            // An interrupt of the program's that met the tracer's code: it
+            // is set, and is raised at the span's entry, behind what the
+            // run did (as the error of a stand-in that stayed is, below).
+            if let Some(Outcome::Return(v)) = ended {
+                ffi::Py_XDECREF(v);
+            }
+            return Some(match self.unwind(sp.entry, 0, 0, Exc::Error) {
+                Unwound::Block(h) => Ok(h),
+                Unwound::Outer(k, args) => Err(Outcome::Outer(k, args)),
+                Unwound::Propagate => Err(Outcome::Error),
+            });
+        }
+        if log {
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            // Today's rule for when a span is traced again: a trace that
+            // was given up (here: abandoned, or its run left the span by a
+            // way its trace is not for, or its body did not run) counts
+            // against MAX_GAVE_UP; one that ran to its end and is no region
+            // closes the place.
+            let gave_up = super::trace_switch::gone() || !matches!(&ended, Some(Outcome::Stopped(x)) if Some(*x) == sp.exit && !sp.never.contains(x)) && !matches!(&ended, Some(Outcome::Return(_)) if sp.exit.is_none());
+            match traced {
+                Ok(Some(t)) if !gave_up => sp.state.regions.push(t.variant),
+                _ if gave_up => {
+                    let again = super::covered::later();
+                    if sp.state.gave_up.fetch_add(1, relaxed) + 1 >= super::region::MAX_GAVE_UP {
+                        sp.state.off.store(true, relaxed);
+                    } else if again {
+                        // Nothing runs again here: the span's next arrival
+                        // is the one that is observed (span_watched).
+                        sp.state.owed.set(super::covered::named());
+                    }
+                }
+                Ok(_) => sp.state.off.store(true, relaxed),
+                Err(e) => {
+                    if debug {
+                        eprintln!("region {}: trace failed: {e}", sp.name);
+                    }
+                    sp.state.off.store(true, relaxed);
+                }
+            }
+            return ended.map(|out| match out {
+                Outcome::Stopped(x) => Ok(x),
+                other => Err(other),
+            });
+        }
         let stands = !super::region::refused();
         let leave = match ended {
             Some(Outcome::Stopped(x)) if stands && Some(x) == sp.exit && !sp.never.contains(&x) => Some(Ok(x)),
@@ -1977,6 +2103,28 @@ impl Act<'_> {
         }
     }
 
+    // TORCH_RUST_TRACE=log. The last trace of block b was abandoned for
+    // code no call ran before (`owed`: covered.rs's Owed): this arrival runs
+    // the block as written, its steps as run_blocks runs them, with no
+    // window and no trace of a place under it, so that the frames of that
+    // code are observed; the next arrival is traced again. What it returns
+    // is region_trace's under `log`.
+    unsafe fn region_watched(&mut self, b: BlockId, vi: usize, owed: (usize, u32)) -> Result<bool, Option<Next>> {
+        let code = &self.p.code[b.idx()][vi];
+        self.p.region_runs[b.idx()].store(self.program().after() - 1, std::sync::atomic::Ordering::Relaxed);
+        let _watch = super::covered::Watch::begin(owed);
+        if std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some() {
+            eprintln!("region {}: the observed arrival", self.block_name(self.c.expect("a place has its code"), b, vi));
+        }
+        for (i, step) in code.steps.iter().enumerate() {
+            let next = self.slow_step(b, vi, i, step, &code.kills[step.kill.0 as usize..step.kill.1 as usize]);
+            if !matches!(next, Next::Step) {
+                return Err(Some(next));
+            }
+        }
+        Ok(true)
+    }
+
     // Traces this run of version vi of block b into a region (see
     // region.rs), its inputs already read. True: the body ran, its values set
     // as run_blocks' steps would leave them; false: run it as usual. Err,
@@ -1984,7 +2132,12 @@ impl Act<'_> {
     // could not be taken back (writes::undo); the block is not run again.
     // Or its run stands and a stand-in it wrote could not be replaced
     // (writes::stood).
-    unsafe fn region_trace(&mut self, b: BlockId, vi: usize) -> Result<bool, ()> {
+    // Under TORCH_RUST_TRACE=log the traced run IS the block's run: its
+    // steps run as run_blocks runs them (slow_step), nothing is held for a
+    // second run and nothing is restored; Err(Some(next)): an instruction
+    // left the block (to a handler, or out of the frame), and `next` is
+    // where the frame goes on. Err(None) is the Err described above.
+    unsafe fn region_trace(&mut self, b: BlockId, vi: usize) -> Result<bool, Option<Next>> {
         let cfg = self.cfg;
         let blk = &cfg[b];
         let ver = &blk.versions[vi];
@@ -1998,14 +2151,30 @@ impl Act<'_> {
         // Params the version doesn't use, already dropped by select().
         let entry_kill = &self.p.live.versions[b.idx()][vi].entry_kill;
         let unused: Vec<u32> = ids.iter().enumerate().filter(|(_, x)| entry_kill.contains(x)).map(|(i, _)| i as u32).collect();
+        let log = super::trace_switch::log();
         // Kept to run the body again when the trace fails (it's pure).
-        let held: Vec<*mut PyObject> = args.iter().map(|a| xincref(*a)).collect();
+        let held: Vec<*mut PyObject> = if log { vec![] } else { args.iter().map(|a| xincref(*a)).collect() };
         let mut failed = false;
         let mut ran = false;
+        let mut left: Option<Next> = None;
         let this = self as *mut Self;
         let mut body = |objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
             let this = &mut *this;
             ran = true;
+            if log {
+                // The values are the frame's own: nothing is set.
+                this.reading = reads::on();
+                for (i, step) in code.steps.iter().enumerate() {
+                    let next = this.slow_step(b, vi, i, step, &code.kills[step.kill.0 as usize..step.kill.1 as usize]);
+                    if !matches!(next, Next::Step) {
+                        this.reading = false;
+                        left = Some(next);
+                        return Err(());
+                    }
+                }
+                this.reading = false;
+                return Ok(ver.outputs.iter().map(|o| xincref(this.val(*o))).collect());
+            }
             for (i, (x, o)) in ids.iter().zip(objs).enumerate() {
                 if !unused.contains(&(i as u32)) {
                     this.set(*x, xincref(*o));
@@ -2055,7 +2224,55 @@ impl Act<'_> {
         if again {
             later.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if log && again {
+            // Nothing runs again here: the place's next arrival is the one
+            // that is observed (region_watched).
+            self.p.region_owed[b.idx()].set(super::covered::named());
+        }
         let debug = std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some();
+        if debug && log && again {
+            eprintln!("region {name}: abandoned for code no call ran; its next arrival is observed");
+        }
+        if log && super::trace_switch::interrupted() {
+            // An interrupt of the program's that met the tracer's code: it
+            // is set, and is raised here, behind what the body did.
+            self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
+            return Err(None);
+        }
+        if log {
+            // The run stands as it is. A trace that was abandoned for code
+            // that is observed again leaves the place open (today's rule:
+            // covered.rs); any other trace without a region closes it.
+            match traced {
+                Ok(Some(t)) if ran && left.is_none() => match super::add_region(c, self.p as *const Prepared as usize, b, t) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if debug {
+                            eprintln!("region {name}: the CFG changed since the block ran");
+                        }
+                    }
+                    Err(e) => {
+                        if debug {
+                            eprintln!("region {name}: not added: {e}");
+                        }
+                        self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                _ if again => {}
+                Ok(_) => self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(e) => {
+                    if debug {
+                        eprintln!("region {name}: trace failed: {e}");
+                    }
+                    self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
+            return match left {
+                Some(next) => Err(Some(next)),
+                None => Ok(ran),
+            };
+        }
         if failed {
             // The body raised under tracing (which also raises on what only
             // tracing can't do, like reading a tensor's value): run it again
@@ -2086,7 +2303,7 @@ impl Act<'_> {
             if let Err(e) = undone {
                 pyo3::ffi::PyErr_Clear();
                 e.restore(pyo3::Python::assume_attached());
-                return Err(());
+                return Err(None);
             }
             return Ok(false);
         }
@@ -2097,7 +2314,7 @@ impl Act<'_> {
         if let Err(e) = writes::stood() {
             pyo3::ffi::PyErr_Clear();
             e.restore(pyo3::Python::assume_attached());
-            return Err(());
+            return Err(None);
         }
         if ran {
             // The program gets floats, not the float subclass the trace
@@ -2256,13 +2473,21 @@ impl Act<'_> {
         }
         match callee {
             Some(f) if super::backward::is(f) => {
-                if self.reading {
+                if self.reading && !super::trace_switch::log() {
                     super::backward::refuse();
                     Err(Exc::Error)
                 } else {
+                    // TORCH_RUST_TRACE=log: the trace is abandoned and the
+                    // backward runs, as where nothing is traced.
+                    if self.reading {
+                        super::trace_switch::abandon(super::backward::WHY, false);
+                    }
                     super::outside_executor(|| self.exec(v, ins))
                 }
             }
+            // TORCH_RUST_TRACE=log, behind an abandon: the run goes on as
+            // the program's, and nothing more is asked of it.
+            _ if self.reading && super::trace_switch::gone() => self.exec(v, ins),
             _ if self.reading => {
                 if !self.under_body {
                     super::value_reads::at(ins.origin);
@@ -2273,9 +2498,27 @@ impl Act<'_> {
                     _ => std::ptr::null_mut(),
                 };
                 let site = super::rules::Site { frame: self.f, names: self.names, operands: &operands, kwnames };
+                let log = super::trace_switch::log();
                 match super::covered::step(self.c, self.under_body, ins, &site, callee, (*self.p.callees.get()).get(&v)) {
                     Ok(trusted) => {
+                        // What the operator log cannot see abandons its
+                        // window before it runs (unlogged.rs).
+                        if log && let Some(why) = super::unlogged::asked(&ins.op, callee, &operands, self.names) {
+                            super::trace_switch::abandon(&why, false);
+                        }
+                        // So does what asks which object a float is: the
+                        // region knows it by value (which.rs).
+                        if log && let Some(why) = super::which::asks(ins, callee, &operands) {
+                            super::trace_switch::abandon(why, false);
+                        }
                         let _trusted = trusted.then(super::covered::Trusted::enter);
+                        self.exec(v, ins)
+                    }
+                    // TORCH_RUST_TRACE=log: nothing is raised into the
+                    // program; the trace is abandoned and the instruction
+                    // runs.
+                    Err(why) if log => {
+                        super::trace_switch::abandon(&why, super::covered::pending());
                         self.exec(v, ins)
                     }
                     Err(why) => {
@@ -2458,6 +2701,11 @@ impl Act<'_> {
             let name = if let Op::StoreAttr(n) = ins.op { self.name(n) } else { std::ptr::null_mut() };
             scalars::before(ins, &operands, name);
         }
+        // TORCH_RUST_TRACE=log: what a frame entered under the instruction
+        // is held against (foreign.rs). A traced run's values hold every
+        // operand until the instruction is over.
+        let named: Vec<*mut PyObject> = if super::trace_switch::log() { ins.args.iter().map(|x| self.val(*x)).collect() } else { Vec::new() };
+        let _flight = super::foreign::InFlight::begin(&named);
         let outer = reads::set_in_instr(true);
         let r = self.exec_instr(v, ins);
         reads::set_in_instr(outer);

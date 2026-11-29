@@ -79,11 +79,14 @@ def _baked(gm: torch.fx.GraphModule, n_tensors: int, values) -> torch.fx.GraphMo
 
 
 def _row(gm, example, n_tensors: int, result: dict[str, Any]) -> dict[str, Any]:
-    from . import build
+    from . import build, logtrace
 
     log = torch._rust._region_oplog()
     if log is None:
         return {"b": "no log", "cls": "not compared"}
+    # The records are left without their tensors: nothing the meter makes
+    # keeps a tensor of the traced run alive behind this function.
+    logtrace._live(log, ())
     row: dict[str, Any] = {"ops_top": len(log["ops"]), "cls": "not compared"}
     outs = result.get("tensors") if gm is not None else None
     led = []

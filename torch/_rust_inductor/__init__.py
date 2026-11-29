@@ -1399,13 +1399,10 @@ class _Effect:
 _effects: dict[tuple[int, int], _Effect] = {}
 
 
-def _opaque_call(fn, *args, **kwargs):
-    """A call of `fn` (see torch.vm.Cfg.merge_across) while a region is
-    traced: run as it is, and recorded as one graph node calling it."""
-    mode = get_proxy_mode()
-    if mode is None:
-        return fn(*args, **kwargs)
-    autocast = autocast_on()
+def _effect(fn, autocast) -> _Effect:
+    """The target of the nodes that call `fn` under the autocast keys
+    `autocast` (one per callable and set of keys, so that graphs of the
+    same code are the same)."""
     target = _effects.get((id(fn), autocast.raw_repr()))
     if target is None:
         name = f"opaque_{getattr(fn, '__name__', 'call')}_{len(_effects)}"
@@ -1413,6 +1410,21 @@ def _opaque_call(fn, *args, **kwargs):
         # A graph's code calls it as torch._rust_inductor.<name>.
         globals()[name] = target
         torch.fx.node._side_effectful_functions.add(target)
+    return target
+
+
+def _opaque_call(fn, *args, **kwargs):
+    """A call of `fn` (see torch.vm.Cfg.merge_across) while a region is
+    traced: run as it is, and recorded as one graph node calling it."""
+    mode = get_proxy_mode()
+    if mode is None:
+        if _rust()._trace_mode() == "log":
+            # No mode is on: the call is one record of the operator log.
+            from . import logtrace
+
+            return logtrace.merged(fn, args, kwargs)
+        return fn(*args, **kwargs)
+    target = _effect(fn, autocast_on())
     # As eager runs it: no tracing modes, its floats plain; the tensors it
     # writes in place backed up, as the trace's own (the executor runs the
     # block again if the trace gives up).
@@ -3714,6 +3726,64 @@ def _trace_region(
         if DEBUG:
             print(f"region {name}: {n_ops} ops, too small")
         return None
+    return _region_of_graph(
+        name=name,
+        gm=gm,
+        example=example,
+        n_tensors=n_tensors,
+        args=args,
+        plan=plan,
+        types=types,
+        reads=reads,
+        result=result,
+        written=written,
+        n_ops=n_ops,
+        own_checks=own_checks,
+        unread=unread,
+        rebuilt=rebuilt,
+        placed=placed,
+        unplaced=unplaced,
+        word=word,
+        autocast=autocast,
+        below_autocast=below_autocast,
+        given=given,
+        checks=checks,
+    )
+
+
+def _region_of_graph(
+    *,
+    name,
+    gm,
+    example,
+    n_tensors,
+    args,
+    plan,
+    types,
+    reads,
+    result,
+    written,
+    n_ops,
+    own_checks,
+    unread,
+    rebuilt,
+    placed,
+    unplaced,
+    word,
+    autocast,
+    below_autocast,
+    given,
+    checks,
+):
+    """The region of a traced call's graph, or None with the place's row
+    written: the end of every trace, whichever way its graph was made
+    (make_fx in ``_trace_region``, the operator log in logtrace.py).
+    ``example``: the graph's inputs, the first ``n_tensors`` of them
+    tensors. ``result``: of the traced call, "tensors" (its results),
+    "outputs" and "objects" (their description), and where given
+    "undeclared", "values", "arithmetic", "repeatable". The other
+    arguments are what the trace read before its body ran, by the names
+    ``_trace_region`` has for them."""
     lowered = block_pipeline is None or not block_pipeline.as_traced
     try:
         consts = _lift_constants(gm)

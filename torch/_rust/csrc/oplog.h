@@ -17,6 +17,10 @@ namespace torch::rust {
 // without having returned was left by an exception: it is logged as raised,
 // with no results.
 //
+// A call that is no operator (oplog_call in op_hook.h) is a record too, made
+// by `call` behind the call: its values are a number that names the call and
+// the tensors it was handed, then the tensors it returned.
+//
 // Nothing here throws, takes the GIL or runs Python code. A tensor is held by
 // two weak counts (its TensorImpl, its storage): the log keeps no tensor and
 // no memory alive, and an address in it is never given to another object
@@ -37,16 +41,27 @@ class OpLogged {
   void returned(const torch::jit::Stack& stack) noexcept;
   // An op ran inside this one: counted, and its tags are this record's too.
   void below(const c10::OperatorHandle& op) noexcept;
+  // The record of a call that is no operator, sent: `args` and `outs` are
+  // `n_args` and `n_outs` tensors as Python holds them (borrowed; one that
+  // is no tensor makes the record Unreadable). False: no window took it.
+  static bool call(
+      std::int64_t index,
+      const std::uintptr_t* args,
+      std::size_t n_args,
+      const std::uintptr_t* outs,
+      std::size_t n_outs) noexcept;
 
  private:
+  OpLogged() = default;
   void arguments(const torch::jit::Stack& stack);
   void results(const torch::jit::Stack& stack);
   void value(const c10::IValue& v, const c10::Type& declared);
   void tensor(const at::Tensor& t);
   void text(LogValue& out, std::string_view s);
-  void send() noexcept;
+  bool send() noexcept;
 
-  const c10::OperatorHandle& op_;
+  // Null: the record of a call that is no operator.
+  const c10::OperatorHandle* op_ = nullptr;
   LogHead head_{};
   c10::SmallVector<LogValue, 16> values_;
   c10::SmallVector<LogTensor, 8> tensors_;
