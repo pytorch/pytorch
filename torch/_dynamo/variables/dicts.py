@@ -656,7 +656,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 codegen(value)
                 num_args += 1
         if guard_order:
-            self.install_dict_order_guard(codegen.tx)
+            # Positional sources index the raw dict storage, regardless of linked order.
+            ConstDictVariable.install_dict_order_guard(self, codegen.tx)
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -802,6 +803,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
                 hints=["Use OrderedDict methods to preserve its linked storage."],
                 skip_frame=True,
+                preserve_skip_frame_after_inline=True,
                 apply_to_code=False,
             )
 
@@ -942,6 +944,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # But for all the other methods, we insert the DICT_KEYS_MATCH guard to be
     # conservative.
 
+    @staticmethod
+    def is_view_descriptor(desc: types.MethodDescriptorType) -> bool:
+        if desc.__name__ not in ("keys", "items", "values", "__reversed__"):
+            return False
+        return desc.__objclass__ is dict or desc.__objclass__ is collections.OrderedDict
+
     def call_method_descriptor(
         self,
         tx: "InstructionTranslatorBase",
@@ -952,16 +960,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         bound: bool = False,
     ) -> VariableTracker | None:
         # A dict-family descriptor selects its declaring type, even on an OrderedDict.
-        name = descriptor.__name__
-        is_read = name in ("keys", "values", "items", "__reversed__", "copy")
+        name, owner = descriptor.__name__, descriptor.__objclass__
         if descriptor is dict.update and not (args or kwargs):
             return ConstantVariable.create(None)
-        if descriptor.__objclass__ is dict:
+        if owner is dict:
             self.check_base_dict_mutation(tx, name, args, kwargs, bound=bound)
-        if not is_read and name != "popitem":
-            return None
-        owner = descriptor.__objclass__
-        if owner is not dict and owner is not collections.OrderedDict:
+        if not self.is_view_descriptor(descriptor) and not (
+            name in ("copy", "popitem")
+            and (owner is dict or owner is collections.OrderedDict)
+        ):
             return None
         cls = ConstDictVariable if owner is dict else OrderedDictVariable
         from .descriptors import _check_descriptor_obj_type
@@ -1635,15 +1642,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         )
 
     def _guard_copy_state(self, tx: "InstructionTranslatorBase", name: str) -> None:
-        if self.source and is_constant_source(self.source):
-            namespace = self._instance_dict(tx)
-            if (
-                namespace is not None and namespace.items
-            ) or tx.output.side_effects.has_pending_mutation(self):
-                self.unsupported_instance_state(f"OrderedDict.{name}")
-        elif self.source:
+        effects = tx.output.side_effects
+        if self.source and not is_constant_source(self.source):
             instance_dict = AttrSource(self.source, "__dict__")
-            effects = tx.output.side_effects
             # A pending write to another input dict could alias self.__dict__
             # on a cache hit, even if the inputs did not alias during tracing.
             if tx.output.resolve_source_value(instance_dict) or any(
@@ -1655,7 +1656,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             ):
                 self.unsupported_instance_state(f"OrderedDict.{name}")
             install_guard(instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-        elif tx.output.side_effects.has_pending_mutation(self):
+            return
+        ns = self._instance_dict(tx) if self.source else None
+        if (ns is not None and ns.items) or effects.has_pending_mutation(self):
             self.unsupported_instance_state(f"OrderedDict.{name}")
 
     @staticmethod
@@ -1663,8 +1666,11 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         unimplemented(
             gb_type="Unsupported OrderedDict instance state",
             context=operation,
-            explanation=f"Dynamo cannot preserve instance attributes while tracing {operation}.",
-            hints=["Move this OrderedDict operation outside compiled code."],
+            explanation=f"Dynamo cannot guard or reconstruct the instance namespace for {operation}.",
+            hints=[
+                "For view lookup, call the builtin descriptor directly if that is intended, e.g. OrderedDict.keys(mapping). Otherwise, run the operation outside compiled code.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
         )
 
     def call_getattr_fallback(
