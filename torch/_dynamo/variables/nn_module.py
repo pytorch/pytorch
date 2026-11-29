@@ -78,27 +78,30 @@ from ..utils import (
     unpatched_nn_module_call,
     unpatched_nn_module_call_impl,
 )
-from .base import (
-    Method,
-    typestr,
-    ValueAndAttributeMutationExisting,
-    ValueMutationNew,
-    VariableTracker,
-)
+from . import base, dicts, user_defined
+from .base import Method, typestr, ValueMutationNew, VariableTracker
 from .functions import invoke_and_store_as_constant
 from .hashable import HashableTracker
 from .lazy import LazyVariableTracker
 from .object_protocol import generic_is_true
-from .user_defined import (
-    can_guard_class_function_code,
-    UserDefinedNNModuleHooksDictVariable,
-    UserDefinedNNModuleHooksOrderedDictVariable,
-    UserDefinedObjectVariable,
-)
+from .user_defined import can_guard_class_function_code, UserDefinedObjectVariable
 
 
 if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+
+
+class _HookDictVariable(
+    user_defined.UserDefinedDictVariable, dicts.NNModuleHooksDictVariable
+):
+    """Defer hook ID specialization while preserving subclass protocols."""
+
+
+class _OrderedHookDictVariable(
+    user_defined.UserDefinedOrderedDictVariable,
+    dicts.NNModuleHooksOrderedDictVariable,
+):
+    """Preserve linked iteration order for hook dictionary subclasses."""
 
 
 def _build_hooks_dict(
@@ -109,13 +112,11 @@ def _build_hooks_dict(
     lazy_ids: bool,
     flags: bool,
 ) -> VariableTracker:
-    hooks_type: type[dict[Any, Any]] = type(hooks)
-    if hooks_type is not dict and hooks_type is not collections.OrderedDict:
-        if issubclass(hooks_type, collections.OrderedDict):
-            return UserDefinedNNModuleHooksOrderedDictVariable(
-                hooks, items=items, source=source
-            )  # noqa: RVT001
-        return UserDefinedNNModuleHooksDictVariable(hooks, items=items, source=source)  # noqa: RVT001
+    cls: type[dict[Any, Any]] = type(hooks)
+    if cls is not dict and cls is not collections.OrderedDict:
+        ordered = issubclass(cls, collections.OrderedDict)
+        kind = _OrderedHookDictVariable if ordered else _HookDictVariable
+        return kind(hooks, items=items, source=source)
     if lazy_ids:
         if isinstance(hooks, collections.OrderedDict):
             if flags:
@@ -129,6 +130,15 @@ def _build_hooks_dict(
     if isinstance(hooks, collections.OrderedDict):
         return variables.OrderedDictVariable(items, source=source)
     return variables.ConstDictVariable(items, source=source)
+
+
+def _track_hooks_dict(
+    tx: "InstructionTranslatorBase", hooks: dict[Any, Any], vt: VariableTracker
+) -> VariableTracker:
+    track = tx.output.side_effects.track_mutable
+    if isinstance(vt, UserDefinedObjectVariable):
+        return track(hooks, vt, base.ValueAndAttributeMutationExisting)
+    return track(hooks, vt)
 
 
 def initialize_lazy_module(
@@ -1756,13 +1766,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                     )
                     # The private length probe cannot expose or mutate this tracker.
                     if hooks_source is not None and (_track_empty_hooks or is_subclass):
-                        if isinstance(result, UserDefinedObjectVariable):
-                            return tx.output.side_effects.track_object_existing(
-                                hooks_dict,
-                                result,
-                                mutation_type_cls=ValueAndAttributeMutationExisting,
-                            )
-                        return tx.output.side_effects.track_mutable(hooks_dict, result)
+                        return _track_hooks_dict(tx, hooks_dict, result)
                     return result
 
         # Hook IDs vary across modules: https://github.com/pytorch/pytorch/issues/125836.
@@ -1809,13 +1813,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 lazy_ids=True,
                 flags=name.endswith(("with_kwargs", "always_called")),
             )
-            if isinstance(result_vt, UserDefinedObjectVariable):
-                return tx.output.side_effects.track_object_existing(
-                    hooks_dict,
-                    result_vt,
-                    mutation_type_cls=ValueAndAttributeMutationExisting,
-                )
-            return tx.output.side_effects.track_mutable(hooks_dict, result_vt)
+            return _track_hooks_dict(tx, hooks_dict, result_vt)
         return super().tp_getattro_impl(tx, name)
 
     def manually_trace_nn_module_getattr(
