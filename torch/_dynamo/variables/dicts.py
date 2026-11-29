@@ -531,9 +531,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self.install_dict_keys_match_guard()
             tx.output.guard_on_key_order.add(self.source)
 
-    def check_base_dict_mutation(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> None:
+    def check_base_dict_mutation(self, name: str) -> None:
         if (
             name in ("__init__", "__ior__", "__setitem__", "__delitem__")
             or name in ("clear", "pop", "popitem", "setdefault", "update")

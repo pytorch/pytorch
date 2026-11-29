@@ -8,7 +8,6 @@ import unittest
 import unittest.mock as mock
 import warnings
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 from parameterized import parameterized_class
 
@@ -50,6 +49,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
@@ -3684,23 +3684,6 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 class TestInvokeSubgraphReuse(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_method_receiver_alias_guards_retrace(self):
-        @nested_compile_region
-        def region(x, pair):
-            return x + (list.count.__get__(pair.left) == list.count.__get__(pair.right))
-
-        def fn(x, first, second):
-            return region(x, first) + region(x, second)
-
-        x, shared = torch.ones(1), []
-        first = SimpleNamespace(left=[], right=[])
-        second = SimpleNamespace(left=shared, right=shared)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        with self._count_speculate_calls() as count:
-            result = compiled(x, first, second)
-        self.assertEqual(result, 2 * x + 1)
-        self.assertEqual(count(), 2)
-
     @contextlib.contextmanager
     def _count_speculate_calls(self):
         count = 0
@@ -5062,6 +5045,9 @@ class GraphModule(torch.nn.Module):
 
         @nested_compile_region
         def gn(x, batch):
+            if hasattr(batch, "left"):
+                bind = list.count.__get__
+                return x + (bind(batch.left) == bind(batch.right))
             return x.sin() + batch.delta
 
         def fn(x, batch):
@@ -5097,6 +5083,14 @@ class GraphModule(torch.nn.Module):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn2, backend="aot_eager", fullgraph=True)(x, batch, b2)
         self.assertEqual(res, fn2(x, batch, b2))
+        self.assertEqual(count(), 2)
+
+        # Matching tensor metadata does not imply matching bound-method receiver aliases.
+        batch.left, batch.right = [], []
+        batch2.left = batch2.right = []
+        with self._count_speculate_calls() as count:
+            res = torch.compile(fn3, backend="eager", fullgraph=True)(x, batch, batch2)
+        self.assertEqual(res, 2 * x + 1)
         self.assertEqual(count(), 2)
 
     def test_subgraph_reuse_sourceless_object_not_eligible(self):
@@ -5970,6 +5964,7 @@ class TestInlineSingleUseInvokeSubgraph(TestCase):
         self.assertEqual(x.grad, x_clone.grad)
 
 
+@instantiate_parametrized_tests
 @skipIfTorchDynamo("Not a torch._dynamo test")
 class TestInvokeSubgraphReuseHashFn(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -6064,11 +6059,14 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         self.assertEqual(count(), 1)
         self.assertEqual(ref, res)
 
-    def test_reuse_hash_fn_tensor_shape(self):
+    @parametrize("lookup", [False, True])
+    def test_reuse_hash_fn_tensor_shape(self, lookup):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
         def hash_fn(x):
-            return _shape_bucket(x.shape[0])
+            if lookup:
+                return _shape_bucket(x.shape[0])
+            return x.shape[0]
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
