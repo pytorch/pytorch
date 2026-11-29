@@ -670,6 +670,7 @@ def bucketize_binary_search(
     sorter_ptr: tl.tensor,
     SORTER_STRIDE: int,
     sorter_indices: tl.tensor,
+    mask: tl.tensor = None,
 ):
     """
     See [Note: Inductor bucketize op]
@@ -696,31 +697,38 @@ def bucketize_binary_search(
     SORTER_STRIDE: must be present if sorter_ptr is non-None; the stride of the last
     dimension of the sorter tensor.
     sorter_indices: must be present if sorter_ptr is non-None; see "boundary_indices".
-    BLOCK_SHAPE: the shape of the data block being processed.
+    mask: optional boolean kernel mask for in-bounds lanes (e.g. xmask / ymask).
     """
 
-    low = tl.zeros(values.shape, dtype=indexing_dtype)
-    high = tl.full(values.shape, BOUNDARIES_SIZE, dtype=indexing_dtype)
+    shape_anchor = tl.zeros(values.shape, dtype=tl.int32) + (boundary_indices * 0)
+    if sorter_indices is not None:
+        shape_anchor = shape_anchor + (sorter_indices * 0)
+    if mask is not None:
+        shape_anchor = shape_anchor + tl.where(mask, 0, 0)
+    low = tl.zeros(shape_anchor.shape, dtype=indexing_dtype)
+    high = tl.full(shape_anchor.shape, BOUNDARIES_SIZE, dtype=indexing_dtype)
 
     full_range = BOUNDARIES_SIZE + 1
     while full_range > 1:
         mid = (high + low) // 2
-        mask = (
+        in_bounds = (
             (mid * BOUNDARIES_STRIDE + boundary_indices) < BOUNDARIES_UNDERLYING_NUMEL
         ).logical_and(mid < BOUNDARIES_SIZE)
+        if mask is not None:
+            in_bounds = in_bounds.logical_and(mask)
         mid_indices = (
             mid
             if sorter_ptr is None or SORTER_STRIDE is None
             else tl.load(
                 sorter_ptr + sorter_indices + SORTER_STRIDE * mid,
-                mask=mask,
+                mask=in_bounds,
                 other=0,
             )
         )
 
         bucket_upper_bound = tl.load(
             boundaries_ptr + boundary_indices + BOUNDARIES_STRIDE * mid_indices,
-            mask=mask,
+            mask=in_bounds,
             other=0,
         )
         if right:
@@ -731,7 +739,7 @@ def bucketize_binary_search(
         if is_floating(values):
             is_above = is_above | (values != values)
 
-        low = tl.where(is_above & mask, mid + 1, low)
+        low = tl.where(is_above & in_bounds, mid + 1, low)
         high = tl.where(is_above, high, mid)
 
         full_range = (full_range + 1) // 2
