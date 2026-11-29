@@ -38,7 +38,7 @@ class TestTokenSwitchAllocations(TestCase):
         tokens = torch.ones(4, 512, dtype=torch.bfloat16)
         scales = torch.ones(4, 16, dtype=torch.uint8)
         weights = torch.ones(4, 2, dtype=torch.float32)
-        received, scores, ids, metadata = token_switch._dispatch_quantized_async_fake(
+        received, scores, ids, metadata = token_switch._dispatch_quantized_sync_fake(
             None,
             tokens,
             scales,
@@ -62,7 +62,7 @@ class TestTokenSwitchAllocations(TestCase):
     @parametrize("initialize_tokens", [True, False])
     def test_backward_receive_token_initialization(self, initialize_tokens):
         tokens = torch.ones(4, 512, dtype=torch.bfloat16)
-        output = token_switch._dispatch_backward_async_fake(
+        output = token_switch._dispatch_backward_sync_fake(
             None, tokens, 16, initialize_tokens=initialize_tokens
         )
         self.assertEqual(output.shape, (16, 512))
@@ -74,8 +74,8 @@ class TestTokenSwitchAllocations(TestCase):
     def test_complete_combine_token_outputs_skip_initialization(self):
         tokens = torch.ones(16, 512, dtype=torch.bfloat16)
         scores = torch.ones(16, dtype=torch.float32)
-        output = token_switch._combine_async_fake(None, tokens, 4, 16)
-        token_grads, score_grads = token_switch._combine_backward_async_fake(
+        output = token_switch._combine_sync_fake(None, tokens, 4, 16)
+        token_grads, score_grads = token_switch._combine_backward_sync_fake(
             None, tokens, scores, 4, 2
         )
         self.assertEqual(output.shape, (4, 512))
@@ -85,7 +85,7 @@ class TestTokenSwitchAllocations(TestCase):
         self.assertEqual(score_grads.shape, (4, 2))
         self.assertEqual(torch.count_nonzero(score_grads), 0)
 
-    @parametrize("name", ["dispatch_quantized_async", "dispatch_backward_async"])
+    @parametrize("name", ["dispatch_quantized", "dispatch_backward"])
     def test_receive_initialization_schema_defaults_to_safe_padding(self, name):
         schema = getattr(torch.ops._nccl_ep, name).default._schema
         argument = schema.arguments[-1]

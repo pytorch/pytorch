@@ -297,33 +297,32 @@ def _out_op_fake(*args, **kwargs) -> None:
 
 
 @torch.library.custom_op(
-    "_nccl_ep::dispatch_async",
+    "_nccl_ep::dispatch",
     mutates_args=(),
     schema=(
         "(torch.distributed._token_switch._NCCLEPObject handle, Tensor tokens, "
         "Tensor topk_weights, SymInt capacity, str layout) -> (Tensor, Tensor, Tensor?)"
     ),
 )
-def _dispatch_async_op(
+def _dispatch_sync_op(
     handle: _NCCLEPObject,
     tokens: torch.Tensor,
     topk_weights: torch.Tensor,
     capacity: int,
     layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    outputs = _dispatch_async_fake(handle, tokens, topk_weights, capacity, layout)
+    outputs = _dispatch_sync_fake(handle, tokens, topk_weights, capacity, layout)
     _import_nccl_ep()._nccl_ep_dispatch(
         handle.native(),
         tokens.contiguous(),
         topk_weights.contiguous(),
         *outputs,
-        async_op=True,
     )
     return outputs
 
 
-@_dispatch_async_op.register_fake
-def _dispatch_async_fake(
+@_dispatch_sync_op.register_fake
+def _dispatch_sync_fake(
     handle, tokens, topk_weights, capacity, layout, *, initialize_tokens=True
 ):
     if layout not in ("flat", "expert_major"):
@@ -342,45 +341,45 @@ def _dispatch_async_fake(
     )
 
 
-@torch.library.custom_op("_nccl_ep::combine_async", mutates_args=())
-def _combine_async_op(
+@torch.library.custom_op("_nccl_ep::combine", mutates_args=())
+def _combine_sync_op(
     handle: _NCCLEPObject,
     expert_tokens: torch.Tensor,
     num_tokens: int,
     capacity: int,
 ) -> torch.Tensor:
-    output = _combine_async_fake(handle, expert_tokens, num_tokens, capacity)
+    output = _combine_sync_fake(handle, expert_tokens, num_tokens, capacity)
     _import_nccl_ep()._nccl_ep_combine(
-        handle.native(), expert_tokens.contiguous(), output, async_op=True
+        handle.native(), expert_tokens.contiguous(), output
     )
     return output
 
 
-@_combine_async_op.register_fake
-def _combine_async_fake(handle, expert_tokens, num_tokens, capacity):
+@_combine_sync_op.register_fake
+def _combine_sync_fake(handle, expert_tokens, num_tokens, capacity):
     # Native combine writes every source row, including zero-contribution rows.
     return expert_tokens.new_empty(num_tokens, expert_tokens.shape[1])
 
 
-@torch.library.custom_op("_nccl_ep::dispatch_backward_async", mutates_args=())
-def _dispatch_backward_async_op(
+@torch.library.custom_op("_nccl_ep::dispatch_backward", mutates_args=())
+def _dispatch_backward_sync_op(
     handle: _NCCLEPObject,
     grad_tokens: torch.Tensor,
     capacity: int,
     *,
     initialize_tokens: bool = True,
 ) -> torch.Tensor:
-    output = _dispatch_backward_async_fake(
+    output = _dispatch_backward_sync_fake(
         handle, grad_tokens, capacity, initialize_tokens=initialize_tokens
     )
     _import_nccl_ep()._nccl_ep_dispatch_backward(
-        handle.native(), grad_tokens.contiguous(), output, async_op=True
+        handle.native(), grad_tokens.contiguous(), output
     )
     return output
 
 
-@_dispatch_backward_async_op.register_fake
-def _dispatch_backward_async_fake(
+@_dispatch_backward_sync_op.register_fake
+def _dispatch_backward_sync_fake(
     handle, grad_tokens, capacity, *, initialize_tokens=True
 ):
     # Native dispatch writes routed rows; callers own unused receive rows.
@@ -390,15 +389,15 @@ def _dispatch_backward_async_fake(
     return allocate_tokens(capacity, grad_tokens.shape[1])
 
 
-@torch.library.custom_op("_nccl_ep::combine_backward_async", mutates_args=())
-def _combine_backward_async_op(
+@torch.library.custom_op("_nccl_ep::combine_backward", mutates_args=())
+def _combine_backward_sync_op(
     handle: _NCCLEPObject,
     grad_tokens: torch.Tensor,
     grad_topk_weights: torch.Tensor,
     num_tokens: int,
     top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    outputs = _combine_backward_async_fake(
+    outputs = _combine_backward_sync_fake(
         handle, grad_tokens, grad_topk_weights, num_tokens, top_k
     )
     _import_nccl_ep()._nccl_ep_combine_backward(
@@ -406,13 +405,12 @@ def _combine_backward_async_op(
         grad_tokens.contiguous(),
         grad_topk_weights.contiguous(),
         *outputs,
-        async_op=True,
     )
     return outputs
 
 
-@_combine_backward_async_op.register_fake
-def _combine_backward_async_fake(
+@_combine_backward_sync_op.register_fake
+def _combine_backward_sync_fake(
     handle, grad_tokens, grad_topk_weights, num_tokens, top_k
 ):
     return (
@@ -421,7 +419,7 @@ def _combine_backward_async_fake(
     )
 
 
-def _dispatch_async_setup_context(ctx, inputs, output):
+def _dispatch_sync_setup_context(ctx, inputs, output):
     handle, tokens, topk_weights, _, _ = inputs
     ctx.handle = handle
     ctx.num_tokens = tokens.shape[0]
@@ -430,29 +428,27 @@ def _dispatch_async_setup_context(ctx, inputs, output):
     ctx.needs_weight_grad = ctx.needs_input_grad[2]
 
 
-def _dispatch_async_backward(ctx, grad_tokens, grad_weights, grad_ids):
-    from torch.distributed._functional_collectives import wait_tensor
-
+def _dispatch_sync_backward(ctx, grad_tokens, grad_weights, grad_ids):
     if not ctx.needs_weight_grad:
-        token_grads = _combine_async_op(
+        token_grads = _combine_sync_op(
             ctx.handle, grad_tokens.contiguous(), ctx.num_tokens, ctx.capacity
         )
-        return None, wait_tensor(token_grads), None, None, None
+        return None, token_grads, None, None, None
     if grad_weights is None:
         raise NotImplementedError(
             "TokenSwitch dispatch backward requires received topk_weights"
         )
-    token_grads, weight_grads = _combine_backward_async_op(
+    token_grads, weight_grads = _combine_backward_sync_op(
         ctx.handle,
         grad_tokens.contiguous(),
         grad_weights.contiguous(),
         ctx.num_tokens,
         ctx.top_k,
     )
-    return None, wait_tensor(token_grads), wait_tensor(weight_grads), None, None
+    return None, token_grads, weight_grads, None, None
 
 
-def _combine_async_setup_context(ctx, inputs, output):
+def _combine_sync_setup_context(ctx, inputs, output):
     handle, expert_tokens, _, capacity = inputs
     ctx.handle = handle
     ctx.expert_rows = expert_tokens.shape[0]
@@ -460,20 +456,18 @@ def _combine_async_setup_context(ctx, inputs, output):
     ctx.capacity = max(capacity, ctx.expert_rows)
 
 
-def _combine_async_backward(ctx, grad_tokens):
-    from torch.distributed._functional_collectives import wait_tensor
-
-    expert_grads = _dispatch_backward_async_op(
+def _combine_sync_backward(ctx, grad_tokens):
+    expert_grads = _dispatch_backward_sync_op(
         ctx.handle, grad_tokens.to(ctx.expert_dtype).contiguous(), ctx.capacity
     )
-    return None, wait_tensor(expert_grads)[: ctx.expert_rows], None, None
+    return None, expert_grads[: ctx.expert_rows], None, None
 
 
-_dispatch_async_op.register_autograd(
-    _dispatch_async_backward, setup_context=_dispatch_async_setup_context
+_dispatch_sync_op.register_autograd(
+    _dispatch_sync_backward, setup_context=_dispatch_sync_setup_context
 )
-_combine_async_op.register_autograd(
-    _combine_async_backward, setup_context=_combine_async_setup_context
+_combine_sync_op.register_autograd(
+    _combine_sync_backward, setup_context=_combine_sync_setup_context
 )
 
 # Communication and routing updates share native state without data edges, so
@@ -482,10 +476,10 @@ _combine_async_op.register_autograd(
 for _op in (
     _create_routing_op,
     _update_routing_op,
-    _dispatch_async_op,
-    _combine_async_op,
-    _dispatch_backward_async_op,
-    _combine_backward_async_op,
+    _dispatch_sync_op,
+    _combine_sync_op,
+    _dispatch_backward_sync_op,
+    _combine_backward_sync_op,
 ):
     _op.register_effect(torch.library.EffectType.ORDERED)
 
@@ -511,7 +505,7 @@ def _validate_quantized_scales(tokens, scales):
 
 
 @torch.library.custom_op(
-    "_nccl_ep::dispatch_quantized_async",
+    "_nccl_ep::dispatch_quantized",
     mutates_args=(),
     schema=(
         "(torch.distributed._token_switch._NCCLEPObject handle, Tensor tokens, "
@@ -520,7 +514,7 @@ def _validate_quantized_scales(tokens, scales):
         "(Tensor, Tensor, Tensor?, Tensor)"
     ),
 )
-def _dispatch_quantized_async_op(
+def _dispatch_quantized_sync_op(
     handle: _NCCLEPObject,
     tokens: torch.Tensor,
     scales: torch.Tensor,
@@ -530,7 +524,7 @@ def _dispatch_quantized_async_op(
     *,
     initialize_tokens: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    outputs = _dispatch_quantized_async_fake(
+    outputs = _dispatch_quantized_sync_fake(
         handle,
         tokens,
         scales,
@@ -549,17 +543,16 @@ def _dispatch_quantized_async_op(
         received_scales,
         weights,
         ids,
-        async_op=True,
     )
     return outputs
 
 
-@_dispatch_quantized_async_op.register_fake
-def _dispatch_quantized_async_fake(
+@_dispatch_quantized_sync_op.register_fake
+def _dispatch_quantized_sync_fake(
     handle, tokens, scales, topk_weights, capacity, layout, *, initialize_tokens=True
 ):
     _validate_quantized_scales(tokens, scales)
-    received, weights, ids = _dispatch_async_fake(
+    received, weights, ids = _dispatch_sync_fake(
         handle,
         tokens,
         topk_weights,
@@ -570,21 +563,19 @@ def _dispatch_quantized_async_fake(
     return received, weights, ids, scales.new_zeros(capacity, scales.shape[1])
 
 
-@torch.library.custom_op("_nccl_ep::combine_quantized_async", mutates_args=())
-def _combine_quantized_async_op(
+@torch.library.custom_op("_nccl_ep::combine_quantized", mutates_args=())
+def _combine_quantized_sync_op(
     handle: _NCCLEPObject,
     expert_tokens: torch.Tensor,
     num_tokens: int,
 ) -> torch.Tensor:
-    output = _combine_quantized_async_fake(handle, expert_tokens, num_tokens)
-    _import_nccl_ep()._nccl_ep_combine_quantized(
-        handle.native(), expert_tokens, output, async_op=True
-    )
+    output = _combine_quantized_sync_fake(handle, expert_tokens, num_tokens)
+    _import_nccl_ep()._nccl_ep_combine_quantized(handle.native(), expert_tokens, output)
     return output
 
 
-@_combine_quantized_async_op.register_fake
-def _combine_quantized_async_fake(handle, expert_tokens, num_tokens):
+@_combine_quantized_sync_op.register_fake
+def _combine_quantized_sync_fake(handle, expert_tokens, num_tokens):
     if expert_tokens.ndim != 2 or expert_tokens.dtype != torch.bfloat16:
         raise ValueError("MXFP8 combine requires 2D BF16 tokens")
     if expert_tokens.shape[1] == 0 or expert_tokens.shape[1] % 512:
@@ -592,24 +583,24 @@ def _combine_quantized_async_fake(handle, expert_tokens, num_tokens):
     return expert_tokens.new_zeros(num_tokens, expert_tokens.shape[1])
 
 
-@torch.library.custom_op("_nccl_ep::dispatch_backward_quantized_async", mutates_args=())
-def _dispatch_backward_quantized_async_op(
+@torch.library.custom_op("_nccl_ep::dispatch_backward_quantized", mutates_args=())
+def _dispatch_backward_quantized_sync_op(
     handle: _NCCLEPObject,
     grad_tokens: torch.Tensor,
     scales: torch.Tensor,
     capacity: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    outputs = _dispatch_backward_quantized_async_fake(
+    outputs = _dispatch_backward_quantized_sync_fake(
         handle, grad_tokens, scales, capacity
     )
     _import_nccl_ep()._nccl_ep_dispatch_backward_quantized(
-        handle.native(), grad_tokens, scales, *outputs, async_op=True
+        handle.native(), grad_tokens, scales, *outputs
     )
     return outputs
 
 
-@_dispatch_backward_quantized_async_op.register_fake
-def _dispatch_backward_quantized_async_fake(handle, grad_tokens, scales, capacity):
+@_dispatch_backward_quantized_sync_op.register_fake
+def _dispatch_backward_quantized_sync_fake(handle, grad_tokens, scales, capacity):
     # Reuse the scale contract without allocating or communicating score rows.
     _validate_quantized_scales(grad_tokens, scales)
     return (
@@ -618,38 +609,38 @@ def _dispatch_backward_quantized_async_fake(handle, grad_tokens, scales, capacit
     )
 
 
-@torch.library.custom_op("_nccl_ep::combine_backward_quantized_async", mutates_args=())
-def _combine_backward_quantized_async_op(
+@torch.library.custom_op("_nccl_ep::combine_backward_quantized", mutates_args=())
+def _combine_backward_quantized_sync_op(
     handle: _NCCLEPObject,
     grad_tokens: torch.Tensor,
     grad_topk_weights: torch.Tensor,
     num_tokens: int,
     top_k: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    outputs = _combine_backward_quantized_async_fake(
+    outputs = _combine_backward_quantized_sync_fake(
         handle, grad_tokens, grad_topk_weights, num_tokens, top_k
     )
     _import_nccl_ep()._nccl_ep_combine_backward_quantized(
-        handle.native(), grad_tokens, grad_topk_weights, *outputs, async_op=True
+        handle.native(), grad_tokens, grad_topk_weights, *outputs
     )
     return outputs
 
 
-@_combine_backward_quantized_async_op.register_fake
-def _combine_backward_quantized_async_fake(
+@_combine_backward_quantized_sync_op.register_fake
+def _combine_backward_quantized_sync_fake(
     handle, grad_tokens, grad_topk_weights, num_tokens, top_k
 ):
-    output = _combine_quantized_async_fake(handle, grad_tokens, num_tokens)
+    output = _combine_quantized_sync_fake(handle, grad_tokens, num_tokens)
     if grad_topk_weights.dtype != torch.float32:
         raise ValueError("routing-score gradients must use float32")
     return output, grad_topk_weights.new_zeros(num_tokens, top_k)
 
 
 for _op in (
-    _dispatch_quantized_async_op,
-    _combine_quantized_async_op,
-    _dispatch_backward_quantized_async_op,
-    _combine_backward_quantized_async_op,
+    _dispatch_quantized_sync_op,
+    _combine_quantized_sync_op,
+    _dispatch_backward_quantized_sync_op,
+    _combine_backward_quantized_sync_op,
 ):
     _op.register_effect(torch.library.EffectType.ORDERED)
 
@@ -1129,19 +1120,12 @@ class TokenSwitchNCCL(TokenSwitch):
                 f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
                 f"got {max_recv_tokens}"
             )
-        from torch.distributed._functional_collectives import wait_tensor
-
-        received, weights, ids = _dispatch_async_op(
+        return _dispatch_sync_op(
             routing._opaque_handle,
             tokens,
             topk_weights,
             max_recv_tokens,
             routing.layout,
-        )
-        return (
-            wait_tensor(received),
-            wait_tensor(weights),
-            wait_tensor(ids) if ids is not None else None,
         )
 
     def combine(
@@ -1153,15 +1137,11 @@ class TokenSwitchNCCL(TokenSwitch):
     ) -> torch.Tensor:
         if out is not None:
             return super().combine(routing, expert_tokens, out=out)
-        from torch.distributed._functional_collectives import wait_tensor
-
-        return wait_tensor(
-            _combine_async_op(
-                routing._opaque_handle,
-                expert_tokens,
-                routing.topk_idx.shape[0],
-                self._max_recv_tokens_per_rank,
-            )
+        return _combine_sync_op(
+            routing._opaque_handle,
+            expert_tokens,
+            routing.topk_idx.shape[0],
+            self._max_recv_tokens_per_rank,
         )
 
     def dispatch_quantized(
@@ -1185,21 +1165,13 @@ class TokenSwitchNCCL(TokenSwitch):
                 f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
                 f"got {max_recv_tokens}"
             )
-        from torch.distributed._functional_collectives import wait_tensor
-
-        received, weights, ids, received_scales = _dispatch_quantized_async_op(
+        return _dispatch_quantized_sync_op(
             routing._opaque_handle,
             tokens,
             scales,
             topk_weights,
             max_recv_tokens,
             routing.layout,
-        )
-        return (
-            wait_tensor(received),
-            wait_tensor(weights),
-            wait_tensor(ids) if ids is not None else None,
-            wait_tensor(received_scales),
         )
 
     def combine_quantized(
@@ -1212,14 +1184,10 @@ class TokenSwitchNCCL(TokenSwitch):
         The native expert-major local-permute path quantizes internally and
         returns BF16. This raw operation has no implicit autograd formula.
         """
-        from torch.distributed._functional_collectives import wait_tensor
-
-        return wait_tensor(
-            _combine_quantized_async_op(
-                routing._opaque_handle,
-                expert_tokens,
-                routing.topk_idx.shape[0],
-            )
+        return _combine_quantized_sync_op(
+            routing._opaque_handle,
+            expert_tokens,
+            routing.topk_idx.shape[0],
         )
 
     def dispatch_backward_quantized(
@@ -1236,12 +1204,9 @@ class TokenSwitchNCCL(TokenSwitch):
                 f"{self._max_recv_tokens_per_rank} rows (max_recv_tokens_per_rank), "
                 f"got {max_recv_tokens}"
             )
-        from torch.distributed._functional_collectives import wait_tensor
-
-        tokens, received_scales = _dispatch_backward_quantized_async_op(
+        return _dispatch_backward_quantized_sync_op(
             routing._opaque_handle, grad_tokens, scales, max_recv_tokens
         )
-        return wait_tensor(tokens), wait_tensor(received_scales)
 
     def combine_backward_quantized(
         self,
@@ -1250,16 +1215,13 @@ class TokenSwitchNCCL(TokenSwitch):
         grad_topk_weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return BF16 token gradients and FP32 scores in one MXFP8 combine."""
-        from torch.distributed._functional_collectives import wait_tensor
-
-        tokens, weights = _combine_backward_quantized_async_op(
+        return _combine_backward_quantized_sync_op(
             routing._opaque_handle,
             grad_tokens,
             grad_topk_weights,
             routing.topk_idx.shape[0],
             routing.topk_idx.shape[1],
         )
-        return wait_tensor(tokens), wait_tensor(weights)
 
 
 from torch.distributed._token_switch.mori import _import_mori, TokenSwitchMoRI

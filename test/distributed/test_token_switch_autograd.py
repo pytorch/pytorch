@@ -51,24 +51,24 @@ class TestTokenSwitchAutograd(TestCase):
         switch._dispatch_backward.assert_not_called()
         self.assertIsNone(weights.grad)
 
-    def test_async_token_only_backward(self):
+    def test_functional_token_only_backward(self):
         routing = self._routing()
         tokens = torch.randn(2, 4, requires_grad=True)
         weights = torch.ones(2, 1, dtype=torch.bfloat16)
         native = Mock()
 
-        def dispatch(handle, tokens, weights, output, scores, ids, *, async_op):
+        def dispatch(handle, tokens, weights, output, scores, ids):
             output.copy_(tokens)
             scores.copy_(weights)
             ids.zero_()
 
-        def combine(handle, expert_tokens, output, *, async_op):
+        def combine(handle, expert_tokens, output):
             output.copy_(expert_tokens)
 
         native._nccl_ep_dispatch.side_effect = dispatch
         native._nccl_ep_combine.side_effect = combine
         with patch.object(token_switch, "_import_nccl_ep", return_value=native):
-            received, _, _ = token_switch._dispatch_async_op(
+            received, _, _ = token_switch._dispatch_sync_op(
                 routing._opaque_handle, tokens, weights, 2, "flat"
             )
             received.square().sum().backward()
@@ -77,23 +77,23 @@ class TestTokenSwitchAutograd(TestCase):
         native._nccl_ep_combine_backward.assert_not_called()
         self.assertIsNone(weights.grad)
 
-    @parametrize("async_path", [False, True])
-    def test_combine_backward_preserves_padded_rows(self, async_path):
+    @parametrize("functional_path", [False, True])
+    def test_combine_backward_preserves_padded_rows(self, functional_path):
         routing = self._routing()
         experts = torch.randn(5, 4, requires_grad=True)
         native = Mock()
 
-        def combine(handle, expert_tokens, output, *, async_op):
+        def combine(handle, expert_tokens, output):
             output.copy_(expert_tokens[:2])
 
-        def dispatch_backward(handle, grad_tokens, output, *, async_op):
+        def dispatch_backward(handle, grad_tokens, output):
             output[:2].copy_(grad_tokens)
 
         native._nccl_ep_combine.side_effect = combine
         native._nccl_ep_dispatch_backward.side_effect = dispatch_backward
         with patch.object(token_switch, "_import_nccl_ep", return_value=native):
-            if async_path:
-                combined = token_switch._combine_async_op(
+            if functional_path:
+                combined = token_switch._combine_sync_op(
                     routing._opaque_handle, experts, 2, 2
                 )
             else:
@@ -112,7 +112,7 @@ class TestTokenSwitchAutograd(TestCase):
         expected = torch.zeros_like(experts)
         expected[:2] = 1
         self.assertEqual(experts.grad, expected)
-        if async_path:
+        if functional_path:
             self.assertEqual(
                 native._nccl_ep_dispatch_backward.call_args.args[2].shape,
                 experts.shape,
@@ -171,12 +171,12 @@ class TestTokenSwitchAutograd(TestCase):
         weights = torch.ones(2, 1)
         native = Mock()
 
-        def dispatch(handle, tokens, weights, output, scores, ids, *, async_op):
+        def dispatch(handle, tokens, weights, output, scores, ids):
             output.copy_(tokens)
 
         native._nccl_ep_dispatch.side_effect = dispatch
         with patch.object(token_switch, "_import_nccl_ep", return_value=native):
-            received, _, _ = token_switch._dispatch_async_op(
+            received, _, _ = token_switch._dispatch_sync_op(
                 routing._opaque_handle, tokens, weights, 2, "flat"
             )
             updated = token_switch.TokenSwitchNCCL.update_routing(
