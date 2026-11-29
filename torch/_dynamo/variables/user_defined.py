@@ -141,8 +141,6 @@ from .constant import (
 )
 from .dicts import (
     ConstDictVariable,
-    NNModuleHooksDictVariable,
-    NNModuleHooksOrderedDictVariable,
     OrderedDictVariable,
     pydict_check,
     pyfrozendict_check,
@@ -4071,6 +4069,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
+        if (
+            isinstance(self, UserDefinedOrderedDictVariable)
+            and self.lookup_tp_method(name) is not None
+            and (self._object_has_getattribute or not self._dict_is_c_descriptor())
+        ):
+            self.unsupported_instance_state(f"OrderedDict.{name}")
         result = self.lookup_instance_dict(tx, name)
         if result is not None:
             return result
@@ -4285,8 +4289,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             _is_method_type(type_attr)
             or getattr(type_attr, "_torchdynamo_disable", False)
         ):
-            if isinstance(self, NNModuleHooksDictVariable) and can_use_mro_source:
-                # Hook registries bypass the builder. Guard the method selected for dispatch.
+            if can_use_mro_source and isinstance(
+                self,
+                (UserDefinedOrderedDictVariable, variables.NNModuleHooksDictVariable),
+            ):
+                # The descriptor is valid only while the instance does not shadow it.
                 selected = self.get_source_by_walking_mro(tx, name)
                 if not isinstance(type_attr, types.FunctionType):
                     install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
@@ -5383,18 +5390,6 @@ class UserDefinedOrderedDictVariable(UserDefinedDictVariable, OrderedDictVariabl
         *UserDefinedDictVariable._nonvar_fields,
         *OrderedDictVariable._nonvar_fields,
     }
-
-
-class UserDefinedNNModuleHooksDictVariable(
-    UserDefinedDictVariable, NNModuleHooksDictVariable
-):
-    """Preserve subclass protocols while deferring local hook-ID specialization."""
-
-
-class UserDefinedNNModuleHooksOrderedDictVariable(
-    UserDefinedOrderedDictVariable, NNModuleHooksOrderedDictVariable
-):
-    """Ordered hook storage with the subclass's attributes and overrides."""
 
 
 # TODO: move to dicts.py alongside ConstDictVariable.
