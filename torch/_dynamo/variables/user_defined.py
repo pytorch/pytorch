@@ -62,6 +62,7 @@ from ..exc import (
 )
 from ..graph_bytecode_inputs import get_external_object_by_index
 from ..guards import (
+    _slot_is_set,
     GuardBuilder,
     install_guard,
     install_not_in_instance_dict_guard,
@@ -71,6 +72,7 @@ from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
     DictGetItemSource,
+    GenericAttrSource,
     GetItemSource,
     is_constant_source,
     RandomValueSource,
@@ -4081,15 +4083,85 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Step 2: Data descriptors on the type take priority over instance dict.
         if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+            if (
+                use_getattr_hook
+                and istype(type_attr, property)
+                and isinstance(self, variables.UnspecializedNNModuleVariable)
+                and not self._is_c_defined_property(type_attr)
+            ):
+                out = variables.nn_module.module_property_getattr(
+                    tx, self, self.cls_source, name, type_attr
+                )
+                if out is not None:
+                    return out
+            if isinstance(type_attr, types.MemberDescriptorType):
+                effects = tx.output.side_effects
+                if effects.store_attr_mutations:
+                    cls = self._class_vt(tx)
+                    keys = (name, "__getattr__", "__getattribute__")
+                    if isinstance(cls, UserDefinedClassVariable) and any(
+                        cls.pending_setattr_owner(tx, key) for key in keys
+                    ):
+                        unimplemented(
+                            gb_type="Slot lookup after a class mutation",
+                            context=f"slot={name}",
+                            explanation="Move the class write outside the compiled region before reading this slot.",
+                            hints=[],
+                        )
+                if effects.has_pending_mutation_of_attr(self, name):
+                    value = effects.load_attr(self, name, deleted_ok=True)
+                    present = not isinstance(value, variables.DeletedVariable)
+                else:
+                    present = _slot_is_set(self.value, name)
+                    if (
+                        present is not None
+                        and self.source
+                        and not is_constant_source(self.source)
+                    ):
+                        guard = functools.partial(
+                            GuardBuilder.SLOT_PRESENCE, name=name, present=present
+                        )
+                        install_guard(self.source.make_guard(guard))
+                if present is False:
+                    self.guard_attribute_absence(tx, name)
+                    if use_getattr_hook:
+                        fallback = self.call_getattr_fallback(tx, name)
+                        if fallback is not None:
+                            return fallback
             return self.resolve_data_descriptor(tx, name, type_attr, source)
 
         # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
-        if (
-            isinstance(self, UserDefinedOrderedDictVariable)
-            and self.lookup_tp_method(name) is not None
-            and (self._object_has_getattribute or not self._dict_is_c_descriptor())
-        ):
-            self.unsupported_instance_state(f"OrderedDict.{name}")
+        ordered = isinstance(self, UserDefinedOrderedDictVariable)
+        if ordered and self.lookup_tp_method(name) is not None:
+            namespace = self.lookup_class_mro_attr("__dict__")
+            if namespace is not vars(collections.OrderedDict)["__dict__"]:
+                self.unsupported_instance_state(f"{name} (custom __dict__)")
+            if self._object_has_getattribute:
+                if (
+                    self.source is None
+                    or not isinstance(type_attr, types.MethodDescriptorType)
+                    or not self.is_view_descriptor(type_attr)
+                    or tx.output.side_effects.has_pending_mutation(self)
+                ):
+                    self.unsupported_instance_state(f"{name} (custom __getattribute__)")
+                # Re-entering the delegated getter could hide an instance shadow.
+                cls = TypeSource(self.source)
+                selected = mro_attr_source(tx, self.value_type, cls, name)
+                if selected is None:
+                    self.unsupported_instance_state(f"{name} (unresolved owner)")
+                install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
+                ns = object.__getattribute__(self.value, "__dict__")
+                source = GenericAttrSource(self.source, "__dict__")
+                if type(ns) is not dict or any(type(key) is not str for key in ns):
+                    self.unsupported_instance_state(f"{name} (opaque instance keys)")
+                install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
+                # Testing membership on a later colliding key could call user equality.
+                rule = GuardBuilder.DICT_VERSION if ns else GuardBuilder.SEQUENCE_LENGTH
+                install_guard(source.make_guard(rule))
+                if name in ns:
+                    shadow = DictGetItemSource(source, name)
+                    return VariableTracker.build(tx, ns[name], shadow)
+                return variables.BoundBuiltinMethodVariable(type_attr, self)
         result = self.lookup_instance_dict(tx, name)
         if result is not None:
             return result
@@ -4308,7 +4380,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 self,
                 (UserDefinedOrderedDictVariable, variables.NNModuleHooksDictVariable),
             ):
-                # The descriptor is valid only while the instance does not shadow it.
+                # Pin the class attribute selected by the MRO lookup.
                 selected = self.get_source_by_walking_mro(tx, name)
                 if not isinstance(type_attr, types.FunctionType):
                     install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
