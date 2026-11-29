@@ -288,6 +288,10 @@ class WrapperDescriptorVariable(DescriptorVariable):
         sd = _compute_slotdefs(objclass).get(name)
         if vt_cls is not None and sd is not None:
             impl = getattr(vt_cls, sd.impl)
+            if self.descriptor is object.__getattribute__ and isinstance(
+                obj, variables.UserDefinedOrderedDictVariable
+            ):
+                impl = type(obj).generic_getattr
             return sd.wrapper(obj, tx, impl, rest, kwargs)
         return self.owner.call_method(
             tx, self.descriptor.__name__, [obj, *rest], kwargs
@@ -435,7 +439,7 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
 
     def _check_identity_guards(self, tx: "InstructionTranslatorBase") -> None:
         if guards._method_identity_guards_filtered(tx):
-            unimplemented_identity(f"slot-wrapper identity requires guards: {self}")
+            unimplemented_identity("pass in the hash or slot-wrapper comparison")
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         self._check_identity_guards(tx)
@@ -710,7 +714,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
 
     def get_id(self, tx: "InstructionTranslatorBase") -> int | None:
         if self.value is not None and guards._method_identity_guards_filtered(tx):
-            unimplemented_identity("method identity requires wrapper guards")
+            unimplemented_identity("compare the wrappers before the compiled call")
         return super().get_id(tx)
 
     def _has_fresh_receiver(self) -> bool:
@@ -758,6 +762,8 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         filtered = guards._method_identity_guards_filtered(tx)
         if self.value is not None:
             return hash(self.value), filtered
+        if filtered and self.obj.source is not None:
+            unimplemented_identity("method hash requires receiver identity guards")
         return _bound_method_hash(tx, self.descriptor, self.obj, filtered=filtered)
 
     def tp_richcompare_impl(self, tx, other, op):
