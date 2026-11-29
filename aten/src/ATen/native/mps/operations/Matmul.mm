@@ -594,7 +594,6 @@ std::tuple<MPSGraphTensor*, MPSGraphTensor*, MPSGraphTensor*> do_mm(MPSGraph* gr
 
 bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output) {
   static bool always_use_metal = c10::utils::has_env("PYTORCH_MPS_PREFER_METAL");
-  constexpr auto max_stride_size = 32768;
   constexpr auto max_complex_inner_size = 2048;
   if (always_use_metal || c10::isIntegralType(self.scalar_type(), true)) {
     return true;
@@ -623,15 +622,19 @@ bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output)
       return true;
     }
   }
+  return false;
+}
 
-  // On Apple7/8, MPSGraph intermittently corrupts matmuls with a reduction
-  // dimension over 2^15 when both output dimensions use the matrix kernels;
-  // whether a given call misbehaves depends on allocator/session state, and
-  // fully contiguous operands are affected too. Apple9+ handles this
-  // correctly.
+// On Apple7/8, MPSGraph intermittently corrupts matmuls with a reduction
+// dimension over 2^15 when both output dimensions use the matrix kernels;
+// whether a given call misbehaves depends on allocator/session state, and
+// fully contiguous operands are affected too. Apple9+ handles this
+// correctly.
+constexpr int64_t kMPSGraphMaxReduction = 32768;
+bool mpsgraph_overreads_k(const Tensor& self, const Tensor& other) {
   static const bool is_affected_gpu = !is_apple_family_or_newer(AppleGPUFamily::APPLE_9_PLUS);
   constexpr int64_t min_matrix_dim = 16;
-  return is_affected_gpu && self.size(1) > max_stride_size && self.size(0) >= min_matrix_dim &&
+  return is_affected_gpu && self.size(1) > kMPSGraphMaxReduction && self.size(0) >= min_matrix_dim &&
       other.size(1) >= min_matrix_dim;
 }
 
@@ -700,6 +703,63 @@ void check_matmul_dtype(ScalarType dtype, std::string_view op_name) {
       "'");
 }
 
+static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output);
+static Tensor& addmm_out_mps_impl(const Tensor& bias,
+                                  const Tensor& self,
+                                  const Tensor& other,
+                                  const Scalar& beta,
+                                  const Scalar& alpha,
+                                  Tensor& output);
+
+// output = beta * bias + alpha * self @ other (bias == nullptr: self @ other) for shapes where
+// mpsgraph_overreads_k holds. The naive metal kernel is ~7x slower than MPSGraph there, and with
+// a large reduction each of its threadgroups runs long enough for macOS to abort the command
+// buffer (kIOGPUCommandBufferCallbackErrorImpactingInteractivity), e.g. for the input gradient
+// of an LM head with a large vocabulary. Sum MPSGraph products over K-chunks of at most
+// kMPSGraphMaxReduction instead: float32 accumulates in the output through addmm, float16 and
+// bfloat16 in a float32 buffer. See https://github.com/pytorch/pytorch/issues/207015
+static Tensor& k_split_addmm_out(const Tensor* bias,
+                                 const Tensor& self,
+                                 const Tensor& other,
+                                 const Scalar& beta,
+                                 const Scalar& alpha,
+                                 Tensor& output) {
+  const auto k = self.size(1);
+  const auto chunk_len = [&](int64_t k0) { return std::min(kMPSGraphMaxReduction, k - k0); };
+  if (self.scalar_type() == kFloat) {
+    const auto len = chunk_len(0);
+    if (bias) {
+      addmm_out_mps_impl(*bias, self.narrow(1, 0, len), other.narrow(0, 0, len), beta, alpha, output);
+    } else {
+      mm_out_mps_impl(self.narrow(1, 0, len), other.narrow(0, 0, len), output);
+    }
+    for (int64_t k0 = kMPSGraphMaxReduction; k0 < k; k0 += kMPSGraphMaxReduction) {
+      addmm_out_mps_impl(
+          output, self.narrow(1, k0, chunk_len(k0)), other.narrow(0, k0, chunk_len(k0)), 1, alpha, output);
+    }
+    return output;
+  }
+  auto acc = at::empty(output.sizes(), output.options().dtype(kFloat));
+  auto partial = at::empty(output.sizes(), output.options());
+  for (int64_t k0 = 0; k0 < k; k0 += kMPSGraphMaxReduction) {
+    mm_out_mps_impl(self.narrow(1, k0, chunk_len(k0)), other.narrow(0, k0, chunk_len(k0)), partial);
+    if (k0 == 0) {
+      acc.copy_(partial);
+    } else {
+      acc.add_(partial);
+    }
+  }
+  if (alpha.toDouble() != 1.0) {
+    acc.mul_(alpha);
+  }
+  // beta == 0 ignores bias, so nan/inf in it must not propagate.
+  if (bias && beta.toDouble() != 0.0) {
+    acc.add_(bias->to(kFloat), beta);
+  }
+  output.copy_(acc);
+  return output;
+}
+
 static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
   using namespace mps;
   using CachedGraph = MPSBinaryCachedGraph;
@@ -733,6 +793,9 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   // In such cases, fallback to naive but accurate metal shader
   if (use_metal_mm(self, other, output)) {
     return do_metal_mm(self, other, output);
+  }
+  if (mpsgraph_overreads_k(self, other)) {
+    return k_split_addmm_out(nullptr, self, other, 0, 1, output);
   }
 
   @autoreleasepool {
@@ -978,6 +1041,9 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
   // throws for a complex scalar and drops its imaginary part.
   if (use_metal_mm(self, other, output) || c10::isComplexType(self.scalar_type())) {
     return do_metal_addmm(self, other, output, alpha, beta, *bias_);
+  }
+  if (mpsgraph_overreads_k(self, other)) {
+    return k_split_addmm_out(&bias, self, other, beta, alpha, output);
   }
 
   bool is_beta_non_zero = beta.toDouble() != 0.0;
