@@ -9,6 +9,7 @@
 #include <c10/util/flat_hash_map.h>
 #include <mach/vm_page_size.h>
 #include <cstdio>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <unordered_set>
@@ -29,9 +30,14 @@ static const size_t kMaxScalarAlloc = (sizeof(int64_t)); // largest "scalar" all
 
 enum class HeapTier { SMALL, LARGE, XLARGE, OVERSIZE };
 
-inline HeapTier getHeapTier(size_t size, bool has_memory_pressure) {
+// A nonzero oversize_threshold_bytes lowers the OVERSIZE cutoff, so tensors that
+// would share a 1 GiB XLARGE heap get a right-sized heap of their own instead.
+// It is checked before kMinLargeAlloc so thresholds below 10 MB still apply.
+inline HeapTier getHeapTier(size_t size, bool has_memory_pressure, size_t oversize_threshold_bytes = 0) {
   if (size <= kMaxSmallAlloc) {
     return HeapTier::SMALL;
+  } else if (oversize_threshold_bytes > 0 && size >= oversize_threshold_bytes) {
+    return HeapTier::OVERSIZE;
   } else if (size < kMinLargeAlloc) {
     return HeapTier::LARGE;
   } else if (size < kXLargeHeap / 2 && !has_memory_pressure) {
@@ -45,7 +51,6 @@ enum UsageFlags : uint32_t {
   PRIVATE = 0,
   SMALL = (1 << 0), // small heaps have sizes of kSmallHeap, and large ones kLargeHeap
   SHARED = (1 << 1), // shared pools allocated on devices with unified memory; otherwise, private between host/device
-  MANAGED = (1 << 2), // managed storage mode
   HAZARD = (1 << 3), // enables Automatic Hazard Tracking for the resources allocated on the pool
   SCALAR = (1 << 4), // used to import CPU scalar values to GPU and use them in MPS Stream
 };
@@ -84,6 +89,14 @@ struct BufferBlock {
   MPSEventPtr event;
   // Stream for which this buffer was allocated.
   MPSStream* stream = nullptr;
+  // Contains streams that have been recorded on this buffer with
+  // `recordStream`, along with the most recent event for that stream. All of
+  // these events must complete before the buffer can be reused or freed. This
+  // is similar to the `Block::stream_uses` member that CUDACachingAllocator
+  // uses, but with one main difference: CUDA lazily creates events, so
+  // `stream_uses` only tracks streams, not events, but in Metal events have to
+  // be created eagerly, so `stream_uses` keeps track of them.
+  ska::flat_hash_map<MPSStream*, MPSEventPtr> stream_uses;
 
   BufferBlock(size_t Size, size_t Offset = 0, HeapBlock* Heap = nullptr) : size(Size), offset(Offset), heap(Heap) {}
 
@@ -102,7 +115,7 @@ struct BufferComparison {
       return a->size < b->size;
     }
     if (a->heap != b->heap) {
-      return reinterpret_cast<uintptr_t>(a->heap) < reinterpret_cast<uintptr_t>(b->heap);
+      return std::less<>{}(a->heap, b->heap);
     }
     return a->offset < b->offset;
   }
@@ -129,6 +142,10 @@ struct AllocParams {
   // true if we exceed the low watermark limit. In this case
   // we apply strategies to relieve the pressure before allocation.
   bool has_memory_pressure = false;
+  // mps_large_alloc_threshold_mb, for HeapBlock::createHeapBlock()
+  size_t oversize_threshold_bytes = 0;
+  // at or above oversize_threshold_bytes: placed only in heaps sized for such requests
+  bool dedicated = false;
 };
 
 struct HeapBlock {
@@ -144,6 +161,9 @@ struct HeapBlock {
   id_t heap_id;
   // this heap's blocks in offset order
   BufferBlock* first_block = nullptr;
+  // created for a request at or above mps_large_alloc_threshold_mb; only such
+  // requests are placed in it, and they are placed in no other heap
+  bool dedicated = false;
   // counter to assign unique ids to heap blocks
   static uint64_t heap_counter;
 
@@ -159,9 +179,7 @@ struct HeapBlock {
     // TODO: check the caching performance of write-combined mode
     MTLResourceOptions options = MTLResourceCPUCacheModeDefaultCache;
 
-    if (usage & UsageFlags::MANAGED)
-      options |= MTLResourceStorageModeManaged;
-    else if (usage & UsageFlags::SHARED)
+    if (usage & UsageFlags::SHARED)
       options |= MTLResourceStorageModeShared;
     else
       options |= MTLResourceStorageModePrivate;
@@ -177,7 +195,7 @@ struct HeapBlock {
     const size_t size = params.size();
     MTLHeapDescriptor* d = [MTLHeapDescriptor new];
     if (d) {
-      switch (getHeapTier(size, params.has_memory_pressure)) {
+      switch (getHeapTier(size, params.has_memory_pressure, params.oversize_threshold_bytes)) {
         case HeapTier::SMALL:
           d.size = kSmallHeap;
           break;
@@ -205,6 +223,7 @@ struct HeapBlock {
       if (heap) {
         [heap setPurgeableState:MTLPurgeableStateNonVolatile];
         heapBlock = new HeapBlock([heap size], heap, params.pool);
+        heapBlock->dedicated = params.dedicated;
       }
       [d release];
     }
@@ -292,7 +311,6 @@ class MPSHeapAllocatorImpl {
   explicit MPSHeapAllocatorImpl()
       : m_device(at::mps::MPSDevice::getInstance()->device()),
         m_max_buffer_size([m_device maxBufferLength]),
-        m_stream(getDefaultMPSStream()),
         m_event_pool(getMPSEventPool()) {
     init_allocator();
   }
@@ -337,6 +355,11 @@ class MPSHeapAllocatorImpl {
   // on the passed shared-buffer data pointers (list is used to lock the mutex once)
   // returns true if actually waited on any event
   bool waitForEvents(c10::ArrayRef<const void*> buffers);
+  // Marks a `ptr` as in use on a consumer `stream` that did not allocate it.
+  // The buffer block won't be reused or deallocated until each recorded stream
+  // completes work. Returns `true` if `ptr` is a currently-allocated
+  // shared-storage buffer.
+  bool recordStream(const void* ptr, MPSStream* stream);
   // this indicates how far (in Megabytes) the current total allocations are from the
   // low watermark limit which is used to detect if we're under memory pressure
   // This returns zero if we've reached the low watermark limit
@@ -430,8 +453,6 @@ class MPSHeapAllocatorImpl {
   size_t m_low_watermark_limit;
   // use "PYTORCH_DEBUG_MPS_ALLOCATOR" env-var to set debug verbosity
   uint32_t m_debug_verbosity;
-  // default MPS stream
-  MPSStream* m_stream;
   // we hold a reference to MPSEventPool so it could get destroyed after MPSAllocator
   std::shared_ptr<MPSEventPool> m_event_pool;
 

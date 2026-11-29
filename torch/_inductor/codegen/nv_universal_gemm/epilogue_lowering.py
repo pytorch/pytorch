@@ -23,7 +23,7 @@ from typing import Any, cast
 import sympy
 
 import torch
-from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
+from torch.fx.experimental.symbolic_shapes import has_free_symbols
 from torch.utils._ordered_set import OrderedSet
 
 from ...ir import Buffer, ComputedBuffer, Pointwise, Reduction
@@ -51,6 +51,7 @@ def _matches_affine_index(
     strides: Sequence[Any],
     known_equals: Callable[[Any, Any], bool],
 ) -> bool:
+    range_vars = tuple(var for var in range_vars if var != 0)
     if not range_vars:
         range_vars = tuple(sorted(index.free_symbols, key=str))
     if len(range_vars) != len(strides):
@@ -161,10 +162,10 @@ class NVGemmEpilogueProgram:
         analysis = self.capture.analysis
         if analysis is None:
             return geometries
-        try:
-            n = V.graph.sizevars.optimization_hint(self.capture.gemm.get_size()[1])
-        except (GuardOnDataDependentSymNode, TypeError, ValueError):
+        gemm_size = _gemm_mn(self.capture.gemm)
+        if gemm_size is None:
             return geometries
+        n = gemm_size[1]
         gemm_name = self.capture.gemm.get_name()
         gemm_dtype = self.capture.gemm.get_dtype()
         for node in self.capture.nodes:
@@ -191,6 +192,79 @@ class NVGemmEpilogueProgram:
                 return {}
             geometries[output_name] = match.geometry
         return geometries
+
+    @property
+    def has_composite_generated_reduction_plan(self) -> bool:
+        plan = self.reduction_plan
+        analysis = self.capture.analysis
+        if (
+            plan is None
+            or not plan.tensor_epilogue_returns_local_reduce
+            or plan.reduction_output is None
+            or analysis is None
+        ):
+            return False
+        gemm_size = _gemm_mn(self.capture.gemm)
+        if gemm_size is None:
+            return False
+        n = gemm_size[1]
+        match = analysis.synthetic_reduction_program(
+            plan.reduction_output,
+            self.capture.gemm.get_name(),
+            self.capture.gemm.get_dtype(),
+            n,
+        )
+        return match is not None and len(match.region.reductions) > 1
+
+    def oriented_reduction_geometries(
+        self, swap_ab: bool
+    ) -> dict[str, GemmReductionGeometry]:
+        geometries = self.generated_reduction_geometries
+        if not swap_ab:
+            return geometries
+        return {name: geometry.transposed() for name, geometry in geometries.items()}
+
+    def oriented_reduction_plan(self, swap_ab: bool) -> GemmReductionPlan | None:
+        plan = self.reduction_plan
+        if not swap_ab:
+            return plan
+        physical_outputs = tuple(
+            name
+            for name, geometry in self.generated_reduction_geometries.items()
+            if geometry.transposed().needs_physical_callbacks
+        )
+        if len(physical_outputs) > 1 or (physical_outputs and plan is None):
+            raise NotImplementedError(
+                "swapped epilogues support one cross-fragment reduction"
+            )
+        if plan is None:
+            return None
+        geometry = plan.geometry.transposed()
+        if not plan.tensor_epilogue_returns_local_reduce:
+            return dataclasses.replace(plan, axis=geometry.axis)
+        if plan.reduction_output is None or self.capture.analysis is None:
+            raise NotImplementedError(
+                "swapped generated reductions require a materialized output"
+            )
+        combine_fn = None
+        finalizer_fn = None
+        if geometry.needs_physical_callbacks:
+            from torch._inductor.kernel.loop_ir_cutedsl_codegen import (
+                LoopIRCuteDSLCodegen,
+            )
+
+            combine_fn, finalizer_fn = LoopIRCuteDSLCodegen.reduction_callbacks(
+                self.capture.gemm.get_name(),
+                self.capture.analysis,
+                plan.reduction_output,
+                geometry,
+            )
+        return dataclasses.replace(
+            plan,
+            axis=geometry.axis,
+            combine_fn=combine_fn,
+            finalizer_fn=finalizer_fn,
+        )
 
     @property
     def supported(self) -> bool:
@@ -221,10 +295,10 @@ class NVGemmEpilogueProgram:
             )
             if discovered and discovered.issubset(claimed):
                 return False
-        try:
-            n = V.graph.sizevars.optimization_hint(self.capture.gemm.get_size()[1])
-        except (GuardOnDataDependentSymNode, TypeError, ValueError):
+        gemm_size = _gemm_mn(self.capture.gemm)
+        if gemm_size is None:
             return True
+        n = gemm_size[1]
         gemm_name = self.capture.gemm.get_name()
         gemm_dtype = self.capture.gemm.get_dtype()
         generated_outputs = self.generated_reduction_geometries
@@ -243,27 +317,36 @@ class NVGemmEpilogueProgram:
     def feeds_main(self) -> bool:
         return self.reduction_plan is not None and self.reduction_plan.feeds_main
 
-    @property
-    def min_tile_n(self) -> int:
+    def min_tile(self, axis: int) -> int:
         groups = [
             config.group
             for config in self.reduction_partition.configs
-            if config.axis == 1
+            if config.axis == axis
         ]
         plan = self.reduction_plan
-        if plan is not None and plan.feeds_main and plan.axis == 1:
+        if plan is not None and plan.feeds_main and plan.axis == axis:
             groups.append(plan.group)
         return max(groups, default=0)
 
     @property
+    def min_tile_shape(self) -> tuple[int, int]:
+        return self.min_tile(0), self.min_tile(1)
+
+    @property
     def owned_nodes(self) -> tuple[BaseSchedulerNode, ...]:
+        reduction_plan = self.reduction_plan
+        generated_regions = (
+            self.generated_reduction_regions
+            if reduction_plan is not None
+            and reduction_plan.tensor_epilogue_returns_local_reduce
+            else ()
+        )
         generated = OrderedSet(
-            node for region in self.generated_reduction_regions for node in region.nodes
+            node for region in generated_regions for node in region.nodes
         )
         owned = OrderedSet(
             node for node in self.reduction_partition.nodes if node not in generated
         )
-        reduction_plan = self.reduction_plan
         feed_names = (
             (
                 reduction_plan.primary_output,
@@ -329,29 +412,26 @@ class NVGemmEpilogueLowering:
     ) -> GemmReductionGeometry | None:
         if not isinstance(buffer.data, Pointwise):
             return None
-        try:
-            m, n = map(V.graph.sizevars.optimization_hint, gemm_node.get_size())
-            output_size = tuple(
-                map(V.graph.sizevars.optimization_hint, buffer.data.ranges)
-            )
-        except (GuardOnDataDependentSymNode, TypeError, ValueError):
+        gemm_size = _gemm_mn(gemm_node)
+        compressed_size = _compressed_output_size(buffer.data.ranges)
+        if gemm_size is None or compressed_size is None:
             return None
-        compressed_size = _compressed_output_size(output_size)
-        if compressed_size is None:
-            return None
+        m, n = gemm_size
         out_m, out_n = compressed_size
-        if m == out_m and out_n > 0 and n % out_n == 0:
-            geometry = GemmReductionGeometry(group=n // out_n, axis=1)
-        elif n == out_n and out_m > 0 and m % out_m == 0:
-            geometry = GemmReductionGeometry(group=m // out_m, axis=0)
+        reads = list(scheduler_node.read_writes.reads)
+        group = len(reads)
+        if group <= 1:
+            return None
+        known_equals = V.graph.sizevars.statically_known_equals
+        if known_equals(m, out_m) and known_equals(n, out_n * group):
+            geometry = GemmReductionGeometry(group=group, axis=1)
+        elif known_equals(n, out_n) and known_equals(m, out_m * group):
+            geometry = GemmReductionGeometry(group=group, axis=0)
         else:
             return None
-        if geometry.group <= 1:
-            return None
 
-        reads = list(scheduler_node.read_writes.reads)
         range_vars = scheduler_node.read_writes.range_vars
-        if len(reads) != geometry.group or range_vars is None:
+        if range_vars is None:
             return None
         if not range_vars:
             range_vars = tuple(
@@ -410,6 +490,10 @@ class NVGemmEpilogueLowering:
         )
         if len(buffers) == 2 and finalizer_store is None:
             return None
+        if len(buffers) == 2:
+            source_name = buffers[0].get_name()
+            if source_name in V.graph.get_output_names():
+                return None
         reduction_type = None
         if isinstance(node.data, Reduction):
             reduction_type = node.data.reduction_type
@@ -438,10 +522,9 @@ class NVGemmEpilogueLowering:
             if len(reduction.reduction_ranges) != 1:
                 return None
             group_extent = reduction.reduction_ranges[0]
-            try:
-                group = V.graph.sizevars.optimization_hint(group_extent)
-            except (GuardOnDataDependentSymNode, TypeError, ValueError):
+            if has_free_symbols(group_extent):
                 return None
+            group = int(group_extent)
             if (known_equals(m, out_m) and known_equals(n, out_n * group_extent)) or (
                 known_equals(out_m, m) and known_equals(out_n, n // group_extent)
             ):
@@ -639,22 +722,22 @@ class NVGemmEpilogueLowering:
         reads = OrderedSet(read.name for read in scheduler_node.read_writes.reads)
         if reads != OrderedSet((gemm_name,)):
             return None
-        try:
-            m, n = map(V.graph.sizevars.optimization_hint, context.gemm.get_size())
-        except (GuardOnDataDependentSymNode, TypeError, ValueError):
+        gemm_size = _gemm_mn(context.gemm)
+        if gemm_size is None:
             return None
         inferred = analysis.synthetic_reduction_region(
             buffer.get_name(),
             gemm_name,
             V.graph.get_dtype(gemm_name),
-            n,
+            gemm_size[1],
         )
         if inferred is None:
             return None
         geometry, region = inferred.geometry, inferred.region
-        if (m, n)[
-            geometry.axis
-        ] % geometry.group != 0 or not geometry.matches_output_shape(
+        grouped_extent = gemm_size[geometry.axis]
+        if not V.graph.sizevars.statically_known_true(
+            sympy.Eq(sympy.Mod(grouped_extent, geometry.group), 0)
+        ) or not geometry.matches_output_shape(
             buffer.get_size(), context.gemm.get_size()
         ):
             return None
@@ -712,11 +795,10 @@ class NVGemmEpilogueLowering:
                 if region is None or len(region.reductions) != 1:
                     continue
                 reduction = region.reductions[0]
-                axis = grouped_reduction_axis_ir(
-                    reduction,
-                    config.group,
-                    V.graph.sizevars.optimization_hint(context.gemm.get_size()[1]),
-                )
+                gemm_size = _gemm_mn(context.gemm)
+                if gemm_size is None:
+                    continue
+                axis = grouped_reduction_axis_ir(reduction, config.group, gemm_size[1])
                 if (
                     axis == config.axis
                     and reduction.reduction_type == config.reduction_type
@@ -782,6 +864,37 @@ class NVGemmEpilogueLowering:
         candidates: Sequence[BaseSchedulerNode],
         analysis: GemmEpilogueIRAnalysis,
     ) -> NVGemmReductionRegion:
+        def is_mean_finalizer(store: GemmEpilogueIRStore) -> bool:
+            expression = store.value
+            while getattr(expression, "op", None) in (
+                "to_dtype",
+                "to_dtype_bitcast",
+                "identity",
+            ):
+                expression = expression.args[0]
+
+            if getattr(expression, "op", None) == "truediv":
+                value, divisor = expression.args
+                return (
+                    getattr(value, "op", None) == "load"
+                    and value.args[0] == config.output_name
+                    and getattr(divisor, "op", None) in ("constant", "index_expr")
+                    and divisor.args[0] == config.group
+                )
+
+            if getattr(expression, "op", None) != "mul":
+                return False
+            left, right = expression.args
+            for value, scale in ((left, right), (right, left)):
+                if (
+                    getattr(value, "op", None) == "load"
+                    and value.args[0] == config.output_name
+                    and getattr(scale, "op", None) in ("constant", "index_expr")
+                    and scale.args[0] == 1.0 / config.group
+                ):
+                    return True
+            return False
+
         source_buffers = _computed_buffers(source.get_nodes())
         if source_buffers is not None and len(source_buffers) == 2:
             finalizer = analysis.reduction_finalizer(
@@ -808,10 +921,33 @@ class NVGemmEpilogueLowering:
                 buffer.get_name(), config.output_name
             )
             if finalizer is not None:
-                matches.append((candidate, finalizer))
+                matches.append((candidate, finalizer, store))
         if len(matches) != 1:
             return NVGemmReductionRegion(config=config, nodes=(source,))
-        candidate, finalizer = matches[0]
+        candidate, finalizer, store = matches[0]
+        users = V.graph.scheduler.name_to_buf[config.output_name].users
+        if config.output_name in V.graph.get_output_names() or any(
+            user.get_name() == "OUTPUT" for user in users
+        ):
+            return NVGemmReductionRegion(config=config, nodes=(source,))
+        if (
+            config.reduction_type == "sum"
+            and finalizer.materialize
+            and config.output_name not in V.graph.get_output_names()
+            and len(users) == 1
+            and users[0].node in candidate.get_nodes()
+            and is_mean_finalizer(store)
+        ):
+            config = dataclasses.replace(
+                config,
+                output_name=finalizer.output_name,
+                reduction_type="mean",
+                finalizer_fn=None,
+            )
+            return NVGemmReductionRegion(
+                config=config,
+                nodes=(source, candidate),
+            )
         finalizer_fn = None
         if finalizer.materialize:
             buffer = cast(ComputedBuffer, candidate.get_nodes()[0].node)
@@ -902,10 +1038,10 @@ class NVGemmEpilogueLowering:
         analysis = context.analysis
         if analysis is None:
             return None
-        try:
-            m, n = map(V.graph.sizevars.optimization_hint, context.gemm.get_size())
-        except (GuardOnDataDependentSymNode, TypeError, ValueError):
+        gemm_size = _gemm_mn(context.gemm)
+        if gemm_size is None:
             return None
+        m, n = gemm_size
         candidates: dict[str, tuple[ComputedBuffer, GemmReductionGeometry]] = {}
 
         def add_candidate(
@@ -1196,6 +1332,17 @@ def _computed_buffers(
     if not buffers or not all(isinstance(buffer, ComputedBuffer) for buffer in buffers):
         return None
     return cast(tuple[ComputedBuffer, ...], buffers)
+
+
+def _gemm_mn(gemm: Buffer) -> tuple[Any, Any] | None:
+    """Symbolic (M, N) of a 2-D GEMM output; None for a batched GEMM.
+
+    Grouped-reduction fusion bakes its group geometry into the kernel, so every
+    shape relation it relies on is proven on these symbolic sizes rather than on
+    optimization hints, which would fuse a kernel that is wrong for other sizes.
+    """
+    size = gemm.get_size()
+    return (size[0], size[1]) if len(size) == 2 else None
 
 
 def _compressed_output_size(shape: Sequence[Any]) -> tuple[Any, Any] | None:

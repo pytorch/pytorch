@@ -7,6 +7,7 @@
 
 #include <ATen/ExpandUtils.h>
 #include <ATen/Parallel.h>
+#include <ATen/native/Copy.h>
 #include <ATen/native/TypeProperties.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/Resize.h>
@@ -43,8 +44,8 @@ inline void get_base_ptrs(char** ptrs, ArrayRef<OperandInfo> operands) {
 
 inline void get_strides(int64_t* strides, ArrayRef<OperandInfo> operands, int64_t ndim) {
   for (const auto dim : c10::irange(ndim)) {
-    for (const auto arg : c10::irange(operands.size())) {
-      *strides++ = operands[arg].stride_bytes[dim];
+    for (const auto& operand : operands) {
+      *strides++ = operand.stride_bytes[dim];
     }
   }
   // Always at least 2d strides to support 2d for_each loops
@@ -503,6 +504,20 @@ void TensorIteratorBase::compute_types(const TensorIteratorConfig& config) {
       TORCH_CHECK(canCast(common_dtype_, op.current_dtype),
                   "result type ", common_dtype_, " can't be cast to the "
                   "desired output type ", op.current_dtype);
+    }
+
+    // Shell dtypes (e.g. float4_e2m1fn_x2) have no value conversions. CPU rejects
+    // converting an input to the common dtype, or the common dtype to an output,
+    // when it creates the temporaries below through copy_; other devices convert
+    // inside their kernels, so check here to make every device (and meta) reject
+    // the same casts.
+    const bool converted = op.is_output ? config.cast_common_dtype_to_outputs_
+                                        : config.promote_inputs_to_common_dtype_;
+    if (converted && op.current_dtype != common_dtype_) {
+      // Direction only affects the error message
+      at::native::check_shell_dtype_cast(
+          op.is_output ? common_dtype_ : op.current_dtype,
+          op.is_output ? op.current_dtype : common_dtype_);
     }
 
     // Creates temporaries for CPU operations, if needed and requested
@@ -1124,8 +1139,7 @@ TensorIterator TensorIterator::reduce_op(TensorBase& out1, TensorBase& out2, con
 }
 
 void TensorIteratorBase::populate_operands(TensorIteratorConfig& config) {
-  for (const auto idx : c10::irange(config.tensors_.size())) {
-    auto& tensor = config.tensors_[idx];
+  for (auto& tensor : config.tensors_) {
     // If *any* of the arguments is a meta tensor, the overall
     // computation is a meta computation (don't do any work,
     // just compute output information).  This aligns with

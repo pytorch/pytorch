@@ -6,6 +6,7 @@ import torch
 import torch._dynamo as torchdynamo
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     recover_orig_fp32_precision,
     run_tests,
     TestCase,
@@ -24,6 +25,8 @@ except ImportError:
 
 @unittest.skipIf(not HAS_TABULATE, "tabulate not available")
 class TestCompileBenchmarkUtil(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     # bench_all's _enable/_disable_tensor_cores restore via the legacy
     # set_float32_matmul_precision, which can't reproduce the "none" default
     # of the per-backend matmul flags.
@@ -60,7 +63,9 @@ class TestCompileBenchmarkUtil(TestCase):
         )
 
 
-instantiate_device_type_tests(TestCompileBenchmarkUtil, globals(), except_for="cpu")
+instantiate_device_type_tests(
+    TestCompileBenchmarkUtil, globals(), except_for="cpu", allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
