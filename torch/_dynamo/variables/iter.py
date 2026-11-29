@@ -1123,7 +1123,8 @@ class DictViewIterator(IteratorVariable):
             except RuntimeError:
                 return super().reconstruct(codegen)
         if isinstance(owner, ConstDictVariable):
-            owner = DictKeysVariable.create(owner, is_ordered=self.linked_order)
+            owner = DictKeysVariable.create(owner)
+            owner.is_ordered = self.linked_order
         if isinstance(owner, (variables.SetVariable, variables.FrozensetVariable)):
             base = "set" if isinstance(owner, variables.SetVariable) else "frozenset"
 
