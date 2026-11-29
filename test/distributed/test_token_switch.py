@@ -13,7 +13,6 @@ from unittest.mock import Mock
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
-from torch.distributed._functional_collectives import wait_tensor
 from torch.distributed._token_switch import (
     _import_mori,
     _import_nccl_ep,
@@ -1722,16 +1721,12 @@ class TokenSwitchMoRITest(
         )
 
 
-def _work_count():
-    return torch._C._distributed_c10d._get_work_registry_size()
-
-
 @requires_nccl_ep()
 class TokenSwitchLifecycleTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
 
     @classmethod
-    def backend_str(cls):
+    def backend_str(cls, device):
         return "nccl"
 
     def _switch(self, close_on_cleanup=True):
@@ -1829,45 +1824,28 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             switch.create_routing(self._ids()[:, 0], layout="flat")
 
     @skip_if_lt_x_gpu(2)
-    def test_async_roundtrip_and_backward(self):
+    def test_sync_roundtrip_and_backward_on_caller_stream(self):
         switch, routing = self._inputs()
         ep = switch._ep
-        producer = torch.cuda.Stream()
-        consumer = torch.cuda.Stream()
-        initial_work_count = _work_count()
-        with torch.cuda.stream(producer):
+        caller = torch.cuda.Stream(priority=-1)
+        with torch.cuda.stream(caller):
             tokens, weights, received, scores, ids = self._buffers(self.rank)
-            ep._nccl_ep_dispatch(
-                routing.handle, tokens, weights, received, scores, ids, async_op=True
-            )
-        self.assertGreater(_work_count(), initial_work_count)
-        with torch.cuda.stream(consumer):
-            wait_tensor(received)
-            wait_tensor(scores)
-            wait_tensor(ids)
+            ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
+            received = received.clone()
+            scores = scores.clone()
             combined = torch.zeros_like(tokens)
-            ep._nccl_ep_combine(routing.handle, received, combined, async_op=True)
-        with torch.cuda.stream(producer):
-            wait_tensor(combined)
+            ep._nccl_ep_combine(routing.handle, received, combined)
+            combined = combined.clone()
             expert_grads = torch.zeros_like(received)
-            ep._nccl_ep_dispatch_backward(
-                routing.handle, tokens, expert_grads, async_op=True
-            )
-        with torch.cuda.stream(consumer):
-            wait_tensor(expert_grads)
+            ep._nccl_ep_dispatch_backward(routing.handle, tokens, expert_grads)
+            expert_grads = expert_grads.clone()
             source_grads = torch.zeros_like(tokens)
             score_grads = torch.zeros_like(weights)
             ep._nccl_ep_combine_backward(
-                routing.handle,
-                received,
-                scores,
-                source_grads,
-                score_grads,
-                async_op=True,
+                routing.handle, received, scores, source_grads, score_grads
             )
-        with torch.cuda.stream(producer):
-            wait_tensor(source_grads)
-            wait_tensor(score_grads)
+            source_grads = source_grads.clone()
+            score_grads = score_grads.clone()
             source_tokens, source_weights = self._source()
             self.assertEqual(received[:16], source_tokens)
             self.assertEqual(scores[:16], source_weights)
@@ -1875,70 +1853,23 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.assertEqual(source_grads, tokens)
             self.assertEqual(expert_grads, received)
             self.assertEqual(score_grads, weights)
-        producer.synchronize()
-        self.assertEqual(_work_count(), initial_work_count)
-        del routing, switch
-        gc.collect()
 
     @skip_if_lt_x_gpu(2)
     def test_int32_routing_on_producer_stream(self):
         switch = self._switch()
-        producer = torch.cuda.Stream()
-        consumer = torch.cuda.Stream()
-        for shift in range(1, 4):
-            with torch.cuda.stream(producer):
+        producer = torch.cuda.Stream(priority=-1)
+        with torch.cuda.stream(producer):
+            for shift in range(1, 4):
                 ids = self._ids(shift, dtype=torch.int32)
                 routing = switch.create_routing(ids, layout="flat")
                 tokens, weights, received, scores, received_ids = self._buffers(
                     self.rank
                 )
                 switch._ep._nccl_ep_dispatch(
-                    routing.handle,
-                    tokens,
-                    weights,
-                    received,
-                    scores,
-                    received_ids,
-                    async_op=True,
+                    routing.handle, tokens, weights, received, scores, received_ids
                 )
-            with torch.cuda.stream(consumer):
-                wait_tensor(received)
-                wait_tensor(scores)
-                wait_tensor(received_ids)
-                self.assertEqual(received[:16], self._source(shift)[0])
-            consumer.synchronize()
-            del routing
-
-    @skip_if_lt_x_gpu(2)
-    def test_async_wait_on_other_stream(self):
-        switch, routing = self._inputs()
-        producer = torch.cuda.Stream()
-        consumer = torch.cuda.Stream()
-        initial_work_count = _work_count()
-        for phase in range(3):
-            with torch.cuda.stream(producer):
-                tokens, weights, received, scores, ids = self._buffers(self.rank, phase)
-                switch._ep._nccl_ep_dispatch(
-                    routing.handle,
-                    tokens,
-                    weights,
-                    received,
-                    scores,
-                    ids,
-                    async_op=True,
-                )
-            del tokens, weights
-            self.assertGreater(_work_count(), initial_work_count)
-            with torch.cuda.stream(consumer):
-                ready = wait_tensor(received)
-                wait_tensor(scores)
-                wait_tensor(ids)
-                result = ready[:16].clone()
-            consumer.synchronize()
-            self.assertEqual(result, self._source(phase=phase)[0])
-            self.assertEqual(_work_count(), initial_work_count)
-        del routing, switch
-        gc.collect()
+                self.assertEqual(received[:16].clone(), self._source(shift)[0])
+                del routing
 
 
 class TestRoutingUpdate(TestCase):
@@ -1971,7 +1902,7 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
 
     @classmethod
-    def backend_str(cls):
+    def backend_str(cls, device):
         return "nccl"
 
     def _check_received(self, received, sources):
@@ -2093,7 +2024,7 @@ class TokenSwitchCompileTest(MultiProcContinuousTest):
     hw_classification = HardwareClassification.CUDA
 
     @classmethod
-    def backend_str(cls):
+    def backend_str(cls, device):
         return "nccl"
 
     @skip_if_lt_x_gpu(2)
@@ -2112,7 +2043,6 @@ class TokenSwitchCompileTest(MultiProcContinuousTest):
             ids = torch.full((16, 1), self.rank, device="cuda", dtype=torch.int32)
             counts = torch.zeros(1, device="cuda", dtype=torch.int32)
             routing = switch.create_routing(ids, counts, layout=layout)
-            initial_work_count = torch._C._distributed_c10d._get_work_registry_size()
             # Row-distinct values; the loss below makes every gradient row
             # depend on which token was routed into it.
             rows = _source_rows(self.rank)[:, None]
@@ -2184,12 +2114,6 @@ class TokenSwitchCompileTest(MultiProcContinuousTest):
                     rtol=0,
                     atol=0,
                 )
-            self.assertEqual(
-                torch._C._distributed_c10d._get_work_registry_size(),
-                initial_work_count,
-                rtol=0,
-                atol=0,
-            )
             del graph
             gc.collect()
             switch.close()

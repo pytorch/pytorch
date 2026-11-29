@@ -4,9 +4,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDACachingAllocator.h>
 #include <torch/csrc/distributed/c10d/cuda/CUDAEventCache.hpp>
-#include <torch/csrc/distributed/c10d/Work.hpp>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/NCCLSymmetricMemory.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
@@ -17,7 +15,6 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
-#include <vector>
 
 namespace c10d::nccl_ep {
 
@@ -37,53 +34,12 @@ struct NcclEpCommState {
           ready(CUDAEventCache::get(device)->create(false)) {}
 };
 
-class NcclEpWork : public Work {
- public:
-    NcclEpWork(
-        c10::intrusive_ptr<NcclEpHandle> handle,
-        std::shared_ptr<at::cuda::CUDAEvent> done,
-        std::vector<at::Tensor> tensors)
-        : Work(-1, OpType::ALLTOALL),
-          handle_(std::move(handle)),
-          done_(std::move(done)),
-          tensors_(std::move(tensors)) {}
-
-    bool isCompleted() override {
-        return done_->query();
-    }
-
-    bool isSuccess() const override {
-        return true;
-    }
-
-    void synchronize() override {
-        done_->block(c10::cuda::getCurrentCUDAStream(done_->device_index()));
-    }
-
-    bool wait(std::chrono::milliseconds timeout = kNoTimeout) override {
-        TORCH_CHECK_VALUE(
-            timeout == kNoTimeout,
-            "NCCL EP functional waits do not support a CPU timeout");
-        synchronize();
-        return true;
-    }
-
- private:
-    c10::intrusive_ptr<NcclEpHandle> handle_;
-    std::shared_ptr<at::cuda::CUDAEvent> done_;
-    std::vector<at::Tensor> tensors_;
-};
-
 class NcclEpOperation {
  public:
     // All ops on a group share its staging buffers, so they are serialized on
-    // the group stream. Only async ops outlive the call and need their tensors
-    // kept alive; sync ops join the caller stream before returning.
-    explicit NcclEpOperation(
-        const c10::intrusive_ptr<NcclEpGroup>& group,
-        bool async_op = false)
+    // the group stream, which rejoins the caller stream before returning.
+    explicit NcclEpOperation(const c10::intrusive_ptr<NcclEpGroup>& group)
         : state_(*group->comm_state),
-          async_op_(async_op),
           lock_(state_.mutex),
           caller_(c10::cuda::getCurrentCUDAStream(state_.stream.device_index())) {
         TORCH_CHECK_VALUE(group->group != nullptr, "NCCL EP group is closed");
@@ -96,40 +52,23 @@ class NcclEpOperation {
         return state_.stream;
     }
 
-    void record(const at::Tensor& tensor) {
+    void check_device(const at::Tensor& tensor) const {
         TORCH_CHECK_VALUE(
             tensor.is_cuda() && tensor.get_device() == state_.stream.device_index(),
             "NCCL EP tensors must be on the group's CUDA device");
-        if (async_op_) {
-            c10::cuda::CUDACachingAllocator::recordStream(
-                tensor.storage().data_ptr(), state_.stream);
-            tensors_.push_back(tensor);
-        }
     }
 
-    void finish(
-        const c10::intrusive_ptr<NcclEpHandle>& handle,
-        const std::vector<at::Tensor>& outputs = {}) {
+    void finish() const {
         auto done = CUDAEventCache::get(state_.stream.device_index())->create(false);
         done->record(state_.stream);
-        if (async_op_) {
-            auto work = c10::make_intrusive<NcclEpWork>(
-                handle, std::move(done), std::move(tensors_));
-            for (const auto& output : outputs) {
-                c10d::register_work(output, work);
-            }
-        } else {
-            done->block(caller_);
-        }
+        done->block(caller_);
     }
 
  private:
     NcclEpCommState& state_;
-    bool async_op_;
     std::unique_lock<std::mutex> lock_;
     c10::cuda::CUDAStream caller_;
     std::optional<c10::cuda::CUDAStreamGuard> guard_;
-    std::vector<at::Tensor> tensors_;
 };
 
 // Wraps an at::Tensor as ncclEpTensor_t. Holding the at::Tensor by value bumps
@@ -334,7 +273,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     // Release the operation lock before handle cleanup on an exception.
     c10::intrusive_ptr<NcclEpHandle> handle;
     NcclEpOperation operation(group);
-    operation.record(topk_idx);
+    operation.check_device(topk_idx);
     auto stream = operation.stream();
     auto ep_group = reinterpret_cast<ncclEpGroup_t>(group->group);
 
@@ -363,7 +302,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
           " with ",
           expert_counter.numel(),
           " elements");
-      operation.record(expert_counter);
+      operation.check_device(expert_counter);
     } else if (layout == NcclEpLayout::Flat) {
       TORCH_CHECK(
           group->num_local_experts > 0,
@@ -411,7 +350,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         handle->handle = nullptr;
         throw;
     }
-    operation.finish(handle);
+    operation.finish();
     return handle;
 }
 
@@ -433,8 +372,8 @@ void nccl_ep_update_handle(
         handle->layout != NcclEpLayout::ExpertMajor || recv_expert_counter.has_value(),
         "expert_major routing updates require per-expert token counts");
     NcclEpOperation operation(handle->group);
-    operation.record(topk_idx);
-    if (handle->recv_total_counter.defined()) operation.record(handle->recv_total_counter);
+    operation.check_device(topk_idx);
+    if (handle->recv_total_counter.defined()) operation.check_device(handle->recv_total_counter);
     at::Tensor expert_counter = recv_expert_counter.value_or(handle->recv_expert_counter);
     if (expert_counter.defined()) {
         TORCH_CHECK_VALUE(
@@ -442,7 +381,7 @@ void nccl_ep_update_handle(
                 expert_counter.device() == topk_idx.device() &&
                 expert_counter.numel() == handle->group->num_local_experts,
             "recv_expert_counter must be a 1D int32 tensor with one entry per local expert");
-        operation.record(expert_counter);
+        operation.check_device(expert_counter);
     }
     EpTensor topk(topk_idx.to(at::kLong));
     std::optional<EpTensor> total;
@@ -459,7 +398,7 @@ void nccl_ep_update_handle(
         operation.stream()));
     handle->topk_idx = std::move(topk.t);
     handle->recv_expert_counter = std::move(expert_counter);
-    operation.finish(handle);
+    operation.finish();
 }
 
 int64_t nccl_ep_handle_get_num_recv_tokens(
@@ -580,21 +519,20 @@ static void nccl_ep_dispatch_impl(
     at::Tensor& out_tokens,
     std::optional<at::Tensor> out_topk_weights,
     std::optional<at::Tensor> out_topk_idx,
-    bool backward,
-    bool async_op) {
+    bool backward) {
     check_dispatch_shapes(
         *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
-    NcclEpOperation operation(handle->group, async_op);
+    NcclEpOperation operation(handle->group);
     auto stream = operation.stream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
     // topk_idx is bound to the handle at nccl_ep_create_handle time; the new
     // ncclEpDispatch API doesn't take it as a per-call input.
-    operation.record(tokens);
-    operation.record(out_tokens);
-    if (topk_weights) operation.record(*topk_weights);
-    if (out_topk_weights) operation.record(*out_topk_weights);
-    if (out_topk_idx) operation.record(*out_topk_idx);
+    operation.check_device(tokens);
+    operation.check_device(out_tokens);
+    if (topk_weights) operation.check_device(*topk_weights);
+    if (out_topk_weights) operation.check_device(*out_topk_weights);
+    if (out_topk_idx) operation.check_device(*out_topk_idx);
     EpTensor in_tokens = make_ep_tensor(tokens, handle->group_name);
     std::optional<EpTensor> in_weights;
     if (topk_weights) in_weights.emplace(*topk_weights);
@@ -620,10 +558,7 @@ static void nccl_ep_dispatch_impl(
         ep_handle, &inputs, &outputs,
         /*layout_info=*/nullptr,
         &config, stream));
-    std::vector<at::Tensor> result_tensors{out_tokens};
-    if (out_topk_weights) result_tensors.push_back(*out_topk_weights);
-    if (out_topk_idx) result_tensors.push_back(*out_topk_idx);
-    operation.finish(handle, result_tensors);
+    operation.finish();
 }
 
 void nccl_ep_dispatch(
@@ -632,19 +567,17 @@ void nccl_ep_dispatch(
     const at::Tensor& topk_weights,
     at::Tensor& out_tokens,
     std::optional<at::Tensor> out_topk_weights,
-    std::optional<at::Tensor> out_topk_idx,
-    bool async_op) {
+    std::optional<at::Tensor> out_topk_idx) {
     nccl_ep_dispatch_impl(
-        handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx, false, async_op);
+        handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx, false);
 }
 
 void nccl_ep_dispatch_backward(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& grad_tokens,
-    at::Tensor& out_tokens,
-    bool async_op) {
+    at::Tensor& out_tokens) {
     nccl_ep_dispatch_impl(
-        handle, grad_tokens, std::nullopt, out_tokens, std::nullopt, std::nullopt, true, async_op);
+        handle, grad_tokens, std::nullopt, out_tokens, std::nullopt, std::nullopt, true);
 }
 
 static void nccl_ep_combine_impl(
@@ -653,18 +586,17 @@ static void nccl_ep_combine_impl(
     at::Tensor& out_tokens,
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
-    bool backward,
-    bool async_op) {
+    bool backward) {
     check_combine_shapes(
         *handle, expert_tokens, out_tokens, topk_weights, out_topk_weights);
-    NcclEpOperation operation(handle->group, async_op);
+    NcclEpOperation operation(handle->group);
     auto stream = operation.stream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
-    operation.record(expert_tokens);
-    operation.record(out_tokens);
-    if (topk_weights) operation.record(*topk_weights);
-    if (out_topk_weights) operation.record(*out_topk_weights);
+    operation.check_device(expert_tokens);
+    operation.check_device(out_tokens);
+    if (topk_weights) operation.check_device(*topk_weights);
+    if (out_topk_weights) operation.check_device(*out_topk_weights);
     EpTensor in_tok = make_ep_tensor(expert_tokens, handle->group_name);
     EpTensor out_tok(out_tokens);
     std::optional<EpTensor> in_weights, out_weights;
@@ -684,19 +616,16 @@ static void nccl_ep_combine_impl(
 
     NCCL_EP_CHECK(ncclEpCombine(
         ep_handle, &inputs, &outputs, &config, stream));
-    std::vector<at::Tensor> result_tensors{out_tokens};
-    if (out_topk_weights) result_tensors.push_back(*out_topk_weights);
-    operation.finish(handle, result_tensors);
+    operation.finish();
 }
 
 
 void nccl_ep_combine(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& expert_tokens,
-    at::Tensor& out_tokens,
-    bool async_op) {
+    at::Tensor& out_tokens) {
     nccl_ep_combine_impl(
-        handle, expert_tokens, out_tokens, std::nullopt, std::nullopt, false, async_op);
+        handle, expert_tokens, out_tokens, std::nullopt, std::nullopt, false);
 }
 
 void nccl_ep_combine_backward(
@@ -704,10 +633,9 @@ void nccl_ep_combine_backward(
     const at::Tensor& grad_tokens,
     const at::Tensor& grad_topk_weights,
     at::Tensor& out_tokens,
-    at::Tensor& out_topk_weights,
-    bool async_op) {
+    at::Tensor& out_topk_weights) {
     nccl_ep_combine_impl(
-        handle, grad_tokens, out_tokens, grad_topk_weights, out_topk_weights, true, async_op);
+        handle, grad_tokens, out_tokens, grad_topk_weights, out_topk_weights, true);
 }
 
 } // namespace c10d::nccl_ep
@@ -757,21 +685,21 @@ int64_t nccl_ep_handle_get_num_recv_tokens(
 void nccl_ep_dispatch(
     const c10::intrusive_ptr<NcclEpHandle>&,
     const at::Tensor&, const at::Tensor&,
-    at::Tensor&, std::optional<at::Tensor>, std::optional<at::Tensor>, bool) {
+    at::Tensor&, std::optional<at::Tensor>, std::optional<at::Tensor>) {
     not_supported();
 }
 
 void nccl_ep_dispatch_backward(
     const c10::intrusive_ptr<NcclEpHandle>&,
     const at::Tensor&,
-    at::Tensor&, bool) {
+    at::Tensor&) {
     not_supported();
 }
 
 void nccl_ep_combine(
     const c10::intrusive_ptr<NcclEpHandle>&,
     const at::Tensor&,
-    at::Tensor&, bool) {
+    at::Tensor&) {
     not_supported();
 }
 
@@ -781,7 +709,7 @@ void nccl_ep_combine_backward(
     const at::Tensor&,
     const at::Tensor&,
     at::Tensor&,
-    at::Tensor&, bool) {
+    at::Tensor&) {
     not_supported();
 }
 
