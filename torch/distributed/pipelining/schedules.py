@@ -2502,7 +2502,7 @@ def _defer_recv_ops(
 ) -> dict[int, list[_Action]]:
     """
     Defers RECV operations to reduce interference with unrelated compute ops,
-    while maintaining deadlock-safe ordering via rank-parity P2P ordering.
+    while keeping P2P matching correct and deadlock-safe.
 
     By default, the schedule places RECV ops as early as possible (ASAP) to overlap
     P2P communication with computation. However, on some platforms (e.g., AMD ROCm),
@@ -2511,14 +2511,20 @@ def _defer_recv_ops(
 
     This function defers each RECV to as late as possible, subject to:
       1. A RECV must appear before the compute op that consumes its data.
-      2. Deadlock avoidance via rank-parity ordering (see pytorch/pytorch#172668):
-         - When current rank > peer rank: SEND before RECV is safe, so deferred
-           RECVs from that peer are NOT flushed before SENDs to that peer.
-         - When current rank < peer rank: RECV before SEND is required, so
-           deferred RECVs from that peer ARE flushed before SENDs to that peer.
-
-    This breaks circular waits: the lower-ranked side always posts RECV first,
-    providing the matching target for the higher-ranked side's SEND.
+      2. Receives from one peer keep their original order: flushing a RECV
+         first flushes every earlier-deferred RECV from the same peer. The
+         sender posts its SENDs in the original order, and repeated logical
+         edges to the same peer share one directed-edge communicator whose
+         messages match in posting order, so reordering receives from a peer
+         would deliver a message into the wrong buffer (see
+         pytorch/pytorch#207016).
+      3. Deferred RECVs from a peer are flushed before the next SEND to that
+         peer, in both directions. A large-message send waits for the peer to
+         post the matching receive, so a receive deferred behind this rank's
+         own send wait can hang the peer. This keeps the deadlock avoidance
+         of the old rank-parity rule (see pytorch/pytorch#172668): every RECV
+         is posted no later than the old rule posted it, since the old rule
+         flushed before SENDs only on the lower-ranked side.
     """
     RECV_F = _ComputationType.RECV_F
     RECV_B = _ComputationType.RECV_B
@@ -2537,6 +2543,21 @@ def _defer_recv_ops(
         else:
             return stage_to_rank(action.stage_index - 1)
 
+    def _flush_from_peer(
+        deferred: dict[tuple[int, _ComputationType, int | None], _Action],
+        new_actions: list[_Action],
+        peer: int,
+        upto_key: tuple[int, _ComputationType, int | None] | None = None,
+    ) -> None:
+        # Emit deferred RECVs from `peer` in the order they were deferred,
+        # stopping after `upto_key` when given.
+        for key in list(deferred):
+            if _recv_peer_rank(deferred[key]) != peer:
+                continue
+            new_actions.append(deferred.pop(key))
+            if upto_key is not None and key == upto_key:
+                break
+
     result: dict[int, list[_Action]] = {}
     for rank, action_list in actions.items():
         new_actions: list[_Action] = []
@@ -2553,17 +2574,12 @@ def _defer_recv_ops(
                 continue
 
             if action.computation_type in (SEND_F, SEND_B):
-                peer = _send_peer_rank(action)
-                # Rank-parity rule: only flush RECVs when rank < peer
-                # (lower rank does RECV before SEND)
-                if rank < peer:
-                    to_flush = [
-                        k for k, v in deferred.items() if _recv_peer_rank(v) == peer
-                    ]
-                    for key in to_flush:
-                        new_actions.append(deferred.pop(key))
+                # Flush deferred RECVs from the send peer before the SEND.
+                _flush_from_peer(deferred, new_actions, _send_peer_rank(action))
 
-            # Constraint 1: before a compute op, flush the RECV it consumes
+            # Constraint 1: before a compute op, flush the RECV it consumes,
+            # along with any earlier-deferred RECV from the same peer so the
+            # per-peer receive order matches the peer's send order.
             consumers = (
                 action.sub_actions if action.sub_actions is not None else (action,)
             )
@@ -2571,11 +2587,21 @@ def _defer_recv_ops(
                 if sub.computation_type == FORWARD:
                     key = (sub.stage_index, RECV_F, sub.microbatch_index)
                     if key in deferred:
-                        new_actions.append(deferred.pop(key))
+                        _flush_from_peer(
+                            deferred,
+                            new_actions,
+                            _recv_peer_rank(deferred[key]),
+                            key,
+                        )
                 elif sub.computation_type in (FULL_BACKWARD, BACKWARD_INPUT):
                     key = (sub.stage_index, RECV_B, sub.microbatch_index)
                     if key in deferred:
-                        new_actions.append(deferred.pop(key))
+                        _flush_from_peer(
+                            deferred,
+                            new_actions,
+                            _recv_peer_rank(deferred[key]),
+                            key,
+                        )
 
             new_actions.append(action)
 
