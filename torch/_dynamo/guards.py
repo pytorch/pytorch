@@ -394,14 +394,11 @@ def _method_identity_guards_filtered(
     guards = tx.output.tracing_context.guards_context
     if guards.skip_install:
         return not (binding_only and guards.tracing_reuse_hash)
-    if tx.output.package is not None:
-        return True
-    if tx.export or torch.compiler.is_exporting():
-        # Export can call a bound method on the captured module. Its graph
-        # still cannot preserve observations of process-local wrapper identities.
+    if tx.output.package is None and (tx.export or torch.compiler.is_exporting()):
+        # Export can call a bound method on the captured module.
         return not binding_only
     context = CompileContext.try_get()
-    return context is not None and context.is_aot_capture
+    return tx.output.package is not None or bool(context and context.is_aot_capture)
 
 
 def install_builtin_method_guard(
@@ -5500,11 +5497,6 @@ class GuardsStatePickler(FunctionPicklerBase):
         if id(obj) in self.empty_values:
             return type(obj).__new__, (type(obj),)
 
-        if type(obj) is types.MethodWrapperType:
-            # Pickle's getattr(receiver, name) can select a different subclass slot.
-            args = (obj.__objclass__, obj.__name__, obj.__self__)
-            return type(self)._unpickle_method_wrapper, args
-
         if obj is dict_keys:
             return type, (dict[Any, Any]().keys(),)
 
@@ -5513,6 +5505,11 @@ class GuardsStatePickler(FunctionPicklerBase):
 
         if id(obj) in self.missing_values:
             return _Missing, ("missing values",)
+
+        if type(obj) is types.MethodWrapperType:
+            # Pickle's getattr(receiver, name) can select a different subclass slot.
+            args = (obj.__objclass__, obj.__name__, obj.__self__)
+            return type(self)._unpickle_method_wrapper, args
 
         if (
             issubclass(type(obj), collections.OrderedDict)
