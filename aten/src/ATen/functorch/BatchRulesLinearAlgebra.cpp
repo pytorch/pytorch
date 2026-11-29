@@ -481,13 +481,48 @@ pinv_batch_rule(
   return atol_rtol_tensor_batch_rule(ATEN_FN2(linalg_pinv, atol_rtol_tensor), input, input_bdim, atol, atol_bdim, rtol, rtol_bdim, hermitian, "linalg.pinv");
 }
 
-Tensor flatten_sdpa_attn_bias_for_vmap(
-    const Tensor& attn_bias,
-    std::optional<int64_t> attn_bias_bdim,
+// Folds the vmap dim into the leading logical dim of query, key, value and the optional
+// mask. SDPA broadcasts its inputs, so they may differ in rank (a 2-D mask, a 3-D query
+// with 4-D key/value) or have size-1 leading dims; folding those as they are would merge
+// the vmap dim into a heads or sequence dim. They are first padded to one logical rank and
+// their size-1 leading dims expanded, so that dim 0 packs the same (vmap, leading) pairs
+// in every input. Leading dims that still differ are the K/V heads of 3-D GQA inputs, for
+// which folding keeps the grouping of query heads.
+std::tuple<Tensor, Tensor, Tensor, std::optional<Tensor>> flatten_sdpa_inputs_for_vmap(
+    const Tensor& query, std::optional<int64_t> query_bdim,
+    const Tensor& key, std::optional<int64_t> key_bdim,
+    const Tensor& value, std::optional<int64_t> value_bdim,
+    const std::optional<Tensor>& attn_bias, std::optional<int64_t> attn_bias_bdim,
     const c10::SymInt& batch_size) {
-  auto attn_bias_ = moveBatchDimToFront(attn_bias, attn_bias_bdim);
-  attn_bias_ = ensure_has_bdim(attn_bias_, attn_bias_bdim.has_value(), batch_size);
-  return attn_bias_.flatten(0, 1);
+  const bool has_bias = attn_bias.has_value() && attn_bias->defined();
+  std::vector<Tensor> inputs;
+  for (const auto& [t, bdim] : {std::pair{&query, query_bdim}, {&key, key_bdim}, {&value, value_bdim}}) {
+    inputs.push_back(ensure_has_bdim(moveBatchDimToFront(*t, bdim), bdim.has_value(), batch_size));
+  }
+  if (has_bias) {
+    inputs.push_back(ensure_has_bdim(moveBatchDimToFront(*attn_bias, attn_bias_bdim), attn_bias_bdim.has_value(), batch_size));
+  }
+  int64_t logical_rank = 0;
+  for (const auto& t : inputs) {
+    logical_rank = std::max(logical_rank, t.dim() - 1);
+  }
+  auto is_one = [](const c10::SymInt& size) { return TORCH_GUARD_OR_FALSE(size.sym_eq(1)); };
+  std::optional<c10::SymInt> leading_size;
+  for (auto& t : inputs) {
+    t = maybePadToLogicalRank(t, 0, logical_rank);
+    if (!leading_size && !is_one(t.sym_size(1))) {
+      leading_size = t.sym_size(1);
+    }
+  }
+  for (auto& t : inputs) {
+    if (leading_size && is_one(t.sym_size(1))) {
+      auto sizes = t.sym_sizes().vec();
+      sizes[1] = *leading_size;
+      t = t.expand_symint(sizes);
+    }
+    t = t.flatten(0, 1);
+  }
+  return {inputs[0], inputs[1], inputs[2], has_bias ? std::optional<Tensor>(inputs[3]) : std::nullopt};
 }
 
 
@@ -645,21 +680,8 @@ fourOutputs _scaled_dot_product_efficient_attention_batch_rule(
   auto batch_size = attn_bias.has_value() && attn_bias->defined()
       ? get_bdim_size4(query, query_bdim, key, key_bdim, value, value_bdim, *attn_bias, attn_bias_bdim)
       : get_bdim_size3(query, query_bdim, key, key_bdim, value, value_bdim);
-  auto query_ = moveBatchDimToFront(query, query_bdim);
-  auto key_ = moveBatchDimToFront(key, key_bdim);
-  auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
-
-  std::optional<Tensor> attn_bias_;
-  if (attn_bias.has_value() && attn_bias->defined()) {
-    attn_bias_ = flatten_sdpa_attn_bias_for_vmap(*attn_bias, attn_bias_bdim, batch_size);
-  }
+  auto [query_, key_, value_, attn_bias_] = flatten_sdpa_inputs_for_vmap(
+      query, query_bdim, key, key_bdim, value, value_bdim, attn_bias, attn_bias_bdim, batch_size);
   auto [res0, res1, res2, res3] = at::_scaled_dot_product_efficient_attention(
       query_, key_, value_, attn_bias_, compute_log_sumexp, dropout_p, is_causal, scale);
   res0 = reshape_dim_outof(0, batch_size, res0);
@@ -700,20 +722,8 @@ _scaled_dot_product_cudnn_attention_batch_rule(
   auto batch_size = attn_bias.has_value() && attn_bias->defined()
       ? get_bdim_size4(query, query_bdim, key, key_bdim, value, value_bdim, *attn_bias, attn_bias_bdim)
       : get_bdim_size3(query, query_bdim, key, key_bdim, value, value_bdim);
-  auto query_ = moveBatchDimToFront(query, query_bdim);
-  auto key_ = moveBatchDimToFront(key, key_bdim);
-  auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
-
-  std::optional<Tensor> attn_bias_;
-  if (attn_bias.has_value() && attn_bias->defined()) {
-    attn_bias_ = flatten_sdpa_attn_bias_for_vmap(*attn_bias, attn_bias_bdim, batch_size);
-  }
+  auto [query_, key_, value_, attn_bias_] = flatten_sdpa_inputs_for_vmap(
+      query, query_bdim, key, key_bdim, value, value_bdim, attn_bias, attn_bias_bdim, batch_size);
 
   auto [res0, res1, res2, res3, res4, res5, res6, res7, res8] = at::_scaled_dot_product_cudnn_attention(
       query_, key_, value_, attn_bias_, compute_log_sumexp, dropout_p, is_causal, return_debug_mask, scale);
