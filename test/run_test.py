@@ -320,7 +320,7 @@ XPU_BLOCKLIST = [
     "distributed/test_token_switch",
     "dynamo/test_cudagraphs",
     "dynamo/test_cudagraphs_expandable_segments",
-    "functorch/test_control_flow_cuda_initialization",
+    "higher_order_ops/test_control_flow_cuda_initialization",
     "inductor/test_ck_backend",
     "inductor/test_cudagraph_trees",
     "inductor/test_cudagraph_trees_expandable_segments",
@@ -384,7 +384,7 @@ RUN_PARALLEL_BLOCKLIST = [
     "test_autograd_fallback",
     "inductor/test_compiler_bisector",
     "test_privateuseone_python_backend",
-    "functorch/test_control_flow_cuda_initialization",
+    "higher_order_ops/test_control_flow_cuda_initialization",
 ] + FSDP_TEST
 
 # Test files that should always be run serially with other test files,
@@ -1707,7 +1707,7 @@ CUSTOM_HANDLERS = {
     "distributed/test_c10d_spawn_ucc": run_test_with_subprocess,
     "distributed/test_pg_wrapper": run_pg_wrapper_test,
     "distributed/rpc/test_share_memory": run_test_with_subprocess,
-    "functorch/test_control_flow_cuda_initialization": run_test_with_subprocess,
+    "higher_order_ops/test_control_flow_cuda_initialization": run_test_with_subprocess,
     "doctests": run_doctests,
     "test_ci_sanity_check_fail": run_ci_sanity_check,
     "test_autoload_enable": test_autoload_enable,
@@ -2268,7 +2268,7 @@ def get_selected_tests(options) -> list[str]:
                 [
                     # Windows fatal exception / access violation
                     "functorch/test_aotdispatch",
-                    "functorch/test_control_flow",
+                    "higher_order_ops/test_control_flow",
                     "nn/test_convolution",
                     "profiler/test_profiler",
                     "test_modules",

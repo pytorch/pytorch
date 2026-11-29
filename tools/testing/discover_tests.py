@@ -22,7 +22,6 @@ COMPILER_TEST_PREFIXES = (
     "test_fake_tensor",
     "test_functionalization",
     "test_fx",
-    "test_hop_infra",
     "test_meta",
     "test_proxy_tensor",
     "test_python_dispatch",

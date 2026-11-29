@@ -439,7 +439,7 @@ class CuteDSLHOPTests(TestCase):
     def test_side_table_dedupes_cutlass_numerics(self):
         # A cutlass Numeric constant is keyed by its type and value, signed zeros
         # apart, so the entry holds a copy: changing the caller's value later leaves
-        # the entry and its key as they were. test/test_hop_infra.py tests the rest
+        # the entry and its key as they were. test_hop_infra.py tests the rest
         # of the dedupe, which needs no DSL.
         table = cutedsl_kernel_side_table
 
@@ -457,7 +457,7 @@ class CuteDSLHOPTests(TestCase):
     def test_constants_from_cutlass_named_modules_are_keyed_by_content(self):
         # The eager compile cache keys an object of a class from a module merely
         # named like the cutlass package by its attributes, not by a numeric .value
-        # like a cutlass Numeric's (test/test_hop_infra.py has the side table's part).
+        # like a cutlass Numeric's (test_hop_infra.py has the side table's part).
         # Equal objects share a compile; objects with equal .values do not.
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
 
@@ -479,7 +479,7 @@ class CuteDSLHOPTests(TestCase):
 
     def test_constants_from_the_cutlass_package_are_keyed_as_themselves(self):
         # Equal values of a class from the cutlass package get their own eager
-        # compiles (test/test_hop_infra.py has the side table's part).
+        # compiles (test_hop_infra.py has the side table's part).
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
 
         class DslCfg:
@@ -499,7 +499,7 @@ class CuteDSLHOPTests(TestCase):
 
     def test_signed_zero_constants(self):
         # Float constants, np.float32 ones too, are keyed by their bits in the eager
-        # compile cache, as in the side table (test/test_hop_infra.py): -0.0 and 0.0
+        # compile cache, as in the side table (test_hop_infra.py): -0.0 and 0.0
         # are different constants (x * alpha has the sign of alpha for x > 0).
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
 
@@ -513,7 +513,7 @@ class CuteDSLHOPTests(TestCase):
 
     def test_cyclic_constants_are_refused(self):
         # The eager launch refuses a constant that refers to itself, as constant_key
-        # does (test/test_hop_infra.py), naming the kernel and the parameter.
+        # does (test_hop_infra.py), naming the kernel and the parameter.
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
 
         class Cfg:
@@ -534,7 +534,7 @@ class CuteDSLHOPTests(TestCase):
 
     def test_constants_holding_tensors_are_refused(self):
         # The eager launch refuses a constant that holds a tensor, as constant_key
-        # does (test/test_hop_infra.py), naming the kernel and the parameter.
+        # does (test_hop_infra.py), naming the kernel and the parameter.
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
 
         @dataclasses.dataclass
@@ -918,7 +918,7 @@ class CuteDSLHOPTests(TestCase):
 
     def test_launch_keys_dataclass_constants_by_all_their_attributes(self):
         # A dataclass constant is keyed by its attributes outside its fields too, in
-        # the eager compile cache and the side table (test/test_hop_infra.py): two
+        # the eager compile cache and the side table (test_hop_infra.py): two
         # configs that differ only in one set in __post_init__ or ad hoc are
         # compiled apart, through the HOP or not.
         from torch._native.cutedsl.user_kernel import launch_cutedsl_kernel
@@ -1405,7 +1405,7 @@ def forward(self, x_1, y_1):
 
     @parametrize("api", ["python", "cpp", "cpp_view_copies"])
     def test_cutedsl_hop_functionalize_refuses_aliased_writes(self, api):
-        # test/test_hop_infra.py checks which written arguments functionalization
+        # test_hop_infra.py checks which written arguments functionalization
         # refuses as possibly overlapping. Here the views of one base that it accepts,
         # interleaved ones included (the q, k and v columns of a fused buffer), are
         # written back correctly, unless functionalization copies views
@@ -1489,7 +1489,7 @@ def forward(self, x_1, y_1):
     @parametrize("api", ["python", "cpp"])
     def test_cutedsl_hop_functionalize_accepts_empty_views_of_another_dtype(self, api):
         # Written arguments of different element sizes are compared by their byte
-        # ranges (test/test_hop_infra.py), and an empty one overlaps nothing: empty
+        # ranges (test_hop_infra.py), and an empty one overlaps nothing: empty
         # uint8 views inside the output's bytes, passed for the parameter the kernel
         # leaves alone, are accepted under mutates_args="unknown", and the output is
         # written back.

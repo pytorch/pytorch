@@ -1102,7 +1102,7 @@ ownership:
     paths:
       - /test/higher_order_ops/
       - /torch/_higher_order_ops/: [aorenste, bohnstingl]
-      - /test/test_hop_infra.py: [aorenste, bohnstingl]
+      - /test/higher_order_ops/test_hop_infra.py: [aorenste, bohnstingl]
   - name: dynamic_shapes
     labels: ["module: dynamic shapes"]
     owners: [laithsakka]
