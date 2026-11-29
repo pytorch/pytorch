@@ -3718,23 +3718,6 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 class TestInvokeSubgraphReuse(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_method_receiver_alias_guards_retrace(self):
-        @nested_compile_region
-        def region(x, pair):
-            return x + (list.count.__get__(pair.left) == list.count.__get__(pair.right))
-
-        def fn(x, first, second):
-            return region(x, first) + region(x, second)
-
-        x, shared = torch.ones(1), []
-        first = SimpleNamespace(left=[], right=[])
-        second = SimpleNamespace(left=shared, right=shared)
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        with self._count_speculate_calls() as count:
-            result = compiled(x, first, second)
-        self.assertEqual(result, 2 * x + 1)
-        self.assertEqual(count(), 2)
-
     @contextlib.contextmanager
     def _count_speculate_calls(self):
         count = 0
@@ -5506,17 +5489,22 @@ class GraphModule(torch.nn.Module):
 
         gn.__defaults__ = (1,) if mode == "function" else None
         key = (lambda x, c: c) if mode == "hash" else None
-        gn = nested_compile_region(gn, max_reuse_entries=2, reuse_hash_fn=key)
+        mark = nested_compile_region(max_reuse_entries=2, reuse_hash_fn=key)
+        other = mark(FunctionType(gn.__code__, globals(), argdefs=gn.__defaults__))
+        gn = mark(gn)
 
         def fn(x):
+            other(x, 3)
             # Three distinct constants exceed the limit of 2
             return gn(x, 1) + gn(x, 2) + gn(x, 3)
 
         x = torch.randn(4)
         suffix = r".*\(hash-key path\)" if key else ""
         error = rf"reuse entries .*test_invoke_subgraph\.py.*, line \d+{suffix}"
+        count = self.enterContext(self._count_speculate_calls())
         with self.assertRaisesRegex(RuntimeError, error):
             torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+        self.assertEqual(count(), 4 if mode == "function" else 3)
 
     def test_subgraph_reuse_enum_arg(self):
         """Enum members are UserDefinedObjectVariable but reuse like constants."""
@@ -5591,6 +5579,9 @@ class GraphModule(torch.nn.Module):
 
         @nested_compile_region
         def gn(x, batch):
+            if hasattr(batch, "left"):
+                bind = list.count.__get__
+                return x + (bind(batch.left) == bind(batch.right))
             return x.sin() + batch.delta
 
         def fn(x, batch):
@@ -5626,6 +5617,14 @@ class GraphModule(torch.nn.Module):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn2, backend="aot_eager", fullgraph=True)(x, batch, b2)
         self.assertEqual(res, fn2(x, batch, b2))
+        self.assertEqual(count(), 2)
+
+        # Matching tensor metadata does not imply matching bound-method receiver aliases.
+        batch.left, batch.right = [], []
+        batch2.left = batch2.right = []
+        with self._count_speculate_calls() as count:
+            res = torch.compile(fn3, backend="eager", fullgraph=True)(x, batch, batch2)
+        self.assertEqual(res, 2 * x + 1)
         self.assertEqual(count(), 2)
 
     def test_subgraph_reuse_sourceless_object_not_eligible(self):
@@ -6505,6 +6504,7 @@ class TestInlineSingleUseInvokeSubgraph(TestCase):
         self.assertEqual(x.grad, x_clone.grad)
 
 
+@instantiate_parametrized_tests
 @skipIfTorchDynamo("Not a torch._dynamo test")
 class TestInvokeSubgraphReuseHashFn(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -6599,11 +6599,14 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         self.assertEqual(count(), 1)
         self.assertEqual(ref, res)
 
-    def test_reuse_hash_fn_tensor_shape(self):
+    @parametrize("lookup", [False, True])
+    def test_reuse_hash_fn_tensor_shape(self, lookup):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
         def hash_fn(x):
-            return _shape_bucket(x.shape[0])
+            if lookup:
+                return _shape_bucket(x.shape[0])
+            return x.shape[0]
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
