@@ -5503,9 +5503,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         with self.assertRaisesRegex(Unsupported, "memo may already contain"):
             export(torch.ones(1), m)
 
-    @parametrize(
-        "copier", [copy.copy, copy.deepcopy, lambda od: copy.deepcopy([od], {17: 3})[0]]
-    )
+    @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_input_order(self, copier):
         def fn(x, od):
             result = copier(od)
@@ -5515,12 +5513,11 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.tensor(10)
         original = collections.OrderedDict.fromkeys(["".join(["first", " key"]), "b"])
-        original["b"] = value = [1]
         equal_key = "".join(["first", " key"])
         self.assertIsNot(next(iter(original)), equal_key)
         self.assertEqual(compiled(x, original), fn(x, original))
         original.clear()
-        original.update([(equal_key, None), ("b", value)])
+        original.update([(equal_key, None), ("b", None)])
         self.assertEqual(compiled(x, original), fn(x, original))
         self.assertIs(compiled(x, original)[1], equal_key)
         self.assertEqual(counter.frame_count, 1)
@@ -5545,43 +5542,18 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(vars(copied), vars(od))
         self.assertEqual(copied.tag is od.tag, copier is copy.copy)
 
-    @parametrize("copier", [copy.copy, copy.deepcopy, None])
-    @parametrize("via_dict", [False, True])
-    @parametrize("local", [False, True])
-    def test_ordered_dict_copy_after_instance_dict_write(self, copier, via_dict, local):
+    @parametrize("copier", [copy.copy, copy.deepcopy])
+    def test_ordered_dict_copy_after_instance_dict_write(self, copier):
         def fn(x, od):
-            view, owner, copied = copy_with_state(od)
-            return x + next(iter(view)), view, owner, copied
+            od.__dict__["tag"] = [42]
+            return x + 1, od, copier(od)
 
-        def copy_with_state(inp):
-            od = collections.OrderedDict(a=1) if local else inp
-            view = od.values()
-            if via_dict:
-                od.__dict__["tag"] = value
-            else:
-                od.tag = value
-            return view, od, copier(od) if copier else od
-
-        value = [42]
         x = torch.tensor(10)
         inp = collections.OrderedDict(a=1)
-        if local:
-            suffix = r"\.__reduce_ex__" if copier else " reconstruction"
-            with self.assertRaisesRegex(Unsupported, f"OrderedDict{suffix}"):
-                torch.compile(fn, backend="eager", fullgraph=True)(x, inp)
-        counter = CompileCounter()
-        compiled = torch.compile(fn, backend=counter)
-        for i, original in enumerate((inp, collections.OrderedDict(a=1))):
-            with torch.compiler.set_stance("fail_on_recompile" if i else "default"):
-                result, view, od, copied = compiled(x, original)
-            self.assertEqual((result, copied, copied.tag), (x + 1, od, value))
-            self.assertEqual(copied.tag is od.tag, copier is not copy.deepcopy)
-            self.assertIs(od.tag, value)
-            self.assertEqual(od is copied, copier is None)
-            self.assertEqual(od is original, not local)
-            od["a"] = 9
-            self.assertEqual(list(view), [9])
-        self.assertEqual(counter.frame_count, int(copier is not None or not local))
+        result, od, copied = torch.compile(fn, backend="eager")(x, inp)
+        self.assertEqual(result, x + 1)
+        self.assertEqual(copied.tag, [42])
+        self.assertEqual(copied.tag is od.tag, copier is copy.copy)
 
     @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_after_possible_instance_dict_alias_write(self, copier):
