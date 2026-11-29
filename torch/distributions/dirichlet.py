@@ -104,9 +104,16 @@ class Dirichlet(ExponentialFamily):
     def mode(self) -> Tensor:
         concentrationm1 = (self.concentration - 1).clamp(min=0.0)
         mode = concentrationm1 / concentrationm1.sum(-1, True)
-        mask = (self.concentration < 1).all(dim=-1)
+        # Apply boundary correction when all concentrations are <= 1 and at
+        # least one is < 1.  In this regime concentrationm1 is all-zero, so
+        # the naive formula gives 0/0 = nan.  The mode is at the simplex
+        # vertex whose component has the highest concentration (the density
+        # diverges fastest there), so use argmax over the raw concentrations.
+        mask = (self.concentration <= 1).all(dim=-1) & (
+            self.concentration < 1
+        ).any(dim=-1)
         mode[mask] = torch.nn.functional.one_hot(
-            mode[mask].argmax(dim=-1), concentrationm1.shape[-1]
+            self.concentration[mask].argmax(dim=-1), concentrationm1.shape[-1]
         ).to(mode)
         return mode
 
