@@ -425,17 +425,40 @@ inline void* string_to_pyobject(std::string_view str) {
   return raw;
 }
 
-// Wrap a Python torch.Generator (or a subclass; PyObject* passed as void*) as a
-// stable Generator that shares its RNG state.
+/**
+ * Convert a Python torch.Generator (or subclass) to an owning stable Generator.
+ *
+ * Minimum compatible version: PyTorch 2.16.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @param py_obj Borrowed, non-null PyObject* passed as void*. The caller keeps
+ * it alive for the call.
+ * @return An owning Generator that shares the input's RNG state and keeps its
+ * Python wrapper alive; the RNG state is not cloned.
+ * @pre The caller holds the GIL and libtorch_python is loaded at runtime.
+ */
 inline Generator generator_from_pyobject(void* py_obj) {
   AtenGeneratorHandle handle = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(torch_generator_from_pyobject(py_obj, &handle));
   return Generator(handle);
 }
 
-// Wrap a defined stable Generator as a new-reference Python torch.Generator
-// sharing its RNG state, reusing its existing Python object if it has one.
-// The underlying handle must not be null.
+/**
+ * Convert a defined stable Generator to a new-reference Python torch.Generator.
+ *
+ * The result shares the RNG state and reuses the GeneratorImpl's existing
+ * Python wrapper, including its subclass, when one exists.
+ *
+ * Minimum compatible version: PyTorch 2.16.
+ * Build time minimum version: PyTorch 2.16.
+ *
+ * @param generator Borrowed for the call. Its underlying handle must be
+ * non-null and represent a defined Generator; it remains usable after
+ * conversion.
+ * @return A new owning Python reference, passed as void*. The caller releases
+ * or transfers it through the appropriate Python reference API.
+ * @pre The caller holds the GIL and libtorch_python is loaded at runtime.
+ */
 inline void* generator_to_pyobject(const Generator& generator) {
   void* raw = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(

@@ -978,8 +978,9 @@ class TestLibtorchAgnostic(TestCase):
         self.assertIsNone(roundtrip(None))
         x = torch.randn(2, device=device)
         out = roundtrip([x, None])
+        self.assertIs(type(out), list)
         self.assertEqual(len(out), 2)
-        self.assertEqual(out[0].data_ptr(), x.data_ptr())
+        self.assertIs(out[0], x)
         self.assertIsNone(out[1])
 
     @onlyCPU
@@ -1028,22 +1029,9 @@ class TestLibtorchAgnostic(TestCase):
             pass
 
         interop = libtorch_agnostic._interop
-        subclass = GeneratorSubclass()
-        tag = object()
-        subclass.tag = tag
-        for g in (torch.Generator(), subclass):
-            g.manual_seed(0)
-            out = interop.generator_roundtrip(g)
-            self.assertIs(out, g)
-            if g is subclass:
-                self.assertIs(out.tag, tag)
-            # The RNG state is shared, not cloned: drawing from one advances both.
-            torch.rand(4, generator=out)
-            self.assertEqual(out.get_state(), g.get_state())
-            out.manual_seed(123)
-            self.assertEqual(g.initial_seed(), 123)
-            # A generator that already has a Python object maps back to it.
-            self.assertIs(interop.generator_roundtrip(out), out)
+        for g in (torch.Generator(), GeneratorSubclass()):
+            self.assertIs(interop.generator_roundtrip(g), g)
+            self.assertIs(interop.optional_generator_roundtrip(g), g)
         self.assertIsNone(interop.optional_generator_roundtrip(None))
 
     @onlyCPU

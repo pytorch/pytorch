@@ -8907,9 +8907,7 @@ class TestTorch(TestCase):
                 pass
 
             sub = MyGenerator()
-            sub.tag = "preserved"
             self.assertIs(identity(sub), sub)
-            self.assertEqual(identity(sub).tag, "preserved")
 
             # Without native owners, a Python-only cycle is collectable.
             sub.cycle = sub
