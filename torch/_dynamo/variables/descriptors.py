@@ -19,7 +19,7 @@ from typing import Any, cast, TYPE_CHECKING, TypeAlias
 from torch._C._dynamo import get_type_tp_name
 from torch._guards import Source, TracingContext
 
-from .. import graph_break_hints, variables
+from .. import graph_break_hints, guards, variables
 from ..bytecode_transformation import create_call_function
 from ..exc import (
     raise_attribute_error,
@@ -28,12 +28,7 @@ from ..exc import (
     unimplemented,
     unimplemented_identity,
 )
-from ..guards import (
-    _method_identity_guards_filtered,
-    _receiver_alias_pattern,
-    GuardBuilder,
-    install_guard,
-)
+from ..guards import GuardBuilder, install_guard
 from ..source import AttrSource, is_from_skip_guard_source, TypeMROSource, TypeSource
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
@@ -290,7 +285,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
             if isinstance(obj, BoundBuiltinMethodVariable):
                 return self.owner.call_method(tx, name, args, kwargs)
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name)
+            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         # The VT class modeling objclass, e.g. ConstDictVariable for
         # dict.__eq__ on an OrderedDict: its impl, not the subclass VT's.
         vt_cls = _vt_cls_modeling(obj, objclass)
@@ -429,15 +424,15 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
                 descriptor = cast(Any, method_wrapper.__self__)
                 return args[0].tp_getattro_impl(tx, descriptor.__name__)
 
-        if self.descriptor.__objclass__ is dict and isinstance(
-            self.obj, variables.ConstDictVariable
-        ):
-            # A prebound base-dict write still bypasses OrderedDict's linked storage.
-            self.obj.check_base_dict_mutation(tx, self.descriptor.__name__)
-        if (
-            inspect.getattr_static(self.obj.python_type(), self.descriptor.__name__)
-            is not self.descriptor
-        ):
+        desc = self.descriptor
+        obj, name = self.obj, desc.__name__
+        if desc.__objclass__ is dict and isinstance(obj, variables.ConstDictVariable):
+            obj.check_base_dict_mutation(tx, name, args, kwargs)
+            if self.descriptor is dict.__setitem__ and isinstance(
+                obj, variables.OrderedDictVariable
+            ):
+                return obj.mp_ass_subscript_impl(tx, args[0], args[1])
+        if inspect.getattr_static(obj.python_type(), name) is not desc:
             return super().call_function(tx, args, kwargs)
         sd = self.obj.lookup_slotdefs(self.descriptor.__name__)
         if sd is None:
@@ -449,17 +444,12 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         codegen.extend_output(codegen.create_load_attrs(self.descriptor.__name__))
 
     def _check_identity_guards(self, tx: "InstructionTranslatorBase") -> None:
-        if _method_identity_guards_filtered(tx):
+        if guards._method_identity_guards_filtered(tx):
             unimplemented_identity(f"slot-wrapper identity requires guards: {self}")
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         self._check_identity_guards(tx)
-        obj = self.obj.realize()
-        receiver = _bound_method_receiver(tx, obj)
-        # CPython wrapper_hash:
-        # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1347
-        method = self.descriptor.__get__(receiver, type(receiver))
-        return hash(method), not ConstantVariable.is_constant_vt(obj)
+        return _bound_method_hash(tx, self.descriptor, self.obj)
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
@@ -552,7 +542,7 @@ class MethodDescriptorVariable(DescriptorVariable):
         _check_descriptor_obj_type(tx, self.descriptor, obj)
         obj = obj.realize()
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
-            obj.check_base_dict_mutation(tx, name)
+            obj.check_base_dict_mutation(tx, name, rest, kwargs)
         if isinstance(obj, variables.ConstDictVariable):
             result = obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
             if result is not None:
@@ -626,6 +616,15 @@ def _bind_builtin_method(descriptor: Any, obj: Any) -> Any:
         return descriptor.__get__(None, obj)
     # METH_METHOD descriptors need an explicit owner on Python 3.12.
     return descriptor.__get__(obj, type(obj))
+
+
+def _bound_method_hash(tx, descriptor, obj, *, filtered=False) -> tuple[int, bool]:
+    # CPython hashes the original receiver by identity. Only ordinary compilation
+    # can pin a constant receiver across runs.
+    obj = obj.realize()
+    receiver = _bound_method_receiver(tx, obj)
+    method = _bind_builtin_method(descriptor, receiver)
+    return hash(method), filtered or not ConstantVariable.is_constant_vt(obj)
 
 
 class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
@@ -720,23 +719,22 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         return type(self.value) if self.value is not None else types.BuiltinMethodType
 
     def get_id(self, tx: "InstructionTranslatorBase") -> int | None:
-        if self.value is not None and _method_identity_guards_filtered(tx):
+        if self.value is not None and guards._method_identity_guards_filtered(tx):
             unimplemented_identity("method identity requires wrapper guards")
         return super().get_id(tx)
 
-    def has_fresh_container_receiver(self) -> bool:
+    def _has_fresh_receiver(self) -> bool:
         obj = self.obj
         if self.value is not None or obj.source is not None:
             return False
-        if isinstance(obj, variables.TupleVariable) and not obj.items:
-            if obj.python_type() is tuple:
-                return False  # the empty tuple is a singleton
+        if type(obj) is variables.TupleVariable and not obj.items:
+            return False  # the empty tuple is a singleton
         return isinstance(obj, variables.RangeVariable) or (
             obj.mutation_type is not None and obj.mutation_type.scope > 0
         )
 
     def key_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        filtered = _method_identity_guards_filtered(tx)
+        filtered = guards._method_identity_guards_filtered(tx)
         tracker = tx.output.builtin_method_keys
         tracker.track(tx, unguarded=self.value is None or filtered)
         if self.value is not None:
@@ -745,7 +743,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         if obj.source is not None:
             receiver = tracker.add_receiver(tx, obj.source)
             return hash(_bind_builtin_method(self.descriptor, receiver)), True
-        if self.has_fresh_container_receiver():
+        if self._has_fresh_receiver():
             # Internal bucket; equality still distinguishes C functions.
             return id(obj), True
         # Constant receivers may alias inputs but cannot join a source guard.
@@ -767,15 +765,10 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         # meth_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/methodobject.c#L319
         # It hashes m_self by identity, so only a guarded runtime method has a
         # real hash; a method bound during tracing gets a compile-time-only one.
-        filtered = _method_identity_guards_filtered(tx)
+        filtered = guards._method_identity_guards_filtered(tx)
         if self.value is not None:
             return hash(self.value), filtered
-        obj = self.obj.realize()
-        receiver = _bound_method_receiver(tx, obj)
-        # Ordinary compilation can pin a constant receiver. Saved graphs cannot
-        # retain its address-based hash when identity guards are filtered out.
-        is_fake = not ConstantVariable.is_constant_vt(obj) or filtered
-        return hash(_bind_builtin_method(self.descriptor, receiver)), is_fake
+        return _bound_method_hash(tx, self.descriptor, self.obj, filtered=filtered)
 
     def tp_richcompare_impl(self, tx, other, op):
         # meth_richcompare: equal iff both are builtin methods with the same
@@ -791,23 +784,21 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             return ConstantVariable.create(eq if op == "__eq__" else not eq)
 
         left, right = self.obj.realize(), other.obj.realize()
+        left_fn, right_fn = self.descriptor, other.descriptor
         same_function = None
         if left is right:
             same_self = True
-        elif (
-            self.has_fresh_container_receiver() or other.has_fresh_container_receiver()
-        ):
+        elif self._has_fresh_receiver() or other._has_fresh_receiver():
             same_self = False
         elif left.source is not None and right.source is not None:
             sources = (left.source, right.source)
             # Immutable trackers can reconstruct copies; compare the actual inputs.
             values = tuple(tx.output.resolve_source_value(s) for s in sources)
             same_self = values[0] is values[1]
-            if self.descriptor is not other.descriptor:
+            if left_fn is not right_fn:
                 try:
-                    same_function = _bind_builtin_method(
-                        self.descriptor, values[0]
-                    ) == _bind_builtin_method(other.descriptor, values[0])
+                    method = _bind_builtin_method(left_fn, values[0])
+                    same_function = method == _bind_builtin_method(right_fn, values[0])
                 except TypeError:
                     same_function = False
                 if not same_function:
@@ -819,26 +810,22 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
                 if source is None or TracingContext.get().guards_context.skip_install:
                     same_self = None
                 else:
-                    alias_guard = functools.partial(
-                        GuardBuilder.BUILTIN_METHOD_RECEIVER_ALIAS,
-                        sources=sources,
-                        aliases=_receiver_alias_pattern(values),
-                    )
-                    install_guard(source.make_guard(alias_guard))
+                    check = GuardBuilder.BUILTIN_METHOD_RECEIVER_ALIAS
+                    aliases = guards._receiver_alias_pattern(values)
+                    create = functools.partial(check, sources=sources, aliases=aliases)
+                    install_guard(source.make_guard(create))
                     for tracer in tx.output.tracers:
                         tracer.has_builtin_method_identity = True
         elif (
             left.source is not None or right.source is not None
-        ) and _method_identity_guards_filtered(tx):
+        ) and guards._method_identity_guards_filtered(tx):
             same_self = None
         else:
             receiver = _bound_method_receiver(tx, left)
             same_self = receiver is _bound_method_receiver(tx, right)
         eq = None
         if same_self is not None:
-            eq = same_self and (
-                same_function or _same_c_function(self.descriptor, other.descriptor)
-            )
+            eq = same_self and (same_function or _same_c_function(left_fn, right_fn))
         if eq is None:
             unimplemented(
                 gb_type="builtin method comparison with undecidable identity",

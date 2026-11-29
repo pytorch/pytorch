@@ -179,8 +179,7 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #    the outer SideEffects tracker before accepting a reuse.
 #
 # - max_reuse_entries (default 8, configurable via nested_compile_region arg)
-#   caps entries per function. If no entry matches, caching an additional eligible trace
-#   beyond this limit raises RuntimeError.
+#   caps entries per get_fn_key group. Exceeding it raises RuntimeError.
 # - Guard failures logged with guard type + user stack trace.
 #   Enable: TORCH_LOGS='+hierarchical_compile'
 # ---------------------------------------------------------------------------

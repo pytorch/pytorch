@@ -4528,11 +4528,8 @@ class InstructionTranslatorBase(
                 py_type = realized.python_type()
             except NotImplementedError:
                 py_type = None
-            if (
-                py_type is not None
-                and py_type.__format__ is object.__format__
-                and not BuiltinVariable.has_pending_format_slots(self)
-            ):
+            default = py_type is not None and py_type.__format__ is object.__format__
+            if default and not BuiltinVariable.has_pending_format_slots(self):
                 try:
                     from .variables.object_protocol import generic_str
 

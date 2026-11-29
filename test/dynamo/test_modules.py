@@ -11,6 +11,7 @@ import traceback
 import types
 import unittest
 from copy import deepcopy
+from dataclasses import FrozenInstanceError
 from functools import partial, update_wrapper
 from typing import NamedTuple
 from unittest.mock import patch
@@ -1852,13 +1853,11 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
             self.assertTrue(torch.allclose(ref3, res3))
             self.assertEqual(cnt.frame_count, ifdynstaticdefault(2, 1))
 
-    @parametrize("custom_getitem", [False, True])
-    @parametrize("getterless", [False, True])
-    def test_export_registered_attribute_custom_registry(
-        self, custom_getitem, getterless
-    ):
+    @parametrize("doubled", [False, True])
+    @parametrize("error", [None, AttributeError, FrozenInstanceError])
+    def test_export_registered_attribute_custom_registry(self, doubled, error):
         class Registry(dict):
-            if custom_getitem:
+            if doubled:
 
                 def __getitem__(self, name):
                     return super().__getitem__(name) * 2
@@ -1870,13 +1869,13 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         class Base(torch.nn.Module):
             @property
             def weight(self):
-                raise AttributeError
+                raise error
 
         class Model(Base):
             def forward(self, x):
                 return x + getattr(self, "weight", 10) + self.offset
 
-        if getterless:
+        if error is None:
             Base.weight = property()
         model = Model()
         model.torchdynamo_force_dynamic = False
@@ -1893,7 +1892,7 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(exported(x), model(x))
         with torch.no_grad():
             weight.add_(1)
-            offset.add_(3)
+            offset.add_(2)
         self.assertEqual(exported(x), model(x))
         compiled = torch.compile(model, backend="eager", fullgraph=True)
         model._buffers["weight"] = offset
