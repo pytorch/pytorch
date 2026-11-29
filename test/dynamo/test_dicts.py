@@ -590,8 +590,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, mapping), fn(x, mapping))
 
-    def test_dict_repr_uses_ordered_dict_storage(self):
+    @parametrize("update", [False, True])
+    def test_dict_storage_ignores_linked_order(self, update):
         def fn(x, mapping):
+            if update:
+                mapping["a"] = 3
             return x + 1, dict.__repr__(mapping)
 
         mapping = OrderedDict(a=1, b=2)
@@ -600,7 +603,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(1)
         for _ in range(2):
-            self.assertEqual(compiled(x, mapping), fn(x, mapping))
+            self.assertEqual(compiled(x, mapping), (x + 1, dict.__repr__(mapping)))
+            self.assertEqual(mapping["a"], 3 if update else 1)
             mapping.move_to_end(next(iter(mapping)))
         self.assertEqual(counter.frame_count, 1)
 
@@ -770,13 +774,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
             value = OrderedDict(a=1)
             if shadow:
                 value.items = lambda: tuple(enumerate("abc"))
-                value.tag = 4
             return value
 
         def fn(x):
-            if copy_state:
-                return x + getattr(copy.copy(make()), "tag", 0)
-            return x + len(list(make().items()))
+            mapping = make()
+            return x + len((copy.copy(mapping) if copy_state else mapping).items())
 
         x = torch.ones(1)
         if fallback := copy_state and shadow:
@@ -1287,21 +1289,28 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("name", ["keys", "values", "items"])
     @parametrize("owner", [dict, OrderedDict])
-    @parametrize("wrapped", [False, True])
-    def test_ordered_dict_subclass_view_reconstruction(self, name, owner, wrapped):
+    @parametrize("binding", ["builtin", "wrapped", "delegated"])
+    def test_ordered_dict_subclass_view_reconstruction(self, name, owner, binding):
         def view(self):
             self.view_calls += 1
             return getattr(owner, name)(self)
 
-        method = view if wrapped else getattr(owner, name)
+        method = view if binding == "wrapped" else getattr(owner, name)
         Mapping = type("Mapping", (OrderedDict,), {name: method, "view_calls": 0})
+        if binding == "delegated":
+
+            def getattribute(self, attr):
+                return {} if attr == "__dict__" else object.__getattribute__(self, attr)
+
+            Mapping.__getattribute__ = getattribute
         view_type = type(getattr(owner(), name)())
         names = ("mapping", "__len__", "isdisjoint", "__contains__", "__or__")
 
         def fn(x, mapping):
             view = getattr(mapping, name)()
             attrs = tuple(hasattr(view, attr) for attr in (*names, "missing"))
-            attrs += (view.__len__() == len(mapping), getattr(view, "missing", None))
+            size = dict.__len__(mapping)
+            attrs += (view.__len__() == size, getattr(view, "missing", None))
             try:
                 view.missing
             except AttributeError as e:
@@ -1313,12 +1322,19 @@ class DictTests(torch._dynamo.test_case.TestCase):
         mapping.move_to_end("a")
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         actual = compiled(x, mapping)
-        self.assertEqual(mapping.view_calls, int(wrapped))
+        self.assertEqual(mapping.view_calls, int(binding == "wrapped"))
         expected = fn(x, mapping)
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
         setattr(mapping, name, lambda: {}.keys())
         self.assertEqual(list(compiled(x, mapping)[1]), [])
+        delattr(mapping, name)
+        self.assertIs(type(compiled(x, mapping)[1]), view_type)
         self._check_live_view(mapping, actual[1], mapping, expected[1])
+        if binding == "delegated":
+            with patch.object(_BadCmp, "__hash__", return_value=hash(name)):
+                object.__getattribute__(mapping, "__dict__")[_BadCmp()] = 1
+                with self.assertRaisesRegex(Unsupported, "opaque instance keys"):
+                    compiled(x, mapping)
 
     @parametrize(
         "base, name, graph_break",
@@ -1696,8 +1712,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         source = source_type([("a", 1), ("a", 2), ("tail", 3)])
         destination = kind(entries)
-        check = variables.dicts._is_fast_dict_key
-        with patch.object(variables.dicts, "_is_fast_dict_key", wraps=check) as probe:
+        check = variables.dicts._is_atomic_dict_value
+        with patch.object(
+            variables.dicts, "_is_atomic_dict_value", wraps=check
+        ) as probe:
             length, updated = fn(x, source, destination)
         self.assertEqual(length, x + len(entries) + 2)
         self.assertIs(updated, destination)
@@ -6507,9 +6525,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(KeyError):
             list(mapping.items())  # dict.popitem leaves an orphaned OrderedDict link.
         torch._dynamo.reset()
-        with self.assertRaisesRegex(
-            Unsupported, "dict storage mutation on OrderedDict"
-        ):
+        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
             torch.compile(fn, backend="eager", fullgraph=True)(x, make_input())
 
     @parametrize(
@@ -6533,9 +6549,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x, dict(mapping)),
             fn(x, dict(mapping)),
         )
-        with self.assertRaisesRegex(
-            Unsupported, "dict storage mutation on OrderedDict"
-        ):
+        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
             torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
         self.assertEqual(list(mapping.items()), [("a", 1), ("b", 2)])
 
@@ -6563,7 +6577,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
             data = good.copy()
             data["a"] = old
             self.assertEqual(run(compiled, data), run(fn, good.copy()))
-            self.assertEqual(dict.__getitem__(data, "a"), 4)
+            self.assertEqual(data["a"], 4)
+        if binding == "direct":
+            with patch("torch._dynamo.side_effects._manual_ordered_dict_update", None):
+                run(compiled, good)
+            self.assertEqual(good["a"], 4)
         broken = OrderedDict(b=2)
         dict.__setitem__(broken, "a", 0)  # same storage, missing linked key
         with self.assertRaisesRegex(Unsupported, "storage differs from linked keys"):

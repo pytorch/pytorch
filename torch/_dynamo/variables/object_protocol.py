@@ -47,7 +47,7 @@ from ..exc import (
     UnhandledDescriptorError,
     unimplemented,
 )
-from ..guards import _slot_is_set, GuardBuilder, install_guard
+from ..guards import GuardBuilder, install_guard
 from ..source import (
     AttrSource,
     ConstantSource,
@@ -2881,34 +2881,11 @@ def generic_getattr(
             or isinstance(dict_attr, types.GetSetDescriptorType)
         )
     ):
-        slot = isinstance(obj.lookup_class_mro_attr(name), types.MemberDescriptorType)
-        if (
-            slot
-            and obj.source
-            and not is_constant_source(obj.source)
-            and not (tx.output.side_effects.has_pending_mutation_of_attr(obj, name))
-        ):
-            # Reading a missing slot with hasattr would run the user's __getattr__.
-            present = _slot_is_set(obj.value, name)
-            if present is not None:
-                install_guard(
-                    obj.source.make_guard(
-                        partial(GuardBuilder.SLOT_PRESENCE, name=name, present=present)
-                    )
-                )
         try:
             result = generic_getattr(tx, obj, name)
         except ObservedAttributeError:
             handle_observed_exception(tx)
-            if slot:
-                obj.guard_attribute_absence(tx, name)
-                try:
-                    fallback = obj.call_getattr_fallback(tx, name)
-                    if fallback is not None:
-                        return fallback
-                except ObservedAttributeError:
-                    handle_observed_exception(tx)
-            elif (
+            if (
                 obj.lookup_class_mro_attr(name) is not NO_SUCH_SUBOBJ
                 or obj._check_for_getattr() is not None
             ):
@@ -2937,6 +2914,13 @@ def generic_getattr(
             # The owner must still have a plain attribute, even when the value stays lazy.
             install_guard(result.source.make_guard(GuardBuilder.TYPE_MATCH))
         return result
+
+    if default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable):
+        try:
+            return generic_getattr(tx, obj, name)
+        except ObservedAttributeError:
+            handle_observed_exception(tx)
+            return cast(VariableTracker, default)
 
     # Handle default for getattr(obj, name, default).
     if default is not _NO_DEFAULT:
