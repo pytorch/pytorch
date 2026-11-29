@@ -10,6 +10,7 @@
 #include <torch/headeronly/core/MemoryFormat.h>
 #include <torch/headeronly/core/ScalarType.h>
 #include <torch/headeronly/macros/Macros.h>
+#include <torch/headeronly/util/HeaderOnlyArrayRef.h>
 #include <torch/headeronly/util/TypeTraits.h>
 #include <torch/headeronly/util/shim_utils.h>
 
@@ -17,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 // Header-only helpers converting between Python objects (passed as raw
 // PyObject* / void*) and their torch::stable equivalents. These are
@@ -620,6 +623,93 @@ struct PyObjectConverter<std::optional<T>> {
       return PyObjectConverter<T>::to(*value);
     }
     return PyObjectConverter<std::nullopt_t>::to(std::nullopt);
+  }
+};
+
+// Owns one reference to a PyObject* (passed as void*) and releases it on
+// destruction, which must happen with the GIL held.
+class PyObjectRef {
+ public:
+  explicit PyObjectRef(void* py_obj) : py_obj_(py_obj) {}
+  PyObjectRef(PyObjectRef&& other) noexcept
+      : py_obj_(std::exchange(other.py_obj_, nullptr)) {}
+  PyObjectRef(const PyObjectRef&) = delete;
+  PyObjectRef& operator=(const PyObjectRef&) = delete;
+  PyObjectRef& operator=(PyObjectRef&&) = delete;
+  ~PyObjectRef() {
+    if (py_obj_ != nullptr) {
+      // Destructors must not throw; a failure here can only leak the reference.
+      torch_decref_pyobject(py_obj_);
+    }
+  }
+  void* get() const {
+    return py_obj_;
+  }
+
+ private:
+  void* py_obj_;
+};
+
+// Converts each element of values as T into a new-reference Python list. If an
+// element fails, the elements converted so far are released.
+template <typename T, typename Values>
+void* sequence_to_pyobject(const Values& values) {
+  std::vector<PyObjectRef> items;
+  items.reserve(values.size());
+  for (const auto& value : values) {
+    PyObjectRef item(PyObjectConverter<T>::to(value));
+    items.push_back(std::move(item));
+  }
+  std::vector<void*> raw_items;
+  raw_items.reserve(items.size());
+  for (const auto& item : items) {
+    raw_items.push_back(item.get());
+  }
+  void* raw = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch_new_list_pyobject(raw_items.data(), raw_items.size(), &raw));
+  return raw;
+}
+
+/**
+ * Convert a Python list or tuple to an owning std::vector<T>; output is always
+ * a new-reference Python list. Elements use T's conversion contracts.
+ * HeaderOnlyArrayRef<T> supports only C++ -> Python conversion.
+ *
+ * Minimum compatible version: PyTorch 2.16, even when T's leaf conversion
+ * supports an older runtime.
+ * Build time minimum version: PyTorch 2.16.
+ */
+template <typename T>
+struct PyObjectConverter<std::vector<T>> {
+  static std::vector<T> from(void* py_obj) {
+    size_t size = 0;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_sequence_size_pyobject(py_obj, &size));
+    std::vector<T> values;
+    values.reserve(size);
+    for (size_t i = 0; i < size; ++i) {
+      void* raw = nullptr;
+      STABLE_TORCH_ERROR_CODE_CHECK(
+          torch_sequence_get_item_pyobject(py_obj, i, &raw));
+      // Own the item while converting it: the conversion may run Python code
+      // (e.g. __float__) that removes it from the sequence.
+      PyObjectRef item(raw);
+      values.push_back(PyObjectConverter<T>::from(item.get()));
+    }
+    return values;
+  }
+
+  static void* to(const std::vector<T>& values) {
+    return sequence_to_pyobject<T>(values);
+  }
+};
+
+// C++ -> Python only: HeaderOnlyArrayRef is a view and cannot own what it reads
+// from Python.
+template <typename T>
+struct PyObjectConverter<torch::headeronly::HeaderOnlyArrayRef<T>> {
+  static void* to(torch::headeronly::HeaderOnlyArrayRef<T> values) {
+    return sequence_to_pyobject<T>(values);
   }
 };
 
