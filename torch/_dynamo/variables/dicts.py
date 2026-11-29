@@ -489,34 +489,28 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return id(value.realize()) != id(other.realize())
         return id(value) != id(other)
 
-    def reconstruct_kvs_into_new_dict(
-        self, codegen: "PyCodegen", *, use_dict_storage: bool = False
-    ) -> None:
+    def reconstruct_kvs_into_new_dict(self, codegen: "PyCodegen") -> None:
         # Build a dictionary that contains the keys and values.
         num_args = 0
         guard_order = False
-        items = dict.items(self.items) if use_dict_storage else self.items.items()
+        items = (
+            dict.items(self.items)
+            if isinstance(self.items, dict)
+            else self.items.items()
+        )
         for key, value in items:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
-                key_var = key.vt
-                positional = isinstance(key_var.source, ConstDictKeySource) and (
-                    key_var.source.base == self.source
-                )
-                if (
-                    positional
-                    and not self.should_reconstruct_all
-                    and (literal := _get_literal_key(key_var)) is not NO_SUCH_SUBOBJ
-                    and not _contains_nan(literal)
-                ):
-                    # Updating an existing literal key retains its identity and order.
-                    key_var = key_var.clone(source=None)
-                elif (positional or self.should_reconstruct_all) and isinstance(
+                if isinstance(
                     self.mutation_type,
                     (ValueMutationExisting, AttributeMutationExisting),
+                ) and (
+                    self.should_reconstruct_all
+                    or isinstance(key.vt.source, ConstDictKeySource)
+                    and key.vt.source.base == self.source
                 ):
                     guard_order = True
-                codegen(key_var)
+                codegen(key.vt)
                 codegen(value)
                 num_args += 1
         if guard_order:
@@ -614,9 +608,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self.install_dict_keys_match_guard()
             tx.output.guard_on_key_order.add(self.source)
 
-    def check_base_dict_mutation(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> None:
+    def check_base_dict_mutation(self, name: str) -> None:
         if (
             name in ("__init__", "__ior__", "__setitem__", "__delitem__")
             or name in ("clear", "pop", "popitem", "setdefault", "update")
@@ -1066,7 +1058,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dict.__reversed__: reverse insertion-order key iterator.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c (dict___reversed___impl)
-        keys = DictKeysVariable.create(self, is_ordered=is_ordered)
+        keys = DictKeysVariable.create(self)
+        keys.is_ordered = is_ordered
         return keys.dict_view_reversed(tx, args, kwargs)
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
@@ -1479,14 +1472,23 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
         if not issubclass(other.python_type(), dict):
             return ConstantVariable.create(NotImplemented)
-        left, right = (other, self) if reverse else (self, other)
         owner = (
-            left if issubclass(left.python_type(), collections.OrderedDict) else self
+            other
+            if reverse and issubclass(other.python_type(), collections.OrderedDict)
+            else self
         )
         _check_ordered_dict_allocation(owner, "__ror__" if reverse else "__or__")
-        new = OrderedDictVariable({}, mutation_type=ValueMutationNew())
-        ConstDictVariable.dict_update(new, tx, [left], {})
-        ConstDictVariable.dict_update(new, tx, [right], {})
+        if reverse:
+            new = cast(
+                ConstDictVariable,
+                VariableTracker.build(tx, collections.OrderedDict).call_function(
+                    tx, [other], {}
+                ),
+            )
+            ConstDictVariable.dict_update(new, tx, [self], {})
+        else:
+            new = cast(ConstDictVariable, ConstDictVariable.dict_copy(self, tx, [], {}))
+            ConstDictVariable.dict_update(new, tx, [other], {})
         return new
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -1510,7 +1512,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
 
             codegen.append_output(create_dup_top())
             codegen.load_method("update")
-            self.reconstruct_kvs_into_new_dict(codegen, use_dict_storage=True)
+            self.reconstruct_kvs_into_new_dict(codegen)
             codegen.extend_output(
                 [
                     *create_call_method(1),
@@ -1518,7 +1520,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 ]
             )
         else:
-            self.reconstruct_kvs_into_new_dict(codegen, use_dict_storage=True)
+            self.reconstruct_kvs_into_new_dict(codegen)
             codegen.extend_output(create_call_function(1, False))
 
         # Rebuild raw storage first, then restore the independently mutable linked order.
@@ -1877,10 +1879,8 @@ class DictViewVariable(VariableTracker):
         self.is_ordered = is_ordered
 
     @classmethod
-    def create(
-        cls, dv_dict: ConstDictVariable, *, is_ordered: bool = False
-    ) -> "DictViewVariable":
-        return cls(dv_dict, is_ordered=is_ordered)
+    def create(cls, dv_dict: ConstDictVariable) -> "DictViewVariable":
+        return cls(dv_dict)
 
     @property
     def view_items(self) -> Any:
