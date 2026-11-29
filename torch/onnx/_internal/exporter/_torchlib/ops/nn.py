@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Sequence, TYPE_CHECKING  # noqa: UP035
 
 from onnxscript.onnx_opset import (  # type: ignore[attr-defined]
+    opset18 as op18,
     opset20 as op20,
     opset21 as op21,
     opset23 as op23,
@@ -15,7 +16,11 @@ from onnxscript.onnx_opset import (  # type: ignore[attr-defined]
 
 import torch
 from torch.onnx._internal._lazy_import import onnx_ir as ir
-from torch.onnx._internal.exporter._torchlib._tensor_typing import TFloat, TReal
+from torch.onnx._internal.exporter._torchlib._tensor_typing import (
+    TFloat,
+    TReal,
+    TTensor,
+)
 from torch.onnx._internal.exporter._torchlib._torchlib_registry import onnx_impl
 
 
@@ -23,6 +28,288 @@ if TYPE_CHECKING:
     from onnxscript.values import Opset
 
 aten = torch.ops.aten
+
+_IR_TO_TORCH_FLOAT_DTYPE = {
+    ir.DataType.FLOAT16: torch.float16,
+    ir.DataType.BFLOAT16: torch.bfloat16,
+    ir.DataType.FLOAT: torch.float32,
+    ir.DataType.DOUBLE: torch.float64,
+}
+_TORCH_TO_IR_FLOAT_DTYPE = {v: k for k, v in _IR_TO_TORCH_FLOAT_DTYPE.items()}
+
+
+def _promote_ir_float_dtype(*dtypes: ir.DataType | None) -> ir.DataType | None:
+    promoted: torch.dtype | None = None
+    for dtype in dtypes:
+        if dtype is None or dtype not in _IR_TO_TORCH_FLOAT_DTYPE:
+            continue
+        torch_dtype = _IR_TO_TORCH_FLOAT_DTYPE[dtype]
+        promoted = (
+            torch_dtype
+            if promoted is None
+            else torch.promote_types(promoted, torch_dtype)
+        )
+    return _TORCH_TO_IR_FLOAT_DTYPE[promoted] if promoted is not None else None
+
+
+def _cross_entropy_loss_prob_target(
+    self: TFloat,
+    target: TTensor,
+    weight: TTensor | None,
+    reduction: int,
+    label_smoothing: float,
+) -> TTensor:
+    rank = len(self.shape)
+    class_dim = 0 if rank == 1 else 1
+    self_dtype = self.dtype
+    target_dtype = target.dtype
+    weight_dtype = weight.dtype if weight is not None else None
+    log_probs = op18.LogSoftmax(self, axis=class_dim)
+    n_classes_i64 = op18.Gather(op18.Shape(self), op18.Constant(value_int=class_dim))
+
+    if label_smoothing > 0.0:
+        one_minus_eps = op18.CastLike(
+            op18.Constant(
+                value=ir.tensor(1.0 - label_smoothing, dtype=ir.DataType.DOUBLE)
+            ),
+            target,
+        )
+        eps_over_c = op18.CastLike(
+            op18.Div(
+                op18.Constant(
+                    value=ir.tensor(float(label_smoothing), dtype=ir.DataType.DOUBLE)
+                ),
+                op18.Cast(n_classes_i64, to=ir.DataType.DOUBLE),
+            ),
+            target,
+        )
+        target = op18.Add(op18.Mul(target, one_minus_eps), eps_over_c)
+
+    # Promote (log_probs * target) first, then promote the product with weight,
+    # matching ATen's (input * target) * weight_ evaluation order.
+    prod_dtype = _promote_ir_float_dtype(self_dtype, target_dtype)
+    if prod_dtype is not None:
+        if self_dtype != prod_dtype:
+            log_probs = op18.Cast(log_probs, to=prod_dtype)
+        if target_dtype != prod_dtype:
+            target = op18.Cast(target, to=prod_dtype)
+
+    prod = op18.Mul(log_probs, target)
+    final_dtype = prod_dtype
+    if weight is not None:
+        final_dtype = _promote_ir_float_dtype(prod_dtype, weight_dtype)
+        if final_dtype is not None:
+            if prod_dtype != final_dtype:
+                prod = op18.Cast(prod, to=final_dtype)
+            if weight_dtype != final_dtype:
+                weight = op18.Cast(weight, to=final_dtype)
+        if rank > 1:
+            unsqueeze_axes = [d for d in range(rank) if d != class_dim]
+            weight = op18.Unsqueeze(weight, op18.Constant(value_ints=unsqueeze_axes))
+        prod = op18.Mul(prod, weight)
+
+    if reduction == 0:  # "none"
+        return op18.Neg(
+            op18.ReduceSum(prod, op18.Constant(value_ints=[class_dim]), keepdims=0)
+        )
+
+    total = op18.Neg(op18.ReduceSum(prod, keepdims=0))
+    if reduction == 2:  # "sum"
+        return total
+
+    zero_i64 = op18.Constant(value_int=0)
+    one_i64 = op18.Constant(value_int=1)
+    safe_c = op18.Where(op18.Equal(n_classes_i64, zero_i64), one_i64, n_classes_i64)
+    batch_elems = op18.Div(op18.Size(self), safe_c)
+    if final_dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        return op18.CastLike(
+            op18.Div(
+                op18.Cast(total, to=ir.DataType.FLOAT),
+                op18.Cast(batch_elems, to=ir.DataType.FLOAT),
+            ),
+            total,
+        )
+    denom = op18.CastLike(batch_elems, total)
+    return op18.Div(total, denom)
+
+
+def _div_by_int64_count(
+    numerator: TFloat, count_i64: TTensor, out_dtype: ir.DataType | None
+) -> TFloat:
+    """Divide by an INT64 count without overflowing float16/bfloat16 denominators."""
+    if out_dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+        return op18.CastLike(
+            op18.Div(
+                op18.Cast(numerator, to=ir.DataType.FLOAT),
+                op18.Cast(count_i64, to=ir.DataType.FLOAT),
+            ),
+            numerator,
+        )
+    return op18.Div(numerator, op18.CastLike(count_i64, numerator))
+
+
+@onnx_impl(aten.cross_entropy_loss.default, trace_only=True, opset_introduced=18)
+def aten_cross_entropy_loss(
+    self: TFloat,
+    target: TTensor,
+    weight: TTensor | None = None,
+    reduction: int = 1,
+    ignore_index: int = -100,
+    label_smoothing: float = 0.0,
+) -> TTensor:
+    """cross_entropy_loss(Tensor self, Tensor target, Tensor? weight=None, int reduction=Mean, SymInt ignore_index=-100, float label_smoothing=0.0) -> Tensor"""
+    if target.dtype in _IR_TO_TORCH_FLOAT_DTYPE:
+        return _cross_entropy_loss_prob_target(
+            self, target, weight, reduction, label_smoothing
+        )
+
+    self_dtype = self.dtype
+    target_dtype = target.dtype
+    target_rank = len(target.shape) if target.shape is not None else None
+    if target_dtype not in (ir.DataType.INT32, ir.DataType.INT64):
+        target = op18.Cast(target, to=ir.DataType.INT64)
+        target_dtype = ir.DataType.INT64
+
+    if reduction == 0:
+        reduction_str = "none"
+    elif reduction == 2:
+        reduction_str = "sum"
+    else:
+        reduction_str = "mean"
+
+    rank = len(self.shape)
+    is_1d = rank == 1
+    if is_1d:
+        axis0 = op18.Constant(value_ints=[0])
+        self = op18.Unsqueeze(self, axis0)
+        if target_rank == 0:
+            target = op18.Unsqueeze(target, axis0)
+        rank = 2
+
+    static_ignore_index = isinstance(ignore_index, int)
+    use_smoothing = label_smoothing > 0.0
+
+    if static_ignore_index and not use_smoothing:
+        result, _ = op18.SoftmaxCrossEntropyLoss(
+            self, target, weight, reduction=reduction_str, ignore_index=ignore_index
+        )
+        if is_1d and reduction == 0:
+            result = op18.Squeeze(result, op18.Constant(value_ints=[0]))
+        return result
+
+    target_i64 = (
+        target
+        if target_dtype == ir.DataType.INT64
+        else op18.Cast(target, to=ir.DataType.INT64)
+    )
+    ignore_idx_i64 = (
+        op18.Constant(value_int=ignore_index)
+        if static_ignore_index
+        else op18.Cast(ignore_index, to=ir.DataType.INT64)
+    )
+    ignore_mask = op18.Equal(target_i64, ignore_idx_i64)
+    zero_f = op18.CastLike(op18.Constant(value_float=0.0), self)
+    zero_i = op18.CastLike(op18.Constant(value_int=0), target)
+    safe_target = op18.Where(ignore_mask, zero_i, target)
+
+    # Pad weight with a trailing zero so Gather stays valid even when C == 0
+    # and all targets are ignored (safe_target == 0).
+    tgt_weights: TTensor | None = None
+    valid_weights: TTensor | None = None
+    weight_denom: TTensor | None = None
+    valid_count_i64: TTensor | None = None
+    if weight is not None and (not static_ignore_index or reduction == 1):
+        padded_weight = op18.Concat(
+            weight, op18.Unsqueeze(zero_f, op18.Constant(value_ints=[0])), axis=0
+        )
+        tgt_weights = op18.Gather(padded_weight, safe_target, axis=0)
+        valid_weights = op18.Where(ignore_mask, zero_f, tgt_weights)
+        if reduction == 1:
+            weight_denom = op18.ReduceSum(valid_weights, keepdims=0)
+    elif reduction == 1:
+        valid_mask = op18.Not(ignore_mask)
+        valid_count_i64 = op18.ReduceSum(
+            op18.Cast(valid_mask, to=ir.DataType.INT64), keepdims=0
+        )
+
+    if static_ignore_index:
+        nll_loss, log_prob = op18.SoftmaxCrossEntropyLoss(
+            self, target, weight, reduction=reduction_str, ignore_index=ignore_index
+        )
+    else:
+        log_prob = op18.LogSoftmax(self, axis=1)
+        gathered = op18.Squeeze(
+            op18.GatherElements(
+                log_prob,
+                op18.Unsqueeze(safe_target, op18.Constant(value_ints=[1])),
+                axis=1,
+            ),
+            op18.Constant(value_ints=[1]),
+        )
+        nll_per_elem = op18.Neg(gathered)
+        if tgt_weights is not None:
+            nll_per_elem = op18.Mul(nll_per_elem, tgt_weights)
+        nll_per_elem = op18.Where(ignore_mask, zero_f, nll_per_elem)
+        if reduction == 1:  # "mean"
+            nll_sum = op18.ReduceSum(nll_per_elem, keepdims=0)
+            if weight_denom is not None:
+                nll_loss = op18.Div(nll_sum, weight_denom)
+            else:
+                nll_loss = _div_by_int64_count(nll_sum, valid_count_i64, self_dtype)
+        elif reduction == 2:  # "sum"
+            nll_loss = op18.ReduceSum(nll_per_elem, keepdims=0)
+        else:
+            nll_loss = nll_per_elem
+
+        if not use_smoothing:
+            if is_1d and reduction == 0:
+                nll_loss = op18.Squeeze(nll_loss, op18.Constant(value_ints=[0]))
+            return nll_loss
+
+    if weight is not None:
+        unsqueeze_axes = [d for d in range(rank) if d != 1]
+        weight_bcast = op18.Unsqueeze(weight, op18.Constant(value_ints=unsqueeze_axes))
+        weighted_log_prob = op18.Mul(log_prob, weight_bcast)
+        smooth_loss = op18.Neg(
+            op18.ReduceSum(weighted_log_prob, op18.Constant(value_ints=[1]), keepdims=0)
+        )
+    else:
+        smooth_loss = op18.Neg(
+            op18.ReduceSum(log_prob, op18.Constant(value_ints=[1]), keepdims=0)
+        )
+
+    smooth_loss = op18.Where(ignore_mask, zero_f, smooth_loss)
+
+    if reduction == 1:  # "mean"
+        smooth_sum = op18.ReduceSum(smooth_loss, keepdims=0)
+        if weight_denom is not None:
+            smooth_loss = op18.Div(smooth_sum, weight_denom)
+        else:
+            smooth_loss = _div_by_int64_count(smooth_sum, valid_count_i64, self_dtype)
+    elif reduction == 2:  # "sum"
+        smooth_loss = op18.ReduceSum(smooth_loss, keepdims=0)
+
+    n_classes_i64 = op18.Gather(op18.Shape(self), op18.Constant(value_int=1))
+    one_minus_eps = op18.CastLike(
+        op18.Constant(value=ir.tensor(1.0 - label_smoothing, dtype=ir.DataType.DOUBLE)),
+        self,
+    )
+    eps_over_c = op18.CastLike(
+        op18.Div(
+            op18.Constant(
+                value=ir.tensor(float(label_smoothing), dtype=ir.DataType.DOUBLE)
+            ),
+            op18.Cast(n_classes_i64, to=ir.DataType.DOUBLE),
+        ),
+        self,
+    )
+    result = op18.Add(
+        op18.Mul(one_minus_eps, nll_loss),
+        op18.Mul(smooth_loss, eps_over_c),
+    )
+    if is_1d and reduction == 0:
+        result = op18.Squeeze(result, op18.Constant(value_ints=[0]))
+    return result
 
 
 @onnx_impl(aten.gelu.default, trace_only=True, opset_introduced=20)
