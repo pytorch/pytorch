@@ -123,7 +123,7 @@ jobs:
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ${{ env.DOCKER_REGISTRY }}
-          username: ${{ env.DOCKER_ORG }}
+          username: pytorch
           password: ${{ secrets.GHCR_PAT }}
       - name: Setup job specific variables
         run: |
