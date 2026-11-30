@@ -1393,7 +1393,6 @@ def _to_copy_out(
         device=out.device,
         pin_memory=out.is_pinned(),
         memory_format=memory_format,
-        copy=True,
         non_blocking=non_blocking,
     )
 
