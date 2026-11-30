@@ -3,6 +3,7 @@ import functools
 import torch
 
 from ... import triton_utils as tu
+from ...utils.installation import deferred_installation
 
 
 # HIP rejects a launch once gridDim.x * blockDim.x reaches 2**32, and the
@@ -88,6 +89,7 @@ def _bmm_outer_product_cond(
 
 
 def _register_for_dispatch_key(dispatch_key: str) -> None:
+    installation = deferred_installation("cuda" if dispatch_key == "CUDA" else "xpu")
     tu.register_op_override(
         "aten",
         "bmm",
@@ -95,10 +97,12 @@ def _register_for_dispatch_key(dispatch_key: str) -> None:
         cond=_bmm_outer_product_cond,
         impl=_bmm_outer_product_impl,
         allow_multiple_override=True,
+        installation=installation,
     )
 
 
 def register_to_dispatch() -> None:
-    _register_for_dispatch_key("CUDA")
+    if torch.backends.cuda.is_built():
+        _register_for_dispatch_key("CUDA")
     if torch.xpu._is_compiled():
         _register_for_dispatch_key("XPU")
