@@ -30,11 +30,11 @@ from torch.distributed.optim import ZeroRedundancyOptimizer
 from torch.distributed.optim.zero_redundancy_optimizer import _broadcast_object
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import AdamW, SGD
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     logger,
     MultiProcContinuousTest,
-    requires_accelerator_dist_backend,
     requires_ddp_rank,
     requires_gloo,
     skip_if_no_gpu,
@@ -42,7 +42,7 @@ from torch.testing._internal.common_distributed import (
     TEST_SKIPS,
 )
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     parametrize,
     run_tests,
 )
@@ -56,13 +56,6 @@ except ImportError:
     HAS_TORCHVISION = False
 
 
-device_type = (
-    acc.type
-    if (acc := torch.accelerator.current_accelerator(check_available=True))
-    else "cpu"
-)
-
-
 @contextmanager
 def deterministic_algorithms(enabled=True):
     prev_state = torch.are_deterministic_algorithms_enabled()
@@ -74,19 +67,13 @@ def deterministic_algorithms(enabled=True):
 
 
 class TestZeroRedundancyOptimizerContinuous(MultiProcContinuousTest):
-    @property
-    def device_type(self) -> str:
-        # Use the module-level derivation, which falls back to "cpu" when
-        # the accelerator is built but has no usable device.
-        return device_type
-
-    @property
-    def device(self):
-        return device_type
-
     @classmethod
-    def backend_str(cls, device):
-        return {"cuda": "nccl", "hpu": "hccl", "xpu": "xccl"}.get(device, "gloo")
+    def backend_str(cls, device=None):
+        if device is None:
+            device = cls.device_type
+            if isinstance(device, property):
+                device = device.fget(cls)
+        return dist.get_default_backend_for_device(device)
 
     @classmethod
     def _init_pg(cls, rank, world_size, rdvz_file):
@@ -95,26 +82,29 @@ class TestZeroRedundancyOptimizerContinuous(MultiProcContinuousTest):
         device = cls.device_type
         if isinstance(device, property):
             device = device.fget(cls)
-        if cls.backend_str(device) in ("nccl", "xccl"):
+        if cls.backend_str(device) != "gloo":
             if torch.accelerator.device_count() < world_size:
                 sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
-            device = torch.device(f"{device_type}:{rank}")
+            device = torch.device(f"{device}:{rank}")
             torch.set_default_device(device)
             torch.accelerator.set_device_index(device)
         super()._init_pg(rank, world_size, rdvz_file)
 
 
 class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuous):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     world_size = 1
 
-    def test_state_dict(self):
+    def test_state_dict(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer exposes the expected state dict
         interface, irrespective of the sharding."""
         LR1 = 0.1
         LR2 = 0.01
         MOMENTUM = 0.9
         RECIPIENT_RANK = 0  # rank 0 is the only rank since the world size is 1
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer(
             [x],
             optimizer_class=SGD,
@@ -123,10 +113,10 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         )
         x.backward()
         o.step()
-        self.assertEqual(x, torch.tensor([0.9], device=self.device))
+        self.assertEqual(x, torch.tensor([0.9], device=device))
         self.assertEqual(
             o.optim.state[x]["momentum_buffer"],
-            torch.tensor([1.0], device=self.device),
+            torch.tensor([1.0], device=device),
         )
 
         o.zero_grad()
@@ -157,7 +147,7 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         o.load_state_dict(state_dict)
         self.assertEqual(
             o.optim.state[x]["momentum_buffer"],
-            torch.tensor([1.0], device=self.device),
+            torch.tensor([1.0], device=device),
         )
 
         # We should we using `LR1` and not `LR2` after reloading, both within
@@ -165,22 +155,23 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         self.assertEqual(o.param_groups[0]["lr"], LR1)
         x.backward()
         o.step()
-        self.assertEqual(x, torch.tensor([0.71], device=self.device))
+        self.assertEqual(x, torch.tensor([0.71], device=device))
         self.assertEqual(
             o.optim.state[x]["momentum_buffer"],
-            torch.tensor([1.9], device=self.device),
+            torch.tensor([1.9], device=device),
         )
 
         # Check that the exposed `param_groups`` are on the proper device
         self.assertEqual(o.param_groups[0]["params"][0].device, x.device)
 
-    def test_lr_scheduler(self):
+    def test_lr_scheduler(self, device):
+        device = torch.device(device).type
         """Check that a normal PyTorch ``lr_scheduler`` is usable with
         ZeroRedundancyOptimizer."""
         NUM_ITERS = 5
         LR = 0.01
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
-        x2 = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
+        x2 = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer([x], optimizer_class=SGD, lr=LR)
         o2 = torch.optim.SGD([x2], lr=LR)
         s = torch.optim.lr_scheduler.StepLR(o, 1)
@@ -196,7 +187,8 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
             s2.step()
             self.assertEqual(x, x2)
 
-    def test_step_with_kwargs(self):
+    def test_step_with_kwargs(self, device):
+        device = torch.device(device).type
         """Check that the ``step(**kwargs)`` interface is properly exposed."""
         LR = 0.1
 
@@ -206,7 +198,7 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
                 kwarg.append(5)
 
         kwarg: list[Any] = []
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer(
             [x],
             optimizer_class=SGDWithStepKWArg,
@@ -215,9 +207,10 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         x.backward()
         o.step(0, kwarg=kwarg)
         self.assertEqual(kwarg, [5])
-        self.assertEqual(x, torch.tensor([0.9], device=self.device))
+        self.assertEqual(x, torch.tensor([0.9], device=device))
 
-    def test_step_with_extra_inner_key(self):
+    def test_step_with_extra_inner_key(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer wrapping an optimizer that adds
         extra keys to ``param_groups`` exposes those keys through ZeRO's own
         ``param_groups``."""
@@ -229,14 +222,15 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
                 super().step()
                 self.param_groups[0]["new_key"] = 0.1
 
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer([x], optimizer_class=SGDWithNewKey, lr=LR)
         x.backward()
         o.step()
         self.assertEqual(o.param_groups[0]["new_key"], 0.1)
-        self.assertEqual(x, torch.tensor([0.9], device=self.device))
+        self.assertEqual(x, torch.tensor([0.9], device=device))
 
-    def test_step_without_closure(self):
+    def test_step_without_closure(self, device):
+        device = torch.device(device).type
         """Check that the ``step()`` method (without closure) is handled as
         expected."""
         LR = 0.1
@@ -245,7 +239,7 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
             def step(self):
                 return super().step()
 
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer(
             [x],
             optimizer_class=SGDWithoutClosure,
@@ -253,9 +247,10 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         )
         x.backward()
         o.step()
-        self.assertEqual(x, torch.tensor([0.9], device=self.device))
+        self.assertEqual(x, torch.tensor([0.9], device=device))
 
-    def test_zero_grad(self):
+    def test_zero_grad(self, device):
+        device = torch.device(device).type
         """Check that the ``zero_grad`` method is properly handled."""
         LR = 0.01
         x = torch.rand(1)
@@ -269,7 +264,8 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
         self.assertIsNone(m.weight.grad)
         self.assertIsNone(m.bias.grad)
 
-    def test_constructor(self):
+    def test_constructor(self, device):
+        device = torch.device(device).type
         """Check the robustness of the ZeroRedundancyOptimizer constructor by
         passing different values for the ``params`` argument."""
         LR = 0.01
@@ -331,7 +327,8 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
                 f"{len(o.optim.param_groups)}"
             )
 
-    def test_same_dense_param_type(self):
+    def test_same_dense_param_type(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer raises an exception if the input
         parameters include sparse tensors or different dense types.
 
@@ -354,12 +351,15 @@ class TestZeroRedundancyOptimizerSingleRank(TestZeroRedundancyOptimizerContinuou
 
 
 class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuous):
-    world_size = min(4, max(2, torch.get_device_module(device_type).device_count()))
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
-    def context(self):
-        if requires_ddp_rank(self.device):
-            return torch.get_device_module(self.device).device(self.rank)
+    def world_size(self):
+        return min(4, max(2, torch.get_device_module(self.device_type).device_count()))
+
+    def _context(self, device):
+        if requires_ddp_rank(device):
+            return torch.get_device_module(device).device(self.rank)
         else:
             return nullcontext()
 
@@ -387,18 +387,19 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
 
     @skip_if_no_gpu
-    def test_step(self):
+    def test_step(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer properly exposes the ``step()``
         interface."""
         LR = 0.01
 
-        with self.context:
-            x = torch.tensor([float(self.rank + 1)], device=self.device)
+        with self._context(device):
+            x = torch.tensor([float(self.rank + 1)], device=device)
             m = torch.nn.Linear(1, 1)
             m.weight.data = torch.tensor([[1.0]])
             m.bias.data = torch.tensor([2.0])
-            m = m.to(self.device)
-            m_zero = copy.deepcopy(m).to(self.device)
+            m = m.to(device)
+            m_zero = copy.deepcopy(m).to(device)
 
             o = SGD(m.parameters(), lr=LR)
             o_zero = ZeroRedundancyOptimizer(
@@ -425,10 +426,11 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             self.assertEqual(m.bias, m_zero.bias)
 
     @skip_if_no_gpu
-    def test_step_with_closure(self):
+    def test_step_with_closure(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer properly exposes the
         ``step(closure)`` interface."""
-        with self.context:
+        with self._context(device):
             for bucket_view in [False, True]:
                 x_val = self.rank + 1
                 weight = 1.0
@@ -436,15 +438,15 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 error = 1.0
                 target = torch.tensor(
                     [x_val * weight + bias + error],
-                    device=self.device,
+                    device=device,
                 )
                 loss_fn = torch.nn.L1Loss()
 
-                x = torch.tensor([float(x_val)], device=self.device)
+                x = torch.tensor([float(x_val)], device=device)
                 m = torch.nn.Linear(1, 1)
                 m.weight.data = torch.tensor([[weight]])
                 m.bias.data = torch.tensor([bias])
-                m.to(self.device)
+                m.to(device)
 
                 o = ZeroRedundancyOptimizer(
                     m.parameters(),
@@ -473,11 +475,12 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 self.assertEqual(m.bias, torch.tensor([2.1]))
 
     @skip_if_no_gpu
-    def test_lr_scheduler(self):
+    def test_lr_scheduler(self, device):
+        device = torch.device(device).type
         """Check that a normal PyTorch ``lr_scheduler`` is usable with
         ZeroRedundancyOptimizer."""
-        x = torch.tensor([1.0], device=self.device, requires_grad=True)
-        x2 = torch.tensor([1.0], device=self.device, requires_grad=True)
+        x = torch.tensor([1.0], device=device, requires_grad=True)
+        x2 = torch.tensor([1.0], device=device, requires_grad=True)
         o = ZeroRedundancyOptimizer([x], optimizer_class=SGD, lr=0.01)
         o2 = torch.optim.SGD([x2], lr=0.01)
         s = torch.optim.lr_scheduler.StepLR(o, 1)
@@ -493,7 +496,8 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             s2.step()
             self.assertEqual(x, x2)
 
-    def test_sharding(self):
+    def test_sharding(self, device):
+        device = torch.device(device).type
         """
         Check ZeroRedundancyOptimizer's parameter sharding at construction
         time.
@@ -514,7 +518,8 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             sum(sizes),
         )
 
-    def test_add_param_group(self):
+    def test_add_param_group(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer properly handles adding a new
         parameter group a posteriori and that all ranks get a shard of the
         contained parameters.
@@ -572,7 +577,8 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         some_trainable()
 
     @skip_if_no_gpu
-    def test_multiple_param_groups(self):
+    def test_multiple_param_groups(self, device):
+        device = torch.device(device).type
         """
         Check parity between constructing ZeRO with multiple parameter groups
         upfront versus adding parameter groups to ZeRO after construction
@@ -588,11 +594,11 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         )
         model2 = copy.deepcopy(model1)
         model3 = copy.deepcopy(model1)
-        model1 = model1.to(self.device)
-        model2 = model2.to(self.device)
-        model3 = model3.to(self.device)
+        model1 = model1.to(device)
+        model2 = model2.to(device)
+        model3 = model3.to(device)
         inputs = [
-            torch.randn(BATCH_SIZE, INPUT_DIM).to(self.device) for _ in range(NUM_ITERS)
+            torch.randn(BATCH_SIZE, INPUT_DIM).to(device) for _ in range(NUM_ITERS)
         ]
         # Construct `optim1` with both parameter groups upfront
         optim1 = ZeroRedundancyOptimizer(
@@ -638,21 +644,22 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 torch.testing.assert_close(layer1.bias, layer3.bias)
 
     @skip_if_no_gpu
-    def test_collect_shards(self):
+    def test_collect_shards(self, device):
+        device = torch.device(device).type
         """Check the state consolidation mechanism and the state dict exposed
         by ZeroRedundancyOptimizer."""
         LR = 1e-3
         MOMENTUM = 0.99
         BATCH_SIZE, INPUT_DIM, HIDDEN_DIM, OUTPUT_DIM = 3, 20, 10, 5
         REFERENCE_RANK = 0
-        target = torch.rand((BATCH_SIZE, OUTPUT_DIM), device=self.device)
-        inputs = torch.rand((BATCH_SIZE, INPUT_DIM), device=self.device)
+        target = torch.rand((BATCH_SIZE, OUTPUT_DIM), device=device)
+        inputs = torch.rand((BATCH_SIZE, INPUT_DIM), device=device)
         model = torch.nn.Sequential(
             torch.nn.Linear(INPUT_DIM, HIDDEN_DIM),
             torch.nn.Linear(HIDDEN_DIM, OUTPUT_DIM),
-        ).to(self.device)
+        ).to(device)
         loss_fn = torch.nn.L1Loss()
-        loss_fn.to(self.device)
+        loss_fn.to(device)
         optimizer = ZeroRedundancyOptimizer(
             model.parameters(),
             optimizer_class=SGD,
@@ -687,11 +694,12 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             optimizer_state_dict,
             src_rank=REFERENCE_RANK,
             group=dist.group.WORLD,
-            device=self.device,
+            device=device,
         )
         optimizer.load_state_dict(optimizer_state_dict)
 
-    def test_nondefault_process_group(self):
+    def test_nondefault_process_group(self, device):
+        device = torch.device(device).type
         """Check that ZeroRedundancyOptimizer works with a non-default process
         group consisting only of even ranks."""
         # Skip the test if below the minimum world size since then the test is
@@ -705,7 +713,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 MIN_WORLD_SIZE,
             )
             return
-        device = torch.device(self.device)
+        device = torch.device(device)
         # Create a new process group consisting of the even ranks to exercise
         # the case where the global and local ranks do not necessarily match
         subgroup_ranks = [r for r in range(self.world_size) if r % 2 == 0]
@@ -791,9 +799,11 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
     )
     def test_local_optimizer_parity(
         self,
+        device,
         optimizer_class_str: str,
         maximize: bool,
     ):
+        device = torch.device(device).type
         """When combined with DDP, check that a local optimizer gives the same
         results as wrapping that optimizer with ZeroRedundancyOptimizer."""
         BATCHES = 20
@@ -813,15 +823,15 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         else:
             raise AssertionError(f"Unsupported optimizer class: {optimizer_class_str}")
 
-        with self.context:
+        with self._context(device):
             # Define a base model with a different buffer for each rank
             model = torch.nn.Sequential(
                 torch.nn.Linear(INPUT_DIM, HIDDEN_DIM),
                 torch.nn.Linear(HIDDEN_DIM, HIDDEN_DIM),
                 torch.nn.Linear(HIDDEN_DIM, OUTPUT_DIM),
-            ).to(self.device)
+            ).to(device)
             model.test_buffer = torch.nn.Buffer(
-                torch.ones((1), device=self.device) * self.rank,
+                torch.ones((1), device=device) * self.rank,
             )
             # Define models/optimizers for DDP with ZeRO and DDP with local
             # optimizer
@@ -834,11 +844,11 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             sharded_ddp_model = DDP(
                 module=model,
-                device_ids=[self.rank] if requires_ddp_rank(self.device) else None,
+                device_ids=[self.rank] if requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
-            local_model = copy.deepcopy(model).to(self.device)
+            local_model = copy.deepcopy(model).to(device)
             ddp_optimizer = optimizer_class(
                 local_model.parameters(),
                 lr=LR,
@@ -846,7 +856,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             ddp_model = DDP(
                 local_model,
-                device_ids=[self.rank] if requires_ddp_rank(self.device) else None,
+                device_ids=[self.rank] if requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
@@ -859,7 +869,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
 
             def check_step():
-                input_tensor = torch.rand((BATCH_SIZE, INPUT_DIM)).to(self.device)
+                input_tensor = torch.rand((BATCH_SIZE, INPUT_DIM)).to(device)
 
                 def closure_ddp(input_tensor=input_tensor):
                     ddp_optimizer.zero_grad()
@@ -1082,7 +1092,6 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
     # NOTE: The test is skipped if using Windows since functional optimizers
     # are not currently supported.
     @skip_if_win32()
-    @requires_accelerator_dist_backend()
     @skip_if_no_gpu
     @parametrize(
         "use_gpu",
@@ -1108,12 +1117,19 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
     )
     def test_ddp_zero_overlap(
         self,
+        device,
         use_gpu: bool,
         use_interleaved_hook: bool,
         gradient_as_bucket_view: bool,
         static_graph: bool,
         shard_buckets: bool,
     ):
+        device = torch.device(device).type
+        if dist.get_default_backend_for_device(device) == "gloo":
+            self.skipTest(
+                "Overlapping DDP with ZeRO is not supported with the gloo "
+                "backend (may hang)"
+            )
         """
         Check that overlapping DDP with ZeRO using the given method determined
         by ``hook_constructor`` and ``shard_buckets`` and using the given ZeRO
@@ -1126,7 +1142,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         )
 
         self._test_ddp_zero_overlap(
-            self.device if use_gpu else "cpu",
+            device if use_gpu else "cpu",
             hook_constructor,
             gradient_as_bucket_view,
             static_graph,
@@ -1136,14 +1152,10 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
 
 # These tests need a default process group with a different backend or world
 # size, so they cannot reuse the continuous workers.
-class TestZeroRedundancyOptimizerDistributedFreshPG(DistributedTestBase):
-    @property
-    def device(self):
-        return device_type
-
+class TestZeroRedundancyOptimizerDistributedFreshPGBase(DistributedTestBase):
     @property
     def world_size(self):
-        return min(4, max(2, torch.get_device_module(self.device).device_count()))
+        return min(4, max(2, torch.get_device_module(self.device_type).device_count()))
 
     def _test_zero_join(self, device):
         """Check that the ZeRO join hook allows training with uneven inputs
@@ -1296,12 +1308,31 @@ class TestZeroRedundancyOptimizerDistributedFreshPG(DistributedTestBase):
                         )
                     iter += 1
 
-    @requires_accelerator_dist_backend()
+
+class TestZeroRedundancyOptimizerDistributedFreshPG(
+    TestZeroRedundancyOptimizerDistributedFreshPGBase
+):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @skip_if_no_gpu
-    def test_zero_join_gpu(self):
+    def test_zero_join_gpu(self, device):
         """Check that the ZeRO join hook allows training with uneven inputs
         on GPU."""
-        self._test_zero_join(self.device)
+        device = torch.device(device).type
+        backend = dist.get_default_backend_for_device(device)
+        if not dist.is_backend_available(backend):
+            self.skipTest(f"Backend {backend!r} is not available")
+        self._test_zero_join(device)
+
+
+class TestZeroRedundancyOptimizerDistributedFreshPGGloo(
+    TestZeroRedundancyOptimizerDistributedFreshPGBase
+):
+    # Exercises the same join logic on host (CPU) tensors with gloo, so it is
+    # device-independent and runs once (world_size=2 on gloo).
+    hw_classification = HardwareClassification.GENERIC
+
+    world_size = 2
 
     @requires_gloo()
     def test_zero_join_cpu(self):
@@ -1310,9 +1341,18 @@ class TestZeroRedundancyOptimizerDistributedFreshPG(DistributedTestBase):
         self._test_zero_join("cpu")
 
 
-instantiate_parametrized_tests(TestZeroRedundancyOptimizerSingleRank)
-instantiate_parametrized_tests(TestZeroRedundancyOptimizerDistributed)
-instantiate_parametrized_tests(TestZeroRedundancyOptimizerDistributedFreshPG)
+instantiate_device_type_tests(
+    TestZeroRedundancyOptimizerSingleRank, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestZeroRedundancyOptimizerDistributed, globals(), allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestZeroRedundancyOptimizerDistributedFreshPG,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     # ! unittest should not be used here, else the tests are not properly registered
