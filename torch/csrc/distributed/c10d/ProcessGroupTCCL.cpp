@@ -176,6 +176,50 @@ void checkReduce(const char* op, at::ScalarType st, const ReduceOp& reduceOp) {
       ". Use SUM for integer dtypes.");
 }
 
+// Ring-vs-mesh selection for all_reduce (N>2): bf16 -> ring at any size,
+// fp32/fp16 -> ring only >=8MB. TCCL_FORCE_ALGO=ring|mesh overrides per-call.
+inline bool tcclUseRing(
+    int worldSize,
+    bool autoEnable,
+    bool isBf16,
+    std::size_t count,
+    std::size_t elemBytes,
+    bool forceRing = false) {
+  if (worldSize <= 2) {
+    return false;
+  }
+  if (forceRing) {
+    return true;
+  }
+  // Auto-heuristic: bf16 any size, else >=1MB
+  bool useRing =
+      autoEnable && (isBf16 || count * elemBytes >= 1u * 1024u * 1024u);
+  if (const char* f = std::getenv("TCCL_FORCE_ALGO")) {
+    const std::string forced(f);
+    if (forced == "ring") {
+      useRing = true;
+    } else if (forced == "mesh") {
+      useRing = false;
+    }
+  }
+  return useRing;
+}
+
+// Run an allreduce with a specific reduce-op functor, picking ring vs mesh.
+template <typename T, typename Op>
+void tcclAllreduceWith(
+    TCCLEngine& mesh,
+    T* data,
+    std::size_t count,
+    int worldSize,
+    bool useRing) {
+  if (useRing) {
+    mesh.ring_all_reduce<T, Op>(data, count, Op{});
+  } else {
+    mesh.all_reduce<T, Op>(data, count, Op{});
+  }
+}
+
 // Typed mesh allreduce. `op` selects the reduce op (SUM/MIN/MAX/AVG)
 template <typename T>
 void runMeshAllreduce(
@@ -185,19 +229,27 @@ void runMeshAllreduce(
     int worldSize) {
   T* data = view.data_ptr<T>();
   const std::size_t count = static_cast<std::size_t>(view.numel());
+  const bool useRing = tcclUseRing(
+      worldSize,
+      /*autoEnable=*/true,
+      std::is_same_v<T, at::BFloat16>,
+      count,
+      sizeof(T),
+      mesh.ringTopology());
   switch (op) {
     case ReduceOp::MIN:
-      mesh.all_reduce<T, TCCLMinOp<T>>(data, count, TCCLMinOp<T>{});
+      tcclAllreduceWith<T, TCCLMinOp<T>>(mesh, data, count, worldSize, useRing);
       break;
     case ReduceOp::MAX:
-      mesh.all_reduce<T, TCCLMaxOp<T>>(data, count, TCCLMaxOp<T>{});
+      tcclAllreduceWith<T, TCCLMaxOp<T>>(mesh, data, count, worldSize, useRing);
       break;
     case ReduceOp::PRODUCT:
-      mesh.all_reduce<T, TCCLProdOp<T>>(data, count, TCCLProdOp<T>{});
+      tcclAllreduceWith<T, TCCLProdOp<T>>(
+          mesh, data, count, worldSize, useRing);
       break;
     // SUM or AVG
     default:
-      mesh.all_reduce<T, TCCLSumOp<T>>(data, count, TCCLSumOp<T>{});
+      tcclAllreduceWith<T, TCCLSumOp<T>>(mesh, data, count, worldSize, useRing);
       break;
   }
   if (op == ReduceOp::AVG) {
@@ -209,8 +261,8 @@ void runMeshAllreduce(
 }
 
 // Typed reduce-scatter core: in_chunks[p] is this rank's contribution for peer
-// p (count_per_rank elements). Applies the reduce functor and writes
-// count_per_rank elements to `out`.
+// p (count_per_rank elements). Picks ring vs mesh, applies the reduce functor,
+// writes count_per_rank elements to `out`.
 template <typename T>
 void runReduceScatterChunks(
     TCCLEngine& mesh,
@@ -219,23 +271,46 @@ void runReduceScatterChunks(
     std::size_t count_per_rank,
     ReduceOp::RedOpType op,
     int worldSize) {
+  const bool useRing = tcclUseRing(
+      worldSize,
+      /*autoEnable=*/false,
+      std::is_same_v<T, at::BFloat16>,
+      count_per_rank * static_cast<std::size_t>(worldSize),
+      sizeof(T),
+      mesh.ringTopology());
   switch (op) {
     case ReduceOp::MIN:
-      mesh.reduce_scatter<T, TCCLMinOp<T>>(
-          in_chunks, out, count_per_rank, TCCLMinOp<T>{});
+      if (useRing)
+        mesh.ring_reduce_scatter<T, TCCLMinOp<T>>(
+            in_chunks, out, count_per_rank, TCCLMinOp<T>{});
+      else
+        mesh.reduce_scatter<T, TCCLMinOp<T>>(
+            in_chunks, out, count_per_rank, TCCLMinOp<T>{});
       break;
     case ReduceOp::MAX:
-      mesh.reduce_scatter<T, TCCLMaxOp<T>>(
-          in_chunks, out, count_per_rank, TCCLMaxOp<T>{});
+      if (useRing)
+        mesh.ring_reduce_scatter<T, TCCLMaxOp<T>>(
+            in_chunks, out, count_per_rank, TCCLMaxOp<T>{});
+      else
+        mesh.reduce_scatter<T, TCCLMaxOp<T>>(
+            in_chunks, out, count_per_rank, TCCLMaxOp<T>{});
       break;
     case ReduceOp::PRODUCT:
-      mesh.reduce_scatter<T, TCCLProdOp<T>>(
-          in_chunks, out, count_per_rank, TCCLProdOp<T>{});
+      if (useRing)
+        mesh.ring_reduce_scatter<T, TCCLProdOp<T>>(
+            in_chunks, out, count_per_rank, TCCLProdOp<T>{});
+      else
+        mesh.reduce_scatter<T, TCCLProdOp<T>>(
+            in_chunks, out, count_per_rank, TCCLProdOp<T>{});
       break;
     // SUM or AVG
     default:
-      mesh.reduce_scatter<T, TCCLSumOp<T>>(
-          in_chunks, out, count_per_rank, TCCLSumOp<T>{});
+      if (useRing)
+        mesh.ring_reduce_scatter<T, TCCLSumOp<T>>(
+            in_chunks, out, count_per_rank, TCCLSumOp<T>{});
+      else
+        mesh.reduce_scatter<T, TCCLSumOp<T>>(
+            in_chunks, out, count_per_rank, TCCLSumOp<T>{});
       break;
   }
   if (op == ReduceOp::AVG) {
@@ -384,10 +459,6 @@ ProcessGroupTCCL::ProcessGroupTCCL(
       "ProcessGroupTCCL: ring topology requires world size > 2 (got ",
       size,
       "); use mesh for <=2 ranks.");
-  TORCH_CHECK_WITH(
-      DistBackendError,
-      !ringTopology,
-      "ProcessGroupTCCL: ring topology is not supported yet; use mesh.");
 
   // 1. Resolve the per-peer RDMA device list.
   const std::vector<std::string> peerDevices =
@@ -811,7 +882,17 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::broadcast(
       [this, tensor, root]() mutable {
         at::Tensor view = mpsSharedCpuView(tensor);
         const std::size_t nbytes = static_cast<std::size_t>(view.nbytes());
-        engine_->broadcast(view.data_ptr(), nbytes, root);
+        if (tcclUseRing(
+                size_,
+                /*autoEnable=*/false,
+                /*isBf16=*/false,
+                nbytes,
+                1,
+                engine_->ringTopology())) {
+          engine_->ring_broadcast(view.data_ptr(), nbytes, root);
+        } else {
+          engine_->broadcast(view.data_ptr(), nbytes, root);
+        }
       });
 }
 
@@ -878,7 +959,17 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::allgather(
           outPtrs.push_back(outViews.back().data_ptr());
         }
 
-        engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+        if (tcclUseRing(
+                size_,
+                /*autoEnable=*/false,
+                /*isBf16=*/false,
+                per_rank_bytes * static_cast<std::size_t>(size_),
+                1,
+                engine_->ringTopology())) {
+          engine_->ring_all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+        } else {
+          engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+        }
       });
 }
 
@@ -938,7 +1029,17 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::allGatherIntoTensors(
         outPtrs[r] = ob + static_cast<std::size_t>(r) * per_rank_bytes;
       }
 
-      engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+      if (tcclUseRing(
+              size_,
+              /*autoEnable=*/false,
+              /*isBf16=*/false,
+              per_rank_bytes * static_cast<std::size_t>(size_),
+              1,
+              engine_->ringTopology())) {
+        engine_->ring_all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+      } else {
+        engine_->all_gather(inView.data_ptr(), outPtrs, per_rank_bytes);
+      }
     }
   });
 }
@@ -1170,6 +1271,10 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::all_to_all_single(
   }
   const bool equal = inputSplitSizes.empty() && outputSplitSizes.empty();
 
+  // Ring requires equal (uniform) segments + ws > 2; tcclUseRing only returns
+  // true under TCCL_FORCE_ALGO=ring or ring topology. Everything else (the
+  // default, and all uneven splits) uses the mesh/direct form, which handles
+  // variable per-peer sizes.
   const bool ringTop = engine_->ringTopology();
   TORCH_CHECK_WITH(
       DistBackendError,
@@ -1177,16 +1282,36 @@ c10::intrusive_ptr<Work> ProcessGroupTCCL::all_to_all_single(
       "TCCL all_to_all_single: ring topology supports only uniform (equal-split) "
       "all-to-all; uneven splits require the full mesh (non-neighbor peers are "
       "not connected on a ring).");
+  const bool ringOk = equal && sBytes[0] == rBytes[0] &&
+      tcclUseRing(ws,
+                  /*autoEnable=*/false,
+                  /*isBf16=*/false,
+                  sBytes[0] * static_cast<std::size_t>(ws),
+                  1,
+                  ringTop);
+  const std::size_t segBytes = equal ? sBytes[0] : 0;
 
   return enqueueCollective(
       OpType::ALLTOALL_BASE,
       std::vector<at::Tensor>{outputBuffer},
-      [this, inputBuffer, outputBuffer, sOff, sBytes, rOff, rBytes]() mutable {
+      [this,
+       inputBuffer,
+       outputBuffer,
+       sOff,
+       sBytes,
+       rOff,
+       rBytes,
+       ringOk,
+       segBytes]() mutable {
         at::Tensor inView = mpsSharedCpuView(inputBuffer);
         at::Tensor outView = mpsSharedCpuView(outputBuffer);
         const char* sb = reinterpret_cast<const char*>(inView.data_ptr());
         char* rb = reinterpret_cast<char*>(outView.data_ptr());
-        engine_->all_to_all(sb, rb, sOff, sBytes, rOff, rBytes);
+        if (ringOk) {
+          engine_->ring_all_to_all(sb, rb, segBytes);
+        } else {
+          engine_->all_to_all(sb, rb, sOff, sBytes, rOff, rBytes);
+        }
       });
 }
 
