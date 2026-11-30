@@ -9,7 +9,7 @@ import platform
 import uuid
 import warnings
 import weakref
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import *  # noqa: F403
 from typing import Self
 import enum
@@ -1001,7 +1001,7 @@ class _CheckpointFrame:
         ] = defaultdict(weakref.WeakKeyDictionary)
         # We need both recomp_counter and recomputed since they can diverge
         # https://github.com/pytorch/pytorch/pull/90105#discussion_r1135889885
-        self.recomp_counter: DefaultDict[int, int] = defaultdict(int)
+        self.recomp_counter: Counter[int] = Counter()
         self.is_recomputed: DefaultDict[int, bool] = defaultdict(bool)
 
         # See Rule 5
@@ -1620,7 +1620,7 @@ class _CachingTorchDispatchMode(TorchDispatchMode):
         # in scope, since the default is about to flip; True/False: opt into
         # the new/old behavior explicitly.
         self.respect_saved_tensors_hooks: bool | None = None
-        self.func_counter: Dict[Any, int] = defaultdict(int)
+        self.func_counter: Counter[Any] = Counter()
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = {} if kwargs is None else kwargs
@@ -1733,7 +1733,7 @@ class _CachedTorchDispatchMode(TorchDispatchMode):
     def __init__(self, policy_fn, storage, allow_cache_entry_mutation=False) -> None:
         self.storage = storage
         self.allow_cache_entry_mutation = allow_cache_entry_mutation
-        self.func_counter: Dict[Any, int] = defaultdict(int)
+        self.func_counter: Counter[Any] = Counter()
 
     def __enter__(self):
         # Reset so retain_graph=True hits "backward an extra time" not "index not found".

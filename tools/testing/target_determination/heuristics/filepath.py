@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -92,13 +92,13 @@ def file_matches_keyword(file: str, keyword: str) -> bool:
 
 
 def get_freq_dict(tests: list[str], changed_files: list[str]) -> dict[str, int]:
-    keyword_frequency: dict[str, int] = defaultdict(int)
+    keyword_frequency: dict[str, int] = Counter()
     for cf in changed_files:
         keywords = get_keywords(cf)
         for keyword in keywords:
             keyword_frequency[keyword] += 1
 
-    test_ratings: dict[str, int] = defaultdict(int)
+    test_ratings: dict[str, int] = Counter()
 
     for test in tests:
         for keyword, frequency in keyword_frequency.items():

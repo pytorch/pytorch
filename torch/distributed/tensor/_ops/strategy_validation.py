@@ -24,7 +24,7 @@ import itertools
 import re
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -1852,7 +1852,7 @@ def compare_operator(
 
     total_samples = 0
     total_combinations = 0
-    skip_reasons: dict[str, int] = defaultdict(int)
+    skip_reasons: dict[str, int] = Counter()
 
     for opinfo in opinfos:
         variant = opinfo.variant_test_name

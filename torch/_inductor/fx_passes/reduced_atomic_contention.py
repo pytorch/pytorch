@@ -15,7 +15,7 @@ unpartitioned lowering and independent of P, for more temporary memory.
 
 import logging
 import math
-from collections import defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -170,7 +170,7 @@ class ScatterPassContext:
 
     n_candidates: int = 0
     n_applied: int = 0
-    skip_reasons: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    skip_reasons: dict[str, int] = field(default_factory=Counter)
     applied_partitions: list[int] = field(default_factory=list)
 
 

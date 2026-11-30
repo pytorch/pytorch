@@ -1,6 +1,6 @@
 # mypy: allow-untyped-defs
 import time
-from collections import defaultdict
+from collections import Counter
 from functools import partial
 
 import torch
@@ -114,7 +114,7 @@ def visualize_rec(graph, value_map, name_prefix, pb_graph, executors_it=None):
         for out, val in zip(subgraph.outputs(), node.outputs()):
             value_map[val.unique()] = rec_value_map[out.unique()]
 
-    op_id_counter: defaultdict[str, int] = defaultdict(int)
+    op_id_counter: Counter[str] = Counter()
 
     def name_for(node):
         kind = node.kind()[node.kind().index("::") + 2 :]

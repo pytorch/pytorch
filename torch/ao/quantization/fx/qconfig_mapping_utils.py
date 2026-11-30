@@ -1,6 +1,6 @@
 # mypy: allow-untyped-defs
 import re
-from collections import defaultdict, OrderedDict
+from collections import Counter, defaultdict, OrderedDict
 from collections.abc import Callable
 from typing import Any
 
@@ -108,7 +108,7 @@ def _generate_node_name_to_qconfig(
     # meaning in submodule 'foo.bar', we have seen 0 F.linear and
     # 1 F.conv2d invocations so far.
     submodule_to_object_type_to_cur_idx: dict[str, dict[Callable, int]] = defaultdict(
-        lambda: defaultdict(int)
+        Counter
     )
     for node in input_graph.nodes:
         qconfig = None

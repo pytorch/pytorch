@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 import operator
 import pickle
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from itertools import chain
 from typing import Any, no_type_check, TYPE_CHECKING
@@ -74,11 +74,11 @@ class MemoryTracker:
     def __init__(self) -> None:
         torch._C._log_api_usage_once("torch.distributed.memory_tracker")
         self._hooks: list[RemovableHandle] = []
-        self._operator_names: dict[str, int] = defaultdict(int)
+        self._operator_names: dict[str, int] = Counter()
         self.memories_allocated: dict[int, dict[str, float]] = defaultdict()
         self.memories_active: dict[int, dict[str, float]] = defaultdict()
         self.memories_reserved: dict[int, dict[str, float]] = defaultdict()
-        self._markers: dict[str, int] = defaultdict(int)
+        self._markers: dict[str, int] = Counter()
         self._cur_module_name: str = ""
         self._op_index: int = 0
         self._num_alloc_retries: int = 0

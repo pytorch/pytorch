@@ -1788,7 +1788,7 @@ def _add_reduce_grad(
     end. This keeps at most one reduction pending per rank.
     """
     actions_with_reduce_grad: list[_Action | None] = []
-    cnt: dict[int, int] = defaultdict(int)
+    cnt: dict[int, int] = Counter()
     pending_stage_idx: int | None = None
 
     def _leaf_action(a, to_schedule):
@@ -4006,9 +4006,9 @@ def _get_1f1b_rank_ops(
     enable_zero_bubble=False,
 ):
     # All stages start with handling microbatch 0
-    fwd_stage_mb_index: dict[int, int] = defaultdict(int)
-    bwd_stage_mb_index: dict[int, int] = defaultdict(int)
-    weight_stage_mb_index: dict[int, int] = defaultdict(int)
+    fwd_stage_mb_index: dict[int, int] = Counter()
+    bwd_stage_mb_index: dict[int, int] = Counter()
+    weight_stage_mb_index: dict[int, int] = Counter()
 
     # Store the list of operations used for that rank
     # Pre-padding, rank starts with no-ops based on the warmup.
