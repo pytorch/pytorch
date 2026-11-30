@@ -20,7 +20,6 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
 )
 from torch.testing._internal.inductor_utils import (
-    clone_preserve_strides_offset,
     GPU_TYPE,
     HAS_CPU,
     HAS_GPU,
@@ -218,50 +217,6 @@ def gen_args(op, device):
             torch.rand(10, 10, device=device),
             torch.rand(20, 20, device=device),
         )
-
-
-def check_model_on_device(
-    self,
-    model,
-    example_inputs,
-    kwargs=None,
-    *,
-    device,
-    check_lowp=True,
-    **check_model_kwargs,
-):
-    """Device-aware port of test_torchinductor.check_model_gpu.
-
-    check_model_gpu places the inputs and runs the extra fp16 check on the
-    process-wide GPU_TYPE. Tests in this file get their device injected, so
-    keep both behaviours but apply them to that device.
-    """
-    kwargs = kwargs or {}
-    if hasattr(model, "to"):
-        model = model.to(device=device)
-    example_inputs = tuple(
-        clone_preserve_strides_offset(x, device=device) for x in example_inputs
-    )
-    with torch._inductor.config.patch("triton.cudagraphs", False):
-        check_model(self, model, example_inputs, kwargs, **check_model_kwargs)
-        if check_lowp:
-
-            def downcast_fn(x):
-                if not isinstance(x, torch.Tensor) or x.dtype != torch.float:
-                    return x
-                return torch.empty_strided(
-                    x.size(), x.stride(), device=device, dtype=torch.half
-                ).copy_(x)
-
-            if hasattr(model, "to"):
-                model = model.to(torch.half)
-            check_model(
-                self,
-                model,
-                tuple(map(downcast_fn, example_inputs)),
-                kwargs,
-                **check_model_kwargs,
-            )
 
 
 @instantiate_parametrized_tests
@@ -1767,7 +1722,7 @@ class ForeachTestsCuda(TestCase):
 @requires_triton()
 class ForeachCppWrapperTests(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
-    check_model = check_model_on_device
+    check_model = check_model_gpu
     check_kernel_count = True
 
     def setUp(self):

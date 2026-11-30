@@ -1036,6 +1036,7 @@ def check_model_gpu(
     example_inputs,
     kwargs=None,
     *,
+    device=GPU_TYPE,
     atol=None,
     rtol=None,
     grad_atol=None,
@@ -1055,11 +1056,11 @@ def check_model_gpu(
 ):
     kwargs = kwargs or {}
     if hasattr(model, "to"):
-        model = model.to(device=GPU_TYPE)
+        model = model.to(device=device)
 
     if copy_to_gpu:
         example_inputs = tuple(
-            clone_preserve_strides_offset(x, device=GPU_TYPE) for x in example_inputs
+            clone_preserve_strides_offset(x, device=device) for x in example_inputs
         )
 
     check_model(
@@ -1088,7 +1089,7 @@ def check_model_gpu(
             if not isinstance(x, torch.Tensor) or x.dtype != torch.float:
                 return x
             return torch.empty_strided(
-                x.size(), x.stride(), device=GPU_TYPE, dtype=torch.half
+                x.size(), x.stride(), device=device, dtype=torch.half
             ).copy_(x)
 
         example_inputs = list(map(downcast_fn, example_inputs))
