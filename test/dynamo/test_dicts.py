@@ -1899,8 +1899,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
             cases = (("abc", False), ("bac", False), ("abc", True))
         for keys, reorder in cases:
             self.assertEqual(run(compiled, keys, reorder), run(fn, keys, reorder))
-        if op != "update" or kind in (dict, OrderedDict):
-            self.assertEqual(counter.frame_count, 1 if op == "update" else 3)
+        frames = 1 if kind in (dict, OrderedDict) else 6  # full subclass replay
+        self.assertEqual(counter.frame_count, frames if op == "update" else 3)
+
+    def test_ordered_dict_input_attribute_write(self):
+        def fn(x, data):
+            data.tag = x + 2
+
+        x, data = torch.ones(1), OrderedDict()
+        strict = torch.compile(fn, fullgraph=True, backend="eager")
+        self.assertRaisesRegex(Unsupported, "attribute mutation", strict, x, data)
+        torch.compile(fn, backend="eager")(x, data)
+        self.assertEqual(data.tag, x + 2)
 
     def test_ordered_dict_reordered_keys(self):
         d = OrderedDict()

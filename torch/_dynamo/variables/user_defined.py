@@ -3544,12 +3544,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     hints=[*graph_break_hints.FUNDAMENTAL],
                 )
 
-            if isinstance(self, ConstDictVariable) and isinstance(
-                method, types.MethodDescriptorType
-            ):
-                result = self.call_method_descriptor(tx, method, args, kwargs)
-                if result is not None:
-                    return result
+            if isinstance(self, ConstDictVariable) and self.is_view_descriptor(method):
+                return self.call_method_descriptor(tx, method, args, kwargs)
             overloaded = (
                 self._base_methods is not None and method not in self._base_methods
             )
@@ -4048,7 +4044,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self._object_has_getattribute:
                 if (
                     self.source is None
-                    or not isinstance(type_attr, types.MethodDescriptorType)
                     or not self.is_view_descriptor(type_attr)
                     or tx.output.side_effects.has_pending_mutation(self)
                 ):
@@ -4290,7 +4285,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             ):
                 # Pin the class attribute selected by the MRO lookup.
                 selected = self.get_source_by_walking_mro(tx, name)
-                if not isinstance(type_attr, types.FunctionType):
+                if ConstDictVariable.is_view_descriptor(type_attr):
+                    install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
+                elif not isinstance(type_attr, types.FunctionType):
                     install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
                 elif can_guard_class_function_code(tx, type_attr):
                     install_guard(selected.make_guard(GuardBuilder.CLOSURE_MATCH))

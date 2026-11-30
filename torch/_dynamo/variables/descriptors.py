@@ -538,9 +538,8 @@ class MethodDescriptorVariable(DescriptorVariable):
         if objclass is dict and isinstance(obj, variables.ConstDictVariable):
             obj.check_base_dict_mutation(name)
         if isinstance(obj, variables.ConstDictVariable):
-            result = obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
-            if result is not None:
-                return result
+            if obj.is_view_descriptor(self.descriptor):
+                return obj.call_method_descriptor(tx, self.descriptor, rest, kwargs)
 
         if vt_cls := _vt_cls_modeling(obj, objclass):
             if meth := vt_cls._lookup_tp_table(name, "tp_methods"):
@@ -613,8 +612,7 @@ def _bind_builtin_method(descriptor: Any, obj: Any) -> Any:
 
 
 def _bound_method_hash(tx, descriptor, obj, *, filtered=False) -> tuple[int, bool]:
-    # CPython hashes the original receiver by identity. Only ordinary compilation
-    # can pin a constant receiver across runs.
+    # Only ordinary compilation can pin a constant receiver for CPython's identity-based hash.
     obj = obj.realize()
     receiver = _bound_method_receiver(tx, obj)
     method = _bind_builtin_method(descriptor, receiver)
@@ -740,8 +738,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             receiver = tracker.add_receiver(tx, obj.source)
             return hash(_bind_builtin_method(self.descriptor, receiver)), True
         if self._has_fresh_receiver():
-            # Internal bucket; equality still distinguishes C functions.
-            return id(obj), True
+            return id(obj), True  # equality also checks the C function
         # Constant receivers may alias inputs but cannot join a source guard.
         return self.tp_hash_impl(tx)
 
@@ -876,9 +873,8 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             fn = VariableTracker.build(tx, descriptor)
             return fn.call_function(tx, [obj, *args], kwargs)
         if isinstance(obj, variables.ConstDictVariable):
-            result = obj.call_method_descriptor(tx, descriptor, args, kwargs)
-            if result is not None:
-                return result
+            if obj.is_view_descriptor(descriptor):
+                return obj.call_method_descriptor(tx, descriptor, args, kwargs)
         if mro_lookup(obj.python_type(), name) is descriptor:
             # Nothing overrides it, so name lookup reaches the same C method.
             return obj.call_method(tx, name, args, kwargs)

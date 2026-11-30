@@ -24,7 +24,7 @@ import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
+from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, Union
 from typing_extensions import TypeIs
 
 from torch._guards import TracingContext
@@ -493,12 +493,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # Build a dictionary that contains the keys and values.
         num_args = 0
         guard_order = self.should_reconstruct_all
-        items = (
-            dict.items(self.items)
-            if isinstance(self.items, dict)
-            else self.items.items()
-        )
-        for key, value in items:
+        storage = self.items
+        entries = dict.items(storage) if isinstance(storage, dict) else storage.items()
+        for key, value in entries:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
                 key_var = key.vt
@@ -774,10 +771,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # conservative.
 
     @staticmethod
-    def is_view_descriptor(desc: types.MethodDescriptorType) -> bool:
-        if desc.__name__ not in ("keys", "items", "values", "__reversed__"):
+    def is_view_descriptor(desc: object) -> TypeGuard[types.MethodDescriptorType]:
+        if not isinstance(desc, types.MethodDescriptorType):
             return False
-        return desc.__objclass__ is dict or desc.__objclass__ is collections.OrderedDict
+        owner = desc.__objclass__
+        family = owner is dict or owner is collections.OrderedDict
+        return family and desc.__name__ in ("keys", "items", "values", "__reversed__")
 
     def call_method_descriptor(
         self,
@@ -785,10 +784,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         descriptor: types.MethodDescriptorType,
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
+    ) -> VariableTracker:
         # A dict-family descriptor selects its declaring type, even on an OrderedDict.
-        if not self.is_view_descriptor(descriptor):
-            return None
         name, owner = descriptor.__name__, descriptor.__objclass__
         cls = ConstDictVariable if owner is dict else OrderedDictVariable
         from .descriptors import _check_descriptor_obj_type
@@ -796,7 +793,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         _check_descriptor_obj_type(tx, descriptor, self)
         flags = _flags_from_ml_flags(owner, name)
         _check_method_arity(self, tx, name, flags, args, kwargs)
-        return cls.tp_methods[name].handler(self, tx, args, kwargs)
+        return cast(
+            VariableTracker, cls.tp_methods[name].handler(self, tx, args, kwargs)
+        )
 
     def dict_items(
         self,
@@ -1539,9 +1538,8 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 codegen.append_output(create_dup_top())
                 codegen.load_method("move_to_end")
                 codegen(key.vt)
-                codegen.extend_output(
-                    [*create_call_method(1), create_instruction("POP_TOP")]
-                )
+                codegen.call_method(1)
+                codegen.pop_top()
 
     def reconstruct_pycode(self, codegen) -> str:
         raise NotImplementedError
