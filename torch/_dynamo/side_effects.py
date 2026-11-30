@@ -2137,6 +2137,16 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
         elif isinstance(var, variables.UserDefinedDequeVariable) and contents_modified:
             _codegen_user_defined_deque_mutation(ctx)
 
+    if isinstance(var, variables.DefaultDictVariable) and var.default_factory_modified:
+        # defaultdict.__init__ writes the C member even when a subclass shadows the name.
+        cg.load_import_from("collections", "defaultdict")
+        cg.extend_output(cg.create_load_attrs("default_factory"))
+        cg.load_method("__set__")
+        cg(var)
+        cg(var.default_factory)
+        ctx.suffixes.append([*create_call_method(2), create_instruction("POP_TOP")])
+        ctx.log(var)
+
     # Applying mutations involves two steps: 1) Push all reconstructed objects
     # onto the stack. 2) Call STORE_ATTR to apply the mutations.
     #

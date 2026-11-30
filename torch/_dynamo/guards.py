@@ -203,6 +203,7 @@ from .source import (
     NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
+    ObjectHashSource,
     OptimizerSource,
     ScriptObjectQualifiedNameSource,
     ShapeEnvSource,
@@ -382,7 +383,6 @@ def _native_method_metadata(
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
     if expected.receiver_id is not None:
-        # Metadata only binds descriptors on immutable builtin classes.
         return (
             type(value) is types.BuiltinMethodType
             and value.__name__ == expected.name
@@ -425,7 +425,7 @@ def install_builtin_method_guard(
     elif filtered:
         exc.unimplemented_identity(
             f"binding prebound builtin method {source.name}: "
-            "pass the receiver and call its method inside the compiled function"
+            "to call it inside the compiled function, pass the receiver and bind its method there"
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -2477,6 +2477,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, ObjectHashSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=object.__hash__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, FrozenDictItemsSource):
             if base_guard_manager is None:
                 raise AssertionError("base_guard_manager must not be None")
@@ -4210,6 +4219,7 @@ class GuardBuilder(GuardBuilderBase):
     def NN_MODULE_HOOKS_DICT_CONTAINS(
         self,
         guard: Guard,
+        *,
         hooks_name: str,
         flags_source: Source,
     ) -> None:
@@ -5766,15 +5776,15 @@ class GuardsStatePickler(FunctionPicklerBase):
             if issubclass(type(value), dict):
                 keys = dict.keys(value)
                 self._retain_required_state(k for k in keys if type(k) is not str)
-        pruned = {id(v): v for v in dictionaries if _can_prune_dict_values(v)}
-        self._pruned_dictionary_ids.update(pruned)
+        by_id = {id(v): v for v in dictionaries if _can_prune_dict_values(v)}
+        self._pruned_dictionary_ids.update(by_id)
         self._verbatim_elements.update(map(id, modes))
         if annotation:
             self._retain_required_state((annotation,))
         self._prune_local_scope(local_scope)
         seen: set[int] = set()
-        pruned_inputs = dictionaries or self.missing_values or self.empty_values
-        scan = pruned_inputs or modes or self._view_owners
+        pruned = dictionaries or self.missing_values or self.empty_values
+        scan = pruned or modes or self._view_owners
         if scan or any(
             issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)
             for v in tracked
@@ -5786,11 +5796,11 @@ class GuardsStatePickler(FunctionPicklerBase):
             view_only = key not in self._whole_compared_values
             if key not in seen and _can_prune_dict_values(owner, view_only=view_only):
                 self._pruned_dictionary_ids.add(key)
-                pruned[key] = owner
+                by_id[key] = owner
             self.missing_values.pop(key, None)
             self.empty_values.pop(key, None)
         self.guard_tree_values.update(self._view_owners)
-        for value in pruned.values():
+        for value in by_id.values():
             if type(value) is dict:
                 # Freeze slots before other reducers run. Rehash user keys only at load.
                 items = _DictionaryItemsSnapshot(self._dictionary_items(value))
