@@ -2683,9 +2683,9 @@ class InstructionTranslatorBase(
         # module-__dict__ accesses to the name graph-break instead of
         # racing the replayed delete. The entry keeps the dict alive so its
         # id() key cannot be reused.
-        entry = self.output.deleted_globals_by_dict.get(id(self.f_globals))
+        entry = side_effects.deleted_globals_by_dict.get(id(self.f_globals))
         if entry is None:
-            self.output.deleted_globals_by_dict[id(self.f_globals)] = (
+            side_effects.deleted_globals_by_dict[id(self.f_globals)] = (
                 self.f_globals,
                 {name},
             )
@@ -3505,8 +3505,9 @@ class InstructionTranslatorBase(
 
     def _load_attr(self, attr: Any) -> None:
         obj = self.pop().realize()
+        deleted_globals = self.output.side_effects.deleted_globals_by_dict
         if (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and attr == "__dict__"
         ):
@@ -3515,7 +3516,7 @@ class InstructionTranslatorBase(
             # view derived from the dict model is stale after a delete.
             self.output.check_deleted_global_access(obj.value.__dict__, None)
         elif (
-            self.output.deleted_globals_by_dict
+            deleted_globals
             and isinstance(obj, variables.PythonModuleVariable)
             and not self.output.side_effects.has_pending_mutation_of_attr(obj, attr)
         ):
@@ -5003,8 +5004,13 @@ class InstructionTranslatorBase(
 
         return ctx.enter(self)  # type: ignore[arg-type]
 
-    @staticmethod
-    def unsupported_ctx_graph_break(ctx: VariableTracker) -> NoReturn:
+    def unsupported_ctx_graph_break(self, ctx: VariableTracker) -> NoReturn:
+        if isinstance(ctx, UserDefinedObjectVariable):
+            cls = ctx.python_type()
+            for name in ("__enter__", "__exit__"):
+                if not hasattr(cls, name):
+                    msg = f"'{cls.__name__}' object does not support the context manager protocol (missed {name} method)"
+                    raise_observed_exception(TypeError, self, args=[msg])
         unimplemented(
             gb_type="Unsupported context manager",
             context=f"Attempted SETUP_WITH/BEFORE_WITH/LOAD_SPECIAL on {ctx}",
@@ -6668,13 +6674,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
     def _load_global(self, inst: Instruction) -> None:
         name = inst.argval
-        if name not in self.f_globals:
-            return self.load_builtin(inst)
-
         if self.output.global_scope is self.f_globals:
             # If the global scope matches that of the root frame, use handler in
             # root frame instruction translator, to enforce consistency.
             super()._load_global(inst)
+        elif name not in self.f_globals:
+            self.load_builtin(inst)
         else:
             _, fglobals_vt, global_source = self.get_globals_source_and_value(name)
             if self._global_deleted_in_trace(fglobals_vt, name):
