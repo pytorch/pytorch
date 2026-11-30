@@ -40,11 +40,8 @@ from torch.testing._internal.common_utils import (
     skipIfXpu,
     slowTest,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, RUN_GPU
+from torch.testing._internal.inductor_utils import GPU_TYPE, requires_triton, RUN_GPU
 from torch.utils._triton import has_triton_tensor_descriptor_host_tma
-
-
-device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
 
 
 try:
@@ -1056,6 +1053,7 @@ for i, (a, r) in enumerate(zip(args, ref_args)):
 """
 
 
+@requires_triton()
 class TestLazyCompileKernelCollision(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1131,6 +1129,7 @@ compiled(x)
 """
 
 
+@requires_triton()
 class TestCppWrapperStaticInitDeadlock(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
