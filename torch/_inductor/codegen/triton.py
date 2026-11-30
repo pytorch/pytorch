@@ -1698,6 +1698,8 @@ class TritonOverrides(OpOverrides):
     @maybe_upcast_float32()
     # pyrefly: ignore [bad-override]
     def sqrt(x):
+        if getattr(x, "dtype", None) == torch.float64:
+            return f"libdevice.sqrt({x})"
         return f"tl.sqrt_rn({x})"
 
     @staticmethod
