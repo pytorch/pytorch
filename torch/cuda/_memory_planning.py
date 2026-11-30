@@ -35,6 +35,7 @@ stream's work has been joined.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import dataclasses
 import gc
 from typing import Any, TYPE_CHECKING
@@ -61,6 +62,23 @@ def _python_allocator(
     return torch.cuda.memory._CUDAAllocator(
         torch._C._cuda_createPythonAllocator(alloc_fn, free_fn, record_stream_fn)
     )
+
+
+@contextlib.contextmanager
+def _routed_capture(
+    graph: torch.cuda.CUDAGraph,
+    allocator: torch.cuda.memory._CUDAAllocator,
+    capture_error_mode: str,
+) -> Any:
+    """A capture into ``graph`` whose tensor allocations ``allocator`` makes:
+    routing opens before the capture into a pool of its own begins, and ends
+    after it ends."""
+    # (torch.cuda.graph's empty_cache does nothing while routing)
+    torch.cuda.empty_cache()
+    pool = torch.cuda.graph_pool_handle()
+    with torch.cuda.memory._route_capture_allocations(allocator, pool):
+        with torch.cuda.graph(graph, pool=pool, capture_error_mode=capture_error_mode):
+            yield
 
 
 @dataclasses.dataclass
@@ -438,9 +456,9 @@ class MemoryPlannedGraph:
     Limits:
 
     * CUDA only (not ROCm), with the native caching allocator.
-    * One first call at a time, and no other CUDA graph capture may begin or
-      end while the first call runs (e.g. conditional nodes inside ``fn``, or
-      captures on other threads).
+    * One first call at a time. Another CUDA graph capture beginning or ending
+      while the first call runs (e.g. conditional nodes inside ``fn``, or
+      captures on other threads) is not supported yet: the first call raises.
     * Memory allocated under :func:`~torch.cuda.use_mem_pool` inside ``fn`` stays
       in that pool and is not planned.
     * :meth:`~torch.Tensor.record_stream` on the outputs after the first call is
@@ -507,9 +525,8 @@ class MemoryPlannedGraph:
         allocator = _python_allocator(
             recorder.alloc, recorder.free, recorder.record_stream
         )
-        with torch.cuda.graph(graph, capture_error_mode=self.capture_error_mode):
-            with torch.cuda.memory._route_capture_allocations(allocator):
-                outputs = self.fn()
+        with _routed_capture(graph, allocator, self.capture_error_mode):
+            outputs = self.fn()
         nodes, edges = torch._C._cuda_graphTopology(graph.raw_cuda_graph())
         recorder.end(nodes, edges)
         self._topology = (len(nodes), len(edges))
@@ -524,9 +541,8 @@ class MemoryPlannedGraph:
         allocator = placer.allocator()
         try:
             graph = torch.cuda.CUDAGraph(keep_graph=True)
-            with torch.cuda.graph(graph, capture_error_mode=self.capture_error_mode):
-                with torch.cuda.memory._route_capture_allocations(allocator):
-                    outputs = self.fn()
+            with _routed_capture(graph, allocator, self.capture_error_mode):
+                outputs = self.fn()
             del allocator
             # (counts only: fetching the placed graph's nodes and edges took
             # 0.25-0.36 s for an 8B FSDP step, 2 ms for its recording)
