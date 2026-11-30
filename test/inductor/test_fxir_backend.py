@@ -183,23 +183,34 @@ class _FxirTestMixin:
         return gms
 
     def check(
-        self, model, inp, dynamic_shapes=None, strict=False
+        self,
+        model,
+        inp,
+        dynamic_shapes=None,
+        strict=False,
+        check_fn=same,
+        options=None,
+        check_assertions=False,
     ) -> torch.fx.GraphModule:
         with torch.no_grad():
             ep = torch.export.export(
                 model, inp, dynamic_shapes=dynamic_shapes, strict=strict
             )
             gm = torch._inductor.aot_compile(
-                ep.module(), inp, options={"fx_wrapper": True, **test_config}
+                ep.module(),
+                inp,
+                options={"fx_wrapper": True, **test_config, **(options or {})},
             )
             # Flatten args for fx_wrapper gm
             flat_args, _ = pytree.tree_flatten(inp)
-            self.assertTrue(same(model(*inp), gm(*flat_args)))
+            self.assertTrue(check_fn(model(*inp), gm(*flat_args)))
 
+            assert_nodes = self._get_assert_nodes(gm) if check_assertions else set()
             for node in gm.graph.nodes:
                 if (
                     node.op == "call_function"
                     and node.target != triton_kernel_wrapper_mutation
+                    and node not in assert_nodes
                 ):
                     self.assertTrue(node.meta.get("val", None) is not None)
 
@@ -1244,40 +1255,6 @@ class AOTFxirTestCase(_FxirTestMixin, InductorTestCase):
             raise unittest.SkipTest(
                 f"No FX wrapper backend registered for device {cls.device_type}"
             )
-
-    def check(
-        self,
-        model,
-        inp,
-        dynamic_shapes=None,
-        strict=False,
-        check_fn=same,
-        options=None,
-        check_assertions=False,
-    ) -> torch.fx.GraphModule:
-        with torch.no_grad():
-            ep = torch.export.export(
-                model, inp, dynamic_shapes=dynamic_shapes, strict=strict
-            )
-            gm = torch._inductor.aot_compile(
-                ep.module(),
-                inp,
-                options={"fx_wrapper": True, **test_config, **(options or {})},
-            )
-            # Flatten args for fx_wrapper gm
-            flat_args, _ = pytree.tree_flatten(inp)
-            self.assertTrue(check_fn(model(*inp), gm(*flat_args)))
-
-            assert_nodes = self._get_assert_nodes(gm) if check_assertions else set()
-            for node in gm.graph.nodes:
-                if (
-                    node.op == "call_function"
-                    and node.target != triton_kernel_wrapper_mutation
-                    and node not in assert_nodes
-                ):
-                    self.assertTrue(node.meta.get("val", None) is not None)
-
-            return gm
 
     def test_size_assert_rejects_invalid_metadata(self, device):
         class M(torch.nn.Module):
