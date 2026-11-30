@@ -3485,7 +3485,7 @@ class CudaMemoryLeakCheck:
         self.driver_befores = []
 
         # Performs a gc if required (required if any accelerator memory is held)
-        num_devices = self.device_module.device_count()
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
             caching_allocator_mem_allocated = self.device_module.memory_allocated(i)
             # NOTE: gc is based exclusively on caching allocator memory
