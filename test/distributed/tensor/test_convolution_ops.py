@@ -15,6 +15,7 @@ from torch.distributed.tensor import (
     Replicate,
     Shard,
 )
+from torch.distributed.tensor._utils import ExplicitRedistributionContext
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.nn import functional as F
 from torch.testing._internal.common_cuda import with_tf32_off
@@ -77,6 +78,13 @@ class _ConvolutionRedistributeMixin:
             self.assertEqual(dt.to_local(), expected_dt.to_local())
         self.assertEqual(dt.full_tensor(), expected)
 
+    def _count_moves(self, dts, placements):
+        """Communication needed to move each DTensor once, straight to its placements."""
+        with CommDebugMode() as comm_mode:
+            for dt, target in zip(dts, placements, strict=True):
+                dt.detach().redistribute(dt.device_mesh, target)
+        return comm_mode.get_total_counts()
+
     def _check_conv(self, mesh, x, w, x_placements, w_placements, out_placements, **kw):
         transposed = kw.pop("transposed", False)
         conv = (F.conv1d, F.conv2d, F.conv3d)[x.ndim - 3]
@@ -97,10 +105,49 @@ class _ConvolutionRedistributeMixin:
         self._check_dtensor(out, ref_out)
 
         grad = torch.randn_like(ref_out)
-        out.backward(distribute_tensor(grad, mesh, out.placements))
+        grad_dt = distribute_tensor(grad, mesh, out.placements)
+        with CommDebugMode() as comm_mode:
+            out.backward(grad_dt)
+        if not any(p.is_partial() for p in x_placements):
+            # grad_dt is already placed, so only the input and weight can need a move.
+            expected = self._count_moves(dts[:2], (out.placements, replicate))
+            self.assertEqual(comm_mode.get_total_counts(), expected)
         ref_out.backward(grad)
         for dt, ref in zip(dts, refs, strict=True):
             self._check_dtensor(dt.grad, ref.grad)
+
+    def _check_conv_backward(self, mesh, placements, target, output_mask):
+        """Call the backward op directly, with grad_output placed independently.
+
+        placements are for grad_output, input and weight. target is where grad_output
+        and input should be moved, or None to leave the choice to propagation.
+        """
+        x = torch.randn(4, 4, 8, device=self.device_type)
+        w = torch.randn(6, 4, 3, device=self.device_type)
+        grad = torch.randn(4, 6, 8, device=self.device_type)
+        op = torch.ops.aten.convolution_backward.default
+        args = ([6], [1], [1], [1], False, [0], 1, output_mask)
+        dts = [
+            self._distribute(t, mesh, p)
+            for t, p in zip((grad, x, w), placements, strict=True)
+        ]
+        with CommDebugMode() as comm_mode:
+            outs = op(*dts, *args)
+        for dt, ref in zip(outs, op(grad, x, w, *args), strict=True):
+            if ref is None:
+                self.assertIsNone(dt)
+            else:
+                self._check_dtensor(dt, ref)
+
+        if target is not None:
+            replicate = [Replicate()] * mesh.ndim
+            expected = self._count_moves(dts, (target, target, replicate))
+            self.assertEqual(comm_mode.get_total_counts(), expected)
+            # The gradients follow the input's layout, not grad_output's.
+            grad_weight = tuple(Partial() if p.is_shard() else p for p in target)
+            self.assertEqual(outs[1].placements, grad_weight)
+            if outs[0] is not None:
+                self.assertEqual(outs[0].placements, tuple(target))
 
 
 class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTestBase):
@@ -178,6 +225,7 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
     @with_comms
     @skip_if_lt_x_gpu(2)
     def test_depthwise_convolution(self):
+        # The padded Shard(3) input is redistributed, not halo-exchanged.
         device_mesh = self.build_device_mesh()
         shard_spec = [Shard(3)]
 
@@ -321,7 +369,7 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
     @with_comms
     @skip_if_lt_x_gpu(2)
     def test_conv2d_batch_shard_strided(self):
-        """Batch-dim sharding with stride != 1 should not hit _is_supported."""
+        """Batch-dim sharding with stride != 1 should not need communication."""
         device_mesh = self.build_device_mesh()
 
         model = nn.Conv2d(3, 8, kernel_size=7, stride=2, padding=3).to(self.device_type)
@@ -347,6 +395,7 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
         self.assertEqual(comm_mode.get_total_counts(), 0)
 
         out_ref.backward(grad)
+        self.assertEqual(x_dt.grad.placements, (Shard(0),))
         self.assertEqual(x_dt.grad.full_tensor(), x_ref.grad)
 
     @with_tf32_off
@@ -465,7 +514,6 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
     @with_tf32_off
     @with_comms
     def test_convolution_backward_redistributes_inputs(self):
-        # Call the backward op directly, with grad_output placed independently.
         run_subtests(
             self,
             {
@@ -481,20 +529,26 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
         self, grad_placement, x_placement, w_placement, output_mask
     ):
         mesh = self.build_device_mesh()
-        x = torch.randn(4, 4, 8, device=self.device_type)
-        w = torch.randn(6, 4, 3, device=self.device_type)
-        grad = torch.randn(4, 6, 8, device=self.device_type)
-        op = torch.ops.aten.convolution_backward.default
-        args = ([6], [1], [1], [1], False, [0], 1, output_mask)
-        dts = [
-            self._distribute(t, mesh, [p])
-            for t, p in ((grad, grad_placement), (x, x_placement), (w, w_placement))
-        ]
-        for dt, ref in zip(op(*dts, *args), op(grad, x, w, *args), strict=True):
-            if ref is None:
-                self.assertIsNone(dt)
-            else:
-                self._check_dtensor(dt, ref)
+        placements = ([grad_placement], [x_placement], [w_placement])
+        # A batch-sharded input stays put. Shard(1) must be gathered.
+        target = [x_placement if x_placement == Shard(0) else Replicate()]
+        if x_placement.is_partial():
+            target = None
+        self._check_conv_backward(mesh, placements, target, output_mask)
+
+    @with_tf32_off
+    @with_comms
+    def test_convolution_backward_explicit_redistribution(self):
+        # Only grad_output moves here, and the handler does that explicitly.
+        mesh = self.build_device_mesh()
+        output_mask = [True, True, True]
+        for grad, x in ((Shard(0), Replicate()), (Replicate(), Shard(0))):
+            with (
+                self.subTest(grad=grad, x=x),
+                ExplicitRedistributionContext(strict=True),
+            ):
+                placements = ([grad], [x], [Replicate()])
+                self._check_conv_backward(mesh, placements, [x], output_mask)
 
     @with_comms
     def test_conv2d_module_no_bias(self):
@@ -617,6 +671,28 @@ class DistConvolution2DMeshTest(_ConvolutionRedistributeMixin, DTensorTestBase):
                 placements = (x_placements, w_placements, out_placements)
                 self._check_conv(mesh, x, w, *placements, padding=1)
 
+    @with_tf32_off
+    @with_comms
+    def test_convolution_backward_redistributes_inputs_2d_mesh(self):
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        replicate = [Replicate(), Replicate()]
+        batch = [Shard(0), Shard(0)]
+        mixed = [Shard(0), Replicate()]
+        for grad, x, target in (
+            # Only grad_output moves, to the input's layout.
+            (batch, replicate, replicate),
+            (replicate, batch, batch),
+            (batch, mixed, mixed),
+            # The input has to move, so grad_output skips the input's old layout.
+            ([Replicate(), Shard(0)], [Shard(1), Shard(0)], [Replicate(), Shard(0)]),
+            (mixed, [Shard(0), Shard(1)], mixed),
+            (batch, [Shard(0), Partial()], None),
+            (replicate, [Partial(), Replicate()], None),
+        ):
+            with self.subTest(grad=grad, x=x):
+                placements = (grad, x, replicate)
+                self._check_conv_backward(mesh, placements, target, [True] * 3)
+
 
 class DistConvolutionCompileTest(DTensorTestBase):
     @property
@@ -662,13 +738,14 @@ class DistConvolutionCompileTest(DTensorTestBase):
 DistConvolutionOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistConvolutionOpsTest,
     base_class=LocalDTensorContinuousTestBase,
-    # Send / recv ops are not supported
+    # These were skipped because LocalTensor doesn't support send / recv. No conv
+    # strategy uses them now, so the skips may no longer be needed.
     skipped_tests=[
         "test_conv_backward_none_grad_inp",
         "test_depthwise_convolution",
         "test_downsampling_convolution",
         "test_conv2d_batch_shard_strided",
-        # New tests for Issue #167091 - use send/recv via tp_convolution
+        # New tests for Issue #167091
         "test_conv2d_no_bias_backward",
         "test_conv2d_module_no_bias",
         "test_conv1d_batch_shard",

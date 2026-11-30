@@ -160,9 +160,8 @@ def convolution_backward_rules(op_schema: OpSchema) -> OutputSharding:
 
 
 # Single-dim strategies for autoparallel optimizer support.
-# These coexist with the prop_rules above — strategies take precedence
-# in the propagation path, while the prop_rules + custom handlers in
-# _tp_conv.py continue to handle runtime dispatch.
+# These take precedence over the prop_rules above, which propagation no longer
+# uses for conv. The custom handlers in _tp_conv.py still handle runtime dispatch.
 
 
 def _supports_last_dim_sharding(
