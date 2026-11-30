@@ -396,22 +396,18 @@ LINEAR_REDUCTION_OP_MAP = {
     aten.any.default: "sum",
     aten.any.dim: "sum",
     aten.any.dims: "sum",
-    aten.any.out: "sum",
     aten.sum.default: "sum",
     aten.sum.dim_IntList: "sum",
     prims.sum.default: "sum",
     # These are only valid when there is no padding
     aten.prod.default: "product",
     aten.prod.dim_int: "product",
-    aten.prod.int_out: "product",
     prims.prod.default: "product",
     aten.max.default: "max",
     aten.min.default: "min",
     aten.amax.default: "max",
-    aten.amax.out: "max",
     prims.amax.default: "max",
     aten.amin.default: "min",
-    aten.amin.out: "min",
     prims.amin.default: "min",
     aten.nansum.default: "sum",
 }
@@ -432,13 +428,11 @@ NON_LINEAR_BOOL_REDUCTION_OPS = [
     aten.any.default,
     aten.any.dim,
     aten.any.dims,
-    aten.any.out,
 ]
 
 MEAN_REDUCTION_OPS = [
     aten.mean.default,
     aten.mean.dim,
-    aten.mean.out,
 ]
 
 ARGMAX_ARGMIN_OPS = {
@@ -690,8 +684,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
     applying the normal redistribute_schema. It only materializes Partial inputs
     and reduction-dim shards to Replicate, so sharding propagation must not pick
     a target input spec that would require retargeting those placements to a
-    non-reduction shard.
+    non-reduction shard. Variants such as argmax.out inherit this filter but
+    go through the normal dispatch path, so it does not apply to them.
     """
+    if op_schema.op not in ARGMAX_ARGMIN_OPS:
+        return True
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):
