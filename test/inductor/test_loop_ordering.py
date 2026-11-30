@@ -1111,8 +1111,7 @@ class LoopOrderingTest(TestCase):
         def f(x):
             y = realize(x + 1)
             p = torch.arange(8, device=x.device)
-            z = realize(y[4 * (p % 2) + p // 2])
-            return z * 3
+            return y[4 * (p % 2) + p // 2]
 
         x = torch.arange(8, device=self.device, dtype=torch.float32)
         choices = RejectInvertedFusion()
