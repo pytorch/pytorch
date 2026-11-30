@@ -3498,8 +3498,8 @@ class CudaMemoryLeakCheck:
 
         # Acquires caching allocator and driver statistics before the test is run
         for i in range(num_devices):
-            self.caching_allocator_befores.append(self.device_module.memory_allocated(i))
-            bytes_free, bytes_total = self.device_module.mem_get_info(i)
+            self.caching_allocator_befores.append(torch.accelerator.memory_allocated(i))
+            bytes_free, bytes_total = torch.accelerator.get_memory_info(i)
             driver_mem_allocated = bytes_total - bytes_free
             self.driver_befores.append(driver_mem_allocated)
 
