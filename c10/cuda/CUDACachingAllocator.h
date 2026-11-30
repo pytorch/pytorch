@@ -3,6 +3,7 @@
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/cuda/CUDAAllocatorConfig.h>
+#include <c10/cuda/CUDAGraphMemory.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAStream.h>
@@ -161,6 +162,20 @@ class CUDAAllocator : public DeviceAllocator {
   // registration, or inductor cudagraph_trees warmup).
   virtual void markCaptureBegin(c10::DeviceIndex /*device*/) {}
   virtual void markCaptureEnd(c10::DeviceIndex /*device*/) {}
+  // Registration-aware versions (see CUDAGraphMemory.h), which CUDAGraph
+  // calls through the current allocator. Allocators that do not track capture
+  // registrations (e.g. out-of-tree allocators) get the legacy hooks above.
+  virtual void markCaptureBegin(
+      c10::DeviceIndex device,
+      const CUDAGraphMemory::CaptureRegistration& /*registration*/) {
+    markCaptureBegin(device);
+  }
+  virtual size_t markCaptureEnd(
+      c10::DeviceIndex device,
+      CaptureId_t /*capture_id*/) {
+    markCaptureEnd(device);
+    return 0;
+  }
   // Whether the current stream on `device` is inside a CUDA graph capture.
   // The native allocator answers from the capture count kept by
   // markCaptureBegin/markCaptureEnd and only queries the driver while a
@@ -174,6 +189,16 @@ class CUDAAllocator : public DeviceAllocator {
         CaptureStatus::None;
   }
   virtual void releasePool(c10::DeviceIndex device, MempoolId_t mempool_id) = 0;
+  // The private pool that the open beginAllocateToPool scopes of `device`
+  // would place an allocation on `stream` from the calling thread in, or
+  // {0, 0}. For an allocator layered over this one (e.g. the capture routing
+  // allocator in torch/csrc/cuda/CUDAPluggableAllocator.cpp); not called on
+  // the allocation path.
+  virtual MempoolId_t getAllocationPool(
+      c10::DeviceIndex /*device*/,
+      cudaStream_t /*stream*/) {
+    return {0, 0};
+  }
   virtual int getPoolUseCount(
       c10::DeviceIndex /*device*/,
       MempoolId_t /*mempool_id*/) {
