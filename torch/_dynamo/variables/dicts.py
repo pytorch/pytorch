@@ -576,9 +576,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 context=f"dict.{name}",
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
                 hints=["Use OrderedDict methods to preserve its linked storage."],
-                skip_frame=True,
-                preserve_skip_frame_after_inline=True,
-                apply_to_code=False,
+                cache_eager=True,
             )
 
     def install_dict_contains_guard(

@@ -1143,11 +1143,6 @@ class _SlottedMappingHolder:
     __slots__ = ("cfg", "loss")
 
 
-class _SetStateModule(torch.nn.Module):
-    def __setstate__(self, state):
-        super().__setstate__(state)
-
-
 class _ReducedModule(torch.nn.Module, _MappingCallable):
     def __init__(self, cfg):
         super().__init__()
@@ -3790,7 +3785,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
             loss = _MappingCallable(cfg)
             obj.loss = {"bound": loss.__call__, "builtin": [loss].pop}.get(kind, loss)
             if kind == "child":
-                holder = _SetStateModule()
+                holder = torch.nn.AvgPool3d(1)  # overrides __setstate__
                 holder.child = obj
             elif kind in ("tensor", "parameter"):
                 if kind == "parameter":
@@ -5372,16 +5367,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
     @parametrize(
         "mapping_type",
-        [
-            ReduceDictionary,
-            InstanceReducedDict,
-            MetaclassReducedDict,
-            _PropertyReducedDict,
-            DescriptorReducedDict,
-            _NamespaceMetaDict,
-            NamespaceReducedDict,
-            InheritedNamespaceReducedDict,
-        ],
+        [ReduceDictionary, InstanceReducedDict, DescriptorReducedDict]
+        + [MetaclassReducedDict, _PropertyReducedDict, _NamespaceMetaDict]
+        + [NamespaceReducedDict, InheritedNamespaceReducedDict],
     )
     def test_dictionary_reducer_keeps_constructor_values(self, mapping_type):
         def fn(x, cfg):
