@@ -3511,7 +3511,7 @@ class CudaMemoryLeakCheck:
         self.testcase.before_cuda_memory_leak_check()
         gc.collect()
         self._clear_cublas_workspaces()
-        self.device_module.empty_cache()
+        torch.accelerator.empty_cache()
 
         # Compares caching allocator before/after statistics
         # An increase in allocated memory is a discrepancy indicating a possible
