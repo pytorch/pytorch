@@ -48,12 +48,20 @@ def _streams(device, count=2):
 
 
 @contextlib.contextmanager
-def _capture(stream=None, enabled=True):
+def _capture(stream=None, enabled=True, device=None):
     if not enabled:
         yield None
         return
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
+    dev = stream.device if stream is not None else (device or "cuda")
+    dev_type = torch.device(dev).type
+    mod = torch.get_device_module(dev_type)
+    if dev_type == "xpu":
+        graph = mod.XPUGraph()
+    elif dev_type == "cuda":
+        graph = mod.CUDAGraph()
+    else:
+        raise NotImplementedError(f"Capture not supported for device type: {dev_type}")
+    with mod.graph(graph, stream=stream):
         yield graph
 
 
