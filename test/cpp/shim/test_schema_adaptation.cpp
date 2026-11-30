@@ -32,8 +32,8 @@ struct HasNewMode<
 static_assert(!HasNewMode<Example<kPocV14, kPocV14>>::value);
 static_assert(!HasNewMode<Example<kPocV16, kPocV14>>::value);
 static_assert(!HasNewMode<Example<kPocV16, kPocV16>>::value);
-static_assert(!HasNewMode<Example<kPocV17, kPocV14>>::value);
-static_assert(!HasNewMode<Example<kPocV17, kPocV16>>::value);
+static_assert(HasNewMode<Example<kPocV17, kPocV14>>::value);
+static_assert(HasNewMode<Example<kPocV17, kPocV16>>::value);
 static_assert(HasNewMode<Example<kPocV17, kPocV17>>::value);
 
 const at::Tensor& native(const Tensor& tensor) {
@@ -60,17 +60,32 @@ void check_row(uint64_t runtime, const Tensor& x) {
     auto output = wrapper.example(x, n);
     EXPECT_TRUE(native(output).equal(native(x).reshape({n, -1})));
     EXPECT_EQ(native(output).size(0), n);
-    constexpr bool new_slots = Target >= kPocV17;
-    const bool v2 = Build >= kPocV16 && runtime >= kPocV16;
+    const bool new_slots = Build >= kPocV17 && runtime >= kPocV17;
+    constexpr bool v2 = Target >= kPocV16;
     EXPECT_EQ(trace.slots, new_slots ? 3 : 2);
-    EXPECT_EQ(trace.route, v2 ? ApiRoute::DynamicV2 : ApiRoute::Legacy);
+    EXPECT_EQ(trace.route, v2 ? ApiRoute::DirectV2 : ApiRoute::Legacy);
     EXPECT_EQ(trace.build, Build);
     EXPECT_EQ(trace.target, v2 ? Target : 0);
-    if constexpr (new_slots) {
-      auto transposed = wrapper.example(x, n, true);
-      EXPECT_TRUE(
-          native(transposed).equal(native(x).reshape({n, -1}).transpose(0, 1)));
-      EXPECT_EQ(native(transposed).size(0), 6 / n);
+    if constexpr (Build >= kPocV17) {
+      auto explicit_false = wrapper.example(x, n, false);
+      EXPECT_TRUE(native(explicit_false).equal(native(x).reshape({n, -1})));
+      if (runtime >= kPocV17) {
+        auto transposed = wrapper.example(x, n, true);
+        EXPECT_TRUE(native(transposed)
+                        .equal(native(x).reshape({n, -1}).transpose(0, 1)));
+        EXPECT_EQ(native(transposed).size(0), 6 / n);
+        EXPECT_EQ(trace.slots, 3);
+        EXPECT_EQ(trace.route, v2 ? ApiRoute::DirectV2 : ApiRoute::Legacy);
+      } else {
+        const auto references = native(x).use_count();
+        const auto before = trace;
+        EXPECT_THROW(wrapper.example(x, n, true), std::runtime_error);
+        EXPECT_EQ(trace.route, before.route);
+        EXPECT_EQ(trace.slots, before.slots);
+        EXPECT_EQ(trace.build, before.build);
+        EXPECT_EQ(trace.target, before.target);
+        EXPECT_EQ(native(x).use_count(), references);
+      }
     }
   }
 }
@@ -107,12 +122,13 @@ TEST(SchemaAdaptationPoc, SimulatedCallMatrix) {
   EXPECT_EQ(rejected.route, ApiRoute::None);
   EXPECT_EQ(rejected.slots, 0);
   EXPECT_EQ(input.use_count(), references);
-  auto missing_v2 = simulated_runtime(kPocV17);
-  missing_v2.has_dispatcher_v2 = false;
-  Example<kPocV17, kPocV14> target14_without_v2(missing_v2, rejected);
-  EXPECT_THROW(target14_without_v2.example(x, 2), std::runtime_error);
+  Example<kPocV17, kPocV16> build17_target16(
+      simulated_runtime(kPocV14), rejected);
+  EXPECT_THROW(build17_target16.example(x, 2), std::runtime_error);
   EXPECT_EQ(rejected.route, ApiRoute::None);
   EXPECT_EQ(rejected.slots, 0);
+  EXPECT_EQ(rejected.build, 0);
+  EXPECT_EQ(rejected.target, 0);
   EXPECT_EQ(input.use_count(), references);
 
   // A direct legacy B17 caller has no known target and supplies THREE slots.
@@ -148,19 +164,15 @@ Tensor bridge_new_schema(Tensor x, int64_t n, bool new_mode) {
 
 ApiRoute register_old_kernel(torch::Library& lib, RuntimeCapabilities runtime) {
   auto handle = reinterpret_cast<TorchLibraryHandle>(&lib); // Borrowed.
+  // Simulated Build 17 / Target 14 uses #205828's v1 registration branch on
+  // either runtime. The registered extension kernel matches the native schema.
   if (runtime.version >= kPocV17) {
-    STD_TORCH_CHECK(
-        runtime.has_dispatcher_v2,
-        "new-schema fixture requires v2 registration");
-    auto impl_v2 = reinterpret_cast<decltype(&torch_library_impl_v2)>(
-        torch::stable::detail::lookup_stable_symbol("torch_library_impl_v2"));
-    STD_TORCH_CHECK(impl_v2 != nullptr, "fixture requires library impl v2");
-    STABLE_TORCH_ERROR_CODE_CHECK(impl_v2(
-        handle, "example", TORCH_BOX(bridge_new_schema), kPocV17, kPocV14));
-    return ApiRoute::DynamicV2;
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_library_impl(
+        handle, "example", TORCH_BOX(bridge_new_schema), kPocV17));
+  } else {
+    STABLE_TORCH_ERROR_CODE_CHECK(torch_library_impl(
+        handle, "example", TORCH_BOX(old_cpp_kernel), kPocV17));
   }
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_library_impl(
-      handle, "example", TORCH_BOX(old_cpp_kernel), kPocV17));
   return ApiRoute::Legacy;
 }
 
@@ -176,7 +188,7 @@ TEST(SchemaAdaptationPoc, ManualRegisteredKernelBridge) {
       ApiRoute::Legacy);
   EXPECT_EQ(
       register_old_kernel(new_impl, simulated_runtime(kPocV17)),
-      ApiRoute::DynamicV2);
+      ApiRoute::Legacy);
   old_kernel_calls = 0;
   auto input = at::arange(6, at::TensorOptions().dtype(at::kLong));
   const auto references = input.use_count();

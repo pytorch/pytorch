@@ -469,13 +469,13 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
 // SchemaAdapterRegistry contains the adapters registered via
 // register_schema_adapter that define how to convert the StableIValue argument
 // stack to an IValue stack when changes are made to the schema of an ATen
-// function. This should only be relevant in the context of calling
-// torch_call_dispatcher.
+// function. Both torch_call_dispatcher and torch_call_dispatcher_v2 use these
+// schema adapters.
 
 // Currently this only adapts the argument stack.
-// Historical wrappers pass complete build-schema argument lists. Future
-// target-gated wrappers can opt in to selecting their adapter by known target.
-// C++ default argument resolution still happens in the wrapper at compile time.
+// Historical wrappers pass complete build-schema argument lists, with C++
+// defaults resolved at compile time. Newer headers handle older runtimes by
+// marshaling a known old schema after checking the runtime ABI version.
 //
 // This is not declared in the stable shim.h,
 // so we **do not make any guarantees that the signature of this will not
@@ -492,12 +492,10 @@ using SchemaAdapterFn = std::function<torch::jit::Stack(
 // Global registry for schema adapters
 class SchemaAdapterRegistry {
  private:
-  struct Adapter {
-    uint64_t applies_to_versions_below;
-    SchemaAdapterFn fn;
-    bool target_gated;
-  };
-  std::unordered_map<std::string, std::vector<Adapter>> adapters_;
+  std::unordered_map<
+      std::string,
+      std::vector<std::pair<uint64_t, SchemaAdapterFn>>>
+      adapters_;
 
  public:
   static SchemaAdapterRegistry& instance() {
@@ -509,38 +507,27 @@ class SchemaAdapterRegistry {
       const std::string& op_name,
       uint64_t
           applies_to_versions_below, // versions below this need the adapter
-      SchemaAdapterFn adapter,
-      bool target_gated = false) {
-    adapters_[op_name].push_back(
-        {applies_to_versions_below, std::move(adapter), target_gated});
+      SchemaAdapterFn adapter) {
+    adapters_[op_name].emplace_back(applies_to_versions_below, adapter);
     // Sort by version ascending - this allows us to find the first (most
     // specific) match
     std::sort(
         adapters_[op_name].begin(),
         adapters_[op_name].end(),
-        [](const auto& a, const auto& b) {
-          return a.applies_to_versions_below < b.applies_to_versions_below;
-        });
+        [](const auto& a, const auto& b) { return a.first < b.first; });
   }
 
   std::optional<SchemaAdapterFn> get_adapter(
       const std::string& op_name,
-      uint64_t extension_build_version,
-      uint64_t extension_target_version) {
+      uint64_t extension_version) {
     auto it = adapters_.find(op_name);
     if (it == adapters_.end())
       return std::nullopt;
 
     // Find the first adapter that applies (most specific due to ascending sort)
-    for (const auto& adapter : it->second) {
-      // Target zero means unknown, not an old target: legacy callers still
-      // supply their complete build-schema stack.
-      const auto schema_version =
-          adapter.target_gated && extension_target_version != 0
-          ? extension_target_version
-          : extension_build_version;
-      if (schema_version < adapter.applies_to_versions_below) {
-        return adapter.fn;
+    for (const auto& [applies_to_versions_below, adapter] : it->second) {
+      if (extension_version < applies_to_versions_below) {
+        return adapter;
       }
     }
     return std::nullopt;
@@ -559,16 +546,6 @@ class SchemaAdapterRegistry {
     auto& registry = SchemaAdapterRegistry::instance();
     registry.register_adapter(
         std::string(op_name), applies_to_versions_below, std::move(adapter_fn));
-  });
-}
-
-AOTITorchError register_targeted_schema_adapter(
-    const char* op_name,
-    uint64_t applies_to_versions_below,
-    SchemaAdapterFn adapter_fn) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    SchemaAdapterRegistry::instance().register_adapter(
-        op_name, applies_to_versions_below, std::move(adapter_fn), true);
   });
 }
 
@@ -610,7 +587,7 @@ torch::jit::Stack adapt_schema_poc_to_v17(
 static AOTITorchError _register_adapters() {
   // ** Schema adapters should be registered here**
   // Refer to https://github.com/pytorch/pytorch/pull/165284/ for an example.
-  if (auto err = register_targeted_schema_adapter(
+  if (auto err = register_schema_adapter(
           "_test_schema_poc_v17::example",
           kSchemaPocV17,
           adapt_schema_poc_to_v17)) {
@@ -646,14 +623,14 @@ static void call_dispatcher(
   // Check if we need an adapter for this operation
   auto adapter = use_schema_adapters
       ? SchemaAdapterRegistry::instance().get_adapter(
-            opName, extension_build_version, extension_target_version)
+            opName, extension_build_version)
       : std::nullopt;
   if (adapter) {
     // Use adapter to create IValue stack
     ivalue_stack = (*adapter)(
         schema, stack, extension_build_version, extension_target_version);
   } else {
-    // No adapter needed - implementation matches aoti_torch_call_dispatcher
+    // No adapter needed - convert directly using the current schema.
     // we will only need max(num_args, num_returns)
     ivalue_stack.reserve(std::max(num_arguments, num_returns));
 

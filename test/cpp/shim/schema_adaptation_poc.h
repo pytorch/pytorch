@@ -11,44 +11,34 @@
 namespace schema_adaptation_poc {
 
 // All versions here are SIMULATED metadata; this fixture uses real 2.16
-// headers.
+// headers and runtime.
 constexpr uint64_t kPocV14 = 0x020e000000000000ULL;
 constexpr uint64_t kPocV16 = 0x0210000000000000ULL;
 constexpr uint64_t kPocV17 = 0x0211000000000000ULL;
 
 struct RuntimeCapabilities {
-  uint64_t version;
-  bool has_dispatcher_v2;
+  uint64_t version; // Test-only proxy for aoti_torch_abi_version().
   const char* op_name;
 };
 
 inline RuntimeCapabilities simulated_runtime(uint64_t version) {
   return {
       version,
-      version >= kPocV16,
       version >= kPocV17 ? "_test_schema_poc_v17::example"
                          : "_test_schema_poc_v14::example"};
 }
 
-enum class ApiRoute { None, Legacy, DynamicV2 };
+enum class ApiRoute { None, Legacy, DirectV2 };
 
 struct CallTrace {
   ApiRoute route = ApiRoute::None;
   size_t slots = 0;
   uint64_t build = 0;
-  uint64_t target =
-      0; // Unknown for the legacy API, not an inferred old target.
+  uint64_t target = 0; // Unknown for the legacy API.
 };
 
-using DispatcherV2 = AOTITorchError (*)(
-    const char*,
-    const char*,
-    StableIValue*,
-    uint64_t,
-    uint64_t);
-
-// Models future TORCH_ABI_VERSION / TORCH_FEATURE_VERSION wrapper generation.
-// It does not change the actual compiler's version macros or public ops.h.
+// Models future build-selected headers, without overriding version macros.
+// Target selects the minimum runtime and C API, not the public argument list.
 template <uint64_t Build, uint64_t Target>
 class Example {
  public:
@@ -58,15 +48,15 @@ class Example {
       : runtime_(runtime), trace_(trace) {}
 
   template <
-      uint64_t T = Target,
-      std::enable_if_t<T == Target && (T < kPocV17), int> = 0>
+      uint64_t B = Build,
+      std::enable_if_t<B == Build && (B < kPocV17), int> = 0>
   torch::stable::Tensor example(const torch::stable::Tensor& x, int64_t n) {
     return invoke(x, n, false);
   }
 
   template <
-      uint64_t T = Target,
-      std::enable_if_t<T == Target && (T >= kPocV17), int> = 0>
+      uint64_t B = Build,
+      std::enable_if_t<B == Build && (B >= kPocV17), int> = 0>
   torch::stable::Tensor example(
       const torch::stable::Tensor& x,
       int64_t n,
@@ -79,37 +69,42 @@ class Example {
       const torch::stable::Tensor& x,
       int64_t n,
       bool new_mode) {
+    // Production future headers would check aoti_torch_abi_version() here.
+    // Injected versions and operator names allow one-process schema fixtures.
     STD_TORCH_CHECK(runtime_.version >= Target, "runtime is older than target");
-    DispatcherV2 v2 = nullptr;
-    if constexpr (Build >= kPocV16) {
-      if (runtime_.version >= kPocV16 && runtime_.has_dispatcher_v2) {
-        v2 = reinterpret_cast<DispatcherV2>(
-            torch::stable::detail::lookup_stable_symbol(
-                "torch_call_dispatcher_v2"));
-        STD_TORCH_CHECK(v2 != nullptr, "fixture requires dispatcher v2 symbol");
+    if constexpr (Build >= kPocV17) {
+      if (runtime_.version >= kPocV17) {
+        return invoke_schema<3>(x, n, new_mode);
       }
+      STD_TORCH_CHECK(!new_mode, "old runtime does not support new_mode=True");
     }
-    STD_TORCH_CHECK(
-        !(Build >= kPocV17 && Target < kPocV17 &&
-          runtime_.version >= kPocV17) ||
-            v2 != nullptr,
-        "target-gated source schema requires dispatcher v2");
-    constexpr size_t slots = Target >= kPocV17 ? 3 : 2;
-    trace_ = {
-        v2 ? ApiRoute::DynamicV2 : ApiRoute::Legacy,
-        slots,
-        Build,
-        v2 ? Target : 0};
-    std::array<StableIValue, slots> stack{};
+    return invoke_schema<2>(x, n, false);
+  }
+
+  template <size_t Slots>
+  torch::stable::Tensor invoke_schema(
+      const torch::stable::Tensor& x,
+      int64_t n,
+      bool new_mode) {
+    std::array<StableIValue, Slots> stack{};
     stack[0] = torch::stable::detail::from(x); // New owning handle.
     stack[1] = torch::stable::detail::from(n);
-    if constexpr (slots == 3) {
+    if constexpr (Slots == 3) {
       stack[2] = torch::stable::detail::from(new_mode);
     }
+    // Mirrors #205828's compile-time C API selection. The actual default
+    // target is 16, so simulated Target 14 must explicitly use its v1 branch.
+    // Pass simulated Build explicitly; real wrappers use TORCH_ABI_VERSION.
+    AOTITorchError err;
+    if constexpr (Target >= kPocV16) {
+      trace_ = {ApiRoute::DirectV2, Slots, Build, Target};
+      err = torch_call_dispatcher_v2(
+          runtime_.op_name, "", stack.data(), Build, Target);
+    } else {
+      trace_ = {ApiRoute::Legacy, Slots, Build, 0};
+      err = torch_call_dispatcher(runtime_.op_name, "", stack.data(), Build);
+    }
     // Both C routes consume the boxed input handle. Only the return is unboxed.
-    const auto err = v2
-        ? v2(runtime_.op_name, "", stack.data(), Build, Target)
-        : torch_call_dispatcher(runtime_.op_name, "", stack.data(), Build);
     STABLE_TORCH_ERROR_CODE_CHECK(err);
     return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   }
