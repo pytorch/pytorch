@@ -1278,15 +1278,31 @@ def unfold_backward(
 
 
 @register_decomposition(aten.logit_backward.default)
-@pw_cast_for_opmath
 def logit_backward(
     grad_output: Tensor, self: Tensor, eps: float | None = None
 ) -> Tensor:
-    if eps is not None:
+    if eps is not None and eps < 0:
+        dtype = torch.result_type(grad_output, self)
+        if self.device.type == "cuda":
+            dtype = utils.get_computation_dtype(dtype)
+        limits = torch.finfo(dtype)
+        if eps >= -(limits.tiny * limits.eps / 2):
+            eps = 0.0
+    return _logit_backward(grad_output, self, eps)
+
+
+@pw_cast_for_opmath
+def _logit_backward(
+    grad_output: Tensor, self: Tensor, eps: float | None = None
+) -> Tensor:
+    if eps is not None and not eps < 0:
         lo = eps
         hi = 1.0 - lo
+        inside = torch.logical_and(self >= lo, self <= hi)
+        if self.device.type == "cuda":
+            inside = ~((self < lo) | (self > hi))
         return torch.where(
-            torch.logical_and(self >= lo, self <= hi),
+            inside,
             grad_output / (self * (1.0 - self)),
             0.0,
         )
@@ -4063,7 +4079,7 @@ def mkldnn_one_layer_lstm(inp, hidden, params, has_biases, reverse=False):
     cx = hidden[1].unsqueeze(0)
 
     batch_sizes: list[int] = []
-    mode = 2  # aten/src/ATen/native/mkldnn/detail/IdeepUtils.h: rnn_kind::LSTM = 2
+    mode = 2  # third_party/ideep/include/ideep/abstract_types.hpp: ideep::rnn_kind::LSTM = 2
     hidden_size = hx.size(2)
     num_layers = 1
 
