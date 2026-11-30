@@ -43,6 +43,7 @@ import functools
 import torch
 
 from ... import flydsl_utils as fu
+from ...utils.installation import deferred_installation
 from ._common import flatten_last_dim, last_dim_row_major_ok, unflatten_last_dim
 
 
@@ -312,6 +313,9 @@ def _out_impl(
 
 
 def register_to_dispatch() -> None:
+    installation = deferred_installation(
+        supports_device=lambda i: fu._is_supported_arch(i, _SUPPORTED_ARCHES)
+    )
     for op_symbol, cond, impl in (
         ("topk", _cond, _impl),
         ("topk.values", _out_cond, _out_impl),
@@ -323,4 +327,5 @@ def register_to_dispatch() -> None:
             cond=cond,
             impl=impl,
             allow_multiple_override=True,
+            installation=installation,
         )
