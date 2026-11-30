@@ -3540,7 +3540,7 @@ class CudaMemoryLeakCheck:
 
         # GCs and clears the cache
         gc.collect()
-        self.device_module.empty_cache()
+        torch.accelerator.empty_cache()
 
         for i in range(num_devices):
 
