@@ -9656,6 +9656,31 @@ def lerp(start, end, weight):
     )
 
 
+@register_meta([aten.div.Tensor_mode, aten.div.out_mode])
+@out_wrapper()
+def meta_div_tensor_mode(a, b, *, rounding_mode=None):
+    torch._check(
+        rounding_mode in (None, "trunc", "floor"),
+        lambda: "div expected rounding_mode to be one of None, 'trunc', or 'floor' "
+        f"but found '{rounding_mode}'",
+    )
+    promotion = (
+        ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        if rounding_mode is None
+        else ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    result = elementwise_meta(a, b, type_promotion=promotion)
+    torch._check(
+        rounding_mode is None or not result.is_complex(),
+        lambda: "div with rounding_mode is not supported for complex tensors",
+    )
+    torch._check(
+        rounding_mode is None or result.dtype != torch.bool,
+        lambda: "div with rounding_mode is not supported for boolean tensors",
+    )
+    return result
+
+
 @register_meta(aten.addcmul)
 @out_wrapper()
 def addcmul(input, tensor1, tensor2, *, value=1):
