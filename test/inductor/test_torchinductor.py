@@ -99,6 +99,7 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
+    dtypesIfMPS,
     e4m3_type,
     expectedFailureXPU,
     instantiate_device_type_tests,
@@ -9301,6 +9302,31 @@ for dtype in (torch.int32, torch.int64):
         x = torch.rand([4, 8], dtype=torch.float32, device=self.device)
         self.common(fn, (x,))
 
+    def test_scatter_empty_index_scalar(self):
+        def fn(x, idx, src, x_int, idx_int, src_int):
+            return (
+                x.scatter(0, idx, src),
+                x.scatter(0, idx, 3.14),
+                x.scatter(0, idx, src, reduce="add"),
+                x.scatter(0, idx, src, reduce="multiply"),
+                x.scatter_add(0, idx, src),
+                x.scatter_reduce(0, idx, src, "sum"),
+                x.scatter_reduce(0, idx, src, "prod"),
+                x.scatter_reduce(0, idx, src, "mean"),
+                x.scatter_reduce(0, idx, src, "amax"),
+                x.scatter_reduce(0, idx, src, "amin"),
+                x.scatter_reduce(0, idx, src, "sum", include_self=False),
+                x_int.scatter(0, idx_int, src_int),
+            )
+
+        x = torch.tensor(1.0, device=self.device)
+        idx = torch.tensor([], dtype=torch.int64, device=self.device)
+        src = torch.tensor([], device=self.device)
+        x_int = torch.tensor(1, dtype=torch.int64, device=self.device)
+        idx_int = torch.tensor([], dtype=torch.int64, device=self.device)
+        src_int = torch.tensor([], dtype=torch.int64, device=self.device)
+        self.common(fn, (x, idx, src, x_int, idx_int, src_int))
+
     def test_fill1(self):
         def fn(x):
             tmp = torch.ones_like(x)
@@ -9527,6 +9553,15 @@ for dtype in (torch.int32, torch.int64):
             fn,
             (torch.randn(4, 1, 8), torch.randn(4, 6, 8), torch.randn(4, 6, 8)),
         )
+
+    @config.patch(force_pointwise_cat=True)
+    def test_cat_clamped_relative_position(self):
+        def fn(emb, x):
+            pos = torch.arange(x.shape[0], device=x.device)
+            bias = emb[(pos[:, None] - pos[None, :]).clamp(-4, 4) + 4]
+            return torch.cat([bias, x.new_zeros(x.shape[0], 1, emb.shape[1])], 1)
+
+        self.common(fn, (torch.randn(9, 8), torch.randn(32, 8)))
 
     def test_cat_uint8(self):
         def fn(x):
@@ -14290,7 +14325,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ],
         )
 
-    @xfail_if_mps  # Small tolerances bug
     @skip_if_gpu_halide  # slow
     def test_max_pool2d_with_indices_backward2(self):
         def fn(a, b, c):
@@ -14409,7 +14443,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn, [torch.randn_like(result), x, indices])
 
     # From https://github.com/pytorch/torchdynamo/issues/1352
-    @xfail_if_mps  # Small tolerances bug
     @skip_if_halide  # hangs forever
     def test_max_pool2d_with_indices_backward4(self):
         def fn(a, b, c):
@@ -17186,6 +17219,57 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ),
             check_lowp=False,
         )
+
+    @skip_if_cpu
+    @skip_if_cpp_wrapper("checks the Python wrapper's buffer strides")
+    def test_effn_attn_bias_padding(self):
+        batch_size, num_heads, seq_len, head_dim = 2, 32, 512, 128
+
+        def fn(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            input_tensor: torch.Tensor,  # This will be our starting point
+        ):
+            # Input tensor should be [2, 1, 8192, 1] with appropriate strides
+            bias = torch.ops.aten.expand(
+                input_tensor, [2, 32, seq_len, seq_len]
+            )  # Expands with stride pattern [65536, 0, 8, 0]
+
+            return torch.ops.aten._scaled_dot_product_efficient_attention(
+                query,
+                key,
+                value,
+                bias,
+                compute_log_sumexp=True,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=None,
+            )
+
+        query = torch.randn(
+            batch_size, num_heads, seq_len, head_dim, device=self.device
+        )
+        key = torch.randn(batch_size, num_heads, seq_len, head_dim, device=self.device)
+        value = torch.randn(
+            batch_size, num_heads, seq_len, head_dim, device=self.device
+        )
+
+        input_tensor = torch.rand([2, 1, seq_len, 1], device=self.device)
+
+        # dynamic=False keeps literal strides in the dynamic-shape suites
+        compiled = torch.compile(fn, dynamic=False)
+        out, code = run_and_get_code(compiled, query, key, value, input_tensor)
+
+        input_tensor2 = torch.rand([2, 32, seq_len, seq_len], device=self.device).copy_(
+            input_tensor
+        )
+        # even though the last dim is broadcasted, needs stride 1 for alignment
+        # but dim 1 stride can be 0
+        FileCheck().check("buf0").check("(262144, 0, 512, 1").run(code[0])
+
+        # dont check rng state
+        self.assertEqual(out[:2], fn(query, key, value, input_tensor2)[:2])
 
     def test_fft_real_input(self):
         def fn(x):
@@ -22163,10 +22247,18 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
             config.patch(implicit_fallbacks=False, force_disable_caches=True)
         )
 
+    def _check_supported_dtype(self, device, dtype):
+        if (
+            torch.device(device).type == "mps"
+            and dtype == torch.bfloat16
+            and not torch.backends.mps.is_macos_or_newer(14, 0)
+        ):
+            self.skipTest("MPS bfloat16 requires macOS 14 or newer")
+
     def _check_precision_configs(self, device, check):
         configs = (
             ((False, True),)
-            if torch.device(device).type == "cpu"
+            if torch.device(device).type in ("cpu", "mps")
             else ((False, False), (False, True), (True, False), (True, True))
         )
         for strict, upcast in configs:
@@ -22184,15 +22276,17 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
                 check()
 
 
-if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
+if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
     class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
 
         @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64)
+        @dtypesIfMPS(torch.bfloat16, torch.float16, torch.float32)
         @parametrize("emulate,strict", [(False, False), (True, False), (True, True)])
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_literal(self, device, dtype, emulate, strict, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.tensor(
                 [-2048, -256, -0.01, -0.009, 0, 0.009, 0.01, 0.1, 256, 2048],
                 device=device,
@@ -22224,6 +22318,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_rounding_and_tensor_constants(self, device, dtype, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)
             divisor = torch.full_like(x, 6.324555320336759)
 
@@ -22261,6 +22356,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_gradients(self, device, dtype, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)
 
             def fn(x):
@@ -22283,11 +22379,16 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
 
             self._check_precision_configs(device, check)
 
-    _scalar_add_sub_devices = (("cpu",) if RUN_CPU else ()) + (
-        ("cuda",) if RUN_GPU and GPU_TYPE == "cuda" else ()
+    _scalar_add_sub_devices = (
+        (("cpu",) if RUN_CPU else ())
+        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
+        + (("mps",) if HAS_MPS else ())
     )
     instantiate_device_type_tests(
-        ScalarAddSubPrecisionTest, globals(), only_for=_scalar_add_sub_devices
+        ScalarAddSubPrecisionTest,
+        globals(),
+        only_for=_scalar_add_sub_devices,
+        allow_mps=True,
     )
 
 
