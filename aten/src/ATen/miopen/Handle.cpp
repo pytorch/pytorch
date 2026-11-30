@@ -1,5 +1,6 @@
 #include <ATen/hip/detail/DeviceThreadHandles.h>
 #include <ATen/miopen/Handle.h>
+#include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPStream.h>
 
 #include <ATen/hip/Exceptions.h>
@@ -9,6 +10,15 @@ namespace at::native {
 namespace {
 
 void createMIOpenHandle(miopenHandle_t *handle) {
+  if (miopenCreate(handle) == miopenStatusSuccess) {
+    return;
+  }
+  // miopenCreate allocates device memory (rocBLAS/hipBLASLt handles) outside
+  // the caching allocator, so it can fail while the allocator holds free cached
+  // blocks. Clear the error the failed allocation left behind so later launch
+  // checks don't see it.
+  (void)hipGetLastError();
+  c10::cuda::CUDACachingAllocator::emptyCache();
   MIOPEN_CHECK(miopenCreate(handle));
 }
 
