@@ -107,6 +107,7 @@ from .utils import (
     pad_listlike,
     register_op_dtype_propagation_rules,
     register_op_requires_libdevice_fp64,
+    round_scalar_to_dtype,
     sympy_product,
     use_scatter_fallback,
 )
@@ -634,6 +635,7 @@ def promote_constants(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None = None,
     round_scalar_constants: bool = False,
     round_scalars_to_tensor_dtype: bool = False,
+    preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
     """Convert raw Python scalars and sympy expressions in inputs to IR constants.
 
@@ -643,8 +645,10 @@ def promote_constants(
     scalar operands to the common dtype: always for comparison ops
     (override_return_dtype == torch.bool) and for callers passing
     round_scalar_constants (e.g. remainder); on CPU and MPS only for ops
-    passing round_scalars_to_tensor_dtype (e.g. add/sub, whose CUDA eager
-    kernels keep scalars at opmath precision).
+    passing round_scalars_to_tensor_dtype, unless preserve_scalar_precision
+    opts into the backend's OPMATH_SCALAR_CASTING contract.
+    Strict CUDA add/sub/mul use float32 Constants for narrow tensor dtypes
+    so precision barriers retain that scalar opmath precision.
     """
     if not (override_return_dtype is None or type_promotion_kind is None):
         raise AssertionError(
@@ -674,9 +678,16 @@ def promote_constants(
         return [const_func(x) for x in inputs]
     ex = next(x for x in inputs if isinstance(x, (TensorBox, ExpandView, ir.Constant)))
     tensor_dtype = ex.get_dtype()
+    scalar_dtype = tensor_dtype
+    if (
+        round_scalars_to_tensor_dtype
+        and tensor_dtype in (torch.float16, torch.bfloat16)
+        and is_strict_cuda_triton(ex.get_device())
+    ):
+        scalar_dtype = torch.float32
 
     # Round scalars to the tensor's dtype where eager does; see docstring.
-    if tensor_dtype in (
+    should_round_scalar = tensor_dtype in (
         torch.bfloat16,
         torch.float16,
     ) and (
@@ -685,11 +696,12 @@ def promote_constants(
         or (
             round_scalars_to_tensor_dtype
             and ex.get_device_or_error().type in ("cpu", "mps")
+            and not (
+                preserve_scalar_precision
+                and V.graph.has_feature(ex, BackendFeature.OPMATH_SCALAR_CASTING)
+            )
         )
-    ):
-        _round_scalar = lambda v: torch.tensor(v, dtype=tensor_dtype).item()  # noqa: E731
-    else:
-        _round_scalar = lambda v: v  # noqa: E731
+    )
 
     out = []
     for x in inputs:
@@ -697,8 +709,10 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     ir.Constant(
-                        value=_round_scalar(x),
-                        dtype=tensor_dtype,
+                        value=round_scalar_to_dtype(x, tensor_dtype)
+                        if should_round_scalar
+                        else x,
+                        dtype=scalar_dtype,
                         device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
@@ -708,7 +722,7 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
+                        index=x, dtype=scalar_dtype, device=ex.get_device_or_error()
                     ),
                     list(ex.get_size()),
                 )
@@ -825,7 +839,7 @@ def make_pointwise(
     triton_fallback: Callable[..., _T] | None = None,
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
-    preserve_cuda_scalar_precision: bool = False,
+    preserve_scalar_precision: bool = False,
 ) -> Callable[..., TensorBox | _T]:
     """Wraps a pointwise fn and returns a function representing the pointwise in
     the define-by-run IR.
@@ -834,10 +848,11 @@ def make_pointwise(
     emulating the rounding eager applies at the op's output; see
     emulate_lowp_output_cast.
 
-    preserve_cuda_scalar_precision keeps original CUDA bf16/fp16 arithmetic
-    scalars in FP32 at emulation boundaries. Enable it only for operations whose
-    eager CUDA kernels use opmath scalars; tensor constants retain input casts.
-    Generic alpha scaling retains its existing input casts.
+    preserve_scalar_precision avoids rounding original bf16/fp16 arithmetic
+    scalars before computation on backends declaring OPMATH_SCALAR_CASTING.
+    Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
+    Tensor constants retain input casts. Generic alpha scaling is not routed
+    through the FP32 scalar bypass.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -856,24 +871,43 @@ def make_pointwise(
                 for index, inp in enumerate(inputs)
                 if isinstance(inp, (int, float, sympy.Basic))
             }
-            if preserve_cuda_scalar_precision
+            if preserve_scalar_precision
             else {}
         )
         current_node = (
             getattr(V.graph, "current_node", None) if V.graph is not None else None
+        )
+        input_dtype = next(
+            (x.get_dtype() for x in inputs if isinstance(x, IRNode)), None
         )
         # pyrefly: ignore [bad-assignment]
         inputs = promote_constants(
             inputs,
             override_return_dtype,
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
+            preserve_scalar_precision=preserve_scalar_precision,
         )
+        dtype = override_return_dtype or input_dtype or inputs[0].get_dtype()
+        if (
+            round_scalars_to_tensor_dtype
+            and dtype in (torch.float16, torch.bfloat16)
+            and any(inp.get_dtype() == torch.float32 for inp in inputs)
+            and any(is_strict_cuda_triton(inp.get_device()) for inp in inputs)
+        ):
+            # CUDA scalar arithmetic computes in opmath before the narrow cast.
+            result = make_pointwise(
+                fn,
+                override_device=override_device,
+                allow_alpha=allow_alpha,
+                use_fma_for_alpha=use_fma_for_alpha,
+                strict_sub_alpha=strict_sub_alpha,
+            )(*(to_dtype(inp, torch.float32) for inp in inputs), alpha=alpha)
+            return to_dtype(result, dtype)
         if allow_alpha:
             if alpha is not None and alpha != 1:
                 if strict_sub_alpha and any(
                     is_strict_cuda_triton(inp.get_device()) for inp in inputs
                 ):
-                    dtype = inputs[0].get_dtype()
                     if dtype.is_floating_point:
                         compute_dtype = (
                             torch.float32
@@ -893,7 +927,7 @@ def make_pointwise(
                                 ops.to_dtype(a, compute_dtype),
                             )
 
-                        return make_pointwise(sub_fma)(*inputs)
+                        return to_dtype(make_pointwise(sub_fma)(*inputs), dtype)
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -910,9 +944,11 @@ def make_pointwise(
                         ):
                             return make_pointwise(
                                 lambda a, b, scale: ops.fma(b, scale, a),
-                                preserve_cuda_scalar_precision=True,
+                                preserve_scalar_precision=True,
                             )(*original_inputs, alpha)
-                        return _add_with_alpha_fma(inputs[0], inputs[1], alpha)
+                        return to_dtype(
+                            _add_with_alpha_fma(inputs[0], inputs[1], alpha), dtype
+                        )
 
                 # pyrefly: ignore [bad-assignment]
                 inputs = list(inputs)
@@ -925,7 +961,6 @@ def make_pointwise(
                 raise AssertionError("expected: alpha is None")
         loaders = [x.make_loader() for x in inputs]
         ranges = inputs[0].get_size()
-        dtype = override_return_dtype or inputs[0].get_dtype()
 
         for other in inputs[1:]:
             if not (
@@ -963,7 +998,9 @@ def make_pointwise(
                         emulate_precision_casts
                         and inp_dtype in low_pr_fp
                         and inp_index in scalar_inputs
-                        and inp.get_device().type == "cuda"
+                        and V.graph.has_feature(
+                            inp, BackendFeature.OPMATH_SCALAR_CASTING
+                        )
                     ):
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
@@ -1314,7 +1351,7 @@ def register_pointwise(
     strict_sub_alpha=False,
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
-    preserve_cuda_scalar_precision=False,
+    preserve_scalar_precision=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1337,7 +1374,7 @@ def register_pointwise(
         strict_sub_alpha=strict_sub_alpha,
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
-        preserve_cuda_scalar_precision=preserve_cuda_scalar_precision,
+        preserve_scalar_precision=preserve_scalar_precision,
     )
     fn = register_lowering(
         aten_fn,
@@ -3942,6 +3979,7 @@ def sdpa_constraint(fx_node, *args, **kwargs):
             fx_node.target
             == aten._scaled_dot_product_efficient_attention_backward.default
             and idx in (0, 5)
+            and (meta_val.is_cuda or meta_val.is_xpu)
         ):
             if len(stride_order) != 4:
                 raise AssertionError("expected: len(stride_order) == 4")
@@ -3976,7 +4014,7 @@ def sdpa_constraint(fx_node, *args, **kwargs):
         return result
 
     def _apply_constraint_inner(idx, arg, meta_val, meta_stride_expr, stride_order):
-        if not (meta_val.is_cuda or meta_val.is_xpu):
+        if not (meta_val.is_cuda or meta_val.is_xpu or meta_val.is_mps):
             return ir.ExternKernel.require_stride_order(arg, stride_order)
 
         # This is the minimum alignment required by SDPA kernels for attention_bias.
@@ -4138,6 +4176,7 @@ make_fallback(aten.histc)
 make_fallback(aten.histogram.bin_ct)
 make_fallback(aten._histogramdd_bin_edges.default)
 make_fallback(aten._histogramdd_from_bin_cts.default)
+make_fallback(aten._histogramdd_from_bin_tensors.default)
 
 # Need templated kernel
 make_fallback(aten.addbmm)
@@ -4693,7 +4732,7 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
 
     elif isinstance(data, (float, int)):
         if _truncate_fp and isinstance(data, float):
-            data = torch.tensor(data, dtype=dtype).item()
+            data = cast(float, round_scalar_to_dtype(data, dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)
@@ -5596,6 +5635,9 @@ def scatter_fallback(
 def scatter_(self, dim: int, index, src, *, reduce: str | None = None):
     if reduce not in (None, "add", "multiply"):
         raise AssertionError('expected: reduce in (None, "add", "multiply")')
+    # Early return when index is empty to avoid generating a no-op fallback kernel
+    if index.get_numel() == 0:
+        return self
     if reduce is None:
         op_overload = getattr(aten.scatter_, V.graph.current_node.target._overloadname)  # type: ignore[union-attr]
         fallback_result = scatter_fallback(
@@ -5659,6 +5701,9 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
     if not (isinstance(self, TensorBox)):
         raise AssertionError("expected: isinstance(self, TensorBox)")
 
+    if index.get_numel() == 0:
+        return self
+
     ndim = len(self.get_size())
     if ndim == 0:
         self = view(self, [1])
@@ -5668,9 +5713,6 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
 
     if isinstance(index, TensorBox) and len(index.get_size()) == 0:
         index = view(index, [1])
-
-    if index.get_numel() == 0:
-        return self
 
     if "int" not in str(index.get_dtype()):
         raise AssertionError('expected: "int" in str(index.get_dtype())')
@@ -8391,18 +8433,13 @@ def mul(a, b):
     for tensor, scalar in ((a, b), (b, a)):
         if (
             isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float))
+            and isinstance(scalar, (int, float, sympy.Basic))
             and is_strict_cuda_triton(tensor.get_device())
             and tensor.get_dtype() in (torch.float16, torch.bfloat16)
         ):
-            # CUDA keeps CPU scalars at opmath precision, unlike tensor inputs.
-            def scalar_mul(x):
-                return ops.mul(
-                    ops.to_dtype(x, torch.float32),
-                    ops.constant(scalar, torch.float32),
-                )
-
-            return make_pointwise(scalar_mul)(tensor)
+            return make_pointwise(ops.mul, round_scalars_to_tensor_dtype=True)(
+                tensor, scalar
+            )
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
         return logical_and(a, b)
@@ -8809,7 +8846,7 @@ add = register_pointwise(
     use_fma_for_alpha=True,
     override_fn_when_input_bool="logical_or",
     round_scalars_to_tensor_dtype=True,
-    preserve_cuda_scalar_precision=True,
+    preserve_scalar_precision=True,
 )
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
@@ -9092,7 +9129,7 @@ sub = register_pointwise(
     aten.sub,
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
-    preserve_cuda_scalar_precision=True,
+    preserve_scalar_precision=True,
     strict_sub_alpha=True,
 )
 
@@ -9308,20 +9345,6 @@ logical_xor = register_pointwise(
 )
 
 
-def _strict_minmax(a, b, fn, dtype):
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
-
-    def inner(x, y):
-        # Keep NaN selection in the logical dtype across shared opmath casts.
-        xb = ops.to_dtype_bitcast(x, int_dtype, src_dtype=dtype)
-        yb = ops.to_dtype_bitcast(y, int_dtype, src_dtype=dtype)
-        finite = ops.to_dtype_bitcast(fn(x, y), int_dtype, src_dtype=dtype)
-        bits = ops.where(ops.isnan(x), xb, ops.where(ops.isnan(y), yb, finite))
-        return ops.to_dtype_bitcast(bits, dtype, src_dtype=int_dtype)
-
-    return make_pointwise(inner)(a, b)
-
-
 def _register_minmax(aten_fn):
     pointwise = register_pointwise(aten_fn)
     prim = getattr(prims, aten_fn.__name__)
@@ -9355,36 +9378,13 @@ def _register_minmax(aten_fn):
                 and not scalar.get_size()
             ):
                 continue
-            scalar_dtype = scalar.get_dtype()
             scalar = to_dtype(scalar, dtype)
-            if not selects_nan:
-                scalar.realize()
-                a, b = scalar, tensor
-                break
-            int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
-            # Extract integer bits so the wrapper's .item() preserves scalar NaNs.
-            raw = clone(to_dtype_bitcast(scalar, int_dtype))
-            raw.realize()
-            if (
-                dtype == torch.float16
-                and scalar_dtype.is_floating_point
-                and scalar_dtype != dtype
-            ):
-                # scalar_value<Half> canonicalizes NaNs during the host cast.
-                raw = where(
-                    gt(bitwise_and(raw, 0x7FFF), 0x7C00),
-                    bitwise_or(bitwise_and(raw, -0x8000), 0x7E00),
-                    raw,
-                )
-            scalar = to_dtype_bitcast(raw, dtype)
-            # Eager's symmetric scalar kernel makes the CPU scalar win NaN ties.
+            scalar.realize()
             a, b = scalar, tensor
             break
         args, _ = transform_args(
             [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
         )
-        if selects_nan:
-            return _strict_minmax(args[0], args[1], fn, dtype)
         return make_pointwise(fn)(*args)
 
     # Keep the existing helper semantics for foreach and clamp callers.
@@ -9438,7 +9438,10 @@ def signbit(x):
         torch.float16,
         torch.bfloat16,
     ):
-        x = to_dtype(x, torch.float32)
+        return make_pointwise(
+            lambda bits: ops.lt(bits, ops.constant(0, torch.int16)),
+            override_return_dtype=torch.bool,
+        )(to_dtype_bitcast(x, torch.int16))
     fn = ops_wrapper("signbit")
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
