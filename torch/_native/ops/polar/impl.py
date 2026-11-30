@@ -20,6 +20,7 @@ batched inputs therefore fall through to aten.
 import torch
 
 from ... import nvmath_utils, registry
+from ...utils.installation import deferred_installation
 
 
 # Dtypes for which the cuSOLVER Xpolar (QDWH) fast path is attempted. Xpolar
@@ -142,6 +143,7 @@ def register_to_dispatch() -> None:
     # fork-safe build-time check (NOT is_available(), which would init CUDA).
     if not torch.backends.cuda.is_built():
         return
+    installation = deferred_installation(supports_device=lambda i: _check_nvmath())
     registry.register_op_override(
         "native",
         "aten",
@@ -149,6 +151,7 @@ def register_to_dispatch() -> None:
         "CUDA",
         cond=_polar_cond_cuda,
         impl=_polar_impl_cuda,
+        installation=installation,
     )
     registry.register_op_override(
         "native",
@@ -157,4 +160,5 @@ def register_to_dispatch() -> None:
         "CUDA",
         cond=_polar_cond_cuda,
         impl=_polar_out_impl_cuda,
+        installation=installation,
     )
