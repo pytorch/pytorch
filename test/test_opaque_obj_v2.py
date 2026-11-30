@@ -458,6 +458,11 @@ class TensorWithCounter(torch.Tensor):
         return self._counter
 
 
+class Shift(enum.Enum):
+    UP = 1
+    DOWN = -1
+
+
 class TestOpaqueObject(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -3910,6 +3915,19 @@ class GraphModule(torch.nn.Module):
         return (add_color_default,)
 """,
         )
+
+    def test_enum_subclass_in_library_define(self):
+        # https://github.com/pytorch/pytorch/issues/183957
+        self.lib.define(f"shift(Tensor x, {Shift.__module__}.Shift s) -> Tensor")
+        self.lib.impl("shift", lambda x, s: x + s.value, "CompositeExplicitAutograd")
+        self.lib._register_fake("shift", lambda x, s: torch.empty_like(x))
+
+        def fn(x):
+            return torch.ops._TestOpaqueObject.shift(x, Shift.DOWN)
+
+        x = torch.zeros(3)
+        self.assertEqual(fn(x), x - 1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), x - 1)
 
     def test_subclass_parametrization_with_opaque_attrs(self):
         """unwrap_tensor_subclass_parameters should handle non-tensor attrs."""

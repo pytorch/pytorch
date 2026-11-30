@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import contextlib
+import enum
 import functools
 import inspect
 import re
@@ -20,6 +21,7 @@ from torch._library.custom_ops import (
 )
 from torch._library.effects import EffectType
 from torch._library.infer_schema import infer_schema
+from torch._library.opaque_object import register_custom_class
 from torch._library.triton import triton_op, wrap_triton
 from torch._ops import OpOverload
 from torch.types import _dtype
@@ -209,6 +211,25 @@ def _validate_inplace_schema(schema: "str | torch._C.FunctionSchema") -> None:
         )
 
 
+def _register_enum_types_in_schema(schema: str) -> None:
+    """Register each imported Enum subclass named in the schema (e.g. ``mymod.Mode``)
+    as an opaque constant type, as its ``enum.Enum`` base already is."""
+    args = schema.partition("(")[2]
+    for name in re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", args):
+        if torch._C._is_opaque_type_registered(name):
+            continue
+        parts = name.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            module = sys.modules.get(".".join(parts[:i]))
+            if module is None:
+                continue
+            cls = functools.reduce(lambda o, a: getattr(o, a, None), parts[i:], module)
+            is_enum = isinstance(cls, enum.EnumMeta)
+            if is_enum and f"{cls.__module__}.{cls.__qualname__}" == name:
+                register_custom_class(cls, typ="constant")
+            break
+
+
 class Library:
     """
     A class to create libraries that can be used to register new operators or
@@ -306,6 +327,7 @@ class Library:
             getattr(torch.ops, self.ns), packet_name
         )
 
+        _register_enum_types_in_schema(schema)
         if torch.Tag.out in tags:
             _validate_out_schema(schema)
         if torch.Tag.inplace in tags:
