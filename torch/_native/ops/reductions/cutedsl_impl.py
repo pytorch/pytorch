@@ -22,6 +22,7 @@ from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._tensor_iterator import reduce_op, TensorIterator
 
 from ... import cutedsl_utils as cu
+from ...utils.installation import deferred_installation
 
 
 # TODO: Move this rollout gate to a shared PyTorch config once eager native-op
@@ -250,10 +251,16 @@ def register_to_dispatch() -> None:
     if not _INNER_TREE_ENABLED:
         return
 
+    installation = deferred_installation()
     # Eligibility (_cond/_out_cond) is reduction-agnostic; only the kernel
     # entry differs between sum and prod.
     cu.register_op_override(
-        "aten", "sum.dim_IntList", "CUDA", cond=_cond, impl=_make_impl(_sum_into)
+        "aten",
+        "sum.dim_IntList",
+        "CUDA",
+        cond=_cond,
+        impl=_make_impl(_sum_into),
+        installation=installation,
     )
     cu.register_op_override(
         "aten",
@@ -261,10 +268,21 @@ def register_to_dispatch() -> None:
         "CUDA",
         cond=_out_cond,
         impl=_make_out_impl(_sum_into),
+        installation=installation,
     )
     cu.register_op_override(
-        "aten", "prod.dim_int", "CUDA", cond=_cond, impl=_make_impl(_prod_into)
+        "aten",
+        "prod.dim_int",
+        "CUDA",
+        cond=_cond,
+        impl=_make_impl(_prod_into),
+        installation=installation,
     )
     cu.register_op_override(
-        "aten", "prod.int_out", "CUDA", cond=_out_cond, impl=_make_out_impl(_prod_into)
+        "aten",
+        "prod.int_out",
+        "CUDA",
+        cond=_out_cond,
+        impl=_make_out_impl(_prod_into),
+        installation=installation,
     )

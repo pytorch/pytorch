@@ -14,6 +14,7 @@ import torch
 from ... import cutedsl_utils as cu
 from ...cutedsl.hw_caps import caps
 from ...utils.capability import device_ok, is_traced
+from ...utils.installation import deferred_installation
 from ...utils.tensor import const_data_ptr, row_alignment
 from .rmsnorm_launch import NORMALIZED_SIZES, weight_grad_min_rows
 
@@ -230,6 +231,9 @@ def _fused_rms_norm_backward_impl(
 
 
 def register_rmsnorm_overrides() -> None:
+    installation = deferred_installation(
+        supports_device=lambda i: torch.cuda.get_device_capability(i)[0] in (9, 10, 12)
+    )
     # Don't gate on torch.cuda.is_available() here: it calls cuInit and
     # poisons fork (vLLM EngineCore relies on fork). cu.register_op_override
     # already short-circuits on _cuda.is_built() via _check_runtime_available.
@@ -239,6 +243,7 @@ def register_rmsnorm_overrides() -> None:
         "CUDA",
         cond=_fused_rms_norm_cond,
         impl=_fused_rms_norm_impl,
+        installation=installation,
     )
     cu.register_op_override(
         "aten",
@@ -246,4 +251,5 @@ def register_rmsnorm_overrides() -> None:
         "CUDA",
         cond=_fused_rms_norm_backward_cond,
         impl=_fused_rms_norm_backward_impl,
+        installation=installation,
     )
