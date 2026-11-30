@@ -398,6 +398,20 @@ static int holds_function(PyObject* value, PyObject* func, PyObject* code, int n
   return 0;
 }
 
+// What the exact dict `dict` has under the ASCII name `name[0..n)`
+// (borrowed), or NULL. Read as a C container.
+static PyObject* named(PyObject* dict, const char* name, Py_ssize_t n) {
+  PyObject *k, *v;
+  Py_ssize_t pos = 0;
+  while (PyDict_Next(dict, &pos, &k, &v)) {
+    if (PyUnicode_CheckExact(k) && PyUnicode_IS_ASCII(k) && PyUnicode_GET_LENGTH(k) == n &&
+        memcmp(PyUnicode_DATA(k), name, n) == 0) {
+      return v;
+    }
+  }
+  return NULL;
+}
+
 // Whether `func`, a Python function by exact type, STANDS WHERE THE
 // QUALIFIED NAME OF ITS CODE SAYS IT WAS DEFINED, starting at its globals.
 // The name only guides the walk; what is compared is an object:
@@ -410,11 +424,19 @@ static int holds_function(PyObject* value, PyObject* func, PyObject* code, int n
 //     `A.b` has the globals of `func`, and the code of `func` is among the
 //     constants of its code, eight levels down at most (a function, a
 //     lambda, a comprehension or a method of a class that it defines).
+// A CLASS ON THE WAY must be the class that is defined under that path, not
+// one that the namespace only names (an import): a class written in Python
+// whose own qualified name is the path walked so far; and for the outermost
+// one, the module that its own dict names under `__module__` is loaded and
+// holds the class itself under its name. That module's name is handed out
+// in `home` (borrowed; NULL: no class on the way) for the caller to judge
+// as it judges the module of the function.
 // Every other shape is not placed: a name that is not ASCII, a module's own
 // code, a lambda bound to a name, a function made by exec. 0: not placed;
 // 1: `func` itself stands there; 2: a function stands there that defines
 // it. The dicts are read as C containers: runs no Python code.
-int tr_function_placed(PyObject* func) {
+int tr_function_placed(PyObject* func, PyObject** home) {
+  *home = NULL;
   if (func == NULL || !PyFunction_Check(func)) {
     return 0;
   }
@@ -434,15 +456,7 @@ int tr_function_placed(PyObject* func) {
     while (end < len && text[end] != '.') {
       end++;
     }
-    PyObject *k, *value = NULL;
-    Py_ssize_t pos = 0;
-    while (PyDict_Next(dict, &pos, &k, &value)) {
-      if (PyUnicode_CheckExact(k) && PyUnicode_IS_ASCII(k) && PyUnicode_GET_LENGTH(k) == end - at &&
-          memcmp(PyUnicode_DATA(k), text + at, end - at) == 0) {
-        break;
-      }
-      value = NULL;
-    }
+    PyObject* value = named(dict, text + at, end - at);
     if (value == NULL) {
       break;
     }
@@ -460,7 +474,12 @@ int tr_function_placed(PyObject* func) {
       found = found ? 1 + nested : 0;
       break;
     }
-    if (!PyType_Check(value)) {
+    if (!PyType_Check(value) || !PyType_HasFeature((PyTypeObject*)value, Py_TPFLAGS_HEAPTYPE)) {
+      break;
+    }
+    PyObject* own = ((PyHeapTypeObject*)value)->ht_qualname;
+    if (own == NULL || !PyUnicode_CheckExact(own) || !PyUnicode_IS_ASCII(own) || PyUnicode_GET_LENGTH(own) != end ||
+        memcmp(PyUnicode_DATA(own), text, end) != 0) {
       break;
     }
     dict = PyType_GetDict((PyTypeObject*)value);
@@ -470,9 +489,30 @@ int tr_function_placed(PyObject* func) {
       PyErr_Clear();
       break;
     }
+    if (at == 0) {
+      // Where the outermost class says it was defined.
+      PyObject* module = named(dict, "__module__", 10);
+      PyObject* loaded = NULL;
+      PyObject *k, *m;
+      Py_ssize_t pos = 0;
+      PyObject* modules = PyImport_GetModuleDict();
+      while (module != NULL && PyUnicode_CheckExact(module) && modules != NULL && PyDict_Next(modules, &pos, &k, &m)) {
+        if (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, module) == 0) {
+          loaded = PyModule_CheckExact(m) ? PyModule_GetDict(m) : NULL;
+          break;
+        }
+      }
+      if (loaded == NULL || !PyDict_CheckExact(loaded) || named(loaded, text, end) != value) {
+        break;
+      }
+      *home = module;
+    }
     at = end + 1;
   }
   Py_XDECREF(held);
+  if (!found) {
+    *home = NULL;
+  }
   return found;
 }
 

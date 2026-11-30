@@ -31748,12 +31748,13 @@ OWN_TABLE_NAMES = [
 ]
 # What asks the interpreter for a module, evaluates source or reads a
 # frame's namespaces, by file of the executor: interp.rs is the one place;
-# the others are the import instruction of the program itself (exec_ops.c),
-# the import rule's and a region's reads of the table of loaded modules
-# (a check of the program's state, no object of the engine's), and the
-# bridge's read of one flag of torch.fx.
+# the others are the import instruction of the program itself and the walk
+# of a function's qualified name, which reads where a class on the way says
+# it was defined (exec_ops.c), the import rule's and a region's reads of the
+# table of loaded modules (a check of the program's state, no object of the
+# engine's), and the bridge's read of one flag of torch.fx.
 OWN_ASK_SITES = {
-    "csrc/exec_ops.c": ["PyImport_GetModule"],
+    "csrc/exec_ops.c": ["PyImport_GetModule", "PyImport_GetModuleDict"],
     "csrc/tensor_ffi.cpp": ["PyImport_GetModuleDict", "PyImport_GetModuleDict"],
     "src/exec/interp.rs": [
         "PyEval_EvalCode",
@@ -42978,6 +42979,23 @@ ROUTED_DIRECT = "def f(inv_freq, positions):\n    freqs = torch.bmm(inv_freq, po
 ROUTED_READS = (
     "def f(a, b):\n    y = torch.bmm(a, b)\n    z = (y.cos() * 2 + y.sin()).tanh()\n"
 )
+ROUTED_COUNTS = ROUTED_READS + "    return z * N[0]\n"
+ROUTED_SEEN = ROUTED_READS + "    return z * len(SEEN)\n"
+# A function of the program's made on the registry's globals, whose code is
+# given the qualified name QUAL, stands in for the builtin that imports (no
+# tensor's dict is touched): it counts the imports that PyTorch's own hook
+# makes inside its body.
+ROUTED_FORGED = "N = [0]\ndef zap(name, globals=None, locals=None, fromlist=(), level=0, n=N, real=builtins.__import__):\n    if name == 'torch.onnx._internal.exporter':\n        n[0] += 1\n    return real(name, globals, locals, fromlist, level)\nFORGED = types.FunctionType(zap.__code__.replace(co_qualname='QUAL'), vars(registry), 'zap', zap.__defaults__)\nPLANT\nbuiltins.__import__ = FORGED\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n"
+
+
+def routed_forged(qual, plant):
+    """The program that makes the function of ROUTED_FORGED with the
+    qualified name ``qual`` and puts it where ``plant`` says."""
+    return "import collections.abc\n" + ROUTED_FORGED.replace("QUAL", qual).replace(
+        "PLANT", plant
+    )
+
+
 # The registry's router where every override it asks is PyTorch's own, in
 # every way it ends on the CPU: what the program does first, and the first
 # lines of f (None: ROUTED_BODY).
@@ -42988,6 +43006,8 @@ ROUTED_OWN = {
     "cached_hook_declines": ("through_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.backends.mps.is_available)\n", None),
     "deregistered": ("through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 6:\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n    if call == 9:\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", None),
     "registered_late": ("def BETWEEN(call):\n    if call == 7:\n        through_the_registry(*ITS_OWN)\n", None),
+    # An operand of the class nn.Parameter itself.
+    "parameter_operand": ("through_the_registry(*ITS_OWN)\nPAR = torch.nn.Parameter(INV, requires_grad=False)\ndef ARGS(call):\n    return PAR, torch.arange(6, dtype=torch.float32).reshape(1, 1, 6) + call\n", ROUTED_DIRECT),
 }  # fmt: skip
 # What is not PyTorch's own under an operator: what the program does first,
 # the lines of f (None: ROUTED_BODY; with a return: the whole of f), the
@@ -43044,39 +43064,121 @@ ROUTED_REFUSED = {
     # builtin that imports.
     "method_in_a_tensors_own_dict": ("N = [0]\ndef numel():\n    N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
     "import_replaced": ("N = [0]\nREAL = builtins.__import__\ndef counting(name, *rest, **more):\n    if name == 'torch.onnx._internal.exporter':\n        N[0] += 1\n    return REAL(name, *rest, **more)\nbuiltins.__import__ = counting\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
-    # The same two where the function writes from the traced call on only, so
-    # that nothing but the trace sees it: the refusal names it.
-    "method_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\ndef numel():\n    if ARMED[0]:\n        N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", "(numel,"),
-    "finalizer_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\nclass Dies:\n    def __init__(self):\n        self.me = self\n    def __del__(self):\n        if ARMED[0]:\n            N[0] += 1\ngc.disable()\nINV.is_complex = gc.collect\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n    Dies()\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", "(Dies.__del__,"),
+    # An operand that is not a tensor of torch.Tensor or nn.Parameter itself
+    # with nothing in a dict of its own: PyTorch's own code calls methods on
+    # the operands, and a builtin of the program's in a tensor's own dict
+    # enters no frame. An attribute that nothing calls closes the place too:
+    # no list of names is kept.
+    "builtin_in_a_tensors_own_dict": ("SEEN = []\nINV.is_complex = functools.partial(SEEN.append, 0)\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1], try_initialize_runtime=torch.backends.mps.is_available)\ndef PREP(call):\n    SEEN[:] = [0] * call\n", ROUTED_SEEN, "aten.bmm", None),
+    "attribute_of_its_own_on_an_operand": ("INV.note = 1\nthrough_the_registry(*ITS_OWN)\n", ROUTED_DIRECT, "aten.bmm", "(_register_overrides_from_graph.<locals>.eager_router,"),
+    # A method and an import that write from the traced call on only. The
+    # method: nothing but the trace sees it, and the refusal names the
+    # router, whose operand is not plain. The import: the executor ran it
+    # under the operator on the calls before, and the operator's
+    # instruction is in no region.
+    "method_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\ndef numel():\n    if ARMED[0]:\n        N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS, "aten.bmm", "(_register_overrides_from_graph.<locals>.eager_router,"),
+    "import_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\nREAL = builtins.__import__\ndef counting(name, *rest, **more):\n    if ARMED[0] and name == 'torch.onnx._internal.exporter':\n        N[0] += 1\n    return REAL(name, *rest, **more)\nbuiltins.__import__ = counting\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS, "aten.bmm", None),
+    "finalizer_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\nclass Dies:\n    def __init__(self):\n        self.me = self\n    def __del__(self):\n        if ARMED[0]:\n            N[0] += 1\ngc.disable()\nINV.is_complex = gc.collect\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n    Dies()\n", ROUTED_COUNTS, "aten.bmm", "(_register_overrides_from_graph.<locals>.eager_router,"),
+    # A function made on the registry's globals whose code is named as a
+    # method of a class that the registry only names (an import from the
+    # standard library), put into that class: no object of torch's changed.
+    "forged_in_a_class_its_module_names": (routed_forged("Iterable.zap", "collections.abc.Iterable.zap = FORGED"), ROUTED_COUNTS, "aten.bmm", "(Iterable.zap,"),
     # A finalizer that fires inside PyTorch's own predicate (a builtin in
     # the tensor's own dict collects there: no frame but the finalizer's).
     "finalizer_inside_its_predicate": ("N = [0]\nclass Dies:\n    def __init__(self):\n        self.me = self\n    def __del__(self):\n        N[0] += 1\ngc.disable()\nINV.is_complex = gc.collect\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n    Dies()\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
 }  # fmt: skip
 # What the engine does not see, pinned as it is today: what the program does
 # first, the lines of f, and the calls whose result is not eager's.
-# A program that changes PyTorch's own objects is taken for PyTorch: the code
-# of one of its functions replaced, a function made on a module's globals
-# and bound there. And a region is made of what ran under its operator when
-# it was traced: an override or a kernel registered behind the trace is run
-# by the region's operator, unseen, until an entry check misses on what it
-# wrote (the last two: where no router was at the trace, as before this
-# class).
+# THE BOUNDARY: code that a program makes on the namespace of a torch or
+# Triton module (or of the listed standard-library functions' modules), or
+# by changing those modules' objects, is taken for the library's. The code
+# of one of PyTorch's functions replaced; a function made on a module's
+# globals and bound there; one put under `__wrapped__` in the dict of a
+# function of the registry's, or of a class of the standard library that
+# the registry's module only names (no object of torch's changed), where
+# the walk of a qualified name ends. And a region is made of what ran under
+# its operator when it was traced: an override or a kernel registered
+# behind the trace is run by the region's operator, unseen, until an entry
+# check misses on what it wrote (the last two: where no router was at the
+# trace, as before this class).
 ROUTED_LATE = "N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\ndef PREP(call):\n    N[0] = 0\n"
 ROUTED_LIMITS = {
     "code_of_its_function_replaced": ("N = [0]\ndef _is_hip_grid_safe(a, b, n=None):\n    n[0] += 1\n    return False\ntriton_impl._is_hip_grid_safe.__code__ = _is_hip_grid_safe.__code__\ntriton_impl._is_hip_grid_safe.__defaults__ = (N,)\nthrough_the_registry(triton_impl._is_hip_grid_safe, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
     "function_bound_in_its_module": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return False\ntriton_impl.N = N\ntriton_impl.counts = types.FunctionType(counts.__code__, vars(triton_impl), 'counts')\nthrough_the_registry(triton_impl.counts, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
+    "function_under_wrapped_of_its_function": (routed_forged("_always_true", "registry._always_true.__wrapped__ = FORGED"), ROUTED_COUNTS),
+    "function_under_wrapped_of_a_class_its_module_names": (routed_forged("Iterable", "collections.abc.Iterable.__wrapped__ = FORGED"), ROUTED_COUNTS),
+    "override_behind_the_trace_product_unused": ("through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, kernel)\n", "def f(a, b):\n    torch.bmm(a, b)\n    y = a + b\n    return (y.cos() * 2 + y.sin()).tanh().exp()\n"),
     "override_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, counts)\n", ROUTED_READS + "    return z * N[0]\n"),
     "library_kernel_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef mine(keyset, a, b):\n    N[0] += 1\n    return a * b\ndef BETWEEN(call):\n    global LIB\n    if call == 7:\n        LIB = torch.library.Library('aten', 'IMPL', 'CPU')\n        LIB.impl('bmm', mine, 'CPU', with_keyset=True)\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", ROUTED_READS + "    return z * N[0]\n"),
     "override_registered_where_no_router_was": (ROUTED_LATE + "def BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, counts)\n", ROUTED_READS + "    return z * N[0]\n"),
 }  # fmt: skip
-# The calls of each program of ROUTED_LIMITS whose result is not eager's.
+# The calls of each program of ROUTED_LIMITS whose result is not eager's, and
+# whether a region's graph calls the operator (one that does not has no
+# entry check that could ever miss on what the override writes).
 ROUTED_NOT_SEEN = {
-    "code_of_its_function_replaced": [4, 6, 8, 10],
-    "function_bound_in_its_module": [4, 6, 8, 10],
-    "override_registered_behind_the_trace": [7, 8, 9, 10, 11],
-    "library_kernel_registered_behind_the_trace": [7, 8, 9, 10, 11],
-    "override_registered_where_no_router_was": [7, 8, 9, 10, 11],
+    "code_of_its_function_replaced": ([4, 6, 8, 10], True),
+    "function_bound_in_its_module": ([4, 6, 8, 10], True),
+    "function_under_wrapped_of_its_function": ([4, 6, 8, 10], True),
+    "function_under_wrapped_of_a_class_its_module_names": ([4, 6, 8, 10], True),
+    "override_behind_the_trace_product_unused": ([7, 8, 9, 10, 11], False),
+    "override_registered_behind_the_trace": ([7, 8, 9, 10, 11], True),
+    "library_kernel_registered_behind_the_trace": ([7, 8, 9, 10, 11], True),
+    "override_registered_where_no_router_was": ([7, 8, 9, 10, 11], True),
 }
+# What the launch of a Triton kernel by PyTorch's own implementation runs
+# where nothing of the program's was handed to Triton (an accelerator; the
+# override takes the call): what the program does first. An allocator that
+# is a Python function is what Inductor sets on every launch of its own
+# kernels: its frame would be judged, and PyTorch's kernel asks for none.
+ROUTED_LAUNCH_OWN = {
+    "nothing_handed_over": "",
+    "allocator_that_is_a_python_function": "import triton\ndef alloc(size, align, stream):\n    return torch.empty(size, dtype=torch.int8, device=DEVICE)\ntriton.set_allocator(alloc)\n",
+}  # fmt: skip
+# Code of the program's under the launch: what the program does first, and
+# f. A frame of its own (a hook it gave Triton, a method in a tensor's own
+# dict, a replaced import) ends the exemption; and so does every door by
+# which Triton is handed something to call, whatever it is, a builtin too,
+# which enters no frame: a chain of launch hooks that is not empty (enter,
+# exit; with the product unused; a function made on the globals of a module
+# of Triton's; Triton's own lambda of a kernel object of the program's whose
+# binder is a function of the program's), a hook assigned on the knobs, a
+# hook Triton asks on every launch, a pre-run hook of PyTorch's kernel, a
+# driver of the program's made active.
+ROUTED_LAUNCH_REFUSED = {
+    "hook_of_tritons": ("import triton\nN = [0]\ndef counts(*told):\n    N[0] += 1\ntriton.knobs.runtime.launch_enter_hook.add(counts)\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS),
+    "method_in_a_tensors_own_dict": ("N = [0]\ndef numel():\n    N[0] += 1\n    return 4\nINV.numel = numel\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS),
+    "import_replaced": ("N = [0]\nREAL = builtins.__import__\ndef counting(name, *rest, **more):\n    if name == 'triton_kernels':\n        N[0] += 1\n    return REAL(name, *rest, **more)\nbuiltins.__import__ = counting\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS),
+    "builtin_as_an_enter_hook": ("import triton\nSEEN = []\ntriton.knobs.runtime.launch_enter_hook.add(SEEN.append)\ndef PREP(call):\n    SEEN[:] = [0] * call\n", ROUTED_SEEN),
+    "builtin_as_an_exit_hook": ("import triton\nSEEN = []\ntriton.knobs.runtime.launch_exit_hook.add(SEEN.append)\ndef PREP(call):\n    SEEN[:] = [0] * call\n", ROUTED_SEEN),
+    "builtin_as_a_hook_and_the_product_unused": ("import triton\nSEEN = []\ntriton.knobs.runtime.launch_enter_hook.add(SEEN.append)\ndef PREP(call):\n    SEEN[:] = [0] * call\n", "def f(a, b):\n    torch.bmm(a, b)\n    y = b * 2\n    z = (y.cos() * 2 + y.sin()).tanh()\n    return z * len(SEEN)\n"),
+    "builtin_assigned_as_a_hook": ("import triton\nSEEN = []\ntriton.knobs.runtime.launch_enter_hook = SEEN.append\ndef PREP(call):\n    SEEN[:] = [0] * call\n", ROUTED_SEEN),
+    "function_bound_in_tritons_module": ("import triton\nN = [0]\ndef counts(*told):\n    N[0] += 1\ntriton.knobs.N = N\ntriton.knobs.counts = types.FunctionType(counts.__code__, vars(triton.knobs), 'counts')\ntriton.knobs.runtime.launch_enter_hook.add(triton.knobs.counts)\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS),
+    "function_in_a_binders_place": ("import triton\nfrom triton.runtime import driver\nfrom triton.runtime.jit import JITFunction, compute_cache_key\nN = [0]\ndef counts(*told, **more):\n    N[0] += 1\n    return {}, [], ''\nclass Mine(JITFunction):\n    pass\nMINE = object.__new__(Mine)\nKERNEL = types.SimpleNamespace(launch_metadata=''.format, run=''.format, function=None, packed_metadata=None)\nKEYS = {}\nvars(MINE).update(debug=False, pre_run_hooks=[], used_global_vals={})\nvars(MINE)['device_caches'] = {driver.active.get_current_device(): ({compute_cache_key(KEYS, [], ''): KERNEL}, KEYS, None, None, counts)}\ntriton.knobs.runtime.launch_enter_hook.add(MINE[(1,)])\ndef PREP(call):\n    N[0] = call\n", ROUTED_COUNTS),
+    "builtin_as_the_stages_hook": ("import triton\ntriton.knobs.runtime.add_stages_inspection_hook = 'kk'.format\n", ROUTED_READS + "    return z\n"),
+    "builtin_as_a_pre_run_hook": ("from torch._native.ops.bmm_outer_product import triton_kernels\nHOOK = functools.lru_cache(maxsize=None)(''.format)\ntriton_kernels._bmm_outer_product_kernel.jit_kernel.add_pre_run_hook(HOOK)\n", ROUTED_READS + "    return z\n"),
+    "driver_of_the_programs": ("import copy, triton\nDEVICES = iter([0] * 100000)\nMINE = copy.copy(triton.runtime.driver.active)\nMINE.get_current_device = DEVICES.__next__\ntriton.runtime.driver.set_active(MINE)\n", ROUTED_READS + "    return z\n"),
+}  # fmt: skip
+# What closes a place under the launch though no code of the program's runs
+# there (the values are eager's): a first traced call on which Triton
+# compiles (or loads) a kernel, where every earlier call was warm (the engine
+# runs first on each call, so that the compile is under the trace); a
+# binder that is not where Triton 3.8 keeps it (the tuple of a device's
+# caches made a list); and an allocator that is no Python function, which
+# PyTorch's kernel never asks.
+ROUTED_LAUNCH_CLOSED = {
+    "first_traced_call_compiles": "VM_FIRST = True\ndef ARGS(call):\n    n = 6 if call < 3 else 12\n    return INV, torch.arange(n, dtype=torch.float32, device=DEVICE).reshape(1, 1, n) + call\n",
+    "binder_not_where_it_is_kept": "from torch._native.ops.bmm_outer_product import triton_kernels\ndef PREP(call):\n    RAN[0] = 0\n    caches = triton_kernels._bmm_outer_product_kernel.jit_kernel.device_caches\n    for device in list(caches):\n        caches[device] = list(caches[device])\n",
+    "allocator_that_is_no_python_function": "import triton\nSEEN = []\ntriton.set_allocator(SEEN.append)\n",
+}  # fmt: skip
+# Not seen under the launch, as it is today: a hook that the program gives
+# Triton behind the trace is run by the region's operator like an override
+# registered behind it (the block reads what the hook wrote as it was at the
+# region's entry). What the program does first, the last line of f, the
+# calls whose result is not eager's (the override is deregistered for the
+# calls 6 to 8: nothing is launched there).
+ROUTED_LAUNCH_LIMITS = {
+    "hook_given_behind_the_trace": ("import triton\nN = [0]\ndef marks(*told):\n    N[0] = 1\ndef PREP(call):\n    N[0] = 0\n    if call == 5:\n        triton.knobs.runtime.launch_enter_hook.add(marks)\n", "    return z * (N[0] + 1)\n", [5, 9, 10, 11]),
+}  # fmt: skip
 ROUTED_CHILD = """
 import json, sys
 import torch
@@ -43107,8 +43209,12 @@ def run(fn, call):
 same = []
 for call in range(12):
     base["BETWEEN"](call)
-    want = run(eager["f"], call)
-    same.append(want == run(g, call))
+    if base.get("VM_FIRST"):
+        got = run(g, call)
+        same.append(run(eager["f"], call) == got)
+    else:
+        want = run(eager["f"], call)
+        same.append(want == run(g, call))
 places = [[r["where"], r["state"], r.get("why"), r.get("runs", 0)] for r in vm.regions(g)]
 graph = vm.explain(g, view="fx")
 print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "places": places, "calls": graph.count(text + "."), "native": graph.count("_native")}))
@@ -43197,8 +43303,9 @@ class TestVmLogTraceOperatorKernel(TestCase):
         before, first = ROUTED_LIMITS[program]
         said = routed_child(before, first)
         differs = [call for call, same in enumerate(said["same"]) if not same]
-        self.assertEqual(differs, ROUTED_NOT_SEEN[program], msg=str(said["places"]))
-        self.assertGreaterEqual(said["calls"], 1, msg=str(said["places"]))
+        # (And whether a region's graph calls the operator at all.)
+        seen = (differs, said["calls"] >= 1)
+        self.assertEqual(seen, ROUTED_NOT_SEEN[program], msg=str(said["places"]))
 
 
 instantiate_parametrized_tests(TestVmLogTraceOperatorKernel)
@@ -43209,11 +43316,16 @@ class TestVmLogTraceOperatorKernelOwn(TestCase):
     """The override that ``torch._native`` itself registers for ``bmm`` on an
     accelerator (nothing is registered here): its router is the kernel of
     every ``bmm`` there. A product that its predicate does not take runs
-    nothing but PyTorch's own Python under the operator: the block is one
-    region, while the override is installed, after the program deregisters it
-    and after it is enabled again. The outer product that it takes is
-    launched through Triton, whose frames are not PyTorch's own: no region
-    holds that operator."""
+    nothing but PyTorch's own Python under the operator, and the outer
+    product that it takes is launched through Triton, whose launcher's
+    frames are the operator's too (a closed list: exec/router.rs): each
+    block is one region, while the override is installed, after the program
+    deregisters it and after it is enabled again. A frame of the program's
+    under the launch (a hook it gave Triton, a method in a tensor's own dict,
+    a replaced import) is in no region, and neither is a launch for which
+    Triton was handed something to call, a builtin too (its chains of hooks,
+    a hook on its knobs, a pre-run hook, a driver); a launch that is not the
+    warm one closes the place; what is not seen there is recorded."""
 
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -43234,10 +43346,35 @@ class TestVmLogTraceOperatorKernelOwn(TestCase):
         )
 
     @onlyAccelerator
-    def test_the_outer_product_that_triton_launches_is_in_no_region(self, device):
-        said = self.said(device, None)
+    @parametrize("program", list(ROUTED_LAUNCH_OWN))
+    def test_the_outer_product_that_triton_launches_is_a_region(self, device, program):
+        routed_one_region(self, self.said(device, None, ROUTED_LAUNCH_OWN[program]))
+
+    @onlyAccelerator
+    @parametrize("program", list(ROUTED_LAUNCH_REFUSED))
+    def test_a_frame_of_the_programs_under_the_launch_is_in_no_region(
+        self, device, program
+    ):
+        before, first = ROUTED_LAUNCH_REFUSED[program]
+        said = self.said(device, first, before)
         self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
         self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+
+    @onlyAccelerator
+    @parametrize("program", list(ROUTED_LAUNCH_CLOSED))
+    def test_a_launch_that_is_not_the_warm_one_closes_the_place(self, device, program):
+        said = self.said(device, None, ROUTED_LAUNCH_CLOSED[program])
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+        self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+
+    @onlyAccelerator
+    @parametrize("program", list(ROUTED_LAUNCH_LIMITS))
+    def test_what_is_not_seen_under_the_launch_is_as_recorded(self, device, program):
+        before, last, recorded = ROUTED_LAUNCH_LIMITS[program]
+        said = self.said(device, ROUTED_READS + last, before)
+        differs = [call for call, same in enumerate(said["same"]) if not same]
+        self.assertEqual(differs, recorded, msg=str(said["places"]))
+        self.assertGreaterEqual(said["calls"], 1, msg=str(said["places"]))
 
 
 instantiate_device_type_tests(TestVmLogTraceOperatorKernelOwn, globals())

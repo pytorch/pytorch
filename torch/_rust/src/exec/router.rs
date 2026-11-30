@@ -45,6 +45,16 @@
 //     that torch.library.get_kernel hands out, and one the dispatcher runs
 //     as compiled code (csrc/op_hook.h kernel_compiled): a kernel that a
 //     program registered in Python with torch.library is none.
+//     THE OPERANDS are the program's objects, and PyTorch's own code calls
+//     their methods: a builtin that the program put into a tensor's own
+//     dict, or bound in a subclass, under a name that is called there
+//     enters no frame for rule B to judge. So each operand the frame was
+//     handed (`plain`: a member of `args`, a value of `kwargs`, and what
+//     exact lists, tuples and dicts among them hold) is a tensor of the
+//     class torch.Tensor or nn.Parameter itself, as the engine first saw
+//     the two (mod.rs plain_tensor_class), or an object of a class written
+//     in C; and has NOTHING in a dict of its own. No list of names: what
+//     PyTorch's code calls on an operand is not this module's to know.
 // (B) AT EVERY FRAME ENTERED WHILE SUCH A ROUTER'S FRAME RUNS
 //     (`frame_own`): the frame's function is PyTorch's own: a Python
 //     function by exact type for which (1) and (2) hold and that (3')
@@ -55,7 +65,55 @@
 //     `__wrapped__`; a code constant of such a function's code, for a
 //     function that one defines). The name only guides the walk: what is
 //     compared is the function object, or for a nested function its code
-//     object. A frame of the router itself is asked (A) again.
+//     object; a class on the way must be the class defined there, in a
+//     module of torch's, not one a torch module only names. A frame of
+//     the router itself is asked (A) again.
+//     THE LAUNCH OF A KERNEL. PyTorch's own implementations launch their
+//     kernels through Triton, whose launcher is Python. Its frames, and no
+//     others, are the operator's too, by a closed list: a function of a
+//     module `triton` or `triton.*`, by the same test (the globals of the
+//     loaded module of that name; it stands where the qualified name of
+//     its code says); of the standard library exactly the functions
+//     `LISTED` (what an import of a module that is loaded and
+//     functools.wraps enter), each itself standing there; and Triton's
+//     binder, a function it makes with exec for each kernel, which has no
+//     module (`binder`): the object that the frame calling it, Triton's
+//     own `JITFunction.run`, keeps last in an exact tuple of five among
+//     the values of its `self.device_caches` (Triton 3.8). Everything else
+//     ends the exemption: a kernel that Triton compiles or loads from its
+//     cache (the frame of `JITFunction._do_compile` is not of the list, and
+//     hundreds of frames of other modules follow it), a Triton that keeps
+//     its binder elsewhere.
+//     THE DOORS OF THE LAUNCH. Triton calls, on a launch, what a program
+//     handed it through Triton's own interface, and a builtin among that
+//     enters no frame. Where something was handed over, the launch is not
+//     the operator's, WHATEVER it is: the door is asked, not the callable.
+//     At every frame of `JITFunction.run` (`launch`):
+//       - `self` is of Triton's class JITFunction itself (the class in
+//         whose dict the walk found the function), not of a subclass, and
+//         its own dict has an empty list by exact type under
+//         `pre_run_hooks` (JITFunction.add_pre_run_hook);
+//       - the object `runtime` of the module the frame's globals have
+//         under `knobs` is of the class `runtime_knobs` of that module
+//         itself, and its own dict holds nothing but bools, ints and strs
+//         by exact type and None: a hook that was assigned there
+//         (`add_stages_inspection_hook`, a builtin in the place of a chain
+//         of launch or load hooks) is none of those;
+//       - the driver that is active is the one Triton made itself: the own
+//         dict of the object the frame's globals have under `driver` has
+//         one object under `_active` and `_default` (driver.set_active
+//         hands over a bag of callables);
+//       - what a kernel that needs scratch memory would ask for it
+//         (`_allocator` in the thread's context, and the profile
+//         allocator's) is Triton's own null allocator, which raises, or a
+//         Python function by exact type, whose frame is judged when it is
+//         called (Inductor sets one of PyTorch's on every launch of its
+//         own kernels, so "not the default" would close every launch
+//         behind one).
+//     At every frame of `HookChain.__call__` of triton.knobs (`chain`):
+//     `self` is of that class itself and its own dict has an empty list by
+//     exact type under `calls` (the chains of launch, load and unload
+//     hooks; HookChain.add).
 //     THE FIRST FRAME THAT IS NOT PYTORCH'S OWN ENDS IT (`ended`), until
 //     the router's frame returns: whatever was called to get there (a
 //     method the program put into a tensor's own dict, a builtin it
@@ -102,26 +160,39 @@
 //     That is the registry's contract; a pass that lowers a region's graph
 //     to kernels of its own rests on it as it rests on PyTorch's kernels;
 //   - C code that PyTorch's own frames call on an object of the program's
-//     (a builtin the program bound under a name PyTorch's code calls on a
-//     tensor): no frame is entered. Under an instruction of the body such a
-//     call is judged by the rule table; here nobody judges it;
-//   - what a program builds INSIDE PyTorch's own namespaces or objects: a
-//     function bound under a name in a module or a class of torch's, the
-//     code of one of torch's functions replaced (`f.__code__ = ...`), a
-//     function made of one of torch's code objects on torch's globals
-//     (types.FunctionType), a module of its own put into the table of
-//     loaded modules under a name of torch's, a node of its own under an
-//     id the registry gave to one of PyTorch's. Each is taken for
-//     PyTorch's;
+//     that is no operand of the operator: no frame is entered. Under an
+//     instruction of the body such a call is judged by the rule table;
+//     here nobody judges it (the operands are asked: rule A);
+//   - THE BOUNDARY: code that a program makes on the namespace of a torch
+//     or Triton module (or of the listed standard-library functions'
+//     modules), or by changing those modules' objects, is taken for the
+//     library's. A function made with types.FunctionType on such a
+//     namespace and put where a walk of rule B ends (bound under its name
+//     there; under `__wrapped__` in the dict of whatever object the
+//     namespace has under the last name of the code's qualified name, a
+//     class or a module of the standard library that the module only names
+//     too); the code of one of the library's functions replaced
+//     (`f.__code__ = ...`); a module of the program's put into the table
+//     of loaded modules under a name of the library's; a node of its own
+//     under an id the registry gave to one of PyTorch's; a function put in
+//     the binder's place in a kernel of PyTorch's; a hook bound in a class
+//     of Triton's knobs. The walks are not extended against these;
 //   - the calls behind the traced one: a region is made of what ran under
 //     the operator when it was traced. An override or a kernel that a
-//     program registers afterwards is run by the region's operator, unseen,
-//     until an entry check of the region misses on what it wrote;
-//   - a function that was found PyTorch's own is remembered as that for
-//     the life of the thread (`KNOWN`), by the object, which is held.
+//     program registers afterwards, or a hook it gives Triton afterwards,
+//     is run by the region's operator, unseen, until an entry check of the
+//     region misses on what it wrote;
+//   - what the interpreter calls for the whole process and that enters no
+//     frame: a builtin as a signal's handler, as the callback of a weak
+//     reference, as an entry of gc.callbacks or as a hook installed with
+//     sys.addaudithook;
+//   - a function or a callable that was found PyTorch's own (or of the
+//     launch) is remembered as that for the life of the thread (`KNOWN`,
+//     `CALLABLES`), by the object, which is held. The binder, the operands
+//     and the doors of the launch are asked every time.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -151,13 +222,33 @@ enum Flight {
     Ended,
 }
 
+// What a function that was found PyTorch's own, or of the launch, is
+// remembered as.
+#[derive(Clone, Copy, PartialEq)]
+enum Known {
+    // A function, under its own address.
+    Function,
+    // A function that another defines, under its code's address: the
+    // address of its globals.
+    Nested(usize),
+    // Triton's `JITFunction.run` and the `HookChain.__call__` of its knobs,
+    // under the function's address: a door of the launch, asked at every
+    // frame (`launch`, `chain`).
+    Run,
+    Chain,
+}
+
+// The namespace of the module of Triton's allocators, held once it is
+// found loaded (null: not yet).
+static SCRATCH: AtomicPtr<PyObject> = AtomicPtr::new(std::ptr::null_mut());
+
 thread_local! {
     static FLIGHT: Cell<Flight> = const { Cell::new(Flight::None) };
-    // The functions found PyTorch's own: a function's address under 0, and,
-    // for a function that another defines, its code's address under the
-    // address of its globals. Each key is counted, so that no other object
-    // takes its address.
-    static KNOWN: RefCell<HashMap<usize, usize>> = RefCell::new(HashMap::new());
+    // The functions found PyTorch's own or of the launch. Each key is
+    // counted, so that no other object takes its address.
+    static KNOWN: RefCell<HashMap<usize, Known>> = RefCell::new(HashMap::new());
+    // The callables found PyTorch's own by rule A, by address, each counted.
+    static CALLABLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 }
 
 // Holds the GIL (the hook that enters frames calls it). Runs no code of the
@@ -180,26 +271,204 @@ unsafe fn ask() {
     CODE.store(code, Ordering::Relaxed);
 }
 
-// Whether `globals` are the namespace of a loaded module of torch's: (1)
-// and (2) of the head. Runs nothing.
-unsafe fn torchs(globals: *mut PyObject) -> bool {
+// The name `globals` give themselves, where they are, by identity, the
+// namespace of the module that is loaded under it. Runs nothing.
+unsafe fn loaded_as<'a>(globals: *mut PyObject) -> Option<&'a [u8]> {
     let name = interp::item(globals, c"__name__");
     if name.is_null() || ffi::PyUnicode_CheckExact(name) == 0 {
-        return false;
+        return None;
     }
     let text = ffi::PyUnicode_AsUTF8(name);
     if text.is_null() {
         ffi::PyErr_Clear();
-        return false;
+        return None;
     }
     let text = CStr::from_ptr(text);
-    (text.to_bytes() == b"torch" || text.to_bytes().starts_with(b"torch.")) && interp::loaded_namespace(text) == globals
+    (interp::loaded_namespace(text) == globals).then(|| text.to_bytes())
 }
 
-// Whether the callable `o` is PyTorch's own (rule A of the head).
+// Whether the module name `name` is `package` or of it.
+fn of(name: &[u8], package: &[u8]) -> bool {
+    name == package || (name.len() > package.len() && name.starts_with(package) && name[package.len()] == b'.')
+}
+
+// Whether `globals` are the namespace of a loaded module of torch's: (1)
+// and (2) of the head.
+unsafe fn torchs(globals: *mut PyObject) -> bool {
+    loaded_as(globals).is_some_and(|name| of(name, b"torch"))
+}
+
+// The functions of the standard library that a warm launch of a Triton
+// kernel enters under PyTorch's own implementation, by the module's name
+// and the qualified name of the code: each must be the function that
+// stands there (the import of a module that is loaded; functools.wraps).
+const LISTED: [(&[u8], &[u8]); 4] = [
+    (b"importlib._bootstrap", b"ModuleSpec.parent"),
+    (b"importlib._bootstrap", b"_handle_fromlist"),
+    (b"functools", b"wraps"),
+    (b"functools", b"update_wrapper"),
+];
+
+// The qualified name of the code of `frame`, or nothing where it is not
+// read.
+unsafe fn qualified<'a>(frame: *mut Frame) -> &'a [u8] {
+    let text = ffi::PyUnicode_AsUTF8(tr_frame_qualname(frame));
+    if text.is_null() {
+        ffi::PyErr_Clear();
+        return b"";
+    }
+    CStr::from_ptr(text).to_bytes()
+}
+
+// The `self` of `frame`, a frame of Triton's `JITFunction.run`, where it is
+// an object of Triton's class JITFunction itself: the class the frame's
+// globals have under that name, in whose dict the function was found.
+// Null: an object of another class, a subclass of the program's too.
+unsafe fn kernel_of(frame: *mut Frame) -> *mut PyObject {
+    let this = tr_frame_argument(frame, c"self".as_ptr());
+    if this.is_null() || ffi::Py_TYPE(this) as *mut PyObject != interp::item(tr_frame_globals(frame), c"JITFunction") {
+        return std::ptr::null_mut();
+    }
+    this
+}
+
+// Whether `o` is a list by exact type that holds nothing.
+unsafe fn empty(o: *mut PyObject) -> bool {
+    !o.is_null() && ffi::PyList_CheckExact(o) != 0 && ffi::PyList_GET_SIZE(o) == 0
+}
+
+// Whether `o` is `null`, Triton's own allocator that raises, or a Python
+// function by exact type: what enters a frame when it is called.
+unsafe fn framed(o: *mut PyObject, null: *mut PyObject) -> bool {
+    !o.is_null() && (o == null || ffi::Py_TYPE(o) == &raw mut ffi::PyFunction_Type)
+}
+
+// Whether the launch that `frame`, a frame of Triton's `JITFunction.run`,
+// begins runs nothing that a program handed to Triton: THE DOORS OF THE
+// LAUNCH of the head. Runs nothing.
+unsafe fn launch(frame: *mut Frame) -> bool {
+    let globals = tr_frame_globals(frame);
+    let this = kernel_of(frame);
+    if this.is_null() || !empty(interp::item(tr_instance_dict(this), c"pre_run_hooks")) {
+        return false;
+    }
+    let knobs = interp::item(globals, c"knobs");
+    if knobs.is_null() || ffi::Py_TYPE(knobs) != &raw mut ffi::PyModule_Type {
+        return false;
+    }
+    let knobs = ffi::PyModule_GetDict(knobs);
+    let runtime = interp::item(knobs, c"runtime");
+    if runtime.is_null() || ffi::Py_TYPE(runtime) as *mut PyObject != interp::item(knobs, c"runtime_knobs") {
+        return false;
+    }
+    let set = tr_instance_dict(runtime);
+    let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+    while !set.is_null() && ffi::PyDict_Check(set) != 0 && ffi::PyDict_Next(set, &mut pos, &mut k, &mut v) != 0 {
+        if !(v == ffi::Py_None() || ffi::PyBool_Check(v) != 0 || ffi::PyLong_CheckExact(v) != 0 || ffi::PyUnicode_CheckExact(v) != 0) {
+            return false;
+        }
+    }
+    let driver = interp::item(globals, c"driver");
+    if driver.is_null() {
+        return false;
+    }
+    let drivers = tr_instance_dict(driver);
+    let active = interp::item(drivers, c"_active");
+    if active.is_null() || active == ffi::Py_None() || active != interp::item(drivers, c"_default") {
+        return false;
+    }
+    let mut scratch = SCRATCH.load(Ordering::Relaxed);
+    if scratch.is_null() {
+        scratch = interp::loaded_namespace(c"triton.runtime._allocation");
+        if scratch.is_null() {
+            return false;
+        }
+        ffi::Py_INCREF(scratch);
+        SCRATCH.store(scratch, Ordering::Relaxed);
+    }
+    let null = interp::item(scratch, c"_NULL_ALLOCATOR");
+    let var = interp::item(scratch, c"_allocator");
+    if null.is_null() || var.is_null() || ffi::PyContextVar_CheckExact(var) == 0 {
+        return false;
+    }
+    // What the variable holds in the thread's context, or its default.
+    let mut asked: *mut PyObject = std::ptr::null_mut();
+    if ffi::PyContextVar_Get(var, std::ptr::null_mut(), &mut asked) != 0 {
+        ffi::PyErr_Clear();
+        return false;
+    }
+    // (The context, or the variable, holds it too.)
+    let own = framed(asked, null);
+    ffi::Py_XDECREF(asked);
+    own && framed(interp::item(tr_instance_dict(interp::item(scratch, c"_profile_allocator")), c"_allocator"), null)
+}
+
+// Whether the chain of hooks whose `__call__` `frame` runs has nothing to
+// call: an object of the class `HookChain` of the frame's globals itself,
+// whose own dict has an empty list by exact type under `calls`.
+unsafe fn chain(frame: *mut Frame) -> bool {
+    let this = tr_frame_argument(frame, c"self".as_ptr());
+    !this.is_null() && ffi::Py_TYPE(this) as *mut PyObject == interp::item(tr_frame_globals(frame), c"HookChain") && empty(interp::item(tr_instance_dict(this), c"calls"))
+}
+
+// Whether a frame of a function that is known as `kind` passes: a door of
+// the launch is asked, every other function has passed.
+unsafe fn door(kind: Known, frame: *mut Frame) -> bool {
+    match kind {
+        Known::Run => launch(frame),
+        Known::Chain => chain(frame),
+        Known::Function | Known::Nested(_) => true,
+    }
+}
+
+// Whether `func`, a function whose globals are no module's, is the binder
+// that Triton makes with exec for one of its kernels: the frame that calls
+// it runs Triton's own `JITFunction.run` (a function this thread has found
+// to be that one), the `self` of that frame is of Triton's class
+// JITFunction itself, and its own dict has, under `device_caches`, a dict
+// one of whose values is an exact tuple of five that holds `func` itself
+// last (where Triton 3.8 keeps a kernel's binder per device). Asked at
+// every frame.
+unsafe fn binder(func: *mut PyObject) -> bool {
+    // The frame being entered is not linked yet: the thread's current
+    // frame is the one that calls it.
+    let caller = tr_current_frame(ffi::PyThreadState_Get());
+    if caller.is_null() {
+        return false;
+    }
+    let by = tr_frame_func(caller);
+    if by.is_null() || !KNOWN.with_borrow(|k| k.get(&(by as usize)) == Some(&Known::Run)) || ffi::PyFunction_GetGlobals(by) != tr_frame_globals(caller) {
+        return false;
+    }
+    let this = kernel_of(caller);
+    if this.is_null() {
+        return false;
+    }
+    let caches = interp::item(tr_instance_dict(this), c"device_caches");
+    let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+    while !caches.is_null() && ffi::PyDict_Check(caches) != 0 && ffi::PyDict_Next(caches, &mut pos, &mut k, &mut v) != 0 {
+        if ffi::PyTuple_CheckExact(v) != 0 && ffi::PyTuple_GET_SIZE(v) == 5 && ffi::PyTuple_GET_ITEM(v, 4) == func {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the callable `o` is PyTorch's own (rule A of the head). One that
+// was found so is remembered for the life of the thread, by its address,
+// and counted: the router's list is read again at every frame, the walks
+// for each of its callables are made once.
 unsafe fn own(o: *mut PyObject) -> bool {
+    if CALLABLES.with_borrow(|known| known.contains(&(o as usize))) {
+        return true;
+    }
     let f = tr_function_behind(o);
-    !f.is_null() && torchs(ffi::PyFunction_GetGlobals(f)) && tr_function_home(f) == o
+    if f.is_null() || !torchs(ffi::PyFunction_GetGlobals(f)) || tr_function_home(f) != o {
+        return false;
+    }
+    ffi::Py_INCREF(o);
+    CALLABLES.with_borrow_mut(|known| known.insert(o as usize));
+    true
 }
 
 // The implementation that the registry's `_graphs` holds beside the id
@@ -234,9 +503,42 @@ unsafe fn implementation(namespace: *mut PyObject, name: *mut PyObject) -> *mut 
     found
 }
 
+// Whether the operand `o` of an operator is one through which no code of
+// the program's runs unseen (THE OPERANDS of the head): nothing in a dict
+// of its own, and a tensor of the class torch.Tensor or nn.Parameter
+// itself or an object of a class written in C; for an exact tuple, list or
+// dict, each member or value, `depth` levels down at most.
+unsafe fn plain(o: *mut PyObject, depth: u8) -> bool {
+    if o.is_null() {
+        return false;
+    }
+    if ffi::PyTuple_CheckExact(o) != 0 {
+        return depth > 0 && (0..ffi::PyTuple_GET_SIZE(o)).all(|i| plain(ffi::PyTuple_GET_ITEM(o, i), depth - 1));
+    }
+    if ffi::PyList_CheckExact(o) != 0 {
+        return depth > 0 && (0..ffi::PyList_GET_SIZE(o)).all(|i| plain(ffi::PyList_GET_ITEM(o, i), depth - 1));
+    }
+    if ffi::PyDict_CheckExact(o) != 0 {
+        let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+        while ffi::PyDict_Next(o, &mut pos, &mut k, &mut v) != 0 {
+            if depth == 0 || !plain(v, depth - 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let class = ffi::Py_TYPE(o);
+    let own = tr_instance_dict(o);
+    (tr_type_heap(class) == 0 || super::plain_tensor_class(class).is_some()) && (own.is_null() || ffi::PyDict_Size(own) == 0)
+}
+
 // Whether every callable that the router's frame `frame` holds to ask or
-// run is PyTorch's own: rule A, read off the frame and its function.
+// run is PyTorch's own, and every operand it was handed is plain: rule A,
+// read off the frame and its function.
 unsafe fn holds_its_own(frame: *mut Frame, namespace: *mut PyObject) -> bool {
+    if !plain(tr_frame_argument(frame, c"args".as_ptr()), 3) || !plain(tr_frame_argument(frame, c"kwargs".as_ptr()), 3) {
+        return false;
+    }
     let dispatch = tr_function_free(tr_frame_func(frame), c"_dispatch".as_ptr());
     if dispatch.is_null() || ffi::Py_TYPE(dispatch) != &raw mut ffi::PyFunction_Type || ffi::PyFunction_GetCode(dispatch) != DISPATCH.load(Ordering::Relaxed) {
         return false;
@@ -296,23 +598,57 @@ pub unsafe fn frame_own(frame: *mut Frame) -> bool {
     if func.is_null() || ffi::Py_TYPE(func) != &raw mut ffi::PyFunction_Type || ffi::PyFunction_GetGlobals(func) != globals {
         return false;
     }
-    if KNOWN.with_borrow(|k| k.contains_key(&(func as usize)) || k.get(&(code as usize)) == Some(&(globals as usize))) {
-        return true;
+    let known = KNOWN.with_borrow(|k| k.get(&(func as usize)).copied().or_else(|| k.get(&(code as usize)).copied().filter(|under| *under == Known::Nested(globals as usize))));
+    if let Some(kind) = known {
+        return door(kind, frame);
     }
-    if !torchs(globals) {
+    let Some(name) = loaded_as(globals) else {
+        return binder(func);
+    };
+    let qual = qualified(frame);
+    let listed = LISTED.iter().any(|(module, q)| name == *module && qual == *q);
+    if !(of(name, b"torch") || of(name, b"triton") || listed) {
         return false;
+    }
+    // A launch that compiles is not the warm launch of the list, whatever
+    // the compile goes on to enter.
+    if name == b"triton.runtime.jit" && qual == b"JITFunction._do_compile" {
+        return false;
+    }
+    // A class on the way to the function is of the list as well: the module
+    // it names as its own is one of torch's or of Triton's, or the listed
+    // function's own (tr_function_placed has found that module to hold the
+    // class itself).
+    let mut home: *mut PyObject = std::ptr::null_mut();
+    let placed = tr_function_placed(func, &mut home);
+    if !home.is_null() {
+        let at = ffi::PyUnicode_AsUTF8(home);
+        if at.is_null() {
+            ffi::PyErr_Clear();
+            return false;
+        }
+        // (A class of the frozen importlib names the module as it was
+        // called when the class was made.)
+        let at = CStr::from_ptr(at).to_bytes();
+        if !(of(at, b"torch") || of(at, b"triton") || (listed && (at == name || at == b"_frozen_importlib"))) {
+            return false;
+        }
     }
     // A function that another defines is made anew by every call of that
     // one: it is known by its code and its globals.
-    let (key, under) = match tr_function_placed(func) {
-        1 => (func, std::ptr::null_mut()),
-        2 => (code, globals),
+    let (key, kind) = match placed {
+        1 if name == b"triton.runtime.jit" && qual == b"JITFunction.run" => (func, Known::Run),
+        1 if name == b"triton.knobs" && qual == b"HookChain.__call__" => (func, Known::Chain),
+        1 => (func, Known::Function),
+        2 if !listed => (code, Known::Nested(globals as usize)),
         _ => return false,
     };
     ffi::Py_INCREF(key);
-    ffi::Py_XINCREF(under);
-    KNOWN.with_borrow_mut(|k| k.insert(key as usize, under as usize));
-    true
+    if kind == Known::Nested(globals as usize) {
+        ffi::Py_INCREF(globals);
+    }
+    KNOWN.with_borrow_mut(|k| k.insert(key as usize, kind));
+    door(kind, frame)
 }
 
 // A frame that is not PyTorch's own was entered while `in_flight`: no frame

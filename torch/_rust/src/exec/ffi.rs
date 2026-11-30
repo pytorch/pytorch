@@ -62,7 +62,7 @@ unsafe extern "C" {
     pub fn tr_partial_func(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_function(obj: *mut PyObject, getattr: c_int) -> *mut PyObject;
     pub fn tr_instr_names(operands: *const *mut PyObject, n: isize, func: *mut PyObject, generator: *mut PyObject) -> c_int;
-    pub fn tr_function_placed(func: *mut PyObject) -> c_int;
+    pub fn tr_function_placed(func: *mut PyObject, home: *mut *mut PyObject) -> c_int;
     pub static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
     // The classes of cells, of a slot wrapper bound to an object, of
     // namespaces and of ordered dicts: type objects of the interpreter's.
