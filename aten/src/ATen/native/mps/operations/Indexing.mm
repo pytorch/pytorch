@@ -957,20 +957,9 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
   const bool is_dense = self.is_contiguous() && b_mask->is_contiguous();
   // The broadcast kernel wraps a 32-bit thread index around the mask
   const bool is_dense_broadcast = is_dense_broadcastable(mask, self) && std::in_range<uint32_t>(mask.numel());
-  const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : "strided";
-  // The strided kernel computes 32-bit offsets, so larger tensors are halved along the dim with the largest extent
-  // until they fit it or another kernel. A zero stride counts as one, so that expanded dims are halved too
-  if (!is_dense && !is_dense_broadcast && !offsetsFitIn<int32_t>(self, *b_mask)) {
-    const auto dim = std::ranges::max(std::views::iota(int64_t{0}, self.dim()), {}, [&](int64_t d) {
-      return (self.size(d) - 1) * std::max({self.stride(d), b_mask->stride(d), int64_t{1}});
-    });
-    const auto mask_dim = dim - self.dim() + mask.dim();
-    auto halves = self.chunk(2, dim);
-    const auto masks = mask_dim >= 0 && mask.size(mask_dim) > 1 ? mask.chunk(2, mask_dim) : std::vector{mask, mask};
-    masked_fill__mps(halves[0], masks[0], value);
-    masked_fill__mps(halves[1], masks[1], value);
-    return self;
-  }
+  // The strided kernel takes 64-bit positions and offsets, with slower div/mod, where 32 bits cannot address them
+  const bool is_strided64 = !is_dense && !is_dense_broadcast && !offsetsFitIn<int32_t>(self, *b_mask);
+  const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : is_strided64 ? "strided64" : "strided";
   auto fillPSO = lib.getPipelineStateForFunc(
       fmt::format("masked_fill_scalar_{}_{}", flavor, getBitSizeString(self.scalar_type())));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -992,16 +981,19 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
                     b_mask->strides(),
                     self.ndimension());
       }
-      // Each chunk rebinds self, and a dense mask, at its first element. It holds whole mask periods, so the broadcast
-      // kernel's wrapped mask index needs no offset
+      // Each chunk hands the strided kernel its first thread index, or else rebinds self, and a dense mask, at its
+      // first element. It holds whole mask periods, so the broadcast kernel's wrapped mask index needs no offset
       const int64_t period = is_dense_broadcast ? mask.numel() : 1;
-      const auto rebind = [&](int64_t offset) {
+      const auto set_offset = [&](int64_t offset) {
+        if (!is_dense && !is_dense_broadcast) {
+          return mtl_setArgs<7>(computeEncoder, offset);
+        }
         [computeEncoder setBufferOffset:(self.storage_offset() + offset) * self.element_size() atIndex:0];
         if (is_dense) {
           [computeEncoder setBufferOffset:b_mask->storage_offset() + offset atIndex:1];
         }
       };
-      mtl_dispatch1DJobChunked(computeEncoder, fillPSO, self.numel(), rebind, UINT32_MAX / period * period);
+      mtl_dispatch1DJobChunked(computeEncoder, fillPSO, self.numel(), set_offset, UINT32_MAX / period * period);
     }
   });
 
