@@ -4787,10 +4787,18 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         gm1_again = make_gm("7ff0000000000001")
         self.assertEqual(gm1.code, gm2.code)
         self.assertEqual(gm1.code, gm3.code)
-        key1 = AOTAutogradCachePickler(gm1).get_hash(gm1)
-        self.assertNotEqual(key1, AOTAutogradCachePickler(gm2).get_hash(gm2))
-        self.assertNotEqual(key1, AOTAutogradCachePickler(gm3).get_hash(gm3))
-        self.assertEqual(key1, AOTAutogradCachePickler(gm1_again).get_hash(gm1_again))
+
+        def cache_key(gm):
+            ctx = TracingContext(FakeTensorMode(shape_env=ShapeEnv()))
+            with torch._guards.tracing(ctx):
+                return autograd_cache_key(
+                    gm, [torch.ones(3)], self.default_config(), None
+                )[0]
+
+        key1 = cache_key(gm1)
+        self.assertNotEqual(key1, cache_key(gm2))
+        self.assertNotEqual(key1, cache_key(gm3))
+        self.assertEqual(key1, cache_key(gm1_again))
 
     def test_sanitize_gm_for_cache(self):
         def fn(x):
