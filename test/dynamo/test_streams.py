@@ -3927,7 +3927,7 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         for requires_grad in (False, True):
             with self.subTest(requires_grad=requires_grad):
                 torch._dynamo.reset()
-                compiled = torch.compile(fn, fullgraph=True)
+                compiled = torch.compile(fn, backend="inductor", fullgraph=True)
 
                 def run(f):
                     x = x0.clone().requires_grad_(requires_grad)
