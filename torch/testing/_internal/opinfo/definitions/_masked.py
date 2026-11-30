@@ -212,6 +212,19 @@ def sample_inputs_sparse_csr_masked_reduction(
                     kwargs=sample_input.kwargs,
                 )
             yield new_sample
+            if op_name in {"amax", "amin", "mean"}:
+                # samples with an empty row and with an all-False mask
+                empty_row_mask = mask.clone()
+                empty_row_mask[0] = False
+                dim = new_sample.kwargs["dim"]
+                for m in (empty_row_mask, torch.zeros_like(mask)):
+                    mask_kwargs = dict(new_sample.kwargs, mask=m.to_sparse_csr())
+                    for d in (0, 1) if dim == 0 else (dim,):
+                        yield SampleInput(
+                            new_sample.input.clone(),
+                            args=new_sample.args,
+                            kwargs=dict(mask_kwargs, dim=d),
+                        )
             if sample_input.kwargs["dim"] == 0:
                 # Reductions of CSR tensors use different implementations for
                 # inner and/or outer dimensions. So, as a minimum of testing CSR
