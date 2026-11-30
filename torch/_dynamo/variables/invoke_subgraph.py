@@ -547,8 +547,7 @@ def is_reuse_eligible(
         if tracing_info.has_sourceless_grad:
             return _reject_reuse("sourceless tensor grad cannot be remapped")
         if tracing_info.has_builtin_method_identity:
-            # Stamp-out cannot replay remapped receiver-alias guards.
-            hc_log.debug("subgraph_reuse: not eligible -- builtin-method identity")
+            hc_log.debug("subgraph_reuse: cannot remap builtin-method receiver aliases")
             return False
         if tracing_info.side_effect_stack is not None:
             stack_msg = "\n" + "".join(

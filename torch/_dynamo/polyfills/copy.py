@@ -5,7 +5,7 @@ Python polyfills for copy
 from __future__ import annotations
 
 import copy
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from ..decorators import substitute_in_graph
 
@@ -77,8 +77,9 @@ def reduce_ex_user_defined_object(obj: T, protocol: int, /) -> tuple:  # type: i
 
 
 _legacy_deepcopy_atomic = getattr(copy, "_deepcopy_atomic", None)
+legacy_deepcopy = copy.deepcopy if _legacy_deepcopy_atomic is not None else None
 
 
-def is_deepcopy_atomic(item: Any) -> bool:
+def is_deepcopy_atomic(item: object) -> bool:
     table = copy._deepcopy_dispatch  # pyrefly: ignore[missing-attribute]
     return type(table) is dict and table.get(type(item)) is _legacy_deepcopy_atomic

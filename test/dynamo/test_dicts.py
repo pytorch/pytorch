@@ -1974,8 +1974,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
             cases = (("abc", False), ("bac", False), ("abc", True))
         for keys, reorder in cases:
             self.assertEqual(run(compiled, keys, reorder), run(fn, keys, reorder))
-        if op != "update" or kind in (dict, OrderedDict):
-            self.assertEqual(counter.frame_count, 1 if op == "update" else 3)
+        frames = 1 if kind in (dict, OrderedDict) else 6  # full subclass replay
+        self.assertEqual(counter.frame_count, frames if op == "update" else 3)
+
+    def test_ordered_dict_input_attribute_write(self):
+        def fn(x, data):
+            data.tag = x + 2
+
+        x, data = torch.ones(1), OrderedDict()
+        strict = torch.compile(fn, fullgraph=True, backend="eager")
+        self.assertRaisesRegex(Unsupported, "attribute mutation", strict, x, data)
+        torch.compile(fn, backend="eager")(x, data)
+        self.assertEqual(data.tag, x + 2)
 
     def test_ordered_dict_reordered_keys(self):
         d = OrderedDict()
@@ -4566,7 +4576,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(run(compiled, good.copy()), run(fn, good.copy()))
         self.assertEqual(counter.frame_count, 1)
 
-    def test_raw_ordered_replacement_preserves_custom_key_callback(self):
+    @parametrize("kind", [OrderedDict, SimpleOrderedDict])
+    def test_raw_ordered_replacement_preserves_custom_key_callback(self, kind):
         calls = []
 
         class Key(str):
@@ -4578,18 +4589,26 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 return str.__eq__(self, other)
 
         def fn(x, mapping):
-            dict.__setitem__(mapping, "a", 4)
+            if kind is OrderedDict:
+                dict.__setitem__(mapping, "a", 4)
+            else:
+                mapping["a"] = x + 1
             return x + 1
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter)
         x = torch.ones(1)
         for key in ("a", Key("a"), "a"):
-            mapping = OrderedDict([(key, None)])
-            self.assertEqual(compiled(x, mapping), x + 1)
-            self.assertIs(next(iter(mapping)), key)
-        self.assertEqual(calls, ["a"])
-        self.assertEqual(counter.frame_count, 1)
+            expected, actual = (kind([(key, None)]) for _ in range(2))
+            fn(x, expected)
+            expected_calls = calls.copy()
+            calls.clear()
+            self.assertEqual(compiled(x, actual), x + 1)
+            self.assertEqual(calls, expected_calls)
+            self.assertEqual(list(dict.values(actual)), list(dict.values(expected)))
+            self.assertIs(next(iter(actual)), key)
+            calls.clear()
+        self.assertEqual(counter.frame_count, 1 if kind is OrderedDict else 2)
 
     @parametrize("replace_old", [False, True])
     def test_raw_ordered_replacement_preserves_finalizer(self, replace_old):
