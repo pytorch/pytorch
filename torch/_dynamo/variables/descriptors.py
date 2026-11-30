@@ -433,12 +433,12 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.descriptor.__name__))
 
-    def _check_identity_guards(self, tx: "InstructionTranslatorBase") -> None:
+    def _check_identity_guards(self, tx: "InstructionTranslatorBase", op: str) -> None:
         if guards._method_identity_guards_filtered(tx):
-            unimplemented_identity("pass in the hash or slot-wrapper comparison")
+            unimplemented_identity(f"{op} on {self} requires receiver identity guards")
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        self._check_identity_guards(tx)
+        self._check_identity_guards(tx, "hash")
         return _bound_method_hash(tx, self.descriptor, self.obj)
 
     def tp_richcompare_impl(
@@ -450,7 +450,7 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
             return ConstantVariable.create(NotImplemented)
         equal = False
         if self.descriptor is other.descriptor:
-            self._check_identity_guards(tx)
+            self._check_identity_guards(tx, op)
             left, right = self.obj.realize(), other.obj.realize()
             if left.source is not None and right.source is not None:
                 receiver = _bound_method_receiver(tx, left)
@@ -706,7 +706,9 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
 
     def get_id(self, tx: "InstructionTranslatorBase") -> int | None:
         if self.value is not None and guards._method_identity_guards_filtered(tx):
-            unimplemented_identity("compare the wrappers before the compiled call")
+            unimplemented_identity(
+                f"id of prebound {self.descriptor.__name__} requires wrapper identity guards"
+            )
         return super().get_id(tx)
 
     def _has_fresh_receiver(self) -> bool:
@@ -745,7 +747,9 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         if self.value is not None:
             return hash(self.value), filtered
         if filtered and self.obj.source is not None:
-            unimplemented_identity("method hash requires receiver identity guards")
+            unimplemented_identity(
+                f"hash of {self.descriptor.__name__} requires receiver identity guards"
+            )
         return _bound_method_hash(tx, self.descriptor, self.obj, filtered=filtered)
 
     def tp_richcompare_impl(self, tx, other, op):
@@ -801,9 +805,11 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
         else:
             receiver = _bound_method_receiver(tx, left)
             same_self = receiver is _bound_method_receiver(tx, right)
-        eq = None
-        if same_self is not None:
-            eq = same_self and (same_function or _same_c_function(left_fn, right_fn))
+        if same_self is None:
+            unimplemented_identity(
+                f"{self} {op} {other} requires receiver identity guards"
+            )
+        eq = same_self and (same_function or _same_c_function(left_fn, right_fn))
         if eq is None:
             unimplemented(
                 gb_type="builtin method comparison with undecidable identity",
