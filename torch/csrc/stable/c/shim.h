@@ -386,6 +386,8 @@ AOTI_TORCH_EXPORT AOTITorchError torch_device_to_pyobject(
  */
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
+// Python interop below follows the libtorch_python / GIL contract above.
+
 // Read the layout out of a Python torch.layout object. The returned code uses
 // the same encoding as aoti_torch_layout_*().
 AOTI_TORCH_EXPORT AOTITorchError
@@ -448,6 +450,56 @@ AOTI_TORCH_EXPORT AOTITorchError torch_string_from_pyobject(
 AOTI_TORCH_EXPORT AOTITorchError torch_string_to_pyobject(
     const char* data,
     size_t length,
+    void** ret); // returns new reference
+
+// Whether borrowed py_obj is Python None. The caller keeps it alive for the
+// call. A null py_obj is an error, not None.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_is_none_pyobject(void* py_obj, bool* ret);
+
+// Return a new owning reference to Python None. The caller releases or
+// transfers the reference.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_new_none_pyobject(void** ret); // returns new reference
+
+// Release one reference to non-null py_obj, such as a new reference returned
+// by another *_pyobject shim.
+AOTI_TORCH_EXPORT AOTITorchError torch_decref_pyobject(void* py_obj);
+
+// Read the length of a borrowed Python list or tuple (py_obj; subclasses
+// included). Other objects error.
+AOTI_TORCH_EXPORT AOTITorchError
+torch_sequence_size_pyobject(void* py_obj, size_t* ret_size);
+
+// Return the item at index of a borrowed Python list or tuple (py_obj). Errors
+// if index is out of range, which can happen if a list shrank after its length
+// was read.
+AOTI_TORCH_EXPORT AOTITorchError torch_sequence_get_item_pyobject(
+    void* py_obj,
+    size_t index,
+    void** ret); // returns new reference
+
+// Build a Python list of items[0, length). The items are borrowed: the list
+// takes its own references, so the caller still owns and releases them.
+// items may be null only when length is 0; every element must be non-null.
+AOTI_TORCH_EXPORT AOTITorchError torch_new_list_pyobject(
+    void* const* items,
+    size_t length,
+    void** ret); // returns new reference
+
+// Wrap a Python torch.Generator (or a subclass) as a new AtenGeneratorHandle
+// that shares its RNG state, which the caller frees with
+// torch_delete_generator.
+AOTI_TORCH_EXPORT AOTITorchError torch_generator_from_pyobject(
+    void* py_obj,
+    AtenGeneratorHandle* ret); // returns new reference
+
+// Wrap an AtenGeneratorHandle as a Python torch.Generator that shares its RNG
+// state. If the generator already has an associated Python object, that object
+// is returned. generator is borrowed and must be a non-null handle to a defined
+// generator.
+AOTI_TORCH_EXPORT AOTITorchError torch_generator_to_pyobject(
+    AtenGeneratorHandle generator,
     void** ret); // returns new reference
 
 // Reads an integer from at::cpu::get_cpu_capabilities().
