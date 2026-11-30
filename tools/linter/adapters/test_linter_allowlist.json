@@ -163,7 +163,6 @@
   "test/distributed/tensor/test_op_strategy.py",
   "test/distributed/tensor/test_optimizers.py",
   "test/distributed/tensor/test_placement_types.py",
-  "test/distributed/tensor/test_pointwise_ops.py",
   "test/distributed/tensor/test_random_ops.py",
   "test/distributed/tensor/test_redistribute.py",
   "test/distributed/tensor/test_single_dim_strategy.py",
