@@ -26,6 +26,7 @@ R = TypeVar("R")
 _OpCondFn = Callable[P, bool]
 _OpImplFn = Callable[P, R]
 _OpRuntimeInitFn = Callable[[], bool]
+_Routes = list[tuple[_OpCondFn, str, _OpRuntimeInitFn | None]]
 
 
 def _unconditional_is_masked() -> bool:
@@ -73,6 +74,8 @@ class _OverrideNode:
     unconditional_override: bool = False
     active: bool = True
     try_initialize_runtime: _OpRuntimeInitFn | None = None
+    # Inspect original arguments before scalar wrapping or operator admission.
+    eager_guard: _OpCondFn | None = None
 
 
 # (op_symbol, dispatch_key, graph) -> graph. The namespace is deliberately not
@@ -1203,7 +1206,9 @@ def _register_overrides_from_graph(
     r"""Install enabled override nodes for one namespace, operator and backend graph."""
     lib = _get_or_create_library(dispatch_key)
 
-    cond_impl: list[tuple[_OpCondFn, str, _OpRuntimeInitFn | None]] = []
+    cond_impl: _Routes = []
+    route_guards: list[int] = []
+    guards_by_id: dict[int, _OpCondFn | None] = {}
 
     # node.node_id is minted once at `register_op_override` time and is
     # stable across reorder / deregister / reenable -- never regenerate it
@@ -1215,7 +1220,10 @@ def _register_overrides_from_graph(
 
         if enable:
             _register_node_impl(lib, node, dispatch_key)
-            cond_impl.append((node.cond_fn, node.node_id, node.try_initialize_runtime))
+            route = (node.cond_fn, node.node_id, node.try_initialize_runtime)
+            cond_impl.append(route)
+            route_guards.append(id(node.eager_guard))
+            guards_by_id[id(node.eager_guard)] = node.eager_guard
             node.active = True
         else:
             node.active = False
@@ -1247,6 +1255,21 @@ def _register_overrides_from_graph(
     from . import aot_manifest
 
     coverage = aot_manifest.get_coverage(op_symbol, dispatch_key)
+    guards = tuple(guards_by_id.items())
+
+    def eager_candidates(
+        args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> _Routes | None:
+        if len(guards) == 1:
+            _, guard = guards[0]
+            return cond_impl if guard is None or guard(*args, **kwargs) else None
+        allowed = {
+            ident for ident, guard in guards if guard is None or guard(*args, **kwargs)
+        }
+        routes = [
+            route for guard, route in zip(route_guards, cond_impl) if guard in allowed
+        ]
+        return routes or None
 
     def _dispatch(
         args: tuple[Any, ...],
@@ -1254,11 +1277,12 @@ def _register_overrides_from_graph(
         *,
         swallow_cond_exceptions: bool,
         initialize_runtime: bool,
+        candidates: _Routes = cond_impl,
     ) -> Any:
         # covers() degrades exceptions to "uncovered", so this is safe on FakeTensors.
         if coverage is not None and coverage.covers(args, kwargs, op_symbol=op_symbol):
             return _NO_MATCH
-        for cond, impl_name, try_initialize_runtime in cond_impl:
+        for cond, impl_name, try_initialize_runtime in candidates:
             try:
                 matched = cond(*args, **kwargs)
             except Exception:
@@ -1285,6 +1309,9 @@ def _register_overrides_from_graph(
     ) -> Any:
         r"""Redispatch to ATen while Dynamo traces; otherwise select an eager override.
         Preserve COW inputs and bypass the shortcut on re-entrant calls."""
+        candidates = eager_candidates(args, kwargs)
+        if candidates is None:
+            return _fallback._call_boxed_from_python_kernel(keyset, *args, **kwargs)
         if (
             torch.compiler.is_dynamo_compiling()
             and _orig_overload is not None
@@ -1312,6 +1339,7 @@ def _register_overrides_from_graph(
             kwargs,
             swallow_cond_exceptions=False,
             initialize_runtime=True,
+            candidates=candidates,
         )
         if result is _NO_MATCH:
             return _fallback._call_boxed_from_python_kernel(

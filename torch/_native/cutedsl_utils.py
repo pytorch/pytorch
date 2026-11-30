@@ -3,7 +3,8 @@ import logging
 import sys
 import warnings
 from collections.abc import Callable
-from typing import cast
+from itertools import chain
+from typing import Any, cast
 
 from torch._vendor.packaging.version import Version
 
@@ -28,6 +29,25 @@ log = logging.getLogger(__name__)
 _pending_cuda_registrations: list[Callable[[], None]] = []
 
 
+def _make_cuda_arch_guard(arch_majors: tuple[int, ...]) -> _OpCondFn:
+    """Bind architecture admission for raw CUDA inputs or keyword outputs."""
+    import torch
+
+    from .utils import capability as cap
+
+    def guard(*args: Any, **kwargs: Any) -> bool:
+        for arg in chain(args, kwargs.values()):
+            if isinstance(arg, torch.Tensor):
+                device = arg.device
+                if device.type == "cuda":
+                    return cap.is_traced(arg, device=device) or cap._arch_ok(
+                        device.index, arch_majors
+                    )
+        return True
+
+    return guard
+
+
 def register_cuda_overrides(
     register: Callable[[], None], arch_majors: tuple[int, ...]
 ) -> None:
@@ -38,6 +58,8 @@ def register_cuda_overrides(
     import torch
 
     from . import registry
+
+    guard = _make_cuda_arch_guard(arch_majors)
 
     def install() -> None:
         native = sys.modules["torch._native"]
@@ -51,6 +73,9 @@ def register_cuda_overrides(
             return
         before = {key: len(graph) for key, graph in registry._graphs.items()}
         register()
+        for key, graph in registry._graphs.items():
+            for node in graph[before.get(key, 0) :]:
+                node.eager_guard = guard
         keys = {
             key
             for key, graph in registry._graphs.items()
