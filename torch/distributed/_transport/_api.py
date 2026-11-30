@@ -28,6 +28,15 @@ from ._work import _validate_timeout, wait_all
 
 if TYPE_CHECKING:
     from ._cuda_stream import _CudaStreamOrdering
+    from ._xpu_stream import _XPUStreamOrdering
+
+
+def _current_stream() -> torch.cuda.Stream | torch.xpu.Stream:
+    """The current stream of this process's accelerator (CUDA unless it is XPU)."""
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is not None and accelerator.type == "xpu":
+        return torch.xpu.current_stream()
+    return torch.cuda.current_stream()
 
 
 # TCPStore polls with an int millisecond timeout.
@@ -210,7 +219,9 @@ class Transport(ABC):
     def __init__(self, device: torch.device | str | None = None) -> None:
         self.device = torch.device(device) if device is not None else None
         self._default_timeout: float | None = None
-        self._cuda_streams: dict[tuple[int, int], _CudaStreamOrdering] = {}
+        self._cuda_streams: dict[
+            tuple[int, int, int], _CudaStreamOrdering | _XPUStreamOrdering
+        ] = {}
 
     def _check_device(self, device: torch.device) -> None:
         if self.device is not None and (
@@ -478,7 +489,7 @@ class Transport(ABC):
         local_buffer: MemoryView,
         remote_buffer: RemoteBuffer,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.cuda.Stream | torch.xpu.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Write a local view in order on ``stream`` (default: current).
@@ -490,16 +501,14 @@ class Transport(ABC):
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=False)
         submit = partial(self.write_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
-        )
+        self._cuda_stream(stream or _current_stream()).enqueue(submit, local_buffer)
 
     def read_stream(
         self,
         local_buffer: MutableMemoryView,
         remote_buffer: RemoteBuffer,
         *,
-        stream: torch.cuda.Stream | None = None,
+        stream: torch.cuda.Stream | torch.xpu.Stream | None = None,
         timeout: float | None = None,
     ) -> None:
         """Read into a local view in order on ``stream`` (default: current)."""
@@ -508,21 +517,26 @@ class Transport(ABC):
             raise ValueError("stream transfers require a positive timeout")
         self._check_transfer(local_buffer, remote_buffer, mutable=True)
         submit = partial(self.read_async, local_buffer, remote_buffer, timeout=timeout)
-        self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
-        )
+        self._cuda_stream(stream or _current_stream()).enqueue(submit, local_buffer)
 
     def _check_transfer(  # noqa: B027
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
     ) -> None:
         """Validate a transfer before it is enqueued on a CUDA stream."""
 
-    def _cuda_stream(self, stream: torch.cuda.Stream) -> _CudaStreamOrdering:
-        from ._cuda_stream import _CudaStreamOrdering
-
-        key = (stream.device.index, stream.cuda_stream)
+    def _cuda_stream(
+        self, stream: torch.cuda.Stream | torch.xpu.Stream
+    ) -> _CudaStreamOrdering | _XPUStreamOrdering:
+        key = (stream.device_type, stream.device_index, stream.stream_id)
         if key not in self._cuda_streams:
-            self._cuda_streams[key] = _CudaStreamOrdering(stream)
+            if stream.device.type == "xpu":
+                from ._xpu_stream import _XPUStreamOrdering
+
+                self._cuda_streams[key] = _XPUStreamOrdering(stream)
+            else:
+                from ._cuda_stream import _CudaStreamOrdering
+
+                self._cuda_streams[key] = _CudaStreamOrdering(stream)
         return self._cuda_streams[key]
 
     def _cuda_stream_views(self) -> list[MemoryView]:

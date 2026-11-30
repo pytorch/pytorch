@@ -5,6 +5,7 @@
 #include <ATen/xpu/XPUGraphsUtils.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 #include <c10/xpu/XPUFunctions.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <torch/csrc/Module.h>
 #include <torch/csrc/THP.h>
 #include <torch/csrc/profiler/python/combined_traceback.h>
@@ -16,6 +17,7 @@
 #include <torch/csrc/xpu/Module.h>
 #include <torch/csrc/xpu/XPUPluggableAllocator.h>
 #include <torch/csrc/xpu/memory_snapshot.h>
+#include <variant>
 
 using namespace torch;
 
@@ -135,6 +137,42 @@ static PyObject* THXPModule_getCurrentStream_raw(
   auto c10_device_index = THPUtils_unpackDeviceIndex(device_index);
   return PyLong_FromVoidPtr(
       &at::xpu::getCurrentXPUStream(c10_device_index).queue());
+  END_HANDLE_TH_ERRORS
+}
+
+// Native Level Zero handles behind a SYCL queue and torch's XPU device context,
+// for code that drives Level Zero directly (e.g. stream-ordered transfers in
+// torch.distributed._transport). The queue must use an immediate command list.
+static PyObject* THXPModule_getLevelZeroCommandList(
+    PyObject* self,
+    PyObject* sycl_queue) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      THPUtils_checkLong(sycl_queue),
+      "invalid argument to getLevelZeroCommandList");
+  auto& queue = *static_cast<sycl::queue*>(PyLong_AsVoidPtr(sycl_queue));
+  TORCH_CHECK(
+      queue.get_backend() == sycl::backend::ext_oneapi_level_zero,
+      "the SYCL queue does not use the Level Zero backend");
+  auto native = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue);
+  TORCH_CHECK(
+      std::holds_alternative<ze_command_list_handle_t>(native),
+      "the SYCL queue is not backed by an immediate command list");
+  return PyLong_FromVoidPtr(std::get<ze_command_list_handle_t>(native));
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THXPModule_getLevelZeroContext(
+    PyObject* self,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  // One SYCL context serves every XPU device torch uses.
+  auto& context = c10::xpu::get_device_context();
+  TORCH_CHECK(
+      context.get_backend() == sycl::backend::ext_oneapi_level_zero,
+      "the XPU device context does not use the Level Zero backend");
+  return PyLong_FromVoidPtr(
+      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(context));
   END_HANDLE_TH_ERRORS
 }
 
@@ -895,6 +933,14 @@ static struct PyMethodDef _THXPModule_methods[] = {
     {"_xpu_getCurrentRawStream",
      THXPModule_getCurrentStream_raw,
      METH_O,
+     nullptr},
+    {"_xpu_getLevelZeroCommandList",
+     THXPModule_getLevelZeroCommandList,
+     METH_O,
+     nullptr},
+    {"_xpu_getLevelZeroContext",
+     THXPModule_getLevelZeroContext,
+     METH_NOARGS,
      nullptr},
     {"_xpu_isCurrentStreamCapturing",
      THXPModule_isCurrentStreamCapturing_wrap,
