@@ -6690,7 +6690,9 @@ TORCH_LIBRARY_IMPL(opcheck_symbolic_meta_guard, Meta, m) {
 
         torch.library.opcheck(op, (x,), test_utils="test_faketensor")
 
-        with self.assertRaisesRegex(optests.OpCheckError, "data-dependent"):
+        with self.assertRaisesRegex(
+            optests.OpCheckError, "Meta/Fake kernel guarded on a symbolic size"
+        ):
             torch.library.opcheck(op, (x,), test_utils="test_symbolic_faketensor")
 
         result = torch.library.opcheck(
@@ -6713,6 +6715,24 @@ TORCH_LIBRARY_IMPL(opcheck_symbolic_meta_guard, Meta, m) {
         result = torch.library.opcheck(
             self.ns().check_constraint.default,
             (torch.randn(3, 8),),
+            test_utils="test_symbolic_faketensor",
+        )
+        self.assertEqual(result, {"test_symbolic_faketensor": "SUCCESS"})
+
+    def test_opcheck_symbolic_faketensor_allows_pad(self):
+        import torch.nn.functional as F
+
+        lib = self.lib()
+        lib.define("pad(Tensor x) -> Tensor")
+        lib.impl("pad", lambda x: F.pad(x, (1, 1)), "CPU")
+
+        @torch.library.register_fake(f"{self.test_ns}::pad", lib=lib)
+        def pad_fake(x):
+            return F.pad(x, (1, 1))
+
+        result = torch.library.opcheck(
+            self.ns().pad.default,
+            (torch.randn(3, 4),),
             test_utils="test_symbolic_faketensor",
         )
         self.assertEqual(result, {"test_symbolic_faketensor": "SUCCESS"})
