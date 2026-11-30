@@ -129,6 +129,99 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             ):
                 run(compiled)
 
+    @parametrize("foreach", [False, True])
+    def test_format_before_fresh_tensor_mutation(self, foreach):
+        def fn(x):
+            text = f"{x}"
+            buf = torch.zeros_like(x)
+            if foreach:
+                torch._foreach_add_([buf], 1)
+            else:
+                buf.add_(1)
+            return text, buf
+
+        x = torch.ones(2)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
+
+    @parametrize("foreach", [False, True])
+    def test_format_before_mutating_another_input(self, foreach):
+        def fn(x, other):
+            text = f"{x}"
+            if foreach:
+                torch._foreach_add_([other], 1)
+            else:
+                other.add_(1)
+            return text, other
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.zeros(2)
+        self.assertEqual(compiled(x, x.clone()), fn(x, x.clone()))
+        # Reusing the same graph on views of a common storage would return stale text.
+        with self.assertRaisesRegex(Unsupported, "Tensor mutation after formatting"):
+            compiled(x, x.view_as(x))
+        expected = fn(x.clone(), x.clone())
+        self.assertEqual(torch.compile(fn, backend="eager")(x, x.view_as(x)), expected)
+
+    @parametrize("warm_cache", [False, True])
+    def test_format_before_mutating_overlapping_external_buffers(self, warm_cache):
+        def fn(x, other):
+            text = f"{x}"
+            other.fill_(1)
+            return text
+
+        compiled = torch.compile(fn, backend="eager")
+        if warm_cache:
+            x = torch.zeros(2, dtype=torch.uint8)
+            self.assertEqual(compiled(x, x.clone()), str(x))
+        data = bytearray(3)
+        x = torch.frombuffer(data, dtype=torch.uint8, count=2)
+        other = torch.frombuffer(data, dtype=torch.uint8, count=2, offset=1)
+        expected = str(x)
+        self.assertEqual(compiled(x, other), expected)
+        self.assertEqual(data, bytearray([0, 1, 1]))
+
+    def test_format_before_mutation_requires_storage_guard(self):
+        def fn(x, other):
+            text = f"{x}"
+            other.add_(1)
+            return other, text
+
+        compiled = torch.compile(
+            fn,
+            backend="eager",
+            fullgraph=True,
+            options={
+                "guard_filter_fn": lambda guards: [
+                    g.guard_type != "TENSOR_STORAGE_DISJOINT" for g in guards
+                ]
+            },
+        )
+        x = torch.ones(2)
+        with self.assertRaisesRegex(
+            Unsupported, "required guard for nonoverlapping tensor storage"
+        ):
+            compiled(x, x.clone())
+
+    @parametrize("dynamic", [False, True])
+    @parametrize("override_nbytes", [False, True])
+    def test_nbytes_with_torch_function_mode(self, dynamic, override_nbytes):
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.numel:
+                    return 73
+                if override_nbytes and func == torch.Tensor.nbytes.__get__:
+                    return 22
+                return func(*args, **(kwargs or {}))
+
+        def fn(x):
+            with Mode():
+                return x + x.nbytes
+
+        x = torch.ones(3)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=dynamic)
+        self.assertEqual(compiled(x), fn(x))
+
     @parametrize("dynamic", [False, True])
     def test_nbytes_snapshot_after_data_swap(self, dynamic):
         def fn(x, replacement):
