@@ -389,6 +389,13 @@ int CacheEntry::sampleTries(double p) const {
 // ============================================================================
 // == LocalCallbackManager: Implementation ====================================
 // ============================================================================
+
+// Set when this thread's LocalCallbackManager is destroyed. A thread_local
+// destroyed after it, such as a profiler's state in ThreadLocalDebugInfo, can
+// still remove or toggle the callbacks it added; those calls must not reach the
+// destroyed manager. Trivially destructible, so it outlives every thread_local.
+thread_local bool local_callback_manager_destroyed = false;
+
 LocalCallbackManager& LocalCallbackManager::get() {
 #if defined(C10_PREFER_CUSTOM_THREAD_LOCAL_STORAGE)
   static c10::ThreadLocal<LocalCallbackManager> manager;
@@ -407,10 +414,8 @@ LocalCallbackManager::LocalCallbackManager() {
 }
 
 LocalCallbackManager::~LocalCallbackManager() {
+  local_callback_manager_destroyed = true;
   if (counted_as_callback_source_) {
-    // Another thread_local's destructor can still remove a callback through
-    // this one; it must not uncount the thread a second time.
-    counted_as_callback_source_ = false;
     --detail::num_callback_sources;
     TORCH_INTERNAL_ASSERT_DEBUG_ONLY(detail::num_callback_sources >= 0);
   }
@@ -680,7 +685,11 @@ StepCallbacks getStepCallbacks(RecordScope scope) {
 }
 
 std::optional<StepCallbacks> getStepCallbacksUnlessEmpty(RecordScope scope) {
-  return getStepCallbacksUnlessEmptyInline(scope);
+  if (detail::num_callback_sources.load(std::memory_order_relaxed) == 0)
+      [[likely]] {
+    return std::nullopt;
+  }
+  return detail::getStepCallbacksUnlessEmptySlow(scope);
 }
 
 namespace detail {
@@ -731,20 +740,26 @@ CallbackHandle addGlobalCallback(RecordFunctionCallback cb) {
   return GlobalCallbackManager::get().addCallback(cb);
 }
 
+// Once this thread's LocalCallbackManager is gone, so are its thread-local
+// callbacks; only global ones are left to act on.
+
 void removeCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().removeCallback(handle)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().removeCallback(handle)) {
     GlobalCallbackManager::get().removeCallback(handle);
   }
 }
 
 void disableCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().setCallbackEnabled(handle, false)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().setCallbackEnabled(handle, false)) {
     GlobalCallbackManager::get().setCallbackEnabled(handle, false);
   }
 }
 
 void reenableCallback(CallbackHandle handle) {
-  if (!LocalCallbackManager::get().setCallbackEnabled(handle, true)) {
+  if (local_callback_manager_destroyed ||
+      !LocalCallbackManager::get().setCallbackEnabled(handle, true)) {
     GlobalCallbackManager::get().setCallbackEnabled(handle, true);
   }
 }
