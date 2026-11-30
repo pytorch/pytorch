@@ -3319,8 +3319,9 @@ class TestTorchDeviceType(TestCase):
         # (600, 64) and (200, 301) stay on the tiled kernel then. (2621440, 4) is 10 MiB or more:
         # with the cache emptied it most likely gets an allocation of its own, so an access past the
         # end of the last tile faults. The inputs keep every result exact in `dtype` for any combine
-        # order: integers wrap around (odd factors for cumprod, so products never reach 0), and
-        # floating-point inputs are small integers for cumsum and +-1 (+-1j) for cumprod.
+        # order: integers wrap around (odd factors for cumprod, so products never reach 0).
+        # Floating-point cumsum inputs are, along `dim`, differences of a random sequence of integers
+        # that are exact in `dtype`, as in test_cumsum_cumprod_last_dim. cumprod inputs are +-1 (+-1j).
         cases = [
             ((16, 5), 0),
             ((32, 5), 0),
@@ -3337,18 +3338,18 @@ class TestTorchDeviceType(TestCase):
             ((3, 20001, 3), 1),
             ((2621440, 4), 0),
         ]
-        # Partial sums of up to this many values in {-1, 0, 1} are exact in `dtype`.
-        max_len = {torch.half: 2048, torch.bfloat16: 256}.get(dtype, 2**24)
         for (shape, dim), op in product(cases, (torch.cumsum, torch.cumprod)):
-            if op is torch.cumsum and shape[dim] > max_len:
-                continue
             if dtype.is_floating_point or dtype.is_complex:
                 if op is torch.cumsum:
-                    vals = [-1, 0, 1] + ([1j, -1j, 1 + 1j] if dtype.is_complex else [])
+                    high = int(2 / torch.finfo(dtype).eps)
+                    n = shape[dim]
+                    b = torch.randint(0, high, (2, *shape[:dim], n + 1, *shape[dim + 1:])).to(dtype)
+                    x = b[0].narrow(dim, 1, n) - b[0].narrow(dim, 0, n)
+                    if dtype.is_complex:
+                        x = x + 1j * (b[1].narrow(dim, 1, n) - b[1].narrow(dim, 0, n))
                 else:
-                    vals = [-1, 1] + ([1j, -1j] if dtype.is_complex else [])
-                vals = torch.tensor(vals, dtype=dtype)
-                x = vals[torch.randint(len(vals), shape)]
+                    vals = torch.tensor([-1, 1] + ([1j, -1j] if dtype.is_complex else []), dtype=dtype)
+                    x = vals[torch.randint(len(vals), shape)]
             elif op is torch.cumsum:
                 x = make_tensor(shape, dtype=dtype, device="cpu")
             else:
@@ -3440,33 +3441,55 @@ class TestTorchDeviceType(TestCase):
     @onlyCUDA
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @dtypes(torch.uint8, torch.int8, torch.int16, torch.half, torch.bfloat16)
-    def test_cumsum_cumprod_last_dim_unaligned(self, device, dtype):
-        # Rows with an odd length that start one element into their storage, so that rows start at
-        # every offset within a dword. On ROCm the 1- and 2-byte elements are read and written as
-        # the whole dwords that cover them; long rows are also split into chunks. Runs out of
-        # place, in place and with out=, and checks that the elements on either side of the
-        # result, which share its first and last dwords, are left alone.
+    def test_cumsum_cumprod_unaligned(self, device, dtype):
+        # Inputs and outputs that start one element into a dword or on a dword boundary, chosen
+        # independently, inside buffers filled with a guard value. The last-dim rows have odd
+        # lengths, so they start at every offset within a dword: on ROCm their 1- and 2-byte
+        # elements are read and written as the whole dwords that cover them, and long rows are
+        # split into chunks. Along an outer dim, MI350 copies tiles an element at a time when the
+        # rows are not a whole number of 16-byte vectors or the input or output is not dword-aligned;
+        # the shapes cover 256-wide tiles of fewer columns, several outer rows and chunked columns.
+        # Runs with out= and in place, and checks that every guard element is left alone.
         guard = 7
-        for shape in ((2_000_003,), (3, 100_003), (64, 257), (1000, 31), (1000, 33), (1000, 7), (1000, 3)):
+        cases = [
+            ((2_000_003,), 0),
+            ((3, 100_003), 1),
+            ((64, 257), 1),
+            ((1000, 31), 1),
+            ((1000, 33), 1),
+            ((1000, 7), 1),
+            ((1000, 3), 1),
+            ((64, 255), 0),
+            ((257, 33), 0),
+            ((200, 301), 0),
+            ((40, 1024), 0),
+            ((4, 300, 33), 1),
+            ((3, 20001, 3), 1),
+        ]
+        for shape, dim in cases:
             if dtype.is_floating_point:
                 op = torch.cumprod
                 x = torch.tensor([-1, 1], dtype=dtype)[torch.randint(2, shape)]
             else:
                 op = torch.cumsum
                 x = make_tensor(shape, dtype=dtype, device="cpu")
-            expected = op(x, -1, dtype=dtype)
+            expected = op(x, dim, dtype=dtype)
             n = x.numel()
-            buf = torch.full((n + 2,), guard, dtype=dtype, device=device)
-            x_off = buf[1:n + 1].view(shape)
-            x_off.copy_(x)
-            self.assertEqual(op(x_off, -1, dtype=dtype), expected, atol=0, rtol=0)
-            getattr(x_off, op.__name__ + "_")(-1)
-            self.assertEqual(x_off, expected, atol=0, rtol=0)
-            out_buf = torch.full((n + 2,), guard, dtype=dtype, device=device)
-            op(x.to(device), -1, dtype=dtype, out=out_buf[1:n + 1].view(shape))
-            self.assertEqual(out_buf[1:n + 1].view(shape), expected, atol=0, rtol=0)
-            for b in (buf, out_buf):
-                self.assertEqual(b[[0, -1]].tolist(), [guard, guard])
+            # One element into a dword, or the dword after a dword of guards.
+            offsets = (1, 4 // x.element_size())
+            for in_off, out_off in product(offsets, offsets):
+                buf = torch.full((n + 8,), guard, dtype=dtype, device=device)
+                src = buf[in_off:in_off + n].view(shape)
+                src.copy_(x)
+                out_buf = torch.full((n + 8,), guard, dtype=dtype, device=device)
+                out = out_buf[out_off:out_off + n].view(shape)
+                op(src, dim, dtype=dtype, out=out)
+                self.assertEqual(out, expected, atol=0, rtol=0)
+                getattr(src, op.__name__ + "_")(dim)
+                self.assertEqual(src, expected, atol=0, rtol=0)
+                for b, off in ((buf, in_off), (out_buf, out_off)):
+                    guards = torch.cat((b[:off], b[off + n:]))
+                    self.assertTrue(torch.all(guards == guard), f"{shape} along {dim}: guard overwritten")
 
     @onlyCUDA
     @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
