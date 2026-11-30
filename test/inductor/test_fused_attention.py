@@ -23,7 +23,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     requires_capabilities,
     skipCUDAIf,
-    skipMPSIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -2893,7 +2892,6 @@ class SDPAPatternRewriterGpuTests(TestSDPAPatternRewriterTemplate):
 
     @parametrize("use_static_shapes", [True, False])
     @skipCUDAIf(True, "only runs on XPU, which needs Triton")
-    @skipMPSIf(True, "only runs on XPU, which needs Triton")
     def test_sdpa_rewriter_25_gpu(self, device, use_static_shapes):
         TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_25(
             self, device, use_static_shapes
@@ -2901,7 +2899,6 @@ class SDPAPatternRewriterGpuTests(TestSDPAPatternRewriterTemplate):
 
     @parametrize("use_static_shapes", [True, False])
     @skipCUDAIf(True, "only runs on XPU, which needs Triton")
-    @skipMPSIf(True, "only runs on XPU, which needs Triton")
     def test_sdpa_rewriter_26_gpu(self, device, use_static_shapes):
         TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_26(
             self, device, use_static_shapes
@@ -2909,7 +2906,6 @@ class SDPAPatternRewriterGpuTests(TestSDPAPatternRewriterTemplate):
 
     @parametrize("use_static_shapes", [True, False])
     @skipCUDAIf(True, "only runs on XPU, which needs Triton")
-    @skipMPSIf(True, "only runs on XPU, which needs Triton")
     def test_sdpa_rewriter_27_gpu(self, device, use_static_shapes):
         TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_27(
             self, device, use_static_shapes
