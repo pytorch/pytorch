@@ -28,7 +28,8 @@ functions of ``operator`` and the C functions of ``math`` that the table
 hands over (taken once, at the end of the trace, never by a name of the
 ``math`` module at an entry: a program may bind another function there): the
 operations the body's own instructions ran, in their order, so the results
-have the bits the body would compute. An entry whose function the table
+have the bits the body would compute. All of them that an argument read by
+type enters are done, also one whose result nothing takes. An entry whose function the table
 could not take is touched and has the trace's value on every call the
 region takes. An operation that raises, a result that is no float, a NaN
 where the trace had a number (or a number where it had a NaN) is a miss: the
@@ -197,8 +198,11 @@ class Floats:
             read |= self.leaves[k] - by_value
         # In the order `_inputs` appends the float arguments: by argument.
         self.read = sorted(read, key=lambda k: self.rows[k][3])
+        # Everything an argument read by type enters, whether or not the
+        # graph takes a result: what raises in the body raises at the entry
+        # (a miss), and the body raises at its own line.
         need: set[int] = set()
-        todo = list(free)
+        todo = [k for k in range(len(self.rows)) if self.leaves[k] & read]
         while todo:
             k = todo.pop()
             if k not in need:

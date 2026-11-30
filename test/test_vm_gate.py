@@ -38487,6 +38487,11 @@ def doubled(x, t):
     return work(x, t * 2.0)
 
 
+def unused_quotient(x, t):
+    w = 1.0 / t
+    return work(x, t * 2.0)
+
+
 def through_equal(y, *rates):
     if rates == (0.5,):
         return y * 2.0
@@ -38657,6 +38662,7 @@ ARGS = {
     "root": lambda call: (-1.0 if call == 10 else THREE[call % 3],),
     "quotient": lambda call: (0.0 if call == 10 else THREE[call % 3],),
     "doubled": lambda call: (math.nan if call == 10 else THREE[call % 3],),
+    "unused_quotient": lambda call: (0.0 if call == 10 else THREE[call % 3],),
 }
 # Per member: what the program does in front of call `call`. `math.sqrt` is
 # another function on calls 5 to 8, or from the first traced call on (one
@@ -38847,8 +38853,10 @@ class TestVmLogTraceFloats(TestCase):
     def test_a_number_the_arithmetic_does_not_take_is_a_miss(self):
         # Call 10 hands -1.0 to a square root, 0.0 to a division, a NaN to a
         # product: eager raises (or computes a NaN) and so does the call,
-        # which the region's entry turned down.
-        for member in ("root", "quotient", "doubled"):
+        # which the region's entry turned down. So does a quotient that
+        # nothing uses, beside a product of the same argument that an
+        # operator takes.
+        for member in ("root", "quotient", "doubled", "unused_quotient"):
             with self.subTest(member=member):
                 variants, values, runs, misses = self.row(member)
                 self.assertEqual(values, [])

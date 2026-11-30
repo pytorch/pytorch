@@ -9749,7 +9749,7 @@ class TestVmUnframedDeaths(TestCase):
 instantiate_device_type_tests(TestVmUnframedDeaths, globals())
 
 
-class TestVmCaptureGivenUp(TestCase):
+class TestVmModesCaptureGivenUp(TestCase):
     """CAPTURE_GIVEN_UP is of this file's tests: every entry names a test
     that is there, and where it says so a member of it, the test asserts the
     loss with capture_given_up, and the reason of a place that is no region
