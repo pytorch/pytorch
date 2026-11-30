@@ -1905,6 +1905,11 @@ Problem make_problem(int64_t num_orows, int64_t row_size, int64_t num_irows, int
   if (num_chunks < kMinChunks) {
     num_chunks = 1;
   }
+  // Rows are counted in 32 bits: a column whose tiles reach 2^32 rows is split even where
+  // chunking would not pay.
+  if (num_chunks == 1 && tiles * p.tile_h > std::numeric_limits<uint32_t>::max()) {
+    num_chunks = kMinChunks;
+  }
   const int64_t chunk_tiles = ceil_div(tiles, num_chunks);
   p.num_chunks = static_cast<uint32_t>(ceil_div(tiles, chunk_tiles));
   p.chunk_rows = static_cast<uint32_t>(chunk_tiles * p.tile_h);
