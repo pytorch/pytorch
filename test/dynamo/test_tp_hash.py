@@ -3,6 +3,7 @@
 
 import sys
 import unittest
+import weakref
 
 import torch
 import torch._dynamo.test_case
@@ -216,6 +217,16 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         """
         d = {1: 2, 3: 4}
         self._assert_hash_equals(d.values())
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, view):
+            return x + 1, hash(view)
+
+        x = torch.tensor(0)
+        for view in (d.values(), d.values()):
+            self.assertEqual(fn(x, view), (x + 1, hash(view)))
+        self.assertEqual(counter.frame_count, 1)
 
     # --- Tensor (TensorVariable) ---
 
@@ -250,7 +261,7 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             return hash(t)
 
-        with self.assertRaisesRegex(Unsupported, "FakeIdVariable"):
+        with self.assertRaisesRegex(Unsupported, "compile-time-only hash value"):
             torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
 
     # --- SymNodeVariable ---
@@ -297,7 +308,18 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
         class MyClass:
             pass
 
-        self._assert_hash_equals(MyClass())
+        obj = MyClass()
+        obj.__hash__ = lambda: 13  # hash() ignores attributes on the instance
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, obj, expected):
+            return x + (1 if hash(obj) == expected else 2), hash(obj)
+
+        x = torch.tensor(0)
+        original = hash(obj)
+        self.assertEqual(fn(x, obj, original), (x + 1, original))
+        MyClass.__hash__ = lambda self: 13
+        self.assertEqual(fn(x, obj, original), (x + 2, 13))
 
     def test_hash_user_class_custom_hash(self):
         """Class with custom __hash__ is traced into, no graph break."""
@@ -674,13 +696,50 @@ class TpHashTests(torch._dynamo.test_case.TestCase):
     # --- Weakref ---
 
     def test_hash_weakref(self):
-        import weakref
-
         class MyObj:
             pass
 
         obj = MyObj()
-        self._assert_hash_equals(weakref.ref(obj))
+        ref = weakref.ref(obj)
+        self._assert_hash_equals(ref)
+        MyObj.__hash__ = lambda self: 42
+        other = MyObj()
+        cached = weakref.ref(other)
+        self.assertEqual(hash(cached), 42)
+        del MyObj.__hash__
+        self._assert_hash_equals(cached)
+
+    def test_hash_weakref_after_referent_slot_change(self):
+        class Value:
+            pass
+
+        @torch.compile(backend="eager")
+        def fn(x, ref):
+            return x + 1, hash(ref)
+
+        obj, x = Value(), torch.tensor(0)
+        ref = weakref.ref(obj)
+        expected = (x + 1, hash(ref))
+        self.assertEqual(fn(x, ref), expected)
+        Value.__hash__ = lambda self: 42
+        self.assertEqual(fn(x, ref), expected)
+        Value.__hash__ = None
+        self.assertEqual(fn(x, ref), expected)
+
+    def test_hash_weakref_after_tensor_error(self):
+        class Value:
+            pass
+
+        @torch.compile(backend="eager")
+        def fn(x, indices, ref):
+            return x.index_select(0, indices), hash(ref)
+
+        obj = Value()
+        ref = weakref.ref(obj)
+        with self.assertRaises(IndexError):
+            fn(torch.ones(1), torch.tensor([2]), ref)
+        Value.__hash__ = lambda self: 42
+        self.assertEqual(hash(ref), 42)
 
     # --- Bound method / user method ---
 
