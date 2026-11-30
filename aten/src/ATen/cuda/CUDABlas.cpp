@@ -11,6 +11,8 @@
 #include <c10/macros/Export.h>
 #include <c10/util/irange.h>
 
+#include <algorithm>
+
 #include <ATen/cuda/detail/BLASConstants.h>
 #include <ATen/cuda/detail/CublasLtUtils.h>
 
@@ -250,6 +252,16 @@ using detail::CuBlasLtGroupedMatrixLayout;
     CUDABLAS_NONNEGINT_CHECK(bgemm<Dtype>, num_batches);  \
   } while (0)
 
+static inline bool is_sm120_skinny_gemm(int64_t m, int64_t n) {
+#ifndef USE_ROCM
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  return prop->major == 12 && prop->minor == 0 &&
+      ((m == 96 && n >= 2 && n <= 4) || (m == 192 && n == 2));
+#else
+  return false;
+#endif
+}
+
 template <typename Dtype, typename C_Dtype = Dtype>
 static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(Dtype, C_Dtype)) {
 #if defined(USE_ROCM) && ROCM_VERSION == 60400
@@ -369,18 +381,27 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
-  // on Blackwell+, we fake a n > 1 matmul when querying heuristics
-  // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
+  // On Blackwell+, fake a larger n when querying heuristics to avoid poor
+  // choices for skinny GEMMs. The launch below still uses the real descriptors.
 #ifndef USE_ROCM
-  const bool lie_to_cublaslt = mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10;
+  const bool sm120_skinny_bf16 =
+      std::is_same_v<Dtype, at::BFloat16> &&
+      std::is_same_v<C_Dtype, at::BFloat16> &&
+      num_batches == 0 && is_sm120_skinny_gemm(m, n);
+  const bool lie_to_cublaslt =
+      mask == CUBLASLT_REDUCTION_SCHEME_NONE &&
+      ((n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10) ||
+       sm120_skinny_bf16);
 #else
+  const bool sm120_skinny_bf16 = false;
   const bool lie_to_cublaslt = false;
 #endif
   if (lie_to_cublaslt) {
-     const auto fake_ldb = ldb == 1 ? 2 : ldb;
-     const auto fake_ldc = ldc == 1 ? 2 : ldc;
-     CuBlasLtMatrixLayout FakeBdesc(abType, k, 2, fake_ldb, opb == CUBLAS_OP_T);
-     CuBlasLtMatrixLayout FakeCdesc(cType, m, 2, fake_ldc);
+     const auto fake_n = sm120_skinny_bf16 ? 8 : 2;
+     const auto fake_ldb = std::max<int64_t>(ldb, fake_n);
+     const auto fake_ldc = std::max<int64_t>(ldc, fake_n);
+     CuBlasLtMatrixLayout FakeBdesc(abType, k, fake_n, fake_ldb, opb == CUBLAS_OP_T);
+     CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
      if (num_batches > 1) {
        int num_batches_as_int = static_cast<int>(num_batches);
        FakeBdesc.setAttribute(
@@ -1394,7 +1415,8 @@ void gemm_internal<at::BFloat16>(CUDABLAS_GEMM_ARGTYPES(at::BFloat16))
     preferred = at::globalContext().blasDefaultBackend();
   }
 #endif
-  if (preferred == BlasBackend::Cublaslt) {
+  // gemm_internal receives cuBLAS dimensions: m=N and n=M for F.linear.
+  if (preferred == BlasBackend::Cublaslt || is_sm120_skinny_gemm(m, n)) {
     gemm_internal_cublaslt<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
   }
   else {
