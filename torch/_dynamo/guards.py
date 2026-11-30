@@ -195,6 +195,7 @@ from .source import (
     NNModuleSource,
     NonSerializableSetGetItemSource,
     NumpyTensorSource,
+    ObjectHashSource,
     OptimizerSource,
     ScriptObjectQualifiedNameSource,
     ShapeEnvSource,
@@ -372,7 +373,6 @@ def _native_method_metadata(
 
 def _native_method_matches(value: object, expected: NativeMethodMetadata) -> bool:
     if expected.receiver_id is not None:
-        # Metadata only binds descriptors on immutable builtin classes.
         return (
             type(value) is types.BuiltinMethodType
             and value.__name__ == expected.name
@@ -415,7 +415,7 @@ def install_builtin_method_guard(
     elif filtered:
         exc.unimplemented_identity(
             f"binding prebound builtin method {source.name}: "
-            "pass the receiver and call its method inside the compiled function"
+            "to call it inside the compiled function, pass the receiver and bind its method there"
         )
     else:
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -2380,6 +2380,15 @@ class GuardBuilder(GuardBuilderBase):
                     example_value=example_value,
                     guard_manager_enum=guard_manager_enum,
                 )
+        elif istype(source, ObjectHashSource):
+            if base_guard_manager is None:
+                raise AssertionError("base_guard_manager must not be None")
+            out = base_guard_manager.lambda_manager(
+                python_lambda=object.__hash__,
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         elif istype(source, NumpyTensorSource):
             if not base_guard_manager:  # to make mypy happy
                 raise AssertionError("base_guard_manager must not be None")
