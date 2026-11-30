@@ -7690,8 +7690,11 @@
     {
       "Gb_type": "Slot lookup after a class mutation",
       "Context": "slot={name}",
-      "Explanation": "Move the class write outside the compiled region before reading this slot.",
-      "Hints": []
+      "Explanation": "Dynamo cannot resolve the slot after a pending write to its descriptor or lookup hook.",
+      "Hints": [
+        "Move the class write outside the compiled region before reading this slot.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
     }
   ],
   "GB0580": [
