@@ -131,7 +131,7 @@ def _test_cases(device, dtype):
 
 
 @instantiate_parametrized_tests
-class TestSchedulerGeneric(TestCase):
+class TestScheduler(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_why_no_fuse_names_are_lazy(self):
@@ -870,6 +870,39 @@ class TestSchedulerGeneric(TestCase):
             result = nested._plan_fusion_with(other)
 
         self.assertIsNone(result)
+
+    @inductor_config.patch(combo_kernel_max_num_nodes=16)
+    def test_combo_kernel_grouping_respects_mempool(self):
+        scheduler = Mock()
+        device = torch.device("cuda", 0)
+        pool_node1 = self._mock_base_snode("pool_node1", device)
+        pool_node2 = self._mock_base_snode("pool_node2", device)
+        default_node = self._mock_base_snode("default_node", device)
+        other_pool_node = self._mock_base_snode("other_pool_node", device)
+        scheduler._topological_sort_nodes.return_value = [
+            [pool_node1, default_node, pool_node2, other_pool_node]
+        ]
+        scheduler.node_to_stream = {
+            pool_node1: 0,
+            pool_node2: 0,
+            default_node: 0,
+            other_pool_node: 0,
+        }
+        scheduler.get_node_stream.side_effect = scheduler.node_to_stream.__getitem__
+        scheduler.node_to_mempool = {
+            pool_node1: (7, 0),
+            pool_node2: (7, 0),
+            default_node: None,
+            other_pool_node: (8, 0),
+        }
+
+        groups = ForeachKernelSchedulerNode._default_group_nodes_for_combo_kernels(
+            scheduler
+        )
+
+        self.assertEqual(
+            groups, [[pool_node1, pool_node2], [default_node], [other_pool_node]]
+        )
 
     def test_fusion_memory_update_resolves_retired_consumer(self):
         scheduler = object.__new__(Scheduler)
@@ -2730,39 +2763,6 @@ class TestSchedulerAccelerator(TestCase):
             torch.compile(fn)(torch.randn(64, 64, device=device))
         self.assertGreater(max(sizes_before_clear, default=0), 0)
         self.assertEqual(SIMDScheduling.candidate_tilings.cache_info().currsize, 0)
-
-    @inductor_config.patch(combo_kernel_max_num_nodes=16)
-    def test_combo_kernel_grouping_respects_mempool(self, device):
-        scheduler = Mock()
-        dev = torch.device(device, 0)
-        pool_node1 = self._mock_base_snode("pool_node1", dev)
-        pool_node2 = self._mock_base_snode("pool_node2", dev)
-        default_node = self._mock_base_snode("default_node", dev)
-        other_pool_node = self._mock_base_snode("other_pool_node", dev)
-        scheduler._topological_sort_nodes.return_value = [
-            [pool_node1, default_node, pool_node2, other_pool_node]
-        ]
-        scheduler.node_to_stream = {
-            pool_node1: 0,
-            pool_node2: 0,
-            default_node: 0,
-            other_pool_node: 0,
-        }
-        scheduler.get_node_stream.side_effect = scheduler.node_to_stream.__getitem__
-        scheduler.node_to_mempool = {
-            pool_node1: (7, 0),
-            pool_node2: (7, 0),
-            default_node: None,
-            other_pool_node: (8, 0),
-        }
-
-        groups = ForeachKernelSchedulerNode._default_group_nodes_for_combo_kernels(
-            scheduler
-        )
-
-        self.assertEqual(
-            groups, [[pool_node1, pool_node2], [default_node], [other_pool_node]]
-        )
 
     @inductor_config.patch(reorder_for_peak_memory=True)
     @parametrize("cpp_wrapper", (False, True))
