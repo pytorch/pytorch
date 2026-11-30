@@ -486,6 +486,29 @@ for p in threads:
 
 Note that some behaviors that user should be aware of:
 
+### Building a graph across threads
+
+Worker threads in the same process can build independent branches of a graph.
+Once the workers finish, combine their outputs and run a single backward pass:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+
+inputs = [torch.tensor(v, requires_grad=True) for v in (2.0, 3.0)]
+with ThreadPoolExecutor(max_workers=2) as pool:
+    outputs = list(pool.map(torch.square, inputs))
+
+torch.stack(outputs).sum().backward()
+print([x.grad.item() for x in inputs])  # [4.0, 6.0]
+```
+
+Gradient mode is thread-local, so operations must be recorded with gradients
+enabled in each worker. Synchronize access if a worker modifies a tensor that
+another worker reads or writes. A process pool cannot pass these outputs back
+with their autograd history intact.
+
 ### Concurrency on CPU
 
 When you run ``backward()`` or ``grad()`` via python or C++ API in multiple
