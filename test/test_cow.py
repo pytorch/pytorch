@@ -19,6 +19,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TEST_CUDA,
     TEST_CUDA_GRAPH,
+    TEST_XPU,
     TestCase,
 )
 from torch.utils._triton import has_triton
@@ -27,6 +28,15 @@ from torch.utils._triton import has_triton
 TEST_CUDAMALLOCASYNC = TEST_CUDA and (
     torch.cuda.get_allocator_backend() == "cudaMallocAsync"
 )
+
+
+def _has_graph_support(device):
+    dev_type = torch.device(device).type
+    if dev_type == "cuda":
+        return TEST_CUDA_GRAPH
+    if dev_type == "xpu":
+        return TEST_XPU
+    return False
 
 
 def _device_sleep(device, cycles=10_000_000):
@@ -55,12 +65,7 @@ def _capture(stream=None, enabled=True, device=None):
     dev = stream.device if stream is not None else (device or "cuda")
     dev_type = torch.device(dev).type
     mod = torch.get_device_module(dev_type)
-    if dev_type == "xpu":
-        graph = mod.XPUGraph()
-    elif dev_type == "cuda":
-        graph = mod.CUDAGraph()
-    else:
-        raise NotImplementedError(f"Capture not supported for device type: {dev_type}")
+    graph = mod.XPUGraph() if dev_type == "xpu" else mod.CUDAGraph()
     with mod.graph(graph, stream=stream):
         yield graph
 
@@ -120,8 +125,8 @@ class TestCOWDevice(TestCase):
 
     @parametrize("captured", [False, True])
     def test_readonly_sharing(self, device, captured):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         with _streams(device, 1) as (a,):
             existing = torch.ones(8, device=device)._lazy_clone()
             with _capture(a, captured) as graph:
@@ -141,8 +146,8 @@ class TestCOWDevice(TestCase):
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_materialize_on_another_stream(self, device, captured, pointer):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         mod = torch.get_device_module(device)
         with _streams(device, 2) as (a, b):
             inp = torch.ones(1024, device=device)
@@ -175,8 +180,8 @@ class TestCOWDevice(TestCase):
         ],  # https://github.com/intel/torch-xpu-ops/issues/6411
     )
     def test_steal_waits_for_readers(self, device, captured, lazy_read):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         mod = torch.get_device_module(device)
         with _streams(device, 3) as (a, b, c):
             inp = torch.ones(1024, device=device)
@@ -202,8 +207,8 @@ class TestCOWDevice(TestCase):
     @parametrize("captured", [False, True])
     @parametrize("pointer", [False, True])
     def test_completed_materialization_allows_stealing(self, device, captured, pointer):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         mod = torch.get_device_module(device)
         with _streams(device, 3) as (a, b, c):
             inp = torch.ones(1024, device=device)
@@ -236,8 +241,8 @@ class TestCOWDevice(TestCase):
     @parametrize("steal", [False, True])
     @parametrize("op", ["const_data_ptr", "data_ptr", "neg", "zero_", "_lazy_clone"])
     def test_completion_orders_steal_and_reuse(self, device, captured, steal, op):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         mod = torch.get_device_module(device)
         with _streams(device, 4) as (a, b, c, d):
             inp = torch.ones(1024, device=device)
@@ -302,8 +307,8 @@ class TestCOWDevice(TestCase):
     def test_pointer_materialization_preserves_older_reads(
         self, device, captured, read_before_clone, complete
     ):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         mod = torch.get_device_module(device)
         with _streams(device, 3) as (a, b, c):
             inp = torch.ones(1024, device=device)
@@ -336,8 +341,8 @@ class TestCOWDevice(TestCase):
 
     @parametrize("captured", [False, True])
     def test_completed_references_allow_chained_clones(self, device, captured):
-        if captured and not (torch.device(device).type == "cuda" and TEST_CUDA_GRAPH):
-            raise unittest.SkipTest("requires CUDA graph support")
+        if captured and not _has_graph_support(device):
+            raise unittest.SkipTest("requires graph support")
         with _streams(device, 1) as (a,):
             with _capture(a, captured) as graph:
                 x = torch.ones(1024, device=device)
