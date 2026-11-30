@@ -469,7 +469,7 @@ class TestComplexTensorGeneric(TestCase):
     # Their backward formulas need `lu_unpack`.
     @parametrize("op", ["lu_factor_ex", "lu_solve"])
     def test_linalg_backward_matches_native(self, op: str):
-        from torch._subclasses.complex_tensor import ComplexTensor
+        from torch._subclasses.complex_tensor import InterleavedComplexTensor
 
         def lu_factor_ex(a: torch.Tensor) -> tuple[torch.Tensor, ...]:
             return (torch.linalg.lu_factor_ex(a).LU,)
@@ -489,16 +489,12 @@ class TestComplexTensorGeneric(TestCase):
             return torch.autograd.grad(sum((o.abs() ** 2).sum() for o in outs), args)
 
         expected = grads(*(t.clone().requires_grad_() for t in inputs))
-        actual = grads(
-            *(ComplexTensor.from_interleaved(t).requires_grad_() for t in inputs)
-        )
+        actual = grads(*(InterleavedComplexTensor(t).requires_grad_() for t in inputs))
         for a, e in zip(actual, expected, strict=True):
-            self.assertEqual(a, e)
+            self.assertEqual(a.as_interleaved(), e)
 
-    # Their backward formulas write in-place through views, which don't alias for
-    # `ComplexTensor`, so only the forward is supported.
     @parametrize("op", ["eig", "eigh", "householder_product"])
-    def test_linalg_backward_raises(self, op: str):
+    def test_linalg_complex_tensor_grad_raises(self, op: str):
         from torch._subclasses.complex_tensor import ComplexTensor
 
         fn, shapes = {
@@ -519,7 +515,7 @@ class TestComplexTensorGeneric(TestCase):
             self.assertEqual(actual[0], expected[0])
             self.assertEqual(actual[1].abs(), expected[1].abs())
 
-        with self.assertRaisesRegex(NotImplementedError, "don't alias"):
+        with self.assertRaisesRegex(NotImplementedError, "only supports"):
             fn(*(ComplexTensor.from_interleaved(t).requires_grad_() for t in inputs))
 
     @parametrize("a_interleaved", [False, True])
@@ -544,7 +540,7 @@ class TestComplexTensorGeneric(TestCase):
         ).requires_grad_()
         xtau = InterleavedComplexTensor(tau).requires_grad_()
         if not a_interleaved:
-            with self.assertRaisesRegex(NotImplementedError, "don't alias"):
+            with self.assertRaisesRegex(NotImplementedError, "only supports"):
                 torch.linalg.householder_product(xa, xtau)
             return
 
