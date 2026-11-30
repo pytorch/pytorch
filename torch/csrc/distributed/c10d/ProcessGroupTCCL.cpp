@@ -93,6 +93,22 @@ void mpsEventWait(uint32_t eid) {
   hooks.releaseEvent(eid);
 }
 
+// The dtypes TCCL reduces; isSupportedReduceDtype checks the same set.
+#define TCCL_REDUCE_DTYPES \
+  AT_EXPAND(AT_INTEGRAL_TYPES), at::kFloat, at::kHalf, at::kBFloat16, at::kBool
+
+inline bool isSupportedReduceDtype(at::ScalarType st) {
+  return st == at::kFloat || st == at::kHalf || st == at::kBFloat16 ||
+      st == at::kChar || st == at::kShort || st == at::kInt ||
+      st == at::kLong || st == at::kByte || st == at::kBool;
+}
+
+// AVG (= SUM then x 1/world_size)
+// AVG is gated to the float dtypes
+inline bool isFloatReduceDtype(at::ScalarType st) {
+  return st == at::kFloat || st == at::kHalf || st == at::kBFloat16;
+}
+
 // Argument checks shared by the collectives, raising DistBackendError.
 // invalidArgument adapts the Utils.hpp asserts, as Gloo does; all_to_all's
 // split checks are c10d's own (checkSplitSizes), with their error type.
@@ -112,6 +128,67 @@ void checkMpsTensor(const at::Tensor& t, const char* op) {
           op,
           t.is_contiguous() ? "contiguous" : "non-contiguous",
           t.device().str()));
+}
+
+void checkReduce(const char* op, at::ScalarType st, const ReduceOp& reduceOp) {
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      reduceOp == ReduceOp::SUM || reduceOp == ReduceOp::AVG ||
+          reduceOp == ReduceOp::MIN || reduceOp == ReduceOp::MAX ||
+          reduceOp == ReduceOp::PRODUCT,
+      "TCCL ",
+      op,
+      ": only SUM, AVG, MIN, MAX and PRODUCT are supported.");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      isSupportedReduceDtype(st),
+      "TCCL ",
+      op,
+      ": dtype ",
+      st,
+      " cannot be reduced; supported: float32, float16, bfloat16, int8, "
+      "int16, int32, int64, uint8 and bool.");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      reduceOp != ReduceOp::AVG || isFloatReduceDtype(st),
+      "TCCL ",
+      op,
+      ": AVG needs float32, float16 or bfloat16 (integer AVG is undefined, as "
+      "in NCCL), got ",
+      st,
+      ". Use SUM for integer dtypes.");
+}
+
+// Typed mesh allreduce. `op` selects the reduce op (SUM/MIN/MAX/AVG)
+template <typename T>
+void runMeshAllreduce(
+    TCCLEngine& mesh,
+    at::Tensor& view,
+    ReduceOp::RedOpType op,
+    int worldSize) {
+  T* data = view.data_ptr<T>();
+  const std::size_t count = static_cast<std::size_t>(view.numel());
+  switch (op) {
+    case ReduceOp::MIN:
+      mesh.all_reduce<T, TCCLMinOp<T>>(data, count, TCCLMinOp<T>{});
+      break;
+    case ReduceOp::MAX:
+      mesh.all_reduce<T, TCCLMaxOp<T>>(data, count, TCCLMaxOp<T>{});
+      break;
+    case ReduceOp::PRODUCT:
+      mesh.all_reduce<T, TCCLProdOp<T>>(data, count, TCCLProdOp<T>{});
+      break;
+    // SUM or AVG
+    default:
+      mesh.all_reduce<T, TCCLSumOp<T>>(data, count, TCCLSumOp<T>{});
+      break;
+  }
+  if (op == ReduceOp::AVG) {
+    const float inv = 1.0f / static_cast<float>(worldSize);
+    for (std::size_t i = 0; i < count; ++i) {
+      data[i] = static_cast<T>(static_cast<float>(data[i]) * inv);
+    }
+  }
 }
 
 } // namespace
@@ -361,6 +438,12 @@ void ProcessGroupTCCL::runLoop() {
   }
 }
 
+// enqueueCollective
+//
+// Shared async scaffold. Record the MPS event on the calling thread
+// (non-blocking commitAndContinue keeps the serial queue free so autograd / DDP
+// overlap the RDMA transfer), enqueue a lambda that waits the event and runs
+// `fn` on the worker, return a TCCLWork the caller blocks on via wait().
 std::string ProcessGroupTCCL::refusedMessage() const {
   return "TCCL: an earlier operation on this process group failed (" +
       brokenReason_ +
@@ -388,6 +471,51 @@ void ProcessGroupTCCL::markBroken(const std::exception_ptr& ep) {
     }
   }
   broken_.store(true);
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueCollective(
+    OpType opType,
+    std::vector<at::Tensor> outputs,
+    std::function<void()> fn) {
+  // A collective would run before the batch's deferred sends and recvs. With no
+  // p2p recorded it runs as usual (the coalescing manager's fast path).
+  if (coalescing_ && !coalescedOps_.empty()) {
+    const auto ep = std::make_exception_ptr(C10_BUILD_ERROR(
+        DistBackendError,
+        "TCCL: a batch of sends and recvs cannot also run a collective; "
+        "the batch is dropped."));
+    closeCoalescing(ep);
+    std::rethrow_exception(ep);
+  }
+  TORCH_CHECK_WITH(DistBackendError, !broken_.load(), refusedMessage());
+  const uint32_t mpsEventId = mpsEventRecord();
+  const uint64_t mySeq = ++seq_;
+  auto work = c10::make_intrusive<TCCLWork>(opType, mySeq, std::move(outputs));
+  {
+    std::lock_guard<std::mutex> lock(workMutex_);
+    workQueue_.push_back(Task{
+        [this, mpsEventId, fn = std::move(fn), work]() mutable {
+          std::exception_ptr ep;
+          try {
+            // Block only this worker until the GPU flushes writes to the
+            // inputs
+            mpsEventWait(mpsEventId);
+            // The group may have broken while this work was queued.
+            TORCH_CHECK_WITH(
+                DistBackendError, !broken_.load(), refusedMessage());
+            fn();
+          } catch (...) {
+            ep = std::current_exception();
+            markBroken(ep);
+          }
+          // Store any exception and wake threads blocked on Work::wait().
+          work->finishWork(ep);
+        },
+        std::nullopt,
+        std::nullopt});
+  }
+  workCV_.notify_one();
+  return work;
 }
 
 c10::intrusive_ptr<Work> ProcessGroupTCCL::enqueueP2p(P2POp op) {
@@ -507,6 +635,87 @@ void ProcessGroupTCCL::runP2p(Task first) {
       finishP2p(*task.p2p, ep);
     }
   }
+}
+
+// allreduce
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::allreduce(
+    std::vector<at::Tensor>& tensors,
+    const AllreduceOptions& opts) {
+  assertSingleElementInput(invalidArgument("allreduce"), tensors);
+  auto& tensor = tensors[0];
+  checkMpsTensor(tensor, "allreduce");
+  checkReduce("allreduce", tensor.scalar_type(), opts.reduceOp);
+
+  const ReduceOp::RedOpType op = opts.reduceOp;
+  const int worldSize = size_;
+  const at::ScalarType st = tensor.scalar_type();
+  return enqueueCollective(
+      OpType::ALLREDUCE,
+      std::vector<at::Tensor>{tensor},
+      [this, tensor, op, worldSize, st]() mutable {
+        at::Tensor cpuView = mpsSharedCpuView(tensor);
+        AT_DISPATCH_V2(
+            st,
+            "tccl_allreduce",
+            AT_WRAP([&] {
+              runMeshAllreduce<scalar_t>(*engine_, cpuView, op, worldSize);
+            }),
+            TCCL_REDUCE_DTYPES);
+      });
+}
+
+// broadcast
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::broadcast(
+    std::vector<at::Tensor>& tensors,
+    const BroadcastOptions& opts) {
+  const auto invalid = invalidArgument("broadcast");
+  assertSingleElementInput(invalid, tensors);
+  auto& tensor = tensors[0];
+  checkMpsTensor(tensor, "broadcast");
+  assertRootRank(invalid, opts.rootRank, size_);
+  assertRootTensor(invalid, opts.rootTensor, 1);
+  // Byte-copy collective - any dtype. DDP construction broadcasts int32/int64
+  // metadata tensors through this path.
+  const int root = opts.rootRank;
+  return enqueueCollective(
+      OpType::BROADCAST,
+      std::vector<at::Tensor>{tensor},
+      [this, tensor, root]() mutable {
+        at::Tensor view = mpsSharedCpuView(tensor);
+        const std::size_t nbytes = static_cast<std::size_t>(view.nbytes());
+        engine_->broadcast(view.data_ptr(), nbytes, root);
+      });
+}
+
+c10::intrusive_ptr<Work> ProcessGroupTCCL::reduce(
+    std::vector<at::Tensor>& tensors,
+    const ReduceOptions& opts) {
+  const auto invalid = invalidArgument("reduce");
+  assertSingleElementInput(invalid, tensors);
+  auto& tensor = tensors[0];
+  checkMpsTensor(tensor, "reduce");
+  assertRootRank(invalid, opts.rootRank, size_);
+  checkReduce("reduce", tensor.scalar_type(), opts.reduceOp);
+  // Runs as all-reduce - reduced value on every rank (reduce guarantees only
+  // the root). rootRank is validated, not used in the reduction.
+  const ReduceOp::RedOpType op = opts.reduceOp;
+  const int worldSize = size_;
+  const at::ScalarType st = tensor.scalar_type();
+  return enqueueCollective(
+      OpType::REDUCE,
+      std::vector<at::Tensor>{tensor},
+      [this, tensor, op, worldSize, st]() mutable {
+        at::Tensor cpuView = mpsSharedCpuView(tensor);
+        AT_DISPATCH_V2(
+            st,
+            "tccl_allreduce",
+            AT_WRAP([&] {
+              runMeshAllreduce<scalar_t>(*engine_, cpuView, op, worldSize);
+            }),
+            TCCL_REDUCE_DTYPES);
+      });
 }
 
 void ProcessGroupTCCL::checkP2p(
