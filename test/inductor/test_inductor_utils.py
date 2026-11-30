@@ -202,22 +202,22 @@ class TestBench(TestCase):
             )
 
 
-class TestBenchCuda(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestBenchAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    def _bench_fn(self):
-        x = torch.rand(1024, 10).to("cuda").half()
-        w = torch.rand(512, 10).to("cuda").half()
+    def _bench_fn(self, device):
+        x = torch.rand(1024, 10, device=device).half()
+        w = torch.rand(512, 10, device=device).half()
         return functools.partial(torch.nn.functional.linear, x, w)
 
     @requires_triton()
-    def test_benchmarker(self):
-        res = benchmarker.benchmark_gpu(self._bench_fn())
+    def test_benchmarker(self, device):
+        res = benchmarker.benchmark_gpu(self._bench_fn(device))
         log.warning("do_bench result: %s", res)
         self.assertGreater(res, 0)
 
-    def test_do_bench_using_profiling(self):
-        res = do_bench_using_profiling(self._bench_fn())
+    def test_do_bench_using_profiling(self, device):
+        res = do_bench_using_profiling(self._bench_fn(device))
         log.warning("do_bench_using_profiling result: %s", res)
         self.assertGreater(res, 0)
 
@@ -279,7 +279,7 @@ class TestReinterpretView(TestCase):
         self.assertEqual(str(result), expected)
 
 
-instantiate_device_type_tests(TestBenchCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestBenchAccelerator, globals(), except_for="cpu")
 
 
 if __name__ == "__main__":
