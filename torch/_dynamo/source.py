@@ -685,6 +685,21 @@ class NegateSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class ObjectHashSource(ChainedSource):
+    """The default identity hash of a live object, independent of instance attributes."""
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        obj_type = AttrSource(ImportSource("builtins"), "object")
+        codegen.add_push_null(lambda: codegen(AttrSource(obj_type, "__hash__")))
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    @property
+    def _name_template(self) -> str:
+        return "object.__hash__({0})"
+
+
+@dataclass_with_cached_hash(frozen=True)
 class ConvertIntSource(ChainedSource):
     def __post_init__(self) -> None:
         if self.base is None:
