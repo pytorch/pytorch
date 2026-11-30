@@ -79,4 +79,9 @@ def delete_missing_value_fn():
 
 
 def builtin_only_fn(x):
-    return len(x) + abs(int(x.sum()))
+    return len(x) + abs(-1)
+
+
+@torch.compiler.nested_compile_region(max_reuse_entries=8)
+def nested_region_fn(x):
+    return x + nested_region_pending_value

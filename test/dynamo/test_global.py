@@ -982,8 +982,26 @@ class TestDeleteGlobal(torch._dynamo.test_case.TestCase):
             with mock.patch.object(
                 InliningInstructionTranslator, "get_globals_source_and_value", spy
             ):
-                torch.compile(fn, backend="eager", fullgraph=True)(x)
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt_fn(x), fn(x))
             self.assertEqual(calls, [])
+
+    def test_inlined_pending_global_read_blocks_nested_region_reuse(self):
+        with crossfile_globals() as mod:
+            name = "nested_region_pending_value"
+
+            def fn(x):
+                mod.nested_region_pending_value = x
+                a = mod.nested_region_fn(x)
+                mod.nested_region_pending_value = x * 2
+                b = mod.nested_region_fn(x)
+                return a + b
+
+            x = torch.ones(2)
+            expected = fn(x).clone()
+            mod.__dict__.pop(name, None)
+            torch._dynamo.reset()
+            self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), expected)
 
     def test_delete_missing_global_read_after_caught_failed_del(self):
         with mock.patch.dict(globals()):

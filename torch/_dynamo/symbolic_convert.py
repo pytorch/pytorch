@@ -6680,7 +6680,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             return
         side_effects = self.output.side_effects
         if name not in self.f_globals:
-            # Only a pending inlined store/delete can make a name absent from
+            # A pending module-global mutation can make a name absent from
             # f_globals resolve to something other than a builtin. Check the
             # registered module's VT directly so builtin loads skip source and
             # VariableBuilder work (and the guards/aliases they install).
@@ -6699,6 +6699,12 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if side_effects.has_pending_mutation_of_attr(fglobals_vt, name):
             if self._global_deleted_in_trace(fglobals_vt, name):
                 return self.load_builtin(inst)
+            # Record the source the mutation was stored under so a nested region
+            # cannot reuse a subgraph with an earlier pending value baked in.
+            if fglobals_vt.source is not None:
+                self.output.current_tracer.traced_sources.add(
+                    AttrSource(fglobals_vt.source, name)
+                )
             self.push(side_effects.load_attr(fglobals_vt, name))
             return
         value = self.f_globals[name]
