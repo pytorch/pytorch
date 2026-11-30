@@ -4,6 +4,7 @@
 
 import math
 from collections.abc import MutableMapping
+from typing import cast
 
 import torch
 from torch import Tensor
@@ -416,28 +417,36 @@ def _multi_tensor_muon(
         if g.ndim != 2:
             raise ValueError("Param gradient must be a 2D matrix")
 
-    torch._foreach_lerp_(muon_momentum_bufs, grads, 1 - momentum)
-    if nesterov:
-        updates = list(torch._foreach_lerp(grads, muon_momentum_bufs, momentum))
-    else:
-        updates = list(muon_momentum_bufs)
-
-    updates = _multi_tensor_zeropower_via_newtonschulz(
-        updates, ns_coefficients, ns_steps, eps
+    grouped_tensors = Optimizer._group_tensors_by_device_and_dtype(
+        [params, grads, muon_momentum_bufs]  # type: ignore[list-item]
     )
+    for (device_params_, device_grads_, device_bufs_), _ in grouped_tensors.values():
+        device_params = cast(list[Tensor], device_params_)
+        device_grads = cast(list[Tensor], device_grads_)
+        device_bufs = cast(list[Tensor], device_bufs_)
 
-    torch._foreach_mul_(params, 1 - lr * weight_decay)
+        torch._foreach_lerp_(device_bufs, device_grads, 1 - momentum)
+        if nesterov:
+            updates = list(torch._foreach_lerp(device_grads, device_bufs, momentum))
+        else:
+            updates = list(device_bufs)
 
-    # Group the add by shape: the adjusted lr depends on the shape, and
-    # _foreach_add_ takes a single alpha per call.
-    add_groups: dict[tuple[int, int], list[int]] = {}
-    for i, p in enumerate(params):
-        add_groups.setdefault((p.size(0), p.size(1)), []).append(i)
-    for indices in add_groups.values():
-        group_params = [params[i] for i in indices]
-        group_updates = [updates[i] for i in indices]
-        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, group_params[0].shape)
-        torch._foreach_add_(group_params, group_updates, alpha=-adjusted_lr)
+        updates = _multi_tensor_zeropower_via_newtonschulz(
+            updates, ns_coefficients, ns_steps, eps
+        )
+
+        torch._foreach_mul_(device_params, 1 - lr * weight_decay)
+
+        # Group the add by shape: the adjusted lr depends on the shape, and
+        # _foreach_add_ takes a single alpha per call.
+        add_groups: dict[tuple[int, int], list[int]] = {}
+        for i, p in enumerate(device_params):
+            add_groups.setdefault((p.size(0), p.size(1)), []).append(i)
+        for indices in add_groups.values():
+            group_params = [device_params[i] for i in indices]
+            group_updates = [updates[i] for i in indices]
+            adjusted_lr = _adjust_lr(lr, adjust_lr_fn, group_params[0].shape)
+            torch._foreach_add_(group_params, group_updates, alpha=-adjusted_lr)
 
 
 @_disable_dynamo_if_unsupported(single_tensor_fn=_single_tensor_muon)
