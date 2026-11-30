@@ -398,9 +398,9 @@ void syncStreamsOnDevice(DeviceIndex device) {
     for (const auto p : c10::irange(max_compile_time_stream_priorities)) {
       for (const auto offset : c10::irange(kStreamsPerPool)) {
         const auto i = (kStreamsDefaultIndex + offset) % kStreamsPerPool;
-        auto& stream = streams[device][p][i];
-        if (stream.test_once()) {
-          stream->wait_and_throw();
+        auto& flag = stream_flags[device][p][i];
+        if (flag.test_once()) {
+          streams[device][p][i]->wait_and_throw();
         } else {
           break;
         }

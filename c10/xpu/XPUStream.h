@@ -25,8 +25,8 @@ namespace c10::xpu {
  * that queue cannot run concurrently.
  *
  * Queues are created lazily, one at a time, when first requested. The first
- * queue created in each pool is at index 3, followed by index0, index 1, and so
- * on. Queues that have not yet been requested are not created.
+ * queue created in each pool is at index 31, followed by index 0, index 1, and
+ * so on. Queues that have not yet been requested are not created.
  *
  * It is safe to enqueue a kernel on the same queue from two different
  * threads as the SYCL specification described.
