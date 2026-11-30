@@ -223,8 +223,8 @@ class TestReinplacingPassCorrectness(InductorTestCase):
 
         inputs = (torch.arange(10, dtype=torch.float32), torch.full((10,), 10.0))
         gm = make_fx(f, tracing_mode="fake")(*inputs)
-        candidate = next(
-            node for node in gm.graph.nodes if node.target is aten.index_put.default
+        (candidate,) = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
         )
         fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
         with V.set_fake_mode(fake_mode):
@@ -237,48 +237,13 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         )
         self._assert_graph_matches(gm, f, inputs)
 
-    @parametrize(
-        "reader",
-        [
-            "storage_relative",
-            "logical",
-            "split",
-            "subgraph",
-            "ordering_only",
-            "forwarded_split",
-            "opaque",
-            "storage_extent",
-        ],
-    )
-    def test_input_view_result_preserves_readers(self, reader):
+    def _check_input_view_result_reader(
+        self, read, *, view=None, prepare_graph=None, expect_inplace=False
+    ):
         def f(x, indices, values, replacement):
-            updated = aten.index_put.default(
-                x.view_as(x)
-                if reader == "forwarded_split"
-                else x[:6]
-                if reader == "storage_extent"
-                else x[2:],
-                [indices],
-                values,
-            )
-            if reader == "storage_extent":
-                result = storage_size_sensitive(updated)
-            elif reader == "opaque":
-                result = offset_sensitive(updated)
-            elif reader == "storage_relative":
-                result = aten.as_strided.default(updated, [1], [1], 0).clone()
-            elif reader in ("logical", "ordering_only"):
-                result = updated.view(-1).clone()
-            elif reader in ("split", "forwarded_split"):
-                result = aten.split.Tensor(updated, 1, 0)
-            else:
-                inner = make_fx(
-                    lambda value: aten.as_strided.default(value, [1], [1], 0).clone(),
-                    tracing_mode="fake",
-                )(torch.arange(6, dtype=torch.float32))
-                result = torch.ops.higher_order.control_deps((), inner, updated)
-            if reader == "ordering_only":
-                replacement.neg()
+            input_view = x[2:] if view is None else view(x)
+            updated = aten.index_put.default(input_view, [indices], values)
+            result = read(updated, replacement)
             x.copy_(replacement)
             return result
 
@@ -289,47 +254,215 @@ class TestReinplacingPassCorrectness(InductorTestCase):
             torch.full((8,), -1.0),
         )
         gm = make_fx(f, tracing_mode="fake")(*inputs)
-        if reader == "subgraph":
-            view = next(
-                n for n in gm.graph.nodes if n.target is aten.as_strided.default
+        if prepare_graph is not None:
+            prepare_graph(gm)
+        (candidate,) = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
+        )
+        reinplace_inplaceable_ops_core(gm.graph)
+        expected = aten.index_put_.default if expect_inplace else aten.index_put.default
+        self.assertIs(candidate.target, expected)
+        self._assert_graph_matches(gm, f, inputs)
+
+    def test_input_view_result_preserves_storage_relative_reader(self):
+        self._check_input_view_result_reader(
+            lambda updated, _: aten.as_strided.default(updated, [1], [1], 0).clone()
+        )
+
+    def test_input_view_result_allows_logical_reader(self):
+        self._check_input_view_result_reader(
+            lambda updated, _: updated.view(-1).clone(), expect_inplace=True
+        )
+
+    def _return_whole_split(self, gm):
+        (parts,) = gm.graph.find_nodes(op="call_function", target=aten.split.Tensor)
+        gm.graph.output_node().update_arg(0, parts)
+        gm.graph.eliminate_dead_code()
+        return parts
+
+    def test_input_view_result_preserves_returned_split(self):
+        self._check_input_view_result_reader(
+            lambda updated, _: aten.split.Tensor(updated, 1, 0),
+            prepare_graph=self._return_whole_split,
+        )
+
+    def test_input_view_result_preserves_forwarded_split(self):
+        def prepare(gm):
+            parts = self._return_whole_split(gm)
+            with gm.graph.inserting_after(parts):
+                kept = gm.graph.call_function(operator.getitem, ((parts,), 0))
+                kept.meta = parts.meta.copy()
+            gm.graph.output_node().update_arg(0, kept)
+            preserve_node_ordering(gm.graph, {kept: OrderedSet()})
+            self.assertTrue(
+                gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.higher_order.control_deps
+                )
+            )
+
+        self._check_input_view_result_reader(
+            lambda updated, _: aten.split.Tensor(updated, 1, 0),
+            view=lambda x: x.view_as(x),
+            prepare_graph=prepare,
+        )
+
+    def test_input_view_result_preserves_subgraph_reader(self):
+        def read(updated, _):
+            inner = make_fx(
+                lambda value: aten.as_strided.default(value, [1], [1], 0).clone(),
+                tracing_mode="fake",
+            )(torch.arange(6, dtype=torch.float32))
+            return torch.ops.higher_order.control_deps((), inner, updated)
+
+        def prepare(gm):
+            (view,) = gm.graph.find_nodes(
+                op="call_function", target=aten.as_strided.default
             )
             preserve_node_ordering(gm.graph, {view: OrderedSet()})
-            self.assertNotIn(
-                aten.as_strided.default, [n.target for n in gm.graph.nodes]
+            self.assertFalse(
+                gm.graph.find_nodes(op="call_function", target=aten.as_strided.default)
             )
-        elif reader == "ordering_only":
-            updated = next(
-                n for n in gm.graph.nodes if n.target is aten.index_put.default
+            self.assertTrue(
+                gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.higher_order.control_deps
+                )
             )
-            independent = next(
-                n for n in gm.graph.nodes if n.target is aten.neg.default
+
+        self._check_input_view_result_reader(read, prepare_graph=prepare)
+
+    def test_input_view_result_ignores_ordering_only_reader(self):
+        def read(updated, replacement):
+            result = updated.view(-1).clone()
+            replacement.neg()
+            return result
+
+        def prepare(gm):
+            (updated,) = gm.graph.find_nodes(
+                op="call_function", target=aten.index_put.default
+            )
+            (independent,) = gm.graph.find_nodes(
+                op="call_function", target=aten.neg.default
             )
             preserve_node_ordering(gm.graph, {independent: OrderedSet([updated])})
-        if reader in ("subgraph", "ordering_only"):
-            self.assertIn(
-                torch.ops.higher_order.control_deps, [n.target for n in gm.graph.nodes]
-            )
-        if reader in ("split", "forwarded_split"):
-            parts = next(n for n in gm.graph.nodes if n.target is aten.split.Tensor)
-            next(n for n in gm.graph.nodes if n.op == "output").update_arg(0, parts)
-            gm.graph.eliminate_dead_code()
-            if reader == "forwarded_split":
-                with gm.graph.inserting_after(parts):
-                    kept = gm.graph.call_function(operator.getitem, ((parts,), 0))
-                    kept.meta = parts.meta.copy()
-                next(n for n in gm.graph.nodes if n.op == "output").update_arg(0, kept)
-                preserve_node_ordering(gm.graph, {kept: OrderedSet()})
-                self.assertIn(
-                    torch.ops.higher_order.control_deps,
-                    [n.target for n in gm.graph.nodes],
+            self.assertTrue(
+                gm.graph.find_nodes(
+                    op="call_function", target=torch.ops.higher_order.control_deps
                 )
+            )
+
+        self._check_input_view_result_reader(
+            read, prepare_graph=prepare, expect_inplace=True
+        )
+
+    def test_input_view_result_preserves_opaque_reader(self):
+        self._check_input_view_result_reader(
+            lambda updated, _: offset_sensitive(updated)
+        )
+
+    def test_input_view_result_preserves_storage_extent_reader(self):
+        self._check_input_view_result_reader(
+            lambda updated, _: storage_size_sensitive(updated), view=lambda x: x[:6]
+        )
+
+    @parametrize("whole_container", [False, True])
+    def test_input_view_result_container_reader(self, whole_container):
+        def f(x, y, replacement):
+            updated = x.view(2, 4).index_put((torch.tensor([0]),), torch.ones(1, 4))
+            answer = updated.square()
+            x.copy_(replacement)
+            return answer, (updated, y) if whole_container else y.square()
+
+        inputs = (torch.arange(8.0), torch.arange(4.0), torch.full((8,), 9.0))
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        (candidate,) = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
+        )
+        (overwrite,) = gm.graph.find_nodes(
+            op="call_function", target=aten.copy_.default
+        )
+        _, y, _ = gm.graph.find_nodes(op="placeholder")
+        with gm.graph.inserting_before(overwrite):
+            packed = gm.graph.call_function(operator.getitem, (((candidate, y),), 0))
+            packed.meta["val"] = (candidate.meta["val"], y.meta["val"])
+        output = gm.graph.output_node()
+        answer, other = output.args[0]
+        if whole_container:
+            output.update_arg(0, (answer, packed))
+        else:
+            with gm.graph.inserting_before(other):
+                selected = gm.graph.call_function(operator.getitem, (packed, 1))
+                selected.meta["val"] = y.meta["val"]
+            other.update_arg(0, selected)
+        self._assert_graph_matches(gm, f, inputs)
         reinplace_inplaceable_ops_core(gm.graph)
-        targets = [n.target for n in gm.graph.nodes]
-        self.assertIn(
-            aten.index_put_.default
-            if reader in ("logical", "ordering_only")
-            else aten.index_put.default,
-            targets,
+        self.assertIs(
+            candidate.target,
+            aten.index_put.default if whole_container else aten.index_put_.default,
+        )
+        self._assert_graph_matches(gm, f, inputs)
+
+    @parametrize(
+        "live_leaf",
+        [
+            subtest(0, name="updated"),
+            subtest(1, name="unchanged"),
+            subtest(None, name="whole"),
+        ],
+    )
+    def test_reinplace_refreshes_mixed_container_storage(self, live_leaf):
+        def f(x, y, indices, values):
+            other = y.cos()
+            first = x.sin().index_put((indices,), values)
+            updated_first = first.index_put((indices,), values + 10)
+            updated_other = other.index_put((indices,), values + 20)
+            packed = (first, other)
+            live = packed if live_leaf is None else packed[live_leaf]
+            return updated_first, updated_other, live
+
+        inputs = (
+            torch.arange(4.0),
+            torch.arange(4.0) + 10,
+            torch.tensor([0, 2]),
+            torch.tensor([1.0, 2.0]),
+        )
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        first, later_first, later_other = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
+        )
+        first_dst = first.args[0]
+        other = later_other.args[0]
+        old_storage = get_node_storage(first)
+        first_storage = get_node_storage(first_dst)
+        other_storage = get_node_storage(other)
+        self.assertEqual(
+            len(OrderedSet([old_storage, first_storage, other_storage])), 3
+        )
+
+        with gm.graph.inserting_before(later_first):
+            packed = gm.graph.call_function(operator.getitem, (((first, other),), 0))
+            packed.meta["val"] = (first.meta["val"], other.meta["val"])
+        output = gm.graph.output_node()
+        live = packed
+        if live_leaf is not None:
+            with gm.graph.inserting_before(output):
+                live = gm.graph.call_function(operator.getitem, (packed, live_leaf))
+                live.meta["val"] = packed.meta["val"][live_leaf]
+        output.update_arg(0, (*output.args[0][:2], live))
+
+        self._assert_graph_matches(gm, f, inputs)
+        reinplace_inplaceable_ops_core(gm.graph)
+        self.assertIs(first.target, aten.index_put_.default)
+        self.assertEqual(
+            tuple(t.untyped_storage()._cdata for t in packed.meta["val"]),
+            (first_storage, other_storage),
+        )
+        self.assertIs(
+            later_first.target,
+            aten.index_put_.default if live_leaf == 1 else aten.index_put.default,
+        )
+        self.assertIs(
+            later_other.target,
+            aten.index_put_.default if live_leaf == 0 else aten.index_put.default,
         )
         self._assert_graph_matches(gm, f, inputs)
 
@@ -362,12 +495,11 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         with V.set_fake_mode(fake_mode):
             reinplace_inplaceable_ops(updater, gm.graph)
 
-        input_node = next(n for n in gm.graph.nodes if n.op == "placeholder")
+        input_node, *_ = gm.graph.find_nodes(op="placeholder")
         rows_written_to_input = [
             n.args[0].args[2]
-            for n in gm.graph.nodes
-            if n.target is aten.copy_.default
-            and n.args[0].target is aten.select.int
+            for n in gm.graph.find_nodes(op="call_function", target=aten.copy_.default)
+            if n.args[0].target is aten.select.int
             and get_node_storage(n.args[0]) == get_node_storage(input_node)
         ]
         self.assertIn(0, rows_written_to_input)
@@ -1351,16 +1483,12 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         expected = (*values, torch.ones_like(x)) if keep_original else values
         self.assertEqual(gm(x), expected)
 
-    @parametrize("operator_kind", ["index_put"])
-    def test_reinplace_reshape_preserves_result_aliasing(self, operator_kind):
+    def test_reinplace_reshape_preserves_result_aliasing(self):
         def f(x, replacement):
             view = x.view(2, 4)[:, :2]
-            if operator_kind == "foreach":
-                updated = torch._foreach_add([view], 1.0)[0]
-            else:
-                updated = aten.index_put.default(
-                    view, [torch.tensor([0])], torch.tensor([[1.0, 2.0]])
-                )
+            updated = aten.index_put.default(
+                view, [torch.tensor([0])], torch.tensor([[1.0, 2.0]])
+            )
             flat = updated.reshape(4)
             flat.add_(100.0)
             answer = updated.square()
@@ -1369,72 +1497,49 @@ class TestReinplacingPassCorrectness(InductorTestCase):
 
         inputs = (torch.arange(8, dtype=torch.float32), torch.full((8,), 9.0))
         gm = make_fx(f, tracing_mode="fake")(*inputs)
-        functional = (
-            aten._foreach_add.Scalar
-            if operator_kind == "foreach"
-            else aten.index_put.default
+        (candidate,) = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
         )
-        candidate = next(node for node in gm.graph.nodes if node.target is functional)
-        result = (
-            next(node for node in candidate.users if node.target is operator.getitem)
-            if operator_kind == "foreach"
-            else candidate
-        )
-        mutated_input = (
-            candidate.args[0][0] if operator_kind == "foreach" else candidate.args[0]
-        )
+        mutated_input = candidate.args[0]
         self.assertEqual(mutated_input.meta["val"].stride(), (4, 1))
-        self.assertEqual(result.meta["val"].stride(), (2, 1))
+        self.assertEqual(candidate.meta["val"].stride(), (2, 1))
         flat = next(
             node
             for node in gm.graph.nodes
-            if node.target is aten.view.default and node.args[0] is result
+            if node.target is aten.view.default and node.args[0] is candidate
         )
         # Keep explicit reshape, whose alias/copy behavior depends on strides.
         flat.target = aten.reshape.default
-        self.assertEqual(get_node_storage(flat), get_node_storage(result))
+        self.assertEqual(get_node_storage(flat), get_node_storage(candidate))
         self._assert_graph_matches(gm, f, inputs)
         fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
         with V.set_fake_mode(fake_mode):
             reinplace_inplaceable_ops_core(
                 gm.graph, fake_tensor_updater=FakeTensorUpdater(gm)
             )
-        self.assertIs(candidate.target, functional)
+        self.assertIs(candidate.target, aten.index_put.default)
         self._assert_graph_matches(gm, f, inputs)
 
-    @parametrize("operator_kind", ["index_put"])
-    def test_reinplace_missing_alias_metadata_preserves_result(self, operator_kind):
+    def test_reinplace_missing_alias_metadata_preserves_result(self):
         def f(x, replacement):
-            if operator_kind == "foreach":
-                updated = torch._foreach_add([x], 0.5)[0]
-            else:
-                updated = aten.index_put.default(
-                    x, [torch.tensor([0])], torch.tensor([2.5])
-                )
+            updated = aten.index_put.default(
+                x, [torch.tensor([0])], torch.tensor([2.5])
+            )
             saved = aten.alias.default(updated)
             x.copy_(replacement)
             return saved
 
         inputs = (torch.tensor([2.0]), torch.tensor([9.0]))
         gm = make_fx(f, tracing_mode="fake")(*inputs)
-        functional = (
-            aten._foreach_add.Scalar
-            if operator_kind == "foreach"
-            else aten.index_put.default
-        )
-        candidate = next(node for node in gm.graph.nodes if node.target is functional)
-        result = (
-            next(node for node in candidate.users if node.target is operator.getitem)
-            if operator_kind == "foreach"
-            else candidate
+        (candidate,) = gm.graph.find_nodes(
+            op="call_function", target=aten.index_put.default
         )
         saved = next(
             node for node in gm.graph.nodes if node.target is aten.alias.default
         )
-        self.assertEqual(get_node_storage(saved), get_node_storage(result))
+        self.assertEqual(get_node_storage(saved), get_node_storage(candidate))
         saved.meta.pop("val")
         self.assertIn("val", candidate.meta)
-        self.assertIn("val", result.meta)
         self.assertNotIn("val", saved.meta)
         self._assert_graph_matches(gm, f, inputs)
         fake_mode = detect_fake_mode([node.meta.get("val") for node in gm.graph.nodes])
@@ -1442,7 +1547,7 @@ class TestReinplacingPassCorrectness(InductorTestCase):
             reinplace_inplaceable_ops_core(
                 gm.graph, fake_tensor_updater=FakeTensorUpdater(gm)
             )
-        self.assertIs(candidate.target, functional)
+        self.assertIs(candidate.target, aten.index_put.default)
         self._assert_graph_matches(gm, f, inputs)
 
     @parametrize("enable_v2", [False, True])
@@ -1987,9 +2092,11 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         x = torch.arange(8, dtype=torch.float32)
         replacement = torch.full_like(x, 9.0)
         gm = make_fx(f, tracing_mode="fake")(x, replacement)
-        wrapper = next(n for n in gm.graph.nodes if n.target is auto_functionalized)
-        squared = next(n for n in gm.graph.nodes if n.target is aten.pow.Tensor_Scalar)
-        output = next(n for n in gm.graph.nodes if n.op == "output")
+        (wrapper,) = gm.graph.find_nodes(op="call_function", target=auto_functionalized)
+        (squared,) = gm.graph.find_nodes(
+            op="call_function", target=aten.pow.Tensor_Scalar
+        )
+        output = gm.graph.output_node()
         # Preserve a direct tuple use instead of make_fx's flattened getitems.
         output.args = ((wrapper, squared),)
         with V.set_fake_mode(
