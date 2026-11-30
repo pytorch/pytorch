@@ -1,6 +1,8 @@
 import csv
 import math
 import sys
+import platform
+import subprocess
 
 import torch
 from torch.utils import benchmark
@@ -10,6 +12,9 @@ CONDS = [1e1, 1e3, 1e5, 1e7]
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32, "float64": torch.float64}
 DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
 norm = torch.linalg.norm
+torch.manual_seed(0)
+chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+macos = platform.mac_ver()[0]
 
 
 def make_problem(n, cond):
@@ -20,7 +25,7 @@ def make_problem(n, cond):
 
 
 out = sys.argv[1] if len(sys.argv) > 1 else "results.csv"
-fields = ["device", "dtype", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch"]
+fields = ["device", "dtype", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch", "chip", "macos"]
 
 with open(out, "w", newline="") as f:
     """
@@ -39,8 +44,7 @@ with open(out, "w", newline="") as f:
                 x_ref = torch.linalg.solve(A_r, b_r)
 
                 for dev in DEVICES:
-                    row = dict(device=dev, dtype=dname, n=n, cond=cond,
-                               torch=torch.__version__)
+                    row = dict(device=dev, dtype=dname, n=n, cond=cond, torch=torch.__version__, chip=chip, macos=macos)
                     try:
                         A, b = A64.to(dt).to(dev), b64.to(dt).to(dev)
                         x = torch.linalg.solve(A, b)
@@ -51,7 +55,7 @@ with open(out, "w", newline="") as f:
                         row["ms"] = t.blocked_autorange(min_run_time=0.2).median * 1e3
                     except Exception as e:
                         msg = " ".join(str(e).split())
-                        row["error"] = f"{type(e).__name__}: {msg[:400]}"
+                        row["error"] = f"{type(e).__name__}: {msg[:1000]}"
 
                     writer.writerow(row)
                     f.flush()
