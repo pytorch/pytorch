@@ -147,6 +147,58 @@ def _effective_numerics():
 
 @instantiate_parametrized_tests
 class StrictNumericsConfigTest(TestCase):
+    @unittest.skipUnless(HAS_CUDA_AND_TRITON, "requires CUDA Triton backend")
+    @parametrize("strict_pointwise", (False, True))
+    @parametrize("device_type", ("cuda", "hip", "xpu"))
+    @parametrize(
+        "missing_option",
+        (
+            "all",
+            "enable_precise_libdevice",
+            "enable_libdevice_fp64_fusion",
+            "libdevice_fp64_fusion_roots",
+        ),
+    )
+    def test_compile_options_require_scoped_libdevice_support(
+        self, strict_pointwise, device_type, missing_option
+    ):
+        import triton
+
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        tuner = mock.Mock(device_props=mock.Mock(type=device_type))
+        cfg = triton.Config({})
+        meta = {
+            "num_warps": 4,
+            "num_stages": 1,
+            "debug": False,
+            "strict_pointwise": strict_pointwise,
+        }
+        capabilities = {
+            "enable_precise_libdevice": False,
+            "enable_libdevice_fp64_fusion": False,
+            "libdevice_fp64_fusion_roots": (),
+        }
+        if missing_option == "all":
+            capabilities.clear()
+        else:
+            del capabilities[missing_option]
+        with mock.patch(
+            "triton.backends.nvidia.compiler.CUDAOptions",
+            new=type("CUDAOptions", (), capabilities),
+        ):
+            if device_type == "cuda" and strict_pointwise:
+                expected = (
+                    "enable_precise_libdevice"
+                    if missing_option == "all"
+                    else missing_option
+                )
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    CachingAutotuner._create_compile_options(tuner, cfg, meta)
+            else:
+                options = CachingAutotuner._create_compile_options(tuner, cfg, meta)
+                self.assertNotIn("libdevice_fp64_fusion_roots", options)
+
     @parametrize("numerics", NUMERICS_MODES)
     def test_config_patch_enables_eager_numerics(self, numerics):
         enabled = numerics in ("strict_pointwise", "strict")
