@@ -1732,6 +1732,13 @@ class OutputGraph(OutputGraphCommon):
             )
             self.tracers.append(tracer)
             yield tracer
+            # Whatever the subgraph read through VariableBuilder, its enclosing
+            # tracer read too: an enclosing nested_compile_region builds its
+            # reuse condition from its own tracer's traced_sources, and must
+            # see reads made inside any nested subgraph (cond, map, another
+            # nested_compile_region, ...).
+            if tracer.parent is not None:
+                tracer.parent.traced_sources.update(tracer.traced_sources)
         finally:
             new_scope_ctx.__exit__(None, None, None)
             self.tracers.pop()
