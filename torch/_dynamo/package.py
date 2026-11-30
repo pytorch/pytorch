@@ -1770,9 +1770,6 @@ class CompilePackage:
         return _hash_source(f"{inner.__qualname__}{inner.__code__.co_firstlineno}")
 
 
-_Backends = dict[_BackendId, Any]
-
-
 class DynamoStore(abc.ABC):
     """
     A DynamoStore tracks active CompilePackages, and provides methods to store and retrieve them.
@@ -1832,7 +1829,7 @@ class DynamoStore(abc.ABC):
             PrecompileContext,
         )
 
-        backend_content: _Backends = {}
+        backend_content: dict[_BackendId, Any] = {}
         for backend_id in cache_entry.backend_ids:
             serialized_backend = PrecompileContext.serialize_artifact_by_key(backend_id)
             if serialized_backend is None:
