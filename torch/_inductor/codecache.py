@@ -1648,6 +1648,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -1685,11 +1686,20 @@ class FxGraphHashDetails:
                             kernel
                         )
                     )
+                    do_not_specialize, alignment_exclusions = (
+                        user_defined_triton_kernel_specialization(kernel)
+                    )
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (
+                            kernel_source,
+                            do_not_specialize,
+                            alignment_exclusions,
+                            constant_args,
+                            configs,
+                        )
                     )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
@@ -1759,22 +1769,6 @@ class FxGraphHashDetails:
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         self.compile_on_one_rank = _coor_enabled()
-
-        # Include cudagraph annotation in cache key only when it changes
-        # behavior. When both fwd and bwd are overridden to the same value,
-        # normalize to a simple boolean (equivalent to flipping the config).
-        # When fwd and bwd differ, include the full annotation.
-        if gm is not None:
-            annotation = gm.meta.get("cudagraph_annotation")
-            if annotation is not None:
-                default = config.triton.cudagraphs
-                if annotation.fwd == annotation.bwd and annotation.fwd is not None:
-                    if annotation.fwd != default:
-                        self.cudagraph_override = annotation.fwd
-                elif (annotation.fwd is not None and annotation.fwd != default) or (
-                    annotation.bwd is not None and annotation.bwd != default
-                ):
-                    self.cudagraph_annotation = annotation
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
