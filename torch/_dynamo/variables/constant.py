@@ -33,6 +33,7 @@ from .base import (
 
 
 if TYPE_CHECKING:
+    from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
     from .functions import UserFunctionVariable
@@ -695,11 +696,17 @@ class FakeIdVariable(VariableTracker):
     }
 
     def __init__(
-        self, value: int, *, kind: FakeValueKind = FakeValueKind.ID, **kwargs: Any
+        self,
+        value: int,
+        *,
+        kind: FakeValueKind = FakeValueKind.ID,
+        obj: VariableTracker | None = None,
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.value = value
         self.kind = kind
+        self.obj = obj
 
     def _create(self, value: int, kind: FakeValueKind | None = None) -> FakeIdVariable:
         from .builder import SourcelessBuilder
@@ -728,11 +735,11 @@ class FakeIdVariable(VariableTracker):
     def tp_repr_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
         if self.kind is FakeValueKind.HASH:
             unimplemented_identity("Conversion of compile-time-only hash value")
-        return ConstantVariable.create(repr(self.value))
+        return _IdStringVariable.from_id(self)
 
     def nb_bool_impl(self, tx: InstructionTranslatorBase) -> VariableTracker:
         # Mirrors long_bool. The fake value is only meaningful at compile time,
-        # but its truthiness is, like tp_repr_impl, a plain function of it.
+        # but its truthiness is a plain function of it.
         return ConstantVariable.create(bool(self.guard_as_python_constant()))
 
     def tp_richcompare_impl(
@@ -854,3 +861,48 @@ class FakeIdVariable(VariableTracker):
                 "Avoid using id() on containers in code that may graph-break.",
             ],
         )
+
+
+class _IdStringVariable(VariableTracker):
+    """Decimal representation of a runtime object's identity."""
+
+    _cpython_type = str
+
+    def __init__(self, obj: VariableTracker, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.obj = obj
+
+    def python_type(self) -> type:
+        return str
+
+    @classmethod
+    def from_id(cls, fake_id: FakeIdVariable) -> _IdStringVariable:
+        if fake_id.obj is None:
+            unimplemented_identity(
+                "Conversion of a computed compile-time-only identity"
+            )
+        return cls(fake_id.obj)
+
+    tp_methods = {
+        "isdigit": Method(lambda self, tx, args, kwargs: ConstantVariable.create(True))
+    }
+
+    def tp_richcompare_impl(
+        self, tx: InstructionTranslatorBase, other: VariableTracker, op: str
+    ) -> VariableTracker:
+        if isinstance(other, _IdStringVariable) and op in ("__eq__", "__ne__"):
+            same = self.obj is other.obj
+            return ConstantVariable.create(same if op == "__eq__" else not same)
+        unimplemented_identity(
+            "Comparison with the decimal representation of an object identity"
+        )
+
+    def tp_hash_impl(self, tx: InstructionTranslatorBase) -> tuple[int, bool]:
+        return hash(str(id(self.obj))), True
+
+    def reconstruct(self, codegen: PyCodegen) -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "str"))
+        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "id"))
+        codegen(self.obj)
+        codegen.call_function(1, False)
+        codegen.call_function(1, False)
