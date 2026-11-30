@@ -456,6 +456,16 @@ user_stack=None)
             self.assertIs(guards.check(), False)
             self.assertEqual(guards.reason(), "grad_mode ")
 
+    def test_global_state_reason_onednn_fp16_accumulation(self):
+        old = torch._C._get_onednn_allow_fp16_accumulation()
+        guard = GlobalStateGuard()
+        torch._C._set_onednn_allow_fp16_accumulation(not old)
+        try:
+            self.assertIs(guard.check(), False)
+            self.assertEqual(guard.reason(), "allow_fp16_accumulation_onednn ")
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(old)
+
     def test_global_state_reason_autocast_cache(self):
         # Test that autocast_cache_enabled is reported specifically
         old_cache = torch.is_autocast_cache_enabled()

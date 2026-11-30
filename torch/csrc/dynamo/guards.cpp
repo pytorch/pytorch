@@ -769,6 +769,7 @@ struct GlobalStateGuard {
     _uses_legacy_allow_tf32 = false;
     _allow_fp16_reduce = ctx.allowFP16ReductionCuBLAS();
     _allow_bf16_reduce = ctx.allowBF16ReductionCuBLAS();
+    _allow_fp16_accumulation_onednn = ctx.allowFP16AccumulationOneDNN();
     _num_threads = at::get_num_threads();
     _default_dtype = at::get_default_dtype();
   }
@@ -796,6 +797,8 @@ struct GlobalStateGuard {
             cudaMatmulPrecisionMatches(ctx) &&
             _allow_fp16_reduce == ctx.allowFP16ReductionCuBLAS() &&
             _allow_bf16_reduce == ctx.allowBF16ReductionCuBLAS() &&
+            _allow_fp16_accumulation_onednn ==
+                ctx.allowFP16AccumulationOneDNN() &&
             _num_threads == at::get_num_threads()) &&
         _default_dtype == at::get_default_dtype();
   }
@@ -820,6 +823,8 @@ struct GlobalStateGuard {
       os << "allow_fp16_reduce ";
     if (_allow_bf16_reduce != ctx.allowBF16ReductionCuBLAS())
       os << "allow_bf16_reduce ";
+    if (_allow_fp16_accumulation_onednn != ctx.allowFP16AccumulationOneDNN())
+      os << "allow_fp16_accumulation_onednn ";
     if (_num_threads != at::get_num_threads())
       os << "num_threads ";
     if (_default_dtype != at::get_default_dtype())
@@ -853,6 +858,8 @@ struct GlobalStateGuard {
         static_cast<int64_t>(json_t._allow_fp16_reduce);
     json_j["allow_bf16_reduce"] =
         static_cast<int64_t>(json_t._allow_bf16_reduce);
+    json_j["allow_fp16_accumulation_onednn"] =
+        json_t._allow_fp16_accumulation_onednn;
     json_j["num_threads"] = json_t._num_threads;
     json_j["default_dtype"] = json_t._default_dtype.toScalarType();
   }
@@ -881,6 +888,9 @@ struct GlobalStateGuard {
         static_cast<int64_t>(json_j.at("allow_fp16_reduce")));
     json_t._allow_bf16_reduce = static_cast<at::CuBLASReductionOption>(
         static_cast<int64_t>(json_j.at("allow_bf16_reduce")));
+    // Guards serialized before this field existed were taken with it off.
+    json_t._allow_fp16_accumulation_onednn =
+        json_j.value("allow_fp16_accumulation_onednn", false);
     json_t._num_threads = json_j.at("num_threads");
     json_t._default_dtype =
         caffe2::TypeMeta::fromScalarType(json_j.at("default_dtype"));
@@ -896,6 +906,7 @@ struct GlobalStateGuard {
   bool _uses_legacy_allow_tf32;
   at::CuBLASReductionOption _allow_fp16_reduce;
   at::CuBLASReductionOption _allow_bf16_reduce;
+  bool _allow_fp16_accumulation_onednn;
   int _num_threads;
   caffe2::TypeMeta _default_dtype;
   // TODO(jansel): we should guard on more state as inductor starts using it

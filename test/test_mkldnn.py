@@ -3,6 +3,9 @@
 import copy
 import itertools
 import functools
+import platform
+import subprocess
+import sys
 import unittest
 import warnings
 from contextlib import nullcontext
@@ -21,7 +24,7 @@ import torch.backends.mkldnn
 from torch.testing import FileCheck
 from torch.utils import mkldnn as mkldnn_utils
 from torch.testing._internal.common_utils import TestCase, \
-    run_tests, gradcheck, gradgradcheck, IS_WINDOWS, \
+    run_tests, TemporaryFileName, gradcheck, gradgradcheck, IS_FBCODE, IS_LINUX, IS_WINDOWS, \
     skipIfTorchDynamo, xfailIfTorchDynamo, recover_orig_fp32_precision, \
     parametrize, instantiate_parametrized_tests, HardwareClassification
 from torch.testing._internal.common_device_type import (
@@ -29,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
 )
 from torch.testing._internal.common_mkldnn import reduced_f32_on_and_off
+from torch.testing._internal.inductor_utils import HAS_CPU
 # batched grad doesn't support mkldnn
 gradcheck = functools.partial(gradcheck, check_batched_grad=False)
 gradgradcheck = functools.partial(gradgradcheck, check_batched_grad=False)
@@ -2062,6 +2066,239 @@ class TestMkldnnDevice(TestCase):
         # supported type with gpu
         with self.assertRaises(RuntimeError):
             torch.randn(1, 2, 3, 4, dtype=torch.float, device=torch.device(device)).to_mkldnn()
+
+
+def _has_avx512_fp16():
+    return torch.cpu.get_capabilities().get("avx512_fp16", False)
+
+
+def _onednn_fp16_native():
+    # fp16 oneDNN kernels that can accumulate in fp16 need AVX512-FP16; oneDNN can also be limited
+    # below the CPU's ISA, e.g. ONEDNN_MAX_CPU_ISA=AVX2.
+    return _has_avx512_fp16() and torch.backends.mkldnn.is_available() and torch.ops.mkldnn._is_mkldnn_fp16_supported()
+
+
+# Each fp16 oneDNN linear and matmul entry point, with the oneDNN fp16 accumulation setting set from argv[1].
+# A "@@@ <op>" line before each op attributes the verbose lines that follow to it. Runs in a subprocess
+# because oneDNN prints verbose output itself; the weight is prepacked under the same switch value.
+_FP16_ONEDNN_OPS = """
+import sys, torch, torch.nn.functional as F, torch.utils.mkldnn
+torch._C._set_onednn_allow_fp16_accumulation(sys.argv[1] == "1")
+x = torch.randn(64, 256, dtype=torch.half)
+w = torch.randn(512, 256, dtype=torch.half)
+b = torch.randn(512, dtype=torch.half)
+other = torch.randn(64, 512, dtype=torch.half)
+x3, w3 = torch.randn(4, 64, 256, dtype=torch.half), torch.randn(4, 256, 128, dtype=torch.half)
+c3 = torch.randn(4, 64, 128, dtype=torch.half)
+ops = {
+    "linear_pointwise": lambda: torch.ops.mkldnn._linear_pointwise(x, w, b, "none", [], ""),
+    "linear_pointwise_binary": lambda: torch.ops.mkldnn._linear_pointwise.binary(x, other, w, b, "add"),
+    "linear": lambda: F.linear(x, w, b),
+    "matmul": lambda: torch.matmul(x, w.t()),
+    "addmm": lambda: torch.addmm(other, x, w.t(), beta=0.5),
+    "bmm": lambda: torch.bmm(x3, w3),
+    "baddbmm": lambda: torch.baddbmm(c3, x3, w3, beta=0.5),
+    "mkldnn_linear": lambda: torch.utils.mkldnn.to_mkldnn(torch.nn.Linear(256, 512), torch.half)(x.to_mkldnn()),
+    "prepacked_linear": lambda: torch.ops.mkldnn._linear_pointwise(
+        x, torch.ops.mkldnn._reorder_linear_weight(w, x.shape[0]), b, "none", [], ""),
+}
+with torch.no_grad(), torch.backends.mkldnn.verbose(torch.backends.mkldnn.VERBOSE_ON):
+    for name, op in ops.items():
+        print("@@@ " + name, flush=True)
+        op()
+"""
+
+# Freezing packs an fp16 linear weight at compile time for the accumulation mode the switch
+# selects, so flipping the switch afterwards must recompile rather than reuse that weight. Runs
+# in a subprocess so that a crash shows up as a test failure.
+_FP16_FROZEN_LINEAR = """
+import torch, torch._dynamo.testing, torch._inductor.config
+torch._inductor.config.freezing = True
+mod = torch.nn.Linear(256, 512).half().eval()
+x = torch.randn(64, 256, dtype=torch.half)
+ref = torch.nn.functional.linear(x.float(), mod.weight.float(), mod.bias.float())
+cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+compiled = torch.compile(mod, backend=cnt)
+with torch.no_grad():
+    torch._C._set_onednn_allow_fp16_accumulation(True)
+    compiled(x)
+    torch._C._set_onednn_allow_fp16_accumulation(False)
+    out = compiled(x)
+print(f"frames={cnt.frame_count} max_rel_err={((out.float() - ref).abs().max() / ref.abs().max()).item():.3e}")
+"""
+
+# An AOTInductor package keeps the weights packed at compile time, and a later process can load it
+# with the switch in the other state. argv: compile or run, the switch (0 or 1), the package path.
+_FP16_AOTI_LINEAR = """
+import sys, torch
+from torch._dynamo.utils import counters
+mode, switch, pkg = sys.argv[1], sys.argv[2] == "1", sys.argv[3]
+torch._C._set_onednn_allow_fp16_accumulation(switch)
+torch.manual_seed(0)
+mod = torch.nn.Linear(256, 512).half().eval()
+x = torch.randn(64, 256, dtype=torch.half)
+with torch.no_grad():
+    if mode == "compile":
+        ep = torch.export.export(mod, (x,))
+        configs = {"freezing": True, "force_disable_caches": True}
+        torch._inductor.aoti_compile_and_package(ep, package_path=pkg, inductor_configs=configs)
+        print(f"packed={counters['inductor']['mkldnn_linear_weight_pack_matcher_count']}")
+    else:
+        out = torch._inductor.aoti_load_package(pkg)(x)
+        ref = torch.nn.functional.linear(x.float(), mod.weight.float(), mod.bias.float())
+        print(f"max_rel_err={((out.float() - ref).abs().max() / ref.abs().max()).item():.3e}")
+"""
+
+# A weight prepacked while fp16 accumulation is allowed, then used after it is disallowed. Runs in a
+# subprocess so that a crash shows up as a test failure.
+_FP16_PREPACKED_THEN_DISALLOWED = """
+import torch
+x = torch.randn(64, 256, dtype=torch.half)
+w = torch.randn(512, 256, dtype=torch.half)
+b = torch.randn(512, dtype=torch.half)
+torch.backends.mkldnn.matmul.allow_fp16_accumulation = True
+packed = torch.ops.mkldnn._reorder_linear_weight(w, x.shape[0])
+torch.backends.mkldnn.matmul.allow_fp16_accumulation = False
+out = torch.ops.mkldnn._linear_pointwise(x, packed, b, "none", [], "")
+ref = torch.nn.functional.linear(x.float(), w.float(), b.float())
+print(f"max_rel_err={((out.float() - ref).abs().max() / ref.abs().max()).item():.3e}")
+"""
+
+
+@unittest.skipIf(not torch.backends.mkldnn.is_available(), "MKL-DNN build is disabled")
+@unittest.skipUnless(IS_LINUX and platform.machine() == "x86_64", "covers oneDNN fp16 accumulation on x86")
+class TestMkldnnFp16Reduction(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def test_switch_is_settable_and_separate_from_cpu_fp16_reduction(self):
+        prev = torch.backends.mkldnn.matmul.allow_fp16_accumulation
+        try:
+            torch.backends.mkldnn.matmul.allow_fp16_accumulation = True
+            self.assertTrue(torch._C._get_onednn_allow_fp16_accumulation())
+            self.assertTrue(torch.backends.mkldnn.matmul.allow_fp16_accumulation)
+            self.assertFalse(torch._C._get_cpu_allow_fp16_reduced_precision_reduction())
+            with self.assertRaisesRegex(AttributeError, "Unknown attribute"):
+                torch.backends.mkldnn.matmul.allow_fp16_acumulation = True
+        finally:
+            torch.backends.mkldnn.matmul.allow_fp16_accumulation = prev
+
+    def _fp16_gemm_execs(self, allowed):
+        # {op: oneDNN inner_product/matmul exec lines it produced}
+        cmd = [sys.executable, "-c", _FP16_ONEDNN_OPS, str(int(allowed))]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if "Failed to set MKLDNN into verbose mode" in proc.stderr:
+            self.skipTest("MKLDNN verbose is not supported in this build")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        execs, op = {}, None
+        for line in proc.stdout.splitlines():
+            if line.startswith("@@@ "):
+                op = line[4:]
+                execs[op] = []
+            elif op is not None and line.startswith("onednn_verbose,v1,primitive,exec,"):
+                if line.split(",")[5] in ("inner_product", "matmul"):
+                    execs[op].append(line)
+        return execs
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_fp16_ops_request_any_accumulation_only_when_allowed(self):
+        for allowed in (False, True):
+            for op, lines in self._fp16_gemm_execs(allowed).items():
+                self.assertTrue(lines, f"{op} ran no oneDNN inner product or matmul")
+                # Each exec line lists the primitive's attributes, including the accumulation mode.
+                for line in lines:
+                    self.assertEqual("attr-acc-mode:any" in line, allowed, f"{op}: {line}")
+                    # Nonzero beta must reach oneDNN as a fused sum post-op, not a separate add.
+                    if op in ("addmm", "baddbmm"):
+                        self.assertIn("attr-post-ops:sum", line, op)
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_fp16_prepacked_weight_runs_like_dense_weight(self):
+        # A weight packed without the accumulation mode in effect gets a layout that the
+        # implementation chosen for the dense weight may not accept.
+        for allowed in (False, True):
+            execs = self._fp16_gemm_execs(allowed)
+            impls = {op: {line.split(",")[6] for line in execs[op]} for op in ("linear_pointwise", "prepacked_linear")}
+            self.assertEqual(impls["prepacked_linear"], impls["linear_pointwise"], f"allowed={allowed}")
+
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_fp16_results_match_fp32_reference(self):
+        # The tests above check which implementation and accumulation mode oneDNN uses, not the numbers.
+        # Here each fp16 linear path (dense, fused binary, prepacked weight) and matmul path (mm, bmm, and
+        # addmm/baddbmm with a fused sum) is checked against an fp32 reference under both switch values.
+        prev = torch._C._get_onednn_allow_fp16_accumulation()
+        try:
+            torch.manual_seed(0)
+            x = torch.randn(64, 256, dtype=torch.half)
+            w = torch.randn(512, 256, dtype=torch.half)
+            b = torch.randn(512, dtype=torch.half)
+            other = torch.randn(64, 512, dtype=torch.half)
+            x3, w3 = torch.randn(4, 64, 256, dtype=torch.half), torch.randn(4, 256, 128, dtype=torch.half)
+            c3 = torch.randn(4, 64, 128, dtype=torch.half)
+            ref = F.linear(x.float(), w.float(), b.float())
+            ref_binary = ref + other.float()
+            ref_mm = x.float() @ w.float().t()
+            ref_bmm = torch.bmm(x3.float(), w3.float())
+
+            def max_rel_err(out, reference):
+                return (out.float() - reference).abs().max().item() / reference.abs().max().item()
+
+            for allowed in (False, True):
+                torch._C._set_onednn_allow_fp16_accumulation(allowed)
+                # fp16 accumulation (switch on) loses more precision than f32 accumulation (off).
+                ref_tol = 2e-1 if allowed else 2e-2
+                dense = torch.ops.mkldnn._linear_pointwise(x, w, b, "none", [], "")
+                self.assertLess(max_rel_err(dense, ref), ref_tol, f"dense linear, allowed={allowed}")
+                binary = torch.ops.mkldnn._linear_pointwise.binary(x, other, w, b, "add")
+                self.assertLess(max_rel_err(binary, ref_binary), ref_tol, f"fused binary, allowed={allowed}")
+                packed_w = torch.ops.mkldnn._reorder_linear_weight(w, x.shape[0])
+                packed = torch.ops.mkldnn._linear_pointwise(x, packed_w, b, "none", [], "")
+                # Same inputs and accumulation mode as the dense path, so they should match closely.
+                self.assertLess(max_rel_err(packed, dense.float()), 1e-2, f"prepacked vs dense, allowed={allowed}")
+                matmuls = {
+                    "matmul": (torch.matmul(x, w.t()), ref_mm),
+                    "addmm": (torch.addmm(other, x, w.t(), beta=0.5), 0.5 * other.float() + ref_mm),
+                    "bmm": (torch.bmm(x3, w3), ref_bmm),
+                    "baddbmm": (torch.baddbmm(c3, x3, w3, beta=0.5), 0.5 * c3.float() + ref_bmm),
+                }
+                for name, (out, reference) in matmuls.items():
+                    self.assertLess(max_rel_err(out, reference), ref_tol, f"{name}, allowed={allowed}")
+        finally:
+            torch._C._set_onednn_allow_fp16_accumulation(prev)
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_fp16_weight_prepacked_while_allowed_runs_after_disallowing(self):
+        cmd = [sys.executable, "-c", _FP16_PREPACKED_THEN_DISALLOWED]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertLess(float(proc.stdout.split("=")[-1]), 2e-2, proc.stdout)
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(HAS_CPU, "freezing compiles an inductor CPU kernel, which needs a C++ compiler")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_frozen_linear_recompiles_when_switch_changes(self):
+        proc = subprocess.run([sys.executable, "-c", _FP16_FROZEN_LINEAR], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        frames, err = (field.split("=")[1] for field in proc.stdout.split()[-2:])
+        self.assertEqual(frames, "2", proc.stdout)
+        self.assertLess(float(err), 1e-2, proc.stdout)
+
+    @unittest.skipIf(IS_FBCODE, "Subprocess spawning doesn't work in fbcode Buck environment")
+    @unittest.skipUnless(HAS_CPU, "aoti_compile_and_package builds a native wrapper, which needs a C++ compiler")
+    @unittest.skipUnless(_onednn_fp16_native(), "requires AVX512-FP16 and oneDNN fp16 support")
+    def test_aoti_linear_runs_with_switch_flipped_at_load(self):
+        cmd = [sys.executable, "-c", _FP16_AOTI_LINEAR]
+        # With the switch on, AOT compilation leaves the weight unpacked.
+        for compile_switch, load_switch, packed in (("1", "0", "0"), ("0", "1", "1")):
+            with TemporaryFileName(suffix=".pt2") as pkg:
+                proc = subprocess.run(cmd + ["compile", compile_switch, pkg], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.split()[-1], f"packed={packed}", proc.stdout)
+                proc = subprocess.run(cmd + ["run", load_switch, pkg], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertLess(float(proc.stdout.split("=")[-1]), 1e-2, proc.stdout)
 
 
 instantiate_parametrized_tests(TestMkldnn)

@@ -1751,6 +1751,9 @@ class FxGraphHashDetails:
             device_types, lambda iface: iface.conv_allow_tf32()
         )
 
+        # Freezing packs fp16 linear weights for the accumulation mode this setting selects.
+        self.fp16_accumulation = torch._C._get_onednn_allow_fp16_accumulation()
+
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
         # coor::current_device node, so an entry compiled with it off must not be served

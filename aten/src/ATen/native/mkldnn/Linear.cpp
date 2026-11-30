@@ -70,6 +70,18 @@ mkldnn_scaled_mm(const Tensor& mat1, const Tensor& mat2,
 
 namespace at::native {
 
+// A weight prepacked while fp16 accumulation was allowed can be in an opaque layout that only
+// fp16-accumulating kernels accept, so unpack it if accumulation is no longer allowed.
+static mkldnn::MkldnnMemory fp16_weight_for_accumulation_mode(const mkldnn::MkldnnMemory& w) {
+#if defined(__x86_64__) || defined(_M_X64)
+  if (w.get_data_type() == dnnl::memory::data_type::f16 && w.get_desc().is_opaque() &&
+      !at::globalContext().allowFP16AccumulationOneDNN()) {
+    return w.to_public(nullptr, w.get_data_type());
+  }
+#endif
+  return w;
+}
+
 static bool use_mkldnn_bf32_linear() {
   return at::globalContext().float32Precision(at::Float32Backend::MKLDNN, at::Float32Op::MATMUL) == at::Float32Precision::BF16 &&
       mkldnn_bf16_device_check();
@@ -115,12 +127,14 @@ Tensor mkldnn_linear(
   const Tensor weight = (weight_t.is_mkldnn() || weight_t.is_contiguous()) ? weight_t : weight_t.contiguous();
   const mkldnn::MkldnnMemory w = itensor_from_const_tensor(weight);
 
+  mkldnn::Attr op_attr;
+  set_fp16_reduced_precision_accumulation(op_attr, self.scalar_type());
   mkldnn::MkldnnMemory y;
   if (bias.defined()) {
     const mkldnn::MkldnnMemory b = itensor_from_const_tensor(bias);
-    mkldnn::inner_product_forward(x, w, b, y);
+    mkldnn::inner_product_forward(x, w, b, y, op_attr);
   } else {
-    mkldnn::inner_product_forward(x, w, y);
+    mkldnn::inner_product_forward(x, w, y, op_attr);
   }
 
   auto input_size = self.sizes();
@@ -258,7 +272,7 @@ Tensor mkldnn_linear_pointwise(
   if (bias.defined()) {
     mkldnn_bias = itensor_from_const_tensor(bias);
   }
-  const mkldnn::MkldnnMemory w = itensor_from_const_tensor(weight_t);
+  const mkldnn::MkldnnMemory w = fp16_weight_for_accumulation_mode(itensor_from_const_tensor(weight_t));
 
   mkldnn::Attr op_attr = mkldnn::Attr();
   if (attr != "none") {
@@ -273,6 +287,7 @@ Tensor mkldnn_linear_pointwise(
   if (use_mkldnn_tf32_linear() && input_t.scalar_type() == at::kFloat){
     op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32);
   }
+  set_fp16_reduced_precision_accumulation(op_attr, input_t.scalar_type());
   if (mkldnn_bias.has_value()) {
     mkldnn::inner_product_forward</*reorder_src=*/false, /*reorder_weight=*/false>(
         mkldnn_input,
@@ -356,7 +371,7 @@ Tensor mkldnn_linear_pointwise_binary(
   if (bias.defined()) {
     mkldnn_bias = itensor_from_const_tensor(bias);
   }
-  const mkldnn::MkldnnMemory w = itensor_from_const_tensor(weight_t);
+  const mkldnn::MkldnnMemory w = fp16_weight_for_accumulation_mode(itensor_from_const_tensor(weight_t));
 
   auto other_desc = mkldnn_other.get_desc();
   auto op_attr = mkldnn::Attr::fuse_binary(it_binary->second, other_desc);
@@ -369,6 +384,7 @@ Tensor mkldnn_linear_pointwise_binary(
   if (use_mkldnn_tf32_linear() && input_t.scalar_type() == at::kFloat){
     op_attr.set_fpmath_mode(dnnl_fpmath_mode_tf32);
   }
+  set_fp16_reduced_precision_accumulation(op_attr, input_t.scalar_type());
 
   if (mkldnn_bias.has_value()) {
     mkldnn::inner_product_forward_binary</*reorder_src=*/false, /*reorder_weight=*/false>(
