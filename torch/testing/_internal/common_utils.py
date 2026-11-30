@@ -3493,7 +3493,7 @@ class CudaMemoryLeakCheck:
             if caching_allocator_mem_allocated > 0:
                 gc.collect()
                 self._clear_cublas_workspaces()
-                self.device_module.empty_cache()
+                torch.accelerator.empty_cache()
                 break
 
         # Acquires caching allocator and driver statistics before the test is run
