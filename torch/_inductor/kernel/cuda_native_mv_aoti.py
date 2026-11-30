@@ -96,7 +96,6 @@ def codegen_cuda_native_mv(kernel, wrapper):
             num_warps=4,
             num_stages=1,
             enable_fp_fusion=False,
-            enable_precise_libdevice=True,
         )
         name, triton_meta, inductor_meta, extras = (
             wrapper.define_user_defined_triton_kernel(
@@ -111,7 +110,6 @@ def codegen_cuda_native_mv(kernel, wrapper):
                     "num_warps",
                     "num_stages",
                     "enable_fp_fusion",
-                    "enable_precise_libdevice",
                 ),
             )
         )

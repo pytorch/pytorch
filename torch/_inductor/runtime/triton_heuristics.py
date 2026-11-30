@@ -1590,10 +1590,18 @@ class CachingAutotuner(KernelInterface):
             if compile_meta.get("strict_pointwise", False):
                 from triton.backends.nvidia.compiler import CUDAOptions
 
-                if not hasattr(CUDAOptions, "libdevice_fp64_fusion_roots"):
+                required_options = (
+                    "enable_precise_libdevice",
+                    "enable_libdevice_fp64_fusion",
+                    "libdevice_fp64_fusion_roots",
+                )
+                missing_options = [
+                    name for name in required_options if not hasattr(CUDAOptions, name)
+                ]
+                if missing_options:
                     raise RuntimeError(
                         "strict pointwise numerics requires Triton support for "
-                        "libdevice_fp64_fusion_roots"
+                        + ", ".join(missing_options)
                     )
                 options["enable_precise_libdevice"] = True
                 options["enable_libdevice_fp64_fusion"] = True
