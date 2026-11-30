@@ -54,7 +54,11 @@ def _requires_accelerator_runtime(fn):
 
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        if type(self).device_type != "cpu":
+        # Plain (non-instantiated) CPU classes only carry `device`.
+        device_type = getattr(type(self), "device_type", None) or getattr(
+            self, "device", None
+        )
+        if device_type != "cpu":
             if not HAS_TRITON:
                 raise unittest.SkipTest("requires triton")
             caps = type(self).get_capabilities()
@@ -65,6 +69,20 @@ def _requires_accelerator_runtime(fn):
         return fn(self, *args, **kwargs)
 
     return wrapper
+
+
+def _bind_cpu_methods(cls):
+    for name, fn in list(vars(cls).items()):
+        if not (name.startswith("test_") and callable(fn)):
+            continue
+
+        def wrapper(self, fn=fn):
+            return fn(self, "cpu", type(self).use_static_shapes)
+
+        wrapper.__name__ = fn.__name__
+        wrapper.__doc__ = fn.__doc__
+        setattr(cls, name, wrapper)
+    return cls
 
 
 class TestSDPAPatternRewriterTemplate(TestCase):
@@ -2940,91 +2958,134 @@ class SDPAPatternRewriterCudaTests(TestSDPAPatternRewriterTemplate):
             torch.backends.cuda.matmul.fp32_precision = orig
 
 
-class SDPAPatternRewriterCpuTests(TestSDPAPatternRewriterTemplate):
-    hw_classification = HardwareClassification.CPU
-    test_sdpa_rewriter_1_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_1
-    test_pattern_fails_with_reuse_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_reuse
-    )
-    test_sdpa_rewriter_2_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_2
-    test_sdpa_rewriter_5_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_5
-    test_pattern_fails_with_tensor_factor_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_tensor_factor
-    )
-    test_pattern_fails_with_tensor_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_tensor_scale
-    )
-    test_pattern_fuses_with_symint_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_symint_scale
-    )
-    test_pattern_fuses_with_symint_scale_div_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_symint_scale_div
-    )
-    test_pattern_fails_with_symfloat_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_symfloat_scale
-    )
-    test_pattern_fails_with_zero_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_zero_scale
-    )
-    test_pattern_fails_with_masked_zero_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_masked_zero_scale
-    )
-    test_pattern_fuses_with_mul_zero_scale_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_mul_zero_scale
-    )
-    test_pattern_fails_with_unsupported_mask_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_unsupported_mask
-    )
-    test_pattern_fails_with_batch_permuted_key_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_batch_permuted_key
-    )
-    test_pattern_fails_with_non_last_dim_softmax_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_non_last_dim_softmax
-    )
-    test_pattern_fails_with_mismatched_view_grouping_cpu = TestSDPAPatternRewriterTemplate._test_pattern_fails_with_mismatched_view_grouping
-    test_pattern_fails_with_lower_rank_inputs_cpu = (
-        TestSDPAPatternRewriterTemplate._test_pattern_fails_with_lower_rank_inputs
-    )
-    test_sdpa_rewriter_stacked_layers_with_mask_cpu = (
-        TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_stacked_layers_with_mask
-    )
-    test_sdpa_rewriter_11_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_11
-    test_sdpa_rewriter_12_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_12
-    test_sdpa_prev_13_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_13
-    test_sdpa_prev_14_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_14
-    test_sdpa_prev_15_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_15
+if RUN_CPU:
 
-    test_sdpa_rewriter_13_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_13
+    @_bind_cpu_methods
+    class SDPAPatternRewriterCpuTests(TestSDPAPatternRewriterTemplate):
+        hw_classification = HardwareClassification.CPU
+        device = "cpu"
+        use_static_shapes = True
+        test_sdpa_rewriter_1_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_1
+        test_pattern_fails_with_reuse_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_reuse
+        )
+        test_sdpa_rewriter_2_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_2
+        test_sdpa_rewriter_5_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_5
+        test_pattern_fails_with_tensor_factor_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_tensor_factor
+        )
+        test_pattern_fails_with_tensor_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_tensor_scale
+        )
+        test_pattern_fuses_with_symint_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_symint_scale
+        )
+        test_pattern_fuses_with_symint_scale_div_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_symint_scale_div
+        )
+        test_pattern_fails_with_symfloat_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_symfloat_scale
+        )
+        test_pattern_fails_with_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_zero_scale
+        )
+        test_pattern_fails_with_masked_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_masked_zero_scale
+        )
+        test_pattern_fuses_with_mul_zero_scale_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fuses_with_mul_zero_scale
+        )
+        test_pattern_fails_with_unsupported_mask_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_unsupported_mask
+        )
+        test_pattern_fails_with_batch_permuted_key_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_batch_permuted_key
+        )
+        test_pattern_fails_with_non_last_dim_softmax_cpu = TestSDPAPatternRewriterTemplate._test_pattern_fails_with_non_last_dim_softmax
+        test_pattern_fails_with_mismatched_view_grouping_cpu = TestSDPAPatternRewriterTemplate._test_pattern_fails_with_mismatched_view_grouping
+        test_pattern_fails_with_lower_rank_inputs_cpu = (
+            TestSDPAPatternRewriterTemplate._test_pattern_fails_with_lower_rank_inputs
+        )
+        test_sdpa_rewriter_stacked_layers_with_mask_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_stacked_layers_with_mask
+        )
+        test_sdpa_rewriter_11_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_11
+        )
+        test_sdpa_rewriter_12_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_12
+        )
+        test_sdpa_prev_13_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_13
+        test_sdpa_prev_14_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_14
+        test_sdpa_prev_15_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_prev_15
 
-    test_sdpa_rewriter_14_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_14
-    test_sdpa_rewriter_15_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15
-    test_sdpa_rewriter_16_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16
-    test_sdpa_rewriter_16_fp32_mask_cpu = (
-        TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16_fp32_mask
-    )
-    test_sdpa_rewriter_17_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_17
-    test_sdpa_rewriter_18_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_18
-    test_sdpa_rewriter_19_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_19
-    test_sdpa_rewriter_20_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
-    test_sdpa_rewriter_21_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
-    test_sdpa_rewriter_22_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_22
-    test_sdpa_rewriter_23_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_23
-    test_sdpa_rewriter_24_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24
-    test_cache_sdpa_constraint_shared_kv_cpu = (
-        TestSDPAPatternRewriterTemplate._test_cache_sdpa_constraint_shared_kv
-    )
-    test_sdpa_rewriter_28_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_28
-    test_sdpa_rewriter_29_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_29
-    test_sdpa_rewriter_30_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_30
-    test_sdpa_rewriter_31_cpu = TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        test_sdpa_rewriter_13_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_13
+        )
 
+        test_sdpa_rewriter_14_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_14
+        )
+        test_sdpa_rewriter_15_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_15
+        )
+        test_sdpa_rewriter_16_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16
+        )
+        test_sdpa_rewriter_16_fp32_mask_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_16_fp32_mask
+        )
+        test_sdpa_rewriter_17_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_17
+        )
+        test_sdpa_rewriter_18_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_18
+        )
+        test_sdpa_rewriter_19_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_19
+        )
+        test_sdpa_rewriter_20_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_20
+        )
+        test_sdpa_rewriter_21_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_21
+        )
+        test_sdpa_rewriter_22_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_22
+        )
+        test_sdpa_rewriter_23_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_23
+        )
+        test_sdpa_rewriter_24_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_24
+        )
+        test_cache_sdpa_constraint_shared_kv_cpu = (
+            TestSDPAPatternRewriterTemplate._test_cache_sdpa_constraint_shared_kv
+        )
+        test_sdpa_rewriter_28_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_28
+        )
+        test_sdpa_rewriter_29_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_29
+        )
+        test_sdpa_rewriter_30_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_30
+        )
+        test_sdpa_rewriter_31_cpu = (
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_31
+        )
 
-class SDPAPatternRewriterPatternGuardCpuTests(TestSDPAPatternRewriterTemplate):
-    hw_classification = HardwareClassification.CPU
+    class SDPAPatternRewriterCpuDynamicTests(SDPAPatternRewriterCpuTests):
+        use_static_shapes = False
 
-    test_sdpa_rewriter_13_non_transpose_permute_cpu = (
-        TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_13_non_transpose_permute
-    )
+    class SDPAPatternRewriterPatternGuardCpuTests(TestSDPAPatternRewriterTemplate):
+        hw_classification = HardwareClassification.CPU
+        device = "cpu"
+
+        test_sdpa_rewriter_13_non_transpose_permute_cpu = functools.partialmethod(
+            TestSDPAPatternRewriterTemplate._test_sdpa_rewriter_13_non_transpose_permute,
+            "cpu",
+        )
 
 
 instantiate_device_type_tests(
@@ -3035,16 +3096,6 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(SDPAPatternRewriterCudaTests, globals(), only_for="cuda")
 
 
-if RUN_CPU:
-    instantiate_device_type_tests(
-        SDPAPatternRewriterCpuTests, globals(), only_for="cpu"
-    )
-    instantiate_device_type_tests(
-        SDPAPatternRewriterPatternGuardCpuTests, globals(), only_for="cpu"
-    )
-else:
-    del SDPAPatternRewriterCpuTests
-    del SDPAPatternRewriterPatternGuardCpuTests
 if __name__ == "__main__":
     if IS_LINUX:
         run_tests()
