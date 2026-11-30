@@ -35,6 +35,7 @@ import torch.fx.graph as fx_graph
 import torch.onnx.operators
 import torch.utils.cpp_extension
 from torch._C._dynamo.eval_frame import _debug_get_precompile_entries
+from torch._dynamo.aot_compile import AOTCompiledFunction
 from torch._dynamo.bytecode_transformation import transform_code_object
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import PackageError
@@ -1144,11 +1145,6 @@ class _SlottedMappingHolder:
     __slots__ = ("cfg", "loss")
 
 
-class _SetStateModule(torch.nn.Module):
-    def __setstate__(self, state):
-        super().__setstate__(state)
-
-
 class _ReducedModule(torch.nn.Module, _MappingCallable):
     def __init__(self, cfg):
         super().__init__()
@@ -1875,6 +1871,7 @@ class _ODictSlotsState(_ODictSubclass):
 
 
 class _ODictLookup(collections.OrderedDict):
+    keys = OrderedDict.keys
     __getattribute__ = _DictLookup.__getattribute__
 
 
@@ -3827,7 +3824,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
             loss = _MappingCallable(cfg)
             obj.loss = {"bound": loss.__call__, "builtin": [loss].pop}.get(kind, loss)
             if kind == "child":
-                holder = _SetStateModule()
+                holder = torch.nn.AvgPool3d(1)  # overrides __setstate__
                 holder.child = obj
             elif kind in ("tensor", "parameter"):
                 if kind == "parameter":
@@ -5424,6 +5421,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
         structure = ("TYPE_MATCH", "SEQUENCE_LENGTH")
         order = ("DICT_KEYS_MATCH", "ORDERED_DICT_ORDER_MATCH")
         other = mapping_type(a=threading.Lock())
+        if mapping_type is OrderedDict:
+            other = _ODictCustomInit.fromkeys("ab", threading.Lock())
+            del other["constructor"]
+            other.move_to_end("a")
         mode = GlobalTorchFunctionMode()
         mode.views = (dict.keys(other), other.keys())
         with mode if iterate else torch.fx.traceback.annotate({"views": mode.views}):
@@ -5431,8 +5432,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
         graph = load_guards_state(self._cached_guards_state).output_graph
         modes = graph.torch_function_mode_stack
         first, second = modes[-1].views if iterate else graph.fx_annotation["views"]
-        self.assertEqual((list(second), type(second)), (["a"], type(other.keys())))
-        self.assertIs(gc.get_referents(first)[0], gc.get_referents(second)[0])
+        self.assertEqual(([*second], type(second)), ([*other], type(other.keys())))
+        owner = gc.get_referents(first)[0]
+        self.assertIs(owner, gc.get_referents(second)[0])
+        self.assertIs(type(owner), type(other))
         fresh = mapping_type(a=1, b=2)
         check({**inputs, "cfg": fresh.keys() if as_view else fresh}, True)
         saved = self._saved_scope["cfg"]
@@ -5446,16 +5449,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
     @parametrize(
         "mapping_type",
-        [
-            ReduceDictionary,
-            InstanceReducedDict,
-            MetaclassReducedDict,
-            _PropertyReducedDict,
-            DescriptorReducedDict,
-            _NamespaceMetaDict,
-            NamespaceReducedDict,
-            InheritedNamespaceReducedDict,
-        ],
+        [ReduceDictionary, InstanceReducedDict, DescriptorReducedDict]
+        + [MetaclassReducedDict, _PropertyReducedDict, _NamespaceMetaDict]
+        + [NamespaceReducedDict, InheritedNamespaceReducedDict],
     )
     def test_dictionary_reducer_keeps_constructor_values(self, mapping_type):
         def fn(x, cfg):
@@ -6047,23 +6043,6 @@ class TestGuardSerialization(TestGuardSerializationBase):
     def _serialize_hook_guards(self, fn, *args):
         return self._test_serialization("NN_MODULE_HOOKS_DICT_CONTAINS", fn, *args)
 
-    def test_nn_module_hook_order_serialization(self):
-        def fn(x, module):
-            for hook in module._forward_hooks.values():
-                x = hook(x)
-            return x
-
-        def inputs(key):
-            module = torch.nn.Identity()
-            module._forward_hooks.update({key: torch.sin, key + 1: torch.cos})
-            return {"x": torch.ones(2), "module": module}
-
-        check = self._roundtrip_checks("ORDERED_DICT_ORDER_MATCH", fn, inputs(1))
-        fresh = inputs(3)
-        check(fresh, True)
-        fresh["module"]._forward_hooks.move_to_end(3)
-        check(fresh, False)
-
     @parametrize("with_kwargs", [False, True])
     def test_forward_pre_hook_membership(self, with_kwargs):
         def hook(module, args, *rest):
@@ -6108,6 +6087,12 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         x = torch.ones(2)
         module = make_module((False, True))
+        inputs = {"x": x, "module": module}
+        order = self._roundtrip_checks("ORDERED_DICT_ORDER_MATCH", fn, inputs)
+        fresh = make_module((False, True))
+        order({**inputs, "module": fresh}, True)
+        fresh._forward_hooks.move_to_end(next(iter(fresh._forward_hooks)))
+        order({**inputs, "module": fresh}, False)
         ref, loaded = self._serialize_hook_guards(fn, x, module)
         self.assertIn("== (False, True)", str(ref))
         self.assertIn("== (False, True)", str(loaded))
@@ -6950,6 +6935,23 @@ class TestGuardSerialization(TestGuardSerializationBase):
             dist.destroy_process_group()
             tmpfile.close()
 
+    def test_ordered_dict_view_namespace_after_load(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, mapping):
+            return x + len(mapping.keys())
+
+        x, mapping = torch.ones(1), _ODictLookup(a=1)
+        mapping.hits = 0
+        compiled = fn.aot_compile(((x, mapping), {}))
+        data = AOTCompiledFunction.serialize(compiled).serialized_data
+        loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+        self.assertEqual(loaded(x, mapping), x + 1)
+        with mock.patch.dict(vars(mapping), {"keys": lambda: ("a", "b")}, clear=True):
+            self.assertFalse(loaded.guard_check(x, mapping))
+        with mock.patch.object(_ODictLookup, "keys", lambda self: ("a", "b")):
+            loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
+            self.assertFalse(loaded.guard_check(x, mapping))
+
     @parametrize("view_cls", [dict, OrderedDict])
     @parametrize("empty", [False, True])
     @parametrize("walk", [False, True])
@@ -6973,16 +6975,15 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 owner.tag, owner.slot = view, owner
             return {"x": torch.ones(3), "view": view, "owner": owner}
 
-        structure = ("TYPE_MATCH", "DICT_KEYS_MATCH", "SEQUENCE_LENGTH")
-        guards = (*structure, "DUPLICATE_INPUT", "ORDERED_DICT_ORDER_MATCH")
+        keys = ("TYPE_MATCH", "DICT_KEYS_MATCH", "SEQUENCE_LENGTH")
+        guards = (*keys, "DUPLICATE_INPUT", "ORDERED_DICT_ORDER_MATCH")
         valid = inputs()
         check = self._roundtrip_checks(guards, fn, valid)
         check(inputs(), True)
         scope = self._saved_scope
         saved, view = scope["owner"], scope["view"]
         self.assertIs(gc.get_referents(view)[0], saved)
-        self.assertIs(type(view), type(valid["view"]))
-        self.assertEqual(list(view), list(valid["view"]))
+        self.assertEqual((type(view), [*view]), (type(valid["view"]), [*valid["view"]]))
         if preserve:
             self.assertIs(saved.tag, view)
             self.assertIs(saved.slot, saved)
@@ -6996,17 +6997,11 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 self.assertIsInstance(saved["b"], _Missing)
             owner.move_to_end("b")
             check(valid, view_cls is dict or not walk)
-            owner.move_to_end("a")
             owner["c"] = owner.pop("b")
             check(valid, False)
 
-    @parametrize("custom", [False, True])
-    def test_dict_keys_serialization(self, custom):
-        d = _ODictCustomInit() if custom else {}
-        d.clear()
-        d.update(dict.fromkeys((1, 3), threading.Lock()))
-        if custom:
-            d.move_to_end(1)
+    def test_dict_keys_serialization(self):
+        d = {1: 2, 3: 4}
 
         def foo(x, y):
             for k in y:
@@ -7022,10 +7017,6 @@ class TestGuardSerialization(TestGuardSerializationBase):
             {"x": torch.randn(3, 2), "y": d.keys()},
             True,
         )
-        saved = self._saved_scope["y"]
-        self.assertIs(type(gc.get_referents(saved)[0]), type(d))
-        self.assertIs(type(saved), type(d.keys()))
-        self.assertEqual(list(saved), list(d))
 
     @unittest.skipIf(
         not torch.distributed.is_available(), "Torch distributed is not available"
