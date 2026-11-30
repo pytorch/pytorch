@@ -3,6 +3,7 @@
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/Exception.h>
 
+#include <atomic>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
@@ -163,6 +164,34 @@ HIDDEN_NAMESPACE_END(torch, stable, detail)
   TORCH_DYNAMIC_VERSION_CALL(              \
       TORCH_VERSION_2_13_0, SHIM_FUNCTION, FALLBACK_FUNCTION, __VA_ARGS__)
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
+
+// Same version-specific entrypoint pattern for shims introduced in 2.16.
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#define TORCH_DYNAMIC_VERSION_CALL_2_16_0( \
+    SHIM_FUNCTION, FALLBACK_FUNCTION, ...) \
+  ([&]() { return SHIM_FUNCTION(__VA_ARGS__); })()
+#else
+// Cache only successful lookups. The provider must remain loaded, as for direct
+// C shim calls; unresolved symbols are retried on subsequent calls.
+#define TORCH_DYNAMIC_VERSION_CALL_2_16_0(                                   \
+    SHIM_FUNCTION, FALLBACK_FUNCTION, ...)                                   \
+  ([&]() {                                                                   \
+    using FunctionType = decltype(&FALLBACK_FUNCTION);                       \
+    static std::atomic<FunctionType> cached_fn{nullptr};                     \
+    auto fn = cached_fn.load(std::memory_order_acquire);                     \
+    if (fn == nullptr && aoti_torch_abi_version() >= TORCH_VERSION_2_16_0) { \
+      fn = reinterpret_cast<FunctionType>(                                   \
+          torch::stable::detail::lookup_stable_symbol(#SHIM_FUNCTION));      \
+      if (fn != nullptr) {                                                   \
+        cached_fn.store(fn, std::memory_order_release);                      \
+      }                                                                      \
+    }                                                                        \
+    if (fn != nullptr) {                                                     \
+      return fn(__VA_ARGS__);                                                \
+    }                                                                        \
+    return FALLBACK_FUNCTION(__VA_ARGS__);                                   \
+  })()
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, detail)
 [[maybe_unused]] C10_NOINLINE static void throw_exception(
