@@ -1816,59 +1816,6 @@ instantiate_device_type_tests(
 )
 
 
-class _CollectivesInductorBase(DynamoDistributedSingleProcTestCase):
-    """
-    Prefer single-proc test runner for basic tests as it is easier to work with.
-    """
-
-    def get_world_trs(self, world_size=1):
-        return {
-            "tag": "",
-            "ranks": list(range(world_size)),
-            "group_size": world_size,
-        }
-
-    @torch._inductor.config.patch(
-        {"aten_distributed_optimizations.enable_simple_overlap": False}
-    )
-    def _test_inductor_doesnt_mutate_shared(self, device):
-        """
-        make sure that an intermediate that's going to be reuse isn't mutated unless copied
-        """
-
-        def func(inp, *, tag, ranks, group_size):
-            x = inp + 1
-            ar = torch.ops.c10d_functional.all_reduce(x, "sum", tag, ranks, group_size)
-            y = x + 2
-            ar = torch.ops.c10d_functional.wait_tensor(ar)
-            # ensure other is not incorrectly aliasing ar's buffer
-            other = torch.ones_like(inp) + 22
-            return ar, y, other
-
-        inputs = torch.ones(4, 4, device=device)
-
-        compiled = torch.compile(func)
-        code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
-        # NOTE: Make sure we are not unnecessarily copying the outputs of
-        # wait_tensors before they are returned from the graph.
-        (
-            FileCheck()
-            .check("buf0 = empty_strided")
-            .check("buf1 = buf0")
-            .check("buf6 = empty_strided")
-            .check(".run(buf1, arg0_1, buf6, 16")
-            .check("torch.ops._c10d_functional.all_reduce_.default(buf1")
-            .check("torch.ops._c10d_functional.wait_tensor.default(buf1")
-            .check("buf7 = empty_strided")
-            .check(".run(buf7, 16")
-            .check("return (buf1, buf6, buf7")
-            .run(code)
-        )
-        out = compiled(inputs, **self.get_world_trs())
-        correct = func(inputs, **self.get_world_trs())
-        self.assertTrue(same(out, correct))
-
-
 @unittest.skipUnless(c10d.is_available(), "requires distributed")
 class TestCollectivesInductorGeneric(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1895,8 +1842,19 @@ class TestCollectivesInductorGeneric(torch._dynamo.test_case.TestCase):
     ),
     "requires an accelerator communication backend",
 )
-class TestCollectivesInductorAccelerator(_CollectivesInductorBase):
+class TestCollectivesInductorAccelerator(DynamoDistributedSingleProcTestCase):
+    """
+    Prefer single-proc test runner for basic tests as it is easier to work with.
+    """
+
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def get_world_trs(self, world_size=1):
+        return {
+            "tag": "",
+            "ranks": list(range(world_size)),
+            "group_size": world_size,
+        }
 
     @requires_triton()
     @torch._inductor.config.patch(debug=True)
@@ -1961,6 +1919,46 @@ class TestCollectivesInductorAccelerator(_CollectivesInductorBase):
             .check("buf5 = empty_strided")
             .check(".run(buf5, 16")
             .check("return (buf0, buf5")
+            .run(code)
+        )
+        out = compiled(inputs, **self.get_world_trs())
+        correct = func(inputs, **self.get_world_trs())
+        self.assertTrue(same(out, correct))
+
+    @torch._inductor.config.patch(
+        {"aten_distributed_optimizations.enable_simple_overlap": False}
+    )
+    def _test_inductor_doesnt_mutate_shared(self, device):
+        """
+        make sure that an intermediate that's going to be reuse isn't mutated unless copied
+        """
+
+        def func(inp, *, tag, ranks, group_size):
+            x = inp + 1
+            ar = torch.ops.c10d_functional.all_reduce(x, "sum", tag, ranks, group_size)
+            y = x + 2
+            ar = torch.ops.c10d_functional.wait_tensor(ar)
+            # ensure other is not incorrectly aliasing ar's buffer
+            other = torch.ones_like(inp) + 22
+            return ar, y, other
+
+        inputs = torch.ones(4, 4, device=device)
+
+        compiled = torch.compile(func)
+        code = run_and_get_triton_code(compiled, inputs, **self.get_world_trs())
+        # NOTE: Make sure we are not unnecessarily copying the outputs of
+        # wait_tensors before they are returned from the graph.
+        (
+            FileCheck()
+            .check("buf0 = empty_strided")
+            .check("buf1 = buf0")
+            .check("buf6 = empty_strided")
+            .check(".run(buf1, arg0_1, buf6, 16")
+            .check("torch.ops._c10d_functional.all_reduce_.default(buf1")
+            .check("torch.ops._c10d_functional.wait_tensor.default(buf1")
+            .check("buf7 = empty_strided")
+            .check(".run(buf7, 16")
+            .check("return (buf1, buf6, buf7")
             .run(code)
         )
         out = compiled(inputs, **self.get_world_trs())
@@ -3631,61 +3629,6 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
     hw_classification = HardwareClassification.CUDA
 
     @skip_if_lt_x_gpu(2)
-    @requires_triton()
-    def test_benchmark_collective_with_symint_args(self):
-        """
-        Test that collective benchmarking handles SymInt non-tensor arguments.
-
-        When dynamic=True, ops like all_to_all_single receive SymInt split_sizes
-        in the FX graph. The benchmark path must convert these to concrete ints
-        before calling the collective.
-        """
-        store = c10d.FileStore(self.file_name, self.world_size)
-        torch.cuda.set_device(self.rank)
-        c10d.init_process_group(
-            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
-        )
-        group = c10d.distributed_c10d._get_default_group()
-        group_name = "default"
-        torch._C._distributed_c10d._register_process_group(group_name, group)
-        group_size = group.size()
-
-        HIDDEN = 64
-
-        def func(x, w, group_size, group_name):
-            seq = x.shape[0]
-            pad = (-seq) % group_size
-            x_padded = torch.nn.functional.pad(x, (0, 0, 0, pad))
-            chunk = x_padded.shape[0] // group_size
-            split_sizes = [chunk] * group_size
-            gathered = torch.ops._c10d_functional.all_to_all_single(
-                x_padded, split_sizes, split_sizes, group_name
-            )
-            gathered = torch.ops.c10d_functional.wait_tensor(gathered)
-            return (gathered @ w).sum()
-
-        from torch._inductor.fx_passes.overlap_scheduling import (
-            schedule_overlap_bucketing,
-        )
-
-        def _pass(gm):
-            return schedule_overlap_bucketing(
-                gm.owning_module,
-                collective_bucketing=True,
-                insert_overlap_deps=True,
-                collective_estimator="benchmark",
-            )
-
-        torch._inductor.config.post_grad_custom_post_pass = _pass
-
-        w = torch.randn(HIDDEN, HIDDEN, device=self.device)
-        compiled = torch.compile(func, backend="inductor", fullgraph=True, dynamic=True)
-
-        for n in (7, 11):
-            x = torch.randn(n, HIDDEN, device=self.device)
-            compiled(x, w, group_size, group_name)
-
-    @skip_if_lt_x_gpu(2)
     def test_all_gather_comm_analysis(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         torch.cuda.set_device(self.rank)
@@ -4175,12 +4118,52 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
                 )
                 if not (est_ms > 0):
                     raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
-                # TODO(ruisizhang123): Currently, NCCL estimation API does not support kwargs input
-                # (input_split_sizes & output_split_sizes in all-to-all) with dynamic shapes.
-                # est_ms_nccl = estimate_nccl_collective_runtime_from_fx_node(
-                #     n, use_nccl_estimator=True
-                # )
-                # assert est_ms_nccl > 0
+
+    @skip_if_lt_x_gpu(2)
+    @requires_gloo()
+    def test_regression_use_nccl_estimate_with_gloo(self):
+        # Test checks that using nccl estimator option does not hard fail
+        # with backends that does not support runtime estimations, e.g. gloo
+        store = c10d.FileStore(self.file_name, self.world_size)
+        c10d.init_process_group(
+            backend="gloo", store=store, rank=self.rank, world_size=self.world_size
+        )
+        group = c10d.distributed_c10d._get_default_group()
+        group_name = "default"
+        torch._C._distributed_c10d._register_process_group(
+            group_name, torch.distributed.group.WORLD
+        )
+        group_size = group.size()
+
+        def func(inp, group_size, group_name):
+            ag_0_out = torch.ops._c10d_functional.all_gather_into_tensor(
+                inp, group_size, group_name
+            )
+            ag_0_wait = torch.ops.c10d_functional.wait_tensor(ag_0_out)
+            ag_1_out = torch.ops._c10d_functional.all_gather_into_tensor(
+                ag_0_wait, group_size, group_name
+            )
+            ag_1_wait = torch.ops.c10d_functional.wait_tensor(ag_1_out)
+            return ag_1_wait
+
+        gm = make_fx(func)(torch.ones(4, 4), group_size, group_name)
+        g = gm.graph
+        for n in g.nodes:
+            if is_all_gather_into_tensor(n):
+                from torch._inductor.comm_analysis import (
+                    estimate_nccl_collective_runtime_from_fx_node,
+                )
+
+                est_ms = estimate_nccl_collective_runtime_from_fx_node(
+                    n, use_nccl_estimator=False
+                )
+                if not (est_ms > 0):
+                    raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
+                est_ms_nccl = estimate_nccl_collective_runtime_from_fx_node(
+                    n, use_nccl_estimator=True
+                )
+                if not (est_ms_nccl > 0):
+                    raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
 
     @skip_if_lt_x_gpu(2)
     @requires_triton()
@@ -4457,50 +4440,59 @@ class TestSyncDecisionCrossRanksCUDA(_SyncDecisionCrossRanksBase):
         )
 
     @skip_if_lt_x_gpu(2)
-    @requires_gloo()
-    def test_regression_use_nccl_estimate_with_gloo(self):
-        # Test checks that using nccl estimator option does not hard fail
-        # with backends that does not support runtime estimations, e.g. gloo
+    @requires_triton()
+    def test_benchmark_collective_with_symint_args(self):
+        """
+        Test that collective benchmarking handles SymInt non-tensor arguments.
+
+        When dynamic=True, ops like all_to_all_single receive SymInt split_sizes
+        in the FX graph. The benchmark path must convert these to concrete ints
+        before calling the collective.
+        """
         store = c10d.FileStore(self.file_name, self.world_size)
+        torch.cuda.set_device(self.rank)
         c10d.init_process_group(
-            backend="gloo", store=store, rank=self.rank, world_size=self.world_size
+            backend="nccl", store=store, rank=self.rank, world_size=self.world_size
         )
         group = c10d.distributed_c10d._get_default_group()
         group_name = "default"
-        torch._C._distributed_c10d._register_process_group(
-            group_name, torch.distributed.group.WORLD
-        )
+        torch._C._distributed_c10d._register_process_group(group_name, group)
         group_size = group.size()
 
-        def func(inp, group_size, group_name):
-            ag_0_out = torch.ops._c10d_functional.all_gather_into_tensor(
-                inp, group_size, group_name
-            )
-            ag_0_wait = torch.ops.c10d_functional.wait_tensor(ag_0_out)
-            ag_1_out = torch.ops._c10d_functional.all_gather_into_tensor(
-                ag_0_wait, group_size, group_name
-            )
-            ag_1_wait = torch.ops.c10d_functional.wait_tensor(ag_1_out)
-            return ag_1_wait
+        HIDDEN = 64
 
-        gm = make_fx(func)(torch.ones(4, 4), group_size, group_name)
-        g = gm.graph
-        for n in g.nodes:
-            if is_all_gather_into_tensor(n):
-                from torch._inductor.comm_analysis import (
-                    estimate_nccl_collective_runtime_from_fx_node,
-                )
+        def func(x, w, group_size, group_name):
+            seq = x.shape[0]
+            pad = (-seq) % group_size
+            x_padded = torch.nn.functional.pad(x, (0, 0, 0, pad))
+            chunk = x_padded.shape[0] // group_size
+            split_sizes = [chunk] * group_size
+            gathered = torch.ops._c10d_functional.all_to_all_single(
+                x_padded, split_sizes, split_sizes, group_name
+            )
+            gathered = torch.ops.c10d_functional.wait_tensor(gathered)
+            return (gathered @ w).sum()
 
-                est_ms = estimate_nccl_collective_runtime_from_fx_node(
-                    n, use_nccl_estimator=False
-                )
-                if not (est_ms > 0):
-                    raise AssertionError(f"Expected est_ms > 0, got {est_ms}")
-                est_ms_nccl = estimate_nccl_collective_runtime_from_fx_node(
-                    n, use_nccl_estimator=True
-                )
-                if not (est_ms_nccl > 0):
-                    raise AssertionError(f"Expected est_ms_nccl > 0, got {est_ms_nccl}")
+        from torch._inductor.fx_passes.overlap_scheduling import (
+            schedule_overlap_bucketing,
+        )
+
+        def _pass(gm):
+            return schedule_overlap_bucketing(
+                gm.owning_module,
+                collective_bucketing=True,
+                insert_overlap_deps=True,
+                collective_estimator="benchmark",
+            )
+
+        torch._inductor.config.post_grad_custom_post_pass = _pass
+
+        w = torch.randn(HIDDEN, HIDDEN, device=self.device)
+        compiled = torch.compile(func, backend="inductor", fullgraph=True, dynamic=True)
+
+        for n in (7, 11):
+            x = torch.randn(n, HIDDEN, device=self.device)
+            compiled(x, w, group_size, group_name)
 
 
 class TestCompileSyncPgCrossRanks(MultiProcessTestCase):
