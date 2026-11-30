@@ -868,8 +868,7 @@ def load_state_dict_from_url(
             (see ``file_name``).
     Example:
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_HUB)
-        >>> state_dict = torch.hub.load_state_dict_from_url(
-    
+        >>> state_dict = torch.hub.load_state_dict_from_url(    
         ...     "https://s3.amazonaws.com/pytorch/models/resnet18-5c106cde.pth"
         ... )
 
