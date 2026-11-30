@@ -523,7 +523,6 @@
   "test/spincli/test_spin.py",
   "test/test_accelerator.py",
   "test/test_appending_byte_serializer.py",
-  "test/test_autograd.py",
   "test/test_autoload.py",
   "test/test_bundled_images.py",
   "test/test_ci_sanity_check_fail.py",
