@@ -1163,7 +1163,10 @@ def power_draw(device: Device = None) -> float:
 
     counter_start = pyzes.zes_power_energy_counter_t()
     rc = pyzes.zesPowerGetEnergyCounter(power_handle, byref(counter_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU power draw querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
