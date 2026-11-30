@@ -6960,6 +6960,22 @@ def meta__scaled_dot_product_efficient_attention(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    # See Note [Seed and Offset]:
+    seed = torch.empty((), dtype=torch.long, device="meta")
+    offset = torch.empty((), dtype=torch.long, device="meta")
+
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        # The Metal kernels broadcast batch dims and write an unpadded logsumexp.
+        batch_shape = torch.broadcast_shapes(
+            *(t.shape[:-3] for t in (query, key, value))
+        )
+        rows = (*batch_shape, *query.shape[-3:-1])
+        lse_rows = rows if compute_log_sumexp else (*rows[:-1], 0)
+        out = query.new_empty((*rows, value.size(-1)))
+        return out, query.new_empty(lse_rows, dtype=torch.float), seed, offset
+
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
@@ -6987,10 +7003,6 @@ def meta__scaled_dot_product_efficient_attention(
 
     res = res.transpose(1, 2)
 
-    # See Note [Seed and Offset]:
-    seed = torch.empty((), dtype=torch.long, device="meta")
-    offset = torch.empty((), dtype=torch.long, device="meta")
-
     return res, logsum_exp, seed, offset
 
 
@@ -7014,6 +7026,14 @@ def meta__scaled_dot_product_efficient_backward(
     is_causal: bool = False,
     scale: float | None = None,
 ):
+    from torch._subclasses.fake_tensor import maybe_get_fake_device
+
+    if (maybe_get_fake_device(query) or query.device).type == "mps":
+        return tuple(
+            t.new_empty(t.shape) if t is not None and needed else None
+            for t, needed in zip((query, key, value, attn_bias), grad_input_mask)
+        )
+
     batch_size = query.size(0)
     num_heads_q = query.size(1)
     num_heads_k = key.size(1)
@@ -8718,7 +8738,9 @@ def meta_upsample_inter_area2d(input, output_size, scales_h=None, scales_w=None)
         lambda: f"Non-empty 4D data tensor expected but got a tensor with sizes {input.shape}",
     )
     return input.new_empty(full_output_size).to(
-        memory_format=utils.suggest_memory_format(input)
+        memory_format=utils.upsample_output_memory_format(
+            input, allow_single_channel=False
+        )
     )
 
 
@@ -9689,6 +9711,31 @@ def lerp(start, end, weight):
     return elementwise_meta(
         *args, type_promotion=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
+
+
+@register_meta([aten.div.Tensor_mode, aten.div.out_mode])
+@out_wrapper()
+def meta_div_tensor_mode(a, b, *, rounding_mode=None):
+    torch._check(
+        rounding_mode in (None, "trunc", "floor"),
+        lambda: "div expected rounding_mode to be one of None, 'trunc', or 'floor' "
+        f"but found '{rounding_mode}'",
+    )
+    promotion = (
+        ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        if rounding_mode is None
+        else ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    result = elementwise_meta(a, b, type_promotion=promotion)
+    torch._check(
+        rounding_mode is None or not result.is_complex(),
+        lambda: "div with rounding_mode is not supported for complex tensors",
+    )
+    torch._check(
+        rounding_mode is None or result.dtype != torch.bool,
+        lambda: "div with rounding_mode is not supported for boolean tensors",
+    )
+    return result
 
 
 @register_meta(aten.addcmul)
