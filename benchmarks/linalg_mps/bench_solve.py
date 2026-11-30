@@ -97,21 +97,21 @@ with open(out, "w", newline="") as f:
 
     for n in SIZES:
         for cond in CONDS:
-            A64, b64 = make_problem(n, cond)
+            A64, x_true = make_problem(n, cond)
             for dname, solver_name in CONFIGS:
                 if solver_name == "qr" and n > QR_MAX_N:
                     continue
                 dt, solve = DTYPES[dname], SOLVERS[solver_name]
-                A_r, b_r = A64.to(dt).double(), b64.to(dt).double()
-                x_ref = torch.linalg.solve(A_r, b_r)
+                A_r = A64.to(dt).double()
+                b_r = A_r @ x_true
 
                 for dev in DEVICES:
                     row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
                     try:
-                        A, b = A64.to(dt).to(dev), b64.to(dt).to(dev)
+                        A, b = A_r.to(dt).to(dev), b_r.to(dt).to(dev)
                         x = solve(A, b)
                         xd = x.cpu().double()
-                        row["fwd_err"] = float(norm(xd - x_ref) / norm(x_ref))
+                        row["fwd_err"] = float(norm(xd - x_true) / norm(x_true))
                         row["bwd_err"] = float(norm(A_r @ xd - b_r) / (norm(A_r) * norm(xd) + norm(b_r)))
                         t = benchmark.Timer(stmt="solve(A, b)", globals={"solve": solve, "A": A, "b": b})
                         row["ms"] = t.blocked_autorange(min_run_time=0.2).median * 1e3
