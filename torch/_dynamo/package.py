@@ -589,7 +589,7 @@ class SourceInfo:
         sourcelines, firstlineno = inspect.getsourcelines(code)
         lastlineno = firstlineno + len(sourcelines)
         source = "".join(sourcelines)
-        if source != "".join(_get_sourcelines(module, firstlineno, lastlineno)):
+        if source != _get_source(module, firstlineno, lastlineno):
             raise AssertionError(
                 f"Source mismatch for {module.__name__} "
                 f"(line {firstlineno}-{lastlineno})"
@@ -1045,7 +1045,7 @@ class _DynamoCacheEntry:
     device_type: str
     system_info: SystemInfo = dataclasses.field(default_factory=SystemInfo.current)
     fn_name: str | None = None
-    fn_first_lineno: str | None = None
+    fn_first_lineno: int | None = None
 
     @property
     def backend_ids(self) -> set[_BackendId]:
@@ -1130,14 +1130,12 @@ def _hash_source(source: str) -> str:
     return hashlib.sha256(source.encode()).hexdigest()
 
 
-def _get_sourcelines(
-    m: types.ModuleType, firstlineno: int, lastlineno: int
-) -> list[str]:
-    return inspect.getsourcelines(m)[0][firstlineno - 1 : lastlineno - 1]
+def _get_source(m: types.ModuleType, firstlineno: int, lastlineno: int) -> str:
+    return "".join(inspect.getsourcelines(m)[0][firstlineno - 1 : lastlineno - 1])
 
 
 def _hash_sourcelines(m: types.ModuleType, firstlineno: int, lastlineno: int) -> str:
-    return _hash_source("".join(_get_sourcelines(m, firstlineno, lastlineno)))
+    return _hash_source(_get_source(m, firstlineno, lastlineno))
 
 
 # pyrefly: ignore [deprecated]
@@ -1772,9 +1770,6 @@ class CompilePackage:
         return _hash_source(f"{inner.__qualname__}{inner.__code__.co_firstlineno}")
 
 
-_Backends = dict[_BackendId, Any]
-
-
 class DynamoStore(abc.ABC):
     """
     A DynamoStore tracks active CompilePackages, and provides methods to store and retrieve them.
@@ -1834,7 +1829,7 @@ class DynamoStore(abc.ABC):
             PrecompileContext,
         )
 
-        backend_content: _Backends = {}
+        backend_content: dict[_BackendId, Any] = {}
         for backend_id in cache_entry.backend_ids:
             serialized_backend = PrecompileContext.serialize_artifact_by_key(backend_id)
             if serialized_backend is None:
