@@ -4351,6 +4351,17 @@ class CPUReproTests(TestCase):
 
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
+    @parametrize("dtype", _lowp_fp_dtypes)
+    def test_store_lowp_reduction_to_multiple_outputs(self, dtype):
+        def fn(x):
+            return x.sum(0), x.sum(0)
+
+        metrics.reset()
+        self.common(fn, (torch.randn(64, 768, dtype=dtype),))
+        check_metrics_vec_kernel_count(1)
+
+    @requires_vectorization
+    @patch("torch.cuda.is_available", lambda: False)
     def test_sign_cpu_only(self):
         def fn(x):
             return torch.sign(x)
