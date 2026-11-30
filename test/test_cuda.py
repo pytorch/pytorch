@@ -16667,6 +16667,17 @@ _GRAPH_ALLOCATORS_TEST = os.environ.get("_PYTORCH_TEST_GRAPH_ALLOCATORS") == "1"
 _route_capture_allocations = torch.cuda.memory._route_capture_allocations
 
 
+@contextlib.contextmanager
+def _routed_capture(graph, allocator, pool=None, **kwargs):
+    # routing opens before the capture into `pool` begins and ends after it
+    pool = torch.cuda.graph_pool_handle() if pool is None else pool
+    with (
+        _route_capture_allocations(allocator, pool),
+        torch.cuda.graph(graph, pool=pool, **kwargs),
+    ):
+        yield
+
+
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
 @unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs")
 @unittest.skipIf(TEST_WITH_ROCM, "graph allocators are not tested on ROCm")
@@ -16726,7 +16737,7 @@ class TestGraphAllocators(TestCase):
         step = lambda: torch.relu(x + w).sum(0)  # noqa: E731
         eager = step()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
+        with _routed_capture(g, bump.allocator):
             out = step()
         self.assertTrue(bump.owns(out))
         after = torch.empty(1024, device="cuda")
@@ -16771,10 +16782,7 @@ class TestGraphAllocators(TestCase):
             stream.synchronize()
 
         g = torch.cuda.CUDAGraph()
-        with (
-            torch.cuda.graph(g, capture_error_mode="thread_local"),
-            _route_capture_allocations(bump.allocator),
-        ):
+        with _routed_capture(g, bump.allocator, capture_error_mode="thread_local"):
             with torch.cuda.use_mem_pool(pool_before):
                 a = x + 1
             pool_inside = torch.cuda.MemPool()
@@ -16810,22 +16818,60 @@ class TestGraphAllocators(TestCase):
         self.assertEqual(c, torch.full_like(c, 3))
 
     def test_raw_allocations_stay_native(self):
-        # raw allocations (caching_allocator_alloc, Thrust, workspaces) inside
-        # the capture go to the capture's own pool, as without an allocator
+        # raw allocations inside the capture (caching_allocator_alloc, which
+        # uses raw_alloc_with_stream) go to the capture's own pool, as without
+        # an allocator; Thrust's raw_alloc (e.g. in torch.mode, not capturable)
+        # goes to the caching allocator while routing
         bump = self.Bump()
+        v = torch.randint(0, 10, (2, 4000), device="cuda")
+        expected = torch.mode(v, 1)
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
-            p = torch.cuda.caching_allocator_alloc(1000)
-            self.assertFalse(bump.owns(p))
-            torch.cuda.caching_allocator_delete(p)
-        self.assertEqual(bump.live, {})
+        pool = torch.cuda.graph_pool_handle()
+        with _route_capture_allocations(bump.allocator, pool):
+            self.assertEqual(torch.mode(v, 1), expected)
+            with torch.cuda.graph(g, pool=pool):
+                p = torch.cuda.caching_allocator_alloc(1000)
+                self.assertFalse(bump.owns(p))
+                torch.cuda.caching_allocator_delete(p)
+        self.assertEqual(bump.events, [])
+
+    def test_mem_pools_while_routing(self):
+        # MemPools made, used, queried and destroyed while routing, also on
+        # another thread: the calls (and their options) reach the caching
+        # allocator
+        bump = self.Bump()
+        x = torch.ones(1024, device="cuda")
+
+        def worker():
+            pool = torch.cuda.MemPool(use_on_oom=True)
+            del pool
+
+        g = torch.cuda.CUDAGraph()
+        with _routed_capture(g, bump.allocator, capture_error_mode="thread_local"):
+            pool = torch.cuda.MemPool(use_on_oom=True, no_split=True)
+            self.assertEqual(pool.use_count(), 1)
+            with torch.cuda.use_mem_pool(pool):
+                buf = x + 2
+            y = x + 1
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+            temp = torch.cuda.MemPool()
+            del temp
+        self.assertFalse(bump.owns(buf))
+        self.assertTrue(bump.owns(y))
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(buf, x + 2)
+        self.assertEqual(y, x + 1)
+        del g, buf, pool
 
     def test_resize_storage(self):
         # FSDP2-style: a storage created eagerly and resized inside the capture
         bump = self.Bump()
         param = torch.empty(0, device="cuda").untyped_storage()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
+        with _routed_capture(g, bump.allocator):
             param.resize_(4096)
             self.assertTrue(bump.owns(param.data_ptr()))
             self.assertEqual(bump.events[-1], ("alloc", param.data_ptr(), 4096))
@@ -16850,27 +16896,18 @@ class TestGraphAllocators(TestCase):
             y0 = x * 2
         handle = torch.cuda.graph_pool_handle()
         graphs = [torch.cuda.CUDAGraph() for _ in range(6)]
-        with torch.cuda.graph(graphs[0]), _route_capture_allocations(bump.allocator):
+        with _routed_capture(graphs[0], bump.allocator):
             y1 = x + 1
-        with torch.cuda.graph(graphs[1]), _route_capture_allocations(other.allocator):
+        with _routed_capture(graphs[1], other.allocator):
             y2 = x + 2
         # graphs sharing a pool: each capture uses its own allocator, or none
-        with (
-            torch.cuda.graph(graphs[2], pool=handle),
-            _route_capture_allocations(bump.allocator),
-        ):
+        with _routed_capture(graphs[2], bump.allocator, handle):
             y3 = x + 3
         with torch.cuda.graph(graphs[3], pool=handle):
             y4 = x + 4
-        with (
-            torch.cuda.graph(graphs[4], pool=handle),
-            _route_capture_allocations(bump.allocator),
-        ):
+        with _routed_capture(graphs[4], bump.allocator, handle):
             y5 = x + 5
-        with (
-            torch.cuda.graph(graphs[5], pool=native.pool()),
-            _route_capture_allocations(bump.allocator),
-        ):
+        with _routed_capture(graphs[5], bump.allocator, native.pool()):
             y6 = x + 6
         for y in (y1, y3, y5, y6):
             self.assertTrue(bump.owns(y))
@@ -16893,43 +16930,114 @@ class TestGraphAllocators(TestCase):
     def test_errors(self):
         bump = self.Bump()
         with self.assertRaises(torch.OutOfMemoryError):
-            with (
-                torch.cuda.graph(torch.cuda.CUDAGraph()),
-                _route_capture_allocations(self._python_allocator(lambda *a: None)),
+            with _routed_capture(
+                torch.cuda.CUDAGraph(), self._python_allocator(lambda *a: None)
             ):
                 torch.empty(1024, device="cuda")
-        with self.assertRaisesRegex(RuntimeError, "inside a CUDA graph capture"):
-            with _route_capture_allocations(bump.allocator):
-                pass
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
-            with self.assertRaisesRegex(RuntimeError, "already being routed"):
-                with _route_capture_allocations(bump.allocator):
+        pool = torch.cuda.graph_pool_handle()
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool):
+            with self.assertRaisesRegex(RuntimeError, "before the capture begins"):
+                with _route_capture_allocations(bump.allocator, pool):
                     pass
-            t = torch.empty(1024, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        with _route_capture_allocations(bump.allocator, pool):
+            with self.assertRaisesRegex(RuntimeError, "already being routed"):
+                with _route_capture_allocations(bump.allocator, pool):
+                    pass
+            with torch.cuda.graph(g, pool=pool):
+                t = torch.empty(1024, device="cuda")
+        self.assertTrue(bump.owns(t))
         # after routing ends: ignored by the caching allocator
         t.record_stream(torch.cuda.Stream())
         del t
         self.assertEqual(bump.live, {})
         self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
 
-    def test_mem_pool_options_while_routing(self):
-        # a MemPool made while routing, with options: they reach the caching
-        # allocator
+    def _check_routing_works(self):
         bump = self.Bump()
         x = torch.ones(1024, device="cuda")
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
-            pool = torch.cuda.MemPool(use_on_oom=True, no_split=True)
-            with torch.cuda.use_mem_pool(pool):
-                buf = torch.empty(1024, device="cuda")
+        with _routed_capture(g, bump.allocator):
             y = x + 1
-        self.assertFalse(bump.owns(buf))
         self.assertTrue(bump.owns(y))
         g.replay()
         torch.cuda.synchronize()
         self.assertEqual(y, x + 1)
-        del g, buf, pool
+
+    @unittest.skipIf(
+        not torch.version.cuda
+        or tuple(int(x) for x in torch.version.cuda.split(".")) < (12, 4),
+        "CUDA >= 12.4 required for conditional graph nodes",
+    )
+    def test_conditional_node_raises(self):
+        # not supported yet: routing raises when it ends, after the capture
+        # ended normally
+        bump = self.Bump()
+        pred = torch.ones((), device="cuda", dtype=torch.bool)
+        x = torch.zeros(1024, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        with self.assertRaisesRegex(RuntimeError, "conditional node.*not supported"):
+            with _routed_capture(g, bump.allocator, pool):
+                y = x + 1
+                g.begin_capture_to_if_node(pred)
+                y.add_(x + 2)  # a temporary inside the body
+                g.end_capture_to_conditional_node()
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+        self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
+        # the pool is not left recording
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool):
+            x + 3
+        del g, y
+        self.assertEqual(bump.live, {})
+        self._check_routing_works()
+
+    def test_capture_on_another_thread_raises(self):
+        bump = self.Bump()
+        x = torch.ones(1024, device="cuda")
+
+        def worker():
+            other = torch.cuda.CUDAGraph()
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                other.capture_begin(capture_error_mode="relaxed")
+                x + 2
+                other.capture_end()
+
+        g = torch.cuda.CUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, "another thread.*not supported"):
+            with _routed_capture(g, bump.allocator, capture_error_mode="relaxed"):
+                y = x + 1
+                t = threading.Thread(target=worker)
+                t.start()
+                t.join()
+        self.assertFalse(torch.cuda.is_current_stream_capturing())
+        del g, y
+        self.assertEqual(bump.live, {})
+        # an exception raised inside is not replaced
+        with self.assertRaisesRegex(ValueError, "mine"):
+            with _routed_capture(
+                torch.cuda.CUDAGraph(), bump.allocator, capture_error_mode="relaxed"
+            ):
+                t = threading.Thread(target=worker)
+                t.start()
+                t.join()
+                raise ValueError("mine")
+        self._check_routing_works()
+
+    def test_no_routed_capture_raises(self):
+        # a capture into another pool, or none: nothing was routed
+        bump = self.Bump()
+        with self.assertRaisesRegex(RuntimeError, "no CUDA graph capture"):
+            pool = torch.cuda.graph_pool_handle()
+            with _route_capture_allocations(bump.allocator, pool):
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=torch.cuda.graph_pool_handle()):
+                    y = torch.ones(1024, device="cuda") + 1
+        self.assertFalse(bump.owns(y))
+        self.assertEqual(bump.events, [])
+        self._check_routing_works()
 
     def test_pass_through(self):
         # while routing, everything but the capture's tensor allocations is
@@ -16938,7 +17046,7 @@ class TestGraphAllocators(TestCase):
         x = torch.ones(1024, device="cuda")
         side = torch.cuda.Stream()
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g), _route_capture_allocations(bump.allocator):
+        with _routed_capture(g, bump.allocator):
             self.assertEqual(torch.cuda.memory.get_allocator_backend(), "native")
             base = torch.cuda.memory_allocated()
             p = torch.cuda.caching_allocator_alloc(1024)
@@ -17840,9 +17948,10 @@ class TestGraphAllocatorsSubprocess(TestCase):
 import torch
 allocator = torch.cuda.memory._CUDAAllocator(
     torch._C._cuda_createPythonAllocator(lambda *a: None, lambda *a: None))
+pool = torch.cuda.graph_pool_handle()
 try:
-    with torch.cuda.graph(torch.cuda.CUDAGraph()):
-        with torch.cuda.memory._route_capture_allocations(allocator):
+    with torch.cuda.memory._route_capture_allocations(allocator, pool):
+        with torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool):
             pass
 except RuntimeError as e:
     print("ERROR", e)

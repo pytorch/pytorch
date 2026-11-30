@@ -4,7 +4,6 @@
 #include <mutex>
 #include <optional>
 #include <utility>
-#include <vector>
 
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
 
@@ -429,6 +428,7 @@ namespace {
 namespace CCA = c10::cuda::CUDACachingAllocator;
 using c10::cuda::CaptureId_t;
 using c10::cuda::MempoolId_t;
+using c10::cuda::CUDAGraphMemory::CaptureRegistration;
 
 // The DataPtr context of a tensor made by the allocator a capture routes to.
 struct Owned {
@@ -442,49 +442,56 @@ void deleteOwned(void* ctx) {
 }
 
 // The allocator torch.cuda.memory._route_capture_allocations makes current,
-// through change_current_allocator, while a CUDA graph capture runs. It sends
-// the tensor allocations that the caching allocator (the allocator it
-// replaces) would place into the capture's pool to the given allocator, one
-// call per allocation at its exact size, and hands the other
-// calls that occur during or after a capture to the caching allocator. The
-// rest are CUDAPluggableAllocator's ("not supported" or nothing); add them
-// here as they are needed.
+// through change_current_allocator, around a CUDA graph capture into a given
+// pool. It sends the tensor allocations that the caching allocator (the
+// allocator it replaces) would place into that pool for that capture to the
+// given allocator, one call per allocation at its exact size, and forwards
+// the calls the capture and the code inside it need to the caching allocator.
+// The rest are CUDAPluggableAllocator's: "not supported" (e.g. memory
+// snapshots), or a silent no-op (e.g. emptyCache, which torch.cuda.graph
+// calls before the capture). Add them here as they are needed.
 class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
  public:
   CaptureRoutingAllocator() : CUDAPluggableAllocator(nullptr, nullptr) {}
 
-  void arm(std::shared_ptr<CCA::CUDAAllocator> allocator) {
+  void arm(std::shared_ptr<CCA::CUDAAllocator> allocator, MempoolId_t pool) {
     TORCH_CHECK(
         allocator,
         "routing a CUDA graph capture's allocations needs an allocator");
-    const c10::DeviceIndex device = c10::cuda::current_device();
-    const auto capture = c10::cuda::captureIdMayInitCtx(
-        c10::cuda::getCurrentCUDAStream(device).stream());
     TORCH_CHECK(
-        capture.has_value(),
-        "a capture's allocations can only be routed inside a CUDA graph "
-        "capture, on its capturing stream");
+        pool.first != 0 || pool.second != 0,
+        "routing a CUDA graph capture's allocations needs the capture's pool "
+        "(torch.cuda.graph_pool_handle())");
+    const c10::DeviceIndex device = c10::cuda::current_device();
+    TORCH_CHECK(
+        !c10::cuda::captureIdMayInitCtx(
+             c10::cuda::getCurrentCUDAStream(device).stream())
+             .has_value(),
+        "a capture's allocations must be routed from before the capture "
+        "begins");
     std::lock_guard<std::mutex> lock(mutex_);
     TORCH_CHECK(
         !route_, "a CUDA graph capture's allocations are already being routed");
     auto* current = CCA::allocator.load();
     TORCH_CHECK(
-        current->name() == "native",
+        current != this && current->name() == "native",
         "routing a CUDA graph capture's allocations requires the native CUDA caching "
         "allocator, but the current allocator is '",
         current->name(),
         "'");
     native_.store(current);
-    route_ = Route{std::move(allocator), *capture, device};
+    route_ = Route{std::move(allocator), pool, device};
   }
   // Idempotent.
-  void disarm() {
+  RoutingOutcome disarm() {
     std::optional<Route> released; // dropped after the lock: may run Python
     std::lock_guard<std::mutex> lock(mutex_);
     released = std::move(route_);
     route_.reset();
-    // a scope still open is older than the next routed capture
-    scopes_.clear();
+    if (!released) {
+      return {};
+    }
+    return {released->capture.has_value(), released->other_capture};
   }
 
   c10::DataPtr allocate(size_t size) override {
@@ -522,38 +529,77 @@ class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
     native()->recordStream(ptr, stream);
   }
 
-  // Pool scopes opened while routing (use_mem_pool, NCCL and symmetric
-  // memory pools) are newer than the capture's own scope, so they win over it,
-  // as in the caching allocator's newest-first search: kept to answer the same.
-  void beginAllocateToPool(
+  using CCA::CUDAAllocator::markCaptureBegin;
+  using CCA::CUDAAllocator::markCaptureEnd;
+  // The routed capture's registration, and whether another capture began or
+  // ended while routing (a conditional node's body, a capture on another
+  // thread), which is not supported yet: disarm reports it, and
+  // _route_capture_allocations raises when it ends.
+  void markCaptureBegin(
       c10::DeviceIndex device,
-      MempoolId_t mempool_id,
-      std::function<bool(cudaStream_t)> filter) override {
-    native()->beginAllocateToPool(device, mempool_id, filter);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (route_) {
-      scopes_.push_back(Scope{device, mempool_id, std::move(filter)});
+      const CaptureRegistration& registration) override {
+    native()->markCaptureBegin(device, registration);
+    std::optional<MempoolId_t> pool;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!route_ || route_->ended) {
+        return;
+      }
+      if (!route_->capture && !registration.parent_capture_id &&
+          route_->device == device) {
+        pool = route_->pool;
+      }
     }
-  }
-  void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id)
-      override {
-    native()->endAllocateToPool(device, mempool_id);
+    // The routed capture is the capture into the routed pool: CUDAGraph's
+    // capture_begin registers it on its capturing stream, which is current.
+    // (Not under mutex_: the query takes the caching allocator's mutex.)
+    const bool routed = pool &&
+        native()->getAllocationPool(
+            device, c10::cuda::getCurrentCUDAStream(device).stream()) == *pool;
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-      if (it->device == device && it->pool == mempool_id) {
-        scopes_.erase(std::next(it).base());
-        break;
+    if (route_ && !route_->ended) {
+      if (routed && !route_->capture) {
+        route_->capture = registration.capture_id;
+      } else {
+        route_->other_capture = true;
       }
     }
   }
-  // The caching allocator's, for the calls that occur during a capture: raw
-  // allocations (and their deleter), MemPools made or released inside it,
-  // MemPool options, device-to-device copies and peer access,
-  // statistics, and the backend name.
+  size_t markCaptureEnd(c10::DeviceIndex device, CaptureId_t capture_id)
+      override {
+    const size_t invalid_frees = native()->markCaptureEnd(device, capture_id);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (route_ && !route_->ended) {
+      if (route_->capture == capture_id && route_->device == device) {
+        route_->ended = true;
+      } else {
+        route_->other_capture = true;
+      }
+    }
+    return invalid_frees;
+  }
+
+  // The caching allocator's, for the calls the capture and the code inside it
+  // make: the capture's pool scope and those opened inside it (use_mem_pool,
+  // NCCL and symmetric memory pools), raw allocations (and their deleter),
+  // MemPools made or released and their options, device-to-device copies and
+  // peer access, statistics, and the backend name.
 #define TO_NATIVE(ret, name, params, args) \
   ret name params override {               \
     return native()->name args;            \
   }
+  TO_NATIVE(
+      void,
+      beginAllocateToPool,
+      (c10::DeviceIndex device,
+       MempoolId_t mempool_id,
+       std::function<bool(cudaStream_t)> filter),
+      (device, mempool_id, std::move(filter)))
+  TO_NATIVE(
+      void,
+      endAllocateToPool,
+      (c10::DeviceIndex device, MempoolId_t mempool_id),
+      (device, mempool_id))
   TO_NATIVE(void*, raw_alloc, (size_t nbytes), (nbytes))
   TO_NATIVE(
       void*,
@@ -616,22 +662,23 @@ class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
  private:
   struct Route {
     std::shared_ptr<CCA::CUDAAllocator> allocator;
-    CaptureId_t capture;
-    c10::DeviceIndex device;
-  };
-  struct Scope {
-    c10::DeviceIndex device;
     MempoolId_t pool;
-    std::function<bool(cudaStream_t)> filter;
+    c10::DeviceIndex device;
+    // the routed capture, once it has begun; ended when it has ended
+    std::optional<CaptureId_t> capture;
+    bool ended = false;
+    // another capture began or ended meanwhile
+    bool other_capture = false;
   };
   CCA::CUDAAllocator* native() const {
     return native_.load(std::memory_order_relaxed);
   }
 
   // The routed-to allocator, if the caching allocator would place an
-  // allocation of `size` on `stream` of `device` into the pool of the routed
-  // capture: no newer pool scope takes it, and the stream is capturing into
-  // that capture (the capture's own scope filter). Otherwise null.
+  // allocation of `size` on `stream` of `device` into the routed pool for the
+  // routed capture: no newer pool scope takes it, and the stream is capturing
+  // into that capture, not into a child capture (a conditional node's body)
+  // that shares the pool. Otherwise null.
   std::shared_ptr<CCA::CUDAAllocator> claimant(
       size_t size,
       c10::DeviceIndex device,
@@ -639,27 +686,34 @@ class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
     if (size == 0) {
       return nullptr;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!route_ || route_->device != device) {
-      return nullptr;
-    }
-    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-      if (it->device == device && it->filter(stream)) {
+    std::shared_ptr<CCA::CUDAAllocator> allocator;
+    MempoolId_t pool;
+    CaptureId_t capture{};
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!route_ || route_->device != device || !route_->capture ||
+          route_->ended) {
         return nullptr;
       }
+      allocator = route_->allocator;
+      pool = route_->pool;
+      capture = *route_->capture;
     }
-    const auto capture = c10::cuda::captureIdMayInitCtx(stream);
-    if (!capture.has_value() || *capture != route_->capture) {
+    const auto stream_capture = c10::cuda::captureIdMayInitCtx(stream);
+    if (!stream_capture.has_value() || *stream_capture != capture) {
       return nullptr;
     }
-    return route_->allocator;
+    // (not under mutex_: the query takes the caching allocator's mutex)
+    if (native()->getAllocationPool(device, stream) != pool) {
+      return nullptr;
+    }
+    return allocator;
   }
 
   // the caching allocator, which this allocator replaces
   std::atomic<CCA::CUDAAllocator*> native_{nullptr};
   std::mutex mutex_;
   std::optional<Route> route_;
-  std::vector<Scope> scopes_;
 };
 
 // Never deleted: storages created while it is current keep a raw pointer to
@@ -674,15 +728,16 @@ CaptureRoutingAllocator& captureRouting() {
 
 std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>
 armCaptureRouting(
-    std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator) {
+    std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator,
+    c10::cuda::MempoolId_t pool) {
   auto& routing = captureRouting();
-  routing.arm(std::move(allocator));
+  routing.arm(std::move(allocator), pool);
   return std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>(
       &routing, [](c10::cuda::CUDACachingAllocator::CUDAAllocator*) {});
 }
 
-void disarmCaptureRouting() {
-  captureRouting().disarm();
+RoutingOutcome disarmCaptureRouting() {
+  return captureRouting().disarm();
 }
 
 } // namespace torch::cuda::CUDAPluggableAllocator
