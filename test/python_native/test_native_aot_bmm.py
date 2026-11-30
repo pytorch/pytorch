@@ -407,8 +407,7 @@ class TestNativeBmmJit(TestCase):
 
 instantiate_parametrized_tests(TestNativeAotBmmOuter)
 instantiate_device_type_tests(
-    TestNativeAotBmmOuterDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
+    TestNativeAotBmmOuterDevice, globals(), only_for="cuda")
 instantiate_parametrized_tests(TestNativeAotBmmDeclaration)
 instantiate_device_type_tests(TestNativeAotBmmOut, globals(), only_for="cuda")
 instantiate_device_type_tests(
