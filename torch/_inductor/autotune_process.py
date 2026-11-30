@@ -8,6 +8,7 @@ import ctypes
 import dataclasses
 import functools
 import logging
+import math
 import multiprocessing as mp
 import os
 import pickle
@@ -39,6 +40,10 @@ from torch._inductor.codecache import (
     XPUCodeCache,
 )
 from torch._inductor.compile_worker.timer import Timer
+from torch._inductor.compile_worker.utils import (
+    _get_process_creation_time,
+    _subprocess_pipe_fds,
+)
 from torch._inductor.utils import (
     apply_subprocess_env,
     clear_caches,
@@ -58,6 +63,8 @@ from torch.utils._ordered_set import OrderedSet
 AUTOTUNE_POOL_INACTIVITY_TIMEOUT = int(
     os.environ.get("TORCHINDUCTOR_AUTOTUNE_POOL_INACTIVITY_TIMEOUT", "600")
 )
+
+_AUTOTUNE_SUBPROCESS_READY_TIMEOUT = 60.0
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -183,29 +190,24 @@ class TuningProcess:
 
     def __init__(self, device: int | None):
         self.device = device
+        self.running = False
+        self._startup_fds: list[int] = []
         self.start()
+
+    @staticmethod
+    def _startup_timeout() -> float:
+        timeout = config.max_autotune_subproc_result_timeout_seconds
+        if not math.isfinite(timeout):
+            raise ValueError("Autotune subprocess timeout must be finite")
+        return max(_AUTOTUNE_SUBPROCESS_READY_TIMEOUT, timeout)
 
     def start(self):
         """
         Start the benchmarking subprocess.
         """
+        self.close()
+        startup_timeout = self._startup_timeout() if sys.platform == "win32" else 0.0
         entry = os.path.join(os.path.dirname(__file__), "__autotune_main__.py")
-
-        subproc_read_fd, write_fd = os.pipe()
-        read_fd, subproc_write_fd = os.pipe()
-        self.write_pipe = os.fdopen(write_fd, "wb")
-        self.read_pipe = os.fdopen(read_fd, "rb")
-
-        self.selector = selectors.DefaultSelector()
-        self.selector.register(self.read_pipe, selectors.EVENT_READ)
-
-        cmd = [
-            sys.executable,
-            entry,
-            f"--parent={os.getpid()}",
-            f"--read-fd={str(subproc_read_fd)}",
-            f"--write-fd={str(subproc_write_fd)}",
-        ]
         env = {
             **python_subprocess_env(),
             # We shouldn't be using the Triton async compile subprocess pool,
@@ -220,15 +222,226 @@ class TuningProcess:
         }
         if self.device is not None:
             env[get_visible_devices_env_var()] = str(self.device)
-        self.process = subprocess.Popen(
-            cmd,
-            env=env,
-            pass_fds=(subproc_read_fd, subproc_write_fd),
-        )
-        os.close(subproc_read_fd)
-        os.close(subproc_write_fd)
+        executable = sys.executable
+        if sys.platform == "win32":
+            executable = getattr(sys, "_base_executable", sys.executable)
+            env["__PYVENV_LAUNCHER__"] = sys.executable
 
-        self.running = True
+        descriptors = []
+        if sys.platform == "win32":
+            self._startup_fds = descriptors
+        write_pipe = read_pipe = selector = process = read_thread = None
+        read_stop = threading.Event()
+        startup_owner = None
+        process_reaped = False
+        try:
+            if sys.platform == "win32":
+                startup_owner = queue.Queue()
+                self._startup_reaper = threading.Thread(
+                    target=self._reap_failed_startup,
+                    args=(startup_owner,),
+                    name="InductorAutotuneReaper",
+                    daemon=True,
+                )
+                self._startup_reaper.start()
+            try:
+                subproc_read_fd, write_fd = os.pipe()
+                descriptors.extend((subproc_read_fd, write_fd))
+                read_fd, subproc_write_fd = os.pipe()
+                descriptors.extend((read_fd, subproc_write_fd))
+                write_pipe = os.fdopen(write_fd, "wb")
+                descriptors.remove(write_fd)
+                read_pipe = os.fdopen(read_fd, "rb")
+                descriptors.remove(read_fd)
+                if sys.platform != "win32":
+                    selector = selectors.DefaultSelector()
+                    selector.register(read_pipe, selectors.EVENT_READ)
+                with _subprocess_pipe_fds((subproc_read_fd, subproc_write_fd)) as (
+                    child_fds,
+                    popen_kwargs,
+                ):
+                    cmd = [
+                        executable,
+                        entry,
+                        f"--parent={os.getpid()}",
+                        f"--read-fd={child_fds[0]}",
+                        f"--write-fd={child_fds[1]}",
+                    ]
+                    if sys.platform == "win32":
+                        cmd.append(f"--parent-creation-time={_get_process_creation_time()}")
+                    process = subprocess.Popen(cmd, env=env, **popen_kwargs)
+                self.write_pipe = write_pipe
+                self.read_pipe = read_pipe
+                self.selector = selector
+                self.process = process
+                self._responses: queue.Queue[tuple[Any, Exception | None]] = queue.Queue()
+                if sys.platform == "win32":
+                    read_thread = threading.Thread(
+                        target=self._read_responses,
+                        args=(read_pipe, self._responses, read_stop),
+                        name="InductorAutotune",
+                        daemon=True,
+                    )
+                self._read_thread = read_thread
+                self._read_stop = read_stop
+                if read_thread is not None:
+                    read_thread.start()
+                    deadline = time.monotonic() + startup_timeout
+                    while True:
+                        try:
+                            ready, error = self._responses.get(timeout=0.05)
+                        except queue.Empty:
+                            returncode = process.poll()
+                            if returncode is not None:
+                                raise RuntimeError(
+                                    f"Autotune subprocess exited during setup: {returncode}"
+                                )
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError("Autotune subprocess setup timed out")
+                            continue
+                        if error is not None:
+                            raise error
+                        if ready != (None, None):
+                            raise RuntimeError("Invalid autotune subprocess setup reply")
+                        break
+                self.running = True
+            finally:
+                if sys.platform != "win32" or process is None or self.running:
+                    original_error = sys.exception()
+                    try:
+                        self._close_descriptors(descriptors)
+                    except BaseException as cleanup_error:
+                        if original_error is None:
+                            raise
+                        original_error.add_note(
+                            f"Autotune descriptor cleanup failed: {cleanup_error!r}"
+                        )
+                        autotuning_log.exception("Autotune descriptor cleanup failed")
+        except BaseException as error:
+            try:
+                with self._pipe_cleanup(read_pipe, write_pipe, selector, read_thread):
+                    try:
+                        if process is not None:
+                            if process.poll() is None:
+                                process.kill()
+                            process.wait(timeout=5)
+                            process_reaped = True
+                        self._close_descriptors(descriptors)
+                    finally:
+                        if read_thread is not None and read_thread.ident is not None:
+                            self._stop_reader(read_thread, read_stop)
+            except BaseException as cleanup_error:
+                error.add_note(f"Autotune startup cleanup failed: {cleanup_error!r}")
+                autotuning_log.exception("Autotune startup cleanup failed")
+            finally:
+                self.running = False
+            raise
+        finally:
+            if startup_owner is not None:
+                startup_owner.put(
+                    (process, descriptors)
+                    if process is not None and not self.running and not process_reaped
+                    else None
+                )
+
+    @staticmethod
+    def _reap_failed_startup(startup_owner: queue.Queue) -> None:
+        owned = startup_owner.get()
+        if owned is None:
+            return
+        process, descriptors = owned
+        import _winapi
+
+        while True:
+            try:
+                status = _winapi.WaitForSingleObject(process._handle, 1000)
+                if status == _winapi.WAIT_OBJECT_0:
+                    TuningProcess._close_descriptors(descriptors)
+                    process.poll()
+                    return
+                if status != _winapi.WAIT_TIMEOUT:
+                    raise OSError(f"Unexpected autotune child wait status: {status}")
+            except Exception:
+                autotuning_log.exception("Autotune deferred startup cleanup failed")
+                time.sleep(1)
+
+    @staticmethod
+    def _close_descriptors(descriptors: list[int]) -> None:
+        with contextlib.ExitStack() as stack:
+            while descriptors:
+                stack.callback(os.close, descriptors.pop())
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _pipe_cleanup(read_pipe, write_pipe, selector, read_thread):
+        with contextlib.ExitStack() as stack:
+            if write_pipe is not None:
+                stack.callback(write_pipe.close)
+            if selector is not None:
+                stack.callback(selector.close)
+            if read_pipe is not None and (
+                read_thread is None or not read_thread.is_alive()
+            ):
+                stack.callback(read_pipe.close)
+            try:
+                yield
+            except BaseException as error:
+                try:
+                    stack.close()
+                except BaseException as cleanup_error:
+                    error.add_note(f"Autotune pipe cleanup failed: {cleanup_error!r}")
+                    autotuning_log.exception("Autotune pipe cleanup failed")
+                raise
+
+    @staticmethod
+    def _read_responses(
+        read_pipe: IO[bytes],
+        responses: queue.Queue[tuple[Any, Exception | None]],
+        stop: threading.Event | None = None,
+    ) -> None:
+        try:
+            while stop is None or not stop.is_set():
+                responses.put((TuningProcess.recv(read_pipe), None))
+        except Exception as error:
+            responses.put((None, error))
+        finally:
+            if stop is not None:
+                read_pipe.close()
+
+    @staticmethod
+    def _stop_reader(thread: threading.Thread, stop: threading.Event) -> None:
+        stop.set()
+        if not thread.is_alive():
+            return
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_thread = kernel32.OpenThread
+        open_thread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        open_thread.restype = wintypes.HANDLE
+        cancel_io = kernel32.CancelSynchronousIo
+        cancel_io.argtypes = (wintypes.HANDLE,)
+        cancel_io.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+        handle = open_thread(0x0001, False, thread.native_id)
+        if not handle:
+            if not thread.is_alive():
+                return
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            deadline = time.monotonic() + 5.0
+            while thread.is_alive():
+                if not cancel_io(handle):
+                    error = ctypes.get_last_error()
+                    if error != 1168:
+                        raise ctypes.WinError(error)
+                thread.join(timeout=0.05)
+                if thread.is_alive() and time.monotonic() >= deadline:
+                    raise TimeoutError("Unable to stop autotune pipe reader")
+        finally:
+            close_handle(handle)
 
     def alive(self) -> bool:
         """
@@ -250,21 +463,46 @@ class TuningProcess:
         raises EOFError if the subprocess crashes.
         """
         try:
-            if not self.selector.select(timeout):
-                raise TimeoutError(f"Timeout in autotune subprocess {self.process.pid}")
-            result, _ = TuningProcess.recv(self.read_pipe)
-        except TimeoutError:
-            self.kill()
+            if self._read_thread is not None:
+                try:
+                    response, error = self._responses.get(timeout=timeout)
+                except queue.Empty:
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    ) from None
+                if error is not None:
+                    raise error
+                result, _ = response
+            else:
+                if self.selector is None or not self.selector.select(timeout):
+                    raise TimeoutError(
+                        f"Timeout in autotune subprocess {self.process.pid}"
+                    )
+                result, _ = TuningProcess.recv(self.read_pipe)
+        except TimeoutError as error:
+            try:
+                self.kill()
+            except Exception as cleanup_error:
+                error.add_note(f"Autotune timeout cleanup failed: {cleanup_error!r}")
+                autotuning_log.exception("Autotune timeout cleanup failed")
             raise
-        except EOFError:
+        except EOFError as error:
             # The subprocess crashed
-            self.close()
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                error.add_note(f"Autotune EOF cleanup failed: {cleanup_error!r}")
+                autotuning_log.exception("Autotune EOF cleanup failed")
             raise
-        except Exception:
+        except Exception as error:
             autotuning_log.exception(
                 "Unexpected exception in autotune subprocess %s", self.process.pid
             )
-            self.kill()
+            try:
+                self.kill()
+            except Exception as cleanup_error:
+                error.add_note(f"Autotune error cleanup failed: {cleanup_error!r}")
+                autotuning_log.exception("Autotune error cleanup failed")
             raise
 
         if isinstance(result, Exception):
@@ -284,7 +522,7 @@ class TuningProcess:
         """
         Wait for the child process to exit.
         """
-        if self.alive():
+        if self.alive() or (sys.platform == "win32" and self.running):
             self.process.wait()
         self.close()
 
@@ -292,15 +530,63 @@ class TuningProcess:
         """
         Close resources.
         """
-        self.selector.close()
-        self.read_pipe.close()
-        self.write_pipe.close()
+        if sys.platform != "win32":
+            if self.running:
+                self.selector.close()
+                self.read_pipe.close()
+                self.write_pipe.close()
+                self.running = False
+            return
+        if not self.running:
+            if sys.platform != "win32" or not hasattr(self, "process"):
+                return
+            if (
+                self.process.poll() is not None
+                and self.read_pipe.closed
+                and self.write_pipe.closed
+                and (self._read_thread is None or not self._read_thread.is_alive())
+                and not self._startup_fds
+            ):
+                return
         self.running = False
+        try:
+            with self._pipe_cleanup(
+                self.read_pipe, self.write_pipe, self.selector, self._read_thread
+            ):
+                if sys.platform == "win32":
+                    self._read_stop.set()
+                    try:
+                        if self.process.poll() is None:
+                            autotuning_log.error(
+                                "Sending SIGKILL to autotune subprocess %d",
+                                self.process.pid,
+                            )
+                            self.process.kill()
+                        self.process.wait(timeout=5)
+                        self._close_descriptors(self._startup_fds)
+                    except BaseException as error:
+                        try:
+                            if self._read_thread is not None:
+                                self._stop_reader(self._read_thread, self._read_stop)
+                        except BaseException as cleanup_error:
+                            error.add_note(
+                                f"Autotune reader cleanup failed: {cleanup_error!r}"
+                            )
+                            autotuning_log.exception("Autotune reader cleanup failed")
+                        raise
+                    else:
+                        if self._read_thread is not None:
+                            self._stop_reader(self._read_thread, self._read_stop)
+        finally:
+            self.running = False
 
     def kill(self) -> None:
         """
         Send a SIGKILL to the child process.
         """
+        if sys.platform == "win32":
+            self.close()
+            return
         if self.alive():
             autotuning_log.error(
                 "Sending SIGKILL to autotune subprocess %d",
@@ -431,7 +717,11 @@ class TuningProcessPool(TuningPoolBase):
 
         extra_env = _cache_env_for_subprocess()
         process = self.process_queue.get()
-        process.put(choice.bmreq.benchmark, extra_env=extra_env)
+        try:
+            process.put(choice.bmreq.benchmark, extra_env=extra_env)
+        except BaseException:
+            self.process_queue.put(process)
+            raise
         try:
             return process.get(
                 config.max_autotune_subproc_result_timeout_seconds,
