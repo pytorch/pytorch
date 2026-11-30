@@ -131,6 +131,7 @@ def _unconditional_masked():
         _set_mask_unconditional(previous)
 
 
+# A ready backend can run callbacks inline; define module APIs before scheduling.
 with warnings.catch_warnings():
     warnings.filterwarnings(
         "ignore",
