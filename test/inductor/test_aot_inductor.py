@@ -106,6 +106,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     random_matrix_with_scaled_reduction_dim,
     runOnRocm,
+    serialTest,
     set_cwd,
     skipIfCachingAllocatorDisabled,
     skipIfCppFakeTensor,
@@ -10900,6 +10901,7 @@ class AOTInductorTestsTemplate:
         example_inputs = (torch.randn(500, device=self.device),)
         self.check_model(model, example_inputs)
 
+    @serialTest(GPU_TYPE == "xpu")
     def test_conv3d(self):
         if self.device != GPU_TYPE or not is_big_gpu():
             raise unittest.SkipTest("requires modern GPU to run max-autotune")
