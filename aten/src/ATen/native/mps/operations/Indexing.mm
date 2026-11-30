@@ -957,11 +957,11 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
   const bool is_dense = self.is_contiguous() && b_mask->is_contiguous();
   // The broadcast kernel wraps a 32-bit thread index around the mask
   const bool is_dense_broadcast = is_dense_broadcastable(mask, self) && std::in_range<uint32_t>(mask.numel());
+  const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : "strided";
   // The strided kernel takes 64-bit positions and offsets, with slower div/mod, where 32 bits cannot address them
-  const bool is_strided64 = !is_dense && !is_dense_broadcast && !offsetsFitIn<int32_t>(self, *b_mask);
-  const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : is_strided64 ? "strided64" : "strided";
+  const auto idx_suffix = is_dense || is_dense_broadcast ? "" : mtlIdxSuffix(offsetsFitIn<int32_t>(self, *b_mask));
   auto fillPSO = lib.getPipelineStateForFunc(
-      fmt::format("masked_fill_scalar_{}_{}", flavor, getBitSizeString(self.scalar_type())));
+      fmt::format("masked_fill_scalar_{}_{}{}", flavor, getBitSizeString(self.scalar_type()), idx_suffix));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
