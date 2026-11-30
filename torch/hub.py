@@ -857,7 +857,8 @@ def load_state_dict_from_url(
             ensure unique names and to verify the contents of the file.
             Default: False
         file_name (str, optional): name for the downloaded file. Filename from ``url`` will be used
-            if not set. The name must resolve to a location inside ``model_dir``.
+            if not set. The name may not leave ``model_dir`` through ``..``, an absolute path or a
+            symlinked directory; a symlink as the final component is followed.
         weights_only(bool, optional): If True, only weights will be loaded and no complex pickled objects.
             Recommended for untrusted sources. See :func:`~torch.load` for more details.
 
@@ -896,15 +897,15 @@ def load_state_dict_from_url(
     # cached file inside model_dir that is a symlink to a file elsewhere
     # still loads, while a directory component that resolves outside of
     # model_dir is rejected.
-    joined = Path(os.path.normpath(Path(model_dir) / filename))
+    joined = Path(model_dir) / filename
     root = Path(model_dir).resolve()
     target = joined.parent.resolve() / joined.name
-    if not target.is_relative_to(root) or target == root:
+    if joined.name == ".." or not target.is_relative_to(root) or target == root:
         raise ValueError(
-            f"file_name '{filename}' does not resolve to a file "
+            f"download name '{filename}' does not resolve to a file "
             f"inside model_dir '{model_dir}'"
         )
-    cached_file = str(target)
+    cached_file = str(joined)
     if not os.path.exists(cached_file):
         sys.stdout.write(f'Downloading: "{url}" to {cached_file}\n')
         hash_prefix = None
