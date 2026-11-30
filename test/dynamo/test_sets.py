@@ -407,12 +407,8 @@ class TestSetGuards(LoggingTestCase):
     @parametrize("container_type", [set, frozenset, OrderedSet])
     def test_set_family_iterator_type(self, container_type):
         def fn(x):
-            iterator = iter(container_type([1, 2]))
-            return (
-                x + next(iterator),
-                type(iterator),
-                isinstance(iterator, type(iter({}))),
-            )
+            it = iter(container_type([1, 2]))
+            return x + next(it), type(it), isinstance(it, type(iter({})))
 
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))

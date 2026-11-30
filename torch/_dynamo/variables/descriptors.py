@@ -10,6 +10,7 @@ compilation, including:
 """
 
 import _collections  # type: ignore[import-not-found]
+import collections
 import functools
 import inspect
 import sys
@@ -425,16 +426,21 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
                 return args[0].tp_getattro_impl(tx, descriptor.__name__)
 
         desc = self.descriptor
-        obj, name = self.obj, desc.__name__
+        obj, name = self.obj.realize(), desc.__name__
+        if desc is collections.defaultdict.__init__ and isinstance(
+            obj, variables.DefaultDictVariable
+        ):
+            return variables.DefaultDictVariable.tp_init_impl(obj, tx, args, kwargs)
         if desc.__objclass__ is dict and isinstance(obj, variables.ConstDictVariable):
-            if desc is dict.__init__ and not (args or kwargs):
-                return ConstantVariable.create(None)
-            # A prebound base-dict write still bypasses OrderedDict's linked storage.
             obj.check_base_dict_mutation(tx, name, args, kwargs, bound=True)
+            if desc is dict.__init__:
+                return variables.ConstDictVariable.tp_init_impl(obj, tx, args, kwargs)
             if self.descriptor is dict.__setitem__ and isinstance(
                 obj, variables.OrderedDictVariable
             ):
-                return obj.mp_ass_subscript_impl(tx, args[0], args[1])
+                return variables.ConstDictVariable.mp_ass_subscript_impl(
+                    obj, tx, args[0], args[1]
+                )
         if inspect.getattr_static(obj.python_type(), name) is not desc:
             return super().call_function(tx, args, kwargs)
         sd = self.obj.lookup_slotdefs(self.descriptor.__name__)
@@ -620,8 +626,7 @@ def _bind_builtin_method(descriptor: Any, obj: Any) -> Any:
 
 
 def _bound_method_hash(tx, descriptor, obj, *, filtered=False) -> tuple[int, bool]:
-    # CPython hashes the original receiver by identity. Only ordinary compilation
-    # can pin a constant receiver across runs.
+    # Only ordinary compilation can pin a constant receiver for CPython's identity-based hash.
     obj = obj.realize()
     receiver = _bound_method_receiver(tx, obj)
     method = _bind_builtin_method(descriptor, receiver)
@@ -747,8 +752,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             receiver = tracker.add_receiver(tx, obj.source)
             return hash(_bind_builtin_method(self.descriptor, receiver)), True
         if self._has_fresh_receiver():
-            # Internal bucket; equality still distinguishes C functions.
-            return id(obj), True
+            return id(obj), True  # equality also checks the C function
         # Constant receivers may alias inputs but cannot join a source guard.
         return self.tp_hash_impl(tx)
 
