@@ -3440,8 +3440,7 @@ class VariableBuilder:
         if value in self.tx.output.side_effects:
             raise AssertionError("Tensor is already tracked in side effects")
 
-        # A ZeroTensor has no storage, so it is materialized in-graph below.
-        is_zerotensor = should_materialize_zerotensor(self.tx, value)
+        materialize_zerotensor = should_materialize_zerotensor(self.tx, value)
 
         is_static_input = get_static_address_type(value) is not None
 
@@ -3631,7 +3630,7 @@ class VariableBuilder:
             **options,
         )
 
-        if is_zerotensor:
+        if materialize_zerotensor:
             tensor_variable = wrap_fx_proxy(
                 tx=self.tx,
                 proxy=self.tx.output.root_tracer.create_proxy(
@@ -3661,7 +3660,7 @@ class VariableBuilder:
         if isinstance(source, GradSource) and is_from_optimizer_source(source):
             # A materialized ZeroTensor keeps TENSOR_MATCH, which checks the
             # dispatch key set, so a dense grad at this site recompiles.
-            if not is_zerotensor:
+            if not materialize_zerotensor:
                 guard_type = GuardBuilder.NOT_NONE_MATCH
 
         is_dtensor = torch.distributed.is_available() and isinstance(
@@ -4866,13 +4865,19 @@ def handle_traced_output(
 def should_materialize_zerotensor(
     tx: "InstructionTranslatorBase", value: torch.Tensor
 ) -> bool:
+    """Whether the graph should get zeros_like(value) in place of ZeroTensor ``value``.
+
+    A ZeroTensor has no storage for a backend to read. Graph breaks when dense zeros
+    cannot stand in for it (requires grad, Parameter or tensor subclass).
+    """
     # Tensor._is_zerotensor() would dispatch to a subclass __torch_function__.
     if not torch._C._dispatch_keys(value).has(torch._C.DispatchKey.ZeroTensor):
         return False
     # An ExportedProgram has no dispatch key guard to recompile on a dense input.
     if tx.export or torch.compiler.is_exporting():
         return False
-    if value.requires_grad or infer_subclass_type(value):
+    is_parameter = isinstance(value, torch.nn.Parameter)
+    if value.requires_grad or is_parameter or infer_subclass_type(value):
         unimplemented(
             gb_type="ZeroTensor that requires grad or is a tensor subclass",
             context=f"type: {type(value)}; requires_grad: {value.requires_grad}",
@@ -4880,6 +4885,8 @@ def should_materialize_zerotensor(
             "graph, which would drop requires_grad and the tensor subclass.",
             hints=[
                 "Call `.clone()` on the tensor before it reaches the compiled code.",
+                "For a module parameter, replace it with a Parameter of the clone.",
+                *graph_break_hints.SUPPORTABLE,
             ],
         )
     return True

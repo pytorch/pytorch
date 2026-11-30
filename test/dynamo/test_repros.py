@@ -9131,7 +9131,7 @@ SavedForBackwardsAOTOutput(idx=5)""",
             self.assertEqual(inductor_fn(), free_fn())
 
     def test_zerotensor_unused_materialization_removed(self):
-        # A frame that only reads metadata is skipped, as it is for a dense input.
+        # The unused zeros_like is removed, so the backend is not called.
         cnt = torch._dynamo.testing.CompileCounter()
         opt_fn = torch.compile(lambda t: t.shape[0], backend=cnt)
         self.assertEqual(opt_fn(torch._efficientzerotensor(3)), 3)
@@ -9179,23 +9179,53 @@ SavedForBackwardsAOTOutput(idx=5)""",
             with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "ZeroTensor"):
                 torch.compile(fn, backend="eager", fullgraph=True)(t)
 
-    def test_zerotensor_parameter_requires_grad_graph_breaks(self):
+    @parametrize("requires_grad", [True, False])
+    def test_zerotensor_parameter_graph_breaks(self, requires_grad):
         # parameters() on a specialized module skips VariableBuilder.wrap_tensor.
         class M(torch.nn.Module):
             torchdynamo_force_dynamic = False
 
             def __init__(self):
                 super().__init__()
-                self.p = torch.nn.Parameter(torch._efficientzerotensor(3))
+                z = torch._efficientzerotensor(3)
+                self.p = torch.nn.Parameter(z, requires_grad=requires_grad)
 
             def forward(self, x):
                 for p in self.parameters():
-                    x = x + p * 2
+                    x = x + p * 2 + isinstance(p, torch.nn.Parameter)
                 return x.sum()
 
         m = M()
-        torch.compile(m, backend="eager")(torch.ones(3)).backward()
-        self.assertEqual(m.p.grad, torch.full((3,), 2.0))
+        self.assertTrue(m.p._is_zerotensor())
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "ZeroTensor"):
+            torch.compile(m, backend="eager", fullgraph=True)(torch.ones(3))
+
+        torch._dynamo.reset()
+        out = torch.compile(m, backend="eager")(torch.ones(3))
+        self.assertEqual(out, torch.tensor(6.0))
+        if requires_grad:
+            out.backward()
+            self.assertEqual(m.p.grad, torch.full((3,), 2.0))
+
+    def test_zerotensor_module_buffer_setattr(self):
+        # The materialized buffer keeps its source, which attribute mutation needs.
+        class M(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("b", torch._efficientzerotensor(3))
+
+            def forward(self, x):
+                for b in self.buffers():
+                    b.tag = 1
+                    x = x + b
+                return x
+
+        m = M()
+        out = torch.compile(m, backend="eager", fullgraph=True)(torch.ones(3))
+        self.assertEqual(out, torch.ones(3))
+        self.assertEqual(m.b.tag, 1)
 
     def test_zerotensor_check_skips_torch_function(self):
         class MyTensor(torch.Tensor):

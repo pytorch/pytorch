@@ -1963,8 +1963,7 @@ class OutputGraph(OutputGraphCommon):
                 elif not is_constant_source(source):
                     install_guard(source.make_guard(GuardBuilder.TENSOR_MATCH))
 
-                # See the ZeroTensor note in VariableBuilder.wrap_tensor.
-                is_zerotensor = should_materialize_zerotensor(self.root_tx, target)
+                materialize = should_materialize_zerotensor(self.root_tx, target)
                 attr_proxy = tracer.create_proxy("get_attr", module_key, (), {})
                 vt = wrap_fx_proxy(
                     self.root_tx, attr_proxy, example_value=target, **options
@@ -1977,13 +1976,11 @@ class OutputGraph(OutputGraphCommon):
                 # pyrefly: ignore [bad-argument-type]
                 attr_proxy.node.meta["tensor_dict"] = _extract_tensor_dict(target)
 
-                if is_zerotensor:
-                    vt = wrap_fx_proxy(
-                        self.root_tx,
-                        tracer.create_proxy(
-                            "call_function", torch.zeros_like, (attr_proxy,), {}
-                        ),
+                if materialize:
+                    zeros_proxy = tracer.create_proxy(
+                        "call_function", torch.zeros_like, (attr_proxy,), {}
                     )
+                    vt = wrap_fx_proxy(self.root_tx, zeros_proxy, source=source)
 
                 # Track the object so to avoid duplicate registration in case of
                 # different sources pointing to the same tensor object.
