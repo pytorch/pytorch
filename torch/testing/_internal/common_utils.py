@@ -3465,7 +3465,7 @@ class CudaMemoryLeakCheck:
         # initialize context & RNG to prevent false positive detections
         # when the test is the first to initialize those
         if not CudaMemoryLeakCheck._ctx_rng_initialized:
-            for i in range(self.device_module.device_count()):
+            for i in range(torch.accelerator.device_count()):
                 torch.randn(1, device=torch.device(self.device_type, i))
             CudaMemoryLeakCheck._ctx_rng_initialized = True
 
