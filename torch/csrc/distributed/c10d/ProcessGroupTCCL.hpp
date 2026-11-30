@@ -107,14 +107,60 @@ class TORCH_API ProcessGroupTCCL : public Backend {
     options_->timeout = timeout;
   }
 
+  c10::intrusive_ptr<Work> send(
+      std::vector<at::Tensor>& tensors,
+      int dstRank,
+      int tag) override;
+
+  c10::intrusive_ptr<Work> recv(
+      std::vector<at::Tensor>& tensors,
+      int srcRank,
+      int tag) override;
+
   c10::intrusive_ptr<Work> barrier(
       const BarrierOptions& opts = BarrierOptions()) override;
 
+  // batch_isend_irecv: the sends and recvs issued between start and end run
+  // as one exchange, so a pair or a ring shift does not wait on itself.
+  bool supportsCoalescing() const override {
+    return true;
+  }
+  void startCoalescing() override;
+  c10::intrusive_ptr<Work> endCoalescing() override;
+
  protected:
+  // A batch_isend_irecv batch's Work: it completes with the last of the
+  // batch's ops, or fails with the first that fails (then `work` is null).
+  struct P2pBatch {
+    std::size_t left;
+    c10::intrusive_ptr<TCCLWork> work;
+  };
+  struct P2POp {
+    bool isSend;
+    int peer;
+    at::Tensor tensor;
+    c10::intrusive_ptr<TCCLWork> work;
+    std::shared_ptr<P2pBatch> batch;
+  };
+  // One queued item: a collective (fn) or a point-to-point op (p2p). The
+  // worker runs a p2p op together with the p2p ops queued right behind it, so
+  // an irecv issued after an isend is posted while the send waits. A
+  // collective is a fence: it starts only once every p2p op queued before it
+  // has completed, so the peers must issue it in the same order relative to
+  // their sends and recvs.
+  struct Task {
+    std::function<void()> fn;
+    std::optional<P2POp> p2p;
+    std::optional<uint32_t> mpsEventId;
+  };
+  bool coalescing_{false};
+  std::vector<P2POp> coalescedOps_;
+
   c10::intrusive_ptr<Store> store_;
   c10::intrusive_ptr<Options> options_;
   // Resolved in ctor from options_ + TCCL_TOPOLOGY
   Topology topology_{Topology::Mesh};
+  uint64_t seq_{0};
   uint64_t barrierSeq_{0};
 
   // One TCCLConnection per (peer_rank, wire) - one UC queue pair each. Index
@@ -132,6 +178,44 @@ class TORCH_API ProcessGroupTCCL : public Backend {
   // and self slots stay empty under ring topology.
   std::vector<TCCLSharedBuffer> pipeSendBuffers_;
   std::vector<TCCLSharedBuffer> pipeRecvBuffers_;
+
+  // RDMA collective engine. Constructed after buffers are. Holds references
+  // into connections_/sendBuffers_/recvBuffers_;
+  std::unique_ptr<TCCLEngine> engine_;
+
+  // Worker thread model. Spawned at the end of the constructor
+  // (after the RTS barrier) and joined in the destructor.
+  std::thread workerThread_;
+  std::deque<Task> workQueue_;
+  std::mutex workMutex_;
+  std::condition_variable workCV_;
+  std::atomic<bool> stop_{false};
+
+  // Set by the worker when an operation fails. The failure can leave work
+  // requests posted, so the queue pairs are moved to the error state and the
+  // group refuses new work. brokenReason_ is written once, before broken_.
+  std::atomic<bool> broken_{false};
+  std::string brokenReason_;
+
+  // Queues a send or recv; see Task.
+  c10::intrusive_ptr<Work> enqueueP2p(P2POp op);
+  // Runs `first` and the p2p ops queued behind it until all have completed.
+  void runP2p(Task first);
+  static void finishP2p(P2POp& op, const std::exception_ptr& ep);
+  // After a failure: records the reason, flushes every queue pair and marks the
+  // group broken, so it refuses new work.
+  void markBroken(const std::exception_ptr& ep);
+  std::string refusedMessage() const;
+
+  // send/recv argument checks, shared by both directions.
+  void checkP2p(const std::vector<at::Tensor>& tensors, int peer, bool isSend)
+      const;
+  // Drops an open batch, failing its recorded ops with `ep`. The coalescing
+  // manager has no finally, so after a rejected op an open batch would record
+  // every later send/recv and never run it.
+  void closeCoalescing(const std::exception_ptr& ep);
+
+  void runLoop();
 };
 
 } // namespace c10d

@@ -49,6 +49,7 @@ from torch.testing._internal.common_distributed import requires_tccl
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -117,6 +118,13 @@ def _launcher_env():
 
 # Captured at import — BEFORE the __main__ block strips these flags from argv.
 _LAUNCH = _launcher_env()
+
+
+def _ring_topology():
+    """True when the launcher brought the group up as a ring (sparse cabling):
+    TCCL_TOPOLOGY=ring. Ring drops the two mesh-only capabilities (uneven
+    alltoall, non-neighbor p2p), so those tests invert to rejection tests."""
+    return os.environ.get("TCCL_TOPOLOGY", "mesh").lower() == "ring"
 
 
 class TcclTestBase(TestCase):
@@ -199,10 +207,310 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
     def test_barrier(self):
         c10d.barrier()  # no data; should not raise
 
+    # ---- send / recv (point-to-point over the per-peer UC QP) -----------------
+    # Byte-copy, any dtype. The worker runs a send or recv together with the
+    # p2p ops queued right behind it, so isend + irecv in either order, and
+    # batch_isend_irecv, have sends and recvs in flight at once (tests below).
+    # No recv-before-send handshake:
+    # the ctor RTS barrier brings the QPs up and the sender's stage-copy gives
+    # the receiver a head start to post its recv.
+    def test_send_recv_chain(self):
+        # Sequential pipeline 0->1->...->(ws-1): rank i sends float(i) to i+1;
+        # rank i+1 verifies it got float(i). No cycle -> deadlock-free, any ws>=2.
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 2:
+            self.skipTest("send/recv needs world_size >= 2")
+        n = 2048
+        if r > 0:
+            t = torch.empty(n, dtype=torch.float32, device=dev)
+            c10d.recv(t, src=r - 1)
+            self.assertEqual(t, torch.full((n,), float(r - 1), device=dev))
+        if r < ws - 1:
+            c10d.send(
+                torch.full((n,), float(r), dtype=torch.float32, device=dev), dst=r + 1
+            )
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64])
+    def test_send_recv_pair_dtypes(self, dtype):
+        # Directed rank 0 -> rank 1 (other ranks idle). Byte-copy across dtypes.
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 2:
+            self.skipTest("send/recv needs world_size >= 2")
+        n = 512
+        if r == 0:
+            c10d.send(
+                torch.full((n,), _fill_value(7, dtype), dtype=dtype, device=dev), dst=1
+            )
+        elif r == 1:
+            t = torch.empty(n, dtype=dtype, device=dev)
+            c10d.recv(t, src=0)
+            self._assert(t, _fill_value(7, dtype), dtype)
+
+    def test_send_recv_large_multichunk(self):
+        # 1 MB fp32 (> the 512 KB chunk) rank 0 -> rank 1: exercises the chunk loop.
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 2:
+            self.skipTest("send/recv needs world_size >= 2")
+        n = 256 * 1024  # 1 MB fp32 -> 2 chunks
+        if r == 0:
+            c10d.send(torch.full((n,), 3.0, dtype=torch.float32, device=dev), dst=1)
+        elif r == 1:
+            t = torch.empty(n, dtype=torch.float32, device=dev)
+            c10d.recv(t, src=0)
+            self.assertEqual(t, torch.full((n,), 3.0, device=dev))
+
+    def test_batch_isend_irecv_ring_shift(self):
+        # The batch_isend_irecv docstring example: every rank sends to the next
+        # and receives from the previous in one batch.
+        ws, r = self.world_size, self.rank
+        send = torch.full((1 << 18,), float(r), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        ops = [
+            c10d.P2POp(c10d.isend, send, (r + 1) % ws),
+            c10d.P2POp(c10d.irecv, recv, (r - 1) % ws),
+        ]
+        for work in c10d.batch_isend_irecv(ops):
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float((r - 1) % ws)))
+
+    @parametrize("rank1_order", ["send_first", "recv_first"])
+    def test_batch_isend_irecv_pair(self, rank1_order):
+        # Ranks 0 and 1 swap 1 MiB; rank 0 lists its send first and rank 1 either
+        # order: the order inside a batch must not matter.
+        if self.rank > 1:
+            return
+        peer = 1 - self.rank
+        send = torch.full((1 << 18,), float(self.rank + 1), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        ops = [c10d.P2POp(c10d.isend, send, peer), c10d.P2POp(c10d.irecv, recv, peer)]
+        if self.rank == 1 and rank1_order == "recv_first":
+            ops.reverse()
+        for work in c10d.batch_isend_irecv(ops):
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float(peer + 1)))
+
+    def test_batch_isend_irecv_keeps_order_per_peer(self):
+        # Several ops each way between a pair: same-direction ops match in order.
+        if self.rank > 1:
+            return
+        n, dev = 1 << 17, self.device
+        if self.rank == 0:
+            a, b = torch.full((n,), 1.0, device=dev), torch.full((n,), 2.0, device=dev)
+            c = torch.zeros(n, device=dev)
+            ops = [
+                c10d.P2POp(c10d.isend, a, 1),
+                c10d.P2POp(c10d.isend, b, 1),
+                c10d.P2POp(c10d.irecv, c, 1),
+            ]
+        else:
+            a, b = torch.zeros(n, device=dev), torch.zeros(n, device=dev)
+            c = torch.full((n,), 3.0, device=dev)
+            ops = [
+                c10d.P2POp(c10d.isend, c, 0),
+                c10d.P2POp(c10d.irecv, a, 0),
+                c10d.P2POp(c10d.irecv, b, 0),
+            ]
+        for work in c10d.batch_isend_irecv(ops):
+            work.wait()
+        self.assertEqual(a, torch.full_like(a, 1.0))
+        self.assertEqual(b, torch.full_like(b, 2.0))
+        self.assertEqual(c, torch.full_like(c, 3.0))
+
+    def test_batch_isend_irecv_directions_advance_independently(self):
+        # Rank 1 receives a, b in one batch and sends c only in the next, while
+        # rank 0 batches all three: rank 0's recv of c must not hold back b.
+        if self.rank > 1:
+            return
+        dev = self.device
+        a, b, c = (torch.full((1 << 17,), v, device=dev) for v in (1.0, 2.0, 3.0))
+        if self.rank == 0:
+            got = torch.zeros_like(c)
+            ops = [
+                c10d.P2POp(c10d.isend, a, 1),
+                c10d.P2POp(c10d.isend, b, 1),
+                c10d.P2POp(c10d.irecv, got, 1),
+            ]
+            for work in c10d.batch_isend_irecv(ops):
+                work.wait()
+            self.assertEqual(got, c)
+        else:
+            ra, rb = torch.zeros_like(a), torch.zeros_like(b)
+            ops = [c10d.P2POp(c10d.irecv, ra, 0), c10d.P2POp(c10d.irecv, rb, 0)]
+            for work in c10d.batch_isend_irecv(ops):
+                work.wait()
+            for work in c10d.batch_isend_irecv([c10d.P2POp(c10d.isend, c, 0)]):
+                work.wait()
+            self.assertEqual(ra, a)
+            self.assertEqual(rb, b)
+
+    def test_batch_matches_plain_p2p(self):
+        # A batch on one rank pairs with plain send/recv on the other.
+        if self.rank > 1:
+            return
+        dev = self.device
+        x, y = (torch.full((1 << 18,), v, device=dev) for v in (1.0, 2.0))
+        if self.rank == 0:
+            got = torch.zeros_like(y)
+            ops = [c10d.P2POp(c10d.isend, x, 1), c10d.P2POp(c10d.irecv, got, 1)]
+            for work in c10d.batch_isend_irecv(ops):
+                work.wait()
+            self.assertEqual(got, y)
+        else:
+            got = torch.zeros_like(x)
+            c10d.recv(got, src=0)
+            c10d.send(y, dst=0)
+            self.assertEqual(got, x)
+
+    def test_batch_send_then_irecv_both_ranks(self):
+        # Ranks 0 and 1 each send in a batch and only then irecv: the irecv must
+        # not wait for the batch to complete.
+        if self.rank > 1:
+            return
+        peer = 1 - self.rank
+        send = torch.full((1 << 18,), float(self.rank + 1), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        works = c10d.batch_isend_irecv([c10d.P2POp(c10d.isend, send, peer)])
+        works.append(c10d.irecv(recv, src=peer))
+        for work in works:
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float(peer + 1)))
+
+    def test_isend_irecv_pair_both_send_first(self):
+        # Ranks 0 and 1 both isend 1 MiB to each other and only then irecv: the
+        # irecv must be posted while the isend waits for its peer.
+        if self.rank > 1:
+            return
+        peer = 1 - self.rank
+        send = torch.full((1 << 18,), float(self.rank + 1), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        works = [c10d.isend(send, dst=peer), c10d.irecv(recv, src=peer)]
+        for work in works:
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float(peer + 1)))
+
+    def test_isend_irecv_ring_shift(self):
+        ws, r = self.world_size, self.rank
+        send = torch.full((1 << 18,), float(r), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        works = [c10d.isend(send, dst=(r + 1) % ws), c10d.irecv(recv, src=(r - 1) % ws)]
+        for work in works:
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float((r - 1) % ws)))
+
+    def test_isend_irecv_keeps_order_per_peer(self):
+        # Plain ops each way between a pair: same-direction ops match in order.
+        if self.rank > 1:
+            return
+        n, dev = 1 << 17, self.device
+        if self.rank == 0:
+            a, b = torch.full((n,), 1.0, device=dev), torch.full((n,), 2.0, device=dev)
+            c = torch.zeros(n, device=dev)
+            works = [c10d.isend(a, dst=1), c10d.isend(b, dst=1), c10d.irecv(c, src=1)]
+        else:
+            a, b = torch.zeros(n, device=dev), torch.zeros(n, device=dev)
+            c = torch.full((n,), 3.0, device=dev)
+            works = [c10d.isend(c, dst=0), c10d.irecv(a, src=0), c10d.irecv(b, src=0)]
+        for work in works:
+            work.wait()
+        self.assertEqual(a, torch.full_like(a, 1.0))
+        self.assertEqual(b, torch.full_like(b, 2.0))
+        self.assertEqual(c, torch.full_like(c, 3.0))
+
+    def test_isend_irecv_zero_bytes(self):
+        # A zero-element op completes without traffic, alone and between real
+        # transfers, and does not shift the ops around it.
+        if self.rank > 1:
+            return
+        n, dev = 1 << 18, self.device
+        e = torch.zeros(0, device=dev)
+        if self.rank == 0:
+            c10d.send(e, dst=1)
+            a, b = torch.full((n,), 1.0, device=dev), torch.full((n,), 2.0, device=dev)
+            works = [c10d.isend(a, dst=1), c10d.isend(e, dst=1), c10d.isend(b, dst=1)]
+        else:
+            c10d.recv(e, src=0)
+            a, b = torch.zeros(n, device=dev), torch.zeros(n, device=dev)
+            works = [c10d.irecv(a, src=0), c10d.irecv(e, src=0), c10d.irecv(b, src=0)]
+        for work in works:
+            work.wait()
+        self.assertEqual(a, torch.full_like(a, 1.0))
+        self.assertEqual(b, torch.full_like(b, 2.0))
+
+    def test_send_recv_nonadjacent(self):
+        # rank 0 -> rank (ws-1) directly: any pair has a usable QP (full mesh),
+        # not just neighbours.
+        if _ring_topology():
+            self.skipTest(
+                "non-neighbor p2p is mesh-only; ring rejects it "
+                "(see ProcessGroupTcclRingRejectTest)"
+            )
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 3:
+            self.skipTest("non-adjacent needs world_size >= 3")
+        n = 1024
+        if r == 0:
+            c10d.send(
+                torch.full((n,), 5.0, dtype=torch.float32, device=dev), dst=ws - 1
+            )
+        elif r == ws - 1:
+            t = torch.empty(n, dtype=torch.float32, device=dev)
+            c10d.recv(t, src=0)
+            self.assertEqual(t, torch.full((n,), 5.0, device=dev))
+
+    def test_send_recv_ragged_multichunk(self):
+        # depth-2 pipelined p2p over an odd, non-chunk-aligned payload (rank 0 -> 1).
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 2:
+            self.skipTest("send/recv needs world_size >= 2")
+        n = 3 * 128 * 1024 + 1
+        if r == 0:
+            c10d.send(torch.full((n,), 3.0, dtype=torch.float32, device=dev), dst=1)
+        elif r == 1:
+            t = torch.empty(n, dtype=torch.float32, device=dev)
+            c10d.recv(t, src=0)
+            self.assertEqual(t, torch.full((n,), 3.0, device=dev))
+
     # ---- process-group identity -----------------------------------------------
     def test_rank_world_size(self):
         self.assertEqual(c10d.get_rank(), self.rank)
         self.assertEqual(c10d.get_world_size(), self.world_size)
+
+
+@requires_tccl()
+class ProcessGroupTcclErrorTest(TcclTestBase):
+    """A failed operation must break the group: it refuses new work, and what
+    the failed operation left posted is never delivered. Its own class, since it
+    leaves the process group broken."""
+
+    hw_classification = HardwareClassification.MPS
+    timeout = timedelta(seconds=10)  # how long the send and recv below wait
+
+    def test_timed_out_send_is_dropped_and_group_refuses_work(self):
+        store = c10d.distributed_c10d._get_default_store()
+        dev, wait = self.device, timedelta(seconds=60)
+        try:
+            if self.rank == 0:
+                try:
+                    # Rank 1 is not receiving yet, so this send times out.
+                    with self.assertRaises(c10d.DistBackendError):
+                        c10d.send(torch.full((1024,), 7.0, device=dev), dst=1)
+                finally:
+                    store.set("send_failed", "1")
+                with self.assertRaisesRegex(c10d.DistBackendError, "refuses new work"):
+                    c10d.send(torch.full((1024,), 8.0, device=dev), dst=1)
+            elif self.rank == 1:
+                try:
+                    store.wait(["send_failed"], wait)
+                    buf = torch.zeros(1024, device=dev)
+                    with self.assertRaises(c10d.DistBackendError):
+                        c10d.recv(buf, src=0)
+                    self.assertEqual(buf, torch.zeros_like(buf))
+                finally:
+                    store.set("recv_done", "1")
+        finally:
+            # All ranks leave together, so the teardown barrier does not wait
+            # out the two timeouts above.
+            store.wait(["recv_done"], wait)
 
 
 instantiate_parametrized_tests(ProcessGroupTcclCorrectnessTest)
