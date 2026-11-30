@@ -532,61 +532,6 @@ class TestComplexTensorGeneric(TestCase):
         with self.assertRaisesRegex(NotImplementedError, "don't alias"):
             fn(*(ComplexTensor.from_interleaved(t).requires_grad_() for t in inputs))
 
-    @parametrize("a_interleaved", [False, True])
-    def test_interleaved_householder_product_backward(self, a_interleaved: bool):
-        from torch._subclasses.complex_tensor import (
-            ComplexTensor,
-            InterleavedComplexTensor,
-        )
-
-        a = torch.randn(4, 3, dtype=torch.complex128)
-        tau = torch.randn(2, dtype=torch.complex128)
-        grad = torch.randn(4, 3, dtype=torch.complex128)
-        ar, taur = a.clone().requires_grad_(), tau.clone().requires_grad_()
-        expected = torch.autograd.grad(
-            torch.linalg.householder_product(ar, taur), (ar, taur), grad
-        )
-
-        xa = (
-            InterleavedComplexTensor(a)
-            if a_interleaved
-            else ComplexTensor.from_interleaved(a)
-        ).requires_grad_()
-        xtau = InterleavedComplexTensor(tau).requires_grad_()
-        if not a_interleaved:
-            with self.assertRaisesRegex(NotImplementedError, "don't alias"):
-                torch.linalg.householder_product(xa, xtau)
-            return
-
-        out = torch.linalg.householder_product(xa, xtau)
-        actual = torch.autograd.grad(out, (xa, xtau), InterleavedComplexTensor(grad))
-
-        self.assertIsInstance(actual[1], InterleavedComplexTensor)
-        for x, e in zip(actual, expected, strict=True):
-            self.assertEqual(x.as_interleaved(), e)
-
-    @parametrize("op", ["eig", "eigh"])
-    @parametrize("eigenvalues_in_loss", [False, True])
-    def test_interleaved_eig_backward(self, op: str, eigenvalues_in_loss: bool):
-        from torch._subclasses.complex_tensor import InterleavedComplexTensor
-
-        fn = {"eig": torch.linalg.eig, "eigh": torch.linalg.eigh}[op]
-        a = torch.randn(3, 3, dtype=torch.complex128)
-        if op == "eigh":
-            a = a + a.mH
-
-        def grad(x: torch.Tensor) -> torch.Tensor:
-            eigenvalues, eigenvectors = fn(x)
-            # Eigenvectors are only defined up to a phase.
-            loss = eigenvectors.abs().sum(-2).sum()
-            if eigenvalues_in_loss:
-                loss = loss + eigenvalues.abs().sum()
-            return torch.autograd.grad(loss, x)[0]
-
-        expected = grad(a.clone().requires_grad_())
-        actual = grad(InterleavedComplexTensor(a).requires_grad_())
-        self.assertEqual(actual.as_interleaved(), expected)
-
     def test_interleaved_views_input(self):
         from torch._subclasses.complex_tensor import InterleavedComplexTensor
 

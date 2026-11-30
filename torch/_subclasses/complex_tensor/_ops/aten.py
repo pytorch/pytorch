@@ -1372,6 +1372,7 @@ def _to_copy_default(
         device=device,
         pin_memory=pin_memory,
         non_blocking=non_blocking,
+        copy=True,
         memory_format=memory_format,
         _op=aten._to_copy,
     )
@@ -1385,16 +1386,16 @@ def _to_copy_out(
     memory_format: torch.memory_format | None = None,
     out: torch.Tensor | ComplexTensor,
 ) -> ComplexTensor | torch.Tensor:
-    temp = _to_copy_default(
+    return _to_copy_default(
         self,
         dtype=out.dtype,
         layout=out.layout,
         device=out.device,
         pin_memory=out.is_pinned(),
+        memory_format=memory_format,
+        copy=True,
         non_blocking=non_blocking,
     )
-    out.copy_(temp)
-    return out
 
 
 @register_complex(aten.view.dtype)
