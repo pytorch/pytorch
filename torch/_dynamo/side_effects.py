@@ -1737,8 +1737,7 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
             cg(var.source)
             # Keep raw storage and linked iteration order separate during replay.
             for key, value in dict.items(var.items):
-                cg(key.vt)
-                cg(value)
+                cg.foreach((key.vt, value))
                 cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
             cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
             cg.foreach(key.vt for key in var.items)
