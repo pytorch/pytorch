@@ -6917,12 +6917,16 @@ class TestGuardSerialization(TestGuardSerializationBase):
             dist.destroy_process_group()
             tmpfile.close()
 
-    def test_ordered_dict_view_namespace_after_load(self):
-        @torch.compile(backend="eager", fullgraph=True)
+    @parametrize("kind", [_ODictLookup, _ODictSubclass])
+    @parametrize("strict", [False, True])
+    def test_ordered_dict_view_namespace_after_load(self, kind, strict):
+        options = {"guard_filter_fn": lambda gs: [True] * len(gs)} if strict else {}
+
+        @torch.compile(backend="eager", fullgraph=True, options=options)
         def fn(x, mapping):
             return x + len(mapping.keys())
 
-        x, mapping = torch.ones(1), _ODictLookup(a=1)
+        x, mapping = torch.ones(1), kind(a=1)
         mapping.hits = 0
         compiled = fn.aot_compile(((x, mapping), {}))
         data = AOTCompiledFunction.serialize(compiled).serialized_data
@@ -6930,7 +6934,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertEqual(loaded(x, mapping), x + 1)
         with mock.patch.dict(vars(mapping), {"keys": lambda: ("a", "b")}, clear=True):
             self.assertFalse(loaded.guard_check(x, mapping))
-        with mock.patch.object(_ODictLookup, "keys", lambda self: ("a", "b")):
+        with mock.patch.object(kind, "keys", lambda self: ("a", "b")):
+            self.assertFalse(loaded.guard_check(x, mapping))
             loaded = AOTCompiledFunction.deserialize(data, guard_globals=globals())
             self.assertFalse(loaded.guard_check(x, mapping))
 
@@ -6938,8 +6943,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
     @parametrize("empty", [False, True])
     @parametrize("walk", [False, True])
     @parametrize(
-        "kind",
-        [OrderedDict, _ODictSubclass, _ODictNoKeys, _ODictLookup, _ODictGetattr],
+        "kind", [OrderedDict, _ODictSubclass, _ODictNoKeys, _ODictLookup, _ODictGetattr]
     )
     def test_ordered_owner_keys_input_serialization(self, view_cls, empty, walk, kind):
         preserve = kind is not OrderedDict
