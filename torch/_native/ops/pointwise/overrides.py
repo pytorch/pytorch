@@ -247,16 +247,16 @@ def _make_cond(row: PointwiseDef, variant: PointwiseVariant) -> Callable[..., bo
         ins = args[: row.nin]
         if len(ins) < row.nin or not all(isinstance(t, torch.Tensor) for t in ins):
             return False
+        ref = _device_ref(ins)
+        if ref is None or cap.is_traced(ref):
+            return False
+        if not (cap.device_ok(ref, _ARCH_MAJORS) and cap.on_current_device(ref)):
+            return False
         cpu_inputs = [i for i, t in enumerate(ins) if _is_wrapped_scalar(t)]
         if len(cpu_inputs) > 1 or (
             row.cpu_scalar_inputs is not None
             and any(i not in row.cpu_scalar_inputs for i in cpu_inputs)
         ):
-            return False
-        ref = _device_ref(ins)
-        if ref is None or cap.is_traced(ref):
-            return False
-        if not (cap.device_ok(ref, _ARCH_MAJORS) and cap.on_current_device(ref)):
             return False
         tgt = _out_tensor(variant, args, kwargs)
         if variant != "functional":
@@ -564,6 +564,8 @@ def _to_copy_impl(
 def _copy_cond(
     self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
 ) -> bool:
+    if cap.is_traced(self) or not cap.device_ok(self, _ARCH_MAJORS):
+        return False
     # copy_ allows dtype casts and source broadcasting; cross-device copies use ATen.
     if not (
         isinstance(src, torch.Tensor)
