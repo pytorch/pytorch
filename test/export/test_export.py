@@ -105,7 +105,6 @@ from torch.testing._internal.custom_tensor import (
     ConstantExtraMetadataTensor,
     CustomTensorPlainOut,
 )
-from torch.testing._internal.inductor_utils import HAS_GPU
 from torch.testing._internal.torchbind_impls import load_torchbind_test_lib
 from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._pytree import (
@@ -118,15 +117,17 @@ from torch.utils._pytree import (
     treespec_leaf,
     treespec_loads,
 )
+from torch.utils._triton import has_triton_for_device, has_triton_package
 
 
-if HAS_GPU:
+if has_triton_package():
     import triton
     import triton.language as tl
 
     from torch._library import capture_triton
 else:
     triton = None
+    tl = None
     capture_triton = None
 
 try:
@@ -19600,6 +19601,8 @@ class TestExportTriton(TorchTestCase):
     def test_export_custom_triton_kernel(self, device):
         if triton is None or capture_triton is None:
             self.skipTest("triton is not installed")
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
 
         @triton.jit
         def add_kernel(
@@ -19681,10 +19684,11 @@ class TestExportTriton(TorchTestCase):
         ):
             export(M(), args, strict=False)
 
-
     def test_export_custom_triton_kernel_mutable(self, device):
         if triton is None or capture_triton is None:
             self.skipTest("triton is not installed")
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
 
         @triton.jit
         def add_kernel(
@@ -19775,11 +19779,17 @@ class TestExportFlexAttention(TorchTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_flex_attention_export(self, device):
-        device_type = torch.device(device).type
-        if device_type not in ("cpu", "cuda", "xpu", "hpu", "mps"):
-            self.skipTest(f"FlexAttention runtime does not support {device_type}")
+        from torch.nn.attention.flex_attention import (
+            _validate_device,
+            create_block_mask,
+            flex_attention,
+        )
 
-        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+        probe = torch.empty(0, device=device)
+        try:
+            _validate_device(probe, probe, probe)
+        except ValueError as e:
+            self.skipTest(str(e))
 
         class MixedFakeModeModel(torch.nn.Module):
             def __init__(self, dim=64, use_inductor=True):
@@ -19862,10 +19872,14 @@ class TestExportFlexAttention(TorchTestCase):
         self.assertTrue(has_flex, "exported graph should retain flex_attention HOP")
         exported_out = exported_mod(x)
         self.assertEqual(exported_out, eager_out)
+        # Second input changes the input-derived mask (catches frozen threshold).
+        model.use_inductor = False
+        x2 = -x
+        self.assertEqual(exported_mod(x2), model(x2))
+
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExportRNN(TorchTestCase):
-
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_export_lstm(self, device):
