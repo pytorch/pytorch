@@ -2863,8 +2863,7 @@ class SkipFunctionVariable(VariableTracker):
         receiver = self.value.__self__
         if self.source and receiver is not None and not inspect.ismodule(receiver):
             install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
-        # Identity-dependent hashes are internal across process boundaries.
-        return hash(self.value), True
+        return hash(self.value), True  # process-local identity
 
     def get_source(self) -> Source | None:
         return self.source
