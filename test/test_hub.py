@@ -231,6 +231,33 @@ class TestHub(TestCase):
             )
             self.assertEqual(state_dict["w"], torch.ones(2) * 3)
 
+    def test_load_state_dict_from_url_model_dir_dotdot_after_symlink(self):
+        # model_dir itself may be spelled with a ".." after a symlink
+        # (e.g. a TORCH_HOME written that way): resolution follows the
+        # symlink first and only then applies the "..", and the
+        # containment check must agree with that instead of collapsing
+        # the ".." as plain text across the symlink.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            base = os.path.join(tmp_dir, "x")
+            os.makedirs(os.path.join(base, "y"))
+            os.makedirs(os.path.join(base, "b"))
+            link = os.path.join(tmp_dir, "link")
+            try:
+                os.symlink(os.path.join(base, "y"), link)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available")
+            model_dir = os.path.join(link, "..", "b")
+            src = os.path.join(tmp_dir, "src.pth")
+            torch.save({"w": torch.ones(2)}, src)
+            state_dict = torch.hub.load_state_dict_from_url(
+                pathlib.Path(src).as_uri(),
+                model_dir=model_dir,
+                progress=False,
+                weights_only=True,
+            )
+            self.assertEqual(state_dict["w"], torch.ones(2))
+            self.assertTrue(os.path.exists(os.path.join(base, "b", "src.pth")))
+
     def test_load_state_dict_from_url_absolute_name_in_symlinked_model_dir(self):
         # An absolute file_name that points inside model_dir must keep
         # working when model_dir itself is reached through a symlink
