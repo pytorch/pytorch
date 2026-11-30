@@ -9801,15 +9801,17 @@ class TestNNDeviceType(NNTestCase):
 
     @onlyCUDA
     @skipCUDAIfNotRocm
-    @runOnRocmArch(MI300_ARCH + MI350_ARCH + MI450_ARCH)
+    @runOnRocmArch(MI350_ARCH + MI450_ARCH)
     @largeTensorTest("3GB", "cuda")
     @parametrize_test("align_corners", [True, False])
     def test_upsamplingBilinear2d_backward_nhwc_gather_large_axis(self, device, align_corners):
         # 16777716 -> 33555432 along one axis, 8 contributions per grad_input
-        # address (gather on gfx950 and gfx1250; gfx942 fp32 scatters). The
-        # input axis is past 2^24, where the float rounding of the inverse
-        # output range is larger than a one-output margin, and the gather used
-        # to drop contributions there (weight sum short by ~500 and ~1000).
+        # address, so fp32 takes the gather on gfx950 and gfx1250. gfx942 is
+        # left out: its fp32 cut is 16, so this shape would only run the
+        # scatter there. The input axis is past 2^24, where the float rounding
+        # of the inverse output range is larger than a one-output margin, and
+        # the gather used to drop contributions there (weight sum short by
+        # ~500 and ~1000).
         # Each grad_output element spreads a total weight of 1, so with ones
         # the sum of grad_input must equal grad_output.numel(). The float
         # source index still loses a few contributions at this size in the
