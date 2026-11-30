@@ -1,6 +1,7 @@
 import csv
 import math
 import sys
+import re
 import platform
 import subprocess
 
@@ -13,8 +14,38 @@ DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch
 DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
 norm = torch.linalg.norm
 torch.manual_seed(0)
-chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
-macos = platform.mac_ver()[0]
+os_name = platform.system()
+
+
+def get_chip():
+    try:
+        if os_name == "Darwin":
+            return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        if os_name == "Linux":
+            with open("/proc/cpuinfo") as cpuinfo:
+                for line in cpuinfo:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        if os_name == "Windows":
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    except Exception:
+        pass
+    # fallback if none of the above worked (like ARM linux has no model name)
+    return platform.processor() or platform.machine() or "unknown"
+
+
+def get_os_version():
+    if os_name == "Darwin":
+        return platform.mac_ver()[0]
+    if os_name == "Windows":
+        return platform.version()
+    return platform.release()
+
+
+chip = get_chip()
+os_version = get_os_version()
 
 def qr_gram_schmidt(A):
     n = A.shape[0]
@@ -51,8 +82,9 @@ def make_problem(n, cond):
 QR_MAX_N = 512
 SOLVERS = {"torch": torch.linalg.solve, "qr": solve_with_qr}
 CONFIGS = [(d, "torch") for d in DTYPES] + [(d, "qr") for d in ("float16", "bfloat16", "float32")]
-out = sys.argv[1] if len(sys.argv) > 1 else "results.csv"
-fields = ["device", "dtype", "solver", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch", "chip", "macos"]
+default_name = re.sub(r"[^a-z0-9]", "", chip.lower()) + "Torch" + re.sub(r"[^0-9.]", "", torch.__version__.split("+")[0]) + ".csv"
+out = sys.argv[1] if len(sys.argv) > 1 else default_name
+fields = ["device", "dtype", "solver", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch", "chip", "os", "os_version"]
 
 with open(out, "w", newline="") as f:
     """
@@ -74,7 +106,7 @@ with open(out, "w", newline="") as f:
                 x_ref = torch.linalg.solve(A_r, b_r)
 
                 for dev in DEVICES:
-                    row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, torch=torch.__version__, chip=chip, macos=macos)
+                    row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
                     try:
                         A, b = A64.to(dt).to(dev), b64.to(dt).to(dev)
                         x = solve(A, b)
