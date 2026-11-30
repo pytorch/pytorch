@@ -24,11 +24,11 @@ from torch.testing._internal.common_utils import (
     gradcheck, gradgradcheck,
     skipIfMPS,
     skipIfTorchDynamo, HardwareClassification,
-    IS_WINDOWS)
+    IS_WINDOWS, runOnRocmArch, MI300_ARCH, MI350_ARCH)
 from torch.testing._internal.common_device_type import (
     OpDTypes, expectedFailureMeta, instantiate_device_type_tests, dtypes, dtypesIfCUDA,
     dtypesIfCPU, dtypesIfXPU, onlyAccelerator, largeMPSBufferTest, largeTensorTest, ops,
-    precisionOverride, skipXPUIf)
+    precisionOverride, skipXPUIf, skipCUDAIfNotRocm)
 from torch.testing._internal.common_methods_invocations import (
     ReductionOpInfo, ReductionPythonRefInfo, reduction_ops, reference_masked_ops)
 
@@ -3800,6 +3800,43 @@ class TestReductionsCudaOnly(TestCase):
                 values, indices = op(t, dim)
                 is_median = (t == values.unsqueeze(dim)) | (t.isnan() & values.isnan().unsqueeze(dim))
                 self.assertEqual(indices, is_median.int().argmax(dim))
+
+    @skipCUDAIfNotRocm
+    @runOnRocmArch(MI300_ARCH + MI350_ARCH)
+    @largeTensorTest("1GB")
+    @dtypes(torch.float64, torch.int64, torch.complex64)
+    def test_sum_global_reduce_concurrent_kernels(self, device, dtype):
+        # The last block of each output combines the partials of all blocks of that output. On MI300X and
+        # MI350X that combine, done through shared memory across wavefronts, sometimes dropped one wavefront's
+        # partials of 8-byte accumulators while other kernels shared the compute units. Softmax kernels on a
+        # side stream provide that load. Rows of 20M elements take ~300 blocks each, enough for the dropped
+        # wavefront to hold partials; the full sum has a single output. 0/1 inputs keep every sum exact.
+        torch.manual_seed(0)
+        side = torch.cuda.Stream(device)
+        noise = torch.rand(8192, 4096, device=device)
+        x = (torch.rand(3, 20_000_000, device=device) < 0.125).to(dtype)
+        expected_rows = x.cpu().sum(1).to(device)
+        expected_full = x.cpu().sum().to(device)
+
+        def count_wrong(reduce, expected, iters):
+            bad = torch.zeros((), dtype=torch.long, device=device)
+            for _ in range(iters):
+                side.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(side):
+                    for _ in range(4):
+                        noise.softmax(1)
+                bad += (reduce() != expected).any()
+            torch.cuda.current_stream(device).wait_stream(side)
+            return bad.item()
+
+        # Reduce on the default stream, starting from an idle GPU. With the test's own pool stream the failure
+        # never showed for some pool streams (which one a test gets depends on the tests run before it), and
+        # with the setup's work still queued it was rarer.
+        torch.cuda.synchronize(device)
+        with torch.cuda.stream(torch.cuda.default_stream(device)):
+            bad_rows = count_wrong(lambda: x.sum(1), expected_rows, 3000)
+            bad_full = count_wrong(x.sum, expected_full, 200)
+        self.assertEqual((bad_rows, bad_full), (0, 0), msg=f"wrong: {bad_rows}/3000 row sums, {bad_full}/200 full sums")
 
 
 class TestReductionsCpuOnly(TestCase):
