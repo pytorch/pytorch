@@ -1,6 +1,7 @@
 #include <ATen/hip/detail/DeviceThreadHandles.h>
 #include <ATen/miopen/Handle.h>
 #include <c10/hip/HIPCachingAllocator.h>
+#include <c10/hip/HIPGraphsC10Utils.h>
 #include <c10/hip/HIPStream.h>
 
 #include <ATen/hip/Exceptions.h>
@@ -9,17 +10,30 @@
 namespace at::native {
 namespace {
 
-void createMIOpenHandle(miopenHandle_t *handle) {
-  if (miopenCreate(handle) == miopenStatusSuccess) {
-    return;
-  }
+void createMIOpenHandle(miopenHandle_t* handle) {
   // miopenCreate allocates device memory (rocBLAS/hipBLASLt handles) outside
-  // the caching allocator, so it can fail while the allocator holds free cached
-  // blocks. Clear the error the failed allocation left behind so later launch
-  // checks don't see it.
-  (void)hipGetLastError();
-  c10::cuda::CUDACachingAllocator::emptyCache();
-  MIOPEN_CHECK(miopenCreate(handle));
+  // the caching allocator, so it can run out while the allocator holds free
+  // cached blocks. MIOpen reports that as miopenStatusUnknownError and leaves
+  // hipErrorOutOfMemory behind, even when it succeeds; clear it either way so
+  // the next launch check does not report it.
+  auto clear_out_of_memory = [] {
+    if (hipPeekAtLastError() != hipErrorOutOfMemory) {
+      return false;
+    }
+    (void)hipGetLastError();
+    return true;
+  };
+  auto status = miopenCreate(handle);
+  const bool out_of_memory = clear_out_of_memory();
+  // flushing cached memory can synchronize, so avoid it during capture.
+  if (status != miopenStatusSuccess && out_of_memory &&
+      c10::cuda::currentStreamCaptureStatusMayInitCtx() ==
+          c10::cuda::CaptureStatus::None) {
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    status = miopenCreate(handle);
+    clear_out_of_memory();
+  }
+  MIOPEN_CHECK(status);
 }
 
 void destroyMIOpenHandle(miopenHandle_t handle) {
