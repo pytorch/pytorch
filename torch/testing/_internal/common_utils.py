@@ -3521,7 +3521,7 @@ class CudaMemoryLeakCheck:
         for i in range(num_devices):
             # avoid counting cublasWorkspace allocations
             self._clear_cublas_workspaces()
-            caching_allocator_mem_allocated = self.device_module.memory_allocated(i)
+            caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
 
             if caching_allocator_mem_allocated > self.caching_allocator_befores[i]:
                 discrepancy_detected = True
