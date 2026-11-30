@@ -111,19 +111,66 @@ def register_kernel_override():
 
 ### Deferred installation
 
-`registry.DeferredInstallation(schedule=..., resolve=...)` shares installation state across a family.
-`register_op_override(..., installation=group)` declares its nodes immediately, preserving ordering and inspection.
+Pass `registry.DeferredInstallation(schedule=..., resolve=...)` as `installation=group` to
+share readiness across overrides declared during import. The provider's `schedule(callback)`
+runs after graph preparation and may invoke the callback inline if its backend is ready.
 
-After graph preparation, `schedule(callback)` arranges a single resolution. `resolve()` returns
-`(supported, eager_guard)`: false retains native dispatch; true installs current enabled nodes.
-The optional guard receives original arguments before scalar wrapping or AOT coverage and applies only to eager routing.
-Unsupported and failed groups stay excluded after re-enablement; optional failures are logged and partial installations restored.
+`resolve()` runs once at that point and returns `(supported, eager_guard)`:
 
-The registry supplies no accelerator APIs: each backend owns scheduling and device-support resolution.
-Compile routes are prepared during import; optional routes decline if their group fails. Guarded and support-filtered routes must be conditional. A readiness-only group with no resolver can defer an unconditional implementation: mandatory preparation errors propagate, and failed activation raises on operator calls.
+| Return | Effect |
+| --- | --- |
+| `(False, None)` | Keep native dispatch; install no eager overrides from this group. |
+| `(True, None)` | Install enabled overrides without an extra compatibility check. |
+| `(True, guard)` | Install enabled overrides and check `guard` on each eager call. |
 
-`utils.installation.deferred_installation(backend="cuda", supports_device=...)` uses Torch backend readiness.
-It resolves support per device once, retaining an early eager guard on mixed-support systems; omit the predicate for readiness alone.
+For mixed device support, return True if any visible device is supported and a guard that checks
+cached support for the call's device. If all devices are supported, return `(True, None)`.
+The registry uses the current ordering and enable/disable settings when installing.
+Enabling or re-registering graphs also schedules new groups, after the outer operation releases the registry lock.
+
+Compile routes are prepared during import and decline unavailable or failed optional groups.
+Optional failures restore prior routes. Omit `resolve` for readiness alone; unconditional
+implementations require this form, propagate preparation errors and raise on failed activation.
+
+### Eager compatibility checks (`eager_guard`)
+
+`eager_guard` is a cheap negative compatibility check on the original arguments.
+False skips its candidate overrides before AOT coverage and `cond`; True continues normal routing.
+`cond` decides full eligibility. Compile/export does not run the guard, so any dtype, shape,
+layout or device restriction needed there must also be checked by `cond`.
+
+For an override accepting FP32 inputs, reject other dtypes before its full predicate.
+Here `topk_cond` and `topk_impl` are the existing eligibility function and kernel launcher:
+
+```python
+import torch
+from torch._native import cutedsl_utils as cu
+
+
+def compatible(self: torch.Tensor, *args: object, **kwargs: object) -> bool:
+    return self.dtype == torch.float32
+
+
+cu.register_op_override(
+    "aten", "topk", "CUDA",
+    cond=topk_cond, impl=topk_impl, eager_guard=compatible,
+)
+```
+
+Keep guards cheap and avoid backend initialization or hardware queries on each call.
+For device support, the shared helper discovers support after readiness and caches a guard.
+Use `installation=installation` in the call above instead of `eager_guard=compatible`:
+
+```python
+from torch._native.utils.installation import deferred_installation
+
+installation = deferred_installation(
+    supports_device=lambda i: torch.cuda.get_device_capability(i) == (10, 0)
+)
+```
+
+The helper installs nothing if no device is supported and retains a guard only for mixed support.
+Deferred groups supply the guard through `resolve()`; guards require conditional overrides.
 
 ### Replacing a Subset of Calls
 
