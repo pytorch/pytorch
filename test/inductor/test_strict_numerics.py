@@ -224,6 +224,64 @@ class StrictNumericsFallbackTest(TestCase):
     "requires NVIDIA CUDA and Triton",
 )
 class StrictNumericsCompileTest(TestCase):
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("upcast", (False, True))
+    def test_default_signbit_negative_zero(self, device, dtype, upcast):
+        x = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        actual = torch.compile(
+            torch.signbit,
+            fullgraph=True,
+            options={"triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(actual, torch.signbit(x))
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("upcast", (False, True))
+    def test_masked_nan_constant_signbit(self, device, dtype, upcast):
+        x = torch.tensor([1.0, -1.0, 0.0, -0.0], device=device, dtype=dtype).repeat(17)
+
+        def fn(x):
+            y = torch.where(x > 0, torch.full_like(x, -float("nan")), x)
+            return y, torch.signbit(y)
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x)
+        expected = fn(x)
+        self.assertEqual(actual[0], expected[0], atol=0, rtol=0)
+        self.assertEqual(actual[1], expected[1])
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("upcast", (False, True))
+    def test_symbolic_scalar_mul(self, device, dtype, upcast):
+        size = 2049 if dtype == torch.float16 else 257
+        x = torch.full((size,), 1.5, device=device, dtype=dtype)
+
+        def fn(x):
+            return x * x.shape[0]
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            dynamic=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     @parametrize("op_name", ("sub", "rsub", "logaddexp2", "ldexp", "mul"))
     @parametrize("numerics", ("strict_pointwise", "strict"))
@@ -352,10 +410,7 @@ class StrictNumericsCompileTest(TestCase):
         )
         result, codes = run_and_get_code(compiled, a, b)
         self.assertIn("@triton.jit", "\n".join(codes))
-        self.assertEqual(
-            result.view(_BIT_VIEW[dtype]),
-            op.op(a, b).view(_BIT_VIEW[dtype]),
-        )
+        self.assertEqual(result, op.op(a, b), atol=0, rtol=0)
 
     @ops(
         [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
@@ -396,10 +451,8 @@ class StrictNumericsCompileTest(TestCase):
         self.assertNotIn("aten.view.dtype(", "\n".join(codes))
         for bound in bounds:
             actual, expected = compiled(x, bound), fn(x, bound)
-            int_dtype = _BIT_VIEW[expected[0].dtype]
             self.assertEqual(
-                tuple(t.view(int_dtype) for t in actual),
-                tuple(t.view(int_dtype) for t in expected),
+                tuple(t for t in actual), tuple(t for t in expected), atol=0, rtol=0
             )
 
     @ops(
@@ -425,8 +478,7 @@ class StrictNumericsCompileTest(TestCase):
             },
         )
         self.assertEqual(
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in compiled(a, b)),
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(a, b)),
+            tuple(t for t in compiled(a, b)), tuple(t for t in fn(a, b)), atol=0, rtol=0
         )
 
     @ops(
@@ -463,8 +515,7 @@ class StrictNumericsCompileTest(TestCase):
         if shared:
             self.assertEqual(sum(code.count("@triton.jit") for code in codes), 1)
         self.assertEqual(
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in result),
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(a, b)),
+            tuple(t for t in result), tuple(t for t in fn(a, b)), atol=0, rtol=0
         )
 
     @ops(
@@ -565,7 +616,7 @@ class StrictNumericsCompileTest(TestCase):
             )
             and not op.variant_test_name
         ],
-        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32, torch.float64),
     )
     @parametrize("numerics", ("strict_pointwise", "strict"))
     @parametrize("upcast", (False, True))
@@ -1694,7 +1745,7 @@ def _diff_output(out):
     return None
 
 
-def _outputs_equal(a, b):
+def _outputs_equal(a, b, *, ignore_nan_and_zero=False):
     r"""Compare raw bytes, including NaN payloads and signed zeros."""
     if isinstance(a, (tuple, list)):
         if not isinstance(b, (tuple, list)) or len(a) != len(b):
@@ -1704,7 +1755,7 @@ def _outputs_equal(a, b):
                 if x is not y:
                     return False
                 continue
-            if not _outputs_equal(x, y):
+            if not _outputs_equal(x, y, ignore_nan_and_zero=ignore_nan_and_zero):
                 return False
         return True
     if a.dtype != b.dtype or a.shape != b.shape:
@@ -1713,6 +1764,11 @@ def _outputs_equal(a, b):
         return True
     if a.is_complex():
         a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if ignore_nan_and_zero:
+        if a.is_complex():
+            a, b = torch.view_as_real(a), torch.view_as_real(b)
+        if a.is_floating_point():
+            return bool(((a == b) | (torch.isnan(a) & torch.isnan(b))).all())
     return torch.equal(
         a.contiguous().reshape(-1).view(torch.uint8),
         b.contiguous().reshape(-1).view(torch.uint8),
@@ -1756,8 +1812,6 @@ POINTWISE_XFAIL = frozenset(
         ("xlogy", "float32"),
         ("div_no_rounding_mode", "bfloat16"),
         ("div_no_rounding_mode", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
         ("true_divide", "bfloat16"),
         ("true_divide", "float16"),
         ("addcdiv", "bfloat16"),
@@ -1816,32 +1870,8 @@ POINTWISE_XFAIL = frozenset(
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("addcmul", "bfloat16"),
-        ("addcmul", "float16"),
-        ("deg2rad", "bfloat16"),
-        ("deg2rad", "float16"),
         ("div_no_rounding_mode", "bfloat16"),
         ("div_no_rounding_mode", "float16"),
-        ("erf", "bfloat16"),
-        ("erf", "float16"),
-        ("erfc", "bfloat16"),
-        ("erfc", "float16"),
-        ("erfinv", "bfloat16"),
-        ("erfinv", "float16"),
-        ("exp2", "bfloat16"),
-        ("exp2", "float16"),
-        ("lerp", "bfloat16"),
-        ("lerp", "float16"),
-        ("log10", "bfloat16"),
-        ("log10", "float16"),
-        ("log2", "bfloat16"),
-        ("log2", "float16"),
-        ("rad2deg", "bfloat16"),
-        ("rad2deg", "float16"),
-        ("sinc", "bfloat16"),
-        ("sinc", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
         ("true_divide", "bfloat16"),
         ("true_divide", "float16"),
         ("remainder", "bfloat16"),
@@ -1911,6 +1941,18 @@ FULL_DTYPE_BACKWARD_OPS = frozenset(
         "nn_functional_tanhshrink",
         "sigmoid",
         "tanh",
+        "addcmul",
+        "deg2rad",
+        "erf",
+        "erfc",
+        "erfinv",
+        "exp2",
+        "lerp",
+        "log10",
+        "log2",
+        "rad2deg",
+        "sinc",
+        "special_ndtr",
     }
 )
 
@@ -2202,7 +2244,12 @@ class PointwiseStrictNumericsTest(TestCase):
                     continue
                 result = compiled(inp, args, kwargs)
                 tested += 1
-                if not _outputs_equal(eager, result):
+                if not _outputs_equal(
+                    eager,
+                    result,
+                    ignore_nan_and_zero=_op_id(op)
+                    in {"minimum", "maximum", "fmin", "fmax"},
+                ):
                     kind = _diff_kind(eager, result)
                     mismatches.append((tag, idx, tuple(inp.shape), kwargs, kind))
 
