@@ -24,7 +24,7 @@ import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeVar, Union
+from typing import Any, cast, NoReturn, TYPE_CHECKING, TypeGuard, TypeVar, Union
 from typing_extensions import TypeIs
 
 import torch
@@ -66,7 +66,6 @@ from ..utils import (
     dict_items,
     dict_keys,
     dict_values,
-    get_type_mro_no_user_code,
     istype,
     iter_mro_static_dicts,
     lazily_unpack,
@@ -625,12 +624,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # Build a dictionary that contains the keys and values.
         num_args = 0
         guard_order = self.should_reconstruct_all
-        items = (
-            dict.items(self.items)
-            if isinstance(self.items, dict)
-            else self.items.items()
-        )
-        for key, value in items:
+        storage = self.items
+        entries = dict.items(storage) if isinstance(storage, dict) else storage.items()
+        for key, value in entries:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
                 key_var = key.vt
@@ -758,7 +754,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> None:
         if (
             name == "__setitem__"
-            and type(self) is OrderedDictVariable
+            and istype(
+                self, (OrderedDictVariable, variables.UserDefinedOrderedDictVariable)
+            )
             and len(args) == 2
             and not kwargs
             and _is_atomic_dict_value(args[0])
@@ -939,10 +937,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     # conservative.
 
     @staticmethod
-    def is_view_descriptor(desc: types.MethodDescriptorType) -> bool:
-        if desc.__name__ not in ("keys", "items", "values", "__reversed__"):
+    def is_view_descriptor(desc: object) -> TypeGuard[types.MethodDescriptorType]:
+        if not isinstance(desc, types.MethodDescriptorType):
             return False
-        return desc.__objclass__ is dict or desc.__objclass__ is collections.OrderedDict
+        owner = desc.__objclass__
+        family = owner is dict or owner is collections.OrderedDict
+        return family and desc.__name__ in ("keys", "items", "values", "__reversed__")
 
     def call_method_descriptor(
         self,
@@ -1264,30 +1264,35 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # A direct method call can fall back here. DICT_MERGE instead skips the
         # frame because it is partway through expanding call keyword arguments.
         if isinstance(other, ConstDictVariable):
-            effects = tx.output.side_effects
-            if any(
-                cls in effects
-                and effects.has_pending_mutation_of_attr(effects[cls], "__iter__")
-                for cls in get_type_mro_no_user_code(other.python_type())
-            ):
-                unimplemented(
-                    gb_type="Dictionary merge after iteration slot mutation",
-                    context=f"dict_merge: {other}",
-                    explanation="Dynamo cannot merge a dictionary after changing its type's __iter__.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
             obj_type = other.python_type()
             cls_source = getattr(other, "cls_source", None)
             source = (
-                mro_attr_source(tx, obj_type, cls_source, "__iter__")
+                mro_attr_source(tx, obj_type, cls_source, "__iter__", raw_metadata=True)
                 if cls_source
                 else None
             )
+            effects = tx.output.side_effects
             iterator = NO_SUCH_SUBOBJ
-            for owner, namespace in iter_mro_static_dicts(obj_type):
+            for cls, namespace in iter_mro_static_dicts(obj_type):
+                if cls in effects and effects.has_pending_mutation_of_attr(
+                    effects[cls], "__iter__"
+                ):
+                    written = effects.load_attr(
+                        effects[cls], "__iter__", deleted_ok=True
+                    )
+                    if (
+                        written.get_real_python_backed_value() is not dict.__iter__
+                        or mro_lookup(obj_type, "__iter__") is not dict.__iter__
+                    ):
+                        unimplemented(
+                            gb_type="Dictionary merge after iteration slot mutation",
+                            context=f"dict_merge: {other}",
+                            explanation="Dynamo cannot merge a dictionary after changing its type's __iter__.",
+                            hints=[*graph_break_hints.SUPPORTABLE],
+                        )
                 if "__iter__" in namespace:
                     iterator = namespace["__iter__"]
-                    if source and not type_is_immutable(owner):
+                    if source and not type_is_immutable(cls):
                         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
                     break
             if iterator is dict.__iter__ or self._can_fast_update(tx, other):
@@ -1599,6 +1604,8 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
             raise_type_error(
                 tx, f"update() takes at most 1 positional argument ({len(args)} given)"
             )
+        if not (args or kwargs):
+            return ConstantVariable.create(None)
         # String subclasses can observe interleaved hashing and insertion.
         fast_keywords = all(type(key) is str for key in kwargs)
         exact_mutable = pyodict_checkexact(self) and fast_keywords and self.is_mutable()
@@ -1991,9 +1998,8 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 codegen.append_output(create_dup_top())
                 codegen.load_method("move_to_end")
                 codegen(key.vt)
-                codegen.extend_output(
-                    [*create_call_method(1), create_instruction("POP_TOP")]
-                )
+                codegen.call_method(1)
+                codegen.pop_top()
 
     def reconstruct_pycode(self, codegen) -> str:
         raise NotImplementedError
