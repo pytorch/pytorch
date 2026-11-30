@@ -195,16 +195,17 @@ class TestHub(TestCase):
                     file_name=".",
                     progress=False,
                 )
-                            # A name ending in ".." names the parent directory, not a
-                        # file inside model_dir.
-                        for bad_name in ("..", "x/.."):
-                                            with self.assertRaisesRegex(ValueError, "inside model_dir"):
-                                                                    torch.hub.load_state_dict_from_url(
-                                                                                                url,
-                                                                                                model_dir=model_dir,
-                                                                                                file_name=bad_name,
-                                                                                                progress=False,
-                                                                    )
+
+            # A name ending in ".." names the parent directory, not a
+            # file inside model_dir.
+            for bad_name in ("..", "x/.."):
+                with self.assertRaisesRegex(ValueError, "inside model_dir"):
+                    torch.hub.load_state_dict_from_url(
+                        url,
+                        model_dir=model_dir,
+                        file_name=bad_name,
+                        progress=False,
+                    )
 
             # A plain file name inside model_dir still works.
             state_dict = torch.hub.load_state_dict_from_url(
@@ -243,39 +244,39 @@ class TestHub(TestCase):
             self.assertEqual(state_dict["w"], torch.ones(2) * 3)
 
     def test_load_state_dict_from_url_tilde_name_stays_in_model_dir(self):
-                # download_url_to_file expands a leading "~" in the destination
-                # to the user's home directory, so a file_name starting with "~"
-                # must stay a literal directory inside model_dir instead of
-                # becoming the first component of the destination path.
-                with tempfile.TemporaryDirectory() as tmp_dir:
-                                src = os.path.join(tmp_dir, "src.pth")
-                                torch.save({"w": torch.ones(2)}, src)
-                                old_cwd = os.getcwd()
-                                os.chdir(tmp_dir)
-                                # The literal "~" directory inside model_dir, as an existing
-                # subdirectory of model_dir would be.
-                os.makedirs("~")
+        # download_url_to_file expands a leading "~" in the destination
+        # to the user's home directory, so a file_name starting with "~"
+        # must stay a literal directory inside model_dir instead of
+        # becoming the first component of the destination path.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            src = os.path.join(tmp_dir, "src.pth")
+            torch.save({"w": torch.ones(2)}, src)
+            old_cwd = os.getcwd()
+            os.chdir(tmp_dir)
+            # The literal "~" directory inside model_dir, as an existing
+            # subdirectory of model_dir would be.
+            os.makedirs("~")
             try:
-                                state_dict = torch.hub.load_state_dict_from_url(
-                                                        pathlib.Path(src).as_uri(),
-                                                        model_dir=".",
-                                                        file_name="~/evil.pth",
-                                                        progress=False,
-                                                        weights_only=True,
-                                )
+                state_dict = torch.hub.load_state_dict_from_url(
+                    pathlib.Path(src).as_uri(),
+                    model_dir=".",
+                    file_name="~/evil.pth",
+                    progress=False,
+                    weights_only=True,
+                )
             finally:
-                                os.chdir(old_cwd)
-                            self.assertEqual(state_dict["w"], torch.ones(2))
+                os.chdir(old_cwd)
+            self.assertEqual(state_dict["w"], torch.ones(2))
             self.assertTrue(
-                                os.path.exists(os.path.join(tmp_dir, "~", "evil.pth"))
+                os.path.exists(os.path.join(tmp_dir, "~", "evil.pth"))
             )
             self.assertFalse(
-                                os.path.exists(os.path.expanduser("~/evil.pth"))
+                os.path.exists(os.path.expanduser("~/evil.pth"))
             )
 
     @unittest.skipIf(
-                IS_WINDOWS,
-                "Windows collapses '..' as text before following symlinks",
+        IS_WINDOWS,
+        "Windows collapses '..' as text before following symlinks",
     )
     def test_load_state_dict_from_url_model_dir_dotdot_after_symlink(self):
         # model_dir itself may be spelled with a ".." after a symlink
