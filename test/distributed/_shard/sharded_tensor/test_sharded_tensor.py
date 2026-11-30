@@ -3188,10 +3188,12 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             placement=f"rank:{self.rank}/cpu",
         )
 
-    @with_comms(init_rpc=False, backend="gloo")
     @skip_if_lt_x_gpu(4)
     def test_init_from_local_shards_invalid_pin_memory(self, device):
-        # pin memory can only be on dense cpu
+        # pin memory can only be on dense cpu; keep the explicit Gloo fixture:
+        # an instantiated class would otherwise resolve the accelerator backend.
+        self.init_pg(backend="gloo")
+        self.assertEqual(dist.get_backend(), "gloo")
         local_shard_metadata = ShardMetadata(
             shard_offsets=[(self.rank // 2) * 5, (self.rank % 2) * 5],
             shard_sizes=[5, 5],
@@ -3225,6 +3227,8 @@ class TestShardedTensorFromLocalShards(ShardedTensorTestBase):
             sharded_tensor.init_from_local_shards(
                 wrong_pin_memory_shards_cross_ranks, [10, 10], init_rrefs=True
             )
+
+        dist.destroy_process_group()
 
     @with_comms
     @skip_if_lt_x_gpu(4)
@@ -3474,9 +3478,11 @@ class TestShardedTensorCustomOps(ShardedTensorTestBase):
         result = m(torch.rand(15, 32).to(device_type))
         self.assertEqual(t, result)
 
-    @with_comms
-    @skip_if_lt_x_gpu(4)
-    def test_custom_op_errors(self, device):
+
+class TestShardedTensorCustomOpsHost(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_custom_op_errors(self):
         with self.assertRaisesRegex(TypeError, "expects signature"):
 
             @custom_sharded_op_impl(torch.nn.functional.linear)
@@ -3509,8 +3515,11 @@ class TestShardMetadata(ShardedTensorTestBase):
         self.assertEqual(0, rank)
         self.assertEqual(device, torch.device("cpu"))
 
-    @with_comms
-    def test_create_shard_with_no_placement(self, device):
+
+class TestShardMetadataHost(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_create_shard_with_no_placement(self):
         md = ShardMetadata([0], [10])
         shard = Shard(torch.zeros(10), md)
         self.assertIsNone(shard.metadata.placement)
