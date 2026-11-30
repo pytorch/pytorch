@@ -387,12 +387,13 @@ void XPUGeneratorImpl::philox_state(
     at::Tensor& offset,
     at::Tensor& intragraph_offset) {
   const auto cpu_opts = at::TensorOptions().dtype(at::kLong).device(at::kCPU);
-  if (at::xpu::currentStreamCaptureStatus() !=
-      at::xpu::CaptureStatus::Executing) {
-    uint32_t intragraph = state_->offset_intragraph_;
+  auto capture_id = at::xpu::currentStreamCaptureId();
+  if (capture_id.has_value()) {
+    auto* capture_state = state_->get_capture_state(*capture_id, true);
+    uint64_t intragraph = capture_state->offset_intragraph_;
     state_->increase(increment);
-    seed = at::Tensor(state_->seed_extragraph_).alias();
-    offset = at::Tensor(state_->offset_extragraph_).alias();
+    seed = at::Tensor(capture_state->seed_extragraph_).alias();
+    offset = at::Tensor(capture_state->offset_extragraph_).alias();
     intragraph_offset =
         at::full({1}, static_cast<int64_t>(intragraph), cpu_opts);
     return;
