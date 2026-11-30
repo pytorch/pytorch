@@ -513,7 +513,7 @@ if not any(e.device_type == DeviceType.CUDA for e in prof.events()):
 instantiate_device_type_tests(TestProfilerCUDA, globals(), only_for=("cuda",))
 
 
-class TestProfilerAtExit(TestCase):
+class TestProfilerAtExitDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_profiler_left_running_at_exit(self, device):
@@ -521,27 +521,26 @@ class TestProfilerAtExit(TestCase):
         # make traced runtime calls after the main thread's thread_locals are
         # destroyed. MALLOC_PERTURB_ poisons freed memory so a use of freed
         # per-thread tracer state faults instead of passing silently.
-        device_type = device.split(":")[0]
+        device_type = torch.device(device).type
         device_activity = getattr(ProfilerActivity, device_type.upper(), None)
         if device_activity not in supported_activities():
             self.skipTest(f"{device_type.upper()} profiling is not supported")
-        script = """
-import sys
+        script = f"""
 import torch
 from torch.profiler import profile, ProfilerActivity
-device = sys.argv[1]
-device_type = device.split(":")[0]
+device_type = "{device_type}"
 activities = [ProfilerActivity.CPU]
 if device_type != "cpu":
     activities.append(getattr(ProfilerActivity, device_type.upper()))
 p = profile(activities=activities)
 p.start()
+# Exercise CPU tracing alongside device tracing before exit.
 torch.ones(10) * 2
-x = torch.randn(64, 64, device=device)
+x = torch.randn(64, 64, device=device_type)
 (x @ x).sum().item()
 """
         proc = subprocess.run(
-            [sys.executable, "-c", script, device],
+            [sys.executable, "-c", script],
             capture_output=True,
             text=True,
             env={**os.environ, "MALLOC_PERTURB_": "165"},
@@ -550,7 +549,7 @@ x = torch.randn(64, 64, device=device)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
-instantiate_device_type_tests(TestProfilerAtExit, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestProfilerAtExitDevice, globals(), allow_xpu=True)
 
 
 @unittest.skipIf(not torch.profiler.itt.is_available(), "ITT is required")
