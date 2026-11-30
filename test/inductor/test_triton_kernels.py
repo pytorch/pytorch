@@ -8876,9 +8876,19 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
         ["e8m0", "complex", "meta", "sparse", "fp8", "fp8_uint8", "cpu_output"],
     )
     @parametrize(
-        "dsl", [common_utils.subtest("triton", decorators=[requires_gpu]), "scale"]
+        "dsl",
+        [
+            common_utils.subtest(
+                "triton",
+                decorators=[
+                    unittest.skipUnless(has_triton_package(), "requires Triton package")
+                ],
+            ),
+            "scale",
+        ],
     )
     @mock.patch.dict(_user_kernel_hops)
+    @mock.patch("torch._subclasses.fake_tensor.init_gpu_context", new=lambda _: None)
     def test_triton_kernel_functional_decomposition_before_type_fallback(
         self, dsl, case
     ):
@@ -8888,9 +8898,34 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
         from torch._inductor.fx_passes.post_grad import (
             decompose_user_kernel_wrapper_functional,
         )
+        from torch._subclasses.fake_tensor import FakeTensorMode
         from torch.fx.experimental.proxy_tensor import make_fx
 
         if dsl == "triton":
+            import triton
+            from triton import language as tl
+
+            @triton.jit
+            def add_kernel_with_optional_param(
+                in_ptr0,
+                in_ptr1,
+                out_ptr,
+                n_elements,
+                ARGS_PASSED: "tl.constexpr",
+                BLOCK_SIZE: "tl.constexpr",
+            ):
+                pid = tl.program_id(axis=0)
+                block_start = pid * BLOCK_SIZE
+                offsets = block_start + tl.arange(0, BLOCK_SIZE)
+                mask = offsets < n_elements
+                x = tl.load(in_ptr0 + offsets, mask=mask)
+                if ARGS_PASSED == "two":
+                    y = tl.load(in_ptr1 + offsets, mask=mask)
+                    output = x + y
+                else:
+                    output = x
+                tl.store(out_ptr + offsets, output, mask=mask)
+
             kernel_side_table.reset_table()
             kernel_idx = kernel_side_table.add_kernel(add_kernel_with_optional_param)
             constant_args_idx = kernel_side_table.add_constant_args(
@@ -8910,7 +8945,7 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
                 return out["out_ptr"]
 
             device = {"meta": "meta", "sparse": "cpu", "cpu_output": "cpu"}.get(
-                case, GPU_TYPE
+                case, f"{GPU_TYPE}:0"
             )
         else:
             info = scale_kernel_hop_info
@@ -8929,10 +8964,11 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
             "fp8": torch.float8_e4m3fn,
             "fp8_uint8": torch.float8_e4m3fn,
         }.get(case, torch.float32)
-        src = torch.empty(16, dtype=dtype, device=device)
-        output = torch.empty(16, device=device)
-        if case == "sparse":
-            src = torch.sparse_coo_tensor([[0]], [1.0], (16,))
+        with FakeTensorMode():
+            src = torch.empty(16, dtype=dtype, device=device)
+            output = torch.empty(16, device=device)
+            if case == "sparse":
+                src = torch.sparse_coo_tensor([[0]], [1.0], (16,))
 
         # These inputs exercise wrapper decomposition, not kernel execution.
         with (
@@ -8965,73 +9001,6 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
                 op="call_function", target=info.mutation
             )
             self.assertEqual(len(mutation_nodes), 1)
-
-    @common_utils.parametrize(
-        "dsl", [common_utils.subtest("triton", decorators=[requires_gpu]), "scale"]
-    )
-    @common_utils.parametrize("folder", ["export", "inductor"])
-    @mock.patch.dict(_user_kernel_hops)
-    def test_constant_folding_skips_every_user_kernel(self, folder, dsl):
-        # Folding a user kernel is wrong (see the TODO in both folders), so every
-        # functional HOP of every DSL stays unknown to the folder. Two kernels,
-        # because a match on the node name finds only the first: the others are
-        # named <hop>_proxy_1, ...
-        from torch._export.passes import constant_folding as export_folding
-        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
-        from torch._inductor import constant_folding as inductor_folding
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        constant_fold = {
-            "export": export_folding.constant_fold,
-            "inductor": inductor_folding.constant_fold,
-        }[folder]
-        if dsl == "triton":
-            device = GPU_TYPE
-            hop = triton_kernel_wrapper_functional
-            kernel_idx = kernel_side_table.add_kernel(add_kernel)
-            constant_args_idx = kernel_side_table.add_constant_args(
-                {"n_elements": 16, "BLOCK_SIZE": 16}
-            )
-
-            def double(x, out):
-                return hop(
-                    kernel_idx=kernel_idx,
-                    constant_args_idx=constant_args_idx,
-                    grid=[(1,)],
-                    tma_descriptor_metadata={},
-                    kwargs={"in_ptr0": x, "in_ptr1": x, "out_ptr": out},
-                    tensors_to_clone=["out_ptr"],
-                )["out_ptr"]
-
-        else:
-            device = "cpu"
-            hop = scale_kernel_wrapper_functional
-            register_user_kernel_hop(scale_kernel_hop_info)
-
-            def double(x, out):
-                kwargs = {"x": x, "out": out}
-                return hop(scale=2, kwargs=kwargs, tensors_to_clone=["out"])["out"]
-
-        # Each kernel gets its own constants, each used once, so folding a kernel
-        # also leaves its constants unused and removed.
-        x1, o1, x2, o2 = (torch.randn(16, device=device) for _ in range(4))
-
-        def f(z):
-            # The tensors are closed over, so make_fx stores them as graph constants
-            # and both kernels see only constant inputs.
-            return double(x1, o1) + z, double(x2, o2) + z
-
-        gm = make_fx(f)(torch.zeros(16, device=device))
-
-        def kernel_nodes():
-            return gm.graph.find_nodes(op="call_function", target=hop)
-
-        name = f"{hop.__name__}_proxy"
-        self.assertEqual([n.name for n in kernel_nodes()], [name, f"{name}_1"])
-        constant_fold(gm)
-        self.assertEqual(len(kernel_nodes()), 2)
-        z = torch.randn(16, device=device)
-        self.assertEqual(gm(z), (2 * x1 + z, 2 * x2 + z))
 
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_registry(self):
@@ -9801,6 +9770,77 @@ class KernelTestsGeneric(torch._inductor.test_case.TestCase):
             self.assertEqual(config.kwargs, {"BLOCK": 64})
 
 
+class KernelTestsConstantFolding(torch._inductor.test_case.TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @common_utils.parametrize(
+        "dsl", [common_utils.subtest("triton", decorators=[requires_gpu]), "scale"]
+    )
+    @common_utils.parametrize("folder", ["export", "inductor"])
+    @mock.patch.dict(_user_kernel_hops)
+    def test_constant_folding_skips_every_user_kernel(self, folder, dsl):
+        # Folding a user kernel is wrong (see the TODO in both folders), so every
+        # functional HOP of every DSL stays unknown to the folder. Two kernels,
+        # because a match on the node name finds only the first: the others are
+        # named <hop>_proxy_1, ...
+        from torch._export.passes import constant_folding as export_folding
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+        from torch._inductor import constant_folding as inductor_folding
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        constant_fold = {
+            "export": export_folding.constant_fold,
+            "inductor": inductor_folding.constant_fold,
+        }[folder]
+        if dsl == "triton":
+            device = GPU_TYPE
+            hop = triton_kernel_wrapper_functional
+            kernel_idx = kernel_side_table.add_kernel(add_kernel)
+            constant_args_idx = kernel_side_table.add_constant_args(
+                {"n_elements": 16, "BLOCK_SIZE": 16}
+            )
+
+            def double(x, out):
+                return hop(
+                    kernel_idx=kernel_idx,
+                    constant_args_idx=constant_args_idx,
+                    grid=[(1,)],
+                    tma_descriptor_metadata={},
+                    kwargs={"in_ptr0": x, "in_ptr1": x, "out_ptr": out},
+                    tensors_to_clone=["out_ptr"],
+                )["out_ptr"]
+
+        else:
+            device = "cpu"
+            hop = scale_kernel_wrapper_functional
+            register_user_kernel_hop(scale_kernel_hop_info)
+
+            def double(x, out):
+                kwargs = {"x": x, "out": out}
+                return hop(scale=2, kwargs=kwargs, tensors_to_clone=["out"])["out"]
+
+        # Each kernel gets its own constants, each used once, so folding a kernel
+        # also leaves its constants unused and removed.
+        x1, o1, x2, o2 = (torch.randn(16, device=device) for _ in range(4))
+
+        def f(z):
+            # The tensors are closed over, so make_fx stores them as graph constants
+            # and both kernels see only constant inputs.
+            return double(x1, o1) + z, double(x2, o2) + z
+
+        gm = make_fx(f)(torch.zeros(16, device=device))
+
+        def kernel_nodes():
+            return gm.graph.find_nodes(op="call_function", target=hop)
+
+        name = f"{hop.__name__}_proxy"
+        self.assertEqual([n.name for n in kernel_nodes()], [name, f"{name}_1"])
+        constant_fold(gm)
+        self.assertEqual(len(kernel_nodes()), 2)
+        z = torch.randn(16, device=device)
+        self.assertEqual(gm(z), (2 * x1 + z, 2 * x2 + z))
+
+
 class KernelTestsCudaClusters(_KernelTestsBase):
     hw_classification = HardwareClassification.CUDA
 
@@ -9854,6 +9894,7 @@ class KernelTestsCudaClusters(_KernelTestsBase):
 
 
 common_utils.instantiate_parametrized_tests(KernelTestsGeneric)
+common_utils.instantiate_parametrized_tests(KernelTestsConstantFolding)
 common_utils.instantiate_parametrized_tests(KernelTestsCudaClusters)
 
 
