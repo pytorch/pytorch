@@ -286,8 +286,6 @@ class ForeachTests(TestCase):
         self.assertEqual(state.partitions, [[0, 1, 2, 3, 4], [5, 6]])
 
 
-# requires_triton() is the process-wide inductor_utils.HAS_TRITON, so gate the
-# whole class: without Triton the scheduler raises instead of skipping.
 @requires_triton()
 class ForeachTestsAccelerator(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -834,6 +832,23 @@ class ForeachTestsAccelerator(TestCase):
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
+    @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
+    @torch._dynamo.config.patch("assume_static_by_default", False)
+    @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
+    @parametrize("cap,expected_kernels", [(4, 3), (16, 1)])
+    def test_dynamic_cat_combo_kernel_cap(self, device, cap, expected_kernels):
+        def fn(*xs):
+            return torch.cat(xs, dim=1)
+
+        inputs = [torch.rand(8, 4 * (i + 1), device=device) for i in range(12)]
+        from torch._inductor.codegen.triton_combo_kernel import ComboKernel
+
+        with mock.patch.object(ComboKernel, "MAX_DYNAMIC_SUBKERNELS", cap):
+            self.check_model(fn, inputs, device=device)
+        self.assertEqual(
+            torch._inductor.metrics.generated_kernel_count, expected_kernels
+        )
+
     @decomp_ops
     def test_decomp(self, device, op):
         def fn(a0, a1, b0, b1, c0, c1):
@@ -875,23 +890,6 @@ class ForeachTestsAccelerator(TestCase):
         self.check_model(fn, args, device=device)
 
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
-
-    @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
-    @torch._dynamo.config.patch("assume_static_by_default", False)
-    @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
-    @parametrize("cap,expected_kernels", [(4, 3), (16, 1)])
-    def test_dynamic_cat_combo_kernel_cap(self, device, cap, expected_kernels):
-        def fn(*xs):
-            return torch.cat(xs, dim=1)
-
-        inputs = [torch.rand(8, 4 * (i + 1), device=device) for i in range(12)]
-        from torch._inductor.codegen.triton_combo_kernel import ComboKernel
-
-        with mock.patch.object(ComboKernel, "MAX_DYNAMIC_SUBKERNELS", cap):
-            self.check_model(fn, inputs, device=device)
-        self.assertEqual(
-            torch._inductor.metrics.generated_kernel_count, expected_kernels
-        )
 
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
