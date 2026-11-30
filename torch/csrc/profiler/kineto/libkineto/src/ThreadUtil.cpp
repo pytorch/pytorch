@@ -216,6 +216,9 @@ std::string processName([[maybe_unused]] int32_t pid) {
 #ifdef __linux__
   std::ifstream cmdfile(fmt::format("/proc/{}/cmdline", pid));
   std::string command;
+  // Take argv[0] up to the first whitespace, as the old fscanf("%s") did.
+  // setproctitle-style title rewrites can put the whole command line in argv[0].
+  // operator>> reads across the NUL separators; c_str() then stops at argv[0].
   // Rewritten process titles may include arguments in the first cmdline field.
   if (cmdfile >> command) {
     return basename(command.c_str());
