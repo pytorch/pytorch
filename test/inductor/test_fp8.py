@@ -30,7 +30,6 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     Capability,
     instantiate_device_type_tests,
-    onlyOn,
     preserves_device_selection,
     requires_capabilities,
     skipCPUIf,
@@ -38,6 +37,7 @@ from torch.testing._internal.common_device_type import (
     skipIf,
     skipMPS,
     skipMPSIf,
+    skipXPUIf,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -51,7 +51,6 @@ from torch.testing._internal.common_utils import (
     parametrize,
     random_matrix_with_scaled_reduction_dim,
     skipIfRocm,
-    skipIfXpu,
     xfailIf,
 )
 from torch.testing._internal.inductor_utils import (
@@ -686,6 +685,8 @@ class TestFP8TypesCuda(TestCase):
 
 
 class TestScaledMMNativeChoice(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_v2_native_choice_schema(self):
         a, b, sa, sb, out = (object() for _ in range(5))
         kernel = mock.Mock(return_value=out)
@@ -720,81 +721,7 @@ class TestScaledMMNativeChoice(TestCase):
 
 
 class TestScaledMMLayoutConstraint(TestCase):
-    @parametrize("device_type", ["cpu", "cuda", "xpu"])
-    @parametrize(
-        "recipe,cuda_strides,other_strides",
-        [
-            (ScalingType.TensorWise, [6, 2], [6, 2]),
-            (ScalingType.RowWise, [3, 1], [3, 1]),
-            (ScalingType.BlockWise1x16, [3, 1], [3, 1]),
-            (ScalingType.BlockWise1x32, [3, 1], [3, 1]),
-            (ScalingType.BlockWise1x128, [1, 4], [3, 1]),
-            (ScalingType.BlockWise128x128, [1, 4], [3, 1]),
-        ],
-    )
-    @parametrize("num_positional", [0, 10])
-    def test_operand_layouts(
-        self, device_type, recipe, cuda_strides, other_strides, num_positional
-    ):
-        graph = torch.fx.Graph()
-        graph.output(())
-        lowering = GraphLowering(torch.fx.GraphModule({}, graph))
-
-        def tensor(name, size, stride):
-            return ir.TensorBox.create(
-                ir.InputBuffer(
-                    name=name,
-                    layout=ir.FixedLayout(
-                        torch.device(device_type), torch.float32, size, stride
-                    ),
-                )
-            )
-
-        # Deliberately non-dense inputs with the right stride order: stride
-        # order alone does not satisfy the unit-inner-stride requirements.
-        a = tensor("a", [32, 64], [128, 2])
-        b = tensor("b", [64, 32], [2, 128])
-        scale = tensor("scale", [4, 3], [6, 2])
-        scalar = tensor("scalar", [], [])
-        bias = tensor("bias", [32], [2])
-        op = torch.ops.aten._scaled_mm_v2.default
-        args = (
-            a,
-            b,
-            [scale, scalar],
-            [recipe.value, ScalingType.TensorWise.value],
-            [0, 0],
-            [scale, scalar],
-            [recipe.value, ScalingType.TensorWise.value],
-            [0, 0],
-            bias,
-            torch.bfloat16,
-        )
-        names = [arg.name for arg in op._schema.arguments][: len(args)]
-        kwargs = dict(zip(names[num_positional:], args[num_positional:]))
-        node = graph.call_function(op)
-        with V.set_graph_handler(lowering):
-            new_args, new_kwargs = scaled_mm_v2_constraint(
-                node, *args[:num_positional], **kwargs
-            )
-            result = dict(zip(names, new_args))
-            result.update(new_kwargs)
-            self.assertEqual(result["self"].get_stride(), [64, 1])
-            self.assertEqual(result["mat2"].get_stride(), [1, 64])
-            self.assertEqual(result["bias"].get_stride(), [1])
-            expected_strides = (
-                cuda_strides
-                if device_type == "cuda" and not torch.version.hip
-                else other_strides
-            )
-            for side in ("a", "b"):
-                scales = result[f"scale_{side}"]
-                self.assertIs(scales[1], scalar)
-                self.assertEqual(scales[0].get_stride(), expected_strides)
-                if recipe == ScalingType.TensorWise:
-                    self.assertIs(scales[0], scale)
-            self.assertEqual(len(new_args), num_positional)
-            self.assertEqual(new_kwargs.keys(), kwargs.keys())
+    hw_classification = HardwareClassification.GENERIC
 
     @skipIfRocm(msg="NVIDIA DeepSeek scale orientation policy")
     @parametrize("scale_side", ["a", "b"])
@@ -955,12 +882,92 @@ class TestScaledMMLayoutConstraint(TestCase):
 instantiate_parametrized_tests(TestScaledMMLayoutConstraint)
 
 
-class TestFP8Lowering(TestCase):
+class TestScaledMMLayoutConstraintAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize(
+        "recipe,cuda_strides,other_strides",
+        [
+            (ScalingType.TensorWise, [6, 2], [6, 2]),
+            (ScalingType.RowWise, [3, 1], [3, 1]),
+            (ScalingType.BlockWise1x16, [3, 1], [3, 1]),
+            (ScalingType.BlockWise1x32, [3, 1], [3, 1]),
+            (ScalingType.BlockWise1x128, [1, 4], [3, 1]),
+            (ScalingType.BlockWise128x128, [1, 4], [3, 1]),
+        ],
+    )
+    @parametrize("num_positional", [0, 10])
+    def test_operand_layouts(
+        self, device, recipe, cuda_strides, other_strides, num_positional
+    ):
+        graph = torch.fx.Graph()
+        graph.output(())
+        lowering = GraphLowering(torch.fx.GraphModule({}, graph))
+
+        def tensor(name, size, stride):
+            return ir.TensorBox.create(
+                ir.InputBuffer(
+                    name=name,
+                    layout=ir.FixedLayout(
+                        torch.device(device), torch.float32, size, stride
+                    ),
+                )
+            )
+
+        # Deliberately non-dense inputs with the right stride order: stride
+        # order alone does not satisfy the unit-inner-stride requirements.
+        a = tensor("a", [32, 64], [128, 2])
+        b = tensor("b", [64, 32], [2, 128])
+        scale = tensor("scale", [4, 3], [6, 2])
+        scalar = tensor("scalar", [], [])
+        bias = tensor("bias", [32], [2])
+        op = torch.ops.aten._scaled_mm_v2.default
+        args = (
+            a,
+            b,
+            [scale, scalar],
+            [recipe.value, ScalingType.TensorWise.value],
+            [0, 0],
+            [scale, scalar],
+            [recipe.value, ScalingType.TensorWise.value],
+            [0, 0],
+            bias,
+            torch.bfloat16,
+        )
+        names = [arg.name for arg in op._schema.arguments][: len(args)]
+        kwargs = dict(zip(names[num_positional:], args[num_positional:]))
+        node = graph.call_function(op)
+        with V.set_graph_handler(lowering):
+            new_args, new_kwargs = scaled_mm_v2_constraint(
+                node, *args[:num_positional], **kwargs
+            )
+            result = dict(zip(names, new_args))
+            result.update(new_kwargs)
+            self.assertEqual(result["self"].get_stride(), [64, 1])
+            self.assertEqual(result["mat2"].get_stride(), [1, 64])
+            self.assertEqual(result["bias"].get_stride(), [1])
+            device_type = torch.device(device).type
+            expected_strides = (
+                cuda_strides
+                if device_type == "cuda" and not torch.version.hip
+                else other_strides
+            )
+            for side in ("a", "b"):
+                scales = result[f"scale_{side}"]
+                self.assertIs(scales[1], scalar)
+                self.assertEqual(scales[0].get_stride(), expected_strides)
+                if recipe == ScalingType.TensorWise:
+                    self.assertIs(scales[0], scale)
+            self.assertEqual(len(new_args), num_positional)
+            self.assertEqual(new_kwargs.keys(), kwargs.keys())
+
+
+class TestFP8LoweringAccelerator(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(TestCase.setUp)
     setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cpu", "cuda", "xpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("rowwise", [False, True])
     @parametrize("keyword_args", [False, True])
     def test_scaled_mm_v2_constructs_layouts(self, device, rowwise, keyword_args):
@@ -999,7 +1006,6 @@ class TestFP8Lowering(TestCase):
         rounding = torch.finfo(torch.bfloat16).eps * reference.abs()
         self.assertTrue(torch.all(actual_error <= eager_error + rounding + 1e-5))
 
-    @onlyOn(["cpu", "cuda", "xpu"])
     @parametrize("contraction_dim", [(0, 0), (1, 1), (0, 1)])
     def test_scaled_mm_v2_invalid_contraction_dim(self, device, contraction_dim):
         def fn(a, b, scale):
@@ -1022,8 +1028,7 @@ class TestFP8Lowering(TestCase):
         with self.assertRaisesRegex(RuntimeError, "only supports contraction_dim"):
             torch.compile(fn, fullgraph=True)(a, a.t(), scale)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cpu", "cuda", "xpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     def test_scaled_mm_v2_out_dynamic_layouts(self, device):
         def fn(a, b, scale, bias, out):
             return torch.ops.aten._scaled_mm_v2.out(
@@ -1059,8 +1064,8 @@ class TestFP8Lowering(TestCase):
             self.assertIs(actual, out)
             self.assertEqual(actual, expected)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_functional_scaled_mm_fullgraph(self, device):
         M, N, K = 128, 128, 128
         x = torch.randn(M, K, device=device, dtype=torch.bfloat16)
@@ -1084,8 +1089,8 @@ class TestFP8Lowering(TestCase):
         actual = torch.compile(fn, fullgraph=True)(x_fp8, w_fp8.t(), x_scale, w_scale)
         self.assertEqual(expected, actual)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize(
         "scale_a_shape,scale_b_shape",
         [
@@ -1119,8 +1124,8 @@ class TestFP8Lowering(TestCase):
         actual = torch.compile(fn, fullgraph=True)(x_fp8, w_fp8, scale_a, scale_b)
         self.assertEqual(expected, actual, rtol=1e-2, atol=1e-2)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_scaled_mm_rejects_high_rank_scale_b(self, device):
         M = N = K = 64
         dtype_float8 = _fix_fp8_dtype_for_rocm(torch.float8_e4m3fn, device)
@@ -1147,7 +1152,8 @@ class TestFP8Lowering(TestCase):
         unittest.skip("bias is not supported when output dtype is float32"),
         lambda params: params["dtype"] is torch.float32 and params["has_bias"],
     )
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("dtype", (torch.bfloat16, torch.float32))
     @parametrize("shape", ("16,16,32", "16,32,32", "1024,1024,512"))
     @parametrize("has_bias", (False, True))
@@ -1155,7 +1161,6 @@ class TestFP8Lowering(TestCase):
     @parametrize(
         "persistent_matmul", [False, True] if has_triton_tma_device() else [False]
     )
-    @onlyOn(("cuda", "xpu"))
     def test_tensorwise_scaling(
         self,
         dtype: torch.dtype,
@@ -1234,20 +1239,19 @@ class TestFP8Lowering(TestCase):
             else:
                 self.assertEqual(y_eager, y_compiled, rtol=1e-2, atol=0.05)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_scaled_mm_preserves_strides(self, device):
         """Test that scaled_mm preserves stride ordering through a custom pass."""
 
-        GPU_TYPE = device
         use_fast_accum = True
-        if "xpu" in device:
+        if torch.device(device).type == "xpu":
             use_fast_accum = False
 
         def f(a, b, scale_a, scale_b):
             # Convert to fp8 with correct strides for scaled_mm
             dtype_float8 = torch.float8_e4m3fn
-            dtype_float8 = _fix_fp8_dtype_for_rocm(dtype_float8, GPU_TYPE)
+            dtype_float8 = _fix_fp8_dtype_for_rocm(dtype_float8, device)
             a_fp8 = a.to(dtype_float8).contiguous()  # row-major
             b_fp8 = b.t().contiguous().t().to(dtype_float8)  # column-major
             return torch.nn.functional.scaled_mm(
@@ -1299,10 +1303,10 @@ class TestFP8Lowering(TestCase):
         stride_pass = ScaledMMStridePass()
 
         # Create inputs with correct strides for scaled_mm
-        a = torch.randn((64, 128), dtype=torch.bfloat16, device=GPU_TYPE)
-        b = torch.randn((128, 64), dtype=torch.bfloat16, device=GPU_TYPE)
-        scale_a = torch.tensor(1.0, device=GPU_TYPE)
-        scale_b = torch.tensor(1.0, device=GPU_TYPE)
+        a = torch.randn((64, 128), dtype=torch.bfloat16, device=device)
+        b = torch.randn((128, 64), dtype=torch.bfloat16, device=device)
+        scale_a = torch.tensor(1.0, device=device)
+        scale_b = torch.tensor(1.0, device=device)
 
         # First, verify that f works without the pass (baseline)
         expected = f(a, b, scale_a, scale_b)
@@ -1332,11 +1336,11 @@ class TestFP8Lowering(TestCase):
             # The clones should be visible in the generated code
             self.assertIn("clone", wrapper.lower())
 
-    @onlyOn(("cuda", "xpu"))
-    @skipIfXpu(msg="torch-xpu-ops/issues/4852")
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(
-        not has_triton_tma_device() or not is_big_gpu(),
+    @skipCPUIf(True, "cuda only")
+    @skipXPUIf(True, "torch-xpu-ops/issues/4852")
+    @requires_capabilities(Capability.dtype.fp8)
+    @skipIf(
+        not (has_triton_tma_device() and is_big_gpu()),
         "Need device-side TMA support in Triton and max-autotune",
     )
     @parametrize("dtype", (torch.bfloat16, torch.float32))
@@ -1422,8 +1426,7 @@ class TestFP8Lowering(TestCase):
             # setting a small absolute tolerance in these tests
             torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.05)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cuda", "xpu", "cpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("shape", ("16,16,32", "16,32,32", "1024,1024,512"))
     @parametrize("has_bias", (False, True))
     @parametrize("use_fast_accum", (False, True))
@@ -1495,13 +1498,10 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(y_compiled.dtype, dtype)
         torch.testing.assert_close(y_eager, y_compiled, rtol=5e-2, atol=0.07)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(
-        not has_triton_tma_device() or not is_big_gpu(),
-        "Need device-side TMA support in Triton and max-autotune",
-    )
-    @onlyOn(("cuda", "xpu"))
-    @skipIfXpu(msg="torch-xpu-ops/issues/4852")
+    @skipCPUIf(True, "cuda only")
+    @skipXPUIf(True, "torch-xpu-ops/issues/4852")
+    @skipIf(not has_triton_tma_device(), "Need device-side TMA support in Triton")
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("shape", ("16,32,32", "1024,1024,512"))
     @parametrize("use_fast_accum", (False, True))
     def test_rowwise_scaling_tma_template(
@@ -1580,17 +1580,16 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(y_compiled.dtype, dtype)
         torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.05)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @unittest.skipIf(
-        not has_triton_tma_device(), "Need device-side TMA support in Triton"
-    )
-    @unittest.skipIf(
-        _get_torch_cuda_version() < (12, 9),
-        "cuBLAS blockwise scaling added in CUDA 12.9",
-    )
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
+    @skipIf(not has_triton_tma_device(), "Need device-side TMA support in Triton")
     @xfailIf(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() != (9, 0)
+        torch.accelerator.is_available()
+        and torch.accelerator.current_accelerator().type == "cuda"
+        and torch.get_device_module(
+            torch.accelerator.current_accelerator()
+        ).get_device_capability()
+        != (9, 0)
     )  # cuBLAS 128-element blockwise scaling is only supported for CC 9.0
     @parametrize(
         "shape",
@@ -1616,7 +1615,9 @@ class TestFP8Lowering(TestCase):
         scaling_block_sizes: tuple[int, int, int, int],
         device,
     ):
-        if "xpu" in device and use_fast_accum:
+        if torch.device(device).type == "cuda" and _get_torch_cuda_version() < (12, 9):
+            self.skipTest("cuBLAS blockwise scaling added in CUDA 12.9")
+        if torch.device(device).type == "xpu" and use_fast_accum:
             self.skipTest("XPU does not support use_fast_accum=True for now")
         # Only bf16 output type is supported for non-tensorwise scaling, not fp32
         dtype: torch.dtype = torch.bfloat16
@@ -1735,8 +1736,7 @@ class TestFP8Lowering(TestCase):
             self.assertEqual(y_eager.dtype, dtype)
             torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.05)
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cuda", "xpu", "cpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("M", (1, 3, 33, 257, 1024))
     @parametrize("K", (16, 32, 1024))
     @parametrize("N", (16, 2048))
@@ -1750,7 +1750,7 @@ class TestFP8Lowering(TestCase):
         dtype: torch.dtype = torch.bfloat16
         use_fast_accum = True
         # xpu does not support fast_accum now
-        if "xpu" in device:
+        if torch.device(device).type == "xpu":
             use_fast_accum = False
         dtype_float8 = torch.float8_e4m3fn
         dtype_float8 = _fix_fp8_dtype_for_rocm(dtype_float8, device)
@@ -1786,13 +1786,15 @@ class TestFP8Lowering(TestCase):
 
         # On gfx120x, autotuned kernels have issues with small M
         compile_mode = "max-autotune"
-        if (
-            torch.version.hip is not None
-            and M < 16
-            and torch.cuda.is_available()
-            and "gfx120" in torch.cuda.get_device_properties(0).gcnArchName
-        ):
-            compile_mode = "default"
+        if torch.device(device).type == "cuda":
+            device_mod = torch.get_device_module(device)
+            if (
+                torch.version.hip is not None
+                and M < 16
+                and device_mod.is_available()
+                and "gfx120" in device_mod.get_device_properties(0).gcnArchName
+            ):
+                compile_mode = "default"
 
         with config.patch({"triton.enable_persistent_tma_matmul": persistent_matmul}):
             linear_compiled = torch.compile(
@@ -1809,8 +1811,8 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(y_compiled.dtype, dtype)
         torch.testing.assert_close(y_eager, y_compiled, rtol=5e-2, atol=0.07)
 
-    @onlyOn(("cuda", "xpu"))
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     @torch._inductor.config.patch("emulate_precision_casts", True)
     def test_mx_fusion(self, device):
         # use a device key for library registration
@@ -2047,8 +2049,8 @@ class TestFP8Lowering(TestCase):
                         msg=lambda msg: f"{msg}\nidx {i} seed {seed}",
                     )
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(("cuda", "xpu"))
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_mxfp8_dtype_view_indexer_e2e(self, device):
         with (
             torch.library._scoped_library("test_fp8", "FRAGMENT") as lib,
@@ -2105,8 +2107,7 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(actual.dtype, torch.float8_e8m0fnu)
         self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cuda", "xpu", "cpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     @parametrize("M", (1, 3, 33, 257, 1024))
     @parametrize("K", (16, 32, 1024))
     @parametrize("N", (16, 2048))
@@ -2119,7 +2120,7 @@ class TestFP8Lowering(TestCase):
         dtype: torch.dtype = torch.bfloat16
         use_fast_accum = True
         # xpu does not support fast_accum now
-        if "xpu" in device:
+        if torch.device(device).type == "xpu":
             use_fast_accum = False
         dtype_float8 = torch.float8_e4m3fn
         dtype_float8 = _fix_fp8_dtype_for_rocm(dtype_float8, device)
@@ -2157,13 +2158,15 @@ class TestFP8Lowering(TestCase):
 
         # On gfx120x, autotuned kernels have issues with small M
         compile_mode = "max-autotune"
-        if (
-            torch.version.hip is not None
-            and M < 16
-            and torch.cuda.is_available()
-            and "gfx120" in torch.cuda.get_device_properties(0).gcnArchName
-        ):
-            compile_mode = "default"
+        if torch.device(device).type == "cuda":
+            device_mod = torch.get_device_module(device)
+            if (
+                torch.version.hip is not None
+                and M < 16
+                and device_mod.is_available()
+                and "gfx120" in device_mod.get_device_properties(0).gcnArchName
+            ):
+                compile_mode = "default"
 
         with config.patch({"triton.enable_persistent_tma_matmul": persistent_matmul}):
             linear_compiled = torch.compile(
@@ -2180,8 +2183,8 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(y_compiled.dtype, dtype)
         torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.07)
 
-    @onlyOn(("cuda", "xpu"))
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_scaled_mm_v2_no_swizzle(self, device):
         """Regression test: _scaled_mm_v2 must not segfault when swizzle is
         omitted (empty) or explicitly set to NO_SWIZZLE."""
@@ -2221,8 +2224,8 @@ class TestFP8Lowering(TestCase):
         )
         self.assertEqual(out_no_swizzle, out_explicit)
 
-    @onlyOn(("cuda", "xpu"))
-    @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, "Not supported on non B200")
+    @skipCPUIf(True, "cuda/xpu only")
+    @skipIf(not PLATFORM_SUPPORTS_MX_GEMM, "Not supported on non B200")
     def test_mx_fp8_max_autotune(self, device):
         # K must match the operands, which are eye(M)/eye(N) (i.e. 128 wide);
         # using a smaller K would size the MX 1x32 scales for fewer K-blocks
@@ -2245,12 +2248,12 @@ class TestFP8Lowering(TestCase):
         B_scale = torch.full(
             (N, ceil_div(K, BLOCK_SIZE)), 1.0, device=device, dtype=torch.float8_e8m0fnu
         )
-        if "cuda" in device:
+        if torch.device(device).type == "cuda":
             # v1 `torch._scaled_mm` below has no swizzle argument, so it only
             # accepts the default layout.
             A_scale = to_blocked(A_scale)
             B_scale = to_blocked(B_scale)
-        elif "xpu" in device:
+        elif torch.device(device).type == "xpu":
             B_scale = B_scale.t()
 
         def linear(A, B, A_scale, B_scale):
@@ -2272,8 +2275,8 @@ class TestFP8Lowering(TestCase):
         self.assertEqual(y_compiled.dtype, dtype)
         torch.testing.assert_close(y_eager, y_compiled, rtol=1e-2, atol=0.07)
 
-    @onlyOn(("cuda", "xpu"))
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @skipCPUIf(True, "cuda/xpu only")
+    @requires_capabilities(Capability.dtype.fp8)
     def test_unacceptable_input_dims(self, device):
         # for compiled ops, type checking is in torch/_meta_registrations.py
         dtype: torch.dtype = torch.bfloat16
@@ -2282,7 +2285,7 @@ class TestFP8Lowering(TestCase):
 
         # xpu does not support fast_accum now
         use_fast_accum = True
-        if "xpu" in device:
+        if torch.device(device).type == "xpu":
             use_fast_accum = False
         M, K, N = 64, 15, 2048  # K needs to be a multiple of 16
         x = torch.randn(M, K, dtype=dtype, device=device)
@@ -2317,8 +2320,7 @@ class TestFP8Lowering(TestCase):
             in str(cm.exception)
         )
 
-    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @onlyOn(["cuda", "xpu", "cpu"])
+    @requires_capabilities(Capability.dtype.fp8)
     def test_unacceptable_scale_dims_rowwise_scaling(self, device):
         dtype: torch.dtype = torch.bfloat16
         dtype_float8 = torch.float8_e4m3fn
@@ -2332,7 +2334,7 @@ class TestFP8Lowering(TestCase):
         w_t_fp8 = w_fp8.t()
         # xpu does not support fast_accum now
         use_fast_accum = True
-        if "xpu" in device:
+        if torch.device(device).type == "xpu":
             use_fast_accum = False
 
         def linear(x, w_t_fp8, w_inverse_scale, bias):
@@ -2719,12 +2721,13 @@ class TestFP8LoweringCuda(TestCase):
 
 
 class TestE8M0ToFloat(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize(
         "dtype",
         (torch.float64, torch.float32, torch.float16, torch.bfloat16),
     )
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
     def test_conversion(self, device, dtype, direct_input):
         if torch.device(device).type == "mps" and dtype is torch.float64:
             raise unittest.SkipTest("MPS does not support float64")
@@ -2752,7 +2755,6 @@ class TestE8M0ToFloat(TestCase):
             self.assertEqual(actual.view(torch.int32), expected.view(torch.int32))
 
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
     def test_codegen(self, device, direct_input):
         raw = torch.tensor(
             [0, 1, 126, 127, 128, 129, 254, 255],
@@ -2783,13 +2785,20 @@ class TestE8M0ToFloat(TestCase):
             self.assertNotIn("libdevice.ldexp", code_str)
         elif torch.device(device).type == "mps":
             self.assertIn("async_compile.metal", code_str)
-        else:
+        elif torch.device(device).type == "cpu":
             self.assertIn("async_compile.cpp_pybinding", code_str)
             if direct_input:
                 self.assertIn("at::Float8_e8m0fnu", code_str)
+        else:
+            self.skipTest(
+                "e8m0 codegen assertion is not implemented for device "
+                f"'{torch.device(device).type}'"
+            )
 
 
 class TestCvtE8M0RceilGating(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def test_nvidia_sm100_gate_excludes_rocm_gfx1101(self):
         with (
             mock.patch.object(torch.cuda, "is_available", return_value=True),
@@ -2807,6 +2816,8 @@ class TestCvtE8M0RceilGating(TestCase):
 )
 class TestCvtE8M0Rceil(TestCase):
     """Tests for cvt_e8m0_rceil prim with PTX lowering on NVIDIA Blackwell."""
+
+    hw_classification = HardwareClassification.CUDA
 
     def test_correctness(self):
         """Test correctness for various dtypes."""
@@ -2906,6 +2917,8 @@ class TestE8M0Log2PatternBitManip(TestCase):
     that reads the biased exponent directly.  This avoids 1 ULP errors in
     software log2 near exact powers of 2 (gh-178045).
     """
+
+    hw_classification = HardwareClassification.CUDA
 
     def test_pattern_fires_and_is_correct(self):
         """The log2+ceil pattern should be matched and produce correct uint8."""
@@ -3011,11 +3024,12 @@ instantiate_device_type_tests(
     TestFP8TypesAccelerator, globals(), allow_xpu=True, allow_mps=True
 )
 instantiate_device_type_tests(TestFP8TypesCuda, globals(), only_for="cuda")
-instantiate_device_type_tests(TestFP8Lowering, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
-
-
+instantiate_device_type_tests(TestFP8LoweringAccelerator, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestFP8LoweringCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
+instantiate_device_type_tests(
+    TestScaledMMLayoutConstraintAccelerator, globals(), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
