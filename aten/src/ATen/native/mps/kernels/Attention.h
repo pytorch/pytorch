@@ -10,7 +10,11 @@
 // one threadgroup of 1024 threads.
 // DecodeAttention.h instantiates the kernels for each of 32, 64, 96, 128, 256
 // and 512 (kDecodeTiles).
+// sdpa_vector_wide takes up to 16 (kWideDecodeMaxKeys) keys: each key gets one
+// lane of a simdgroup for the softmax and kDecodeSimdgroups / keys simdgroups
+// for its QK dot product, two at 16 keys.
 C10_METAL_CONSTEXPR int kDecodeMaxQueries = 8;
+C10_METAL_CONSTEXPR int kWideDecodeMaxKeys = 16;
 C10_METAL_CONSTEXPR int kTwoPassMinKeys = 1024;
 C10_METAL_CONSTEXPR int kDecodeSimdgroups = 32;
 C10_METAL_CONSTEXPR int kDecodeBlocks = 32;
@@ -23,14 +27,21 @@ static_assert(
         kDecodeBlocks * ::c10::metal::simdgroup_size <=
             ::c10::metal::max_threadgroup_size,
     "exceeds the Metal threadgroup size limit");
+static_assert(
+    kWideDecodeMaxKeys <= kDecodeSimdgroups &&
+        kWideDecodeMaxKeys <= static_cast<int>(::c10::metal::simdgroup_size),
+    "sdpa_vector_wide needs a simdgroup and a simdgroup lane per key");
 
 // Prefill tiles (padded head dims); PrefillAttention.h and MppAttention.h
-// instantiate the kernels for each. Head dims above 256 (the widest tile) run
-// on 128 (kChunkTile): the QK dim in 128-wide chunks, V/O in 128-wide column
-// slabs, one launch per slab.
+// instantiate the kernels for each. Head dims above the widest tile run on
+// 128 (kChunkTile): the QK dim in 128-wide chunks, V/O in 128-wide column
+// slabs. The 256 MPP tile (kMppWideTile) is register-bound on Apple10, where
+// the chunked 128 tile runs faster, so it only serves an exact 256 head dim
+// on earlier GPUs.
 C10_METAL_CONSTEXPR ::c10::metal::array<int, 9> kPrefillTiles =
     {32, 64, 72, 80, 96, 128, 160, 192, 256};
-C10_METAL_CONSTEXPR ::c10::metal::array<int, 4> kMppTiles = {64, 96, 128, 256};
+C10_METAL_CONSTEXPR ::c10::metal::array<int, 3> kMppTiles = {64, 96, 128};
+C10_METAL_CONSTEXPR int kMppWideTile = 256;
 C10_METAL_CONSTEXPR int kChunkTile = 128;
 
 // A prefill threadgroup takes a block of query rows and loops over the keys in
@@ -62,7 +73,7 @@ struct PrefillAttnParams {
   int kL; // key sequence length
   int gqa_factor; // num_q_heads / num_kv_heads
   float scale;
-  int Dv; // V/O columns per slab, <= the tile width
+  int Dv; // V/O columns assigned to this threadgroup
   // Strides (B, H, L) - element stride in last dim is assumed to be 1.
   // 64-bit: a batch/head stride is a product of the other dimensions and
   // overflows 32 bits on large inputs, and the mask qL stride is multiplied
@@ -85,6 +96,13 @@ struct PrefillAttnMaskParams {
 METAL_FUNC float mask_log2e(float m) {
   const float m2 = m * M_LOG2E_F;
   return m2 == -INFINITY && m != -INFINITY ? -FLT_MAX : m2;
+}
+// Softmax logsumexp of a row from its exp2-domain running max and sum. A fully
+// masked row gets +inf, so exp(score - lse) is 0 for it in the backward.
+METAL_FUNC float prefill_lse(float max_score2, float sum_score) {
+  return max_score2 == -INFINITY
+      ? INFINITY
+      : (max_score2 + metal::log2(sum_score)) * M_LN2_F;
 }
 #define instantiate_kernel(name, func, ...) \
   template [[host_name(                     \
