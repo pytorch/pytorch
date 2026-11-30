@@ -3417,7 +3417,6 @@ def inductor_random(
     if config.align_random_eager and device.type in ("cuda", "xpu") and mode == "rand":
         threads_per_round = get_threads_per_round(device)
 
-        vec = inductor_prims.rand_eager_vec(align_dtype)
         vec = inductor_prims.rand_eager_vec(align_dtype, device.type)
 
         def inner_fn(index):

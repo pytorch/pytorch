@@ -7,6 +7,7 @@ import unittest
 
 import torch
 from torch._inductor import config
+from torch._inductor.lowering import get_threads_per_round
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
@@ -222,8 +223,7 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     @requires_gpu()
     def test_dropout_mask_parity_and_rng_offset_cuda(self):
         device = torch.device(GPU_TYPE)
-        props = torch.cuda.get_device_properties(device)
-        threads = props.multi_processor_count * props.max_threads_per_multi_processor
+        threads = get_threads_per_round(device)
         # 4 * threads elements is where fp16/bf16 (VEC=8) need more offset than fp32 (VEC=4).
         shapes = [(BATCH * SEQ_LEN, FFN_DIM), (4 * threads,)]
 

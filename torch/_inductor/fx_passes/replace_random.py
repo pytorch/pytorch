@@ -49,9 +49,8 @@ def _shape_to_offset(shape, device: torch.device, dtype: torch.dtype | None):
     else:
         return 0
 
-    block_size = 256
     # See elems_per_iter in Dropout.cu.
-    elems = max(inductor_prims.rand_eager_vec(dtype), 4)
+    elems = max(inductor_prims.rand_eager_vec(dtype, device.type), 4)
 
     grid_size = (nelem + block_size - 1) // block_size
     grid_size = -torch.sym_min(-grid_size, -1)

@@ -398,6 +398,7 @@ void XPUGeneratorImpl::philox_state(
         at::full({1}, static_cast<int64_t>(intragraph), cpu_opts);
     return;
   }
+  std::lock_guard<std::mutex> lock(state_->mutex_);
   uint64_t current_offset = state_->philox_offset_per_thread_;
   state_->increase(increment);
   seed = at::full({1}, static_cast<int64_t>(state_->seed_), cpu_opts);

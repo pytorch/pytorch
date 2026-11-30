@@ -4162,7 +4162,8 @@ def get_xpu_rng_launch_policy(device: torch.device) -> tuple[int, int]:
     with, mirroring calc_execution_policy() in torch-xpu-ops."""
     prop = torch.xpu.get_device_properties(device)
     sub_group_size = max(prop.sub_group_sizes)
-    group_size = sub_group_size * (prop.gpu_eu_count // prop.gpu_subslice_count)
+    xve_count_per_xecore = prop.gpu_eu_count_per_subslice
+    group_size = sub_group_size * xve_count_per_xecore
     max_work_items = sub_group_size * prop.gpu_eu_count * prop.gpu_hw_threads_per_eu
     return group_size, max_work_items // group_size
 
