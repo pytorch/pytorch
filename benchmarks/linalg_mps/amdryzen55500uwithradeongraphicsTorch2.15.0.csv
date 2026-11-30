@@ -1,0 +1,97 @@
+device,dtype,n,cond,ms,fwd_err,bwd_err,error,torch,chip,os,os_version
+cpu,float16,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,64,10.0,0.04642332200000965,1.584826546321682e-06,9.70474468279115e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,64,10.0,0.052256073000080505,2.304223765235514e-15,1.2615025618411778e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,64,1000.0,0.04629088999990927,1.204305043004072e-05,3.9185113505770496e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,64,1000.0,0.04946453999764344,3.004378403498876e-14,9.949419312437941e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,64,100000.0,0.04594634000113729,0.0007062910150905373,2.722555157221529e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,64,100000.0,0.04917588999887812,1.2356640966790235e-12,3.585630334857651e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,64,10000000.0,0.04642846000024292,0.06787312724745406,3.141086237071583e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,64,10000000.0,0.05232278000221413,1.1953974988650498e-10,8.754852222381998e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,128,10.0,0.16235107000284188,2.534622656361034e-06,1.1128471407165575e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,128,10.0,0.15404048999698716,4.4381780888647095e-15,2.2144979683237552e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,128,1000.0,0.15038276500263237,1.6479553107738568e-05,3.6762795250803644e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,128,1000.0,0.13999813000054928,4.2252728248396337e-14,7.997389706655061e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,128,100000.0,0.14608848499847227,0.0008231712155857971,4.670887140174302e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,128,100000.0,0.14130972999964797,2.804888601658009e-12,9.020345150767668e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,128,10000000.0,0.1467325099997652,0.06395236420013936,5.46128306474689e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,128,10000000.0,0.14446438500044678,1.1508242343434069e-10,6.53632041684568e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,256,10.0,0.7330160499805061,4.836241429482973e-06,1.786080379211945e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,256,10.0,0.8682472000145935,8.875030398353165e-15,3.2445844986232694e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,256,1000.0,0.7165407000229607,3.420085181297958e-05,7.323533848658869e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,256,1000.0,0.8574651499884567,6.441654186981996e-14,2.2042761515740176e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,256,100000.0,0.6623570000328982,0.001196049027766783,4.7949301088805655e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,256,100000.0,0.8835803999772907,2.6656149258078796e-12,8.386327532230898e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,256,10000000.0,0.7012618999851838,0.04698634922019032,2.8448768215089946e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,256,10000000.0,0.9190480000142998,1.932708322286747e-10,6.845953775200714e-17,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,512,10.0,3.7661460000890656,9.204912980596189e-06,2.568168029493211e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,512,10.0,6.818590999955632,2.2682597905251662e-14,6.25146227992402e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,512,1000.0,3.72779479998826,4.4955110776693325e-05,1.1390632828704128e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,512,1000.0,7.0486823999999615,1.0794208723528943e-13,2.7047631884894587e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,512,100000.0,3.9146479998635186,0.002132950400556485,1.0275194124396055e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,512,100000.0,7.024472999773934,4.087957771300416e-12,2.0269155873874726e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,512,10000000.0,3.745375250014149,0.09743272995406478,6.0598983820373e-08,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,512,10000000.0,7.207892499764057,2.0310149706294018e-10,1.4816180207444284e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,1024,10.0,33.86906850005289,2.5245519601163074e-05,5.242877297551785e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,1024,10.0,40.83019099971352,4.361754086623286e-14,8.885098974071717e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,1024,1000.0,35.31237299989698,0.00011320048719008305,1.923710754754252e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,1024,1000.0,40.36280100035583,2.0249813873434258e-13,3.026551813819979e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,1024,100000.0,35.19030600000406,0.003617677938470266,1.4540584037368415e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,1024,100000.0,40.789564000078826,6.9635506178069486e-12,3.1833000828250336e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,1024,10000000.0,36.3457500000095,0.20926865568901148,1.2371004630063274e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,1024,10000000.0,42.16053600021041,4.0280919627276105e-10,2.1223927311291688e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,2048,10.0,187.41615049975735,5.990423491999223e-05,9.127034937009562e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,2048,10.0,292.1284349999951,1.0473851314507213e-13,1.6513396133272632e-15,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,2048,1000.0,196.40454249997674,0.00021691318561280277,3.78181622552449e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,2048,1000.0,291.3612090001152,3.8391276323805994e-13,7.804112012131128e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,2048,100000.0,191.28376100002242,0.008048468316848105,2.3874845325090137e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,2048,100000.0,276.38876299988624,1.313996256277444e-11,5.103109118690553e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float16,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,bfloat16,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float32,2048,10000000.0,178.56816400012576,0.38621238847487793,1.6011333749154167e-07,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
+cpu,float64,2048,10000000.0,257.907226000043,8.138374785658372e-10,3.236608200379827e-16,,2.15.0+cpu,AMD Ryzen 5 5500U with Radeon Graphics,Linux,6.18.33.2-microsoft-standard-WSL2
