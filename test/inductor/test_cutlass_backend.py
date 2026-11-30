@@ -49,7 +49,6 @@ from torch.export import Dim
 from torch.testing._internal.common_utils import random_matrix_with_scaled_reduction_dim
 from torch.testing._internal.logging_utils import log_settings
 from torch.utils import _pytree as pytree
-from torch.utils._triton import has_triton_for_device
 
 
 try:
@@ -109,10 +108,10 @@ from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
+    requires_triton,
 )
 
 
-# We don't need triton in this test suite.
 HAS_XPU = torch.xpu.is_available()
 HAS_CUDA = torch.cuda.is_available()
 HAS_GPU = HAS_CUDA or HAS_XPU
@@ -348,8 +347,6 @@ class _CutlassBackendSetUpMixin:
     def setUp(self):
         if torch.version.hip:
             self.skipTest("CUTLASS backend is not supported on HIP")
-        if not has_triton_for_device(self.device_type):
-            self.skipTest("requires triton")
         # The new inductor cache refresh mechanism
         # introduced with https://github.com/pytorch/pytorch/pull/122661
         # interacts badly with persistent subprocesses during
@@ -368,6 +365,7 @@ class _CutlassBackendSetUpMixin:
         torch.random.manual_seed(1234)
 
 
+@requires_triton()
 class TestCutlassBackendCuda(_CutlassBackendSetUpMixin, TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -400,6 +398,7 @@ class TestCutlassBackendCuda(_CutlassBackendSetUpMixin, TestCase):
         _check_gemm_operation_serialization(self, "cuda", arch, cuda_version)
 
 
+@requires_triton()
 class TestCutlassBackendXpu(_CutlassBackendSetUpMixin, TestCase):
     hw_classification = HardwareClassification.XPU
 
