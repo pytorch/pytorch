@@ -151,6 +151,29 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(*inputs, (), {}), (inputs[0] - 1, None))
         self.assertEqual(list(mapping.items()), [("a", 1)])
 
+    @parametrize(
+        "operation",
+        [
+            lambda d: dict.update(d),
+            lambda d: dict.__init__(d),
+            lambda d: d.update(),
+            lambda d: d.__init__(),
+        ],
+    )
+    def test_empty_dict_update_reuses_graph(self, operation):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, mapping):
+            return x + 1, operation(mapping)
+
+        x = torch.ones(1)
+        for key in ("a", "b"):
+            mapping = {key: 2}
+            self.assertEqual(fn(x, mapping), (x + 1, None))
+            self.assertEqual(mapping, {key: 2})
+        self.assertEqual(counter.frame_count, 1)
+
     @parametrize("inline", [False, True])
     def test_direct_super_method_arity(self, inline):
         class Mapping(OrderedDict):
@@ -1294,13 +1317,12 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.view_calls += 1
             return getattr(owner, name)(self)
 
+        def getattribute(self, attr):
+            return {} if attr == "__dict__" else object.__getattribute__(self, attr)
+
         method = view if binding == "wrapped" else getattr(owner, name)
         Mapping = type("Mapping", (OrderedDict,), {name: method, "view_calls": 0})
         if binding == "delegated":
-
-            def getattribute(self, attr):
-                return {} if attr == "__dict__" else object.__getattribute__(self, attr)
-
             Mapping.__getattribute__ = getattribute
         view_type = type(getattr(owner(), name)())
         names = ("mapping", "__len__", "isdisjoint", "__contains__", "__or__")
@@ -1319,8 +1341,13 @@ class DictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         mapping = Mapping(a=x + 1, b=x + 2)
         mapping.move_to_end("a")
+        mapping.hits = 0
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         actual = compiled(x, mapping)
+        if binding == "delegated":
+            mapping.hits += 1
+            with torch.compiler.set_stance("fail_on_recompile"):
+                compiled(x, mapping)
         self.assertEqual(mapping.view_calls, int(binding == "wrapped"))
         expected = fn(x, mapping)
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
@@ -1341,13 +1368,15 @@ class DictTests(torch._dynamo.test_case.TestCase):
         + [(None, "keys", False), (None, "keys", True)],
     )
     def test_dict_base_view_reconstruction(self, base, name, graph_break):
-        class Mapping(base or OrderedDict):
-            keys = OrderedDict.keys if base is dict else tuple
+        class Mixin:
             values = items = tuple
+
+        class Mapping(Mixin, base or OrderedDict):
+            keys = OrderedDict.keys if base is dict else tuple
 
         def fn(x):
             mapping = (Mapping if base else OrderedDict)(a=x + 1, b=x + 2)
-            if base is None:
+            if base is not dict:
                 mapping.move_to_end("a")
             view = getattr(base or dict, name)(mapping)
             if base is dict and name == "keys":
@@ -2729,14 +2758,17 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(res, fn(x, d))
 
     @parametrize("kind", [dict, OrderedDict, type("Mapping", (OrderedDict,), {})])
-    @parametrize("popitem", [False, True])
-    def test_sourced_ordered_dict_pop_preserves_storage_views(self, kind, popitem):
+    @parametrize("op", ["pop", "popitem", "update"])
+    def test_sourced_dict_write_preserves_storage_views(self, kind, op):
         def fn(x, data):
-            if popitem:
+            if op == "update":
+                data["a"] = x + 1
+                return data["a"], (), ()
+            if op == "popitem":
                 key, value = data.popitem() if kind is dict else data.popitem(False)
             else:
                 key, value = "c", data.pop("c")
-            return x + value, key, data.keys(), dict.keys(data)
+            return (x + value, key), data.keys(), dict.keys(data)
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -2747,14 +2779,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 mapping.move_to_end("a")
             elif reorder:
                 mapping["a"] = mapping.pop("a")
-            value, key, linked, raw = call(torch.ones(1), mapping)
-            before = list(dict.keys(mapping))
+            result, linked, raw = call(torch.ones(1), mapping)
+            before = tuple(mapping), list(dict.items(mapping))
             mapping["d"] = 4
-            return value, key, before, list(linked), list(raw)
+            return result, before, list(linked), list(raw)
 
-        for keys, reorder in (("abc", False), ("bac", False), ("abc", True)):
+        cases = ((keys, False) for keys in itertools.permutations("abc"))
+        if op != "update":
+            cases = (("abc", False), ("bac", False), ("abc", True))
+        for keys, reorder in cases:
             self.assertEqual(run(compiled, keys, reorder), run(fn, keys, reorder))
-        self.assertEqual(counter.frame_count, 3)
+        if op != "update" or kind in (dict, OrderedDict):
+            self.assertEqual(counter.frame_count, 1 if op == "update" else 3)
 
     def test_ordered_dict_reordered_keys(self):
         d = OrderedDict()

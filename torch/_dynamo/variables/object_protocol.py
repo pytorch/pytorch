@@ -2700,8 +2700,7 @@ def object_generic_getattr(
       4. Non-data descriptor -> invoke tp_descr_get
       5. Plain class variable -> wrap in VT
       6. __getattr__ fallback -> obj.call_getattr_fallback(tx, name)
-      7. AttributeError for an exact runtime type with generic lookup, no instance
-         dictionary and no __getattr__. Guard the lookup if the type is mutable.
+      7. AttributeError
     """
     from .user_defined import is_data_descriptor
 
@@ -2749,7 +2748,7 @@ def object_generic_getattr(
             f"{type(type_attr)} for {name}"
         )
 
-    # Step 5: A sourceless instance can still read from a mutable modeled class.
+    # Step 5: Plain class variable (no __get__).
     if type_attr is not NO_SUCH_SUBOBJ:
         if (
             source is None
@@ -2766,7 +2765,9 @@ def object_generic_getattr(
     if getattr_result is not None:
         return getattr_result
 
-    # A tracker can model a base type whose subclass overrides attribute lookup.
+    # Step 7: Attribute not found. With generic tp_getattro, no instance
+    # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this
+    # is CPython's AttributeError; otherwise signal the caller to fall back.
     if (
         not type.__dict__["__dictoffset__"].__get__(py_type)
         and is_generic_getattr(py_type)
@@ -2824,18 +2825,16 @@ def generic_getattr(
         name = "grad"
 
     # Opaque fake wrappers have a different class from the runtime source.
-    fake_opaque = (
-        isinstance(obj, variables.UserDefinedObjectVariable)
-        and type(obj.value) is FakeScriptObject
-    )
-    if (
-        default is not _NO_DEFAULT
-        and not fake_opaque
+    user_obj = (
+        obj
+        if default is not _NO_DEFAULT
         and isinstance(obj, variables.UserDefinedObjectVariable)
-        and obj.cls_source is not None
-    ):
-        if not obj.source or _can_guard_lookup_hooks(obj.python_type()):
-            _guard_getattribute(tx, obj.python_type(), obj.cls_source)
+        and type(obj.value) is not FakeScriptObject
+        else None
+    )
+    if user_obj and user_obj.cls_source:
+        if not user_obj.source or _can_guard_lookup_hooks(user_obj.python_type()):
+            _guard_getattribute(tx, user_obj.python_type(), user_obj.cls_source)
 
     # Side effects: check for pending attribute mutations.
     if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
@@ -2866,55 +2865,43 @@ def generic_getattr(
                 return value
 
     # A user descriptor must run once; hasattr followed by getattr runs it twice.
+    namespace = user_obj.lookup_class_mro_attr("__dict__") if user_obj else None
     if (
-        default is not _NO_DEFAULT
-        and not fake_opaque
-        and isinstance(obj, variables.UserDefinedObjectVariable)
-        and (
-            (dict_attr := obj.lookup_class_mro_attr("__dict__")) is NO_SUCH_SUBOBJ
-            or isinstance(dict_attr, types.GetSetDescriptorType)
-        )
+        namespace is NO_SUCH_SUBOBJ
+        or isinstance(namespace, types.GetSetDescriptorType)
+        or (default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable))
     ):
         try:
             result = generic_getattr(tx, obj, name)
         except ObservedAttributeError:
             handle_observed_exception(tx)
-            if (
-                obj.lookup_class_mro_attr(name) is not NO_SUCH_SUBOBJ
-                or obj._check_for_getattr() is not None
+            if user_obj and (
+                user_obj.lookup_class_mro_attr(name) is not NO_SUCH_SUBOBJ
+                or user_obj._check_for_getattr() is not None
             ):
                 # A descriptor or __getattr__ can raise before the ordinary miss installs guards.
-                obj.guard_attribute_absence(tx, name)
+                user_obj.guard_attribute_absence(tx, name)
             return cast(VariableTracker, default)
+        if not user_obj or result.is_realized():
+            return result
         if (
-            not result.is_realized()
-            and obj.source
-            and result.source == AttrSource(obj.source, name)
-            and isinstance(dict_attr, types.GetSetDescriptorType)
-            and name in object.__getattribute__(obj.value, "__dict__")
+            user_obj.source
+            and result.source == AttrSource(user_obj.source, name)
+            and isinstance(namespace, types.GetSetDescriptorType)
+            and name in object.__getattribute__(user_obj.value, "__dict__")
         ):
-            # A lazy return reads the attribute at runtime; deleting it must select the default.
+            # A lazy return reads the attribute at runtime; deletion must select the default.
+            storage = GenericAttrSource(user_obj.source, "__dict__")
             install_guard(
-                GenericAttrSource(obj.source, "__dict__").make_guard(
-                    partial(GuardBuilder.DICT_CONTAINS, key=name)
-                )
+                storage.make_guard(partial(GuardBuilder.DICT_CONTAINS, key=name))
             )
         elif (
-            not result.is_realized()
-            and isinstance(result.source, DictGetItemSource)
+            isinstance(result.source, DictGetItemSource)
             and isinstance(result.source.base, TypeDictSource)
             and result.source.index == name
         ):
-            # The owner must still have a plain attribute, even when the value stays lazy.
             install_guard(result.source.make_guard(GuardBuilder.TYPE_MATCH))
         return result
-
-    if default is not _NO_DEFAULT and isinstance(obj, variables.NNModuleVariable):
-        try:
-            return generic_getattr(tx, obj, name)
-        except ObservedAttributeError:
-            handle_observed_exception(tx)
-            return cast(VariableTracker, default)
 
     # Handle default for getattr(obj, name, default).
     if default is not _NO_DEFAULT:
