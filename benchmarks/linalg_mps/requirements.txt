@@ -1,0 +1,6 @@
+torch==2.15.0
+numpy
+scipy
+pandas
+matplotlib
+jupyter
