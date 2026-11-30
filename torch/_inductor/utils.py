@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from torch import SymBool, SymFloat, SymInt
-    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, NumberType
     from torch.fx import GraphModule
     from torch.fx.node import Node
     from torch.nn.functional import ScalingType  # type: ignore[attr-defined]
@@ -992,6 +992,14 @@ def decode_device(device: torch.device | None | str) -> torch.device:
         device_interface = get_interface_for_device(device.type)
         return torch.device(device.type, index=device_interface.Worker.current_device())
     return device
+
+
+def round_scalar_to_dtype(value: NumberType, dtype: torch.dtype) -> NumberType:
+    """Convert a known Python scalar to a dtype, independently of the default device."""
+    # When FakeTensorMode avoids device initialization, moving a CPU literal
+    # to an accelerator can drop its value and leave item() with an unbacked
+    # symbol. See NOTE: [torch.tensor, lift_fresh, and device movement].
+    return torch.tensor(value, dtype=dtype, device="cpu").item()
 
 
 def sympy_product(it: Iterable[sympy.Expr]) -> sympy.Expr:
@@ -3426,8 +3434,6 @@ def use_nv_universal_gemm_template(
     mat_b: IRNode,
     offs: IRNode | None = None,
     g: _IntLike | None = None,
-    *,
-    allow_symbolic_shapes: bool = False,
 ) -> bool:
     r"""
     Return True if we can use the NVIDIA Universal GEMM Template.
@@ -3439,8 +3445,6 @@ def use_nv_universal_gemm_template(
         4. Max autotune or max autotune gemm is enabled
         5. Not in AOT Inductor mode (requires runtime JIT compilation)
         6. Base pointers are 16-byte aligned
-        7. Shape dimensions are static, unless the caller passes
-           allow_symbolic_shapes=True
 
     Note:
         - This check installs no guards and does not check kernel-specific
@@ -3469,12 +3473,6 @@ def use_nv_universal_gemm_template(
         return False
 
     if not (config.max_autotune or config.max_autotune_gemm):
-        return False
-
-    dims_to_check = [m, n, k]
-    if g is not None:
-        dims_to_check.append(g)
-    if not allow_symbolic_shapes and has_free_symbols(dims_to_check):
         return False
 
     # Base pointer must be 16-byte aligned. cutlass.operators can't check this at
