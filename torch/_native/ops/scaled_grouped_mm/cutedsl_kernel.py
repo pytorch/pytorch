@@ -61,6 +61,7 @@ def sm121_ragged_blockscaled_gemm(
     nvfp4: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
+    lane, warp_n = cute.idx2crd(tid, (cute.arch.WARP_SIZE, _WARPS_PER_CTA))
     bx, group, bz = cute.arch.block_idx()
     _, groups, stripes = cute.arch.grid_dim()
     start = Int64(0)
@@ -72,15 +73,8 @@ def sm121_ragged_blockscaled_gemm(
     cute_testing.assert_(ordered_offsets)
     cute_testing.assert_(covers_rows)
 
-    first_col = (Int64(bx) * _WARPS_PER_CTA + tid // cute.arch.WARP_SIZE) * _TILE_N
+    first_col = (Int64(bx) * _WARPS_PER_CTA + warp_n) * _TILE_N
     if ordered_offsets & covers_rows & (first_col < out.shape[1]):
-        lane = tid % cute.arch.WARP_SIZE
-        lane_group, lane_in_group = lane // 4, lane % 4
-        col = first_col + lane_group
-        b_col = b[group, col, None]
-        sb_col = sb[group, col, None]
-        dst_col = first_col + 2 * lane_in_group
-
         if const_expr(nvfp4):
             data_type = cutlass.Float4E2M1FN
             sf_type = cutlass.Float8E4M3FN
@@ -103,20 +97,33 @@ def sm121_ragged_blockscaled_gemm(
         sb_bytes = cute.recast_tensor(sfb, Uint8)
         acc = cute.make_rmem_tensor(atom.partition_shape_C((_TILE_M, _TILE_N)), Float32)
 
+        thr_mma = atom.get_slice(lane)
+        coords_a = thr_mma.partition_A(cute.make_identity_tensor((_TILE_M, atom_k)))
+        coords_b = thr_mma.partition_B(cute.make_identity_tensor((_TILE_N, atom_k)))
+        coords_c = thr_mma.partition_C(cute.make_identity_tensor((_TILE_M, _TILE_N)))
+        elems_per_word = Int32.width // data_type.width
+        # The MMA layout counts elements; global loads and aw/bw count 32-bit words.
+        m0, k_elem = coords_a[0]
+        m1, _ = coords_a[elems_per_word]
+        word_in_atom = k_elem // elems_per_word
+        n, _ = coords_b[0]
+        b_col = b[group, first_col + n, None]
+        sb_col = sb[group, first_col + n, None]
+
         packed_words = a.shape[1]
         k_tiles = (packed_words + _K_WORDS - 1) // _K_WORDS
         tile = start + Int64(bz) * _TILE_M
         while tile < end:
-            row0 = tile + lane_group
-            row1 = row0 + _TILE_M // 2
-            scale_row = row0 + (lane_in_group % 2) * (_TILE_M // 2)
+            row0, row1 = tile + m0, tile + m1
+            # The scale selector takes the upper eight A rows from odd lanes.
+            scale_row = row0 + (lane % 2) * (_TILE_M // 2)
             a0, a1 = a[row0, None], a[row1, None]
             sa_row = sa[scale_row, None]
             live0, live1, live_scale = row0 < end, row1 < end, scale_row < end
             acc.fill(0.0)
             for ki in cutlass.range(Int64(0), k_tiles, unroll=unroll):
                 base = ki * _K_WORDS
-                word = base + lane_in_group
+                word = base + word_in_atom
                 word_hi = word + _K_WORDS // 2
                 if const_expr(nvfp4):
                     # NVFP4 permits a final 16-byte half atom; MXFP8 does not.
@@ -150,12 +157,10 @@ def sm121_ragged_blockscaled_gemm(
                 atom.set(warp.Field.SFB, sfb.iterator)
                 cute.gemm(atom, acc, fa, fb, acc)
 
-            if live0:
-                out[row0, dst_col] = acc[0].to(out.element_type)
-                out[row0, dst_col + 1] = acc[1].to(out.element_type)
-            if live1:
-                out[row1, dst_col] = acc[2].to(out.element_type)
-                out[row1, dst_col + 1] = acc[3].to(out.element_type)
+            for i in cutlass.range_constexpr(cute.size(coords_c)):
+                m, n = coords_c[i]
+                if tile + m < end:
+                    out[tile + m, first_col + n] = acc[i].to(out.element_type)
             tile += Int64(stripes) * _TILE_M
 
 
