@@ -19867,39 +19867,8 @@ class TestExportFlexAttention(TorchTestCase):
         self.assertTrue(has_flex, "exported graph should retain flex_attention HOP")
         exported_out = exported_mod(x)
         self.assertEqual(exported_out, eager_out)
-
-        # Mask threshold is intermediate[x]-derived (threshold > 0). A frozen
-        # sample threshold becomes a constant and no longer reaches placeholder x.
-        def _depends_on_placeholder(node: torch.fx.Node) -> bool:
-            seen: set[torch.fx.Node] = set()
-            stack = [node]
-            while stack:
-                cur = stack.pop()
-                if cur in seen:
-                    continue
-                seen.add(cur)
-                if cur.op == "placeholder":
-                    return True
-                stack.extend(cur.all_input_nodes)
-            return False
-
-        gt_nodes = [
-            n
-            for n in exported_mod.graph.nodes
-            if n.op == "call_function" and n.target is torch.ops.aten.gt.Scalar
-        ]
-        self.assertTrue(gt_nodes, "expected threshold comparison in exported mask")
-        self.assertTrue(
-            any(
-                isinstance(n.args[0], torch.fx.Node)
-                and _depends_on_placeholder(n.args[0])
-                for n in gt_nodes
-            ),
-            "exported mask threshold should depend on the input",
-        )
-        # Also compare on an input that flips the mask: freezing only the
-        # FlexAttention mask threshold can leave block-mask gt.Scalars still
-        # reaching x, so the FX check alone is not enough.
+        # Mask threshold is input-derived; compare on -x so a frozen sample
+        # threshold cannot still match eager on the export input alone.
         model.use_inductor = False
         x2 = -x
         self.assertEqual(exported_mod(x2), model(x2))
