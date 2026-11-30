@@ -6,7 +6,7 @@ from typing import Protocol
 
 from torch._vendor.packaging.version import Version
 
-from .registry import _OpCondFn, _OpImplFn
+from .registry import _OpCondFn, _OpImplFn, DeferredInstallation
 
 
 log = logging.getLogger(__name__)
@@ -28,6 +28,8 @@ class DSLModuleProtocol(Protocol):
         cond: _OpCondFn | None,
         impl: _OpImplFn,
         *,
+        installation: DeferredInstallation | None = None,
+        eager_guard: _OpCondFn | None = None,
         allow_multiple_override: bool = False,
         unconditional_override: bool = False,
     ) -> None: ...

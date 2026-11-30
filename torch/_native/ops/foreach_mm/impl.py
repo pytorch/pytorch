@@ -42,6 +42,7 @@ import torch
 
 from ... import registry
 from ...common_utils import _unavailable_reason
+from ...utils.installation import deferred_installation
 
 
 _nvmath_warned = False
@@ -263,6 +264,10 @@ def _foreach_mm_impl(
 
 
 def register_to_dispatch() -> None:
+    installation = deferred_installation(
+        supports_device=lambda i: torch.version.hip is None
+        and torch.cuda.get_device_properties(i).major >= 9
+    )
     registry.register_op_override(
         "native",
         "aten",
@@ -270,4 +275,5 @@ def register_to_dispatch() -> None:
         "CUDA",
         cond=_foreach_mm_cond,
         impl=_foreach_mm_impl,
+        installation=installation,
     )
