@@ -5554,7 +5554,7 @@ for dtype in (torch.int32, torch.int64):
     def test_linear_mixed_dtype(self):
         class Net(nn.Module):
             def __init__(self) -> None:
-                super(Net, self).__init__()  # noqa: UP008
+                super().__init__()
                 self.fc1 = nn.Linear(3, 3)
 
             def forward(self, x):
