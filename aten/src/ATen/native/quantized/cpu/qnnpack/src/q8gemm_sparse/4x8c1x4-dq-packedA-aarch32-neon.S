@@ -10,7 +10,7 @@
 #include <requantization/runtime-assembly.h>
 
 #ifndef __APPLE__
-.arch armv7-a;
+.arch armv7-a
 .fpu neon
 #endif
 
