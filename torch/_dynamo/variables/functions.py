@@ -23,7 +23,6 @@ accurate graph capture while handling Python's various function-related behavior
 
 import builtins
 import collections
-import copy
 import functools
 import importlib
 import importlib.metadata
@@ -120,9 +119,6 @@ from .user_defined import (
     maybe_reconstruct_decorator_ctx_manager_clone,
     UserDefinedObjectVariable,
 )
-
-
-_legacy_deepcopy = copy.deepcopy if hasattr(copy, "_deepcopy_atomic") else None
 
 
 try:
@@ -960,20 +956,19 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if (
-            self.fn is _legacy_deepcopy
+            self.fn is polyfills.copy.legacy_deepcopy
             and len(args) == 2
             and not kwargs
             and isinstance(source := args[0].source, ConstDictKeySource)
             and ConstantVariable.is_constant_vt(item := args[0].realize())
             and type(memo := args[1].realize()) is variables.ConstDictVariable
         ):
-            from ..polyfills.copy import is_deepcopy_atomic
             from .builder import SourcelessBuilder
 
-            check = SourcelessBuilder.create_internal_user_function(is_deepcopy_atomic)
-            item_type = type(item.value)
+            atomic = polyfills.copy.is_deepcopy_atomic
+            check = SourcelessBuilder.create_internal_user_function(atomic)
+            item_type, owner = type(item.value), get_item_source_base(source.base)
             keys: list[VariableTracker] = []
-            owner = get_item_source_base(source.base)
             for key in memo.items:
                 typ, scope = tx.output.deepcopy_id_types.get(key.vt, (item_type, None))
                 if typ is item_type or scope not in (None, owner):
@@ -2913,8 +2908,7 @@ class SkipFunctionVariable(VariableTracker):
         receiver = self.value.__self__
         if self.source and receiver is not None and not inspect.ismodule(receiver):
             install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
-        # Identity-dependent hashes are internal across process boundaries.
-        return hash(self.value), True
+        return hash(self.value), True  # process-local identity
 
     def get_source(self) -> Source | None:
         return self.source

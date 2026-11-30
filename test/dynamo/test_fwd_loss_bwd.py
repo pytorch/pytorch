@@ -763,6 +763,8 @@ class <lambda>(torch.nn.Module):
             self.assertEqual(fn(w, False), compiled_fn(w, False))
 
         self.assertEqual(backend.frame_count, 1)
+        self.assertEqual(compiled_fn(w, True), fn(w, True))
+        self.assertEqual(backend.frame_count, 2)
 
     @skipIfCrossRef
     @torch._dynamo.config.patch(graph_break_on_nn_param_ctor=False)

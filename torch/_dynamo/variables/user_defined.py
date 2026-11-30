@@ -3878,7 +3878,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 )
 
-            out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)
+            raw = isinstance(self, UserDefinedDictVariable)
+            out_source = mro_attr_source(
+                tx, type(self.value), self.cls_source, name, raw_metadata=raw
+            )
             if out_source is not None:
                 return out_source
 
@@ -4126,7 +4129,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self._object_has_getattribute:
                 if (
                     self.source is None
-                    or not isinstance(type_attr, types.MethodDescriptorType)
                     or not self.is_view_descriptor(type_attr)
                     or tx.output.side_effects.has_pending_mutation(self)
                 ):
@@ -4369,7 +4371,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             ):
                 # Pin the class attribute selected by the MRO lookup.
                 selected = self.get_source_by_walking_mro(tx, name)
-                if not isinstance(type_attr, types.FunctionType):
+                if ConstDictVariable.is_view_descriptor(type_attr):
+                    install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
+                elif not isinstance(type_attr, types.FunctionType):
                     install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
                 elif can_guard_class_function_code(tx, type_attr):
                     install_guard(selected.make_guard(GuardBuilder.CLOSURE_MATCH))
@@ -5477,6 +5481,7 @@ class DefaultDictVariable(ConstDictVariable):
     """
 
     _cpython_type = collections.defaultdict
+    default_factory_modified = False
 
     def __init__(
         self,
@@ -5552,7 +5557,8 @@ class DefaultDictVariable(ConstDictVariable):
         se = tx.output.side_effects
         if not se.is_attribute_mutation(self):
             se.track_attribute_mutation_new(self)
-        se.store_attr(self, "default_factory", value)
+        se.mutation(self)
+        self.default_factory_modified = True
         return variables.ConstantVariable.create(None)
 
     # ref: defdict_members[] in CPython Modules/_collectionsmodule.c
@@ -5610,14 +5616,6 @@ class DefaultDictVariable(ConstDictVariable):
         new.dict_merge(tx, right)
         return new
 
-    def nb_inplace_or_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-    ) -> VariableTracker:
-        ConstDictVariable.dict_update(self, tx, [other], {})
-        return self
-
     def tp_init_impl(
         self,
         tx: "InstructionTranslatorBase",
@@ -5629,12 +5627,7 @@ class DefaultDictVariable(ConstDictVariable):
         # Extract default_factory, delegate rest to dict.__init__
         if len(args) >= 1:
             if self.is_supported_factory(args[0]):
-                self.default_factory = args[0]
-                tx.output.side_effects.store_attr(
-                    self,
-                    "default_factory",
-                    self.default_factory,
-                )
+                self._set_default_factory(tx, args[0])
                 args = list(args[1:])
             else:
                 # CPython raises TypeError for non-callable first arg
@@ -5643,6 +5636,8 @@ class DefaultDictVariable(ConstDictVariable):
                     tx,
                     args=["first argument must be callable or None"],
                 )
+        else:
+            self._set_default_factory(tx, None)
         # Remaining args go to dict.__init__ (== dict.update) on this object.
         return ConstDictVariable.tp_init_impl(self, tx, args, kwargs)
 
