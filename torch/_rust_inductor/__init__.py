@@ -28,12 +28,10 @@ import functools
 import gc
 import itertools
 import logging
-import operator
 import os
 import types
 import weakref
-from collections.abc import Callable
-from typing import Any, TypeGuard
+from typing import Any, TYPE_CHECKING, TypeGuard
 
 import torch
 import torch.fx
@@ -41,6 +39,10 @@ import torch.utils._pytree as pytree
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
 from . import results as _results, stays as _stays
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 log = logging.getLogger(__name__)
@@ -1175,324 +1177,6 @@ def inputs_written(gm: torch.fx.GraphModule, tensors: list[Any]) -> set[int]:
     return {i for i, n in enumerate(placeholders) if memory[n] in written}
 
 
-def _split_host(gm: torch.fx.GraphModule, example: list[Any], consts: list[Any]):
-    """Splits a graph that reads CPU tensors' values (`.item()`) into a host
-    prologue and the rest: the prologue runs the reads, what they read from
-    (CPU ops, and the in-place ops before them on what they read) and the
-    Python arithmetic on their values, and the rest takes the floats it needs
-    from the prologue as inputs, after the graph's first inputs (``example``;
-    before the constants). So block passes, which trace with fake tensors,
-    see no reads. Returns (prologue, rest, the float values of the trace) or
-    None if a read can't move first (it reads a GPU tensor's copy, or the
-    order in which memory is read and written would not be the program's).
-
-    The prologue runs before the rest, each in the program's order. That is
-    the program's order for the whole only if the two do not meet in
-    memory: every operator that writes memory a node of the prologue is
-    handed, and comes before it, is in the prologue too, and nothing
-    outside it is handed, before a write of the prologue, memory that write
-    may reach. Memory, not nodes (_same_memory): a write through a view,
-    through ``detach()`` or through ``.data`` is a write to the tensor a
-    read reads. A call of anything that is no operator (a call a cfg pass
-    merged as it is, a custom autograd Function) reads and writes what the
-    graph does not show: nothing of the prologue comes behind one. Where
-    the order cannot be kept the graph is not split: the read stays where
-    the program has it."""
-
-    def cpu(n):
-        v = n.meta.get("val")
-        return not isinstance(v, torch.Tensor) or v.device.type == "cpu"
-
-    def written(n):
-        if not isinstance(n.target, torch._ops.OpOverload):
-            return []
-        out = []
-        for i, a in enumerate(n.target._schema.arguments):
-            if a.alias_info is not None and a.alias_info.is_write:
-                x = n.args[i] if i < len(n.args) else n.kwargs.get(a.name)
-                out.extend(
-                    y for y in pytree.tree_leaves(x) if isinstance(y, torch.fx.Node)
-                )
-        return out
-
-    traced_tensors = [t for t in example + consts if isinstance(t, torch.Tensor)]
-    if any(
-        t.layout is not torch.strided or t.is_conj() or t.is_neg()
-        for t in traced_tensors
-    ):
-        # Which memory a write reaches is said of strided tensors whose
-        # memory is their values (_same_memory): no prologue for others.
-        return None
-    mem_of, tensor_nodes = _same_memory(gm, example + consts)
-    order = {n: i for i, n in enumerate(gm.graph.nodes)}
-    # By memory: the nodes that write it, and the nodes that are handed it.
-    writers: dict[torch.fx.Node, list[torch.fx.Node]] = {}
-    handed_to: dict[torch.fx.Node, list[torch.fx.Node]] = {}
-    for n in gm.graph.nodes:
-        for x in written(n):
-            writers.setdefault(mem_of[x], []).append(n)
-        for a in n.all_input_nodes:
-            handed_to.setdefault(mem_of[a], []).append(n)
-    reads = [n for n in gm.graph.nodes if n.target in _SKIP_OPS]
-    host: set[torch.fx.Node] = set()
-    todo = [(n, len(order)) for n in reads]
-    while todo:
-        n, before = todo.pop()
-        todo.extend(
-            (w, order[w])
-            for w in writers.get(mem_of[n], ())
-            if order[w] < before and w not in host
-        )
-        if n.op != "call_function" or n in host:
-            continue
-        if not cpu(n) or not all(cpu(a) for a in n.all_input_nodes):
-            return None
-        host.add(n)
-        todo.extend((a, order[n]) for a in n.all_input_nodes)
-    for n in gm.graph.nodes:
-        if (
-            n.op == "call_function"
-            and n not in host
-            and not isinstance(n.meta.get("val"), torch.Tensor)
-            and n.all_input_nodes
-            and all(a in host or a.op == "placeholder" for a in n.all_input_nodes)
-            and any(a in host for a in n.all_input_nodes)
-        ):
-            host.add(n)
-    opaque = [
-        order[n]
-        for n in gm.graph.nodes
-        if n.op == "call_function"
-        and n.target not in (getattr, operator.getitem)
-        and not isinstance(n.target, torch._ops.OpOverload)
-        and (
-            isinstance(n.target, _Effect)
-            or not tensor_nodes.isdisjoint((n, *n.all_input_nodes))
-        )
-    ]
-    if opaque and any(order[h] > min(opaque) for h in host):
-        return None
-    for h in host:
-        # In front of it, and not in the prologue: nothing that writes what
-        # it is handed, and nothing that is handed what it writes.
-        in_front = [w for a in h.all_input_nodes for w in writers.get(mem_of[a], ())]
-        in_front += [u for x in written(h) for u in handed_to.get(mem_of[x], ())]
-        if any(
-            u not in host and u.op != "output" and order[u] < order[h] for u in in_front
-        ):
-            return None
-    shared: dict[torch.fx.Node, None] = {}
-    for n in gm.graph.nodes:
-        if n not in host:
-            for a in n.all_input_nodes:
-                if a in host:
-                    shared[a] = None
-    if any(type(a.meta.get("val")) is not float for a in shared):
-        return None
-    pro = torch.fx.Graph()
-    env: dict[torch.fx.Node, torch.fx.Node] = {}
-    for n in gm.graph.nodes:
-        if n.op == "placeholder" or n in host:
-            env[n] = pro.node_copy(n, env.__getitem__)
-            if n.target in _SKIP_OPS:
-                # Tensor.item skips OpOverload.__call__.
-                env[n].op, env[n].target = "call_method", "item"
-            elif isinstance(
-                n.target, torch._ops.OpOverload
-            ) and n.target.overloadpacket.__name__.startswith("_foreach_"):
-                # torch's own binding converts a tensor list faster than
-                # OpOverload's (it picks the same overload from the args).
-                env[n].target = getattr(
-                    torch, n.target.overloadpacket.__name__, n.target
-                )
-    pro.output(tuple(env[a] for a in shared))
-    _dedupe_reads(pro)
-    _memo_chains(pro)
-    placeholders = list(gm.graph.find_nodes(op="placeholder"))
-    anchor = placeholders[len(example) - 1] if example else None
-    for i, a in enumerate(shared):
-        if anchor is None:
-            with gm.graph.inserting_before(next(iter(gm.graph.nodes))):
-                ph = gm.graph.placeholder(f"host_{i}")
-        else:
-            with gm.graph.inserting_after(anchor):
-                ph = gm.graph.placeholder(f"host_{i}")
-        ph.meta["val"] = a.meta["val"]
-        anchor = ph
-        a.replace_all_uses_with(ph)
-    for n in reversed(list(gm.graph.nodes)):
-        if n in host:
-            gm.graph.erase_node(n)
-    gm.graph.lint()
-    gm.recompile()
-    return torch.fx.GraphModule(gm, pro), gm, [a.meta["val"] for a in shared]
-
-
-def _dedupe_reads(pro: torch.fx.Graph) -> None:
-    """Has a host prologue's `.item()` of a tensor reuse an earlier read of
-    the same tensor when nothing wrote in between (Adam reads each step count
-    twice)."""
-    seen: dict[torch.fx.Node, torch.fx.Node] = {}
-    for n in list(pro.nodes):
-        if n.op == "call_method" and n.target == "item":
-            first = seen.setdefault(n.args[0], n)
-            if first is not n:
-                n.replace_all_uses_with(first)
-                pro.erase_node(n)
-        elif (
-            isinstance(n.target, torch._ops.OpOverload)
-            and n.target._schema.is_mutable
-            or callable(n.target)
-            and getattr(n.target, "__name__", "").endswith("_")
-        ):
-            seen.clear()
-    pro.lint()
-
-
-_SCALAR_OPS = {
-    v for k, v in vars(operator).items() if not k.startswith("_") and callable(v)
-}
-
-
-def _run_chains(template, reads, *shared):
-    """`template(r, *shared)` (a tuple) for each of `reads`, flattened, run
-    once per distinct value (Python floats: the same value, the same
-    result; -0.0 and NaN, which a dict can't tell apart, run each time)."""
-    out = []
-    seen: dict[Any, tuple[Any, ...]] = {}
-    for r in reads:
-        if r == 0 or r != r:
-            out.extend(template(r, *shared))
-            continue
-        got = seen.get(r)
-        if got is None:
-            got = seen[r] = template(r, *shared)
-        out.extend(got)
-    return out
-
-
-def _chains_target(template: torch.fx.GraphModule) -> Callable[..., list[Any]]:
-    """`_run_chains` of `template`, as a function a graph's code calls by its
-    qualified name (torch._rust_inductor._chains_N)."""
-    name = f"_chains_{len(_chain_templates)}"
-    _chain_templates.append(template)
-
-    def run(reads, *shared):
-        return _run_chains(template, reads, *shared)
-
-    run.__name__ = run.__qualname__ = name
-    run.__module__ = __name__
-    globals()[name] = run
-    return run
-
-
-_chain_templates: list[torch.fx.GraphModule] = []
-
-
-def _memo_chains(pro: torch.fx.Graph) -> None:
-    """Replaces the host prologue's arithmetic chains that are the same for
-    each value read (Adam's bias corrections: one chain per parameter, on
-    step counts that are mostly equal) by one `_run_chains` per group."""
-    reads = [n for n in pro.nodes if n.op == "call_method" and n.target == "item"]
-    if len(reads) < 8:
-        return
-    order = {n: i for i, n in enumerate(pro.nodes)}
-    tainted = set(reads)
-    for n in pro.nodes:
-        if any(a in tainted for a in n.all_input_nodes):
-            tainted.add(n)
-    owner: dict[torch.fx.Node, torch.fx.Node] = {r: r for r in reads}
-    for n in pro.nodes:
-        if n.op != "call_function" or n.target not in _SCALAR_OPS or n in owner:
-            continue
-        chain_deps = {owner[a] for a in n.all_input_nodes if a in owner}
-        # Its other inputs must not depend on a read at all (shared values).
-        if len(chain_deps) == 1 and all(
-            a in owner or a not in tainted for a in n.all_input_nodes
-        ):
-            owner[n] = chain_deps.pop()
-    chains: dict[torch.fx.Node, list[torch.fx.Node]] = {r: [] for r in reads}
-    for n in pro.nodes:
-        if n in owner and n is not owner[n]:
-            chains[owner[n]].append(n)
-    groups: dict[
-        Any,
-        list[
-            tuple[
-                torch.fx.Node,
-                list[torch.fx.Node],
-                list[torch.fx.Node],
-                list[torch.fx.Node],
-            ]
-        ],
-    ] = {}
-    for r, nodes in chains.items():
-        members = {r, *nodes}
-        index = {x: i for i, x in enumerate(nodes)}
-        shared: list[torch.fx.Node] = []
-
-        def canon(a):
-            if a is r:
-                return ("R",)
-            if isinstance(a, torch.fx.Node):
-                if a in index:
-                    return ("C", index[a])
-                if a not in shared:
-                    shared.append(a)
-                return ("S", a)
-            if type(a) is float:
-                return ("F", a.hex())
-            if type(a) in (int, bool, type(None)):
-                return ("L", type(a), a)
-            return None
-
-        sig = []
-        for x in nodes:
-            args = tuple(canon(a) for a in x.args)
-            if x.kwargs or any(c is None for c in args):
-                break
-            sig.append((x.target, args))
-        else:
-            exports = [x for x in (r, *nodes) if any(u not in members for u in x.users)]
-            key = (tuple(sig), tuple((r, *nodes).index(x) for x in exports))
-            groups.setdefault(key, []).append((r, nodes, exports, shared))
-    for (sig, export_pos), group in groups.items():
-        if len(group) < 4 or not sig:
-            continue
-        r0, nodes0, _, shared0 = group[0]
-        template = torch.fx.Graph()
-        env: dict[torch.fx.Node, torch.fx.Node] = {r0: template.placeholder("r")}
-        for i, x in enumerate(shared0):
-            env[x] = template.placeholder(f"s{i}")
-        for x in nodes0:
-            env[x] = template.node_copy(x, env.__getitem__)
-        template.output(tuple(env[(r0, *nodes0)[k]] for k in export_pos))
-        fn = _chains_target(torch.fx.GraphModule(torch.nn.Module(), template))
-        users = [
-            u
-            for _, nodes, exports, _ in group
-            for x in exports
-            for u in x.users
-            if u not in owner
-        ]
-        first_use = min(users, key=order.__getitem__)
-        with pro.inserting_before(first_use):
-            run = pro.call_function(fn, ([r for r, *_ in group], *shared0))
-            k = 0
-            for r, nodes, exports, _ in group:
-                for x in exports:
-                    g = pro.call_function(operator.getitem, (run, k))
-                    g.meta = dict(x.meta)
-                    x.replace_all_uses_with(g, delete_user_cb=lambda u: u not in owner)
-                    k += 1
-        for r, nodes, _, _ in group:
-            for x in reversed(nodes):
-                if not x.users:
-                    pro.erase_node(x)
-        stats["chains"] = stats.get("chains", 0) + len(group)
-    pro.lint()
-
-
 def _unwritten(consts):
     """For each constant under a torch.vm.Unwritten that holds, the version
     counter it is to keep; None for the others."""
@@ -1749,17 +1433,12 @@ def _named(gm):
     return named
 
 
-def _compile(
-    name, gm, example, consts, args, plan, types, shares, undeclared, unlowered=None
-):
-    """What a region runs for its graph, whether the graph's reads of
-    values run first, in a prologue of their own (_split_host), and whether
+def _compile(name, gm, example, consts, args, plan, types, shares, unlowered=None):
+    """What a region runs for its graph, and whether
     a lowering has taken the execution over (Pipeline.__call__: the one
     place that says so; without a pipeline Inductor has). ``shares``:
     how the traced call's tensors stand in memory, as a key (_overlap).
-    ``undeclared``: a call of the trace wrote a tensor that no schema says it
-    writes (the rule table's rows): no prologue then, since _split_host orders reads
-    and writes by the schemas of the graph's operators. ``unlowered``: why
+    ``unlowered``: why
     block passes are not given the graph, if the results of the traced call
     are what no lowering hands back (results.py)."""
     from torch._inductor.compile_fx import compile_fx
@@ -1782,41 +1461,9 @@ def _compile(
             stats["compiled"] += 1
         else:
             stats["reused"] += 1
-        return _compiled[key][0], False, True
-    split = (
-        _split_host(gm, example, consts)
-        if not undeclared and any(n.target in _SKIP_OPS for n in gm.graph.nodes)
-        else None
-    )
-    if split is not None:
-        prologue, gm, floats = split
-        k = len(example)
-        types = _input_types(args, plan, types, consts)
-        rest, taken_over = _compile_vm(
-            name,
-            gm,
-            example + floats,
-            consts,
-            types[:k] + [_vm_types().FloatType() for _ in floats] + types[k:],
-            shares,
-            unlowered,
-        )
-
-        def run(*inputs):
-            return rest(*inputs[:k], *prologue(*inputs), *inputs[k:])
-
-        return run, True, taken_over
+        return _compiled[key][0], True
     types = _input_types(args, plan, types, consts)
-    compiled, taken_over = _compile_vm(
-        name, gm, example, consts, types, shares, unlowered
-    )
-    return compiled, False, taken_over
-
-
-def _vm_types():
-    from torch.vm import _types
-
-    return _types
+    return _compile_vm(name, gm, example, consts, types, shares, unlowered)
 
 
 def _compile_vm(name, gm, example, consts, input_types, shares, unlowered=None):
@@ -2266,7 +1913,7 @@ def _region_of_graph(
     ``example``: the graph's inputs, the first ``n_tensors`` of them
     tensors. ``result``: of the traced call, "tensors" (its results),
     "outputs" and "objects" (their description), and where given
-    "undeclared", "values", "arithmetic", "repeatable", "floats" (the
+    "values", "repeatable", "floats" (the
     graph's scalar inputs computed from a call's float arguments, or None:
     a miss; logtrace.py). The other
     arguments are what the trace read before its body ran, by the names
@@ -2301,19 +1948,15 @@ def _region_of_graph(
             print(f"region {name}: refused: {e}")
         return None
     shares = overlap.key()
-    undeclared = result.get("undeclared", True) or any(
-        _stays.unmarked(n) for n in gm.graph.nodes
-    )
-    compiled, hosted, taken_over = _compile(
-        name, gm, example, consts, args, plan, types, shares, undeclared, unlowered
+    compiled, taken_over = _compile(
+        name, gm, example, consts, args, plan, types, shares, unlowered
     )
     if not taken_over:
         # Operators run the graph, as traced or as passes rewrote it: its
         # results are where they made them.
         handed = None
-    if overlap.two_storages and (lowered or hosted):
-        # What is made of a graph, and a graph whose reads of values run
-        # first (_same_memory), know shared memory by its storage.
+    if overlap.two_storages and lowered:
+        # What is made of a graph knows shared memory by its storage.
         stats["refused"] += 1
         why = "two of its tensors overlap in two storages"
         _traced(name, "refused", f"{why}: only the graph as traced runs on that")
@@ -2408,7 +2051,6 @@ def _region_of_graph(
     # region, each with the class its trace found it of (_writes.Written).
     held = result["objects"]
     targets = [(w, cls) for w, cls in written.classes if w[0] in ("arg", "obj")]
-    arithmetic = result.get("arithmetic")
     scalars = result.get("floats")
     # The graph as traced: what a pass made of it raises errors of its own.
     as_traced = block_pipeline is not None and block_pipeline.as_traced
@@ -2437,12 +2079,6 @@ def _region_of_graph(
                 inputs, why = None, ["which of its arguments' objects are one object"]
         if inputs is not None and overlap is not None and not overlap.holds(inputs):
             inputs, why = None, ["how its tensors share memory"]
-        if (
-            inputs is not None
-            and arithmetic is not None
-            and not arithmetic(inputs[n_tensors:])
-        ):
-            inputs, why = None, ["a number its arithmetic does not take"]
         if inputs is not None and scalars is not None:
             made = scalars(inputs[n_tensors:])
             if made is None:

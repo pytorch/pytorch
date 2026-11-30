@@ -28717,6 +28717,9 @@ HANDED_CALLEE_PROGRAMS = {
     "dict.__dict__['items']": "len({'a': FN, 'b': MOD}.items()) + N",
     "dict.__dict__['keys']": "len({'a': FN, 'b': MOD}.keys()) + N",
     "dict.__dict__['values']": "[v for v in {'a': FN, 'b': N}.values()][1]",
+    "__import__('collections').OrderedDict.__dict__['items']": "len(collections.OrderedDict([('a', FN), ('b', MOD)]).items()) + N",
+    "__import__('collections').OrderedDict.__dict__['keys']": "len(collections.OrderedDict([('a', FN), ('b', MOD)]).keys()) + N",
+    "__import__('collections').OrderedDict.__dict__['values']": "[v for v in collections.OrderedDict([('a', FN), ('b', N)]).values()][1]",
     "dict.__dict__['copy']": "len({'a': FN, 'b': MOD}.copy()) + N",
     "list.__dict__['copy']": "len([FN, CLS].copy()) + N",
     "list.__dict__['index']": "[FN, CLS].index(CLS) + N",
@@ -40587,13 +40590,14 @@ READ_HOLDERS_CASES = {
     "attribute_touched": (None, True),
     "attribute_added": (None, True),
     "list_grown": (None, True),
-    "order_moved": (None, True),
     "plain_other_key": (None, True),
     "hook_added": (READ_HOLDERS_CONTAINER, False),
     "attribute_replaced": (READ_HOLDERS_CONTAINER, True),
     "forward_shadowed": (READ_HOLDERS_CONTAINER, True),
     "list_item": (READ_HOLDERS_CONTAINER, True),
     "plain_item": (READ_HOLDERS_CONTAINER, True),
+    # The walk over `ORDER.values()` is in the region: so is its order.
+    "order_moved": (READ_HOLDERS_CONTAINER, True),
     "global_rebound": (READ_HOLDERS_CONTAINER, True),
     "dict_assigned_equal": ("read: the __dict__ of an object", True),
     "dict_assigned_other": ("read: a cell or a slot", True),
@@ -41119,6 +41123,243 @@ print(json.dumps({"same": same, "runs": runs, "regions": rows}))
 IS_BETWEEN_VALUES_WHY = "a region knows such an object by its value"
 
 
+# A program that walks an OrderedDict that was there before it (`FORM`: by a
+# view, by the dict itself, by an iterator a builtin makes over a view, by a
+# subclass whose views are its own code, with keys hashed by code of the
+# program) between operators. 40 calls; then each change of the dict (or of
+# the table of hooks), three calls, the change undone in place, three more.
+# Every call is compared with eager; the rows of the region are read before,
+# after each change and after it is undone.
+ORDERED_VIEWS_PROGRAM = r"""
+import collections
+import json
+import sys
+
+import torch
+from torch import vm
+
+FORM = sys.argv[1]
+ORDER = collections.OrderedDict(a=2, b=3, c=5)
+HOOKS = collections.OrderedDict()
+LOG = []
+KEPT = {}
+
+
+class Reversed(collections.OrderedDict):
+    # Its views are its own code's.
+    def values(self):
+        return list(collections.OrderedDict.values(self))[::-1]
+
+    def keys(self):
+        return list(collections.OrderedDict.keys(self))[::-1]
+
+    def items(self):
+        return list(collections.OrderedDict.items(self))[::-1]
+
+    def __iter__(self):
+        return iter(self.keys())
+
+
+def values(y):
+    for v in ORDER.values():
+        y = y * v + 1
+    return y
+
+
+def keys(y):
+    for k in ORDER.keys():
+        y = y * ORDER[k] + len(k)
+    return y
+
+
+def items(y):
+    for k, v in ORDER.items():
+        y = y * v + len(k)
+    return y
+
+
+def itself(y):
+    for k in ORDER:
+        y = y * ORDER[k] + len(k)
+    return y
+
+
+def iter_of_values(y):
+    for v in iter(ORDER.values()):
+        y = y * v + 2
+    return y
+
+
+def enumerated(y):
+    for i, v in enumerate(ORDER.values()):
+        y = y * v + i
+    return y
+
+
+def zipped(y):
+    for k, v in zip(ORDER.keys(), ORDER.values()):
+        y = y * v + len(k)
+    return y
+
+
+def hooks(y):
+    # As nn.Module.register_buffer walks its table of hooks.
+    for hook in HOOKS.values():
+        out = hook(y)
+        if out is not None:
+            y = out
+    return y * 2 + 1
+
+
+def program(x):
+    y = torch.sigmoid(x) * 2 + 1
+    y = BODY(y)
+    return torch.exp(y * 0.01) - y
+
+
+class Logged:
+    # A key whose hash and comparison are code of the program.
+    def __init__(self, n):
+        self.n = n
+
+    def __hash__(self):
+        LOG.append("hash")
+        return hash(self.n)
+
+    def __eq__(self, other):
+        LOG.append("eq")
+        return type(other) is Logged and other.n == self.n
+
+
+if FORM == "own_class":
+    ORDER = Reversed(ORDER)
+    BODY = values
+elif FORM == "logged_keys":
+    ORDER = collections.OrderedDict([(Logged(1), 2), (Logged(2), 3), (Logged(3), 5)])
+    BODY = values
+else:
+    BODY = globals()[FORM]
+
+
+def hook(y):
+    LOG.append("hook")
+    return y + 3
+
+
+def item_replaced():
+    ORDER["b"] = 7
+
+
+def item_added():
+    ORDER["d"] = 11
+
+
+def item_deleted():
+    del ORDER["b"]
+
+
+def order_moved():
+    ORDER.move_to_end("a")
+
+
+def hook_added():
+    HOOKS[1] = hook
+
+
+def subclass():
+    KEPT["order"] = ORDER
+    globals()["ORDER"] = Reversed(ORDER)
+
+
+def back(change):
+    if change is item_replaced:
+        ORDER["b"] = 3
+    elif change is item_added:
+        del ORDER["d"]
+    elif change is item_deleted:
+        ORDER["b"] = 3
+        ORDER.move_to_end("c")
+    elif change is order_moved:
+        ORDER.move_to_end("b")
+        ORDER.move_to_end("c")
+    elif change is hook_added:
+        del HOOKS[1]
+    elif change is subclass:
+        globals()["ORDER"] = KEPT["order"]
+
+
+def rows(fn):
+    return [
+        [r["ops"], r["runs"], r["variants"], dict(sorted(r["misses"].items()))]
+        for r in vm.regions(fn)
+        if r["state"] == "region"
+    ]
+
+
+def opaque(fn):
+    whys = {str(r["why"]) for r in vm.regions(fn) if r["state"] == "not movable"}
+    return sorted(w for w in whys if "OrderedDict" in w)
+
+
+torch.manual_seed(0)
+x = torch.rand(2, 3)
+compiled = vm(program)
+said = {}
+with torch.no_grad():
+    start = []
+    for _ in range(40):
+        del LOG[:]
+        got = compiled(x)
+        mine = list(LOG)
+        del LOG[:]
+        start.append(torch.equal(got, program(x)) and mine == LOG)
+    said["start"] = start
+    said["before"] = rows(compiled)
+    said["opaque"] = opaque(compiled)
+    said["changes"] = {}
+    changes = (item_replaced, item_added, item_deleted, order_moved, hook_added, subclass)
+    for change in () if FORM in ("own_class", "logged_keys") else changes:
+        change()
+        del LOG[:]
+        got = [compiled(x) for _ in range(3)]
+        mine = list(LOG)
+        del LOG[:]
+        want = [program(x) for _ in range(3)]
+        after = rows(compiled)
+        back(change)
+        same = [torch.equal(a, b) for a, b in zip(got, want)]
+        same += [torch.equal(compiled(x), program(x)) for _ in range(3)]
+        said["changes"][change.__name__] = {
+            "same": same,
+            "hooks": [mine, list(LOG)],
+            "after": after,
+            "back": rows(compiled),
+        }
+print(json.dumps(said))
+"""
+ORDERED_VIEWS_CONTAINER = "read: a namespace or a container"
+# Form: the operators of the whole program.
+ORDERED_VIEWS_FORMS = {
+    "values": 12,
+    "keys": 12,
+    "items": 12,
+    "itself": 12,
+    "iter_of_values": 12,
+    "enumerated": 12,
+    "zipped": 12,
+    "hooks": 8,
+}
+# The changes that change what a form read of the dict (every other change
+# leaves its region entered); the form `hooks` reads the table of hooks.
+ORDERED_VIEWS_OF_THE_DICT = (
+    "item_replaced",
+    "item_added",
+    "item_deleted",
+    "order_moved",
+    "subclass",
+)
+
+
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
 @instantiate_parametrized_tests
 class TestVmIsBetweenValues(TestCase):
@@ -41500,6 +41741,77 @@ class TestVmClassAssigned(TestCase):
         said = self.class_assigned("made_by_the_run")
         self.assertEqual(said["runs"][4:], [1] * 10, msg=str(said))
         self.assertEqual(said["regions"], [["region", 1, {}]], msg=str(said))
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmOrderedDictViews(TestCase):
+    """`od.items()`, `od.keys()` and `od.values()` of an OrderedDict only
+    make a view, as a dict's do: the call sits in a region, and what then
+    reads the view (a loop, `enumerate`, `zip`, `iter`) reads the dict
+    whole, in the dict's own order. The region is entered while the dict
+    holds what it held, in that order: another value, another key, a key
+    less and another order are each a miss, and the region runs again once
+    the dict is as it was. A subclass whose views are its own code runs that
+    code as frames, and a dict whose keys are hashed by code of the program
+    is walked by the program alone. Every call computes what eager
+    computes. (A loop over the dict itself was a region before the views
+    were: it is the member the others are held against.) One program per
+    process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def ordered_views(self, form):
+        command = [sys.executable, "-c", ORDERED_VIEWS_PROGRAM, form]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    @parametrize("form", sorted(ORDERED_VIEWS_FORMS))
+    def test_a_walk_over_a_view_is_in_the_region_and_checked_whole(self, form):
+        said = self.ordered_views(form)
+        self.assertEqual(said["start"], [True] * 40, msg=str(said))
+        self.assertEqual(said["opaque"], [], msg=str(said))
+        ((ops, runs, variants, misses),) = said["before"]
+        self.assertEqual((ops, variants, misses), (ORDERED_VIEWS_FORMS[form], 1, {}))
+        self.assertGreater(runs, 0, msg=str(said))
+        for change, found in said["changes"].items():
+            with self.subTest(change=change):
+                self.assertEqual(found["same"], [True] * 6, msg=str(found))
+                # The hook that was put into the table ran as often as
+                # eager ran it.
+                ran, eager = found["hooks"]
+                self.assertEqual(ran, eager, msg=str(found))
+                hooked = form == "hooks" and change == "hook_added"
+                self.assertEqual(len(eager), 3 * hooked, msg=str(found))
+                ((_, runs_after, _, missed),) = found["after"]
+                ((_, runs_back, _, _),) = found["back"]
+                if hooked or (form != "hooks" and change in ORDERED_VIEWS_OF_THE_DICT):
+                    self.assertGreater(
+                        missed.get(ORDERED_VIEWS_CONTAINER, 0),
+                        misses.get(ORDERED_VIEWS_CONTAINER, 0),
+                        msg=str(found),
+                    )
+                else:
+                    self.assertEqual(runs_after, runs + 3, msg=str(found))
+                self.assertEqual(runs_back, runs_after + 3, msg=str(found))
+                runs, misses = runs_back, missed
+
+    def test_views_that_are_code_of_a_subclass_run_as_frames(self):
+        said = self.ordered_views("own_class")
+        self.assertEqual(said["start"], [True] * 40, msg=str(said))
+        self.assertEqual(said["opaque"], [], msg=str(said))
+        ((ops, runs, variants, misses),) = said["before"]
+        self.assertEqual((ops, variants, misses), (12, 1, {}), msg=str(said))
+        self.assertGreater(runs, 0, msg=str(said))
+
+    def test_keys_hashed_by_code_of_the_program_are_the_program_s_to_walk(self):
+        # Each call hashes and compares the keys as often as eager does
+        # (`start` compares the log of every call), and no region holds the
+        # walk.
+        said = self.ordered_views("logged_keys")
+        self.assertEqual(said["start"], [True] * 40, msg=str(said))
+        self.assertEqual(said["before"], [], msg=str(said))
 
 
 if __name__ == "__main__":

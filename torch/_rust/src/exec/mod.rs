@@ -3590,7 +3590,7 @@ fn pure_builtins() -> &'static HashSet<usize> {
 static PURE_BUILTINS: Table<HashSet<usize>> = Table::new(|py| {
     addresses(
         py,
-        &["builtins", "torch", "math", "operator", "_abc", "types", "bisect", "itertools", "functools", "decimal", "fractions"],
+        &["builtins", "torch", "math", "operator", "_abc", "types", "bisect", "itertools", "functools", "decimal", "fractions", "collections"],
         c"
 out = [builtins[n] for n in (
     'len', 'isinstance', 'issubclass', 'getattr', 'hasattr', 'type', 'tuple', 'list', 'dict', 'set',
@@ -3598,6 +3598,7 @@ out = [builtins[n] for n in (
     'reversed', 'sorted', 'map', 'filter', 'any', 'all', 'iter', 'id', 'hash', 'divmod', 'round',
     'repr', 'callable', 'slice', 'pow') if n in builtins]
 out += [dict.get, dict.items, dict.keys, dict.values, dict.__getitem__, dict.__contains__, dict.copy,
+        *[vars(collections.OrderedDict)[n] for n in ('items', 'keys', 'values')],
         list.__getitem__, list.copy, list.index, list.count, tuple.index, tuple.count,
         str.format, str.join, str.split, str.startswith, str.endswith, str.replace, str.lower,
         str.upper, str.strip, str.rsplit, str.partition, str.rpartition]

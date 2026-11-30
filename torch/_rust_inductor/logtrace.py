@@ -418,8 +418,6 @@ class _End:
             "objects": self.objects,
             "values": values,
             "repeatable": self.repeatable,
-            # A write no schema declares is only in the rule table's rows.
-            "undeclared": True,
             # The graph's scalar inputs from the float arguments of a call.
             "floats": self.floats.at_entry if self.floats.inputs else None,
         }

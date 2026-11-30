@@ -2289,9 +2289,9 @@ const VALUES: &[&std::ffi::CStr] = &[
 //     they are given, and the second is moved;
 //   - next, list, tuple, zip, enumerate, iter, reversed, itertools.chain,
 //     chain.from_iterable, islice, zip_longest, dict.items, keys, values,
-//     dict.copy, list.copy: the items are moved (OrderedDict's items,
-//     keys and values have no row: a call of them ends a region today,
-//     and a row that is never asked says nothing);
+//     dict.copy, list.copy, and OrderedDict's own items, keys and values:
+//     the items are moved (a view of an OrderedDict shows the dict as a
+//     dict's view does: what reads it, reads the dict whole, in its order);
 //   - str.join: it takes the text of each item, which is fixed, and raises
 //     for an item that is no str.
 // filter is not here: it tests what its function returns when whatever
@@ -2338,6 +2338,9 @@ const CALLEES: &[(&std::ffi::CStr, &str)] = &[
     (c"dict.__dict__['items']", "M"),
     (c"dict.__dict__['keys']", "M"),
     (c"dict.__dict__['values']", "M"),
+    (c"__import__('collections').OrderedDict.__dict__['items']", "M"),
+    (c"__import__('collections').OrderedDict.__dict__['keys']", "M"),
+    (c"__import__('collections').OrderedDict.__dict__['values']", "M"),
     (c"dict.__dict__['copy']", "M"),
     (c"list.__dict__['copy']", "M"),
     (c"list.__dict__['index']", "H"),
