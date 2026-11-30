@@ -292,11 +292,11 @@ Muon.__doc__ = (
     Args:
         {_params_doc}. Note that Muon is an optimizer for matrix-shaped parameters (``ndim >= 2``)
             of neural network hidden layers. Higher-rank tensors such as conv filters are flattened
-            internally (except transposed-conv weights, see above). Other parameters (biases,
-            LayerNorm/BatchNorm scales, embeddings, and the final LM head) should be optimized by a
-            standard method such as AdamW. The helper
-            :func:`torch.optim.param_groups_for_muon` produces this partition when called with
-            ``exclude_name_patterns=("embed", "lm_head")``.
+            internally; transposed-conv weights are flattened the same way, which is wrong for their
+            layout (see above), so exclude them. Other parameters (biases, LayerNorm/BatchNorm scales,
+            embeddings, and the final LM head) should be optimized by a standard method such as AdamW.
+            The helper :func:`torch.optim.param_groups_for_muon` approximates this partition when
+            called with ``exclude_name_patterns=("embed", "lm_head")``.
         lr (float, Tensor, optional): learning rate (default: 1e-3).
         weight_decay (float, optional): weight decay (L2 penalty). (default: 0.1)
         momentum (float, optional): momentum factor (default: 0.95)
