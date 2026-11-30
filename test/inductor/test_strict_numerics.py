@@ -536,6 +536,41 @@ class StrictNumericsCompileTest(TestCase):
         self.assertGreater(metrics.generated_kernel_count, 0)
         self.assertEqual(metrics.generated_fallback_kernel_count, 0)
 
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize(
+        "eps",
+        (None, -1.0, -1e-100, -(2.0**-149), -(2.0**-150), 2.0**-150, 0.0, 0.1, 0.7),
+    )
+    def test_logit_backward_bounds(self, device, dtype, numerics, eps):
+        x = torch.tensor(
+            [
+                -float("inf"),
+                -1.0,
+                -0.0,
+                0.0,
+                0.1,
+                0.5,
+                0.7,
+                1.0,
+                float("inf"),
+                float("nan"),
+            ],
+            device=device,
+            dtype=dtype,
+        )
+        grad = x.flip(0)
+
+        def fn(grad, x):
+            return torch.ops.aten.logit_backward.default(grad, x, eps)
+
+        actual = torch.compile(fn, fullgraph=True, options={"numerics": numerics})(
+            grad, x
+        )
+        self.assertEqual(
+            actual.view(_BIT_VIEW[dtype]), fn(grad, x).view(_BIT_VIEW[dtype])
+        )
+
     @dtypes(torch.float32)
     @parametrize("numerics", ("strict_pointwise", "strict"))
     def test_xlogy_scalar_log(self, device, dtype, numerics):
@@ -2241,9 +2276,6 @@ BACKWARD_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("logit", "bfloat16"),
-        ("logit", "float16"),
-        ("logit", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
@@ -2271,6 +2303,20 @@ NONFLOAT_XFAIL = frozenset(
 # Preserve all floating dtype coverage after removing repaired xfail entries.
 FULL_DTYPE_BACKWARD_OPS = frozenset(
     {
+        "addcmul",
+        "deg2rad",
+        "erf",
+        "erfc",
+        "erfinv",
+        "exp2",
+        "lerp",
+        "log10",
+        "log2",
+        "logit",
+        "rad2deg",
+        "rsqrt",
+        "sinc",
+        "special_ndtr",
         "__rpow__",
         "copysign",
         "special_xlog1py",
@@ -2299,19 +2345,6 @@ FULL_DTYPE_BACKWARD_OPS = frozenset(
         "nn_functional_tanhshrink",
         "sigmoid",
         "tanh",
-        "addcmul",
-        "deg2rad",
-        "erf",
-        "erfc",
-        "erfinv",
-        "exp2",
-        "lerp",
-        "log10",
-        "log2",
-        "rad2deg",
-        "sinc",
-        "special_ndtr",
-        "rsqrt",
     }
 )
 
@@ -2773,6 +2806,31 @@ class PointwiseStrictNumericsTest(TestCase):
 
 
 instantiate_device_type_tests(PointwiseStrictNumericsTest, globals(), only_for="cuda")
+
+
+class LogitBackwardDecompositionTest(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("eps", (None, -1.0, -1e-100, -1e-8, float("nan")))
+    def test_negative_epsilon(self, device, dtype, eps):
+        from torch._decomp.decompositions import logit_backward
+
+        x = torch.tensor([-1.0, 0.25, 1.5], device=device, dtype=dtype).repeat(1024)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.logit_backward.default(grad, x, eps)
+        self.assertEqual(logit_backward(grad, x, eps), expected, atol=0, rtol=0)
+
+        def fn(grad, x):
+            return torch.ops.aten.logit_backward.default(grad, x, eps)
+
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True)(grad, x), expected, atol=0, rtol=0
+        )
+
+
+instantiate_device_type_tests(
+    LogitBackwardDecompositionTest, globals(), only_for=("cpu", "cuda")
+)
+
 
 if __name__ == "__main__":
     run_tests()
