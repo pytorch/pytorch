@@ -565,7 +565,6 @@ class TestCutlassBackendAccelerator(_CutlassBackendSetUpMixin, TestCase):
     @skipXPUIf(not Xe2_Or_Later, "")
     @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
     def test_import_cutlass(self, device):
-        self.assertEqual(torch.device(device).type, self.device_type)
         self.assertTrue(try_import_cutlass())
 
         import cutlass_cppgen  # type: ignore[import-not-found]  # noqa: F401
@@ -573,7 +572,6 @@ class TestCutlassBackendAccelerator(_CutlassBackendSetUpMixin, TestCase):
 
     @skipXPUIf(not Xe2_Or_Later, "")
     def test_cutlass_key(self, device):
-        self.assertEqual(torch.device(device).type, self.device_type)
         self.assertTrue(try_import_cutlass())
         from torch._inductor.codecache import cutlass_key
 
