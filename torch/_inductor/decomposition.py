@@ -50,7 +50,6 @@ from torch._decomp.decompositions import (
     smooth_l1_loss_backward as decomp_smooth_l1_loss_backward,
     soft_margin_loss as decomp_soft_margin_loss,
     soft_margin_loss_backward as decomp_soft_margin_loss_backward,
-    softplus_backward as decomp_softplus_backward,
     tanh_backward as decomp_tanh_backward,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
@@ -214,7 +213,6 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.sgn,
     aten.silu_backward.default,
     aten.softplus.default,
-    aten.softplus_backward.default,
     aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
@@ -906,20 +904,6 @@ def softplus(
     zero = torch.full((), -0.0, dtype=a.dtype, device=a.device)
     result = torch.addcdiv(zero, torch.log1p(torch.exp(scaled)), divisor)
     return torch.where(scaled > threshold, a, result)
-
-
-@register_decomposition(aten.softplus_backward.default)
-def softplus_backward(
-    grad_output: torch.Tensor, self: torch.Tensor, beta: float, threshold: float
-) -> torch.Tensor:
-    inputs = _strict_pointwise_inputs(grad_output, self)
-    if inputs is None or inputs[2] != torch.float64:
-        return decomp_softplus_backward(grad_output, self, beta, threshold)
-    grad_output, self, dtype = inputs
-    scaled = self * beta
-    z = torch.exp(scaled)
-    result = z * grad_output / (z + 1.0)
-    return torch.where(scaled > threshold, grad_output, result).to(dtype)
 
 
 def _strict_pointwise_inputs(
