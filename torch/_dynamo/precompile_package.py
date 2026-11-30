@@ -2370,9 +2370,10 @@ class PrecompileSession(Generic[_P, _R]):
         }
         for n, t in package.graph_break_op_devices:
             op_devices.setdefault(n, set()).add(t)
-        # Whether any graph compiled for CUDA graphs. Load post-compiles with them
-        # on then, and each graph runs as one only if it compiled for them.
-        cudagraphs = False
+        # Per Inductor backend, the config load post-compiles it under: CUDA
+        # graphs on if one of its graphs compiled for them, so that a graph runs
+        # as one only if it did, and one that did not is not counted as skipped.
+        cudagraph_config: dict[str, dict[str, bool]] = {}
         for backend_id, artifact in backends.items():
             # Unlike a make_fx capture, the graph's ops stay even if Inductor
             # decomposed them, since the frame's guards can name them.
@@ -2381,10 +2382,12 @@ class PrecompileSession(Generic[_P, _R]):
                 # Inductor's code also calls the ops a post-grad pass inserted,
                 # and those of the backward.
                 compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                on = False
                 for result in (c.result for c in compiled if c is not None):
                     if isinstance(result, CompiledFxGraph):
                         names |= _called_op_names(result.source_code)
-                        cudagraphs |= result.cudagraph_info is not None
+                        on |= result.cudagraph_info is not None
+                        cudagraph_config[backend_id] = {"triton.cudagraphs": on}
             for n in names:
                 op_devices.setdefault(n, set()).update(
                     package.device_types.get(backend_id, ())
@@ -2414,13 +2417,10 @@ class PrecompileSession(Generic[_P, _R]):
             _warn_unregistered_ops(found, tuple(sorted(served - set(found.modules))))
         sections = dict(custom_op_modules=modules, custom_ops=ops, custom_op_keys=keys)
         options = None if isinstance(self._backend, str) else self._backend.config
-        cudagraph_config: dict[str, bool] = {}
-        if self._backend_name == "inductor":
-            trees = self._inductor_pins["triton.cudagraph_trees"]
-            cudagraph_config = {
-                "triton.cudagraphs": cudagraphs,
-                "triton.cudagraph_trees": trees,
-            }
+        pins = self._inductor_pins
+        for record in cudagraph_config.values():
+            # Also the cudagraph_trees the capture's compiles were held to.
+            record["triton.cudagraph_trees"] = pins["triton.cudagraph_trees"]
         return _build_multigraph_artifact(
             entry,
             backends,
