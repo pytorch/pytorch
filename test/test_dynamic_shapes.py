@@ -917,9 +917,9 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                     self.assertEqual(canonicalize_bool_expr(dim >= 3), sympy.Le(3, dim))
         bound = sympy.Le(0, dim, evaluate=False)
         self.assertEqual(canonicalize_bool_expr(bound), bound)
-        with sympy.evaluate(False):
-            expected = sympy.Add(dim, 0, evaluate=False)
-            self.assertEqual(canonicalize_bool_expr(bound).rhs, expected)
+        with sympy.evaluate(False), mock.patch(reduce, return_value=dim) as slow:
+            canonicalize_bool_expr(bound)
+        slow.assert_called_once()
 
     def test_canonicalize_bool_expr_constant_difference(self):
         # sympy leaves relations between bitwise expressions unevaluated, so

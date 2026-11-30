@@ -1074,6 +1074,12 @@ def uninteresting_files() -> set[str]:
     return {inspect.getfile(m) for m in mods}
 
 
+def _owned_tensor_storage(tensor: torch.Tensor) -> bool:
+    # External buffers can wrap overlapping memory in separate non-resizable storages.
+    with torch._C.DisableTorchFunction():
+        return tensor.untyped_storage().resizable()
+
+
 def _receiver_alias_pattern(receivers: tuple[object, ...]) -> tuple[int, ...]:
     positions: dict[int, int] = {}
     return tuple(
@@ -1091,6 +1097,7 @@ def _get_closure_vars() -> dict[str, object]:
         _CLOSURE_VARS = {
             "___check_type_id": check_type_id,
             "___receiver_alias_pattern": _receiver_alias_pattern,
+            "___owned_tensor_storage": _owned_tensor_storage,
             "___check_obj_id": check_obj_id,
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
@@ -3946,6 +3953,23 @@ class GuardBuilder(GuardBuilderBase):
             guard.user_stack,
         )
 
+    @skip_guard_check_spec
+    def TENSOR_STORAGE_DISJOINT(self, guard: Guard, other: Source) -> None:
+        if self.save_guards:
+            if name := get_local_source_name(other):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(other):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+        a, b = self.arg_ref(guard), self.arg_ref(other.name)
+        code = [
+            f"___owned_tensor_storage({a}) and ___owned_tensor_storage({b}) "
+            f"and not torch._C._overlaps({a}, {b})"
+        ]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
+
     # TODO(voz): Deduplicate w/ AOTAutograd dupe input guards
     _identity_check_spec = register_guard_check_spec(
         get_metadata_fn=lambda guard, values: values[0] is values[1],
@@ -5666,16 +5690,11 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._retain_required_state((annotation,))
         self._prune_local_scope(local_scope)
         seen: set[int] = set()
-        if (
-            dictionaries
-            or self.missing_values
-            or self.empty_values
-            or modes
-            or self._view_owners
-            or any(
-                issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)
-                for v in tracked
-            )
+        pruned_inputs = dictionaries or self.missing_values or self.empty_values
+        scan = pruned_inputs or modes or self._view_owners
+        if scan or any(
+            issubclass(type(v), torch.nn.Module) or self._can_prune_instance(v)
+            for v in tracked
         ):
             roots = itertools.chain(local_scope.values(), global_scope.values(), modes)
             seen = self._retain_dict_aliases(itertools.chain(roots, (annotation,)))
@@ -5804,12 +5823,9 @@ class GuardsStatePickler(FunctionPicklerBase):
         )
 
     def _dictionary_state(self, obj: Any, state: Any, *, record: bool = True) -> Any:
-        if (
-            state is not None
-            and id(obj) in self._pruned_dictionary_ids
-            and state is vars(obj)
-            and not self._keep(state)
-        ):
+        if state is None or id(obj) not in self._pruned_dictionary_ids:
+            return state
+        if state is vars(obj) and not self._keep(state):
             if pruned := self._unguarded_attributes(obj):
                 if record:
                     self._dropped_state[id(obj)] = obj
@@ -6751,11 +6767,8 @@ def pickle_guards_state(
         )
 
         if all(
-            torch.compiler.keep_portable_guards_unsafe(
-                [
-                    make_guard_filter_entry(guard, builder)
-                    for guard in state.output_graph.guards
-                ]
+            torch.compiler._portable_guard_flags(
+                make_guard_filter_entry(g, builder) for g in state.output_graph.guards
             )
         ):
             # Prune more values in AOT precompile when complex pickling
@@ -6919,6 +6932,15 @@ class CheckFunctionManager:
                     )
                 if not all(type(x) is bool for x in filter_results):
                     raise AssertionError("All filter_results entries must be bool")
+                if any(
+                    not keep and guard.create_fn_name() == "TENSOR_STORAGE_DISJOINT"
+                    for keep, guard in zip(filter_results, sorted_guards)
+                ):
+                    from .exc import unimplemented_identity
+
+                    unimplemented_identity(
+                        "Guard filtering removed the required guard for nonoverlapping tensor storage"
+                    )
                 sorted_guards = [
                     guard for i, guard in enumerate(sorted_guards) if filter_results[i]
                 ]
@@ -7183,6 +7205,8 @@ class CheckFunctionManager:
                     and FunctionPicklerBase._is_literal(value)
                     or guard.create_fn is GuardBuilder.ID_MATCH
                     and isinstance(value, enum.Enum)
+                    or guard.create_fn is GuardBuilder.BUILTIN_MATCH
+                    and isinstance(value, types.MethodDescriptorType)
                 ):
                     mro_guard_values[source] = value
             if isinstance(guard.originating_source, ShapeEnvSource):
