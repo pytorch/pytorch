@@ -17,9 +17,9 @@ constexpr int kStreamsPerPool = 1 << kStreamsPerPoolBits;
 constexpr int kStreamTypeBits = 3;
 
 // The SYCL queue pools are lazily initialized when the first queue is requested
-// for a device. The device flags track the initialization of each device. When
-// a queue is requested, the next queue in the pool to be returned in a
-// round-robin fashion, see Note [Stream Management].
+// for a device. The device flags track the initialization of each device based
+// on queue type. When a queue is requested, the next queue in the pool to be
+// returned in a round-robin fashion, see Note [Stream Management].
 std::deque<std::array<c10::once_flag, max_compile_time_stream_priorities>>
     device_flags;
 std::vector<std::array<
@@ -132,8 +132,8 @@ void initGlobalStreamState() {
   priority_counters.resize(num_gpus);
 }
 
-// Creates the reserved SYCL queue pools for the specified device. It should be
-// call only once.
+// Creates the reserved SYCL queue pool based on stream type for the specified
+// device. It should be call only once.
 void initDeviceStreamState(DeviceIndex device, StreamIdType st) {
   using namespace sycl::ext::oneapi::property;
   // Need to align with StreamIdType.
@@ -145,21 +145,24 @@ void initDeviceStreamState(DeviceIndex device, StreamIdType st) {
   TORCH_CHECK(
       properties.size() == max_compile_time_stream_priorities,
       "The number of stream priorities should be equal to max_compile_time_stream_priorities");
-  const int priority = static_cast<int>(st);
+  const int st_index = static_cast<int>(st);
+  TORCH_CHECK(
+      st_index < max_compile_time_stream_priorities,
+      "Invalid stream type index: ",
+      st_index);
+  auto& context = c10::xpu::get_device_context();
+  auto& raw_device = c10::xpu::get_raw_device(device);
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
   for (const auto i : c10::irange(kStreamsPerPool)) {
-    auto& stream = streams[device][priority][i];
-    stream = std::make_unique<sycl::queue>(sycl::queue(
-        c10::xpu::get_device_context(),
-        c10::xpu::get_raw_device(device),
-        c10::xpu::asyncHandler,
-        properties[priority]));
-    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+    auto& stream = streams[device][st_index][i];
+    stream = std::make_unique<sycl::queue>(
+        context, raw_device, c10::xpu::asyncHandler, properties[st_index]);
     if (interp) [[unlikely]] {
       (*interp)->trace_gpu_stream_creation(
           c10::kXPU, reinterpret_cast<uintptr_t>(stream.get()));
     }
-    priority_counters[device][priority] = 0;
   }
+  priority_counters[device][st_index] = 0;
 }
 
 void initXPUStreamsOnce() {
@@ -277,7 +280,7 @@ XPUStream getStreamFromPool(const int priority, DeviceIndex device) {
       std::clamp(-priority + 1, 0, max_compile_time_stream_priorities - 1);
   const auto idx = get_idx(priority_counters[device][priority_idx]);
   auto id_type = static_cast<StreamIdType>(priority_idx);
-  // Initializes the stream pools (once)
+  // Initializes the stream pool based on stream type (once)
   initDeviceStreamOnce(device, id_type);
   return XPUStreamForId(device, makeStreamId(id_type, idx));
 }
@@ -348,8 +351,8 @@ XPUStream getCurrentXPUStream(DeviceIndex device) {
     device = c10::xpu::current_device();
   }
   check_device_index(device);
-  // Initializes the stream pool (once)
-  initDeviceStreamOnce(device, StreamIdType::Normal);
+  // Initializes the default type's stream pool (once)
+  initDeviceStreamOnce(device, StreamIdType::NORMAL);
   return XPUStreamForId(device, current_streams[device]);
 }
 
