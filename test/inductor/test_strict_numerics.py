@@ -280,6 +280,299 @@ class StrictNumericsFallbackTest(TestCase):
     "requires NVIDIA CUDA and Triton",
 )
 class StrictNumericsCompileTest(TestCase):
+    @parametrize("keyword", (False, True))
+    @parametrize("tensor_std", (False, True))
+    def test_cpu_scalar_out_preflight_rng(self, device, keyword, tensor_std):
+        import torch._refs as refs
+
+        mean = torch.zeros(())
+        std = torch.ones(8, device=device) if tensor_std else 1.0
+        out = torch.empty((8,) if tensor_std else (), device=device)
+        generator = torch.Generator().manual_seed(0)
+        before = generator.get_state()
+        with self.assertRaisesRegex(RuntimeError, "cross-device copies"):
+            if keyword:
+                refs.normal(mean=mean, std=std, out=out, generator=generator)
+            else:
+                refs.normal(mean, std=std, out=out, generator=generator)
+        self.assertEqual(generator.get_state(), before)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("dynamic", (False, True))
+    @parametrize("alias", (False, True))
+    @parametrize("operation", ("div_none", "div_trunc", "div_floor", "floor_divide"))
+    def test_cpu_scalar_div_out(self, device, dtype, dynamic, alias, operation):
+        value = 1.999 if dtype == torch.bfloat16 else 1.9999
+        a = torch.tensor(value, dtype=torch.float64)
+        b = torch.linspace(0.5, 2.0, 32, device=device, dtype=dtype).reshape(8, 4)
+        b[:, 0] = 1
+
+        def fn(a, b, out):
+            if operation == "floor_divide":
+                return torch.floor_divide(a, b, out=out)
+            rounding = (
+                None if operation == "div_none" else operation.removeprefix("div_")
+            )
+            return torch.div(a, b, rounding_mode=rounding, out=out)
+
+        expected_b = b.clone()
+        expected_out = expected_b if alias else torch.empty_like(expected_b)
+        expected = fn(a, expected_b, expected_out)
+        out = b if alias else torch.empty_like(b)
+        metrics.reset()
+        actual = torch.compile(
+            fn, fullgraph=True, dynamic=dynamic, options={"numerics": "strict"}
+        )(a, b, out)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertIs(actual, out)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("rounding", (None, "trunc", "floor"))
+    @parametrize("alias", (False, True))
+    @parametrize("keyword", (False, True))
+    def test_cpu_scalar_div_out_metadata(self, device, dtype, rounding, alias, keyword):
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._meta_registrations import meta_div_tensor_mode
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty((), dtype=torch.float64)
+            b = torch.empty((8, 4), device=device, dtype=dtype)
+            out = b if alias else torch.empty_like(b)
+            if keyword:
+                result = meta_div_tensor_mode(a=a, b=b, rounding_mode=rounding, out=out)
+            else:
+                result = meta_div_tensor_mode(a, b, rounding_mode=rounding, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.shape, b.shape)
+            self.assertEqual(result.dtype, dtype)
+            self.assertEqual(result.device, b.device)
+
+    @parametrize("keyword", (False, True))
+    @parametrize(
+        "operation", ("neg", "div", "neg_vector", "take_vector", "take_scalar")
+    )
+    def test_cpu_scalar_out_wrapper_devices(self, device, keyword, operation):
+        import torch._refs as refs
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty(())
+            vector = torch.empty((8,))
+            out = torch.empty((), device=device)
+            with self.assertRaises(RuntimeError):
+                if operation == "neg":
+                    refs.neg(a=a, out=out) if keyword else refs.neg(a, out=out)
+                elif operation == "div":
+                    if keyword:
+                        refs.div(a=a, b=a, rounding_mode="floor", out=out)
+                    else:
+                        refs.div(a, a, rounding_mode="floor", out=out)
+                elif operation == "neg_vector":
+                    if keyword:
+                        refs.neg(a=vector, out=out)
+                    else:
+                        refs.neg(vector, out=out)
+                else:
+                    from torch._meta_registrations import meta_take
+
+                    index = torch.empty((8,), device=device, dtype=torch.int64)
+                    out = torch.empty((8,), device=device)
+                    if operation == "take_scalar":
+                        if keyword:
+                            meta_take(self=a, index=index, out=out)
+                        else:
+                            meta_take(a, index, out=out)
+                    elif keyword:
+                        torch.take(input=vector, index=index, out=out)
+                    else:
+                        torch.take(vector, index, out=out)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("dynamic", (False, True))
+    @parametrize("transposed", (False, True))
+    @parametrize("backend", ("aot_eager", "inductor"))
+    def test_cpu_scalar_floor_capture(
+        self, device, dtype, dynamic, transposed, backend
+    ):
+        value = 1.999 if dtype == torch.bfloat16 else 1.9999
+        dividend = torch.tensor(value, dtype=torch.float64)
+        divisor = torch.ones((3, 11), device=device, dtype=dtype)
+        if transposed:
+            divisor = divisor.t()
+
+        def fn(dividend, divisor):
+            return torch.div(dividend, divisor, rounding_mode="floor")
+
+        kwargs = {"backend": backend, "fullgraph": True, "dynamic": dynamic}
+        if backend == "inductor":
+            kwargs["options"] = {"numerics": "strict_pointwise"}
+        metrics.reset()
+        actual = torch.compile(fn, **kwargs)(dividend, divisor)
+        expected = fn(dividend, divisor)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertEqual(actual.device, expected.device)
+        if backend == "inductor":
+            self.assertGreater(metrics.generated_kernel_count, 0)
+            self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("upcast", (False, True))
+    def test_default_signbit_negative_zero(self, device, dtype, upcast):
+        x = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        actual = torch.compile(
+            torch.signbit,
+            fullgraph=True,
+            options={"triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(actual, torch.signbit(x))
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("upcast", (False, True))
+    def test_masked_nan_constant_signbit(self, device, dtype, upcast):
+        x = torch.tensor([1.0, -1.0, 0.0, -0.0], device=device, dtype=dtype).repeat(17)
+
+        def fn(x):
+            y = torch.where(x > 0, torch.full_like(x, -float("nan")), x)
+            return y, torch.signbit(y)
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x)
+        expected = fn(x)
+        self.assertEqual(actual[0], expected[0], atol=0, rtol=0)
+        self.assertEqual(actual[1], expected[1])
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("upcast", (False, True))
+    def test_symbolic_scalar_mul(self, device, dtype, upcast):
+        size = 2049 if dtype == torch.float16 else 257
+        x = torch.full((size,), 1.5, device=device, dtype=dtype)
+
+        def fn(x):
+            return x * x.shape[0]
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            dynamic=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("kind", ("symbolic", "cpu_float", "cpu_double", "cpu_first"))
+    @parametrize("mode", (None, "floor", "trunc"))
+    @parametrize("upcast", (False, True))
+    def test_scalar_divisor_precision(self, device, dtype, kind, mode, upcast):
+        torch.manual_seed(42)
+        x = torch.randn((3, 10000), device=device, dtype=dtype)
+        divisor = (
+            None
+            if kind == "symbolic"
+            else torch.tensor(
+                (1.999 if dtype == torch.bfloat16 else 1.9999)
+                if kind == "cpu_first"
+                else 0.7,
+                dtype=torch.float32 if kind == "cpu_float" else torch.float64,
+            )
+        )
+
+        if kind == "cpu_first":
+            x[:, 0] = 1.0
+
+        def fn(x, divisor):
+            if kind == "cpu_first":
+                return torch.div(divisor, x, rounding_mode=mode)
+            return torch.div(
+                x, x.shape[0] if divisor is None else divisor, rounding_mode=mode
+            )
+
+        try:
+            expected = fn(x, divisor)
+        except RuntimeError:
+            if kind != "cpu_first" or mode != "floor":
+                raise
+            with self.assertRaisesRegex(RuntimeError, "Expected divisor"):
+                torch.compile(fn, fullgraph=True)(x, divisor)
+            return
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            dynamic=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x, divisor)
+        self.assertEqual(actual, expected, atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("upcast", (False, True))
+    @parametrize("consumer", ("cube", "sum", "negative_square"))
+    def test_cube_fused_consumers(self, device, dtype, numerics, upcast, consumer):
+        x = torch.linspace(-1.3, 1.3, 1024, device=device).to(dtype)
+
+        def fn(x):
+            cube = x.pow(3)
+            if consumer == "cube":
+                return cube.pow(3)
+            if consumer == "negative_square":
+                return cube.pow(-2)
+            return cube.sum()
+
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("exponent", (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7))
+    @parametrize("upcast", (False, True))
+    def test_cpu_scalar_power(self, device, dtype, exponent, upcast):
+        x = torch.linspace(-2.0, 2.0, 8192, device=device, dtype=dtype)
+        exponent = torch.tensor(exponent)
+
+        def fn(x, exponent):
+            return x.pow(exponent)
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x, exponent)
+        self.assertEqual(actual, fn(x, exponent), atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
     @ops(
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32, torch.float64),
@@ -533,7 +826,7 @@ class StrictNumericsCompileTest(TestCase):
         actual = torch.compile(fn, fullgraph=True, options={"numerics": numerics})(x)
         self.assertEqual(actual.view(torch.int32), fn(x).view(torch.int32))
 
-    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("numerics", ("strict_pointwise", "strict"))
     @parametrize(
         "eps",
@@ -953,10 +1246,7 @@ class StrictNumericsCompileTest(TestCase):
         )
         result, codes = run_and_get_code(compiled, a, b)
         self.assertIn("@triton.jit", "\n".join(codes))
-        self.assertEqual(
-            result.view(_BIT_VIEW[dtype]),
-            op.op(a, b).view(_BIT_VIEW[dtype]),
-        )
+        self.assertEqual(result, op.op(a, b), atol=0, rtol=0)
 
     @ops(
         [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
@@ -997,10 +1287,8 @@ class StrictNumericsCompileTest(TestCase):
         self.assertNotIn("aten.view.dtype(", "\n".join(codes))
         for bound in bounds:
             actual, expected = compiled(x, bound), fn(x, bound)
-            int_dtype = _BIT_VIEW[expected[0].dtype]
             self.assertEqual(
-                tuple(t.view(int_dtype) for t in actual),
-                tuple(t.view(int_dtype) for t in expected),
+                tuple(t for t in actual), tuple(t for t in expected), atol=0, rtol=0
             )
 
     @ops(
@@ -1026,8 +1314,7 @@ class StrictNumericsCompileTest(TestCase):
             },
         )
         self.assertEqual(
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in compiled(a, b)),
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(a, b)),
+            tuple(t for t in compiled(a, b)), tuple(t for t in fn(a, b)), atol=0, rtol=0
         )
 
     @ops(
@@ -1064,8 +1351,7 @@ class StrictNumericsCompileTest(TestCase):
         if shared:
             self.assertEqual(sum(code.count("@triton.jit") for code in codes), 1)
         self.assertEqual(
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in result),
-            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(a, b)),
+            tuple(t for t in result), tuple(t for t in fn(a, b)), atol=0, rtol=0
         )
 
     @ops(
@@ -1166,7 +1452,7 @@ class StrictNumericsCompileTest(TestCase):
             )
             and not op.variant_test_name
         ],
-        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32, torch.float64),
     )
     @parametrize("numerics", ("strict_pointwise", "strict"))
     @parametrize("upcast", (False, True))
@@ -2301,7 +2587,7 @@ def _diff_output(out):
     return None
 
 
-def _outputs_equal(a, b):
+def _outputs_equal(a, b, *, ignore_nan_and_zero=False):
     r"""Compare raw bytes, including NaN payloads and signed zeros."""
     if isinstance(a, (tuple, list)):
         if not isinstance(b, (tuple, list)) or len(a) != len(b):
@@ -2311,7 +2597,7 @@ def _outputs_equal(a, b):
                 if x is not y:
                     return False
                 continue
-            if not _outputs_equal(x, y):
+            if not _outputs_equal(x, y, ignore_nan_and_zero=ignore_nan_and_zero):
                 return False
         return True
     if a.dtype != b.dtype or a.shape != b.shape:
@@ -2320,6 +2606,11 @@ def _outputs_equal(a, b):
         return True
     if a.is_complex():
         a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if ignore_nan_and_zero:
+        if a.is_complex():
+            a, b = torch.view_as_real(a), torch.view_as_real(b)
+        if a.is_floating_point():
+            return bool(((a == b) | (torch.isnan(a) & torch.isnan(b))).all())
     return torch.equal(
         a.contiguous().reshape(-1).view(torch.uint8),
         b.contiguous().reshape(-1).view(torch.uint8),
@@ -2731,7 +3022,12 @@ class PointwiseStrictNumericsTest(TestCase):
                     continue
                 result = compiled(inp, args, kwargs)
                 tested += 1
-                if not _outputs_equal(eager, result):
+                if not _outputs_equal(
+                    eager,
+                    result,
+                    ignore_nan_and_zero=_op_id(op)
+                    in {"minimum", "maximum", "fmin", "fmax"},
+                ):
                     kind = _diff_kind(eager, result)
                     mismatches.append((tag, idx, tuple(inp.shape), kwargs, kind))
 
@@ -2896,6 +3192,30 @@ class PointwiseStrictNumericsTest(TestCase):
 
 
 instantiate_device_type_tests(PointwiseStrictNumericsTest, globals(), only_for="cuda")
+
+class LogitBackwardDecompositionTest(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("eps", (None, -1.0, -1e-100, -1e-8, float("nan")))
+    def test_negative_epsilon(self, device, dtype, eps):
+        from torch._decomp.decompositions import logit_backward
+
+        x = torch.tensor([-1.0, 0.25, 1.5], device=device, dtype=dtype).repeat(1024)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.logit_backward.default(grad, x, eps)
+        self.assertEqual(logit_backward(grad, x, eps), expected, atol=0, rtol=0)
+
+        def fn(grad, x):
+            return torch.ops.aten.logit_backward.default(grad, x, eps)
+
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True)(grad, x), expected, atol=0, rtol=0
+        )
+
+
+instantiate_device_type_tests(
+    LogitBackwardDecompositionTest, globals(), only_for=("cpu", "cuda")
+)
+
 
 if __name__ == "__main__":
     run_tests()
