@@ -19897,6 +19897,12 @@ class TestExportFlexAttention(TorchTestCase):
             ),
             "exported mask threshold should depend on the input",
         )
+        # Also compare on an input that flips the mask: freezing only the
+        # FlexAttention mask threshold can leave block-mask gt.Scalars still
+        # reaching x, so the FX check alone is not enough.
+        model.use_inductor = False
+        x2 = -x
+        self.assertEqual(exported_mod(x2), model(x2))
 
 
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
