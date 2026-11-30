@@ -38,6 +38,7 @@ void softmax_forward(
 
 namespace {
 
+#if defined(__aarch64__)
 int64_t get_mkldnn_softmax_min_dim_size() {
   static auto value = [] {
     // Minimum last-dimension size for dense oneDNN softmax on AArch64;
@@ -48,6 +49,7 @@ int64_t get_mkldnn_softmax_min_dim_size() {
   }();
   return value;
 }
+#endif
 
 bool use_mkldnn_dense_softmax(
     const Tensor& src,
