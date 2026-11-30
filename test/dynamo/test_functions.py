@@ -5024,8 +5024,10 @@ class GraphModule(torch.nn.Module):
 
         self.assertEqual(len(failures), 1)
         self.assertIn("not hasattr(", failures[0])
-        self.assertIn("Dynamo did not trace this function's body", failures[0])
-        self.assertIn("even if the function is never called", failures[0])
+        self.assertIn(
+            f"attribute 'setting' on function {helper.__qualname__!r}", failures[0]
+        )
+        self.assertIn("assumes this attribute remains absent", failures[0])
 
     def test_complex_closure(self):
         @torch.compile(backend="eager")

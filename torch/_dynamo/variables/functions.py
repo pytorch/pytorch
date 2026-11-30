@@ -2884,10 +2884,10 @@ class SkipFunctionVariable(VariableTracker):
             install_guard(
                 source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
                 recompile_hint=(
-                    "Dynamo did not trace this function's body, but it did trace "
-                    "the lookup of this missing attribute. It guarded that absence "
-                    "because adding the attribute changes the result or whether "
-                    "the lookup raises, even if the function is never called."
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
                 ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
