@@ -261,14 +261,16 @@ The above is relevant in two places:
     ```
 
 2. Calling the dispatcher
-    From C++, you may call the PyTorch dispatcher with `torch::stable::call_dispatcher` from `torch/csrc/stable/ops.h`:
+    From C++, you may call the PyTorch dispatcher with
+    `torch::stable::call_dispatcher` from `torch/csrc/stable/ops.h`:
 
     ```cpp
     STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(opName, overloadName, stack));
     ```
 
-    This wrapper is the recommended API for calling to the dispatcher as it supplies version metadata automatically. The following implementation details are
-    for those interested in using the underlying raw C shims.
+    This wrapper is the recommended API for calling to the dispatcher as it
+    supplies version metadata automatically. The following implementation details
+    are for those interested in using the underlying raw C shims.
 
     <details>
     <summary>C entrypoints and ownership contract</summary>
@@ -295,15 +297,17 @@ The above is relevant in two places:
     `torch_call_dispatcher_v2` is the recommended C entrypoint (available when
     targeting >= 2.16). `torch_call_dispatcher` and `aoti_torch_call_dispatcher`
     remain available for older targets with the same stack ownership contract.
-    V2 adds `extension_target_version` after `extension_build_version` and thus is recommended since tracking target version is also essential for versioning.
+    V2 adds `extension_target_version` after `extension_build_version` and thus is
+    recommended since tracking target version is also essential for versioning.
     Pass `TORCH_ABI_VERSION` for build. When `TORCH_TARGET_VERSION` is defined,
     pass it for target; otherwise pass `TORCH_ABI_VERSION` as the effective target.
     Target version must be nonzero and <= build version.
 
     </details>
 
-    We caution against using this API to call functions that have been registered to the dispatcher by other extensions
-    unless the caller can guarantee that the signature they expect matches that which the custom extension has
+    We caution against using this API to call functions that have been registered
+    to the dispatcher by other extensions unless the caller can guarantee that
+    the signature they expect matches that which the custom extension has
     registered.
 
 ### Versioning and Forward/Backward compatibility guarantees

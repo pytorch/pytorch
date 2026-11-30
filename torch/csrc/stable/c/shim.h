@@ -19,16 +19,15 @@ extern "C" {
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 
 // Legacy build-only variant of torch_call_dispatcher_v2, which is the
-// recommended API to use if targeting 2.16+. Both APIs track extension
-// version metadata in order for libtorch to select backward-compatible
-// schema adapters.  See the docs on v2 for the
-// boxed-stack and ownership contract. The difference between this API
-// and v2 is that v2 also tracks the extension's target version, while
-// this API only tracks the extension build version. Be sure to pass in
-// TORCH_ABI_VERSION for extension_build_version if you have to use this
-// API. Please please please use v2 if you can. Ideally you shouldn't even
-// be reading this + you should be using torch::stable::call_dispatcher
-// on the C++ level.
+// recommended API to use if targeting 2.16+. Both APIs track extension version
+// metadata in order for libtorch to select backward-compatible schema adapters.
+// See the docs on v2 for the boxed-stack and ownership contract. The difference
+// between this API and v2 is that v2 also tracks the extension's target
+// version, while this API only tracks the extension build version. Be sure to
+// pass in TORCH_ABI_VERSION for extension_build_version if you have to use this
+// API. Please please please use v2 if you can. Ideally you shouldn't even be
+// reading this + you should be using torch::stable::call_dispatcher on the C++
+// level.
 //
 // This API subsumed the even older aoti_torch_call_dispatcher.
 AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
