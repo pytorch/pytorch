@@ -589,7 +589,7 @@ class SourceInfo:
         sourcelines, firstlineno = inspect.getsourcelines(code)
         lastlineno = firstlineno + len(sourcelines)
         source = "".join(sourcelines)
-        if source != "".join(_get_sourcelines(module, firstlineno, lastlineno)):
+        if source != _get_source(module, firstlineno, lastlineno):
             raise AssertionError(
                 f"Source mismatch for {module.__name__} "
                 f"(line {firstlineno}-{lastlineno})"
@@ -1130,14 +1130,12 @@ def _hash_source(source: str) -> str:
     return hashlib.sha256(source.encode()).hexdigest()
 
 
-def _get_sourcelines(
-    m: types.ModuleType, firstlineno: int, lastlineno: int
-) -> list[str]:
-    return inspect.getsourcelines(m)[0][firstlineno - 1 : lastlineno - 1]
+def _get_source(m: types.ModuleType, firstlineno: int, lastlineno: int) -> str:
+    return "".join(inspect.getsourcelines(m)[0][firstlineno - 1 : lastlineno - 1])
 
 
 def _hash_sourcelines(m: types.ModuleType, firstlineno: int, lastlineno: int) -> str:
-    return _hash_source("".join(_get_sourcelines(m, firstlineno, lastlineno)))
+    return _hash_source(_get_source(m, firstlineno, lastlineno))
 
 
 # pyrefly: ignore [deprecated]
