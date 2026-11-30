@@ -4776,13 +4776,14 @@ class PythonWrapperCodegen(CodeGen):
         returns its compile failure for MultiKernelCall to drop instead of raising it.
         """
         if optional or not self.defines_triton_kernels_as_code():
-            self.define_kernel(
-                kernel_name,
+            body = (
                 self.async_compile_triton_body(
-                    subs_name, src_code, device_type, optional=optional
-                ),
-                metadata,
+                    subs_name, src_code, device_type, optional=True
+                )
+                if optional
+                else self.async_compile_triton_body(subs_name, src_code, device_type)
             )
+            self.define_kernel(kernel_name, body, metadata)
             return
         if "\\" in src_code:
             # The string form compiles what its ''' literal decodes to, and codegen

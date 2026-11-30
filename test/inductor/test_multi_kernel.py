@@ -31,6 +31,7 @@ from torch.testing._internal.inductor_utils import (
     IS_BIG_GPU,
     requires_triton,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 from torch.utils._triton import has_triton_stable_tma_api
 
 
@@ -121,14 +122,15 @@ class MultiKernelTest(TestCase):
         call = self._benchmark_lock_call(events)
         call.picked_kernel, call._recorded = 1, True
         call.run("arg")
-        self.assertIs(call.run, call._kernels[1].run)
-        # Args split across slices still need filtering, so that call stays unbound.
+        self.assertIs(call._bound_run, call._kernels[1].run)
+        self.assertNotIn("run", vars(call))
+        call.run("arg")
         split = self._benchmark_lock_call(events)
         split.arg_index = {i: [slice(0, 1), slice(2, 3)] for i in (0, 1)}
         split.picked_kernel, split._recorded = 0, True
         split.run("a", "b", "c")
-        self.assertNotIn("run", vars(split))
-        self.assertEqual(events, ["run_1", "run_0"])
+        self.assertIsNone(split._bound_run)
+        self.assertEqual(events, ["run_1", "run_1", "run_0"])
 
     @parametrize("baseline_us,picked", [(15, 0), (30, 1)])
     def test_tma_pick_needs_a_20us_baseline(self, baseline_us, picked):
@@ -338,7 +340,7 @@ class MultiKernelTest(TestCase):
         else:
             self.assertFalse(_contains_multi_kernel_code(wrapper_code))
 
-    @requires_triton()
+    @requires_cuda_and_triton
     @config.patch(
         {
             "bundle_triton_into_fx_graph_cache": True,
@@ -353,14 +355,13 @@ class MultiKernelTest(TestCase):
         # The warm compile rebuilds sub-kernels from the FX graph cache, and MultiKernelCall hashes their fn.cache_key.
         from torch._inductor import codecache
 
-        x = torch.rand(2, 1024, device=GPU_TYPE)
+        x = torch.rand(2, 1024, device="cuda")
         ref = torch.softmax(x, -1)
         for _ in range(2):
             codecache.PyCodeCache.cache_clear(purge=True)
             result, (code,) = run_and_get_code(torch.compile(torch.softmax), x, -1)
             self.assertEqual(result, ref)
             self.assertTrue(_contains_multi_kernel_code(code))
-        # Otherwise a cache miss on the second compile would pass without restoring any sub-kernel.
         self.assertGreater(
             counters["inductor"]["triton_bundler_load_static_autotuner"], 0
         )
@@ -389,7 +390,6 @@ class MultiKernelTest(TestCase):
             scale = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6)
             return (x.float() * scale).to(x.dtype) * weight
 
-        # This decoder reduction shape reproduces duplicate resolution.
         x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
         weight = torch.ones(
             4096, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True

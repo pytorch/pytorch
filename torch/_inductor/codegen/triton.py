@@ -3639,7 +3639,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._in_multi_kernel = False
         self._nvgemm_pdl_enabled = False
         self.per_subkernel_blocks: bool = per_subkernel_blocks
-        # None follows the global config; a bool pins this kernel to one side of the TMA choice.
         self.override_tensor_descriptor = override_tensor_descriptor
         self.override_host_side_tma = override_host_side_tma
         super().__init__(tiling, **kwargs)
@@ -3725,14 +3724,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     @property
     def tensor_descriptor_enabled(self) -> bool:
-        """Whether this kernel may emit tensor descriptors at all."""
         if self.override_tensor_descriptor is not None:
             return self.override_tensor_descriptor
         return config.triton.use_tensor_descriptor
 
     @property
     def host_side_tma_enabled(self) -> bool:
-        """Whether this kernel prefers host-built descriptors over in-kernel ones."""
         if self.override_host_side_tma is not None:
             return self.override_host_side_tma
         return config.triton.enable_host_side_tma
@@ -9432,7 +9429,10 @@ class TritonScheduling(SIMDScheduling):
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
-            async_compile.triton(subs_name, src_code, optional=optional)
+            if optional:
+                async_compile.triton(subs_name, src_code, optional=True)
+            else:
+                async_compile.triton(subs_name, src_code)
 
         # compile-on-one-rank: the artifact may be built on one machine and run on
         # another, so the wrapper must not embed an absolute cache path (it carries the
@@ -9446,17 +9446,21 @@ class TritonScheduling(SIMDScheduling):
         metadata_comment = f"# kernel path: {kernel_path}"
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
+        emit_kwargs: dict[str, Any] = {
+            "metadata": metadata_comment,
+            # A template is built with its one config already.
+            "pin_config": not isinstance(
+                kernel, torch._inductor.select_algorithm.TritonTemplateKernel
+            ),
+        }
+        if optional:
+            emit_kwargs["optional"] = True
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
             src_code,
             current_device.type,
-            metadata=metadata_comment,
-            # A template is built with its one config already.
-            pin_config=not isinstance(
-                kernel, torch._inductor.select_algorithm.TritonTemplateKernel
-            ),
-            optional=optional,
+            **emit_kwargs,
         )
 
     def define_kernel(self, src_code, node_schedule, kernel):
@@ -9667,14 +9671,13 @@ class TritonScheduling(SIMDScheduling):
             # Every unmeasured kernel keeps pointer loads, including a multi_kernel pool built below.
             kernel_kwargs = {**kernel_kwargs, **pins[0]}
             previous_nodes = V.graph.scheduler.previous_nodes
-            # Callers that keep one choice, such as mix-order reductions, and scans get no pool; host descriptors cannot materialize dynamic shapes.
-            # A kernel right after a PDL-enabled NVGEMM may launch with selective PDL, which no MultiKernel choice takes.
+            # Dynamic shapes cannot materialize host descriptors; PDL consumers need a single launch.
             if (
                 not allow_tma_variants
                 or is_scan
                 or kernel_features.numel.free_symbols
                 or kernel_features.reduction_numel.free_symbols
-                # better-benchmark on H100 and GB200 measured no TMA win at 2**23 elements or fewer, where picks follow timing noise.
+                # Small kernels see timing-noise picks without TMA gains.
                 or V.graph.sizevars.statically_known_leq(
                     kernel_features.numel * kernel_features.reduction_numel, 2**23
                 )
@@ -9688,7 +9691,6 @@ class TritonScheduling(SIMDScheduling):
                 pins = []
         kernel = kernel_type(*kernel_args, **kernel_kwargs)
         choices = self.add_multi_kernel_choices(kernel, kernel_args, kernel_kwargs)
-        # A multi_kernel pool was asked for explicitly.
         if len(choices) > 1 or not pins:
             return choices
         # The pinned choices replace that kernel, which Kernel.__init__ already counted.
@@ -9708,7 +9710,6 @@ class TritonScheduling(SIMDScheduling):
     def tensor_descriptor_variant_pins(
         device_props: DeviceProperties,
     ) -> list[dict[str, bool]]:
-        """TMA settings pinned on each choice of a pool, the non-TMA baseline first, or [] for no pool."""
         pool = config.triton.autotune_tensor_descriptor
         if (
             pool not in ("auto", "all")
@@ -9721,18 +9722,15 @@ class TritonScheduling(SIMDScheduling):
                 or device_props.major < 9
                 or not config.assume_aligned_inputs
             )
-            # Picking by measured time is what these forbid.
             or config.deterministic
             or torch.are_deterministic_algorithms_enabled()
             or config.batch_invariant
-            # These force a sub-kernel by index into multi_kernel's own order.
             or config.triton.multi_kernel > 1
-            # These wrappers do not support runtime multi-kernel dispatch.
             or config.cpp_wrapper
             or config.fx_wrapper
         ):
             return []
-        # Device-side TMA is opt-in: #187175 and #188823 measure it behind the baseline everywhere.
+        # Device-side TMA is opt-in under "all" (#187175, #188823).
         pins = [
             {"override_tensor_descriptor": False},
             {"override_tensor_descriptor": True, "override_host_side_tma": True},
