@@ -53,8 +53,6 @@ _PARTIAL_PASS_THROUGH_REDUCE_OPS = ("sum", "avg", "min", "max")
         aten.detach.default,
         aten.detach_.default,
         aten.alias.default,
-        aten.fill_.Scalar,
-        aten.view.dtype,
         aten.zero_.default,
         prims.view_of.default,
     ],
@@ -77,6 +75,52 @@ def propagate_single_input_single_dim_strategy(
     ]
     for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
         strategies.append([Partial(reduce_op), Partial(reduce_op)])
+    return strategies
+
+
+@register_single_dim_strategy(
+    aten.fill_.Scalar,
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def fill_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Every rank writes the same value, so only idempotent reductions pass through.
+
+    A pending Partial("sum") would reduce to world_size * value.
+    """
+    input_meta = cast(TensorMeta, args_schema[0])
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
+        for dim in range(len(input_meta.shape))
+    ]
+    for reduce_op in ("avg", "min", "max"):
+        strategies.append([Partial(reduce_op), Partial(reduce_op)])
+    return strategies
+
+
+@register_single_dim_strategy(
+    aten.view.dtype,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def view_dtype_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Reinterpreting bits does not commute with any reduction.
+
+    Partial placements pass through only when the dtype is unchanged.
+    """
+    input_meta = cast(TensorMeta, args_schema[0])
+    strategies: list[list[Placement | _ShardingPlaceholder]] = [
+        [_ShardingPlaceholder(dim), _ShardingPlaceholder(dim)]
+        for dim in range(len(input_meta.shape))
+    ]
+    if args_schema[1] == input_meta.dtype:
+        for reduce_op in _PARTIAL_PASS_THROUGH_REDUCE_OPS:
+            strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
 
 
