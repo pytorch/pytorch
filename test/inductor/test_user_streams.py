@@ -2616,7 +2616,7 @@ class TestStreamIdentity(InductorTestCase):
         device_module.synchronize()
         result, (code,) = run_and_get_code(torch.compile(fn), x)
         expected = fn(x)
-        device_module.synchronize()
+        torch.accelerator.synchronize()
 
         self.assertEqual(result, expected)
         self.assertIn("_get_stream_by_index", code)
