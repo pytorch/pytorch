@@ -468,7 +468,6 @@
   "test/lazy/test_ts_opinfo.py",
   "test/mobile/test_bytecode.py",
   "test/mobile/test_upgrader_codegen.py",
-  "test/nn/test_pooling.py",
   "test/package/test_analyze.py",
   "test/package/test_directory_reader.py",
   "test/package/test_load_bc_packages.py",
