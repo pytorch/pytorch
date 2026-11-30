@@ -3331,7 +3331,7 @@ class BuiltinVariable(TypeVariable):
         else:
             from .builder import SourcelessBuilder
 
-            result = SourcelessBuilder.create_internal_fake_id(id(arg))
+            result = SourcelessBuilder.create_internal_fake_id(id(arg), obj=arg)
         if (legacy := variables.functions._legacy_deepcopy) is not None:
             if tx.f_globals is legacy.__globals__ or isinstance(
                 arg, (ConstDictVariable, ListVariable)

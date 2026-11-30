@@ -303,6 +303,8 @@ class SideEffects:
             ],
         ]
         | None = None,
+        *,
+        mutated_dict_sources: OrderedSet[Source] | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -335,7 +337,9 @@ class SideEffects:
         # mutations, var.source for value mutations (list/dict/etc).
         self.mutated_sources: OrderedSet[Source] = OrderedSet()
         # An escaping namespace iterator must see any aliased dictionary writes.
-        self.mutated_dict_sources: OrderedSet[Source] = OrderedSet()
+        self.mutated_dict_sources: OrderedSet[Source] = (
+            mutated_dict_sources or OrderedSet()
+        )
 
         # Deferred side-effect checking for nullified attribute mutations.
         # Maps (vt_id, attr_name) → (original_value, current_value).
@@ -474,9 +478,10 @@ class SideEffects:
         ref = self.output_graph_weakref()
         if ref is None:
             raise AssertionError("output_graph weakref is dead during clone")
-        clone = self.__class__(
+        return self.__class__(
             output_graph=ref,
             id_to_variable=dict(self.id_to_variable),
+            mutated_dict_sources=self.mutated_dict_sources.copy(),
             store_attr_mutations={
                 k: dict(v) for k, v in self.store_attr_mutations.items()
             },
@@ -488,8 +493,6 @@ class SideEffects:
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
         )
-        clone.mutated_dict_sources = self.mutated_dict_sources.copy()
-        return clone
 
     def __contains__(self, item: object) -> bool:
         return id(item) in self.id_to_variable
