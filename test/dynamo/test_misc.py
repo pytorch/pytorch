@@ -18185,8 +18185,10 @@ A.last
         # a source (_compile_local_instance_call covers that path). The getter
         # returned here reaches cls.method with no source instead. If Dynamo
         # learns to source a class dict behind a metaclass like _Meta (see
-        # gh-202448), these tests stop reaching the sourceless path and their
-        # graph-break assertions fail rather than pass silently.
+        # gh-202448), these tests stop reaching the sourceless path: the
+        # *_graph_breaks tests then fail on their gb_type assertions, while
+        # test_sourceless_bound_method_in_closure, which makes none, would keep
+        # passing.
         #
         # _Meta shadows __dict__ with a property, so Dynamo cannot source the
         # class dict of _Holder.

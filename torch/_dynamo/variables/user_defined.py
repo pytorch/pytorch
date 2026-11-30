@@ -3869,19 +3869,22 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         """Bind fn, the function that `name` resolves to on type(self.value), to self.
 
         An object constructed during tracing has no source of its own, so when
-        `name` is on its class MRO the method is sourced through the class (see
-        build_mro_method). The lookup reads the class dicts without running user
-        code, and skips a function found only on the metaclass (e.g. EnumType's
-        __getattr__ on Python < 3.12), which no MRO source can name. Every
-        other case keeps building fn off the builder with fn_source, so the
-        accessor guard is not installed eagerly.
+        fn is the entry for `name` on its class MRO, the method is sourced
+        through the class (see build_mro_method). The lookup reads the class
+        dicts without running user code. It skips a function found only on the
+        metaclass (e.g. EnumType's __getattr__ on Python < 3.12), which no MRO
+        source can name, and a caller's substitute for the class entry (e.g.
+        call_method's unpatched_nn_module_init), whose code and closure the
+        class entry's source would not describe. Every other case keeps building
+        fn off the builder with fn_source, so the accessor guard is not
+        installed eagerly.
         """
         from .builder import VariableBuilder
 
         if (
             self.source is None
             and self.cls_source is not None
-            and self.lookup_class_mro_attr(name) is not NO_SUCH_SUBOBJ
+            and self.lookup_class_mro_attr(name) is fn
         ):
             return build_mro_method(
                 tx, fn, self.get_source_by_walking_mro(tx, name), self, method_source
@@ -4524,8 +4527,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 new_source = None
                 if self.source:
                     new_source = AttrSource(self.source, "__getattr__")
-                # See the note in tp_getattro_impl above: off the builder so
-                # the accessor guard is not installed eagerly.
+                # For an object with a source, bind_class_function builds the
+                # function off the builder (see the note in tp_getattro_impl
+                # above), so the accessor guard is not installed eagerly.
                 out = self.bind_class_function(
                     tx,
                     "__getattr__",

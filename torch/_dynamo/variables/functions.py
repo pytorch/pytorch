@@ -2114,6 +2114,17 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.

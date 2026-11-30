@@ -9940,64 +9940,53 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(n, 2)
 
     def test_locally_instantiated_method_rebind(self):
-        old_log = []
-        new_log = []
-
+        # Rebinding a method, classmethod or __enter__ on the class of an object
+        # built during tracing recompiles through that function's code guard.
+        # Nothing here mutates captured state, so no other guard forces the
+        # recompile.
         class Helper:
             def value(self):
-                old_log.append("old")
                 return 1
 
             @classmethod
             def cm_value(cls):
-                old_log.append("old_cm")
                 return 10
 
         def new_value(self):
-            new_log.append("new")
             return 2
 
         @classmethod
         def new_cm_value(cls):
-            new_log.append("new_cm")
             return 20
 
         class CM:
             def __enter__(self):
-                old_log.append("old_enter")
-                return self
+                return 100
 
             def __exit__(self, *args):
                 return False
 
         def new_enter(self):
-            new_log.append("new_enter")
-            return self
+            return 200
 
         def fn(x):
-            with CM():
-                return x + Helper().value() + Helper().cm_value()
+            with CM() as v:
+                return x + v + Helper().value() + Helper().cm_value()
 
         backend = torch._dynamo.testing.CompileCounterWithBackend("eager")
         compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        out1 = compiled(torch.ones(1))
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 111)
+        self.assertEqual(compiled(x), x + 111)
+        self.assertEqual(backend.frame_count, 1)
         Helper.value = new_value
-        out2 = compiled(torch.ones(1))
+        self.assertEqual(compiled(x), x + 112)
+        self.assertEqual(backend.frame_count, 2)
         Helper.cm_value = new_cm_value
-        out3 = compiled(torch.ones(1))
+        self.assertEqual(compiled(x), x + 122)
+        self.assertEqual(backend.frame_count, 3)
         CM.__enter__ = new_enter
-        out4 = compiled(torch.ones(1))
-
-        self.assertEqual(out1, torch.tensor([12.0]))
-        self.assertEqual(out2, torch.tensor([13.0]))
-        self.assertEqual(out3, torch.tensor([23.0]))
-        self.assertEqual(out4, torch.tensor([23.0]))
-        self.assertEqual(
-            old_log, ["old_enter", "old", "old_cm", "old_enter", "old_cm", "old_enter"]
-        )
-        self.assertEqual(
-            new_log, ["new", "new", "new_cm", "new_enter", "new", "new_cm"]
-        )
+        self.assertEqual(compiled(x), x + 222)
         self.assertEqual(backend.frame_count, 4)
 
     def test_lru_cache_method_closure_mutation(self):
@@ -10027,7 +10016,7 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
         class Desc:
             def __get__(self, obj, objtype=None):
-                log.append("desc1")
+                log.append("desc")
                 return 2
 
         class Helper:
@@ -10037,12 +10026,31 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 log.append(f"getattr:{name}")
                 return 1
 
+        def fn(x):
+            return x + Helper().missing + Helper().desc
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
+        self.assertEqual(log, ["getattr:missing", "desc"])
+
+    def test_getattr_and_descriptor_get_rebind(self):
+        # Rebinding __getattr__ or a descriptor's __get__ recompiles through
+        # its code guard. Nothing here mutates captured state, so no other
+        # guard forces the recompile.
+        class Desc:
+            def __get__(self, obj, objtype=None):
+                return 2
+
+        class Helper:
+            desc = Desc()
+
+            def __getattr__(self, name):
+                return 1
+
         def new_get(self, obj, objtype=None):
-            log.append("desc2")
             return 20
 
         def new_getattr(self, name):
-            log.append(f"getattr2:{name}")
             return 100
 
         def fn(x):
@@ -10050,30 +10058,16 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
-        self.assertEqual(compiled(torch.ones(1)), torch.tensor([4.0]))
-
-        count_before = counter.frame_count
+        x = torch.zeros(1)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(compiled(x), x + 3)
+        self.assertEqual(counter.frame_count, 1)
         Desc.__get__ = new_get
-        self.assertEqual(compiled(torch.ones(1)), torch.tensor([22.0]))
-        self.assertEqual(counter.frame_count, count_before + 1)
-
+        self.assertEqual(compiled(x), x + 21)
+        self.assertEqual(counter.frame_count, 2)
         Helper.__getattr__ = new_getattr
-        self.assertEqual(compiled(torch.ones(1)), torch.tensor([121.0]))
-        self.assertEqual(counter.frame_count, count_before + 2)
-        self.assertEqual(
-            log,
-            [
-                "getattr:missing",
-                "desc1",
-                "getattr:missing",
-                "desc1",
-                "getattr:missing",
-                "desc2",
-                "getattr2:missing",
-                "desc2",
-            ],
-        )
+        self.assertEqual(compiled(x), x + 120)
+        self.assertEqual(counter.frame_count, 3)
 
     def test_sourceless_inherited_class_attr_metaclass_shadow_recompiles(self):
         class Meta(type):
@@ -10254,12 +10248,9 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("built_in_graph", [True, False])
     def test_compiled_method_held_across_graph_break(self, built_in_graph):
-        # A bound torch.compile-wrapped method that is live at a graph break is
-        # reconstructed there. It must come back bound to its object, not as
-        # the unbound wrapper in Holder.__dict__["meth"], which the resumed call
-        # would invoke without self. built_in_graph=True builds the object
-        # inside the compiled function, the case this PR newly sources through
-        # its class; False passes it in.
+        # A bound torch.compile-wrapped method that is live at a graph break must
+        # not be rebuilt from the unbound wrapper in Holder.__dict__["meth"],
+        # which the resumed call would invoke without self.
         class Holder:
             def __init__(self):
                 self.k = 1
@@ -10271,13 +10262,53 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
         def fn(h, x):
             if h is None:
                 h = Holder()
+            y = x * 2
             m = h.meth
             torch._dynamo.graph_break()
-            return m(x)
+            return m(y)
 
         h = None if built_in_graph else Holder()
         x = torch.ones(2)
-        self.assertEqual(torch.compile(fn, backend="eager")(h, x), fn(h, x))
+        counter = torch._dynamo.testing.CompileCounter()
+        self.assertEqual(torch.compile(fn, backend=counter)(h, x), fn(h, x))
+        if built_in_graph:
+            # The method of an object built in the graph has no source, and
+            # WrapperUserMethodVariable cannot reconstruct it, so Dynamo runs
+            # the frame eagerly rather than rebuild it from the class dict.
+            self.assertEqual(counter.frame_count, 0)
+        else:
+            # Passed in, the method is reconstructed from its attribute source
+            # (h.meth): one graph before the break, one for the resumed call.
+            self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("built_in_graph", [True, False])
+    def test_compiled_classmethod_call_graph_breaks(self, built_in_graph):
+        # A classmethod over a torch.compile wrapper binds the wrapper to the
+        # class. Dynamo cannot inline that bound wrapper: it graph-breaks on the
+        # call instead of failing internally, and the default mode falls back
+        # to eager.
+        class Helper:
+            value = 3
+
+            @classmethod
+            @torch.compile(backend="eager")
+            def method(cls, x):
+                return x + cls.value
+
+        def caller(h, x):
+            if h is None:
+                h = Helper()
+            return h.method(x) * 2
+
+        h = None if built_in_graph else Helper()
+        x = torch.tensor([1.0, 2.0])
+        self.assertEqual(
+            torch.compile(caller, backend="eager")(h, x), torch.tensor([8.0, 10.0])
+        )
+        torch._dynamo.reset()
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            torch.compile(caller, backend="eager", fullgraph=True)(h, x)
+        self.assertEqual(ctx.exception.gb_type, "Call to a wrapped bound method")
 
 
 _FUNCTION_DEVICE_TEST_BASES = (FunctionTestsCudaOnly, FunctionTestsDevice)
