@@ -2344,12 +2344,13 @@ class PrecompileSession(Generic[_P, _R]):
                 # Inductor's code also calls the ops a post-grad pass inserted,
                 # and those of the backward.
                 compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
-                on = False
+                flags: list[bool] = []
                 for result in (c.result for c in compiled if c is not None):
                     if isinstance(result, CompiledFxGraph):
                         names |= _called_op_names(result.source_code)
-                        on |= result.cudagraph_info is not None
-                        cudagraph_config[backend_id] = {"triton.cudagraphs": on}
+                        flags.append(result.cudagraph_info is not None)
+                if flags:
+                    cudagraph_config[backend_id] = {"triton.cudagraphs": any(flags)}
             for n in names:
                 op_devices.setdefault(n, set()).update(
                     package.device_types.get(backend_id, ())
