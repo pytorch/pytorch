@@ -514,8 +514,8 @@ class TestTritonHeuristics(TestCase):
 
         self.assertEqual(result, configs)
 
-    @parametrize("cc,xblock,num_warps", [(90, 1024, 4), (100, 2048, 2), (103, 1024, 4)])
-    def test_tma_pointwise_config_is_sm100_specific(self, cc, xblock, num_warps):
+    @parametrize("cc", [90, 100, 103])
+    def test_tma_pointwise_config_uses_wide_two_warp_block(self, cc):
         device = DeviceProperties(
             type="cuda",
             index=0,
@@ -533,8 +533,8 @@ class TestTritonHeuristics(TestCase):
         )
 
         self.assertEqual(len(configs), 1)
-        self.assertEqual(configs[0].kwargs["XBLOCK"], xblock)
-        self.assertEqual(configs[0].num_warps, num_warps)
+        self.assertEqual(configs[0].kwargs["XBLOCK"], 2048)
+        self.assertEqual(configs[0].num_warps, 2)
 
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(
