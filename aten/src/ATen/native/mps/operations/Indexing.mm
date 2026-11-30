@@ -952,15 +952,25 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
               " and self on ",
               self.device());
   TORCH_CHECK(mask.scalar_type() == kBool, "expected mask dtype to be Bool but got ", mask.scalar_type());
-  TORCH_CHECK(std::in_range<uint32_t>(self.numel()),
-              "masked_fill not supported for tensors of more than 2**32 elements");
   c10::MaybeOwned<Tensor> b_mask = expand_inplace(self, mask, "masked_fill_");
   auto stream = getCurrentMPSStream();
   const bool is_dense = self.is_contiguous() && b_mask->is_contiguous();
-  const bool is_dense_broadcast = is_dense_broadcastable(mask, self);
+  // The broadcast kernel wraps a 32-bit thread index around the mask
+  const bool is_dense_broadcast = is_dense_broadcastable(mask, self) && std::in_range<uint32_t>(mask.numel());
   const auto flavor = is_dense ? "dense" : is_dense_broadcast ? "broadcast" : "strided";
-  TORCH_CHECK(is_dense || is_dense_broadcast || offsetsFitIn<int32_t>(self, *b_mask),
-              "masked_fill: non-contiguous tensors whose offsets exceed 2**31 are not supported on MPS");
+  // The strided kernel computes 32-bit offsets, so larger tensors are halved along the dim with the largest extent
+  // until they fit it or another kernel. A zero stride counts as one, so that expanded dims are halved too
+  if (!is_dense && !is_dense_broadcast && !offsetsFitIn<int32_t>(self, *b_mask)) {
+    const auto dim = std::ranges::max(std::views::iota(int64_t{0}, self.dim()), {}, [&](int64_t d) {
+      return (self.size(d) - 1) * std::max({self.stride(d), b_mask->stride(d), int64_t{1}});
+    });
+    const auto mask_dim = dim - self.dim() + mask.dim();
+    auto halves = self.chunk(2, dim);
+    const auto masks = mask_dim >= 0 && mask.size(mask_dim) > 1 ? mask.chunk(2, mask_dim) : std::vector{mask, mask};
+    masked_fill__mps(halves[0], masks[0], value);
+    masked_fill__mps(halves[1], masks[1], value);
+    return self;
+  }
   auto fillPSO = lib.getPipelineStateForFunc(
       fmt::format("masked_fill_scalar_{}_{}", flavor, getBitSizeString(self.scalar_type())));
   dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -982,7 +992,16 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
                     b_mask->strides(),
                     self.ndimension());
       }
-      mtl_dispatch1DJob(computeEncoder, fillPSO, self.numel());
+      // Each chunk rebinds self, and a dense mask, at its first element. It holds whole mask periods, so the broadcast
+      // kernel's wrapped mask index needs no offset
+      const int64_t period = is_dense_broadcast ? mask.numel() : 1;
+      const auto rebind = [&](int64_t offset) {
+        [computeEncoder setBufferOffset:(self.storage_offset() + offset) * self.element_size() atIndex:0];
+        if (is_dense) {
+          [computeEncoder setBufferOffset:b_mask->storage_offset() + offset atIndex:1];
+        }
+      };
+      mtl_dispatch1DJobChunked(computeEncoder, fillPSO, self.numel(), rebind, UINT32_MAX / period * period);
     }
   });
 

@@ -21,6 +21,8 @@ from torch.testing._internal.common_device_type import (
     dtypesIfXPU,
     expectedFailureMPS,
     instantiate_device_type_tests,
+    largeMPSBufferTest,
+    largeTensorTest,
     onlyAccelerator,
     skipCUDAIf,
     skipXLA,
@@ -1087,6 +1089,20 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(a[1, -2], 1)
         self.assertEqual(a[-1, -1], 14)
         self.assertEqual(a[0, -1], 1)
+
+    @serialTest()
+    @largeMPSBufferTest("5GB")
+    @largeTensorTest(lambda self, device, layout: (9 if layout == "dense" else 5) << 30)
+    @parametrize("layout", ["dense", "broadcast", "strided"])
+    def test_masked_fill_large_tensor(self, device, layout):
+        # Just over 2**32 elements; the dense mask is full-size (4GB more) and varies along dim 0, the others along dim 1
+        x = torch.zeros(2**16 + 16, 2**16, dtype=torch.int8, device=device)
+        x = x.T if layout == "strided" else x
+        dim = 0 if layout == "dense" else 1
+        mask = torch.arange(x.shape[dim], device=device) % 3 == 0
+        x.masked_fill_(mask[:, None].expand_as(x).clone() if dim == 0 else mask, 1)
+        self.assertEqual(x.amin(1 - dim), mask.to(x.dtype))
+        self.assertEqual(x.amax(1 - dim), mask.to(x.dtype))
 
     def test_index_put_accumulate_expanded_values(self, device):
         # Checks the issue (originally found on cuda) on gpu:
