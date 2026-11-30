@@ -3986,31 +3986,22 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             mro_attr_source(tx, cls, self.cls_source, name, raw_metadata=True)
             mro_attr_source(tx, cls, self.cls_source, "__getattr__", raw_metadata=True)
         effects = tx.output.side_effects
-        if (
-            not self.source
-            or is_constant_source(self.source)
-            or any(
-                effects.has_pending_mutation_of_attr(self, attr)
-                for attr in (name, "__dict__")
-            )
+        if not self.source or is_constant_source(self.source):
+            return
+        if any(
+            effects.has_pending_mutation_of_attr(self, attr)
+            for attr in (name, "__dict__")
         ):
             return
         # Guard storage rather than re-running a user getter while building/checking guards.
         offset = type.__dict__["__dictoffset__"].__get__(cls)
+        namespace = self.lookup_class_mro_attr("__dict__")
         if not guard_mro or (
-            offset
-            and not isinstance(
-                self.lookup_class_mro_attr("__dict__"), types.GetSetDescriptorType
-            )
+            offset and not isinstance(namespace, types.GetSetDescriptorType)
         ):
-            # Preserve the presence guard when class metadata or storage access is customized.
-            install_guard(
-                self.source.make_guard(
-                    functools.partial(GuardBuilder.HASATTR, attr=name)
-                )
-            )
-            return
-        if offset and name not in object.__getattribute__(self.value, "__dict__"):
+            guard = functools.partial(GuardBuilder.HASATTR, attr=name)
+            install_guard(self.source.make_guard(guard))
+        elif offset and name not in object.__getattribute__(self.value, "__dict__"):
             install_not_in_instance_dict_guard(self.source, name)
 
     def generic_getattr(
@@ -4020,10 +4011,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         *,
         use_getattr_hook: bool = False,
     ) -> VariableTracker:
-        """Look up an attribute in descriptors and instance storage.
+        """Dynamo implementation of CPython's PyObject_GenericGetAttr.
 
-        Only ordinary attribute access dispatches to __getattr__ on a miss.
-        Explicit object.__getattribute__ and super().__getattribute__ raise directly.
+        This mirrors object.__getattribute__ and is called from:
+        - tp_getattro_impl (for objects without a custom __getattribute__)
+        - SuperVariable.call_method (when super().__getattribute__() resolves
+          to object.__getattribute__)
+
+        The algorithm: MRO walk → data descriptor → instance __dict__ →
+        non-data descriptor / plain class attr → dynamic fallback →
+        __getattr__ → AttributeError. Only ordinary lookup dispatches to __getattr__.
         """
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
@@ -4076,19 +4073,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     return out
             if isinstance(type_attr, types.MemberDescriptorType):
                 effects = tx.output.side_effects
-                if effects.store_attr_mutations:
-                    cls = self._class_vt(tx)
-                    keys = (name, "__getattr__", "__getattribute__")
-                    if isinstance(cls, UserDefinedClassVariable) and any(
-                        cls.pending_setattr_owner(tx, key) for key in keys
-                    ):
-                        unimplemented(
-                            gb_type="Slot lookup after a class mutation",
-                            context=f"slot={name}",
-                            explanation="Move the class write outside the compiled region before reading this slot.",
-                            hints=[],
-                        )
-                if effects.has_pending_mutation_of_attr(self, name):
+                if effects.has_pending_mutation_of_attr(
+                    self, name, AttrMutationKind.GENERIC_SETATTR
+                ):
                     value = effects.load_attr(self, name, deleted_ok=True)
                     present = not isinstance(value, variables.DeletedVariable)
                 else:
@@ -4102,6 +4089,26 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                             GuardBuilder.SLOT_PRESENCE, name=name, present=present
                         )
                         install_guard(self.source.make_guard(guard))
+                if effects.store_attr_mutations:
+                    keys = {name, "__getattribute__"}
+                    if use_getattr_hook and present is False:
+                        keys.add("__getattr__")
+                    for base, namespace in iter_mro_static_dicts(self.value_type):
+                        if base in effects and not keys.isdisjoint(
+                            effects.store_attr_mutations.get(effects[base], ())
+                        ):
+                            unimplemented(
+                                gb_type="Slot lookup after a class mutation",
+                                context=f"slot={name}",
+                                explanation="Dynamo cannot resolve the slot after a pending write to its descriptor or lookup hook.",
+                                hints=[
+                                    "Move the class write outside the compiled region before reading this slot.",
+                                    *graph_break_hints.SUPPORTABLE,
+                                ],
+                            )
+                        keys.difference_update(namespace)
+                        if not keys:
+                            break
                 if present is False:
                     self.guard_attribute_absence(tx, name)
                     if use_getattr_hook:
@@ -4114,7 +4121,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ordered = isinstance(self, UserDefinedOrderedDictVariable)
         if ordered and self.lookup_tp_method(name) is not None:
             namespace = self.lookup_class_mro_attr("__dict__")
-            if namespace is not vars(collections.OrderedDict)["__dict__"]:
+            # A mixin can supply the instance-dict getset before OrderedDict.
+            if not (
+                isinstance(namespace, types.GetSetDescriptorType)
+                and namespace.__name__ == "__dict__"
+                and type.__subclasscheck__(namespace.__objclass__, self.value_type)
+            ):
                 self.unsupported_instance_state(f"{name} (custom __dict__)")
             if self._object_has_getattribute:
                 if (
@@ -4129,15 +4141,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 selected = mro_attr_source(tx, self.value_type, cls, name)
                 if selected is None:
                     self.unsupported_instance_state(f"{name} (unresolved owner)")
-                install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
                 ns = object.__getattribute__(self.value, "__dict__")
                 source = GenericAttrSource(self.source, "__dict__")
                 if type(ns) is not dict or any(type(key) is not str for key in ns):
                     self.unsupported_instance_state(f"{name} (opaque instance keys)")
                 install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
-                # Testing membership on a later colliding key could call user equality.
-                rule = GuardBuilder.DICT_VERSION if ns else GuardBuilder.SEQUENCE_LENGTH
-                install_guard(source.make_guard(rule))
+                # Positional checks reject colliding keys without calling user equality.
+                tx.output.guard_on_key_order.add(source)
+                install_guard(source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
                 if name in ns:
                     shadow = DictGetItemSource(source, name)
                     return VariableTracker.build(tx, ns[name], shadow)
@@ -4567,7 +4579,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     self.cls_source
                 ):
                     mro_attr_source(tx, self.value_type, self.cls_source, name)
-                # A traced deletion may leave the name present in the live dictionary.
+                # Install before inlining so nested graph breaks preserve the guard.
+                # A traced deletion may leave the name present in the live dict.
                 if (
                     self.source
                     and not is_constant_source(self.source)
@@ -4674,8 +4687,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if type_hash is None:
                 raise_type_error(tx, f"unhashable type: '{obj_type.__name__}'")
             if cls is object:
-                # object.__hash__ — identity hash, handled below
-                break
+                return super().tp_hash_impl(tx)
             if isinstance(type_hash, types.FunctionType):
                 # Python __hash__: trace into it via resolve_type_attr.
                 method_var = self.resolve_type_attr(
@@ -4742,9 +4754,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self._base_methods is not None:
             # self is-a base VT (multiple inheritance); use its hash on self.
             return super().tp_hash_impl(tx)
-        # hash(self.value) calls the real tp_hash — handles both
-        # object.__hash__ (identity) and builtin-inherited C hashes
-        # (e.g. IntEnum inheriting int.__hash__).
         return hash(self.value), False
 
     def tp_richcompare_impl(
