@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from torch import SymBool, SymFloat, SymInt
-    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, NumberType
     from torch.fx import GraphModule
     from torch.fx.node import Node
     from torch.nn.functional import ScalingType  # type: ignore[attr-defined]
@@ -992,6 +992,14 @@ def decode_device(device: torch.device | None | str) -> torch.device:
         device_interface = get_interface_for_device(device.type)
         return torch.device(device.type, index=device_interface.Worker.current_device())
     return device
+
+
+def round_scalar_to_dtype(value: NumberType, dtype: torch.dtype) -> NumberType:
+    """Convert a known Python scalar to a dtype, independently of the default device."""
+    # When FakeTensorMode avoids device initialization, moving a CPU literal
+    # to an accelerator can drop its value and leave item() with an unbacked
+    # symbol. See NOTE: [torch.tensor, lift_fresh, and device movement].
+    return torch.tensor(value, dtype=dtype, device="cpu").item()
 
 
 def sympy_product(it: Iterable[sympy.Expr]) -> sympy.Expr:
