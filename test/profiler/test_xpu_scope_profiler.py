@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections import defaultdict
@@ -9,6 +11,7 @@ from pathlib import Path
 
 import torch
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
     preserves_unittest_skip_marks,
     run_tests,
     TEST_XPU,
@@ -19,6 +22,7 @@ from torch.testing._internal.common_utils import (
 Verbose = False
 
 
+@instantiate_parametrized_tests
 @preserves_unittest_skip_marks()
 class XpuScopeProfilerTest(TestCase):
     def __init__(self, arg):
@@ -181,6 +185,38 @@ class XpuScopeProfilerTest(TestCase):
             event.key.startswith("metrics: ") for event in p.key_averages()
         )
         self.assertTrue(count_metrics > 0)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_scope_profiler_left_running_at_exit(self):
+        if not self.required_env_setting():
+            self.skipTest("ZET_ENABLE_METRICS not set")
+
+        if not self.required_paranoid_settings():
+            self.skipTest("paranoid settings missing")
+
+        script = """
+import json
+import sys
+import torch
+from torch.profiler import profile, ProfilerActivity
+profiler = profile(activities=[
+    ProfilerActivity.CPU,
+    {ProfilerActivity.XPU: json.loads(sys.argv[1])},
+])
+profiler.start()
+tensor = torch.randn(64, 64, device="xpu")
+(tensor @ tensor).sum().item()
+print("scope_workload_completed", flush=True)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script, json.dumps(self.metrics_names)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "MALLOC_PERTURB_": "165"},
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("scope_workload_completed", proc.stdout)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_activity_type_filter_does_not_enable_scope_profiler(self):

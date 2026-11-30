@@ -12,6 +12,7 @@
 #include "XpuptiActivityBuffer.h"
 #include "XpuptiProfilerMacros.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -24,6 +25,20 @@
 namespace KINETO_NAMESPACE {
 
 constexpr std::size_t kBufSize(4 * 1024 * 1024);
+
+namespace {
+std::atomic<bool> ptiFinalizing{false};
+
+struct PtiLifetime {
+  ~PtiLifetime() {
+    ptiFinalizing.store(true);
+  }
+};
+} // namespace
+
+bool XpuptiActivityApi::isFinalizing() {
+  return ptiFinalizing.load();
+}
 
 XpuptiActivityApi& XpuptiActivityApi::singleton() {
   static XpuptiActivityApi instance;
@@ -244,6 +259,7 @@ void XpuptiActivityApi::enableXpuptiActivities(
     const ActivityTypeMask& selected_activities) {
   XPUPTI_CALL(ptiViewSetCallbacks(
       bufferRequestedTrampoline, bufferCompletedTrampoline));
+  static const PtiLifetime ptiLifetime;
 
   externalCorrelationEnabled_ = false;
   selected_activities.forEach([this](ActivityType activity) {

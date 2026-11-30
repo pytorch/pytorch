@@ -46,7 +46,9 @@ XpuptiActivityProfilerSession::XpuptiActivityProfilerSession(
 }
 
 XpuptiActivityProfilerSession::~XpuptiActivityProfilerSession() {
-  xpti_.clearActivities();
+  if (!XpuptiActivityApi::isFinalizing()) {
+    xpti_.clearActivities();
+  }
 }
 
 // =========== Session Public Methods ============= //
