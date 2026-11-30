@@ -473,10 +473,9 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
 // schema adapters.
 
 // Currently this only adapts the argument stack.
-// C++ default argument resolution will happen at compile time in the
-// torch/csrc/stable/ops.h header, so extensions always pass complete argument
-// lists for the version they build against's schema. As such, this is only
-// needed if a new argument is added to the schema
+// Historical wrappers pass complete build-schema argument lists, with C++
+// defaults resolved at compile time. Newer headers handle older runtimes by
+// marshaling a known old schema after checking the runtime ABI version.
 //
 // This is not declared in the stable shim.h,
 // so we **do not make any guarantees that the signature of this will not
@@ -550,20 +549,50 @@ class SchemaAdapterRegistry {
   });
 }
 
+// Simulated schema metadata, not a claim about actual PyTorch 2.17 headers.
+constexpr uint64_t kSchemaPocV17 = 0x0211000000000000ULL;
+
+torch::jit::Stack adapt_schema_poc_to_v17(
+    const c10::FunctionSchema& current_schema,
+    const StableIValue* extension_stack,
+    uint64_t extension_build_version,
+    uint64_t extension_target_version) {
+  const auto& args = current_schema.arguments();
+  const auto& returns = current_schema.returns();
+  TORCH_CHECK(
+      args.size() == 3 &&
+          args[0].real_type()->kind() == c10::TypeKind::TensorType &&
+          args[1].real_type()->kind() == c10::TypeKind::IntType &&
+          args[2].real_type()->kind() == c10::TypeKind::BoolType &&
+          returns.size() == 1 &&
+          returns[0].real_type()->kind() == c10::TypeKind::TensorType,
+      "schema PoC adapter expects (Tensor, int, bool) -> Tensor");
+  torch::jit::Stack result;
+  result.reserve(3);
+  for (const auto i : c10::irange(2)) {
+    result.push_back(to_ivalue(
+        args[i].real_type(),
+        extension_stack[i],
+        extension_build_version,
+        extension_target_version));
+  }
+  result.emplace_back(false);
+  return result;
+}
+
 } // namespace
 
-// Function to register test schema adapters for _test_schema_upgrader
+// Function to register test schema adapters for _test_schema_poc_v17
 // This demonstrates the adapter registration pattern (internal use only)
 static AOTITorchError _register_adapters() {
   // ** Schema adapters should be registered here**
   // Refer to https://github.com/pytorch/pytorch/pull/165284/ for an example.
-  //
-  // if (auto err = register_schema_adapter(
-  //         "aten::your_op",
-  //         VERSION_FOO, // applies to versions < VERSION_FOO
-  //         adapt_v1_to_vfoo)) {
-  //   return err;
-  // }
+  if (auto err = register_schema_adapter(
+          "_test_schema_poc_v17::example",
+          kSchemaPocV17,
+          adapt_schema_poc_to_v17)) {
+    return err;
+  }
   return AOTI_TORCH_SUCCESS;
 }
 
@@ -571,7 +600,7 @@ static AOTITorchError _register_adapters() {
 static struct AdapterInitializer {
   AdapterInitializer() {
     // Register the test adapters when the library loads
-    _register_adapters();
+    STABLE_TORCH_ERROR_CODE_CHECK(_register_adapters());
   }
 } adapter_initializer;
 
