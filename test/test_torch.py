@@ -4417,7 +4417,6 @@ class TestTorchDeviceType(TestCase):
 
     # FIXME: find a test suite for the masked scatter operator
     @onlyNativeDeviceTypes
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5286")
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16))
     def test_masked_scatter(self, device, dtype):
         dt = dtype
@@ -4442,11 +4441,12 @@ class TestTorchDeviceType(TestCase):
         dest_ones.masked_scatter_(mask, src_ones)
         self.assertEqual(dest_ones, dest_ones_expected, atol=0, rtol=0)
 
-        # Bound checking in CUDA is done inside a kernel
+        # Bound checking in CUDA and XPU is done inside a kernel
         # in order to avoid synchronization, but this means
-        # we can not clear the failures. So there is no way
-        # to test it then recover.
-        if self.device_type != 'cuda':
+        # we can not clear the failures (CUDA leaves a sticky error,
+        # XPU aborts the process at the next sync). So there is no
+        # way to test it then recover.
+        if self.device_type not in ('cuda', 'xpu'):
             # make src smaller. this should fail
             src = torch.zeros(num_copy - 1, dtype=dt, device=device)
             with self.assertRaises(RuntimeError):
@@ -8889,6 +8889,32 @@ class TestTorch(TestCase):
         serialized = pickle.dumps(a)
         b = pickle.loads(serialized)
         self.assertEqual(a, b)
+
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_generator_python_object_preservation(self):
+        with torch.library._scoped_library("_generator_preservation", "FRAGMENT") as lib:
+            lib.define("identity(Generator g) -> Generator")
+            lib.impl("identity", lambda g: g, "CompositeExplicitAutograd")
+            identity = torch.ops._generator_preservation.identity
+
+            gen = torch.Generator()
+            clone = gen.clone_state()
+            self.assertIsNot(clone, gen)
+            for obj in (gen, torch.default_generator, clone):
+                self.assertIs(identity(obj), obj)
+
+            class MyGenerator(torch.Generator):
+                pass
+
+            sub = MyGenerator()
+            self.assertIs(identity(sub), sub)
+
+            # Without native owners, a Python-only cycle is collectable.
+            sub.cycle = sub
+            ref = weakref.ref(sub)
+            del sub
+            gc.collect()
+            self.assertIsNone(ref())
 
     def test_generator_cpu(self):
         # test default generators are equal
