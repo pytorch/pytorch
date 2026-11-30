@@ -1693,6 +1693,8 @@ class VariableBuilder:
                 # values. Indices are cheap to save.
                 self.tx.output.guard_on_key_order.add(self.source)
 
+            ordered = istype(value, collections.OrderedDict)
+
             # We need all the keys to be hashable. We do this within the
             # HashableTracker class in hashable.py
             def build_key_value(
@@ -1700,14 +1702,8 @@ class VariableBuilder:
             ) -> tuple[VariableTracker, VariableTracker]:
                 base = self.get_source()
                 if all_const:
-                    # OrderedDict replay rebuilds linked order and must retain
-                    # the input key objects; plain dict replay can update in place.
-                    # Read values by literal key to avoid guarding input order.
-                    key_source = (
-                        ConstDictKeySource(base, i)
-                        if istype(value, collections.OrderedDict)
-                        else None
-                    )
+                    # Preserve key identity for OrderedDict replay, but read values by name.
+                    key_source = ConstDictKeySource(base, i) if ordered else None
                     key = ConstantVariable.create(k, source=key_source)
                     source_key = k
                 else:
@@ -2533,10 +2529,8 @@ class VariableBuilder:
                 )
                 owner_source = AttrSource(self.source, "__objclass__")
                 install_guard(owner_source.make_guard(GuardBuilder.BUILTIN_MATCH))
-                if isinstance(
-                    value.__self__,
-                    (types.GetSetDescriptorType, types.MemberDescriptorType),
-                ):
+                descriptors = (types.GetSetDescriptorType, types.MemberDescriptorType)
+                if isinstance(value.__self__, descriptors):
                     install_guard(obj_source.make_guard(GuardBuilder.ID_MATCH))
             obj_vt = VariableTracker.build(self.tx, value.__self__, obj_source)
             return MethodWrapperVariable(descriptor, obj_vt)
