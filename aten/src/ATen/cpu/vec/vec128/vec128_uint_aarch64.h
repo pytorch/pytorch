@@ -1,6 +1,9 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
+#if defined(_M_ARM64) && !defined(__clang__)
+#include <ATen/cpu/vec/vec128/vec128_int_aarch64.h>
+#endif
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
@@ -15,6 +18,10 @@ namespace at::vec {
 // namespace` which changes the name mangling, but can still be
 // accessed as `at::vec`.
 inline namespace CPU_CAPABILITY {
+
+#if defined(_M_ARM64) && !defined(__clang__)
+using uint = unsigned int;
+#endif
 
 #define VEC_UINT_NEON_TEMPLATE(vl, bit)                                       \
   template <>                                                                 \
@@ -225,7 +232,11 @@ Vectorized<uint8_t> Vectorized<uint8_t>::blend(
     const Vectorized<uint8_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint8_t maskArray[] = {
+#else
   uint8x16_t maskArray = {
+#endif
       (mask & 1LL) ? 0xFF : 0,
       (mask & 2LL) ? 0xFF : 0,
       (mask & 4LL) ? 0xFF : 0,
@@ -243,7 +254,11 @@ Vectorized<uint8_t> Vectorized<uint8_t>::blend(
       (mask & 16384LL) ? 0xFF : 0,
       (mask & 32768LL) ? 0xFF : 0};
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_u8(vld1q_u8(maskArray), b.values, a.values);
+#else
   return vbslq_u8(maskArray, b.values, a.values);
+#endif
 }
 
 #define VEC_UINT_NEON_OPS(vl, bit)                                             \
@@ -285,9 +300,15 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::arange(
     step_t step) {
   const Vectorized<uint8_t> base_vec(base);
   const Vectorized<uint8_t> step_vec(step);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint8_t step_sizes[] = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  return vmlaq_u8(base_vec, vld1q_u8(step_sizes), step_vec);
+#else
   const uint8x16_t step_sizes = {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   return vmlaq_u8(base_vec, step_sizes, step_vec);
+#endif
 }
 
 template <>
@@ -297,7 +318,11 @@ Vectorized<uint8_t> inline operator>>(
   uint8x16_t x = a;
   uint8x16_t bound = vdupq_n_u8(8);
   uint8x16_t z = vminq_u8(b, bound);
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vshlq_u8(x, vnegq_s8(vreinterpretq_s8_u8(z)));
+#else
   return x >> z;
+#endif
 }
 
 template <>
@@ -320,7 +345,11 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::set(
   } else {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint8_t maskArray[] = {
+#else
     uint8x16_t maskArray = {
+#endif
         static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
         static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
         static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
@@ -339,7 +368,11 @@ inline Vectorized<uint8_t> Vectorized<uint8_t>::set(
         0};
 
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_u8(vld1q_u8(maskArray), b.values, a.values);
+#else
     return vbslq_u8(maskArray, b.values, a.values);
+#endif
   }
 }
 
@@ -347,9 +380,13 @@ template <>
 Vectorized<uint8_t> inline operator/(
     const Vectorized<uint8_t>& a,
     const Vectorized<uint8_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return int_elementwise_binary_neon(a, b, std::divides<uint8_t>());
+#else
   uint8x16_t x = a;
   uint8x16_t y = b;
   return x / y;
+#endif
 }
 
 template <>

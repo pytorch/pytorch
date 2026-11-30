@@ -16,6 +16,23 @@ namespace at::vec {
 // accessed as `at::vec`.
 inline namespace CPU_CAPABILITY {
 
+#if defined(_M_ARM64) && !defined(__clang__)
+template <typename T, typename Op>
+inline Vectorized<T> int_elementwise_binary_neon(
+    const Vectorized<T>& a,
+    const Vectorized<T>& b,
+    Op op) {
+  __at_align__ T left[Vectorized<T>::size()];
+  __at_align__ T right[Vectorized<T>::size()];
+  a.store(left);
+  b.store(right);
+  for (const auto i : c10::irange(Vectorized<T>::size())) {
+    left[i] = op(left[i], right[i]);
+  }
+  return Vectorized<T>::loadu(left);
+}
+#endif
+
 #define VEC_INT_NEON_TEMPLATE(vl, bit)                                        \
   template <>                                                                 \
   struct is_vec_specialized_for<int##bit##_t> : std::bool_constant<true> {};  \
@@ -215,8 +232,12 @@ Vectorized<int8_t> inline operator*(
 
 template <>
 inline Vectorized<int64_t> operator~(const Vectorized<int64_t>& a) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vreinterpretq_s64_s32(vmvnq_s32(vreinterpretq_s32_s64(a)));
+#else
   int64x2_t val = a;
   return ~val;
+#endif
 }
 
 template <>
@@ -302,11 +323,19 @@ Vectorized<int64_t> Vectorized<int64_t>::blend(
     const Vectorized<int64_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint64_t maskArray[] = {
+#else
   uint64x2_t maskArray = {
+#endif
       (mask & 1LL) ? 0xFFFFFFFFFFFFFFFF : 0,
       (mask & 2LL) ? 0xFFFFFFFFFFFFFFFF : 0};
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s64(vld1q_u64(maskArray), b.values, a.values);
+#else
   return vbslq_s64(maskArray, b.values, a.values);
+#endif
 }
 
 template <int64_t mask>
@@ -315,13 +344,21 @@ Vectorized<int32_t> Vectorized<int32_t>::blend(
     const Vectorized<int32_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint32_t maskArray[] = {
+#else
   uint32x4_t maskArray = {
+#endif
       (mask & 1LL) ? 0xFFFFFFFF : 0,
       (mask & 2LL) ? 0xFFFFFFFF : 0,
       (mask & 4LL) ? 0xFFFFFFFF : 0,
       (mask & 8LL) ? 0xFFFFFFFF : 0};
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s32(vld1q_u32(maskArray), b.values, a.values);
+#else
   return vbslq_s32(maskArray, b.values, a.values);
+#endif
 }
 
 template <int64_t mask>
@@ -330,7 +367,11 @@ Vectorized<int16_t> Vectorized<int16_t>::blend(
     const Vectorized<int16_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint16_t maskArray[] = {
+#else
   uint16x8_t maskArray = {
+#endif
       (mask & 1LL) ? 0xFFFF : 0,
       (mask & 2LL) ? 0xFFFF : 0,
       (mask & 4LL) ? 0xFFFF : 0,
@@ -340,7 +381,11 @@ Vectorized<int16_t> Vectorized<int16_t>::blend(
       (mask & 64LL) ? 0xFFFF : 0,
       (mask & 128LL) ? 0xFFFF : 0};
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s16(vld1q_u16(maskArray), b.values, a.values);
+#else
   return vbslq_s16(maskArray, b.values, a.values);
+#endif
 }
 
 template <int64_t mask>
@@ -349,7 +394,11 @@ Vectorized<int8_t> Vectorized<int8_t>::blend(
     const Vectorized<int8_t>& b) {
   // Build an array of flags: each bit of element is 1 if the corresponding bit
   // in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint8_t maskArray[] = {
+#else
   uint8x16_t maskArray = {
+#endif
       (mask & 1LL) ? 0xFF : 0,
       (mask & 2LL) ? 0xFF : 0,
       (mask & 4LL) ? 0xFF : 0,
@@ -367,7 +416,11 @@ Vectorized<int8_t> Vectorized<int8_t>::blend(
       (mask & 16384LL) ? 0xFF : 0,
       (mask & 32768LL) ? 0xFF : 0};
   // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s8(vld1q_u8(maskArray), b.values, a.values);
+#else
   return vbslq_s8(maskArray, b.values, a.values);
+#endif
 }
 
 #define VEC_INT_NEON_OPS(vl, bit)                                             \
@@ -410,59 +463,91 @@ template <>
 Vectorized<int64_t> inline operator*(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return int_elementwise_binary_neon(a, b, [](int64_t x, int64_t y) {
+    return static_cast<int64_t>(static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
+  });
+#else
   int64x2_t x = a;
   int64x2_t y = b;
   return x * y;
+#endif
 }
 
 template <>
 Vectorized<int64_t> inline operator/(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return int_elementwise_binary_neon(a, b, std::divides<int64_t>());
+#else
   int64x2_t x = a;
   int64x2_t y = b;
   return x / y;
+#endif
 }
 
 template <>
 Vectorized<int32_t> inline operator/(
     const Vectorized<int32_t>& a,
     const Vectorized<int32_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return int_elementwise_binary_neon(a, b, std::divides<int32_t>());
+#else
   int32x4_t x = a;
   int32x4_t y = b;
   return x / y;
+#endif
 }
 
 inline int64_t Vectorized<int64_t>::reduce_max() const {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return std::max(vgetq_lane_s64(values, 0), vgetq_lane_s64(values, 1));
+#else
   return std::max(values[0], values[1]);
+#endif
 }
 
 template <>
 Vectorized<int64_t> inline minimum(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s64(vcltq_s64(a, b), a, b);
+#else
   int64x2_t x = a;
   int64x2_t y = b;
   return {std::min(x[0], y[0]), std::min(x[1], y[1])};
+#endif
 }
 
 template <>
 Vectorized<int64_t> inline maximum(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vbslq_s64(vcgtq_s64(a, b), a, b);
+#else
   int64x2_t x = a;
   int64x2_t y = b;
   return {std::max(x[0], y[0]), std::max(x[1], y[1])};
+#endif
 }
 
 template <typename step_t>
 inline Vectorized<int64_t> Vectorized<int64_t>::arange(
     int64_t base,
     step_t step) {
+#if defined(_M_ARM64) && !defined(__clang__)
+  return Vectorized<int64_t>(
+      base,
+      static_cast<int64_t>(static_cast<uint64_t>(base) + static_cast<uint64_t>(step)));
+#else
   const Vectorized<int64_t> base_vec(base);
   const Vectorized<int64_t> step_vec(step);
   const int64x2_t step_sizes = {0, 1};
   return base_vec.values + step_sizes * step_vec.values;
+#endif
 }
 
 template <typename step_t>
@@ -471,8 +556,13 @@ inline Vectorized<int32_t> Vectorized<int32_t>::arange(
     step_t step) {
   const Vectorized<int32_t> base_vec(base);
   const Vectorized<int32_t> step_vec(step);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const int32_t step_sizes[] = {0, 1, 2, 3};
+  return vmlaq_s32(base_vec, vld1q_s32(step_sizes), step_vec);
+#else
   const int32x4_t step_sizes = {0, 1, 2, 3};
   return vmlaq_s32(base_vec, step_sizes, step_vec);
+#endif
 }
 
 template <typename step_t>
@@ -481,17 +571,28 @@ inline Vectorized<int16_t> Vectorized<int16_t>::arange(
     step_t step) {
   const Vectorized<int16_t> base_vec(base);
   const Vectorized<int16_t> step_vec(step);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const int16_t step_sizes[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  return vmlaq_s16(base_vec, vld1q_s16(step_sizes), step_vec);
+#else
   const int16x8_t step_sizes = {0, 1, 2, 3, 4, 5, 6, 7};
   return vmlaq_s16(base_vec, step_sizes, step_vec);
+#endif
 }
 
 template <typename step_t>
 inline Vectorized<int8_t> Vectorized<int8_t>::arange(int8_t base, step_t step) {
   const Vectorized<int8_t> base_vec(base);
   const Vectorized<int8_t> step_vec(step);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const int8_t step_sizes[] = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  return vmlaq_s8(base_vec, vld1q_s8(step_sizes), step_vec);
+#else
   const int8x16_t step_sizes = {
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
   return vmlaq_s8(base_vec, step_sizes, step_vec);
+#endif
 }
 
 template <>
@@ -501,8 +602,15 @@ Vectorized<int64_t> inline operator>>(
   int64x2_t x = a;
   int64x2_t y = b;
   uint64x2_t u = vreinterpretq_u64_s64(y);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint64_t shifts[] = {
+      std::min(vgetq_lane_u64(u, 0), uint64_t(63)),
+      std::min(vgetq_lane_u64(u, 1), uint64_t(63))};
+  return vshlq_s64(x, vnegq_s64(vreinterpretq_s64_u64(vld1q_u64(shifts))));
+#else
   uint64x2_t z = {std::min(u[0], (uint64_t)63), std::min(u[1], (uint64_t)63)};
   return x >> vreinterpretq_s64_u64(z);
+#endif
 }
 
 template <>
@@ -513,7 +621,11 @@ Vectorized<int32_t> inline operator>>(
   int32x4_t y = b;
   uint32x4_t bound = vdupq_n_u32(31);
   uint32x4_t z = vminq_u32(vreinterpretq_u32_s32(y), bound);
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vshlq_s32(x, vnegq_s32(vreinterpretq_s32_u32(z)));
+#else
   return x >> vreinterpretq_s32_u32(z);
+#endif
 }
 
 template <>
@@ -524,7 +636,11 @@ Vectorized<int16_t> inline operator>>(
   int16x8_t y = b;
   uint16x8_t bound = vdupq_n_u16(15);
   uint16x8_t z = vminq_u16(vreinterpretq_u16_s16(y), bound);
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vshlq_s16(x, vnegq_s16(vreinterpretq_s16_u16(z)));
+#else
   return x >> vreinterpretq_s16_u16(z);
+#endif
 }
 
 template <>
@@ -535,7 +651,11 @@ Vectorized<int8_t> inline operator>>(
   int8x16_t y = b;
   uint8x16_t bound = vdupq_n_u8(7);
   int8x16_t z = vreinterpretq_s8_u8(vminq_u8(vreinterpretq_u8_s8(y), bound));
+#if defined(_M_ARM64) && !defined(__clang__)
+  return vshlq_s8(x, vnegq_s8(z));
+#else
   return x >> z;
+#endif
 }
 
 template <>
@@ -544,8 +664,15 @@ Vectorized<int64_t> inline operator<<(
     const Vectorized<int64_t>& b) {
   int64x2_t y = b;
   uint64x2_t u = vreinterpretq_u64_s64(y);
+#if defined(_M_ARM64) && !defined(__clang__)
+  const uint64_t shifts[] = {
+      std::min(vgetq_lane_u64(u, 0), uint64_t(64)),
+      std::min(vgetq_lane_u64(u, 1), uint64_t(64))};
+  return vshlq_s64(a, vreinterpretq_s64_u64(vld1q_u64(shifts)));
+#else
   uint64x2_t z = {std::min(u[0], (uint64_t)64), std::min(u[1], (uint64_t)64)};
   return vshlq_s64(a, vreinterpretq_s64_u64(z));
+#endif
 }
 
 template <>
@@ -587,8 +714,12 @@ inline Vectorized<int64_t> Vectorized<int64_t>::set(
   } else if (count >= 2) {
     return b;
   } else {
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vcombine_s64(vget_low_s64(b.values), vget_high_s64(a.values));
+#else
     int64x2_t c = {b.values[0], a.values[1]};
     return c;
+#endif
   }
 }
 
@@ -603,13 +734,21 @@ inline Vectorized<int32_t> Vectorized<int32_t>::set(
   } else {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint32_t maskArray[] = {
+#else
     uint32x4_t maskArray = {
+#endif
         (count >= 1LL) ? 0xFFFFFFFF : 0,
         (count >= 2LL) ? 0xFFFFFFFF : 0,
         (count >= 3LL) ? 0xFFFFFFFF : 0,
         0};
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_s32(vld1q_u32(maskArray), b.values, a.values);
+#else
     return vbslq_s32(maskArray, b.values, a.values);
+#endif
   }
 }
 
@@ -624,7 +763,11 @@ inline Vectorized<int16_t> Vectorized<int16_t>::set(
   } else {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint16_t maskArray[] = {
+#else
     uint16x8_t maskArray = {
+#endif
         static_cast<uint16_t>((count >= 1LL) ? 0xFFFF : 0),
         static_cast<uint16_t>((count >= 2LL) ? 0xFFFF : 0),
         static_cast<uint16_t>((count >= 3LL) ? 0xFFFF : 0),
@@ -634,7 +777,11 @@ inline Vectorized<int16_t> Vectorized<int16_t>::set(
         static_cast<uint16_t>((count >= 7LL) ? 0xFFFF : 0),
         0};
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_s16(vld1q_u16(maskArray), b.values, a.values);
+#else
     return vbslq_s16(maskArray, b.values, a.values);
+#endif
   }
 }
 
@@ -649,7 +796,11 @@ inline Vectorized<int8_t> Vectorized<int8_t>::set(
   } else {
     // Build an array of flags: each bit of element is 1 if the corresponding
     // bit in 'mask' is set, 0 otherwise.
+#if defined(_M_ARM64) && !defined(__clang__)
+    const uint8_t maskArray[] = {
+#else
     uint8x16_t maskArray = {
+#endif
         static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
         static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
         static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
@@ -668,7 +819,11 @@ inline Vectorized<int8_t> Vectorized<int8_t>::set(
         0};
 
     // Use BSL to select elements from b where the mask is 1, else from a
+#if defined(_M_ARM64) && !defined(__clang__)
+    return vbslq_s8(vld1q_u8(maskArray), b.values, a.values);
+#else
     return vbslq_s8(maskArray, b.values, a.values);
+#endif
   }
 }
 
