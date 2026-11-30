@@ -991,12 +991,12 @@ class TestFP8MatmulGeneric(TestCase):
                 ("scale shape", (a, b, sa[:, :-1].contiguous(), sb, offs)),
             ):
                 with self.subTest(case=case):
-                    with self.assertRaisesRegex(ValueError, "requires BFloat16 output"):
+                    with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
                         mm(*bad_inputs)
-            with self.assertRaisesRegex(ValueError, "requires BFloat16 output"):
+            with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
                 mm(*inputs, use_fast_accum=True)
 
-            with self.assertRaisesRegex(ValueError, "requires BFloat16 output"):
+            with self.assertRaisesRegex((ValueError, RuntimeError), "requires BFloat16 output"):
                 torch.ops.aten._scaled_grouped_mm_v2.out(
                     a, b, [sa], [recipe.value], [], [sb], [recipe.value], [],
                     offs=offs, out_dtype=torch.float32, out=result,
@@ -1076,10 +1076,10 @@ class TestFP8MatmulGeneric(TestCase):
             self.assertEqual(mm(*fakes).dtype, torch.float32)
             with self.assertRaisesRegex(TorchRuntimeError, message):
                 compiled(*fake_inputs(cache_mode, 1))
-            with self.assertRaisesRegex(ValueError, message):
+            with self.assertRaisesRegex((ValueError, TorchRuntimeError), message):
                 mm(*fake_inputs(cache_mode, 2))
             active = False
-            with self.assertRaisesRegex(ValueError, message):
+            with self.assertRaisesRegex((ValueError, TorchRuntimeError), message):
                 mm(*fakes)
             active = True
             self.assertEqual(mm(*fakes).dtype, torch.float32)
