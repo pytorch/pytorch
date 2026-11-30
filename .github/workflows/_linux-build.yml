@@ -180,7 +180,7 @@ jobs:
     steps:
       - name: Setup Linux
         id: setup-linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: pytorch/pytorch/.github/actions/setup-linux@release/2.16
         with:
           use-arc: true
           python-version: ${{ inputs.python-version }}
@@ -190,7 +190,7 @@ jobs:
 
       - name: Check if can use old whl build
         id: use-old-whl
-        uses: pytorch/pytorch/.github/actions/reuse-old-whl@main
+        uses: pytorch/pytorch/.github/actions/reuse-old-whl@release/2.16
         if: ${{ inputs.allow-reuse-old-whl }}
         with:
           build-environment: ${{ inputs.build-environment }}
@@ -202,7 +202,7 @@ jobs:
       # Apply the filter logic to the build step too if the test-config label is already there
       - name: Select all requested test configurations (if the test matrix is available)
         id: filter
-        uses: pytorch/pytorch/.github/actions/filter-test-configs@main
+        uses: pytorch/pytorch/.github/actions/filter-test-configs@release/2.16
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           test-matrix: ${{ inputs.test-matrix }}
@@ -254,7 +254,7 @@ jobs:
 
       - name: Store build artifacts
         if: inputs.build-generates-artifacts && (steps.build.outcome != 'skipped' || steps.use-old-whl.outputs.reuse == 'true')
-        uses: pytorch/pytorch/.github/actions/upload-build-artifacts@main
+        uses: pytorch/pytorch/.github/actions/upload-build-artifacts@release/2.16
         with:
           name: ${{ inputs.build-environment }}
           s3-bucket: ${{ inputs.s3-bucket }}
@@ -274,7 +274,7 @@ jobs:
 
       - name: Upload sccache stats
         if: steps.build.outcome != 'skipped' && steps.aws-creds.outcome == 'success'
-        uses: pytorch/pytorch/.github/actions/upload-sccache-stats@main
+        uses: pytorch/pytorch/.github/actions/upload-sccache-stats@release/2.16
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           build-time: ${{ steps.build.outputs.build_time }}
