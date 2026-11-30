@@ -3517,7 +3517,7 @@ class CudaMemoryLeakCheck:
         # An increase in allocated memory is a discrepancy indicating a possible
         #   memory leak
         discrepancy_detected = False
-        num_devices = self.device_module.device_count()
+        num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
             # avoid counting cublasWorkspace allocations
             self._clear_cublas_workspaces()
