@@ -3132,7 +3132,6 @@ class BuiltinVariable(TypeVariable):
     def _format_field(self, tx, value, spec=None, *, conv=None, nonempty=False):
         value = value.realize()
         const, render = ConstantVariable.create, StringFormatVariable.create
-
         if isinstance(value, FakeIdVariable):
             value.guard_as_python_constant()
         if isinstance(value, UserDefinedObjectVariable):
@@ -3163,7 +3162,6 @@ class BuiltinVariable(TypeVariable):
                 return self._format_object(tx, value, spec, guarded, nonempty)
             if spec is not None and (spec_text := spec.guard_as_python_constant()):
                 if typ in (datetime.date, datetime.time, datetime.datetime):
-                    # datetime dispatches through the replaceable time.strftime.
                     module = VariableTracker.build(tx, time, tx.import_source("time"))
                     target = generic_getattr(tx, module, "strftime")
                     fn = target.get_real_python_backed_value()
@@ -3226,7 +3224,6 @@ class BuiltinVariable(TypeVariable):
         position = 0
         auto, manual = "automatic field numbering", "manual field specification"
         render, const = StringFormatVariable.create, ConstantVariable.create
-
         call = functools.partial(self._format_call, tx)
 
         def parsed(items):

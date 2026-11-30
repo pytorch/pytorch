@@ -1508,7 +1508,7 @@ def fullgraph_capture(
     """
     frame = _get_frame(mod, args, kwargs)
 
-    with compile_context(CompileContext(get_compile_id({}), is_aot_capture=True)):
+    with compile_context(CompileContext(get_compile_id({}), aot=True)):
         return _fullgraph_capture_frame(
             frame,
             constraints=constraints,
@@ -2258,17 +2258,32 @@ def _compile(
                 and not (one_graph or export or config.caching_precompile)
                 and not error_tracer_output.error_on_graph_break
                 and package is None
-                and hooks.guard_filter_fn is None
             ):
                 output = error_tracer_output.output_graph_for_cleanup
                 if output is not None:
-                    guard = CheckFunctionManager(
-                        code, output, cache_entries, hooks.guard_fail_fn
-                    ).guard_manager
-                    eager_code = code.replace()
-                    CleanupManager.instance[eager_code] = output.cleanups
-                    output.cleanups = []
-                    e.guarded_code = GuardedCode(eager_code, guard, compile_id)  # type: ignore[arg-type]
+                    # Keep every guard so an eager entry cannot shadow compilable inputs.
+                    try:
+                        guard = CheckFunctionManager(
+                            code, output, cache_entries, hooks.guard_fail_fn
+                        ).guard_manager
+                        guard.root.add_lambda_guard(
+                            lambda _: not _get_error_on_graph_break(),
+                            ["not error_on_graph_break"],
+                            None,
+                        )
+                    except Exception:
+                        log.debug("Could not cache eager fallback", exc_info=True)
+                    else:
+                        eager_code = code.replace()
+                        orig_code_map[eager_code] = code
+                        CleanupManager.instance[eager_code] = output.cleanups
+                        output.cleanups = []
+                        e.guarded_code = GuardedCode(
+                            eager_code,
+                            guard,  # type: ignore[arg-type]
+                            compile_id,
+                            run_original=True,
+                        )
             tracer_output = tracer_output_for_cleanup or error_tracer_output
             if tracer_output_for_cleanup is not None:
                 tracer_output_for_cleanup._cleanup_output_graph()
