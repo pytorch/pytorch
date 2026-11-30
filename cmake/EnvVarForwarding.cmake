@@ -29,7 +29,11 @@
 #   FLASH_ATTENTION_MAX_JOBS max concurrent FlashAttention CUDA compilations;
 #                            unset by default, set by CUDA CI based on runner memory
 #   TORCH_HIP_OFFLOAD_JOBS   device offloading threads per HIP compilation
-#                            (default 1, or jobserver to use the make jobserver)
+#                            (default 1); each compile may use up to N threads
+#                            and more memory, so MAX_JOBS may need lowering.
+#                            'jobserver' uses a make-style jobserver from the
+#                            environment; plain Ninja provides none and falls
+#                            back to one job.
 #   CC / CXX / CFLAGS        compiler and flags; read by CMake / scikit-build-core
 #                            directly (CFLAGS also applies to C++ unless CXXFLAGS
 #                            is set)
