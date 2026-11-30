@@ -24,6 +24,8 @@ def convert_element_type_impl(
     x: ComplexTensor, dtype: torch.dtype
 ) -> ComplexTensor | torch.Tensor:
     u, v = split_complex_tensor(x)
+    if dtype == torch.bool:
+        return u.to(torch.bool) | v.to(torch.bool)
     if not dtype.is_complex:
         warnings.warn(
             "Casting complex values to real discards the imaginary part", UserWarning
