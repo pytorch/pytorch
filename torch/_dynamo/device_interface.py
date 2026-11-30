@@ -80,10 +80,13 @@ class DeviceInterface:
 
     class device:
         """Device guard contract: a backend that can switch the current device
-        overrides this slot with a context manager taking a ``torch.device`` of
-        the interface's type, entering it sets that device, exiting restores the
-        previous one, like ``torch.cuda.device``. ``exposes_device_guard()``
-        reports whether this slot is such a guard."""
+        overrides this slot with a context manager accepting the target device
+        as a ``torch.device`` of the interface's type, an int index, or ``None``
+        (matching the ``torch.types.Device`` stub below; in-tree callers pass
+        both objects and plain indices), entering it sets that device, exiting
+        restores the previous one, like ``torch.cuda.device``. Consumers enter
+        this guard only for backends that declare the opt-in by overriding
+        ``exposes_device_guard()`` to return True."""
 
         def __new__(cls, device: torch.types.Device) -> Any:
             raise NotImplementedError

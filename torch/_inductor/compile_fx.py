@@ -2711,19 +2711,15 @@ def get_cpp_wrapper_config(log_cudagraph_skip: bool = True) -> dict[str, object]
 
 def get_device_context(gm: torch.fx.GraphModule) -> AbstractContextManager[None]:
     """
-    Returns a device context manager when the graph runs on a single device of
-    a backend whose DeviceInterface exposes a real device guard
-    (exposes_device_guard). CUDA takes precedence: a graph with exactly one
-    cuda device uses torch.cuda.device even alongside other device types.
-    Otherwise the graph must live on exactly one non-cpu, non-meta device type
-    (CPU scalars and meta placeholders are incidental), on a single index of
-    that type, and the backend must report itself available on this host; any
-    other shape returns a null context.
-
-    On hosts where the XPU or MTIA runtime is available, single-device
-    xpu/mtia graphs now run post-grad passes and partitioning under that
-    backend's device guard, the same treatment CUDA already had; all other
-    graph shapes are unchanged.
+    Returns the compile-time device context used by post-grad passes and
+    partitioning. A single cuda device takes precedence: a graph with exactly
+    one cuda device uses torch.cuda.device even alongside other device types.
+    Otherwise a guard is returned only when the graph lives on exactly one
+    non-cpu, non-meta device type (CPU scalars and meta placeholders are
+    incidental), on a single index of that type, and that backend's
+    DeviceInterface declares a real device guard (exposes_device_guard). In
+    either case the backend must also report itself available on this host;
+    any other shape returns a null context.
     """
     all_devices = get_all_devices(gm)
 
