@@ -67,7 +67,7 @@ from torch.compiler._cache import (
     CacheArtifactRecorder,
 )
 from torch.fx.experimental.symbolic_shapes import guarding_hint_or_throw
-from torch.fx.node import map_aggregate, Node
+from torch.fx.node import Node
 from torch.utils._triton import has_triton_package
 
 from .aot_autograd_result import (
@@ -580,7 +580,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
     def get_triton_source_codes_from_gm(
         self,
         gm: torch.fx.GraphModule,
-    ) -> list[str]:
+    ) -> list[tuple[str, tuple[int, ...], tuple[int, ...]]]:
         if not has_triton_package():
             raise AssertionError("Triton is not available")
 
@@ -591,6 +591,7 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
 
         triton_kernel_source_codes = []
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -600,10 +601,15 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
             if isinstance(kernel, Autotuner):
                 # Grab the Inner JITFunction
                 kernel = kernel.fn
-            source_codes = user_defined_triton_kernel_transitive_closure_source_code(
+            source_code = user_defined_triton_kernel_transitive_closure_source_code(
                 kernel
             )
-            triton_kernel_source_codes.append(source_codes)
+            do_not_specialize, alignment_exclusions = (
+                user_defined_triton_kernel_specialization(kernel)
+            )
+            triton_kernel_source_codes.append(
+                (source_code, do_not_specialize, alignment_exclusions)
+            )
 
         return triton_kernel_source_codes
 
@@ -785,18 +791,6 @@ class AOTAutogradCachePickler(FxGraphCachePickler):
                 for name, obj in python_code.globals.items()
             )
         )
-        # Generated code spells all NaNs alike; pickle preserves their exact bits.
-        nan_constants: list[float | complex] = []
-
-        def collect_nan(arg: Any) -> Any:
-            if isinstance(arg, (float, complex)) and arg != arg:
-                nan_constants.append(arg)
-            return arg
-
-        for node in gm.graph.nodes:
-            map_aggregate((node.args, node.kwargs), collect_nan)
-        if nan_constants:
-            return (_ident, ((dict_without_graph, import_block, nan_constants),))
         return (_ident, ((dict_without_graph, import_block),))
 
     # [NOTE] Tensor subclass stable hashing for AOT autograd cache
@@ -1022,12 +1016,17 @@ def create_fx_config(
 ) -> _CompileFxKwargs:
     if compiler_config_extra is None:
         cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
+        cudagraphs_bwd_override = None
         boxed_forward_device_index = None
     else:
         cudagraphs = compiler_config_extra.cudagraphs
+        cudagraphs_bwd_override = compiler_config_extra.cudagraphs_bwd_override
         boxed_forward_device_index = compiler_config_extra.forward_device_index
     return {
         "cudagraphs": cudagraphs,
+        # In the cache key beside the forward's box: gm.meta, where the
+        # override_cudagraphs annotation lives, is cleared for the key.
+        "cudagraphs_bwd_override": cudagraphs_bwd_override,
         "boxed_forward_device_index": boxed_forward_device_index,
         "compile_region_name": compile_region_name,  # pyrefly: ignore[bad-typed-dict-key]
     }
