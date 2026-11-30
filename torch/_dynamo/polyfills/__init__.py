@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from . import (
         _collections as _collections,
         builtins as builtins,
+        copy as copy,
         functools as functools,
         heapq as heapq,
         io as io,

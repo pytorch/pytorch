@@ -5485,15 +5485,20 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         if mode == "export":
             if not hasattr(copy, "_deepcopy_atomic"):
                 self.skipTest("requires legacy deepcopy")
-            m["a"].key_id = id(next(reversed(m)))
+            key = "".join(("last", " key"))
+            m = collections.OrderedDict([("a", Obj()), (key, 1)])
+            m["a"].key_id = id(key)
             with self.assertRaisesRegex(Unsupported, "memo may already contain"):
                 torch._dynamo.export(region)(x, m)
-            return
         nested = mode == "nested"
         run = torch.compiler.nested_compile_region(region) if nested else region
         fn = torch.compile(lambda x, m: run(x, m), backend="eager", fullgraph=True)
         self.assertEqual(fn(x, m), 1 + len(m) + (mode == "ordinary"))
-        if nested:
+        if mode == "export":
+            m["".join(("last", " key"))] = m.pop("last key")
+            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                self.assertRaisesRegex(RuntimeError, "Recompilation", fn, x, m)
+        elif nested:
             report = torch._dynamo.explain(region)(x, m)
             self.assertEqual(report.graph_break_count, 0)
             names = [g.create_fn_name() for g in report.out_guards]
