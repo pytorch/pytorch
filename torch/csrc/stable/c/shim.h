@@ -39,8 +39,9 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     StableIValue* stack,
     uint64_t extension_build_version);
 
-// Version-aware variant of aoti_torch_library_impl that takes an
-// extension_build_version parameter for backward compatibility
+// Legacy build-only variant of torch_library_impl_v2. Pass TORCH_ABI_VERSION
+// for extension_build_version for backward compatibility; prefer v2 when
+// available to also record the extension's target version.
 AOTI_TORCH_EXPORT AOTITorchError torch_library_impl(
     TorchLibraryHandle self,
     const char* name,
@@ -656,7 +657,7 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 // Pass TORCH_ABI_VERSION for extension_build_version, and TORCH_TARGET_VERSION
 // for extension_target_version when defined (otherwise default to
 // TORCH_ABI_VERSION). The target version must be nonzero and <= build version.
-// Both version metadata are needed for libtorch to select necessary adapting
+// Both version metadata help libtorch select necessary adapting
 // implementations at runtime.
 // For SymInt schema values (including list/optional elements and returns),
 // targets < 2.16 use full-range int64_t integers; targets >= 2.16 use owning
