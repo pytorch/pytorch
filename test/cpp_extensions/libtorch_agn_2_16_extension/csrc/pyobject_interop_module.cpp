@@ -4,6 +4,9 @@
 #include <torch/csrc/stable/tensor.h>
 
 #include <exception>
+#include <optional>
+#include <string>
+#include <vector>
 
 // Importable (abi3) module functions that exercise the 2.16 Python interop
 // stable shims: a raw PyObject arrives straight from Python (no dispatcher
@@ -87,6 +90,38 @@ PyObject* string_roundtrip(PyObject* /*self*/, PyObject* obj) {
   });
 }
 
+// PyObject -> T -> PyObject through the generic from_pyobject / to_pyobject.
+template <typename T>
+PyObject* roundtrip(PyObject* /*self*/, PyObject* obj) {
+  return call([&] {
+    return torch::stable::to_pyobject(torch::stable::from_pyobject<T>(obj));
+  });
+}
+
+PyObject* optional_undefined_tensor(PyObject* /*self*/, PyObject* /*args*/) {
+  return call([] {
+    return torch::stable::to_pyobject(
+        std::optional<torch::stable::Tensor>(std::in_place));
+  });
+}
+
+// Python sequence -> std::vector<int64_t> -> HeaderOnlyArrayRef<int64_t> ->
+// Python list.
+PyObject* int64_arrayref_roundtrip(PyObject* /*self*/, PyObject* obj) {
+  return call([&] {
+    const auto values = torch::stable::from_pyobject<std::vector<int64_t>>(obj);
+    return torch::stable::to_pyobject(
+        torch::headeronly::HeaderOnlyArrayRef<int64_t>(values));
+  });
+}
+
+PyObject* generator_roundtrip(PyObject* /*self*/, PyObject* obj) {
+  return call([&] {
+    return torch::stable::generator_to_pyobject(
+        torch::stable::generator_from_pyobject(obj));
+  });
+}
+
 PyMethodDef methods[] = {
     {"layout_roundtrip", layout_roundtrip, METH_O, nullptr},
     {"tensor_layout", tensor_layout, METH_O, nullptr},
@@ -96,6 +131,51 @@ PyMethodDef methods[] = {
     {"double_roundtrip", double_roundtrip, METH_O, nullptr},
     {"double_error_message", double_error_message, METH_O, nullptr},
     {"string_roundtrip", string_roundtrip, METH_O, nullptr},
+    {"optional_bool_roundtrip",
+     roundtrip<std::optional<bool>>,
+     METH_O,
+     nullptr},
+    {"optional_int64_roundtrip",
+     roundtrip<std::optional<int64_t>>,
+     METH_O,
+     nullptr},
+    {"optional_double_roundtrip",
+     roundtrip<std::optional<double>>,
+     METH_O,
+     nullptr},
+    {"optional_string_roundtrip",
+     roundtrip<std::optional<std::string>>,
+     METH_O,
+     nullptr},
+    {"optional_tensor_roundtrip",
+     roundtrip<std::optional<torch::stable::Tensor>>,
+     METH_O,
+     nullptr},
+    {"optional_device_roundtrip",
+     roundtrip<std::optional<torch::stable::Device>>,
+     METH_O,
+     nullptr},
+    {"optional_undefined_tensor", optional_undefined_tensor, METH_NOARGS, nullptr},
+    {"double_list_roundtrip",
+     roundtrip<std::vector<double>>,
+     METH_O,
+     nullptr},
+    {"bool_list_roundtrip", roundtrip<std::vector<bool>>, METH_O, nullptr},
+    {"string_list_list_roundtrip",
+     roundtrip<std::vector<std::vector<std::string>>>,
+     METH_O,
+     nullptr},
+    {"optional_tensor_list_roundtrip",
+     roundtrip<
+         std::optional<std::vector<std::optional<torch::stable::Tensor>>>>,
+     METH_O,
+     nullptr},
+    {"int64_arrayref_roundtrip", int64_arrayref_roundtrip, METH_O, nullptr},
+    {"generator_roundtrip", generator_roundtrip, METH_O, nullptr},
+    {"optional_generator_roundtrip",
+     roundtrip<std::optional<torch::stable::Generator>>,
+     METH_O,
+     nullptr},
     {nullptr, nullptr, 0, nullptr}};
 
 PyModuleDef moduledef = {

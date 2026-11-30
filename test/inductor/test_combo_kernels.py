@@ -956,18 +956,10 @@ class ComboKernelTests(TestCase):
         original_triton = AsyncCompile.triton
         original_speedup = Scheduler.speedup_by_combo_kernel
 
-        def triton_spy(
-            self_, kernel_name, source_code, device_str="cuda", optional=False
-        ):
+        def triton_spy(self_, kernel_name, source_code, device_str="cuda"):
             if benchmarking:
                 submitted_while_benchmarking.append(kernel_name)
-            return original_triton(
-                self_,
-                kernel_name,
-                source_code,
-                device_str=device_str,
-                optional=optional,
-            )
+            return original_triton(self_, kernel_name, source_code, device_str)
 
         def speedup_spy(self_, nodes):
             nonlocal benchmarking
