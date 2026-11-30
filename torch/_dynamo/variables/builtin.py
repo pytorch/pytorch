@@ -3032,7 +3032,7 @@ class BuiltinVariable(TypeVariable):
 
         from .builder import SourcelessBuilder
 
-        return SourcelessBuilder.create_internal_fake_id(id(arg))
+        return SourcelessBuilder.create_internal_fake_id(id(arg), obj=arg)
 
     def call_deepcopy(
         self, tx: "InstructionTranslatorBase", x: VariableTracker
