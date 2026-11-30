@@ -4038,7 +4038,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ordered = isinstance(self, UserDefinedOrderedDictVariable)
         if ordered and self.lookup_tp_method(name) is not None:
             namespace = self.lookup_class_mro_attr("__dict__")
-            if namespace is not vars(collections.OrderedDict)["__dict__"]:
+            # A mixin can supply the instance-dict getset before OrderedDict.
+            if not (
+                isinstance(namespace, types.GetSetDescriptorType)
+                and namespace.__name__ == "__dict__"
+                and type.__subclasscheck__(namespace.__objclass__, self.value_type)
+            ):
                 self.unsupported_instance_state(f"{name} (custom __dict__)")
             if self._object_has_getattribute:
                 if (
@@ -4053,15 +4058,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 selected = mro_attr_source(tx, self.value_type, cls, name)
                 if selected is None:
                     self.unsupported_instance_state(f"{name} (unresolved owner)")
-                install_guard(selected.make_guard(GuardBuilder.ID_MATCH))
+                install_guard(selected.make_guard(GuardBuilder.BUILTIN_MATCH))
                 ns = object.__getattribute__(self.value, "__dict__")
                 source = GenericAttrSource(self.source, "__dict__")
                 if type(ns) is not dict or any(type(key) is not str for key in ns):
                     self.unsupported_instance_state(f"{name} (opaque instance keys)")
                 install_guard(source.make_guard(GuardBuilder.TYPE_MATCH))
-                # Testing membership on a later colliding key could call user equality.
-                rule = GuardBuilder.DICT_VERSION if ns else GuardBuilder.SEQUENCE_LENGTH
-                install_guard(source.make_guard(rule))
+                # Positional checks reject colliding keys without calling user equality.
+                tx.output.guard_on_key_order.add(source)
+                install_guard(source.make_guard(GuardBuilder.DICT_KEYS_MATCH))
                 if name in ns:
                     shadow = DictGetItemSource(source, name)
                     return VariableTracker.build(tx, ns[name], shadow)
@@ -4593,8 +4598,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if type_hash is None:
                 raise_type_error(tx, f"unhashable type: '{obj_type.__name__}'")
             if cls is object:
-                # object.__hash__ — identity hash, handled below
-                break
+                return super().tp_hash_impl(tx)
             if isinstance(type_hash, types.FunctionType):
                 # Python __hash__: trace into it via resolve_type_attr.
                 method_var = self.resolve_type_attr(
@@ -4661,9 +4665,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self._base_methods is not None:
             # self is-a base VT (multiple inheritance); use its hash on self.
             return super().tp_hash_impl(tx)
-        # hash(self.value) calls the real tp_hash — handles both
-        # object.__hash__ (identity) and builtin-inherited C hashes
-        # (e.g. IntEnum inheriting int.__hash__).
         return hash(self.value), False
 
     def tp_richcompare_impl(

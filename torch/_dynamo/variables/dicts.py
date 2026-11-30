@@ -492,7 +492,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def reconstruct_kvs_into_new_dict(self, codegen: "PyCodegen") -> None:
         # Build a dictionary that contains the keys and values.
         num_args = 0
-        guard_order = False
+        guard_order = self.should_reconstruct_all
         items = (
             dict.items(self.items)
             if isinstance(self.items, dict)
@@ -501,19 +501,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         for key, value in items:
             item = self.original_items.get(key.vt)
             if self.is_new_item(item, value) or self.should_reconstruct_all:
-                if isinstance(
-                    self.mutation_type,
-                    (ValueMutationExisting, AttributeMutationExisting),
-                ) and (
-                    self.should_reconstruct_all
-                    or isinstance(key.vt.source, ConstDictKeySource)
-                    and key.vt.source.base == self.source
+                key_var = key.vt
+                src = key_var.source
+                index = isinstance(src, ConstDictKeySource) and src.base == self.source
+                if (
+                    index
+                    and not self.should_reconstruct_all
+                    and (literal := _get_literal_key(key_var)) is not NO_SUCH_SUBOBJ
+                    and not _contains_nan(literal)
                 ):
+                    # Updating an existing literal key retains its identity and order.
+                    key_var = key_var.clone(source=None)
+                elif index:
                     guard_order = True
-                codegen(key.vt)
+                codegen(key_var)
                 codegen(value)
                 num_args += 1
-        if guard_order:
+        if guard_order and isinstance(
+            self.mutation_type, (ValueMutationExisting, AttributeMutationExisting)
+        ):
             # Positional sources index the raw dict storage, regardless of linked order.
             ConstDictVariable.install_dict_order_guard(self, codegen.tx)
         codegen.append_output(create_instruction("BUILD_MAP", arg=num_args))
@@ -619,9 +625,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 context=f"dict.{name}",
                 explanation="Base dict writes bypass OrderedDict's linked storage.",
                 hints=["Use OrderedDict methods to preserve its linked storage."],
-                skip_frame=True,
-                preserve_skip_frame_after_inline=True,
-                apply_to_code=False,
+                cache_eager=True,
             )
 
     def install_dict_contains_guard(
@@ -1922,14 +1926,11 @@ class DictViewVariable(VariableTracker):
         if self.kv is None:
             raise AssertionError("kv must not be None for reconstruct")
 
-        def load_method() -> None:
-            owner = collections.OrderedDict if self.is_ordered else dict
-            codegen.load_import_from(owner.__module__, owner.__name__)
-            codegen.append_output(codegen.create_load_attr(self.kv))
-
-        codegen.add_push_null(load_method)
+        owner = collections.OrderedDict if self.is_ordered else dict
+        codegen.load_import_from(owner.__module__, owner.__name__)
+        codegen.load_method(self.kv)
         codegen(self.dv_dict)
-        codegen.extend_output(create_call_function(1, False))
+        codegen.call_method(1)
 
     # dictview_mapping getset returns a read-only mappingproxy of the underlying
     # dict. https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5032-L5040
