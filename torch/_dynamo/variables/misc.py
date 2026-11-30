@@ -2186,13 +2186,13 @@ class StringFormatVariable(VariableTracker):
             except (ValueError, TypeError, IndexError, KeyError, AttributeError) as e:
                 raise_observed_exception(type(e), tx, args=list(e.args))
             return variables.ConstantVariable.create(result)
-        if not tx.output.has_deferred_tensor_format:
 
-            def record_tensor(var: VariableTracker) -> None:
-                if isinstance(var, variables.TensorVariable):
-                    tx.output.has_deferred_tensor_format = True
+        def record_tensor(var: VariableTracker) -> None:
+            if isinstance(var, variables.TensorVariable):
+                fake = var.as_proxy().node.meta["example_value"]
+                tx.output.deferred_format_tensors[id(fake)] = fake
 
-            VariableTracker.visit(record_tensor, (sym_args, sym_kwargs))
+        VariableTracker.visit(record_tensor, (sym_args, sym_kwargs))
         return cls(format_string, list(sym_args), dict(sym_kwargs))
 
     def __init__(

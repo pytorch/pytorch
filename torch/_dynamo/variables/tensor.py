@@ -982,10 +982,25 @@ class TensorVariable(VariableTracker):
                 )
 
         if name == "nbytes" and self.layout is torch.strided and self.dtype is not None:
-            # Snapshot the size before a later data swap changes the source tensor.
-            return pynumber_multiply(
-                tx, self.call_method(tx, "numel", [], {}), self.method_element_size(tx)
+            from .torch_function import (
+                can_dispatch_torch_function,
+                dispatch_torch_function,
             )
+
+            if can_dispatch_torch_function(tx, (self,), {}):
+                get_nbytes = VariableTracker.build(tx, all_tensor_attrs[name].__get__)
+                return dispatch_torch_function(tx, get_nbytes, (self,), {})
+            # Snapshot the size before a later data swap changes the source tensor.
+            numel = self.method_numel(tx)
+            if numel is None:
+                proxy = tx.output.create_proxy(
+                    "call_function",
+                    torch.ops.aten.sym_numel.default,
+                    (self.as_proxy(),),
+                    {},
+                )
+                numel = SymNodeVariable.create(tx, proxy)
+            return pynumber_multiply(tx, numel, self.method_element_size(tx))
 
         handler = getattr(self, f"method_attr_{name}", None)
         result = handler(tx) if handler is not None else None

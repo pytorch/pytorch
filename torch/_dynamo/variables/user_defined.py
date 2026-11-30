@@ -4532,8 +4532,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if type_hash is None:
                 raise_type_error(tx, f"unhashable type: '{obj_type.__name__}'")
             if cls is object:
-                # object.__hash__ — identity hash, handled below
-                break
+                return super().tp_hash_impl(tx)
             if isinstance(type_hash, types.FunctionType):
                 # Python __hash__: trace into it via resolve_type_attr.
                 method_var = self.resolve_type_attr(
@@ -4543,7 +4542,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 from .constant import FakeIdVariable
 
                 if isinstance(result, FakeIdVariable):
-                    return result.as_python_constant(), True
+                    return result.value, True
                 if isinstance(result, variables.SymNodeVariable):
                     return _normalize_custom_hash(int(result.evaluate_expr())), False
                 # CPython's slot_tp_hash validates PyLong_Check(res):
@@ -4600,9 +4599,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self._base_methods is not None:
             # self is-a base VT (multiple inheritance); use its hash on self.
             return super().tp_hash_impl(tx)
-        # hash(self.value) calls the real tp_hash — handles both
-        # object.__hash__ (identity) and builtin-inherited C hashes
-        # (e.g. IntEnum inheriting int.__hash__).
         return hash(self.value), False
 
     def tp_richcompare_impl(
