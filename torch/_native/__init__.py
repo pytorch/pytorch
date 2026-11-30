@@ -61,15 +61,6 @@ if user_order_fn:
     registry.reorder_graphs_from_user_function(user_order_fn)
 
 
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message="Warning only once for all operators,  other operators may also be overridden\\.",
-        category=UserWarning,
-    )
-    registry._register_all_overrides()
-
-
 @cache
 def _native_aot_embedded() -> bool:
     """True iff this build ships AOT kernels for its declared ops.
@@ -138,3 +129,12 @@ def _unconditional_masked():
         yield
     finally:
         _set_mask_unconditional(previous)
+
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="Warning only once for all operators,  other operators may also be overridden\\.",
+        category=UserWarning,
+    )
+    registry._register_all_overrides()
