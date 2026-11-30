@@ -9617,6 +9617,8 @@ logical_xor = register_pointwise(
 )
 
 
+
+
 def _register_minmax(aten_fn):
     pointwise = register_pointwise(aten_fn)
     prim = getattr(prims, aten_fn.__name__)
