@@ -47,6 +47,31 @@ def get_os_version():
 chip = get_chip()
 os_version = get_os_version()
 
+def qr_gram_schmidt(A):
+    n = A.shape[0]
+    Q = torch.zeros_like(A)
+    R = torch.zeros_like(A)
+    remaining = A.clone()
+
+    for k in range(n):
+        R[k, k] = torch.linalg.vector_norm(remaining[:, k])
+        Q[:, k] = remaining[:, k] / R[k, k]
+        R[k, k + 1:] = Q[:, k] @ remaining[:, k + 1:]
+        remaining[:, k + 1:] = remaining[:, k + 1:] - torch.outer(Q[:, k], R[k, k + 1:])
+    return Q, R
+
+def back_substitute(R, y):
+    n = R.shape[0]
+    x = torch.zeros_like(y)
+    for i in reversed(range(n)):
+        already_known = R[i, i + 1:] @ x[i + 1:, 0]
+        x[i] = (y[i] - already_known) / R[i, i]
+    return x
+
+def solve_with_qr(A, b):
+    Q, R = qr_gram_schmidt(A)
+    y = Q.T @ b
+    return back_substitute(R, y)
 
 def make_problem(n, cond):
     U, _ = torch.linalg.qr(torch.randn(n, n, dtype=torch.float64))
@@ -54,10 +79,12 @@ def make_problem(n, cond):
     s = torch.logspace(0, -math.log10(cond), n, dtype=torch.float64)
     return (U * s) @ V.T, torch.randn(n, 1, dtype=torch.float64)
 
-
+QR_MAX_N = 512
+SOLVERS = {"torch": torch.linalg.solve, "qr": solve_with_qr}
+CONFIGS = [(d, "torch") for d in DTYPES] + [(d, "qr") for d in ("float16", "bfloat16", "float32")]
 default_name = re.sub(r"[^a-z0-9]", "", chip.lower()) + "Torch" + re.sub(r"[^0-9.]", "", torch.__version__.split("+")[0]) + ".csv"
 out = sys.argv[1] if len(sys.argv) > 1 else default_name
-fields = ["device", "dtype", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch", "chip", "os", "os_version"]
+fields = ["device", "dtype", "solver", "n", "cond", "ms", "fwd_err", "bwd_err", "error", "torch", "chip", "os", "os_version"]
 
 with open(out, "w", newline="") as f:
     """
@@ -71,19 +98,22 @@ with open(out, "w", newline="") as f:
     for n in SIZES:
         for cond in CONDS:
             A64, x_true = make_problem(n, cond)
-            for dname, dt in DTYPES.items():
+            for dname, solver_name in CONFIGS:
+                if solver_name == "qr" and n > QR_MAX_N:
+                    continue
+                dt, solve = DTYPES[dname], SOLVERS[solver_name]
                 A_r = A64.to(dt).double()
                 b_r = A_r @ x_true
 
                 for dev in DEVICES:
-                    row = dict(device=dev, dtype=dname, n=n, cond=cond, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
+                    row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
                     try:
                         A, b = A_r.to(dt).to(dev), b_r.to(dt).to(dev)
-                        x = torch.linalg.solve(A, b)
+                        x = solve(A, b)
                         xd = x.cpu().double()
                         row["fwd_err"] = float(norm(xd - x_true) / norm(x_true))
                         row["bwd_err"] = float(norm(A_r @ xd - b_r) / (norm(A_r) * norm(xd) + norm(b_r)))
-                        t = benchmark.Timer(stmt="torch.linalg.solve(A, b)", globals={"torch": torch, "A": A, "b": b})
+                        t = benchmark.Timer(stmt="solve(A, b)", globals={"solve": solve, "A": A, "b": b})
                         row["ms"] = t.blocked_autorange(min_run_time=0.2).median * 1e3
                     except Exception as e:
                         msg = " ".join(str(e).split())

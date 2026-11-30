@@ -1,193 +1,289 @@
-device,dtype,n,cond,ms,fwd_err,bwd_err,error,torch,chip,macos
-cpu,float16,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,64,10.0,0.017458688002079725,7.607109890592582e-07,5.040986735583538e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,64,10.0,0.569245801307261,9.11471763918535e-07,4.966733624171004e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,64,10.0,0.023353333002887666,0.0,1.4044826581324855e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,64,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,64,1000.0,0.017527312505990267,9.131164213008098e-06,2.4485021398153085e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,64,1000.0,0.5974916974082589,1.0042290140595905e-05,2.054627589159448e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,64,1000.0,0.023370582959614694,0.0,3.8246433808325855e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,64,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,64,100000.0,0.017585437512025237,0.0003732323434706164,1.9773596649790164e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,64,100000.0,0.5593895970378072,0.0002888799793479238,1.5525186515511913e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,64,100000.0,0.02326549997087568,0.0,3.2977413613654747e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,64,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,64,10000000.0,0.01750285399612039,0.025148270944095052,2.1555326460825444e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,64,10000000.0,0.5650333478115499,0.0233083294052447,1.5620714389778664e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,64,10000000.0,0.0233439999865368,0.0,3.191553850450546e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,64,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,128,10.0,0.05019258352695033,1.8927245920827383e-06,9.032989695548053e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,128,10.0,0.9277353470679371,1.7428443040284127e-06,7.445329433750918e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,128,10.0,0.06324214546475558,0.0,1.951340326904089e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,128,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,128,1000.0,0.050464958534576,9.022503486821397e-06,2.8360568048801806e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,128,1000.0,0.9536625002510846,9.556250933096853e-06,2.7312526707180577e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,128,1000.0,0.06338127102935687,0.0,4.661002398921932e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,128,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,128,100000.0,0.05063314602011815,0.0004216003844837995,3.2945621914343086e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,128,100000.0,0.9509478928521276,0.0008048178847503636,2.4886224930301286e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,128,100000.0,0.06371489597950131,0.0,4.6501200863582516e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,128,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,128,10000000.0,0.05047160410322249,0.04268658038261367,3.46654708049655e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,128,10000000.0,0.9322416502982379,0.03943100394490358,3.626327405868566e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,128,10000000.0,0.06362041702959685,0.0,3.636819214785964e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,128,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,256,10.0,0.16968541545793414,3.9876373104416605e-06,1.5519444048881955e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,256,10.0,1.6587499994784594,2.8407318220530427e-06,1.0022972590679222e-07,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,256,10.0,0.23442332982085645,0.0,3.311057173635609e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,256,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,256,1000.0,0.16924832947552204,1.970299259591284e-05,4.47431865186798e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,256,1000.0,1.657095889095217,2.4791765042312294e-05,3.7267070250065204e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,256,1000.0,0.23368624970316887,0.0,7.335571650175566e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,256,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,256,100000.0,0.16934603976551443,0.0008937114739038142,3.3805281685973044e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,256,100000.0,1.6675750026479363,0.0009417768060467353,2.157820473048194e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,256,100000.0,0.23336166981607676,0.0,6.093534778085593e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,256,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,256,10000000.0,0.168988750083372,0.048469112493198165,2.6202806509564808e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,256,10000000.0,1.6615291009657085,0.05291167455791321,1.8622166647494705e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,256,10000000.0,0.23381332983262837,0.0,6.553688244410844e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,256,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,512,10.0,0.7032062509097159,7.75297515218076e-06,2.1942441087352906e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,512,10.0,3.133595804683864,4.612993804994677e-06,1.088432634294336e-07,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,512,10.0,1.1928374995477498,0.0,4.340204891059308e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,512,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,512,1000.0,0.7025424996390939,3.625296610479629e-05,7.176995642091771e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,512,1000.0,3.1559124938212335,4.398237531658617e-05,4.616725694623461e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,512,1000.0,1.1812833021394908,0.0,1.494819740795312e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,512,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,512,100000.0,0.7046212500426918,0.0011228227835101874,6.15636551178511e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,512,100000.0,3.129754203837365,0.0015166776223969893,3.574947491412418e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,512,100000.0,1.1863333056680858,0.0,9.426065979255871e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,512,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,512,10000000.0,0.7034791703335941,0.07026960152473574,4.6542922548154596e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,512,10000000.0,3.131208405829966,0.07441117181838165,1.898781104836524e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,512,10000000.0,1.1911500012502074,0.0,7.579749588527329e-17,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,512,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,1024,10.0,4.9086084007285535,1.7826467487901937e-05,3.721295108970615e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,1024,10.0,6.692120898514986,8.150230309547248e-06,1.546820721640726e-07,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,1024,10.0,6.777154200244695,0.0,7.279099543078731e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,1024,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,1024,1000.0,4.949350003153086,6.898533799796878e-05,1.4270732092769262e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,1024,1000.0,6.626978982239962,6.82014639723865e-05,7.16765453074284e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,1024,1000.0,6.810641707852483,0.0,2.4446592705695353e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,1024,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,1024,100000.0,4.948091704864055,0.002743241463895935,8.946066831954168e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,1024,100000.0,6.711929105222225,0.002587021299635126,4.270013287095643e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,1024,100000.0,6.815737497527152,0.0,2.1192660510296774e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,1024,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,1024,10000000.0,4.9305542022921145,0.12198223784957604,7.554205203868458e-08,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,1024,10000000.0,6.682770443148911,0.1527763110707611,2.733896046901767e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,1024,10000000.0,6.802799995057285,0.0,1.142611796718317e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,1024,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,2048,10.0,41.555458097718656,4.480971112591085e-05,6.789050604216909e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,2048,10.0,17.452333529945463,1.8617666751138775e-05,2.3599827639729703e-07,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,2048,10.0,67.29424989316612,0.0,1.3498274958669084e-15,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,2048,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,2048,1000.0,41.1262089619413,0.00013453889407678913,2.1384821510160894e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,2048,1000.0,17.316083482000977,0.0001461696802574851,8.304992255972942e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,2048,1000.0,55.04906253190711,0.0,3.9637157413685776e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,2048,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,2048,100000.0,41.469791904091835,0.004999820860573923,1.4050283023808541e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,2048,100000.0,16.702521010302007,0.00474605982287003,5.596464967209969e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,2048,100000.0,53.17656206898391,0.0,2.760297643941946e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,2048,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
-cpu,float16,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,26.3.2
-mps,float16,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,26.3.2
-cpu,bfloat16,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,26.3.2
-mps,bfloat16,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,26.3.2
-cpu,float32,2048,10000000.0,43.84158307220787,0.24837224144939218,1.0974713716678096e-07,,2.15.0,Apple M3 Pro,26.3.2
-mps,float32,2048,10000000.0,17.611562507227063,0.2896148313269862,3.588564389991938e-08,,2.15.0,Apple M3 Pro,26.3.2
-cpu,float64,2048,10000000.0,66.51014555245638,0.0,1.979259926482017e-16,,2.15.0,Apple M3 Pro,26.3.2
-mps,float64,2048,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,26.3.2
+device,dtype,solver,n,cond,ms,fwd_err,bwd_err,error,torch,chip,os,os_version
+cpu,float16,torch,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,64,10.0,0.017702208016999066,7.607109890592582e-07,5.040986735583538e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,64,10.0,0.5559353972785175,9.11471763918535e-07,4.966733624171004e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,64,10.0,0.02341337502002716,0.0,1.4044826581324855e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,64,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,64,10.0,1.483922952320427,0.00291026321600753,0.00012305452791449428,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,64,10.0,4.786833073012531,0.0025642149623091607,0.00011776464415479811,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,64,10.0,1.3937915908172727,0.019647584657396692,0.0008984319542379547,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,64,10.0,4.816084052436054,0.019647584657396692,0.0008984319542379547,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,64,10.0,1.3651125016622245,3.521259139131927e-07,1.7318426407517117e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,64,10.0,3.26006660470739,4.0958230630729264e-07,1.63171041965416e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,64,1000.0,0.01772162498673424,9.131164213008098e-06,2.4485021398153085e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,64,1000.0,0.5597375042270869,1.0042290140595905e-05,2.054627589159448e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,64,1000.0,0.02341925003565848,0.0,3.8246433808325855e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,64,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,64,1000.0,1.4052417012862861,0.08567214285708366,9.282755982533363e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,64,1000.0,3.1654749996960163,0.08567214285708366,9.282755982533363e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,64,1000.0,1.3797375024296343,0.2543679066897146,0.0007188238187071181,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,64,1000.0,4.8169579822570086,0.2543679066897146,0.0007188238187071181,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,64,1000.0,1.3157603971194476,3.0302179978737618e-05,2.1514077956040454e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,64,1000.0,4.8460414982400835,1.1659893381585521e-05,1.516688195125904e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,64,100000.0,0.017608041525818408,0.0003732323434706164,1.9773596649790164e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,64,100000.0,0.5563187471125275,0.0002888799793479238,1.5525186515511913e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,64,100000.0,0.023406957974657416,0.0,3.2977413613654747e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,64,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,64,100000.0,1.40234159771353,1.224145869742153,5.974106794338164e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,64,100000.0,4.773271037265658,1.2241457267905325,6.216515120055191e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,64,100000.0,1.3767915894277394,0.9786551166654104,0.00046165867992499195,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,64,100000.0,4.824812524020672,0.9786551166654104,0.00046165867992499195,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,64,100000.0,1.3153583509847522,0.0009390159815670757,1.572031935195315e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,64,100000.0,4.832957987673581,0.0005804117008763222,1.0847624909039345e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,64,10000000.0,0.017707312013953924,0.025148270944095052,2.1555326460825444e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,64,10000000.0,0.5509749986231327,0.0233083294052447,1.5620714389778664e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,64,10000000.0,0.023524458054453135,0.0,3.191553850450546e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,64,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,64,10000000.0,1.3242646004073322,1.0049713847615718,4.66996003420114e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,64,10000000.0,4.813312494661659,1.0049713847615718,4.66996003420114e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,64,10000000.0,1.3839334016665816,0.994494211700825,0.00034039687557763847,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,64,10000000.0,3.247729199938476,0.994494211700825,0.00034039687557763847,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,64,10000000.0,1.3143125514034182,0.10249485736007838,1.8847486703707805e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,64,10000000.0,4.877396451774985,0.10745448444622867,1.1077834090521653e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,128,10.0,0.050242561963386834,1.8927245920827383e-06,9.032989695548053e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,128,10.0,0.9441750007681549,1.7428443040284127e-06,7.445329433750918e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,128,10.0,0.06311195803573355,0.0,1.951340326904089e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,128,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,128,10.0,2.9489708016626537,0.004717687581672226,0.00014021237563937734,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,128,10.0,8.739082957617939,0.004021009046684115,0.0001285859953599206,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,128,10.0,3.6646707972977315,0.033198939223845814,0.0010185730546136656,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,128,10.0,8.213541528675705,0.032759359727723904,0.0010034800727823634,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,128,10.0,3.0745791969820857,1.0425367996463524e-06,2.974004463326763e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,128,10.0,8.240166935138404,5.581704414625435e-07,1.714072387775711e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,128,1000.0,0.050416395999491215,9.022503486821397e-06,2.8360568048801806e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,128,1000.0,0.9278166515287012,9.556250933096853e-06,2.7312526707180577e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,128,1000.0,0.06326539593283087,0.0,4.661002398921932e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,128,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,128,1000.0,2.947583410423249,0.08880480436899954,8.149878519947801e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,128,1000.0,8.126083062961698,0.08911545699361521,8.271511571316554e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,128,1000.0,3.466222895076499,0.7686579868435719,0.0006653685113235158,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,128,1000.0,8.37554200552404,0.7686579868435719,0.0006653685113235158,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,128,1000.0,3.0876958975568414,2.4851675844187248e-05,1.6604211569707265e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,128,1000.0,8.21775000076741,9.34469814588661e-06,1.0646843578360494e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,128,100000.0,0.05037231300957501,0.0004216003844837995,3.2945621914343086e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,128,100000.0,0.9433125436771662,0.0008048178847503636,2.4886224930301286e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,128,100000.0,0.0635563749819994,0.0,4.6501200863582516e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,128,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,128,100000.0,2.9470833018422127,0.9876339695331615,6.057308040052197e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,128,100000.0,8.166041923686862,0.9881684325831672,6.087826336348516e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,128,100000.0,3.471818746766076,1.0010996531114562,0.0003897483282407471,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,128,100000.0,8.156375028192997,1.0010996531114562,0.0003897483282407471,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,128,100000.0,3.2534416066482663,0.0012474327524988225,1.464725994331548e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,128,100000.0,8.216917049139738,0.0009936024484562729,1.1274355863257269e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,128,10000000.0,0.049961459008045495,0.04268658038261367,3.46654708049655e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,128,10000000.0,0.9159666544292122,0.03943100394490358,3.626327405868566e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,128,10000000.0,0.06348714599153027,0.0,3.636819214785964e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,128,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,128,10000000.0,2.950466691982001,1.0206944083525347,4.2863528600286975e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,128,10000000.0,8.198834024369717,1.0199718013942147,4.195346667460145e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,128,10000000.0,3.4842749999370426,0.9998170783378671,0.0002911108696969866,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,128,10000000.0,8.188042091205716,0.9998170783378671,0.0002911108696969866,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,128,10000000.0,3.266041702590883,0.08006944285636158,1.4660047796084834e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,128,10000000.0,8.701499900780618,0.06107367751441599,9.934231929897895e-09,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,256,10.0,0.16970979049801826,3.9876373104416605e-06,1.5519444048881955e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,256,10.0,1.6561000025831163,2.8407318220530427e-06,1.0022972590679222e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,256,10.0,0.2376883290708065,0.0,3.311057173635609e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,256,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,256,10.0,7.882395933847874,0.005186279907969925,0.0001179245617650988,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,256,10.0,15.567250084131956,0.0048687768816146225,0.00011370812499646453,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,256,10.0,12.58602098096162,0.04097367575218103,0.0009227741203869979,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,256,10.0,15.758958063088357,0.04250005332625492,0.0009447296329223586,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,256,10.0,10.022792033851147,1.1359873859001676e-06,2.6146109736628317e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,256,10.0,16.007957980036736,6.49486331158638e-07,1.5825483892844575e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,256,1000.0,0.1696350000565872,1.970299259591284e-05,4.47431865186798e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,256,1000.0,1.665962499100715,2.4791765042312294e-05,3.7267070250065204e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,256,1000.0,0.2335074997972697,0.0,7.335571650175566e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,256,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,256,1000.0,8.264491695445031,0.10631857920890866,7.332789591478512e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,256,1000.0,15.675709000788629,0.10096884226009396,7.505208218058027e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,256,1000.0,13.252395496238023,0.8072751604187859,0.0005928634117645305,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,256,1000.0,15.782290953211486,0.8081467515772884,0.0005953933979025008,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,256,1000.0,10.134354466572404,3.892402188926761e-05,2.056694585829713e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,256,1000.0,15.929459012113512,1.5244418159482398e-05,1.00494126805788e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,256,100000.0,0.1697129145031795,0.0008937114739038142,3.3805281685973044e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,256,100000.0,1.6579459072090685,0.0009417768060467353,2.157820473048194e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,256,100000.0,0.2330329199321568,0.0,6.093534778085593e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,256,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,256,100000.0,7.968812482431531,0.9749566859068051,5.1746476690982696e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,256,100000.0,15.66499995533377,0.976082046028708,5.1209542287528444e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,256,100000.0,12.635187536943704,0.9900720877523581,0.00035269147818923097,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,256,100000.0,15.809457981958985,0.9900449447038424,0.00036462002989455,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,256,100000.0,10.043082933407277,0.0026799791164460888,1.760124944087442e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,256,100000.0,16.05958305299282,0.000947836529219172,9.152202464593895e-09,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,256,10000000.0,0.1688306248979643,0.048469112493198165,2.6202806509564808e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,256,10000000.0,1.6103708068840206,0.05291167455791321,1.8622166647494705e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,256,10000000.0,0.23419750039465725,0.0,6.553688244410844e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,256,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,256,10000000.0,7.929083483759314,1.0001798057738416,3.6998553358980125e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,256,10000000.0,15.635084011591971,1.0000732875503293,3.877024026294088e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,256,10000000.0,12.697125494014472,0.9933495286890697,0.0002997254895850295,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,256,10000000.0,15.706834034062922,0.9933495286890697,0.0002997254895850295,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,256,10000000.0,9.968529106117785,0.24636344107310898,2.1289932147339835e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,256,10000000.0,15.989082981832325,0.06402190435870425,8.177875642556577e-09,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,512,10.0,0.7023195805959404,7.75297515218076e-06,2.1942441087352906e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,512,10.0,3.1420249957591295,4.612993804994677e-06,1.088432634294336e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,512,10.0,1.187637506518513,0.0,4.340204891059308e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,512,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,512,10.0,27.88922900799662,0.00683430230067717,0.00011477006196736676,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,512,10.0,38.84200000902638,0.006076231529993051,0.00010689018798128954,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,512,10.0,77.7982089202851,0.05463383674302294,0.0009282675562870124,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,512,10.0,39.29620800772682,0.057028021477167415,0.0009338233094594401,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,512,10.0,38.32095849793404,1.5310791016441723e-06,2.5087493449873343e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,512,10.0,41.634875000454485,9.390021919033063e-07,1.542153289391026e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,512,1000.0,0.7176258298568428,3.625296610479629e-05,7.176995642091771e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,512,1000.0,3.144308307673782,4.398237531658617e-05,4.616725694623461e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,512,1000.0,1.188945909962058,0.0,1.494819740795312e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,512,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,512,1000.0,28.515750542283058,0.19024905209600393,8.041233945301676e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,512,1000.0,39.07400055322796,0.18848830912405415,8.106465146249319e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,512,1000.0,78.40170804411173,1.012892433427835,0.0005631522774268837,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,512,1000.0,39.1620000009425,1.0289351535315991,0.0005624740317269564,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,512,1000.0,39.22656300710514,8.598477359697016e-05,2.4580339439362125e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,512,1000.0,41.61833296529949,2.6086256382620518e-05,1.0186865702222685e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,512,100000.0,0.7189445896074176,0.0011228227835101874,6.15636551178511e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,512,100000.0,3.1390707939863205,0.0015166776223969893,3.574947491412418e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,512,100000.0,1.189229206647724,0.0,9.426065979255871e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,512,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,512,100000.0,27.997478959150612,0.9988307796087906,5.5859486868094805e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,512,100000.0,38.904438028112054,1.000154269984996,5.262099974304259e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,512,100000.0,78.10645806603134,1.001475655658945,0.0003419163974821224,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,512,100000.0,39.54770846758038,1.0016140805092482,0.0003435240796084699,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,512,100000.0,39.29479100042954,0.0031987167505916733,1.8078019799547858e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,512,100000.0,41.56733292620629,0.0009442451826475755,8.366280427395238e-09,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,512,10000000.0,0.7045141700655222,0.07026960152473574,4.6542922548154596e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,512,10000000.0,3.1095625017769635,0.07441117181838165,1.898781104836524e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,512,10000000.0,1.1855790973640978,0.0,7.579749588527329e-17,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,512,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,qr,512,10000000.0,28.21250050328672,1.000254888310679,3.822392582409909e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,qr,512,10000000.0,39.04437553137541,1.0000244474130129,3.9080891157326256e-05,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,qr,512,10000000.0,78.17683310713619,1.0019662492885844,0.000267286285338556,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,qr,512,10000000.0,39.39972899388522,1.0021236784525658,0.00026482401545792876,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,qr,512,10000000.0,38.55710447533056,0.292468850838788,2.0592754705490872e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,qr,512,10000000.0,41.76950000692159,0.06873646548492289,7.239984180557881e-09,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,1024,10.0,4.872391594108194,1.7826467487901937e-05,3.721295108970615e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,1024,10.0,6.665054196491837,8.150230309547248e-06,1.546820721640726e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,1024,10.0,6.789141590707004,0.0,7.279099543078731e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,1024,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,1024,1000.0,4.936441604513675,6.898533799796878e-05,1.4270732092769262e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,1024,1000.0,6.598250009119511,6.82014639723865e-05,7.16765453074284e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,1024,1000.0,6.768666708376259,0.0,2.4446592705695353e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,1024,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,1024,100000.0,4.936958395410329,0.002743241463895935,8.946066831954168e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,1024,100000.0,6.576124927960336,0.002587021299635126,4.270013287095643e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,1024,100000.0,6.823462492320687,0.0,2.1192660510296774e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,1024,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,1024,10000000.0,4.88702500006184,0.12198223784957604,7.554205203868458e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,1024,10000000.0,6.687883392442018,0.1527763110707611,2.733896046901767e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,1024,10000000.0,6.743829196784645,0.0,1.142611796718317e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,1024,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,2048,10.0,41.11333400942385,4.480971112591085e-05,6.789050604216909e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,2048,10.0,17.33814593171701,1.8617666751138775e-05,2.3599827639729703e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,2048,10.0,65.05856302101165,0.0,1.3498274958669084e-15,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,2048,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,2048,1000.0,41.00299999117851,0.00013453889407678913,2.1384821510160894e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,2048,1000.0,17.20979152014479,0.0001461696802574851,8.304992255972942e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,2048,1000.0,55.76345854206011,0.0,3.9637157413685776e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,2048,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,2048,100000.0,41.158041916787624,0.004999820860573923,1.4050283023808541e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,2048,100000.0,17.28818751871586,0.00474605982287003,5.596464967209969e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,2048,100000.0,62.34772951574996,0.0,2.760297643941946e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,2048,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float16,torch,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float16,torch,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,bfloat16,torch,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,bfloat16,torch,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float32,torch,2048,10000000.0,41.06854205019772,0.24837224144939218,1.0974713716678096e-07,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float32,torch,2048,10000000.0,17.265353992115706,0.2896148313269862,3.588564389991938e-08,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+cpu,float64,torch,2048,10000000.0,55.80989603186026,0.0,1.979259926482017e-16,,2.15.0,Apple M3 Pro,Darwin,26.3.2
+mps,float64,torch,2048,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M3 Pro,Darwin,26.3.2
