@@ -3861,11 +3861,7 @@ def _nullable_gradient_replacements(
                 replacements[value] = value.args[0]
 
         for n, value in list(replacements.items()):
-            seen = set()
             while isinstance(value, fx.Node) and value in replacements:
-                if value in seen:
-                    raise RuntimeError("cyclic nullable gradient replacement")
-                seen.add(value)
                 value = replacements[value]
             replacements[n] = value
     return replacements
