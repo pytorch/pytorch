@@ -81,6 +81,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
 )
+from torch.testing._internal.inductor_utils import HAS_TRITON
 from torch.testing._internal.common_quantized import (
     _bfloat16_to_float4_e2m1fn_x2,
     _floatx_unpacked_to_f32,
@@ -803,6 +804,11 @@ def make_grouped_gemm_inputs(
 
 
 class _TestFP8MatmulMixin:
+
+    def skip_if_compile_needs_triton(self, device):
+        # Inductor generates Triton kernels on every GPU backend except MPS
+        if torch.device(device).type != "mps" and not HAS_TRITON:
+            self.skipTest("requires triton")
 
     def assert_scaled_addmm_inplace(self, input, expected, args, **kwargs):
         """Check the identity, storage, version, and value contract."""
@@ -1779,6 +1785,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                     input, *args, beta=beta, alpha=alpha, **kwargs
                 )
 
+            self.skip_if_compile_needs_triton(device)
             compiled_input = input.clone()
             compiled = torch.compile(fn, fullgraph=True)(compiled_input)
             self.assertIs(compiled, compiled_input)
@@ -1810,6 +1817,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     def test_scaled_addmm_fullgraph(self, device):
         from torch._inductor.utils import run_and_get_code
 
+        self.skip_if_compile_needs_triton(device)
         input, mat1, mat2, scale_a, scale_b = make_tensorwise_scaled_addmm_inputs(
             32, 32, 32, device, torch.bfloat16
         )
@@ -2633,6 +2641,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         scale_b = torch.tensor(float('-inf'), device=device)
         f = scaled_mm_wrap
         if use_torch_compile:
+            self.skip_if_compile_needs_triton(device)
             f = torch.compile(scaled_mm_wrap)
         out_fp8 = f(x_fp8, y_fp8, scale_a, scale_b, out_dtype=out_dtype)
         self.assertEqual(out_dtype, out_fp8.dtype)
@@ -3389,6 +3398,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         swizzle = mx_swizzle_for(device, A.dtype)
 
+        self.skip_if_compile_needs_triton(device)
         compiled_scaled_mm = torch.compile(scaled_mm_wrap, backend="inductor")
         C = compiled_scaled_mm(
             A,
@@ -3448,6 +3458,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         block_recipe = ScalingType.BlockWise1x16 if recipe == "nvfp4" else ScalingType.BlockWise1x32
         swizzle = mx_swizzle_for(device, A.dtype)
+
+        self.skip_if_compile_needs_triton(device)
 
         # Quantizing A in the graph makes Inductor generate the kernels that pack it
         @torch.compile(backend="inductor")
@@ -3716,6 +3728,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     def test_scaled_mm_v2_fullgraph(self, device) -> None:
+        self.skip_if_compile_needs_triton(device)
         m, n, k = 15, 32, 16
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(e4m3_type)
         b = torch.randn(k, n, device=device, dtype=torch.bfloat16).to(e4m3_type).t().contiguous().t()
@@ -3814,6 +3827,8 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
                 self.skipTest("requires grouped support for this scaling recipe")
         elif not PLATFORM_SUPPORTS_FP8:
             self.skipTest(f8_msg)
+        elif recipe == ScalingType.RowWise and IS_WINDOWS:
+            self.skipTest("Windows doesn't support row-wise scaling")
         shape = (2, 16, 32) if grouped else (16, 32)
         a = torch.ones(shape, device=device, dtype=torch.float8_e4m3fn)
         if recipe == ScalingType.TensorWise:
