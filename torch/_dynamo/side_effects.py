@@ -1741,8 +1741,7 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
                 cg(value)
                 cg.append_output(create_instruction("BUILD_TUPLE", arg=2))
             cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
-            for key in var.items:
-                cg(key.vt)
+            cg.foreach(key.vt for key in var.items)
             cg.append_output(create_instruction("BUILD_TUPLE", arg=len(var.items)))
             ctx.suffixes.append(
                 [*create_call_function(3, False), create_instruction("POP_TOP")]
