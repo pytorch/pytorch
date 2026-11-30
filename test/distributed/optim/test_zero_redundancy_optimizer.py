@@ -35,7 +35,6 @@ from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     logger,
     MultiProcContinuousTest,
-    requires_ddp_rank,
     requires_gloo,
     skip_if_no_gpu,
     skip_if_win32,
@@ -66,6 +65,14 @@ def deterministic_algorithms(enabled=True):
         torch.use_deterministic_algorithms(prev_state)
 
 
+def _requires_ddp_rank(device):
+    # DDP on accelerator backends needs the rank-local device index
+    # explicitly; only cpu runs without device_ids. File-local variant of
+    # common_distributed.requires_ddp_rank, whose hard-coded device list
+    # misses PrivateUse1 backends.
+    return device != "cpu"
+
+
 class TestZeroRedundancyOptimizerContinuous(MultiProcContinuousTest):
     @classmethod
     def backend_str(cls, device=None):
@@ -83,11 +90,15 @@ class TestZeroRedundancyOptimizerContinuous(MultiProcContinuousTest):
         if isinstance(device, property):
             device = device.fget(cls)
         if cls.backend_str(device) != "gloo":
-            if torch.accelerator.device_count() < world_size:
+            # Count and bind through the selected device type's module so
+            # each generated variant admits and binds its own backend's
+            # devices instead of the current accelerator's.
+            device_module = torch.get_device_module(device)
+            if device_module.device_count() < world_size:
                 sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
             device = torch.device(f"{device}:{rank}")
             torch.set_default_device(device)
-            torch.accelerator.set_device_index(device)
+            device_module.set_device(device)
         super()._init_pg(rank, world_size, rdvz_file)
 
 
@@ -358,7 +369,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         return min(4, max(2, torch.get_device_module(self.device_type).device_count()))
 
     def _context(self, device):
-        if requires_ddp_rank(device):
+        if _requires_ddp_rank(device):
             return torch.get_device_module(device).device(self.rank)
         else:
             return nullcontext()
@@ -844,7 +855,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             sharded_ddp_model = DDP(
                 module=model,
-                device_ids=[self.rank] if requires_ddp_rank(device) else None,
+                device_ids=[self.rank] if _requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
@@ -856,7 +867,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             ddp_model = DDP(
                 local_model,
-                device_ids=[self.rank] if requires_ddp_rank(device) else None,
+                device_ids=[self.rank] if _requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
@@ -983,7 +994,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 else deterministic_algorithms(True)
             )
             with det_ctx:
-                device_ids = [rank] if requires_ddp_rank(device) else None
+                device_ids = [rank] if _requires_ddp_rank(device) else None
                 # Set up the DDP model overlapping with ZeRO
                 ddp_model_overlap = DDP(
                     copy.deepcopy(model).to(device),
@@ -1182,7 +1193,7 @@ class TestZeroRedundancyOptimizerDistributedFreshPGBase(DistributedTestBase):
         # local optimizers on uneven inputs should be equivalent to ZeRO on
         # uneven inputs with gradients being manually set
         ddp_model = (
-            DDP(model, device_ids=[rank]) if requires_ddp_rank(device) else DDP(model)
+            DDP(model, device_ids=[rank]) if _requires_ddp_rank(device) else DDP(model)
         )
         local_optim = torch.optim.Adam(ddp_model.parameters(), lr=LR)
         zero_model = copy.deepcopy(model)
@@ -1350,7 +1361,7 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestZeroRedundancyOptimizerDistributedFreshPG,
     globals(),
-    except_for="cpu",
+    except_for=["cpu"],
     allow_xpu=True,
 )
 
