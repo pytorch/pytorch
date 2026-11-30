@@ -1806,11 +1806,7 @@ class DynamoStore(abc.ABC):
     def clear(self) -> None: ...
 
     @abc.abstractmethod
-    def write(
-        self,
-        cache_entry: PrecompileCacheEntry,
-        path: str,
-    ) -> None:
+    def write(self, cache_entry: PrecompileCacheEntry, path: str) -> None:
         """
         Abstract method to write dynamo cache entry and backends to storage.
 
@@ -1902,11 +1898,7 @@ class InMemoryDynamoStore(DynamoStore):
     def clear(self) -> None:
         self.packages.clear()
 
-    def write(
-        self,
-        cache_entry: PrecompileCacheEntry,
-        path: str,
-    ) -> None:
+    def write(self, cache_entry: PrecompileCacheEntry, path: str) -> None:
         """
         Store the dynamo cache entry and backends in memory instead of writing to disk.
         """
@@ -1951,11 +1943,7 @@ class DiskDynamoStore(DynamoStore):
         if prefix:
             shutil.rmtree(prefix, ignore_errors=True)
 
-    def write(
-        self,
-        cache_entry: PrecompileCacheEntry,
-        path: str,
-    ) -> None:
+    def write(self, cache_entry: PrecompileCacheEntry, path: str) -> None:
         """
         Write dynamo cache entry and backends to disk.
         """
