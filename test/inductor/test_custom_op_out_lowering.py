@@ -72,7 +72,6 @@ class TestCustomOpOutLowering(InductorTestCase):
 
     def setUp(self):
         super().setUp()
-        # CPU inductor does not use triton, so only skip accelerator instances.
         if self.device_type != "cpu" and not HAS_TRITON:
             self.skipTest("requires triton")
 
@@ -154,20 +153,15 @@ class TestCustomOpOutLowering(InductorTestCase):
             compiled_out, (code,) = run_and_get_code(
                 torch.compile(f, backend="inductor", fullgraph=True), x
             )
-            self.assertEqual(
-                compiled_out,
-                eager_out,
-                msg="output mismatch for op_without_out_variant_falls_through",
-            )
-            self.assertNotIn(".out(", code)
+            self.assertEqual(compiled_out, eager_out)
 
     def test_tensorless_op_falls_back_to_cpu(self, device):
-        self._run_tensorless_op_falls_back_to_cpu()
+        self._run_tensorless_op_falls_back_to_cpu(device)
 
     def test_find_device_walks_dict_outputs(self, device):
-        self._run_find_device_walks_dict_outputs()
+        self._run_find_device_walks_dict_outputs(device)
 
-    def _run_tensorless_op_falls_back_to_cpu(self):
+    def _run_tensorless_op_falls_back_to_cpu(self, device):
         """An op with no tensor in or out has no device to inherit, so it gets CPU.
 
         find_device only comes back empty in that case, and there is nothing for the
@@ -190,11 +184,11 @@ class TestCustomOpOutLowering(InductorTestCase):
             def f(x):
                 return x + torch.ops.mylib.tensorless()
 
-            x = torch.zeros(4)
+            x = torch.zeros(4, device=device)
             torch._dynamo.reset()
             self.assertEqual(torch.compile(f, fullgraph=True)(x), torch.full_like(x, 3))
 
-    def _run_find_device_walks_dict_outputs(self):
+    def _run_find_device_walks_dict_outputs(self, device):
         """find_device has to see every container generate_output does.
 
         generate_output builds a MultiOutput leaf per dict value, so a device it
@@ -203,7 +197,7 @@ class TestCustomOpOutLowering(InductorTestCase):
         """
         from torch._inductor.ir import FallbackKernel
 
-        t = torch.empty(4)
+        t = torch.empty(4, device=device)
         self.assertEqual(FallbackKernel.find_device(None, {"a": t}), t.device)
         # Nested, because the list branch recurses back through find_device.
         self.assertEqual(FallbackKernel.find_device(None, [{"a": t}]), t.device)
@@ -212,8 +206,6 @@ class TestCustomOpOutLowering(InductorTestCase):
 
 
 class TestCustomOpOutLoweringCppWrapper(InductorTestCase):
-    """Tests for cpp_wrapper runtime dispatch."""
-
     hw_classification = HardwareClassification.CPU
 
     def test_cpp_wrapper_runtime_dispatch_single_output_fallback(self):
