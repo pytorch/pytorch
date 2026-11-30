@@ -2991,6 +2991,28 @@ class TestOptimRenewed(TestCase):
             expected,
         )
 
+    @parametrize("foreach", [False, True])
+    def test_adafactor_default_eps1_uses_each_param_dtype(self, device, foreach):
+        # The default eps1 is the machine epsilon of each param's dtype, so a param's
+        # update must not depend on the dtypes of the other params in its group.
+        def float32_param_after_step(param_dtypes):
+            params = [
+                Parameter(torch.full((4, 4), 1e-3, device=device, dtype=dtype))
+                for dtype in param_dtypes
+            ]
+            for param in params:
+                param.grad = torch.full_like(param, 1e-4)
+            torch.optim.Adafactor(params, lr=1e-2, foreach=foreach).step()
+            return params[param_dtypes.index(torch.float32)]
+
+        expected = float32_param_after_step([torch.float32])
+        for param_dtypes in (
+            [torch.bfloat16, torch.float32],
+            [torch.float32, torch.bfloat16],
+        ):
+            actual = float32_param_after_step(param_dtypes)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
 
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
