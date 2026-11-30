@@ -200,14 +200,20 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
 
     @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("populated", [False, True])
-    @parametrize("mutation", ["attribute", "content"])
-    def test_hook_subclass_attribute_mutation(self, mapping_type, populated, mutation):
+    @parametrize(
+        "mutation",
+        ["attr", "content", lambda h: h.copy(), lambda h: h | {}, lambda h: {} | h],
+    )
+    def test_hook_subclass_operations(self, mapping_type, populated, mutation):
         class Hooks(mapping_type):
             marker = 3
 
         def fn(x, module):
             hooks = module._forward_hooks
-            if mutation == "attribute":
+            if callable(mutation):
+                result = mutation(hooks)
+                return x + (1 in result), type(result), tuple(result)
+            if mutation == "attr":
                 previous = hooks.marker
                 hooks.marker = x + 2
                 return module(x) + previous, hooks.marker
@@ -218,14 +224,14 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
 
         def run(call, marker):
             module = torch.nn.Identity()
-            hooks = Hooks({1: identity_forward_hook} if populated else {})
-            module._forward_hooks = hooks
+            keys = (marker, 3) if callable(mutation) else (1,) if populated else ()
+            hooks = module._forward_hooks = Hooks.fromkeys(keys, identity_forward_hook)
             hooks.marker = marker
             return call(torch.ones(1), module), hooks.marker, hooks.get(1) is hook_arity
 
-        for marker in (3, 3, 7):
+        for marker in (2, 2, 1):
             self.assertEqual(run(compiled, marker), run(fn, marker))
-        self.assertEqual(counter.frame_count, 2 if mutation == "attribute" else 1)
+        self.assertEqual(counter.frame_count, 1 if mutation == "content" else 2)
 
     @parametrize("kind", [dict, OrderedDict])
     @parametrize("spoof", [False, True])
@@ -262,34 +268,23 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(actual, x * expected)
             self.assertEqual(counter.frame_count, len(cases))
 
-    _hook_copies = (lambda h: h.copy(), lambda h: h | {}, lambda h: {} | h)
-
-    @parametrize(
-        "kind, copy_fn",
-        [(kind, fn) for fn in _hook_copies for kind in (dict, OrderedDict)]
-        + [(None, _hook_copies[1])],
-    )
-    def test_hook_subclass_detached_keys(self, kind, copy_fn):
-        base = kind or OrderedDict
-
-        class Hooks(base):
-            if kind is None:
-                __new__ = staticmethod(lambda cls, *args, **kwargs: [])
+    def test_hook_subclass_union_with_foreign_new_result(self):
+        class Hooks(OrderedDict):
+            __new__ = staticmethod(lambda cls, *args, **kwargs: [])
 
         def fn(x, module):
-            result = copy_fn(module._forward_hooks)
+            result = module._forward_hooks | {}
             return x + (1 in result), type(result), tuple(result)
 
-        counter = torch._dynamo.testing.CompileCounter()
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        compiled, counter = self.compile_counted(fn)
         x = torch.ones(1)
         for keys in ((2, 3), (1, 3)):
             module = torch.nn.Identity()
-            hooks = base.__new__(Hooks)
-            base.update(hooks, dict.fromkeys(keys, identity_forward_hook))
+            hooks = OrderedDict.__new__(Hooks)
+            OrderedDict.update(hooks, dict.fromkeys(keys, identity_forward_hook))
             module._forward_hooks = hooks
             self.assertEqual(compiled(x, module), fn(x, module))
-        self.assertEqual(counter.frame_count, 1 if kind is None else 2)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_ordered_hook_subclass_copy_hooks(self):
         calls = []
