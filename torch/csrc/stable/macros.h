@@ -164,6 +164,18 @@ HIDDEN_NAMESPACE_END(torch, stable, detail)
       TORCH_VERSION_2_13_0, SHIM_FUNCTION, FALLBACK_FUNCTION, __VA_ARGS__)
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
+// Same version-specific entrypoint pattern for shims introduced in 2.16.
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#define TORCH_DYNAMIC_VERSION_CALL_2_16_0( \
+    SHIM_FUNCTION, FALLBACK_FUNCTION, ...) \
+  ([&]() { return SHIM_FUNCTION(__VA_ARGS__); })()
+#else
+#define TORCH_DYNAMIC_VERSION_CALL_2_16_0( \
+    SHIM_FUNCTION, FALLBACK_FUNCTION, ...) \
+  TORCH_DYNAMIC_VERSION_CALL(              \
+      TORCH_VERSION_2_16_0, SHIM_FUNCTION, FALLBACK_FUNCTION, __VA_ARGS__)
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
 HIDDEN_NAMESPACE_BEGIN(torch, stable, detail)
 [[maybe_unused]] C10_NOINLINE static void throw_exception(
     const char* call,
