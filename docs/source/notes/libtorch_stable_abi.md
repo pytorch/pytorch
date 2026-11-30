@@ -195,7 +195,7 @@ rows. You can rely on this subset for proper ABI stability, meaning that you can
 
 For a limited set of use cases, we also implicitly support any literal type that is representable within 64 bits as StableIValues, as the default reinterpret_cast will succeed. (For example: c10::Device.) These types are currently ABI-stable on best effort but might break in the future and thus should be used for short term testing only.
 
-You can always work with StableIValue abstractions in your custom kernel for types such as c10::Device even if there is no standard defined representation of device in custom extensions by not introspecting into the StableIValue. For example, a custom operator can take as argument a StableIValue device and directly pass it through to an aten operator with `aoti_torch_call_dispatcher`.
+You can always work with StableIValue abstractions in your custom kernel for types such as c10::Device even if there is no standard defined representation of device in custom extensions by not introspecting into the StableIValue. For example, a custom operator can take as argument a StableIValue device and directly pass it through to an aten operator with `torch::stable::call_dispatcher`.
 
 
 1. type in custom extension: type used within the end user custom library.
@@ -267,8 +267,11 @@ The above is relevant in two places:
     STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(opName, overloadName, stack));
     ```
 
-    It returns `AOTITorchError` and will select one of the following C implementations depending
-    on your extension's minimum runtime target version (`TORCH_TARGET_VERSION`).
+    This wrapper is the recommended API for calling to the dispatcher as it supplies version metadata automatically. The following implementation details are
+    for those interested in using the underlying raw C shims.
+
+    <details>
+    <summary>C entrypoints and ownership contract</summary>
 
     The C entrypoints are:
 
@@ -286,16 +289,18 @@ The above is relevant in two places:
     `torch_call_dispatcher_v2` calls the op overload identified by `opName` and
     `overloadName` with boxed arguments in schema order. It consumes owning input
     values in `stack` and writes boxed returns starting at index 0; the caller
-    retains the stack allocation and owns the returned values. Consumed inputs
-    must not be unboxed or reused, even if the call fails after consuming them.
+    retains the stack allocation and owns the returned values. On failure,
+    input ownership is indeterminate: do not unbox, reuse, or free input values.
 
     `torch_call_dispatcher_v2` is the recommended C entrypoint (available when
     targeting >= 2.16). `torch_call_dispatcher` and `aoti_torch_call_dispatcher`
     remain available for older targets with the same stack ownership contract.
-    V2 adds `extension_target_version` after `extension_build_version`.
+    V2 adds `extension_target_version` after `extension_build_version` and thus is recommended since tracking target version is also essential for versioning.
     Pass `TORCH_ABI_VERSION` for build. When `TORCH_TARGET_VERSION` is defined,
     pass it for target; otherwise pass `TORCH_ABI_VERSION` as the effective target.
     Target version must be nonzero and <= build version.
+
+    </details>
 
     We caution against using this API to call functions that have been registered to the dispatcher by other extensions
     unless the caller can guarantee that the signature they expect matches that which the custom extension has

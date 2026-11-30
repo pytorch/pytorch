@@ -469,8 +469,8 @@ AOTI_TORCH_EXPORT AOTITorchError torch_library_impl_v2(
 // SchemaAdapterRegistry contains the adapters registered via
 // register_schema_adapter that define how to convert the StableIValue argument
 // stack to an IValue stack when changes are made to the schema of an ATen
-// function. This should only be relevant in the context of calling
-// torch_call_dispatcher.
+// function. Both torch_call_dispatcher and torch_call_dispatcher_v2 use these
+// schema adapters.
 
 // Currently this only adapts the argument stack.
 // C++ default argument resolution will happen at compile time in the
@@ -601,7 +601,7 @@ static void call_dispatcher(
     ivalue_stack = (*adapter)(
         schema, stack, extension_build_version, extension_target_version);
   } else {
-    // No adapter needed - implementation matches aoti_torch_call_dispatcher
+    // No adapter needed - convert directly using the current schema.
     // we will only need max(num_args, num_returns)
     ivalue_stack.reserve(std::max(num_arguments, num_returns));
 
