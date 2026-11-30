@@ -279,6 +279,14 @@ class HopSchema(torch._C.FunctionSchema):
             self.is_varret,
         )
 
+    def __getstate__(self) -> tuple[str, dict[str, Any]]:
+        return str(self), self.__dict__
+
+    def __setstate__(self, state: str | tuple[str, dict[str, Any]]) -> None:
+        schema, metadata = (state, {}) if isinstance(state, str) else state
+        super().__setstate__(schema)  # pyrefly: ignore[missing-attribute]
+        self.__dict__.update(metadata)
+
     def __deepcopy__(self, memo: Any) -> "HopSchema":
         # Need to additionally copy the tree_spec since
         # it's not a member of torch._C.FunctionSchema
