@@ -259,6 +259,64 @@ class StrictNumericsCompileTest(TestCase):
         self.assertGreater(metrics.generated_kernel_count, 0)
         self.assertEqual(metrics.generated_fallback_kernel_count, 0)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("upcast", (False, True))
+    def test_symbolic_scalar_mul(self, device, dtype, upcast):
+        size = 2049 if dtype == torch.float16 else 257
+        x = torch.full((size,), 1.5, device=device, dtype=dtype)
+
+        def fn(x):
+            return x * x.shape[0]
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            dynamic=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @parametrize("op_name", ("sub", "rsub", "logaddexp2", "ldexp", "mul"))
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("upcast", (False, True))
+    def test_arithmetic_opmath(self, device, dtype, op_name, numerics, upcast):
+        x = torch.linspace(-3, 3, 128, device=device, dtype=dtype)
+        y = torch.linspace(2, -2, 128, device=device, dtype=dtype)
+
+        def fn(x, y):
+            if op_name in ("sub", "rsub"):
+                result = getattr(torch, op_name)(x, y, alpha=0.7)
+            elif op_name == "mul":
+                result = x * 0.6931471805599453
+            else:
+                result = getattr(torch, op_name)(x, y)
+            return result, result.double()
+
+        actual, code = run_and_get_code(
+            torch.compile(
+                fn,
+                fullgraph=True,
+                options={
+                    "numerics": numerics,
+                    "triton.codegen_upcast_to_fp32": upcast,
+                },
+            ),
+            x,
+            y,
+        )
+        self.assertIn("@triton.jit", "\n".join(code))
+        self.assertEqual(
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in actual),
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(x, y)),
+        )
+
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
         allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32, torch.float64),
@@ -1754,8 +1812,6 @@ POINTWISE_XFAIL = frozenset(
         ("xlogy", "float32"),
         ("div_no_rounding_mode", "bfloat16"),
         ("div_no_rounding_mode", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
         ("true_divide", "bfloat16"),
         ("true_divide", "float16"),
         ("addcdiv", "bfloat16"),
@@ -1777,11 +1833,6 @@ POINTWISE_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("ldexp", "bfloat16"),
-        ("ldexp", "float16"),
-        ("logaddexp2", "bfloat16"),
-        ("logaddexp2", "float16"),
-        ("logaddexp2", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -1803,9 +1854,6 @@ POINTWISE_XFAIL = frozenset(
         ("round_decimals_neg_3", "bfloat16"),
         ("round_decimals_neg_3", "float16"),
         ("round_decimals_neg_3", "float32"),
-        ("rsub", "bfloat16"),
-        ("rsub", "float16"),
-        ("rsub", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -1817,40 +1865,13 @@ POINTWISE_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("sub", "bfloat16"),
-        ("sub", "float16"),
-        ("sub", "float32"),
     }
 )
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("addcmul", "bfloat16"),
-        ("addcmul", "float16"),
-        ("deg2rad", "bfloat16"),
-        ("deg2rad", "float16"),
         ("div_no_rounding_mode", "bfloat16"),
         ("div_no_rounding_mode", "float16"),
-        ("erf", "bfloat16"),
-        ("erf", "float16"),
-        ("erfc", "bfloat16"),
-        ("erfc", "float16"),
-        ("erfinv", "bfloat16"),
-        ("erfinv", "float16"),
-        ("exp2", "bfloat16"),
-        ("exp2", "float16"),
-        ("lerp", "bfloat16"),
-        ("lerp", "float16"),
-        ("log10", "bfloat16"),
-        ("log10", "float16"),
-        ("log2", "bfloat16"),
-        ("log2", "float16"),
-        ("rad2deg", "bfloat16"),
-        ("rad2deg", "float16"),
-        ("sinc", "bfloat16"),
-        ("sinc", "float16"),
-        ("special_ndtr", "bfloat16"),
-        ("special_ndtr", "float16"),
         ("true_divide", "bfloat16"),
         ("true_divide", "float16"),
         ("remainder", "bfloat16"),
@@ -1872,10 +1893,6 @@ BACKWARD_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("ldexp", "bfloat16"),
-        ("ldexp", "float16"),
-        ("ldexp", "float32"),
-        ("logaddexp2", "float32"),
         ("logit", "bfloat16"),
         ("logit", "float16"),
         ("logit", "float32"),
@@ -1912,6 +1929,10 @@ NONFLOAT_XFAIL = frozenset(
 # Preserve all floating dtype coverage after removing repaired xfail entries.
 FULL_DTYPE_BACKWARD_OPS = frozenset(
     {
+        "ldexp",
+        "logaddexp2",
+        "rsub",
+        "sub",
         "nn_functional_gelu",
         "nn_functional_hardswish",
         "nn_functional_mish",
@@ -1920,6 +1941,18 @@ FULL_DTYPE_BACKWARD_OPS = frozenset(
         "nn_functional_tanhshrink",
         "sigmoid",
         "tanh",
+        "addcmul",
+        "deg2rad",
+        "erf",
+        "erfc",
+        "erfinv",
+        "exp2",
+        "lerp",
+        "log10",
+        "log2",
+        "rad2deg",
+        "sinc",
+        "special_ndtr",
     }
 )
 
