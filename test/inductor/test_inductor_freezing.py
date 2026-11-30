@@ -1062,7 +1062,12 @@ class OptimizeForInferenceCudaTemplate(TestCase):
         self.assertEqual(y1, y2)
 
 
-instantiate_device_type_tests(OptimizeForInferenceTemplate, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    OptimizeForInferenceTemplate,
+    globals(),
+    except_for=None if HAS_CPU else "cpu",
+    allow_xpu=True,
+)
 
 instantiate_device_type_tests(
     OptimizeForInferenceAcceleratorTemplate,
