@@ -4492,12 +4492,11 @@ def hinge_embedding_loss(
        input (Tensor): Predicted values.
        target (Tensor): Ground truth values.
        margin (float, optional): Margin for hinge loss. Has a default value of 1.
-       size_average (bool, optional): Deprecated (see :attr:`reduction`).
-       reduce (bool, optional): Deprecated (see :attr:`reduction`).
-       reduction (str, optional): Specifies the reduction to apply to the output:
-                                  'none' | 'mean' | 'sum'. 'mean': the mean of the output is taken.
-                                  'sum': the output will be summed. 'none': no reduction will be applied.
-                                  Default: 'mean'.
+       reduction (str, optional): Specifies how to combine the per-sample losses.
+           Each sample's loss is averaged over its classes. ``'none'`` returns
+           these losses, ``'mean'`` (default) returns their mean, and ``'sum'``
+           returns their sum. Passing either deprecated argument, ``size_average``
+           or ``reduce``, overrides ``reduction``.
 
     Returns:
        Tensor: Hinge embedding loss.
