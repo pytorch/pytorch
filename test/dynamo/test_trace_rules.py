@@ -613,6 +613,22 @@ class SingleOpCompileTests(torch._dynamo.test_case.TestCase):
 
 
 class CallableClassificationTests(torch._dynamo.test_case.TestCase):
+    def test_compile_unhashable_allow_in_graph_callable(self):
+        class Op:
+            __hash__ = None
+
+            def __call__(self, value):
+                return value.sin()
+
+        op = torch.compiler.allow_in_graph(Op())
+
+        def call_op(value):
+            return op(value)
+
+        value = torch.randn(3)
+        compiled = torch.compile(call_op, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(value), call_op(value))
+
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_lookup_callable_does_not_hash(self):
         # Make hashing fail to verify classification uses identity, including

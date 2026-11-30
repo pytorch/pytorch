@@ -93,6 +93,7 @@ from .variables import (
     UserMethodVariable,
 )
 from .variables.base import VariableTracker
+from .variables.object_protocol import mro_lookup
 
 
 np: types.ModuleType | None = None
@@ -4198,6 +4199,10 @@ def lookup_callable(obj: Callable[..., Any]) -> type[VariableTracker] | None:
     if is_callable_disallowed(obj):
         return SkipFunctionVariable
     if is_callable_allowed(obj):
+        # In-graph call targets must be hashable. Preserve normal tracing for
+        # explicitly unhashable callables without calling user code.
+        if mro_lookup(type(obj), "__hash__") is None:
+            return None
         return TorchInGraphFunctionVariable
     if is_polyfilled_callable(obj):
         return PolyfilledFunctionVariable
