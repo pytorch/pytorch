@@ -1245,11 +1245,13 @@ def _const_homes(args, consts):
     return homes
 
 
-def _tree_holders(args, plan):
+def _tree_holders(args, plan, inner=False):
     """The containers, pytree nodes and functions made of parts (see
     _made_of; with their cells) inside the args a region reads as trees (with
     the nodes' own ``__dict__``): what `func` checks by structure and leaf on
-    every call."""
+    every call. ``inner``: with the lists, dicts and other holders that a
+    namedtuple holds (pytree flattens it through them; without, a namedtuple
+    is a holder and what it holds are its leaves)."""
     out = []
     seen: set[int] = set()
     todo = [a for a, p in zip(args, plan) if p is not None and p[0] == "tree"]
@@ -1269,7 +1271,7 @@ def _tree_holders(args, plan):
                 out.extend(x.__closure__ or ())
             todo.extend(made[1])
         elif _is_tree(x):
-            node = pytree.SUPPORTED_NODES.get(t)
+            node = pytree.SUPPORTED_NODES.get(pytree._get_node_type(x) if inner else t)
             attrs = getattr(x, "__dict__", None)
             if attrs is not None:
                 out.append(attrs)
@@ -1288,8 +1290,8 @@ def _places(args, plan):
     exact lists, tuples and dicts alone, a step being ``(0, n)`` for item n of
     a list or a tuple and ``(1, n)`` for the n-th value of a dict (see
     exec/identity.rs). And the ids of the holders that are (also) somewhere
-    with no such way to it: inside a pytree node, a namedtuple or a function
-    made of parts, a cell, a node's own ``__dict__``."""
+    with no such way to it: inside a pytree node, a namedtuple (at any
+    depth) or a function made of parts, a cell, a node's own ``__dict__``."""
     placed: list[tuple[Any, int, list[tuple[int, int]]]] = []
     inside: list[Any] = []
     unplaced: set[int] = set()
@@ -1310,7 +1312,7 @@ def _places(args, plan):
                 unplaced.update(map(id, x.__closure__ or ()))
             inside.extend(made[1])
         elif _is_tree(x):
-            node = pytree.SUPPORTED_NODES.get(t)
+            node = pytree.SUPPORTED_NODES.get(pytree._get_node_type(x))
             attrs = getattr(x, "__dict__", None)
             if attrs is not None:
                 unplaced.add(id(attrs))
@@ -1319,7 +1321,7 @@ def _places(args, plan):
             continue
         if t is not tuple:
             placed.append((x, i, list(steps)))
-    unplaced.update(map(id, _tree_holders(inside, [("tree",)] * len(inside))))
+    unplaced.update(map(id, _tree_holders(inside, [("tree",)] * len(inside), True)))
     return placed, unplaced
 
 
@@ -1335,7 +1337,11 @@ def _one_or_two(reads, holders, placed, unplaced):
     argument holds that very object there, and of a holder the reads did not
     lead to on a call where it is none of the objects they led to: an
     Identity (exec/identity.rs) of the holders at their places (``placed``,
-    see _places), which func asks of every call. A holder the reads lead to
+    see _places), which func asks of every call. It asks the same of the
+    places among themselves: a region finds what it writes to, and what it
+    hands on, at ONE place, and that is the object the code would come by
+    only where the places that held one object hold one, and those that
+    held two hold two. A holder the reads lead to
     that is somewhere func cannot come by without running code of the
     program (``unplaced``), or that came into the arguments during the run,
     is no region."""
@@ -1783,7 +1789,7 @@ def _span_holds(checks, args) -> bool:
     return True
 
 
-def _held(outs, old, given, args=(), pinned=(), rebuilt=None) -> list[Any]:
+def _held(outs, old, given, args=(), pinned=(), rebuilt=None, hidden=()) -> list[Any]:
     """The lists, dicts, sets, iterators and dataclass instances among
     ``outs`` (and in what a region builds for them) that were there before
     the traced run, which the run came by through something it read (a
@@ -1814,7 +1820,13 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None) -> list[Any]:
     object, by a read or as one of the arguments that are checked by
     identity (``args`` at ``pinned``). Bound to anything else (a list the
     run made, a tensor it computed, an argument found by its structure), it
-    raises _Refused."""
+    raises _Refused.
+
+    One that a region finds at a place of its arguments and that they also
+    hold where the entry has no place for it (``hidden``, by id: _places)
+    raises _Refused too: a region hands on the one at the place, and the
+    entry cannot ask whether the other is that object still
+    (exec/identity.rs)."""
     known, made = _rust()._region_known, _rust()._region_made
     held: list[Any] = []
     seen: set[int] = set()
@@ -1846,6 +1858,13 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None) -> list[Any]:
         names = None if plain else _init_fields(x)
         if plain or names:
             if id(x) in seen or id(x) in old:
+                # One a region finds at a place (an argument, a path).
+                placed = type(old.get(id(x))) is tuple or any(x is a for a in args)
+                if placed and id(x) in hidden:
+                    raise _Refused(
+                        f"it hands on a {type(x).__name__} that its arguments also "
+                        "hold where a region cannot ask which object it is"
+                    )
                 continue
             seen.add(id(x))
             if not made(x):
@@ -1870,14 +1889,32 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None) -> list[Any]:
     return held
 
 
+def _compared(plan, checks) -> list[Any]:
+    """The objects among a traced call's arguments that the entry of its
+    region compares by identity: an argument with an ``is`` check, and each
+    leaf of an argument read as a tree that func compares so (_leaf_check).
+    Nothing else among the arguments is the same object on a later call: an
+    argument found by its structure (a list, a tuple, a dict, a namedtuple
+    or another pytree node, a function made of parts) and the containers,
+    tuples and cells inside it are other objects then."""
+    out = [c[2] for c in checks if c[0] == "is"]
+    for p in plan:
+        if p is not None and p[0] == "tree":
+            pinned = (want for kind, want in p[2] if kind == _IS)
+            out.extend(w.kept if w.ref is None else w.ref() for w in pinned)
+    return [x for x in out if x is not None]
+
+
 def _lost(reads, held, given) -> str | None:
     """Why a region cannot hand back one of ``held`` (see _held), or None:
-    nothing its trace read, which is what is checked before the region is
-    entered, leads to the object, so a later call might use another one in
-    its place."""
+    nothing that is compared before the region is entered leads to the
+    object, so a later call might use another one in its place. ``reads``:
+    what the trace read, once what a region does not compare of it is
+    dropped (``forget``); ``given``: the arguments the entry compares by
+    identity (_compared)."""
     for x in held if reads is not None else ():
         if not reads.knows(x, given):
-            return f"it hands on a {type(x).__name__} that was there before it ran and that none of its reads leads to"
+            return f"it hands on a {type(x).__name__} that was there before it ran and that nothing its entry compares leads to"
     return None
 
 
@@ -1921,6 +1958,7 @@ def _region_of_graph(
     reads,
     result,
     written,
+    handed_on,
     n_ops,
     own_checks,
     unread,
@@ -1941,7 +1979,9 @@ def _region_of_graph(
     "outputs" and "objects" (their description), "one" (_one_object), and where given
     "values", "repeatable", "floats" (the
     graph's scalar inputs computed from a call's float arguments, or None:
-    a miss; logtrace.py). The other
+    a miss; logtrace.py). ``handed_on``: the objects that were there before
+    the run and that the region hands back as the objects they are (_held).
+    The other
     arguments are what the trace read before its body ran, by the names
     logtrace.py has for them."""
     lowered = block_pipeline is None or not block_pipeline.as_traced
@@ -2007,6 +2047,20 @@ def _region_of_graph(
         # the argument's only on a call that brings that object.
         if unled is None:
             unled, identity = _one_or_two(reads, holders, placed, unplaced)
+        if unled is None:
+            # An object the region holds itself (one it hands back, the
+            # target of a write) is the one the code would come by only on
+            # a call whose checks lead to it. Asked HERE, of the reads as
+            # the entry compares them: what was read from an argument that
+            # is found by its structure is forgotten just above, and such
+            # an argument is no start of the walk. (An object that is itself
+            # an argument is handed back as the argument of the call.)
+            compared = _compared(plan, checks)
+            kept = [x for x in handed_on if not any(x is a for a in args)]
+            unled = _lost(reads, kept, compared)
+            unled = unled or written.unreachable(reads, compared)
+            hidden = _tree_holders(args, plan, True)
+            unled = unled or written.unseen(h for h in hidden if id(h) in unplaced)
         rebuilt.clear()
         if unled is not None:
             stats["refused"] += 1

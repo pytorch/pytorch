@@ -55,11 +55,11 @@ THE STEPS. ``begin``: the allow-list, the neutral thread, the word,
 given, the length of the executor's word on the outputs, ``_held``,
 ``_shared_container``, the outputs' names (that word, or ``_template``),
 ``written.plan``, ``_one_object``.
-``_End.graph``: the reads, ``_lost``, ``unreachable``, the graph built from
-the log, dead code, unread inputs, the count of operators. ``_End.region``
-calls ``_region_of_graph`` in ``__init__.py`` (constants, where the results
-were, ``_overlap``, ``_compile``, the reads' pins, the thread's state, the
-place's row, ``func``).
+``_End.graph``: the reads, the graph built from the log, dead code, unread
+inputs, the count of operators. ``_End.region`` calls ``_region_of_graph``
+in ``__init__.py`` (constants, where the results were, ``_overlap``,
+``_compile``, the reads' pins, ``forget``, ``_lost`` and ``unreachable``,
+the thread's state, the place's row, ``func``).
 """
 
 from __future__ import annotations
@@ -372,9 +372,16 @@ class _End:
                 if not self.made(target)
                 for v in vs
             ]
-            self.held = _t._held(
-                [*self.outs, *stored], o.old, o.roots, o.args, o.pinned, self.rebuilt
-            )
+            # ``self.held``: what the region hands back as the object it is,
+            # of which ``_region_of_graph`` asks whether the entry finds it
+            # again. An output the executor names is the call's own argument,
+            # whole, on every run: what it holds is judged and entered into
+            # ``old`` like the rest, and the region holds none of it.
+            mine = [x for x, i in zip(self.outs, o.same) if i is None]
+            named = [x for x, i in zip(self.outs, o.same) if i is not None]
+            was = (o.old, o.roots, o.args, o.pinned, self.rebuilt)
+            self.held = _t._held([*mine, *stored], *was, o.unplaced)
+            _t._held(named, *was)
             # (Inside the ``try``: the walk asks an iterator the run made
             # what it is over, and that can refuse.)
             if _t._shared_container(self.outs, o.old):
@@ -409,11 +416,6 @@ class _End:
         o, rust = self.o, _t._rust()
         _t.stats["traced"] += 1
         reads, unchecked = rust._region_reads(_t._tree_holders(o.args, o.plan))
-        unchecked = (
-            unchecked
-            or _t._lost(reads, self.held, o.roots)
-            or self.written.unreachable(reads, o.roots)
-        )
         if reads is None and unchecked is None:
             unchecked = "its reads were not recorded"
         if unchecked is not None:
@@ -513,6 +515,7 @@ class _End:
             reads=self.reads,
             result=result,
             written=self.written,
+            handed_on=self.held,
             n_ops=self.n_ops,
             own_checks=o.own_checks,
             unread=self.unread,

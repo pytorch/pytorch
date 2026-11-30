@@ -18,15 +18,36 @@ Given (by ``torch._rust_inductor.logtrace``)
     before the run, by id (those inside an argument with their path).
 
 Guarantees
-  - ``plan`` gives one call template per write that outlives the run, in the
-    run's order, or raises ``Unrepeatable``. The target is an argument, a
-    container inside one (found by its path on every run), or the object
-    itself, which the region then holds (``pinned``). A write into a
-    container or an object the region builds anew, for an output or for a
-    written value, is none: it is built as the run left it.
-  - ``unreachable`` names a held target that nothing the run read leads to:
-    the checks of such a region would not notice that the program uses
-    another object in its place.
+  - THE RULE: a region makes a recorded write again only where it FINDS THE
+    TARGET AGAIN from what its entry checks, and a trace with a write whose
+    target it cannot find again is no region (its code runs as written). No
+    region leaves a recorded write out. ``plan`` and ``unreachable`` are the
+    two halves of the decision, and every target is one of:
+      1. made by the run (exec/made.rs saw the instruction that made it):
+         no call. The region builds it as the run left it wherever it hands
+         it on, and nothing else can see it;
+      2. one of the region's arguments: the argument of the call;
+      3. a list or a dict inside an argument that the region reads as a
+         tree: found by its path there, through
+         exact lists, tuples and dicts on every run;
+      4. anything else (``pinned``): the object itself, held by the region,
+         and only if ``unreachable`` finds that the reads the entry
+         compares lead to it from an argument the entry compares by
+         identity, a namespace or a cell.
+    The default of the case nobody listed is 4, which refuses: what a C
+    getter handed out (a field of a namedtuple, ``partial.args``, a
+    function's ``__defaults__``), what a cell of a closure among the
+    arguments holds, an item an iterator gave, are found again by no check,
+    whatever the traced call's objects were.
+  - ``plan`` gives one call template per write of 2 to 4, in the run's
+    order, or raises ``Unrepeatable``.
+  - WHICH OBJECT a target is, among the lists and dicts of a call's
+    arguments, is part of the entry: a write changes what every other way
+    to its target reads. The entry asks it of every holder it finds by its
+    place (exec/identity.rs: one object where the trace had one, two where
+    it had two) and of what the reads led to; ``unseen`` refuses a trace
+    whose arguments hold, where the entry has no place to look, something
+    that a target could be.
 
 May not assume
   - that a target is one of the region's arguments;
@@ -101,14 +122,14 @@ class Written:
         ]
         if shared([*outs, *values], old):
             raise Unrepeatable("a container the run made is held in two places")
-        built = _built([*outs, *values], old)
         for how, target, vs in self.recorded:
-            if id(target) in built:
-                continue
-            # A container the run made and hands to nobody (the list a loop
-            # collects tensors in for one operator call): nothing of the
-            # write outlives the run. An object the run made is built as the
-            # run left it, if it is handed on at all.
+            # Case 1 of the rule, by what the run was SEEN to make and by
+            # nothing else: a container the run made and hands to nobody
+            # (the list a loop collects tensors in for one operator call)
+            # dies with the run, and one it hands on is built as the run
+            # left it. That a list is not among those that were there before
+            # (``old``) does not make it one of the run's: a global's list
+            # that the run also put into a list of its own is the program's.
             if made(target):
                 continue
             inside = (
@@ -136,11 +157,29 @@ class Written:
             self.text.append(f"{name}{key} of a {type(target).__name__}")
 
     def unreachable(self, reads, given) -> str | None:
-        """Why the region cannot hold one of its targets (see the module's
-        guarantees), or None. ``reads``: what the trace read
-        (torch._rust.Reads), or None for a trace that read nothing;
-        ``given``: the region's arguments, which were there before the run."""
+        """Why the region cannot hold one of its targets (case 4 of the
+        module's rule), or None. ``reads``: what the trace read
+        (torch._rust.Reads) once what a region does not compare of it is
+        dropped (``forget``), or None for a trace that read nothing;
+        ``given``: the arguments the entry compares by identity. A later
+        call that passes the entry then comes by the same object; any other
+        target would be the traced call's object on every run, whichever
+        one the code writes to."""
         for target in self.pinned:
             if reads is None or not reads.knows(target, given):
-                return f"it writes to a {type(target).__name__} that nothing it read leads to"
+                return f"it writes to a {type(target).__name__} that it cannot find again: nothing its entry compares leads to it"
+        return None
+
+    def unseen(self, hidden) -> str | None:
+        """Why the entry cannot tell which object a target is (see the
+        module's guarantees), or None. ``hidden``: the holders inside the
+        region's arguments that the entry has no place for (inside a
+        namedtuple or another pytree node, a function made of parts, a
+        cell). One of the exact class of a target may be the target on a
+        later call, or was on the traced one, and what the run read of it
+        the other way would not be what the code reads then."""
+        classes = {cls() for _, cls in self.classes}
+        for h in hidden:
+            if type(h) in classes:
+                return f"it writes to a {type(h).__name__}, and its arguments hold a {type(h).__name__} where a region cannot ask which object it is"
         return None

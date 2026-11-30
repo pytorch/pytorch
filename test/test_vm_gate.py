@@ -26024,11 +26024,16 @@ class TestVmOneOrTwoObjects(TestCase):
             ],
         )
         # (A namedtuple is flattened to its leaves: a list inside it is
-        # no holder of its own to the structure check.)
-        self.assertEqual(unplaced, {id(cell_list), id(g.__closure__[0])})
+        # no holder of its own to the structure check. It is one that the
+        # entry has no place for: TestVmPlacesThatAreOneObject.)
+        hidden = {id(cell_list), id(g.__closure__[0]), id(in_pair)}
+        self.assertEqual(unplaced, hidden)
         # Every holder that is checked by its structure is one or the other.
         holders = {id(h) for h in tracer._tree_holders(args, plan)}
-        self.assertEqual(holders, {id(h) for h, _, _ in placed} | unplaced)
+        at_places = {id(h) for h, _, _ in placed}
+        self.assertEqual(holders, at_places | unplaced - {id(in_pair)})
+        with_inner = {id(h) for h in tracer._tree_holders(args, plan, True)}
+        self.assertEqual(with_inner, at_places | unplaced)
 
 
 # Threads that call functions of torch.vm together (TestVmLocks): four threads
@@ -44239,6 +44244,711 @@ class TestVmRememberedLists(TestCase):
             whys = [why or "" for _, why in said[name]]
             self.assertEqual(sum(refused in why for why in whys), times, msg=str(said))
             self.assertIn("region", [state for state, _ in said[name]], msg=str(said))
+
+
+# For TestVmEffectsTargets: how a function comes by the object it writes to,
+# from what its caller hands it. A cell is HOLDER.WAY.WRITE (with "+back":
+# the holder is handed back too): the caller's holder (fresh on every call,
+# or the same object with its target REPLACED before every call: `_same`, or
+# the same object and the same target emptied: `_reset`), the statement that
+# binds the target T from the argument p, and what is done to T. A family
+# (argv[1]) is one process, a function of its own per cell, 10 calls on
+# torch.vm against eager. Compared: the result, this call's target right
+# after the call (a copy), and at the end the target of EVERY call (a write
+# made to the object of another call shows there).
+EFFECTS_TARGETS_PROGRAM = r"""
+import collections, dataclasses, functools, json, operator, sys, types
+import torch
+from torch import vm
+
+PASSES = (vm.passes.Effects(), *vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1))
+P = collections.namedtuple("P", "a b")
+AG = operator.attrgetter("b")
+IG = operator.itemgetter(1)
+NAME = "b"
+BOX, CALL, KEEP = [None], [0], [None]
+
+
+class Plain:
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+    def inner(self):
+        return self.b
+
+    held = property(lambda self: self.b)
+
+
+class Slots:
+    __slots__ = ("a", "b")
+
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+
+
+@dataclasses.dataclass
+class Data:
+    a: int
+    b: object
+
+
+class Sub(tuple):
+    b = property(operator.itemgetter(1))
+
+
+class PSub(P):
+    __slots__ = ()
+
+    def inner(self):
+        return self[1]
+
+
+class Target:
+    pass
+
+
+def closure(t):
+    def h():
+        return t
+
+    return h
+
+
+def default(t):
+    def h(d=t):
+        return d
+
+    return h
+
+
+def also_global(make):
+    # The target is what BOX[0] holds as well on calls 0 to 5; from call 6
+    # on BOX[0] stays the target of call 5.
+    def made(t):
+        if CALL[0] <= 5:
+            BOX[0] = t
+        return make(t)
+
+    return made
+
+
+def one_then_two(t):
+    # (t, t) on calls 0 to 5, then (t, another list).
+    KEEP[0] = t if CALL[0] <= 5 else [0]
+    return (t, KEEP[0])
+
+
+def setb(o, t):
+    o.b = t
+
+
+def boxed(t):
+    BOX[0] = t
+    return "by the global"
+
+
+FRESH = {"list": lambda: [0], "dict": lambda: {"z": 0}, "set": lambda: {0}, "obj": Target}
+RESET = {
+    "list": lambda t: t.__setitem__(slice(None), [0]),
+    "dict": lambda t: (t.clear(), t.update(z=0)),
+    "set": lambda t: (t.clear(), t.add(0)),
+    "obj": lambda t: vars(t).clear(),
+}
+# holder -> (make(target), replace(holder, target) | "reset" | None: a new holder on every call)
+HOLDERS = {
+    "nt": (lambda t: P(0, t), None),
+    "ntsub": (lambda t: PSub(0, t), None),
+    "tuple": (lambda t: (0, t), None),
+    "list": (lambda t: [0, t], None),
+    "dict": (lambda t: {"a": 0, "b": t}, None),
+    "deep": (lambda t: ((((0, t),),),), None),
+    "nt_deep": (lambda t: (P(0, P(0, t)),), None),
+    "nt_in_list": (lambda t: [0, P(0, t)], None),
+    "obj_in_tuple": (lambda t: (0, Plain(0, t)), None),
+    "sub": (lambda t: Sub((0, t)), None),
+    "obj": (lambda t: Plain(0, t), None),
+    "obj_same": (lambda t: Plain(0, t), setb),
+    "obj_reset": (lambda t: Plain(0, t), "reset"),
+    "slots_same": (lambda t: Slots(0, t), setb),
+    "slots_reset": (lambda t: Slots(0, t), "reset"),
+    "data_same": (lambda t: Data(0, t), setb),
+    "ns_same": (lambda t: types.SimpleNamespace(a=0, b=t), setb),
+    "slice": (lambda t: slice(0, t), None),
+    "partial": (lambda t: functools.partial(len, 0, t), None),
+    "iter": (lambda t: iter([0, t]), None),
+    "closure": (closure, None),
+    "default": (default, None),
+    "bound": (lambda t: Plain(0, t).inner, None),
+    "nt_of_obj_same": (lambda t: Plain(0, P(0, t)), lambda o, t: setattr(o, "b", P(0, t))),
+    "list_of_obj_same": (lambda t: Plain(0, [0, t]), lambda o, t: o.b.__setitem__(1, t)),
+    "global": (boxed, lambda o, t: BOX.__setitem__(0, t)),
+    "global_reset": (boxed, "reset"),
+    "tuple_also_global": (also_global(lambda t: (0, t)), None),
+    "nt_also_global": (also_global(lambda t: P(0, t)), None),
+    "one_then_two": (one_then_two, None),
+}
+WAYS = {
+    "attr": "T = p.b",
+    "getattr": "T = getattr(p, 'b')",
+    "getattr_name": "T = getattr(p, NAME)",
+    "attrgetter": "T = AG(p)",
+    "vars": "T = vars(p)['b']",
+    "dunder_dict": "T = p.__dict__['b']",
+    "method": "T = p.inner()",
+    "property": "T = p.held",
+    "index": "T = p[1]",
+    "neg": "T = p[-1]",
+    "first": "T = p[0]",
+    "unpack": "_, T = p",
+    "loop": "for T in p: pass",
+    "next": "it = iter(p); next(it); T = next(it)",
+    "next_arg": "next(p); T = next(p)",
+    "itemgetter": "T = IG(p)",
+    "getitem_call": "T = tuple.__getitem__(p, 1)",
+    "star": "T = [*p][1]",
+    "key": "T = p['b']",
+    "get": "T = p.get('b')",
+    "setdefault": "T = p.setdefault('b', [])",
+    "values": "T = list(p.values())[1]",
+    "deep": "T = p[0][0][0][1]",
+    "nt_deep": "T = p[0].b.b",
+    "in_list": "T = p[1].b",
+    "stop": "T = p.stop",
+    "args": "T = p.args[1]",
+    "call": "T = p()",
+    "cell": "T = p.__closure__[0].cell_contents",
+    "defaults": "T = p.__defaults__[0]",
+    "attr_attr": "T = p.b.b",
+    "attr_index": "T = p.b[1]",
+    "global": "T = BOX[0]",
+    "kept_made": "m = []; m.append(BOX[0]); T = BOX[0]",
+    "kept_made_dict": "m = {}; m['k'] = BOX[0]; T = BOX[0]",
+}
+WRITES = {
+    "append": ("list", "T.append(1)"),
+    "setitem": ("list", "T[0] = 1"),
+    "delitem": ("list", "del T[0]"),
+    "extend": ("list", "T.extend([1, 2])"),
+    "iadd": ("list", "T += [1]"),
+    "pop": ("list", "T.pop()"),
+    "tensor": ("list", "T.append(y)"),
+    "dict_setitem": ("dict", "T['k'] = 1"),
+    "dict_del": ("dict", "del T['z']"),
+    "dict_update": ("dict", "T.update(k=1)"),
+    "set_add": ("set", "T.add(1)"),
+    "set_update": ("set", "T.update((1, 2))"),
+    "setattr": ("obj", "T.v = 1"),
+}
+EVERY_WRITE = tuple(WRITES)
+NT = ("attr", "getattr", "getattr_name", "attrgetter", "index", "neg", "unpack", "loop", "next", "itemgetter", "getitem_call", "star")
+FAMILIES = {
+    "namedtuple": [f"nt.{w}.append" for w in NT] + ["ntsub.attr.append", "ntsub.method.append", "ntsub.index.append", "nt_deep.nt_deep.append", "nt_in_list.in_list.append", "nt.attr.append+back", "nt.index.append+back"],
+    "namedtuple_writes": [f"nt.attr.{w}" for w in EVERY_WRITE[1:]] + ["nt.attr.dict_setitem+back"],
+    "parts": [f"{h}.{w}.{wr}" for h, w in (("partial", "args"), ("closure", "call")) for wr in EVERY_WRITE] + ["closure.cell.append", "default.call.append", "default.defaults.append", "bound.call.append"],
+    "containers": [f"tuple.{w}.append" for w in NT[4:]] + [f"list.{w}.append" for w in ("index", "neg", "unpack", "loop", "next", "itemgetter", "star")] + [f"dict.{w}.append" for w in ("key", "get", "setdefault", "values")] + ["deep.deep.append", "tuple.index.append+back"] + [f"tuple.index.{w}" for w in EVERY_WRITE[1:]],
+    "objects": [f"obj_same.{w}.append" for w in ("attr", "getattr", "getattr_name", "attrgetter", "vars", "dunder_dict", "method", "property")] + [f"obj_reset.{w}.append" for w in ("attr", "attrgetter", "vars", "method")] + ["obj.attr.append", "slots_same.attr.append", "slots_same.getattr_name.append", "slots_reset.attr.append", "data_same.attr.append", "data_same.vars.append", "ns_same.attr.append", "sub.attr.append", "sub.index.append", "slice.stop.append", "iter.next_arg.append", "obj_in_tuple.in_list.append", "nt_of_obj_same.attr_attr.append", "nt_of_obj_same.attr_index.append", "list_of_obj_same.attr_index.append", "obj_same.attr.append+back"] + [f"obj_reset.attr.{w}" for w in EVERY_WRITE[1:]],
+    "ways": ["global.global.append", "global.kept_made.append", "global_reset.global.append", "global_reset.kept_made.append", "global_reset.kept_made_dict.append", "tuple_also_global.global.append", "tuple_also_global.index.append", "nt_also_global.global.append", "nt_also_global.attr.append", "one_then_two.first.append", "one_then_two.index.append"],
+}
+
+
+def canon(t):
+    if isinstance(t, torch.Tensor):
+        return ["T", t.tolist()]
+    if isinstance(t, (list, tuple)):
+        return [canon(v) for v in t]
+    if isinstance(t, dict):
+        return sorted([str(k), canon(v)] for k, v in t.items())
+    if isinstance(t, set):
+        return sorted(t)
+    if isinstance(t, Target):
+        return sorted(vars(t).items())
+    return t
+
+
+def walk(n, cell):
+    back = cell.endswith("+back")
+    holder, way, write = cell.removesuffix("+back").split(".")
+    kind, statement = WRITES[write]
+    make, replace = HOLDERS[holder]
+    head = "    y = ((x.sin() * 2).cos() + 1).tanh()\n"
+    tail = f"    return ((y * 3).cos() + 1).tanh().exp(){', p' if back else ''}\n"
+    scope = dict(globals())
+    exec(f"def fn_{n}(x, p):\n{head}    {WAYS[way]}\n    {statement}\n{tail}", scope)
+    fn = scope[f"fn_{n}"]
+    g = vm(fn, passes=PASSES)
+    sides = []
+    for f in (fn, g):
+        outs, after, targets, same, keep = [], [], [], None, None
+        for call in range(10):
+            x = torch.randn(2, 2, generator=torch.Generator().manual_seed(call))
+            t = FRESH[kind]()
+            CALL[0] = call
+            if replace is None or same is None:
+                same, keep = make(t), t
+            elif replace == "reset":
+                t = keep
+                RESET[kind](t)
+            else:
+                replace(same, t)
+            try:
+                out = f(x, same)
+                outs.append(canon(out[0] if back else out))
+            except Exception as e:
+                outs.append(f"{type(e).__name__}: {e}"[:60])
+            after.append(canon(t))
+            targets.append(t)
+        sides.append((outs, after, [canon(t) for t in targets]))
+    (o1, a1, e1), (o2, a2, e2) = sides
+    differs = [i for i in range(10) if o1[i] != o2[i] or a1[i] != a2[i] or e1[i] != e2[i]]
+    rows = [r for r in vm.regions(g) if r["kind"] != "call" and r["function"] == fn.__name__]
+    refused = [str(r["why"]) for r in rows if r["state"] == "refused"]
+    if any(r["state"] == "region" and r["runs"] and r["effects"] for r in rows):
+        outcome = "replayed"
+    elif refused:
+        outcome = refused[0]
+    else:
+        outcome = "outside" if sum(r["runs"] for r in rows) else "missed"
+    return {"differs": differs, "outcome": outcome}
+
+
+print(json.dumps({cell: walk(n, cell) for n, cell in enumerate(FAMILIES[sys.argv[1]])}))
+"""
+
+EFFECTS_TARGETS_NOT_FOUND = (
+    "that it cannot find again: nothing its entry compares leads to it"
+)
+EFFECTS_TARGETS_NOT_HANDED = "that nothing its entry compares leads to"
+# family -> outcome -> the cells. "replayed": a region ran and made the write
+# again (it found the target: an argument of its own, a place inside one, or
+# an object its reads lead to); "outside": regions ran and the write is made
+# by the code between them; "missed": a region was made on every traced call
+# and none was entered (its reads compare the target by which object it is,
+# and every call brought another); or a part of the reason the trace is
+# refused for.
+EFFECTS_TARGETS = {
+    "namedtuple": {
+        EFFECTS_TARGETS_NOT_FOUND: [
+            "nt.attr.append",
+            "nt.getattr.append",
+            "nt.getattr_name.append",
+            "nt.index.append",
+            "nt.neg.append",
+            "nt.unpack.append",
+            "nt.getitem_call.append",
+            "nt.star.append",
+            "ntsub.attr.append",
+            "ntsub.method.append",
+            "ntsub.index.append",
+            "nt_deep.nt_deep.append",
+            "nt_in_list.in_list.append",
+            "nt.attr.append+back",
+            "nt.index.append+back",
+        ],
+        "replayed": [
+            "nt.attrgetter.append",
+            "nt.loop.append",
+            "nt.next.append",
+            "nt.itemgetter.append",
+        ],
+    },
+    "namedtuple_writes": {
+        EFFECTS_TARGETS_NOT_FOUND: [
+            "nt.attr.setitem",
+            "nt.attr.delitem",
+            "nt.attr.tensor",
+            "nt.attr.dict_setitem",
+            "nt.attr.dict_del",
+            "nt.attr.dict_setitem+back",
+        ],
+        "an unpinned arg holds": [
+            "nt.attr.extend",
+            "nt.attr.iadd",
+            "nt.attr.pop",
+            "nt.attr.dict_update",
+        ],
+        "holds a set": [
+            "nt.attr.set_add",
+            "nt.attr.set_update",
+        ],
+        "missed": [
+            "nt.attr.setattr",
+        ],
+    },
+    "parts": {
+        EFFECTS_TARGETS_NOT_FOUND: [
+            "partial.args.append",
+            "partial.args.setitem",
+            "partial.args.delitem",
+            "partial.args.tensor",
+            "partial.args.dict_setitem",
+            "partial.args.dict_del",
+            "closure.call.append",
+            "closure.call.setitem",
+            "closure.call.delitem",
+            "closure.call.tensor",
+            "closure.call.dict_setitem",
+            "closure.call.dict_del",
+            "closure.cell.append",
+            "default.defaults.append",
+        ],
+        EFFECTS_TARGETS_NOT_HANDED: [
+            "partial.args.extend",
+            "partial.args.iadd",
+            "partial.args.pop",
+            "partial.args.dict_update",
+            "closure.call.extend",
+            "closure.call.iadd",
+            "closure.call.pop",
+            "closure.call.dict_update",
+        ],
+        "holds a set": [
+            "partial.args.set_add",
+            "partial.args.set_update",
+            "closure.call.set_add",
+            "closure.call.set_update",
+        ],
+        "missed": [
+            "partial.args.setattr",
+            "closure.call.setattr",
+        ],
+        "another way too": [
+            "default.call.append",
+        ],
+        "that was another on every call": [
+            "bound.call.append",
+        ],
+    },
+    "containers": {
+        "replayed": [
+            "tuple.index.append",
+            "tuple.neg.append",
+            "tuple.unpack.append",
+            "tuple.loop.append",
+            "tuple.next.append",
+            "tuple.itemgetter.append",
+            "tuple.getitem_call.append",
+            "tuple.star.append",
+            "list.index.append",
+            "list.neg.append",
+            "list.unpack.append",
+            "list.loop.append",
+            "list.next.append",
+            "list.itemgetter.append",
+            "list.star.append",
+            "dict.key.append",
+            "dict.get.append",
+            "dict.setdefault.append",
+            "dict.values.append",
+            "deep.deep.append",
+            "tuple.index.append+back",
+            "tuple.index.setitem",
+            "tuple.index.delitem",
+            "tuple.index.tensor",
+            "tuple.index.dict_setitem",
+            "tuple.index.dict_del",
+        ],
+        "outside": [
+            "tuple.index.extend",
+            "tuple.index.iadd",
+            "tuple.index.pop",
+            "tuple.index.dict_update",
+        ],
+        "holds a set": [
+            "tuple.index.set_add",
+            "tuple.index.set_update",
+        ],
+        "that was another on every call": [
+            "tuple.index.setattr",
+        ],
+    },
+    "objects": {
+        "missed": [
+            "obj_same.attr.append",
+            "obj_same.getattr.append",
+            "obj_same.getattr_name.append",
+            "obj_same.dunder_dict.append",
+            "obj_same.method.append",
+            "obj_same.property.append",
+            "slots_same.attr.append",
+            "slots_same.getattr_name.append",
+            "data_same.attr.append",
+            "ns_same.attr.append",
+            "sub.attr.append",
+            "sub.index.append",
+            "nt_of_obj_same.attr_attr.append",
+            "nt_of_obj_same.attr_index.append",
+            "list_of_obj_same.attr_index.append",
+            "obj_same.attr.append+back",
+        ],
+        "replayed": [
+            "obj_same.attrgetter.append",
+            "obj_same.vars.append",
+            "obj_reset.attr.append",
+            "obj_reset.attrgetter.append",
+            "obj_reset.vars.append",
+            "obj_reset.method.append",
+            "slots_reset.attr.append",
+            "data_same.vars.append",
+            "iter.next_arg.append",
+            "obj_reset.attr.setitem",
+            "obj_reset.attr.delitem",
+            "obj_reset.attr.tensor",
+            "obj_reset.attr.dict_setitem",
+            "obj_reset.attr.dict_del",
+            "obj_reset.attr.set_add",
+            "obj_reset.attr.setattr",
+        ],
+        "that was another on every call": [
+            "obj.attr.append",
+            "slice.stop.append",
+            "obj_in_tuple.in_list.append",
+        ],
+        "outside": [
+            "obj_reset.attr.extend",
+            "obj_reset.attr.iadd",
+            "obj_reset.attr.pop",
+            "obj_reset.attr.dict_update",
+            "obj_reset.attr.set_update",
+        ],
+    },
+    "ways": {
+        "missed": [
+            "global.global.append",
+            "global.kept_made.append",
+        ],
+        "replayed": [
+            "global_reset.global.append",
+            "global_reset.kept_made.append",
+            "global_reset.kept_made_dict.append",
+            "tuple_also_global.global.append",
+            "tuple_also_global.index.append",
+            "nt_also_global.global.append",
+            "one_then_two.first.append",
+            "one_then_two.index.append",
+        ],
+        EFFECTS_TARGETS_NOT_FOUND: [
+            "nt_also_global.attr.append",
+        ],
+    },
+}
+# The calls on which a cell differs from eager today. Each is taken off when
+# its cause is corrected.
+EFFECTS_TARGETS_KNOWN: dict[str, list[int]] = {}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmEffectsTargets(TestCase):
+    """With the Effects pass a region makes a recorded write again only
+    where its entry FINDS THE TARGET AGAIN: the target is an argument of the
+    region, a list or a dict at a place inside one (through exact lists,
+    tuples and dicts), an object the run made, or an object that the reads
+    the entry compares lead to from an argument it compares by identity, a
+    namespace or a cell. A trace with any other target is refused and its
+    code runs as written: no region writes to the traced call's object in
+    place of the call's own, and none leaves a write out. The same of a
+    list or a dict a block hands on to the code behind it. The cells: every
+    way a function comes by the target (an attribute by name, by getattr,
+    by a C getter: a field of a namedtuple, the args of a partial, the
+    defaults of a function, a cell of a closure; an item, an unpacking, an
+    iterator; a method, a property; a global) from every kind of holder the
+    caller hands, with every write the pass records. Every call leaves what
+    eager leaves in the target of that call and in the targets of all the
+    calls before it. One family per process, a function per cell."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("family", list(EFFECTS_TARGETS))
+    def test_a_write_goes_to_the_target_of_its_own_call(self, family):
+        command = [sys.executable, "-c", EFFECTS_TARGETS_PROGRAM, family]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
+        found = json.loads(ran.stdout.splitlines()[-1])
+        want = {c: o for o, cells in EFFECTS_TARGETS[family].items() for c in cells}
+        self.assertEqual(sorted(found), sorted(want))
+        for cell, got in found.items():
+            with self.subTest(cell=cell):
+                self.assertEqual(got["differs"], EFFECTS_TARGETS_KNOWN.get(cell, []))
+                if want[cell] in ("replayed", "outside", "missed"):
+                    self.assertEqual(got["outcome"], want[cell])
+                else:
+                    self.assertIn(want[cell], got["outcome"])
+
+
+PLACES_ONE_OBJECT_PROGRAM = r"""
+import collections, functools, json, sys
+import torch
+from torch import vm
+
+P = collections.namedtuple("P", "a b")
+LOG = []
+
+
+def closure(t):
+    def h():
+        return t
+
+    return h
+
+
+# place -> (f's parameters, its way to A, its way to B, the arguments made
+# of the lists t and u).
+PLACES = {
+    "two_arguments": ("a, b", "a", "b", lambda t, u: (t, u)),
+    "argument_and_tuple_item": ("a, q", "a", "q[1]", lambda t, u: (t, (0, u))),
+    "tuple_item_and_argument": ("q, b", "q[1]", "b", lambda t, u: ((0, t), u)),
+    "two_items_of_a_tuple": ("q", "q[0]", "q[1]", lambda t, u: ((t, u),)),
+    "two_items_of_a_list": ("q", "q[0]", "q[1]", lambda t, u: ([t, u],)),
+    "two_values_of_a_dict": ("d", "d['a']", "d['b']", lambda t, u: ({"a": t, "b": u},)),
+    "deep_in_two_arguments": ("q, r", "q[0][1]['k']", "r['z'][0]", lambda t, u: (((0, {"k": t}),), {"z": [u]})),
+    "namedtuple_field": ("a, p", "a", "p.b", lambda t, u: (t, P(0, u))),
+    "namedtuple_item": ("a, p", "a", "p[1]", lambda t, u: (t, P(0, u))),
+    "partial_args": ("a, p", "a", "p.args[1]", lambda t, u: (t, functools.partial(len, 0, u))),
+    "cell_of_a_closure": ("a, p", "a", "p()", lambda t, u: (t, closure(u))),
+}
+# use -> (what f does with A and B, what it hands back beside the tensor).
+USES = {
+    "append_then_len": ("{A}.append(1.5); n = len({B})", "n"),
+    "len_then_append": ("n = len({B}); {A}.append(1.5)", "n"),
+    "setitem_then_item": ("{A}[0] = 7.0; n = {B}[0]", "n"),
+    "store": ("n = len({A}); LOG.append({B})", "n"),
+    "hand_on": ("n = len({A})", "{B}"),
+    "read": ("n = len({A}) + len({B})", "n"),
+}
+ORDERS = {
+    "one_first": ["one"] * 8 + ["two"] * 3 + ["one"] * 3,
+    "two_first": ["two"] * 8 + ["one"] * 3 + ["two"] * 3,
+}
+MISS = "which of its arguments' objects are one object"
+place, named = sys.argv[1], sys.argv[2]
+passes = tuple(vm.DEFAULT_PASSES)
+if named == "effects":
+    passes = (vm.passes.Effects(), *passes)
+PASSES = vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1)
+
+
+def walk(n, use, order):
+    params, a, b, make = PLACES[place]
+    body, back = (s.format(A=a, B=b) for s in USES[use])
+    scope = dict(globals())
+    exec(
+        f"def fn_{n}(x, {params}):\n    y = ((x.sin() * 2).cos() + 1).tanh()\n    {body}\n"
+        f"    return ((y * 3).cos() + n).tanh().exp(), {back}\n",
+        scope,
+    )
+    fn = scope[f"fn_{n}"]
+    g = vm(fn, passes=PASSES)
+
+    def rows():
+        return [r for r in vm.regions(g) if r["kind"] != "call" and r["function"] == fn.__name__]
+
+    def runs():
+        return sum(r.get("runs") or 0 for r in rows() if r["state"] == "region")
+
+    sides, ran = [], {"one": False, "two": False}
+    for f in (fn, g):
+        seen = []
+        for call, phase in enumerate(ORDERS[order]):
+            x = torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
+            t = [0.5]
+            u = t if phase == "one" else [0.5]
+            before = runs()
+            out, more = f(x, *make(t, u))
+            if f is g and runs() > before:
+                ran[phase] = True
+            which = [k for k, o in enumerate((t, u)) if more is o] or more
+            kept = [k for k, o in enumerate((t, u)) if LOG and LOG[-1] is o]
+            seen.append([out.tolist(), which, kept, t, u])
+        sides.append(seen)
+    differs = [i for i, (x, y) in enumerate(zip(*sides)) if x != y]
+    refused = [str(r["why"]) for r in rows() if r["state"] == "refused"]
+    misses = sum((r.get("misses") or {}).get(MISS, 0) for r in rows())
+    return {"differs": differs, "ran": ran, "misses": misses, "refused": refused}
+
+
+cells = [(use, order) for use in USES for order in ORDERS]
+if named != "effects":
+    cells = [(use, order) for use, order in cells if use in ("hand_on", "read")]
+print(json.dumps({f"{use}.{order}": walk(n, use, order) for n, (use, order) in enumerate(cells)}))
+"""
+
+# The places of PLACES_ONE_OBJECT_PROGRAM that a region's entry can look at
+# (an argument; a path through exact lists, tuples and dicts), and those it
+# cannot (inside a namedtuple, a partial, a cell).
+PLACES_ONE_OBJECT_ASKED = (
+    "two_arguments",
+    "argument_and_tuple_item",
+    "tuple_item_and_argument",
+    "two_items_of_a_tuple",
+    "two_items_of_a_list",
+    "two_values_of_a_dict",
+    "deep_in_two_arguments",
+)
+PLACES_ONE_OBJECT_HIDDEN = (
+    "namedtuple_field",
+    "namedtuple_item",
+    "partial_args",
+    "cell_of_a_closure",
+)
+PLACES_ONE_OBJECT_NOT_ASKED = "where a region cannot ask which object it is"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmPlacesThatAreOneObject(TestCase):
+    """A region finds a list or a dict of its arguments by WHERE it is: an
+    argument, or a path inside one through exact lists, tuples and dicts.
+    What it writes there with the Effects pass, hands on from there or
+    stores from there is what the code would write, hand on or store only
+    on a call whose places hold one object where the traced call's held
+    one, and two where it held two: an append to one of two lists is not
+    seen by the length read of the other, and is seen where the two are
+    one. That relation is part of the entry (exec/identity.rs): a call of
+    the other kind is a miss, runs as written and gets a region of its own.
+    Where the arguments hold a list somewhere the entry cannot look (a
+    field of a namedtuple, the args of a partial, a cell), a trace that
+    writes to a list, or hands on or stores one that also sits there, is
+    refused; one that only reads is a region. The cells: every pair of
+    places, with every use, traced on one object and called with two and
+    the reverse. Every call computes, hands on and leaves in both lists
+    what eager does. One pair of places and one pass list per process, a
+    function per cell."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def cells(self, place, named):
+        command = [sys.executable, "-c", PLACES_ONE_OBJECT_PROGRAM, place, named]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
+        found = json.loads(ran.stdout.splitlines()[-1])
+        self.assertEqual(len(found), 12 if named == "effects" else 4)
+        for cell, got in found.items():
+            with self.subTest(cell=cell):
+                self.assertEqual(got["differs"], [])
+        return found
+
+    @parametrize("named", ["effects", "default"])
+    @parametrize("place", PLACES_ONE_OBJECT_ASKED)
+    def test_two_places_the_entry_asks(self, place, named):
+        for cell, got in self.cells(place, named).items():
+            with self.subTest(cell=cell):
+                # A region for the calls of each kind, and the miss between.
+                self.assertEqual(got["ran"], {"one": True, "two": True})
+                self.assertGreater(got["misses"], 0)
+                self.assertEqual(got["refused"], [])
+
+    @parametrize("named", ["effects", "default"])
+    @parametrize("place", PLACES_ONE_OBJECT_HIDDEN)
+    def test_a_place_the_entry_cannot_look_at(self, place, named):
+        for cell, got in self.cells(place, named).items():
+            with self.subTest(cell=cell):
+                use, order = cell.split(".")
+                if use == "read":
+                    self.assertEqual(got["ran"], {"one": True, "two": True})
+                    continue
+                self.assertEqual(got["ran"], {"one": False, "two": False})
+                if use not in ("store", "hand_on") or order == "one_first":
+                    self.assertIn(PLACES_ONE_OBJECT_NOT_ASKED, got["refused"][0])
 
 
 if __name__ == "__main__":

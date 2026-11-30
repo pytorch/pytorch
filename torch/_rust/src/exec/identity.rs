@@ -8,7 +8,9 @@
 //! the argument. The body may have come by the same holder another way (a
 //! global, an attribute, an item of something else: what the recorded reads
 //! lead to, exec/reads.rs), and a later call may bring two objects where the
-//! trace had one, or one where it had two.
+//! trace had one, or one where it had two. The same of two places inside the
+//! arguments: what a region writes to the holder at one of them (or hands on
+//! from it) is the other's too only on a call that brings one object to both.
 //!
 //! Given: `same`, for any objects by address. For `Identity`: the holders
 //! of the traced call that have a place inside the arguments, each with its
@@ -32,15 +34,16 @@
 //!     reads led to in the trace is that very object (held as a region holds
 //!     an argument it compares by identity: weakly where the class takes a
 //!     weak reference); any other is none of the objects the reads led to in
-//!     the trace, of the exact classes of the holders.
+//!     the trace, of the exact classes of the holders; and two places
+//!     hold one object exactly where the trace's two did.
 //!   - Those other objects are known by address alone and nothing holds
 //!     them: one that died leaves its address behind, and a holder of a later
 //!     call that was made at it is turned away (a miss), never let in.
 //!   - No Python code runs in `holds`.
 //!
-//! May not assume: that two places hold two objects (or one) because the
-//! trace's did; that a call for which `holds` is true has the structure of
-//! the trace (the region's own check of its arguments comes first).
+//! May not assume: that a call for which `holds` is true has the structure
+//! of the trace (the region's own check of its arguments comes first); that
+//! a holder with no place (see above) is none of the holders at the places.
 
 use std::collections::{HashMap, HashSet};
 
@@ -77,6 +80,8 @@ struct Place {
     steps: Vec<Step>,
     // The object the reads led to that the trace had here.
     is: Option<Pin>,
+    // The first place that had the object the trace had here, if another.
+    first: Option<usize>,
 }
 
 impl Place {
@@ -115,6 +120,9 @@ pub struct Identity {
     // The objects the reads led to in the trace that no place had, of the
     // exact classes of the holders at the places: by address, sorted.
     apart: Vec<usize>,
+    // Two of the places had holders of one exact class: a call can bring
+    // one object where the trace had two, or two where it had one.
+    alike: bool,
 }
 
 unsafe impl Sync for Identity {}
@@ -136,26 +144,28 @@ impl Identity {
         let read: HashSet<usize> = pairs.iter().filter(|(i, _)| *i as usize >= n).map(|(_, k)| obj(*k as usize)).collect();
         let class = |o: usize| unsafe { ffi::Py_TYPE(o as *mut PyObject) } as usize;
         let classes: HashSet<usize> = (0..n).map(|i| class(obj(i))).collect();
+        let first: HashMap<usize, usize> = pairs.iter().filter(|(i, _)| (*i as usize) < n).map(|(i, k)| (*i as usize, *k as usize)).collect();
         let mut apart: Vec<usize> = firsts.iter().map(|i| *i as usize).filter(|i| *i >= n).map(obj).filter(|o| classes.contains(&class(*o))).collect();
         apart.sort_unstable();
         let mut places = Vec::with_capacity(n);
-        for (holder, arg, steps) in &holders {
+        for (at, (holder, arg, steps)) in holders.iter().enumerate() {
             let steps = steps.iter().map(|(kind, n)| match kind {
                 0 => Ok(Step::Item(*n)),
                 1 => Ok(Step::Value(*n)),
                 _ => Err(pyo3::exceptions::PyValueError::new_err(format!("bad step {kind}"))),
             });
             let is = read.contains(&(holder.as_ptr() as usize)).then(|| unsafe { Pin::weak(holder.as_ptr()) });
-            places.push(Place { arg: *arg, steps: steps.collect::<PyResult<_>>()?, is });
+            places.push(Place { arg: *arg, steps: steps.collect::<PyResult<_>>()?, is, first: first.get(&at).copied() });
         }
-        Ok(Identity { places, apart })
+        Ok(Identity { places, apart, alike: classes.len() < n })
     }
 
     /// Whether there is anything to ask ``holds`` for: a holder that the
-    /// reads led to, or an object they led to that a holder could be.
+    /// reads led to, an object they led to that a holder could be, or two
+    /// holders that could be one object.
     #[getter]
     fn needed(&self) -> bool {
-        !self.apart.is_empty() || self.places.iter().any(|p| p.is.is_some())
+        self.alike || !self.apart.is_empty() || self.places.iter().any(|p| p.is.is_some())
     }
 
     /// How many of the holders the reads led to in the trace.
@@ -165,15 +175,36 @@ impl Identity {
     }
 
     /// Whether the holders of this call are the objects the reads lead to
-    /// exactly where the trace's were. ``args``: the region's arguments.
+    /// exactly where the trace's were, and one object exactly where the
+    /// trace's were one. ``args``: the region's arguments.
     fn holds(&self, args: &Bound<'_, pyo3::types::PyList>) -> bool {
-        self.places.iter().all(|p| {
-            let now = unsafe { p.of(args.as_ptr()) };
-            !now.is_null()
-                && match &p.is {
-                    Some(was) => was.is(now),
-                    None => self.apart.binary_search(&(now as usize)).is_err(),
-                }
-        })
+        let mut now: Vec<usize> = Vec::with_capacity(self.places.len());
+        for p in &self.places {
+            let here = unsafe { p.of(args.as_ptr()) };
+            let led = match &p.is {
+                Some(was) => was.is(here),
+                None => self.apart.binary_search(&(here as usize)).is_err(),
+            };
+            if here.is_null() || !led {
+                return false;
+            }
+            now.push(here as usize);
+        }
+        if !self.alike {
+            return true;
+        }
+        // Each place has the object of the first place that had its object
+        // in the trace, and the firsts are as many objects as they are
+        // places.
+        let mut firsts = Vec::with_capacity(now.len());
+        for (p, here) in self.places.iter().zip(&now) {
+            match p.first {
+                Some(k) if now[k] != *here => return false,
+                Some(_) => {}
+                None => firsts.push(*here),
+            }
+        }
+        firsts.sort_unstable();
+        firsts.windows(2).all(|w| w[0] != w[1])
     }
 }
