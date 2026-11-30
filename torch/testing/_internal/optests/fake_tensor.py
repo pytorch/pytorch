@@ -27,8 +27,10 @@ def symbolic_fake_check(op, args, kwargs):
         return
 
     from torch._dynamo.source import LocalSource
+    from torch._dispatch.python import enable_python_dispatcher
     from torch.fx.experimental.symbolic_shapes import (
         DimDynamic,
+        GuardOnDataDependentSymNode,
         ShapeEnv,
         StatelessSymbolicContext,
     )
@@ -49,6 +51,12 @@ def symbolic_fake_check(op, args, kwargs):
                         symbolic_context=ctx,
                     )
             fake_args, fake_kwargs = pytree.tree_unflatten(flat_args, spec)
-            op(*fake_args, **fake_kwargs)
+            with enable_python_dispatcher():
+                op(*fake_args, **fake_kwargs)
+        except GuardOnDataDependentSymNode as e:
+            raise RuntimeError(
+                "the Meta/Fake kernel guarded on a symbolic size; express size "
+                f"constraints with torch._check or TORCH_SYM_CHECK.\n{e}"
+            ) from e
         except UnsupportedFakeTensorException:
             return
