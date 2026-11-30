@@ -198,7 +198,7 @@ class TestInvokeQuantInductor(TestInvokeQuant):
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
-class TestInvokeQuantInductorPrologue(TestCase):
+class TestInvokeQuantInductorDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @onlyAccelerator
@@ -248,7 +248,7 @@ class TestInvokeQuantInductorPrologue(TestCase):
 
 del TestInvokeQuant
 instantiate_device_type_tests(
-    TestInvokeQuantInductorPrologue,
+    TestInvokeQuantInductorDevice,
     globals(),
     allow_xpu=True,
 )
