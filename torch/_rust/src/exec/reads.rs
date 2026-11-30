@@ -751,17 +751,6 @@ impl Left {
         if exact_scalar(put) || ffi::PyBytes_CheckExact(put) != 0 || put == ffi::Py_None() || ffi::PyBool_Check(put) != 0 {
             return Left::Exact(own(put));
         }
-        // The trace's stand-in for a float (scalars.rs): what the write
-        // leaves to the program is the float it stands for, which
-        // _region_writes puts in its place before the gate.
-        if super::scalars::stand_in(put) {
-            let plain = ffi::PyFloat_FromDouble(ffi::PyFloat_AS_DOUBLE(put));
-            if !plain.is_null() {
-                return Left::Exact(Py::from_owned_ptr(Python::assume_attached(), plain));
-            }
-            ffi::PyErr_Clear();
-            return Left::Unplaced;
-        }
         let weak = ffi::PyWeakref_NewRef(put, std::ptr::null_mut());
         if weak.is_null() {
             ffi::PyErr_Clear();
@@ -2884,6 +2873,14 @@ pub unsafe fn compared(a: *mut PyObject, b: *mut PyObject) {
         t.handing(Use { compares: true, none: b == ffi::Py_None(), ..Use::default() }, &[a]);
         t.handing(Use { compares: true, none: a == ffi::Py_None(), ..Use::default() }, &[b]);
     });
+}
+
+// Whether what the trace on this thread has read so far leads to `o` from
+// what was there before its run and is none of its arguments: the
+// namespaces and the cells (see led). For which.rs, of a container an `is`
+// is about to be asked of.
+pub unsafe fn led_to(o: *mut PyObject) -> bool {
+    TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| led(&t.entries, Start::Before(&[])).contains(&(o as usize))))
 }
 
 // An instruction that asks only WHICH object, or of which class, its

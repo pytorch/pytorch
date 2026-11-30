@@ -141,7 +141,7 @@ use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
 use super::super::ffi::{tr_bound_function, tr_partial_func};
-use super::super::{reads, scalars};
+use super::super::reads;
 use super::{Before, Enters, Family, Group, Read, Res, Row, Scalars, Site, Taken, What, Write, Written};
 use crate::exec::locks::Table;
 

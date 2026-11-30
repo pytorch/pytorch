@@ -44,15 +44,10 @@
 // What it may not assume, and does not see
 //   - C code run by a death (a C callable as the callback of a weak
 //     reference, a C type's deallocator): no frame is entered;
-//   - under today's trace (TORCH_RUST_TRACE=fx), a frame run by a death
-//     inside an instruction in flight (it is recorded as that
-//     instruction's, like a frame the instruction calls), or inside the
-//     tracer's own Python code (handlers under an instruction, the code
-//     after the body) for an object that was not kept;
 //   - an object the region itself keeps alive: its finalizer never runs.
 
 //
-// INSIDE AN INSTRUCTION IN FLIGHT (TORCH_RUST_TRACE=log). C code under an
+// INSIDE AN INSTRUCTION IN FLIGHT. C code under an
 // instruction runs a __del__, a weak reference's callback or a signal's
 // handler like a function the instruction calls: both are frames entered
 // under a C call. What tells them apart is what the instruction NAMES.
@@ -111,12 +106,8 @@ use super::ffi::*;
 thread_local! {
     // How many `Releasing` live on this thread.
     static RELEASING: Cell<u32> = const { Cell::new(0) };
-    // One of the trace's own callbacks is running: what it calls is its own.
-    static OWN: Cell<bool> = const { Cell::new(false) };
     // The first frame that was not the body's, as the refusal says it.
     static FOUND: RefCell<Option<String>> = const { RefCell::new(None) };
-    // The trace's own callbacks, by function object.
-    static CALLBACKS: RefCell<Vec<Py<PyAny>>> = const { RefCell::new(Vec::new()) };
     // What the tracer's Python code holds of the program's, until the gate.
     static KEPT: RefCell<Vec<Py<PyAny>>> = const { RefCell::new(Vec::new()) };
     // How many `Closing` live on this thread.
@@ -160,7 +151,6 @@ pub fn closing() -> bool {
 pub fn begin() {
     let _releasing = Releasing::start();
     FOUND.set(None);
-    drop(CALLBACKS.take());
     super::parked::begin();
     drop(KEPT.take());
 }
@@ -183,42 +173,28 @@ impl Drop for Releasing {
     }
 }
 
-// Lives while one of the trace's own callbacks runs.
-pub struct Own(bool);
-
-impl Drop for Own {
-    fn drop(&mut self) {
-        OWN.set(self.0);
-    }
-}
-
 // Whether a frame entered now is one no instruction of the body called.
 // `active`: an executor is active on this thread.
 #[inline]
 pub fn judged(active: bool) -> bool {
-    !OWN.get() && (RELEASING.get() > 0 || (active && super::region::tracing() && super::reads::on() && !super::reads::in_instr()))
+    RELEASING.get() > 0 || (active && super::region::tracing() && super::reads::on() && !super::reads::in_instr())
 }
 
-// A frame was entered while `judged`. Some: it is one of the trace's own
-// callbacks, and no frame is judged while the guard lives (what it calls is
-// its own). None: unless the collector or the interpreter runs it (mod.rs),
-// the trace is no region.
-pub unsafe fn entered(frame: *mut Frame) -> Option<Own> {
+// A frame was entered while `judged`: unless the collector or the
+// interpreter runs it (mod.rs), the trace is no region.
+pub unsafe fn entered(frame: *mut Frame) {
     let func = tr_frame_func(frame);
-    if CALLBACKS.with_borrow(|c| c.iter().any(|f| f.as_ptr() == func)) {
-        return Some(Own(OWN.replace(true)));
-    }
     // The executor's own empty function, by which CPython's loop handles
     // what is pending between two instructions (trampoline.rs): no code of
     // the program's. What runs UNDER it (a signal's handler, the finalizer
     // of garbage the collector found) is judged like any frame.
     if super::trampoline::is_breaker(func) {
-        return None;
+        return;
     }
     // (As mod.rs asks it: not of a generator's frame, which may be entered
     // with an exception pending.)
     if tr_frame_owned_by_generator(frame) == 0 && (super::gc_callback(frame) || tr_event_hook(func) != 0) {
-        return None;
+        return;
     }
     FOUND.with_borrow_mut(|found| {
         if found.is_none() {
@@ -240,14 +216,13 @@ pub unsafe fn entered(frame: *mut Frame) -> Option<Own> {
             *found = Some(format!("a frame that is not the body's ran under it ({} of {of}, line {line}, {when})", super::reads::text(tr_frame_qualname(frame))));
         }
     });
-    // TORCH_RUST_TRACE=log, while the body runs: the window is abandoned
+    // While the body runs: the window is abandoned
     // before the frame runs, so that no operator of code that is not the
     // body's is in the body's log. (The gate's answer stays what it is.)
-    if super::trace_switch::log() && RELEASING.get() == 0 {
+    if RELEASING.get() == 0 {
         let why = FOUND.with_borrow(|found| found.clone());
         super::trace_switch::abandon(why.as_deref().unwrap_or("a frame that is not the body's ran under it"), false);
     }
-    None
 }
 
 // What the instruction in flight names (see the head).
@@ -285,12 +260,12 @@ impl Drop for InFlight {
     }
 }
 
-// Whether a frame entered now is asked about: an instruction of a body
-// traced under TORCH_RUST_TRACE=log is in flight and its window is open.
+// Whether a frame entered now is asked about: an instruction of a traced
+// body is in flight and its window is open.
 // (Where `judged` says so, `entered` has the frame.)
 #[inline]
 pub fn in_flight(active: bool) -> bool {
-    active && super::reads::in_instr() && super::trace_switch::log() && super::region::tracing() && super::reads::on() && !super::trace_switch::gone() && !OWN.get() && RELEASING.get() == 0
+    active && super::reads::in_instr() && super::region::tracing() && super::reads::on() && !super::trace_switch::gone() && RELEASING.get() == 0
 }
 
 // Whether the instruction in flight names `frame` (`generator`: it is a
@@ -348,7 +323,6 @@ pub fn gate() -> Option<String> {
         while let Some(o) = KEPT.with_borrow_mut(Vec::pop) {
             drop(o);
         }
-        drop(CALLBACKS.take());
     }
     FOUND.take()
 }
@@ -361,13 +335,4 @@ pub fn gate() -> Option<String> {
 #[pyfunction]
 pub fn _region_keep(obj: Bound<'_, PyAny>) {
     unsafe { keep(obj.as_ptr()) };
-}
-
-/// These function objects are the running trace's own weak-reference
-/// callbacks (fx's table of tensors takes the entry of a tensor that died
-/// out): a frame of one of them, entered where no instruction of the traced
-/// body is in flight, is no code of the program's.
-#[pyfunction]
-pub fn _region_callbacks(funcs: Vec<Bound<'_, PyAny>>) {
-    CALLBACKS.with_borrow_mut(|c| c.extend(funcs.into_iter().map(Bound::unbind)));
 }

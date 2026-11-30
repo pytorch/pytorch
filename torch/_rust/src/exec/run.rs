@@ -12,7 +12,6 @@ use crate::cfg::ir::*;
 use super::effects::{self, Recorder};
 use super::reads;
 use super::writes;
-use super::scalars;
 use super::ffi::*;
 use super::{Compiled, Prepared};
 
@@ -669,10 +668,10 @@ impl Act<'_> {
         while *done <= upto {
             let v = cfg[b].reads[*done];
             *done += 1;
-            // TORCH_RUST_TRACE=log: a version's guard reads run here, past
+            // Under a trace a version's guard reads run here, past
             // `guarded`. One that asks which object a float is (which.rs)
             // abandons the trace before it runs, as an instruction there.
-            if self.reading && super::trace_switch::log() && !super::trace_switch::gone() {
+            if self.reading && !super::trace_switch::gone() {
                 let operands: Vec<*mut PyObject> = cfg[v].args.iter().map(|x| self.val(*x)).collect();
                 if let Some(why) = super::which::asks(&cfg[v], None, &operands) {
                     super::trace_switch::abandon(why, false);
@@ -687,7 +686,7 @@ impl Act<'_> {
             }
             // What a guard read leaves came into the frame in no
             // instruction the table of floats is told (floats.rs).
-            if self.reading && super::trace_switch::log() {
+            if self.reading {
                 super::floats::came(self.val(v));
             }
         }
@@ -709,11 +708,11 @@ impl Act<'_> {
         if o.is_null() && !c.global() {
             return *c == Check::Null;
         }
-        // TORCH_RUST_TRACE=log: a guard of a version that a frame under a
+        // A guard of a version that a frame under a
         // traced body selects looks at `o` in no instruction (the version's
         // code may have none where the plain code compares or branches):
         // unless it asks for the class alone, the table of floats is told.
-        if self.reading && !matches!(c, Check::Exact(_)) && super::trace_switch::log() {
+        if self.reading && !matches!(c, Check::Exact(_)) {
             super::floats::came(o);
         }
         let tensor = |o: *mut PyObject| tffi::tensor_by_type(o as usize).as_ref();
@@ -1334,9 +1333,9 @@ impl Act<'_> {
             let code = &self.p.code[b.idx()][vi];
             let fast = self.rec.is_null();
             let counted = self.reading && super::hist::on();
-            // TORCH_RUST_TRACE=log: a constant a frame under a traced body
+            // A constant a frame under a traced body
             // loads is told to the table of floats (floats.rs `came`).
-            let told = self.reading && super::trace_switch::log();
+            let told = self.reading;
             let traceable = first == 0 && vi + 1 == blk.versions.len() && blk.origin.is_some() && self.c.is_some();
             if traceable && !super::region::tracing() && super::foreign::closing() {
                 // A trace is being closed on this thread, and this is code
@@ -1351,7 +1350,7 @@ impl Act<'_> {
                     self.region_observe(b, vi);
                 }
                 let replaces = super::calls::record::replaces();
-                // TORCH_RUST_TRACE=log: under an arrival that is observed
+                // Under an arrival that is observed
                 // no place is traced, and none is counted (covered::Watch);
                 // the arrival this place is owed runs in place of a trace.
                 let watching = super::covered::watching();
@@ -1369,7 +1368,7 @@ impl Act<'_> {
                         match ran {
                             Ok(true) => i = code.steps.len(),
                             Ok(false) => {}
-                            // TORCH_RUST_TRACE=log: the traced run was left
+                            // The traced run was left
                             // at one of its instructions, which unwound
                             // there as in any run.
                             Err(Some(Next::Block(h))) => {
@@ -1645,7 +1644,7 @@ impl Act<'_> {
                 if self.program().observing() {
                     self.span_observe(sp, &args);
                 }
-                // TORCH_RUST_TRACE=log: no trace under an arrival that is
+                // No trace under an arrival that is
                 // observed; the arrival this span is owed in place of one.
                 if super::covered::watching() {
                     None
@@ -1725,7 +1724,7 @@ impl Act<'_> {
         }
     }
 
-    // TORCH_RUST_TRACE=log. The last trace of span sp was abandoned for
+    // The last trace of span sp was abandoned for
     // code no call ran before (`owed`: covered.rs's Owed): this arrival runs
     // its blocks as written to wherever they leave the span, with no trace
     // of a place under it, so that the frames of that code are observed; the
@@ -1746,92 +1745,36 @@ impl Act<'_> {
     }
 
     // Runs span sp's blocks under a trace (see region.rs), stopping at its
-    // exit, and adds the region traced. Some(where the frame goes on) if it
-    // ran them to the exit; None if it didn't run them (or gave up partway,
-    // having put back the locals it read: they only compute, so running them
-    // again from the start is the same).
+    // exit, and adds the region traced. The traced run IS the span's run:
+    // nothing is held for a second run, the locals, cells and stack values
+    // are the frame's own as they are, and however the run leaves the span
+    // is where the frame goes on (Some), or None if its blocks did not run.
     unsafe fn span_trace(&mut self, sp: &Span, args: &[*mut PyObject]) -> Option<Result<BlockId, Outcome>> {
-        // TORCH_RUST_TRACE=log: the traced run IS the span's run. Nothing is
-        // held for a second run, the locals, cells and stack values are the
-        // frame's own as they are, and however the run leaves the span is
-        // where the frame goes on.
-        let log = super::trace_switch::log();
-        let held: Vec<*mut PyObject> = if log { vec![] } else { sp.live_in.iter().map(|s| xincref(*self.local(*s))).collect() };
-        // The cells it reads hold what the trace passes while it runs.
-        let cells: Vec<(*mut PyObject, *mut PyObject)> =
-            if log { vec![] } else { sp.inputs.iter().filter(|(_, a)| *a == Some(CELL)).map(|(s, _)| (*self.local(*s), PyCell_Get(*self.local(*s)))).collect() };
-        let mut ran = false;
         let mut ended: Option<Outcome> = None;
         let this = self as *mut Self;
-        let mut body = |objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
+        let mut body = |_objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
             let this = &mut *this;
-            ran = true;
             this.reading = reads::on();
-            if log {
-                this.stop = sp;
-                let out = this.run_blocks(sp.entry, None);
-                this.stop = std::ptr::null();
-                this.reading = false;
-                let done = match &out {
-                    Outcome::Stopped(x) => Some(*x) == sp.exit && !sp.never.contains(x),
-                    Outcome::Return(_) => sp.exit.is_none(),
-                    _ => false,
-                };
-                let outs = done.then(|| {
-                    let mut outs: Vec<*mut PyObject> = sp.live_out.iter().map(|s| xincref(*this.local(*s))).collect();
-                    match &out {
-                        Outcome::Stopped(x) => outs.extend(this.cfg.explicit_params(*x).into_iter().map(|q| xincref(this.val(q)))),
-                        Outcome::Return(v) => outs.push(xincref(*v)),
-                        _ => {}
-                    }
-                    outs
-                });
-                ended = Some(out);
-                return outs.ok_or(());
-            }
-            for ((s, attr), o) in sp.inputs.iter().zip(objs) {
-                if attr.is_none() {
-                    let old = std::mem::replace(&mut *this.local(*s), xincref(*o));
-                    ffi::Py_XDECREF(old);
-                } else if *attr == Some(CELL) && PyCell_Set(*this.local(*s), *o) < 0 {
-                    return Err(());
-                }
-            }
-            for (p, o) in this.cfg.explicit_params(sp.entry).into_iter().zip(&objs[sp.inputs.len()..]) {
-                this.set(p, xincref(*o));
-            }
             this.stop = sp;
             let out = this.run_blocks(sp.entry, None);
             this.stop = std::ptr::null();
             this.reading = false;
-            let mut outs: Vec<*mut PyObject> = sp.live_out.iter().map(|s| xincref(*this.local(*s))).collect();
-            super::region::kept(&outs);
-            // A run that went on past a refusal (its code caught what the
-            // trace raised, or it hands a stand-in on: see region::kept) is
-            // no run of the program's.
-            let stands = !super::region::refused();
             let done = match &out {
-                Outcome::Stopped(x) => {
-                    outs.extend(this.cfg.explicit_params(*x).into_iter().map(|q| xincref(this.val(q))));
-                    stands && Some(*x) == sp.exit && !sp.never.contains(x)
-                }
-                Outcome::Return(v) => {
-                    outs.push(xincref(*v));
-                    stands && sp.exit.is_none()
-                }
+                Outcome::Stopped(x) => Some(*x) == sp.exit && !sp.never.contains(x),
+                Outcome::Return(_) => sp.exit.is_none(),
                 _ => false,
             };
+            let outs = done.then(|| {
+                let mut outs: Vec<*mut PyObject> = sp.live_out.iter().map(|s| xincref(*this.local(*s))).collect();
+                match &out {
+                    Outcome::Stopped(x) => outs.extend(this.cfg.explicit_params(*x).into_iter().map(|q| xincref(this.val(q)))),
+                    Outcome::Return(v) => outs.push(xincref(*v)),
+                    _ => {}
+                }
+                outs
+            });
             ended = Some(out);
-            if done {
-                return Ok(outs);
-            }
-            outs.into_iter().for_each(|o| ffi::Py_XDECREF(o));
-            if pyo3::ffi::PyErr_Occurred().is_null() && !stands {
-                super::region::raise_refusal(pyo3::Python::assume_attached());
-            } else if pyo3::ffi::PyErr_Occurred().is_null() {
-                ffi::PyErr_SetString(ffi::PyExc_RuntimeError, c"the span left by another way or ran a block never seen run".as_ptr());
-            }
-            Err(())
+            outs.ok_or(())
         };
         let types = sp.state.types.locked(|types| types.clone());
         let passed: Vec<u32> = sp.passed.iter().map(|k| sp.inputs.len() as u32 + k).collect();
@@ -1845,16 +1788,12 @@ impl Act<'_> {
         // (`_closing`: no trace begins on this thread until this function
         // has read what the trace left: foreign::Closing.)
         let (traced, _closing) = super::outside_executor(|| super::region::trace(&sp.name, args, &types, &passed, true, sp.asked, self.f, &mut body));
-        for (cell, old) in cells {
-            PyCell_Set(cell, old);
-            ffi::Py_XDECREF(old);
-        }
         let debug = std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some();
         sp.state.runs.store(0, std::sync::atomic::Ordering::Relaxed);
-        if log && super::trace_switch::interrupted() {
+        if super::trace_switch::interrupted() {
             // An interrupt of the program's that met the tracer's code: it
             // is set, and is raised at the span's entry, behind what the
-            // run did (as the error of a stand-in that stayed is, below).
+            // run did.
             if let Some(Outcome::Return(v)) = ended {
                 ffi::Py_XDECREF(v);
             }
@@ -1864,150 +1803,37 @@ impl Act<'_> {
                 Unwound::Propagate => Err(Outcome::Error),
             });
         }
-        if log {
-            let relaxed = std::sync::atomic::Ordering::Relaxed;
-            // Today's rule for when a span is traced again: a trace that
-            // was given up (here: abandoned, or its run left the span by a
-            // way its trace is not for, or its body did not run) counts
-            // against MAX_GAVE_UP; one that ran to its end and is no region
-            // closes the place.
-            let gave_up = super::trace_switch::gone() || !matches!(&ended, Some(Outcome::Stopped(x)) if Some(*x) == sp.exit && !sp.never.contains(x)) && !matches!(&ended, Some(Outcome::Return(_)) if sp.exit.is_none());
-            match traced {
-                Ok(Some(t)) if !gave_up => sp.state.regions.push(t.variant),
-                _ if gave_up => {
-                    let again = super::covered::later();
-                    if sp.state.gave_up.fetch_add(1, relaxed) + 1 >= super::region::MAX_GAVE_UP {
-                        sp.state.off.store(true, relaxed);
-                    } else if again {
-                        // Nothing runs again here: the span's next arrival
-                        // is the one that is observed (span_watched).
-                        sp.state.owed.set(super::covered::named());
-                    }
-                }
-                Ok(_) => sp.state.off.store(true, relaxed),
-                Err(e) => {
-                    if debug {
-                        eprintln!("region {}: trace failed: {e}", sp.name);
-                    }
-                    sp.state.off.store(true, relaxed);
-                }
-            }
-            return ended.map(|out| match out {
-                Outcome::Stopped(x) => Ok(x),
-                other => Err(other),
-            });
-        }
-        let stands = !super::region::refused();
-        let leave = match ended {
-            Some(Outcome::Stopped(x)) if stands && Some(x) == sp.exit && !sp.never.contains(&x) => Some(Ok(x)),
-            Some(Outcome::Return(v)) if stands && sp.exit.is_none() => Some(Err(Outcome::Return(v))),
-            Some(Outcome::Stopped(x)) => {
-                for q in &self.cfg[x].params {
-                    self.set(*q, std::ptr::null_mut());
-                }
-                None
-            }
-            Some(Outcome::Return(v)) => {
-                ffi::Py_XDECREF(v);
-                None
-            }
-            _ => None,
-        };
-        let Some(leave) = leave else {
-            // What the run wrote before it gave up is written again by the
-            // blocks, which run from the span's entry: it was taken back in
-            // front of the trace's gate (region::trace), and this is the
-            // error of a write that could not be.
-            let undone = writes::undo();
-            if debug {
-                let at = match &ended {
-                    Some(Outcome::Stopped(x)) => format!("stopped at bb{}", x.0),
-                    Some(Outcome::Error) => "raised".into(),
-                    None => "didn't run".into(),
-                    _ => "left otherwise".into(),
-                };
-                eprintln!("region {}: gave up, {at}: {}", sp.name, traced.as_ref().err().map_or("?".into(), |e| e.to_string()));
-            }
-            // Another call may stay on the ways seen, or find the code this
-            // one was refused for judged (see covered.rs): it is traced
-            // again, a few times.
-            super::covered::later();
-            if sp.state.gave_up.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= super::region::MAX_GAVE_UP {
-                sp.state.off.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            for (s, o) in sp.live_in.iter().zip(held) {
-                let old = std::mem::replace(&mut *self.local(*s), o);
-                ffi::Py_XDECREF(old);
-            }
-            // The entry's stack values too: the run that gave up dropped each
-            // at its last use, and the blocks are about to run from them.
-            for (p, o) in self.cfg.explicit_params(sp.entry).into_iter().zip(&args[sp.inputs.len()..]) {
-                self.set(p, xincref(*o));
-            }
-            pyo3::ffi::PyErr_Clear();
-            // A write that could not be taken back: the blocks do not run
-            // over what is half taken back. The error is raised at the
-            // span's entry, as an instruction there would raise it.
-            if let Err(e) = undone {
-                e.restore(pyo3::Python::assume_attached());
-                return Some(match self.unwind(sp.entry, 0, 0, Exc::Error) {
-                    Unwound::Block(h) => Ok(h),
-                    Unwound::Outer(k, args) => Err(Outcome::Outer(k, args)),
-                    Unwound::Propagate => Err(Outcome::Error),
-                });
-            }
-            return None;
-        };
-        held.into_iter().for_each(|o| ffi::Py_XDECREF(o));
-        // The run stands. A place it wrote a stand-in of the tracer's to
-        // that could not be given its float is an error raised here, behind
-        // the span's code, never a program that goes on with the stand-in.
-        if let Err(e) = writes::stood() {
-            if let Err(Outcome::Return(v)) = &leave {
-                ffi::Py_XDECREF(*v);
-            }
-            pyo3::ffi::PyErr_Clear();
-            e.restore(pyo3::Python::assume_attached());
-            return Some(match self.unwind(sp.entry, 0, 0, Exc::Error) {
-                Unwound::Block(h) => Ok(h),
-                Unwound::Outer(k, args) => Err(Outcome::Outer(k, args)),
-                Unwound::Propagate => Err(Outcome::Error),
-            });
-        }
-        // What the traced run leaves to the program holds floats, not the
-        // float subclass the trace computes with (see region::plain).
-        for s in &sp.live_out {
-            let slot = self.local(*s);
-            let new = super::outside_executor(|| super::region::plain(*slot));
-            let old = std::mem::replace(&mut *slot, new);
-            ffi::Py_XDECREF(old);
-        }
-        let leave = match leave {
-            Ok(x) => {
-                for q in self.cfg.explicit_params(x) {
-                    let new = super::outside_executor(|| super::region::plain(self.val(q)));
-                    self.set(q, new);
-                }
-                Ok(x)
-            }
-            Err(Outcome::Return(v)) => {
-                let new = super::outside_executor(|| super::region::plain(v));
-                ffi::Py_XDECREF(v);
-                Err(Outcome::Return(new))
-            }
-            other => other,
-        };
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        // When a span is traced again: a trace that
+        // was given up (here: abandoned, or its run left the span by a
+        // way its trace is not for, or its body did not run) counts
+        // against MAX_GAVE_UP; one that ran to its end and is no region
+        // closes the place.
+        let gave_up = super::trace_switch::gone() || !matches!(&ended, Some(Outcome::Stopped(x)) if Some(*x) == sp.exit && !sp.never.contains(x)) && !matches!(&ended, Some(Outcome::Return(_)) if sp.exit.is_none());
         match traced {
-            Ok(Some(t)) => sp.state.regions.push(t.variant),
-            Ok(None) => sp.state.off.store(true, std::sync::atomic::Ordering::Relaxed),
+            Ok(Some(t)) if !gave_up => sp.state.regions.push(t.variant),
+            _ if gave_up => {
+                let again = super::covered::later();
+                if sp.state.gave_up.fetch_add(1, relaxed) + 1 >= super::region::MAX_GAVE_UP {
+                    sp.state.off.store(true, relaxed);
+                } else if again {
+                    // Nothing runs again here: the span's next arrival
+                    // is the one that is observed (span_watched).
+                    sp.state.owed.set(super::covered::named());
+                }
+            }
+            Ok(_) => sp.state.off.store(true, relaxed),
             Err(e) => {
                 if debug {
                     eprintln!("region {}: trace failed: {e}", sp.name);
                 }
-                sp.state.off.store(true, std::sync::atomic::Ordering::Relaxed);
+                sp.state.off.store(true, relaxed);
             }
         }
-        Some(leave)
+        ended.map(|out| match out {
+            Outcome::Stopped(x) => Ok(x),
+            other => Err(other),
+        })
     }
 
     // A call of a callable merge_across made opaque, while a region is
@@ -2124,12 +1950,12 @@ impl Act<'_> {
         }
     }
 
-    // TORCH_RUST_TRACE=log. The last trace of block b was abandoned for
+    // The last trace of block b was abandoned for
     // code no call ran before (`owed`: covered.rs's Owed): this arrival runs
     // the block as written, its steps as run_blocks runs them, with no
     // window and no trace of a place under it, so that the frames of that
     // code are observed; the next arrival is traced again. What it returns
-    // is region_trace's under `log`.
+    // is region_trace's.
     unsafe fn region_watched(&mut self, b: BlockId, vi: usize, owed: (usize, u32)) -> Result<bool, Option<Next>> {
         let code = &self.p.code[b.idx()][vi];
         self.p.region_runs[b.idx()].store(self.program().after() - 1, std::sync::atomic::Ordering::Relaxed);
@@ -2148,16 +1974,13 @@ impl Act<'_> {
 
     // Traces this run of version vi of block b into a region (see
     // region.rs), its inputs already read. True: the body ran, its values set
-    // as run_blocks' steps would leave them; false: run it as usual. Err,
-    // with an exception set: the trace was given up and a write it had made
-    // could not be taken back (writes::undo); the block is not run again.
-    // Or its run stands and a stand-in it wrote could not be replaced
-    // (writes::stood).
-    // Under TORCH_RUST_TRACE=log the traced run IS the block's run: its
+    // as run_blocks' steps would leave them; false: run it as usual.
+    // The traced run IS the block's run: its
     // steps run as run_blocks runs them (slow_step), nothing is held for a
     // second run and nothing is restored; Err(Some(next)): an instruction
     // left the block (to a handler, or out of the frame), and `next` is
-    // where the frame goes on. Err(None) is the Err described above.
+    // where the frame goes on. Err(None), with an exception set: an
+    // interrupt of the program's that met the tracer's code.
     unsafe fn region_trace(&mut self, b: BlockId, vi: usize) -> Result<bool, Option<Next>> {
         let cfg = self.cfg;
         let blk = &cfg[b];
@@ -2172,58 +1995,23 @@ impl Act<'_> {
         // Params the version doesn't use, already dropped by select().
         let entry_kill = &self.p.live.versions[b.idx()][vi].entry_kill;
         let unused: Vec<u32> = ids.iter().enumerate().filter(|(_, x)| entry_kill.contains(x)).map(|(i, _)| i as u32).collect();
-        let log = super::trace_switch::log();
-        // Kept to run the body again when the trace fails (it's pure).
-        let held: Vec<*mut PyObject> = if log { vec![] } else { args.iter().map(|a| xincref(*a)).collect() };
-        let mut failed = false;
         let mut ran = false;
         let mut left: Option<Next> = None;
         let this = self as *mut Self;
-        let mut body = |objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
+        let mut body = |_objs: &[*mut PyObject]| -> Result<Vec<*mut PyObject>, ()> {
             let this = &mut *this;
             ran = true;
-            if log {
-                // The values are the frame's own: nothing is set.
-                this.reading = reads::on();
-                for (i, step) in code.steps.iter().enumerate() {
-                    let next = this.slow_step(b, vi, i, step, &code.kills[step.kill.0 as usize..step.kill.1 as usize]);
-                    if !matches!(next, Next::Step) {
-                        this.reading = false;
-                        left = Some(next);
-                        return Err(());
-                    }
-                }
-                this.reading = false;
-                return Ok(ver.outputs.iter().map(|o| xincref(this.val(*o))).collect());
-            }
-            for (i, (x, o)) in ids.iter().zip(objs).enumerate() {
-                if !unused.contains(&(i as u32)) {
-                    this.set(*x, xincref(*o));
-                }
-            }
+            // The values are the frame's own: nothing is set.
             this.reading = reads::on();
-            for step in &code.steps {
-                let v = step.v;
-                this.set_instr(cfg[v].origin as c_int);
-                let callee = this.callee(step.flags, &cfg[v]);
-                if this.guarded(v, &cfg[v], callee).is_err() {
-                    failed = true;
+            for (i, step) in code.steps.iter().enumerate() {
+                let next = this.slow_step(b, vi, i, step, &code.kills[step.kill.0 as usize..step.kill.1 as usize]);
+                if !matches!(next, Next::Step) {
                     this.reading = false;
+                    left = Some(next);
                     return Err(());
                 }
-                this.drop_all(&code.kills[step.kill.0 as usize..step.kill.1 as usize]);
             }
             this.reading = false;
-            // A stand-in for a float that the run hands on where it cannot
-            // be given back refuses the trace too (see region::kept).
-            super::region::kept(&ver.outputs.iter().map(|o| this.val(*o)).collect::<Vec<_>>());
-            if super::region::refused() {
-                // Its code caught what the trace raised to refuse it, and
-                // went on: no run of the program's.
-                failed = true;
-                super::region::raise_refusal(pyo3::Python::assume_attached());
-                return Err(());
-            }
             Ok(ver.outputs.iter().map(|o| xincref(this.val(*o))).collect())
         };
         let c = self.c.expect("checked by the caller");
@@ -2245,108 +2033,26 @@ impl Act<'_> {
         if again {
             later.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if log && again {
+        if again {
             // Nothing runs again here: the place's next arrival is the one
             // that is observed (region_watched).
             self.p.region_owed[b.idx()].set(super::covered::named());
         }
         let debug = std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some();
-        if debug && log && again {
+        if debug && again {
             eprintln!("region {name}: abandoned for code no call ran; its next arrival is observed");
         }
-        if log && super::trace_switch::interrupted() {
+        if super::trace_switch::interrupted() {
             // An interrupt of the program's that met the tracer's code: it
             // is set, and is raised here, behind what the body did.
             self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
             return Err(None);
         }
-        if log {
-            // The run stands as it is. A trace that was abandoned for code
-            // that is observed again leaves the place open (today's rule:
-            // covered.rs); any other trace without a region closes it.
-            match traced {
-                Ok(Some(t)) if ran && left.is_none() => match super::add_region(c, self.p as *const Prepared as usize, b, t) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if debug {
-                            eprintln!("region {name}: the CFG changed since the block ran");
-                        }
-                    }
-                    Err(e) => {
-                        if debug {
-                            eprintln!("region {name}: not added: {e}");
-                        }
-                        self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                },
-                _ if again => {}
-                Ok(_) => self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed),
-                Err(e) => {
-                    if debug {
-                        eprintln!("region {name}: trace failed: {e}");
-                    }
-                    self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
-            return match left {
-                Some(next) => Err(Some(next)),
-                None => Ok(ran),
-            };
-        }
-        if failed {
-            // The body raised under tracing (which also raises on what only
-            // tracing can't do, like reading a tensor's value): run it again
-            // as usual, from its inputs.
-            if debug && let Err(e) = &traced {
-                eprintln!("region {name}: the body raised under tracing: {e}");
-            }
-            // What it wrote before it raised is written again by the run
-            // that follows: it was taken back in front of the trace's gate
-            // (region::trace), and this is the error of a write that could
-            // not be.
-            let undone = writes::undo();
-            if again {
-                self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            for v in &ver.body {
-                self.set(*v, std::ptr::null_mut());
-            }
-            for (i, (x, o)) in ids.iter().zip(held).enumerate() {
-                if unused.contains(&(i as u32)) {
-                    ffi::Py_XDECREF(o);
-                } else {
-                    self.set(*x, o);
-                }
-            }
-            if let Err(e) = undone {
-                pyo3::ffi::PyErr_Clear();
-                e.restore(pyo3::Python::assume_attached());
-                return Err(None);
-            }
-            return Ok(false);
-        }
-        held.into_iter().for_each(|o| ffi::Py_XDECREF(o));
-        // The run stands. A place it wrote a stand-in of the tracer's to
-        // that could not be given its float is an error raised here, behind
-        // the block's code (see writes::stood).
-        if let Err(e) = writes::stood() {
-            pyo3::ffi::PyErr_Clear();
-            e.restore(pyo3::Python::assume_attached());
-            return Err(None);
-        }
-        if ran {
-            // The program gets floats, not the float subclass the trace
-            // computes with (see region::plain).
-            for o in &ver.outputs {
-                let new = super::outside_executor(|| super::region::plain(self.val(*o)));
-                self.set(*o, new);
-            }
-        }
+        // The run stands as it is. A trace that was abandoned for code
+        // that is observed again leaves the place open (
+        // covered.rs); any other trace without a region closes it.
         match traced {
-            Ok(Some(t)) if ran => match super::add_region(c, self.p as *const Prepared as usize, b, t) {
+            Ok(Some(t)) if ran && left.is_none() => match super::add_region(c, self.p as *const Prepared as usize, b, t) {
                 Ok(true) => {}
                 Ok(false) => {
                     if debug {
@@ -2360,18 +2066,20 @@ impl Act<'_> {
                     self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             },
+            _ if again => {}
             Ok(_) => self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed),
-            Err(_) if again => {}
             Err(e) => {
                 if debug {
                     eprintln!("region {name}: trace failed: {e}");
-                    e.display(pyo3::Python::assume_attached());
                 }
                 self.p.region_off[b.idx()].store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.p.region_runs[b.idx()].store(0, std::sync::atomic::Ordering::Relaxed);
-        Ok(ran)
+        match left {
+            Some(next) => Err(Some(next)),
+            None => Ok(ran),
+        }
     }
 
     // Runs body[i] of version `vi` of block b (step) and drops `kills`.
@@ -2494,19 +2202,14 @@ impl Act<'_> {
         }
         match callee {
             Some(f) if super::backward::is(f) => {
-                if self.reading && !super::trace_switch::log() {
-                    super::backward::refuse();
-                    Err(Exc::Error)
-                } else {
-                    // TORCH_RUST_TRACE=log: the trace is abandoned and the
-                    // backward runs, as where nothing is traced.
-                    if self.reading {
-                        super::trace_switch::abandon(super::backward::WHY, false);
-                    }
-                    super::outside_executor(|| self.exec(v, ins))
+                // Under a trace: the trace is abandoned and the backward
+                // runs, as where nothing is traced.
+                if self.reading {
+                    super::trace_switch::abandon(super::backward::WHY, false);
                 }
+                super::outside_executor(|| self.exec(v, ins))
             }
-            // TORCH_RUST_TRACE=log, behind an abandon: the run goes on as
+            // Behind an abandon: the run goes on as
             // the program's, and nothing more is asked of it.
             _ if self.reading && super::trace_switch::gone() => self.exec(v, ins),
             _ if self.reading => {
@@ -2519,23 +2222,19 @@ impl Act<'_> {
                     _ => std::ptr::null_mut(),
                 };
                 let site = super::rules::Site { frame: self.f, names: self.names, operands: &operands, kwnames };
-                let log = super::trace_switch::log();
                 match super::covered::step(self.c, self.under_body, ins, &site, callee, (*self.p.callees.get()).get(&v)) {
                     Ok(trusted) => {
                         // What the operator log cannot see abandons its
                         // window before it runs (unlogged.rs).
-                        if log && let Some(why) = super::unlogged::asked(&ins.op, callee, &operands, self.names) {
+                        if let Some(why) = super::unlogged::asked(&ins.op, callee, &operands, self.names) {
                             super::trace_switch::abandon(&why, false);
                         }
                         // So does what asks which object a float is: the
                         // region knows it by value (which.rs).
-                        if log && let Some(why) = super::which::asks(ins, callee, &operands) {
+                        if let Some(why) = super::which::asks(ins, callee, &operands) {
                             super::trace_switch::abandon(why, false);
                         }
                         let _trusted = trusted.then(super::covered::Trusted::enter);
-                        if !log {
-                            return self.exec(v, ins);
-                        }
                         // Where the floats of the body come from and go
                         // (floats.rs): told before and behind.
                         let seen = super::floats::before(ins, callee, &operands, kwnames);
@@ -2553,16 +2252,12 @@ impl Act<'_> {
                         }
                         done
                     }
-                    // TORCH_RUST_TRACE=log: nothing is raised into the
+                    // Nothing is raised into the
                     // program; the trace is abandoned and the instruction
                     // runs.
-                    Err(why) if log => {
+                    Err(why) => {
                         super::trace_switch::abandon(&why, super::covered::pending());
                         self.exec(v, ins)
-                    }
-                    Err(why) => {
-                        super::region::refuse(pyo3::Python::assume_attached(), &why, super::covered::pending());
-                        Err(Exc::Error)
                     }
                 }
             }
@@ -2728,22 +2423,10 @@ impl Act<'_> {
         if !self.reading {
             return self.exec_instr(v, ins);
         }
-        // A stand-in for a scalar input among the operands: is its value
-        // about to be read without it seeing that (see scalars.rs)?
-        if ins.args.iter().any(|x| scalars::stand_in(self.val(*x))) {
-            let operands: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
-            if scalars::asks_which(ins, &operands) {
-                let why = "it asks which object a float argument is (`is` between two floats), and the trace has a stand-in where the argument was";
-                super::region::refuse(pyo3::Python::assume_attached(), why, false);
-                return Err(Exc::Error);
-            }
-            let name = if let Op::StoreAttr(n) = ins.op { self.name(n) } else { std::ptr::null_mut() };
-            scalars::before(ins, &operands, name);
-        }
-        // TORCH_RUST_TRACE=log: what a frame entered under the instruction
+        // What a frame entered under the instruction
         // is held against (foreign.rs). A traced run's values hold every
         // operand until the instruction is over.
-        let named: Vec<*mut PyObject> = if super::trace_switch::log() { ins.args.iter().map(|x| self.val(*x)).collect() } else { Vec::new() };
+        let named: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
         let _flight = super::foreign::InFlight::begin(&named);
         let outer = reads::set_in_instr(true);
         let r = self.exec_instr(v, ins);
@@ -2841,7 +2524,6 @@ impl Act<'_> {
             Op::StoreAttr(n) => {
                 // A write the region makes again (see writes.rs).
                 let token = if self.reading { writes::store_attr(a(1), self.name(*n), a(0), false) } else { 0 };
-                refused_write(token)?;
                 let rc = ffi::PyObject_SetAttr(a(1), self.name(*n), a(0));
                 writes::done(token, rc >= 0);
                 if rc < 0 {
@@ -2863,7 +2545,6 @@ impl Act<'_> {
                     // ...): a write the region makes again, or a refusal.
                     let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
                     let token = writes::write_call(callee, &all[if all[0].is_null() { 2 } else { 1 }..], !kw.is_null());
-                    refused_write(token)?;
                     let r = tr_call(args, *argc as c_int, kw);
                     writes::done(token, !r.is_null());
                     check(r)?
@@ -2875,17 +2556,7 @@ impl Act<'_> {
                     // A call that raised read what it was handed too (a
                     // lookup that found nothing).
                     reads::call(callee, given, r, before);
-                    // C code that was handed a stand-in for a scalar input
-                    // (see scalars.rs).
-                    let r = if scalars::handed(callee, given) { scalars::called(callee, given, kw, r) } else { r };
                     check(r)?
-                } else if self.reading && scalars::handed(callee, &ins.args.iter().map(|x| self.val(*x)).collect::<Vec<_>>()[1..]) {
-                    // As above, for C code that is no builtin function (an
-                    // instance of a C class that is called).
-                    reads::called(callee);
-                    let all: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
-                    let r = tr_call(args, *argc as c_int, kw);
-                    check(scalars::called(callee, &all[if all[0].is_null() { 2 } else { 1 }..], kw, r))?
                 } else {
                     if self.reading {
                         reads::called(callee);
@@ -3079,7 +2750,6 @@ impl Act<'_> {
                 let args = self.args(ins);
                 let before = if self.reading { reads::frames() } else { 0 };
                 let token = if self.reading { self.note_write(*opcode, *arg, ins) } else { 0 };
-                refused_write(token)?;
                 let rc = tr_generic(self.f, *opcode as c_int, *arg as c_int, args, out.as_mut_ptr());
                 writes::done(token, rc == 0);
                 if self.reading {
@@ -3132,15 +2802,4 @@ impl Act<'_> {
         }
         Ok(())
     }
-}
-
-// A write the trace could not make again (writes::REFUSED) is not made: the
-// trace ends here with an error of its own, and the code runs again as it
-// is.
-unsafe fn refused_write(token: writes::Token) -> Result<(), Exc> {
-    if token != writes::REFUSED {
-        return Ok(());
-    }
-    super::region::raise_refusal(pyo3::Python::assume_attached());
-    Err(Exc::Error)
 }

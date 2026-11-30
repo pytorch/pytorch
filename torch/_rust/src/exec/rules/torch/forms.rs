@@ -10,11 +10,11 @@ pub(super) unsafe fn is_out(name: *mut PyObject) -> bool {
 }
 
 // Whether a row takes the operand `o`: a plain tensor, an immutable, a
-// constant of torch, the engine's stand-in for a number, or an exact tuple,
+// constant of torch, or an exact tuple,
 // list or dict (with str keys) of those. Err: why not.
 pub(super) unsafe fn plain(o: *mut PyObject, depth: u8) -> Result<(), String> {
     let tp = ffi::Py_TYPE(o);
-    if [Group::PlainTensor, Group::Immutable, Group::TorchConstant].iter().any(|g| g.holds(tp)) || scalars::stand_in(o) {
+    if [Group::PlainTensor, Group::Immutable, Group::TorchConstant].iter().any(|g| g.holds(tp)) {
         return Ok(());
     }
     let mut items = vec![];
@@ -113,10 +113,6 @@ pub(super) unsafe fn form(o: *mut PyObject, depth: u8) -> Option<String> {
     let named = [(&raw mut ffi::PyLong_Type, "int"), (&raw mut ffi::PyFloat_Type, "float"), (&raw mut ffi::PyBool_Type, "bool"), (ffi::Py_TYPE(ffi::Py_None()), "None"), (&raw mut ffi::PyUnicode_Type, "str"), (&raw mut ffi::PyComplex_Type, "complex")];
     if Group::PlainTensor.holds(tp) {
         return Some("T".into());
-    }
-    // The engine's stand-in for a float is the program's float.
-    if scalars::stand_in(o) {
-        return Some("float".into());
     }
     if let Some((_, name)) = named.iter().find(|(named, _)| *named == tp) {
         return Some(name.to_string());

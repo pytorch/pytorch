@@ -256,7 +256,6 @@ class TestVmGateCallSites(TestCase):
         "exec/reads.rs",
         "exec/region.rs",
         "exec/run.rs",
-        "exec/scalars.rs",
         "exec/shown.rs",
         "exec/torch_ops.rs",
         "exec/trampoline.rs",
@@ -12829,7 +12828,6 @@ RULES_LICENSE_NAMES = [
     "reads::text",
     "reads::truth",
     "reads::type_name",
-    "scalars::stand_in",
     "super::super::plain_tensor_types",
     "super::super::super::torch_constant_types",
     "super::super::torch_constant_types",
@@ -13156,9 +13154,7 @@ class TestVmRulesTorchWrites(TestCase):
         # The functions of the table's source that name pyo3, call Python
         # or make something on first use: the makers (called from where a
         # function goes onto the executor: `ready`, and `init` for a door
-        # that Python calls without it), the doors for tests, and the
-        # hand-over of written tensors to today's trace, which the executor
-        # calls behind the license (covered.rs) and the license does not.
+        # that Python calls without it) and the doors for tests.
         self.assertEqual(
             python,
             {
@@ -13175,7 +13171,6 @@ class TestVmRulesTorchWrites(TestCase):
                 ("torch.rs", "make_members"),
                 ("torch.rs", "members"),
                 ("torch/sampled.rs", "domain_switches"),
-                ("torch/writes.rs", "hand_over"),
             },
         )
         # The one of them the license reaches is made on first use from
@@ -19918,263 +19913,11 @@ UNDO_PROGRAMS = {
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
 class TestVmRulesTorchUndo(TestCase):
     """A trace that is given up leaves the memory of every tensor, every
-    version counter and every generator as they were when it began: the
-    block then runs again as written, and writes and draws once. The trace
-    has one record of its writes and draws, in order, each with what was
-    there before (torch/_rust_inductor/undo.py), told before the write by
-    whoever knows of it (the row of a C callee measured to write, the
-    trace's dispatch mode for an operator), and undone the last first:
-    whatever two written tensors are to each other."""
+    version counter and every generator as eager leaves them: its body is
+    an ordinary run of the block, which writes and draws once, whatever two
+    written tensors are to each other."""
 
     hw_classification = HardwareClassification.ACCELERATOR
-
-    def bits(self, t):
-        return t.contiguous().view(torch.int32).clone()
-
-    def test_the_record_takes_back_writes_of_one_memory(self, device):
-        from torch._rust_inductor import undo
-
-        names = [
-            name
-            for name in UNDO_TENSORS
-            if device == "cpu" or "another storage" not in name
-        ]
-        for first, second in itertools.product(names, names):
-            with self.subTest(first=first, second=second):
-                seed = torch.Generator().manual_seed(1)
-                buffer = torch.randn(6, 8, generator=seed).to(device)
-                start = self.bits(buffer)
-                made = {name: UNDO_TENSORS[name](buffer) for name in {first, second}}
-                a, b = made[first], made[second]
-                versions = [buffer._version, a._version, b._version]
-                record = undo.Undo()
-                self.assertTrue(record.empty())
-                for t, value in ((a, 7), (b, 9), (a, 11)):
-                    record.write(t)
-                    t.fill_(value)
-                self.assertFalse(record.empty())
-                held = record.nbytes()
-                # Never more than the two tensors, and nothing for a write
-                # into memory that is held whole.
-                size = a.numel() * a.element_size() + b.numel() * b.element_size()
-                self.assertLessEqual(held, size)
-                if "another storage" not in second and first in (
-                    "the buffer",
-                    "all of it, flat",
-                ):
-                    self.assertEqual(held, 48 * 4)
-                record.back()
-                self.assertEqual(self.bits(buffer), start)
-                self.assertEqual([buffer._version, a._version, b._version], versions)
-                self.assertTrue(record.empty())
-
-    def test_the_record_holds_an_out_from_its_first_element_on(self, device):
-        from torch._rust_inductor import undo
-
-        def run(grows):
-            buffer = torch.arange(48.0, device=device).reshape(6, 8)
-            start, flat = buffer.clone(), buffer.view(48)
-            out = flat[:2]
-            record = undo.Undo()
-            record.write(out, grows=grows)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                # Resized to five elements inside the buffer's storage.
-                torch.add(torch.arange(5.0, device=device), 100.0, out=out)
-            self.assertEqual(int((buffer != start).sum()), 5)
-            record.back()
-            return int((buffer != start).sum())
-
-        self.assertEqual(run(True), 0)
-        # (Told as a write of its two elements, three stay written.)
-        self.assertEqual(run(False), 3)
-
-    def test_the_record_is_written_back_outside_an_inference_mode(self, device):
-        from torch._rust_inductor import undo
-
-        buffer = torch.randn(6, 8, device=device)
-        start, record = buffer.clone(), undo.Undo()
-        with torch.inference_mode():
-            record.write(buffer)
-            buffer.add_(1.0)
-            made = torch.ones(4, device=device)
-            record.write(made)
-            made.add_(1.0)
-        record.back()
-        self.assertEqual(buffer, start, atol=0, rtol=0)
-        self.assertEqual(made, torch.ones(4, device=device), atol=0, rtol=0)
-
-    def test_the_record_of_a_leaf_that_requires_grad(self, device):
-        from torch._rust_inductor import undo
-
-        p = torch.nn.Parameter(torch.randn(6, 8, device=device))
-        start, version, record = p.detach().clone(), p._version, undo.Undo()
-        record.write(p)
-        with torch.no_grad():
-            p.add_(1.0)
-        record.back()
-        self.assertEqual(p.detach(), start, atol=0, rtol=0)
-        self.assertEqual(
-            (p._version, p.requires_grad, p.is_leaf, p.grad_fn),
-            (version, True, True, None),
-        )
-
-    def test_the_record_of_draws_and_of_a_tensor_that_is_not_strided(self, device):
-        from torch._rust_inductor import undo
-
-        g = torch.Generator().manual_seed(3)
-        start, record = g.get_state(), undo.Undo()
-        for _ in range(2):
-            record.draw(g)
-            torch.rand(3, generator=g)
-        self.assertFalse(record.empty())
-        record.back()
-        self.assertEqual(g.get_state(), start)
-        sparse = torch.eye(3, device=device).to_sparse()
-        for _ in range(2):
-            record.write(sparse)
-            sparse.mul_(2.0)
-        record.back()
-        self.assertEqual(sparse.to_dense(), torch.eye(3, device=device), atol=0, rtol=0)
-
-    def test_the_record_of_a_tensor_whose_key_changes_between_writes(self, device):
-        from torch._rust_inductor import undo
-
-        buffer = torch.randn(6, 8, device=device)
-        start, t, record = buffer.clone(), buffer[:, :6], undo.Undo()
-        record.write(t)
-        t.add_(1.0)
-        t.transpose_(0, 1)
-        record.write(t)
-        t.mul_(2.0)
-        t.as_strided_((2, 2), (1, 8), 20)
-        record.write(t)
-        t.zero_()
-        record.back()
-        # The memory; the tensor's key is not the record's to put back.
-        self.assertEqual(buffer, start, atol=0, rtol=0)
-
-    def test_what_the_record_says_of_the_run(self, device):
-        from torch._rust_inductor import undo
-
-        record = undo.Undo()
-        self.assertEqual((record.empty(), record.undeclared), (True, False))
-        # A write of no element is a write.
-        record.write(torch.zeros(0, device=device))
-        self.assertEqual((record.empty(), record.undeclared), (False, False))
-        self.assertEqual(record.nbytes(), 0)
-        record.write(torch.zeros(3, device=device), declared=False)
-        self.assertEqual((record.undeclared, record.nbytes()), (True, 12))
-        record.clear()
-        self.assertEqual((record.empty(), record.undeclared), (True, True))
-
-    def test_an_operator_tells_what_it_may_write(self, device):
-        from torch._rust_inductor import stays
-
-        aten = torch.ops.aten
-        x, y, out = (torch.ones(4, 8, device=device) for _ in range(3))
-        mean, var = torch.zeros(8, device=device), torch.ones(8, device=device)
-
-        def written(func, *args, **kwargs):
-            found = stays.written(func, args, kwargs)
-            # By object.
-            places = [*args, *kwargs.values()]
-            places = [t for p in places for t in (p if type(p) is list else [p])]
-            return [
-                (next(k for k, p in enumerate(places) if p is t), declared, grows)
-                for t, declared, grows in found
-            ]
-
-        self.assertEqual(written(aten.add.Tensor, x, y), [])
-        self.assertEqual(written(aten.add_.Tensor, x, y), [(0, True, False)])
-        self.assertEqual(written(aten.add.out, x, y, out=out), [(2, True, True)])
-        self.assertEqual(
-            written(aten._foreach_mul_.Scalar, [x, y], 2.0),
-            [(0, True, False), (1, True, False)],
-        )
-        norm = aten.native_batch_norm.default
-        stats = [(3, False, False), (4, False, False)]
-        self.assertEqual(
-            written(norm, x, None, None, mean, var, True, 0.5, 1e-5), stats
-        )
-        self.assertEqual(written(norm, x, None, None, mean, var, False, 0.5, 1e-5), [])
-        self.assertEqual(written(norm, x, None, None, None, None, True, 0.5, 1e-5), [])
-        self.assertEqual(
-            written(aten.batch_norm_update_stats.default, x, mean, var, 0.5),
-            [(1, False, False), (2, False, False)],
-        )
-        # Every operator listed as writing what its schema does not mark
-        # names the statistics as the list of them has them.
-        for name in sorted(stays.UNDECLARED):
-            packet = getattr(aten, name)
-            for overload in packet.overloads():
-                schema = getattr(packet, overload)._schema
-                names = [a.name for a in schema.arguments]
-                with self.subTest(operator=schema.name, overload=overload):
-                    self.assertLessEqual(set(stays.STATISTICS), set(names))
-
-    def test_an_operator_tells_which_generators_it_may_draw_from(self, device):
-        from torch._rust_inductor import _generators
-
-        x, given = torch.ones(3), torch.Generator().manual_seed(1234567)
-
-        def seeds(found):
-            # (A mode is handed another object for the program's generator.)
-            return [g.initial_seed() for g in found]
-
-        # Handed by position, by keyword, and not at all.
-        self.assertEqual(seeds(_generators((x, given), {})), [1234567])
-        self.assertEqual(seeds(_generators((x, x, given), {})), [1234567])
-        self.assertEqual(seeds(_generators((x,), {"generator": given})), [1234567])
-        self.assertIs(_generators((x,), {})[0], torch.default_generator)
-        self.assertIs(
-            _generators((x, None), {"generator": None})[0], torch.default_generator
-        )
-        # What a mode is handed: the generator of poisson and of binomial
-        # among the positional arguments, however the program passed it.
-        seen = []
-
-        class Mode(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                seen.append((func, _generators(args, kwargs or {})))
-                return func(*args, **(kwargs or {}))
-
-        with Mode():
-            torch.poisson(x, given)
-            torch.poisson(x, generator=given)
-            torch.binomial(x, x * 0.5, generator=given)
-            torch.rand(3, generator=given)
-            torch.poisson(x)
-        drew = [found for func, found in seen if "mul" not in str(func)]
-        self.assertEqual([seeds(found) for found in drew[:4]], [[1234567]] * 4)
-        self.assertIs(drew[4][0], torch.default_generator)
-        # Every operator of the dispatcher that can be handed a generator is
-        # handed it as an argument of its own (never in a list), and is one
-        # whose draws the record is told of. The walk is over the
-        # dispatcher's own list of names: the attributes of torch.ops.aten
-        # are only the operators a process has asked for so far. (Five
-        # builtins of TorchScript also take a generator; they are no
-        # operators of the dispatcher, so no mode is handed a call of one.)
-        names, handed = set(torch._C._dispatch_get_all_op_names()), 0
-        for full in sorted(names):
-            if not full.startswith("aten::"):
-                continue
-            name, _, overload = full[len("aten::") :].partition(".")
-            op = getattr(getattr(torch.ops.aten, name), overload or "default")
-            for argument in op._schema.arguments:
-                if "Generator" in str(argument.type):
-                    handed += 1
-                    self.assertEqual(str(argument.type), "Optional[Generator]", full)
-                    self.assertIn(torch.Tag.nondeterministic_seeded, op.tags, full)
-        self.assertGreater(handed, 50)
-        scripted = (
-            "manual_seed.generator",
-            "initial_seed",
-            "seed",
-            "_no_grad_uniform_",
-            "_no_grad_normal_",
-        )
-        self.assertEqual([n for n in scripted if "aten::" + n in names], [])
 
     def beside_eager(self, source, calls=12):
         """Runs the program as written and under vm, each in a module of
@@ -21398,10 +21141,19 @@ class TestVmScalarIdentity(TestCase):
         self.assertEqual([state for state, _ in found["regions"]], ["refused"])
         self.assertIn("asks which object a float argument is", found["regions"][0][1])
 
-    # Two ints (one object twice, then two objects of one value) and two
-    # bools are the arguments themselves in a trace; a float against None
-    # is False for every float, as for its stand-in.
-    @parametrize("case", ["ints", "bools", "float_none"])
+    # Two ints (one object twice, then two objects of one value): a region
+    # compares an int by its value, and the trace is refused as for floats.
+    # (The program's result is the same for either answer: tanh of 2 ** 40.
+    # TestVmIsBetweenValues has the programs whose result tells.)
+    def test_is_between_two_ints_is_no_region(self):
+        found = self.walk("ints")
+        self.assertEqual(found["runs"], [0] * 8)
+        self.assertEqual([state for state, _ in found["regions"]], ["refused"])
+        self.assertIn("asks which object a value is", found["regions"][0][1])
+
+    # Two bools are the arguments themselves in a trace; a float against
+    # None is False for every float, as for its stand-in.
+    @parametrize("case", ["bools", "float_none"])
     def test_is_that_a_trace_can_answer_stays_a_region(self, case):
         found = self.walk(case)
         self.assertEqual([state for state, _ in found["regions"]], ["region"])
@@ -21620,51 +21372,12 @@ class TestVmRulesTorchDraws(TestCase):
         self.assertEqual(kind, "stop")
         self.assertIn("no call of it with tensors in these places (0:T)", why)
 
-    def test_the_record_of_a_trace_is_told_of_the_default_generators(self):
-        import torch._rust_inductor as tracer
-        from torch._rust_inductor import undo
-
-        self.assertIsNone(tracer._trace_undo)
-        with self.assertRaisesRegex(AssertionError, "no trace is running"):
-            tracer._row_writes([], True, True)
-        record = undo.Undo()
-        tracer._trace_undo = record
-        try:
-            torch.manual_seed(5)
-            before = torch.get_rng_state()
-            tracer._row_writes([], True, False)
-            self.assertTrue(record.empty())
-            tracer._row_writes([], True, True)
-            self.assertFalse(record.empty())
-            torch.rand(3)
-            self.assertNotEqual(torch.get_rng_state(), before)
-            record.back()
-            self.assertEqual(torch.get_rng_state(), before)
-        finally:
-            tracer._trace_undo = None
-
     @parametrize("name", list(TORCH_DRAWS))
     @checks_isolated
     def test_a_region_runs_over_a_call_that_draws(self, name):
-        import torch._rust_inductor as tracer
-
         member, form, construct = TORCH_DRAWS[name]
         self.assertIn((member, form, "row"), torch._rust._rules_torch_forms())
-        told, real = [], tracer._row_writes
-
-        def spy(tensors, declared, draws):
-            told.append((len(tensors), declared, draws))
-            return real(tensors, declared, draws)
-
-        tracer._row_writes = spy
-        try:
-            compiled = self.beside_eager(construct)
-        finally:
-            tracer._row_writes = real
-        # The traced call is an ordinary run of the block: nothing of it is
-        # undone, so no record is told of the generators or of the operand
-        # an in-place member writes before the call runs.
-        self.assertEqual(told, [])
+        compiled = self.beside_eager(construct)
         met, refused = TestVmRulesTorch.met_and_refused(self, compiled, member)
         self.assertGreater(met, 0)
         self.assertEqual(refused, 0, msg=str(vm.regions(compiled)))
@@ -24522,94 +24235,10 @@ class TestVmFloatsHanded(TestCase):
             for r in ran:
                 self.assertIn(f"arg 1 (float) == {base!r}", r["values"], msg=str(r))
 
-    def test_what_shows_where_a_float_of_a_call_went(self):
+    def test_an_operator_that_only_calls_other_operators_is_told(self):
         import torch._rust_inductor as tracer
 
-        class Named(float):
-            pass
-
-        aten, graph = torch.ops.aten, torch.fx.Graph()
-        x, t = graph.placeholder("x"), torch.ones(2, 2)
-        low, high = Named(0.5), Named(0.5)
-
-        def node(op, *args, **kwargs):
-            return graph.call_function(op, args, kwargs)
-
-        # One node of the callee's own operator: each float goes to the
-        # parameter it was handed at, in whatever order the call names them.
-        clamped = [node(aten.clamp.default, x, 0.5, 0.5)]
-        args, kwargs = tracer._handed_on(
-            torch.clamp, clamped, (t,), {"max": high, "min": low}
-        )
-        self.assertIs(args[1], low)
-        self.assertIs(args[2], high)
-        self.assertEqual(kwargs, {})
-        args, _ = tracer._handed_on(torch.Tensor.clamp, clamped, (t, low, high), {})
-        self.assertIs(args[1], low)
-        self.assertIs(args[2], high)
-        args, _ = tracer._handed_on(aten.clamp.default, clamped, (t, low, high), {})
-        self.assertIs(args[2], high)
-        powered = [node(aten.pow.Tensor_Scalar, x, 0.5)]
-        args, _ = tracer._handed_on(torch.Tensor.__pow__, powered, (t, low), {})
-        self.assertIs(args[1], low)
-        scaled = [node(aten.upsample_nearest2d.default, x, [4, 4], 0.5, 0.5)]
-        upsample = torch._C._nn.upsample_nearest2d
-        refused = {
-            "a second node": (
-                torch.clamp,
-                [*clamped, node(aten.neg.default, x)],
-                (t, low, high),
-                {},
-            ),
-            "no node": (torch.clamp, [], (t, low, high), {}),
-            "the node of another callee": (
-                torch.dropout,
-                [node(aten.div_.Scalar, x, 0.5)],
-                (t, low, True),
-                {},
-            ),
-            "a Python function": (
-                F.hardtanh,
-                [node(aten.hardtanh.default, x, 0.5, 0.5)],
-                (t, low, high),
-                {},
-            ),
-            "a keyword the operator has no parameter for": (
-                torch.clamp,
-                clamped,
-                (),
-                {"input": t, "min": low, "max": high},
-            ),
-            "a float the node has not": (
-                torch.clamp,
-                [node(aten.clamp.default, x, 0.5)],
-                (t, low, high),
-                {},
-            ),
-            "a float the call has not": (torch.clamp, clamped, (t, low), {}),
-            "another float": (torch.clamp, clamped, (t, low, Named(0.25)), {}),
-            "the other zero": (
-                torch.clamp,
-                [node(aten.clamp.default, x, 0.0)],
-                (t, Named(-0.0)),
-                {},
-            ),
-            "an operator with an overload that calls others": (
-                upsample,
-                scaled,
-                (t, [4, 4], low, high),
-                {},
-            ),
-            "a target that is no operator": (
-                torch.clamp,
-                [node(torch.clamp, x, 0.5, 0.5)],
-                (t, low, high),
-                {},
-            ),
-        }
-        for why, (func, made, args, kwargs) in refused.items():
-            with self.subTest(why=why):
-                self.assertIsNone(tracer._handed_on(func, made, args, kwargs))
+        aten = torch.ops.aten
         self.assertTrue(tracer._decomposes(aten.upsample_nearest2d.default))
         self.assertTrue(tracer._decomposes(aten.where.self))
         self.assertFalse(tracer._decomposes(aten.clamp.default))
@@ -24928,17 +24557,8 @@ def fails_behind(name):
 
     if name == "settled":
         rust._region_settled = lambda *a: fail()
-    elif name == "plan":
-        writes.Written.plan = lambda self, *a: fail()
     else:
-        real = writes._put_plain
-
-        def failing(how, target, values, plain):
-            if how.__name__ == "__setattr__" and values[0] == "scale" and not failed:
-                fail()
-            return real(how, target, values, plain)
-
-        writes._put_plain = failing
+        writes.Written.plan = lambda self, *a: fail()
     g = vm(fn, passes=WITH)
     same, kinds, raised = [], [], []
     for call in range(CALLS):
@@ -25071,14 +24691,6 @@ class TestVmEffectsReleases(TestCase):
         self.assertGreater(found["failed"], 0)
         self.assertEqual(set(found["kinds"]), {"float"})
         self.assertEqual(found["raised"], [])
-
-    def test_a_stand_in_that_cannot_be_replaced_is_an_error(self):
-        # The traced call is an ordinary run: what it stores is the float
-        # itself. No stand-in exists that could not be replaced, nothing
-        # fails and nothing is raised into the program.
-        found = self.walk("fails", "put")
-        self.assertEqual((found["failed"], found["raised"]), (0, []), msg=str(found))
-        self.assertEqual(set(found["kinds"]), {"float"})
 
 
 # With the Effects pass: a float the call computes from a float argument is a
@@ -27659,9 +27271,6 @@ LOCKS_PLAIN = {
             "usize"
         ),
     ],
-    "exec/trace_switch.rs": [
-        "MODE: Both Fx Log Mode Ok _ as_deref env std var",
-    ],
 }
 # The tables made on first use by Python code, on the executor (Once::lazy):
 # what needs torch._rust_inductor or the autograd tracer, which a function
@@ -27685,8 +27294,8 @@ LOCKS_C_KNOWN = {
     ("autograd_node.cpp", "gil_scoped_acquire"): 3,
 }
 LOCKS_C_STATICS = [("tensor_ffi.cpp", "static const c10::DispatchKeySet plain =")]
-# The Python packages of the engine name no lock and start no thread; what they
-# fill on first use, by file: _fx_wrapper_code (a code object of torch.fx).
+# The Python packages of the engine name no lock and start no thread, and fill
+# nothing on first use behind a cache of functools.
 LOCKS_PY_WORDS = (
     r"\bthreading\b|\b_thread\b|\bmultiprocessing\b|\bqueue\b|\bconcurrent\b|"
     r"^\s*(?:import|from)\s+ctypes\b|\bctypes\.(?:CDLL|PyDLL|cdll|pydll|pythonapi)\b|"
@@ -27716,7 +27325,7 @@ LOCKS_PY_KNOWN = {
     # between the call of their lowering and their copies, a thread-local.
     ("_rust_inductor/results.py", "threading"): 2,
 }
-LOCKS_PY_CACHES = {"_rust_inductor/__init__.py": 1}
+LOCKS_PY_CACHES = {}
 
 
 def locks_rust_uses(text):
@@ -27969,11 +27578,10 @@ class TestVmLocks(TestCase):
 
     def test_no_lock_is_held_where_the_engine_imports_for_a_float_subclass(self):
         # An operand that is no exact float, at an instruction whose
-        # operands a trace asks about: the engine takes the class of its
-        # stand-in for a float from the module that is loaded, never by the
-        # program's own `builtins.__import__` (which sees no import of the
-        # engine's), and holds no lock there. One thread; three, each on
-        # its first such operand.
+        # operands a trace asks about: the engine imports nothing there
+        # (the program's own `builtins.__import__` sees no import of the
+        # engine's) and holds no lock. One thread; three, each on its first
+        # such operand.
         self.forced(LOCKS_FLOATS)
 
     def test_a_table_that_says_it_runs_no_python_code_asks_no_module_of_the_program(
@@ -31960,177 +31568,6 @@ class TestVmBuild(TestCase):
 
 
 instantiate_parametrized_tests(TestVmBuild)
-
-
-# One program per process: the switch is read once, and a program's regions
-# form on calls its process knows.
-SHADOW_PROGRAMS = {
-    "plain": "def f(x):\n    y = x.sin() * 2\n    return (y + 1).cos().tanh().exp()\n",
-    "float": "def f(x, rate):\n    y = x.sin() * 2\n    k = rate * 2.0\n    return (y * k + 1).cos().tanh().exp()\n",
-    "data": "def f(x):\n    y = x.sin() * 2\n    return (y + torch.tensor([1.0] * 8)).cos().tanh().exp()\n",
-    "item": "def f(x):\n    y = x.sin() * 2\n    k = y.sum().item()\n    return (y * k + 1).cos().tanh().exp()\n",
-    "inplace": "def f(x):\n    y = x.sin() * 2\n    y.add_(1)\n    return y.cos().tanh().exp()\n",
-}  # fmt: skip
-SHADOW_CHILD = """
-import json, sys
-import torch
-import torch.vm as vm
-import torch._rust_inductor.shadow as shadow
-
-EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
-ns = {"torch": torch}
-exec(sys.argv[1], ns)
-f = ns["f"]
-floats = f.__code__.co_argcount - 1
-g = torch.vm(f, passes=EARLY)
-same = True
-for call in range(8):
-    x = torch.randn(4, 8, generator=torch.Generator().manual_seed(call))
-    more = (0.5 + call,) * floats
-    same = same and torch.equal(f(x, *more), g(x, *more))
-places = [[r["where"], r["state"]] for r in vm.regions(g) if r["where"].startswith("f:")]
-taken = torch._rust._region_oplog() is None
-print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "rows": shadow.ROWS, "places": places, "taken": taken}))
-"""
-
-
-def shadow_child(program, mode, report=None):
-    """What a child process under TORCH_RUST_TRACE=``mode`` says of a
-    program: the results against eager, the meter's rows, the places."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
-    env.update({"TORCH_RUST_TRACE": mode} if mode else {})
-    env.update({"TORCH_RUST_TRACE_REPORT": report} if report else {})
-    command = [sys.executable, "-c", SHADOW_CHILD, SHADOW_PROGRAMS[program]]
-    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
-    if ran.returncode != 0:
-        raise AssertionError(f"{program} under {mode}: {ran.stderr[-2000:]}")
-    return json.loads(ran.stdout.strip().splitlines()[-1])
-
-
-@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
-class TestVmShadowMeter(TestCase):
-    """TORCH_RUST_TRACE=both: beside today's trace of a place, the operator
-    log of the same run is built into a second graph and compared with
-    today's (torch/_rust_inductor/shadow.py). The meter changes nothing of
-    what the program computes or of where regions are. Each cell is one
-    program in a process of its own."""
-
-    hw_classification = HardwareClassification.GENERIC
-
-    def test_the_switch_is_off_by_default(self):
-        for mode in (None, "fx", "log", "something else"):
-            said = shadow_child("float", mode)
-            self.assertEqual(said["mode"], "fx" if mode == "fx" else "log")
-            self.assertEqual(
-                (said["same"], said["rows"], said["taken"]), (True, [], True)
-            )
-            self.assertEqual(said["places"], [["f:bb1 lines 1-4", "region"]])
-
-    @parametrize("program", list(SHADOW_PROGRAMS))
-    def test_a_row_per_trace(self, program):
-        said = shadow_child(program, "both")
-        self.assertEqual(
-            (said["mode"], said["same"], said["taken"]), ("both", True, True)
-        )
-        # The places are what they are without the meter.
-        self.assertEqual(said["places"], shadow_child(program, "fx")["places"])
-        self.assertEqual([p[1] for p in said["places"]], ["region"])
-        (row,) = said["rows"]
-        self.assertEqual((row["place"], row["fx"]), (said["places"][0][0], "traced"))
-        if program == "plain":
-            self.assertEqual(
-                (row["b"], row["cls"], row["floats"]), ("built", "equal", [])
-            )
-            self.assertEqual(
-                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (6, 6, 6)
-            )
-            # Every record ran today's proxy handler; none wrote or drew.
-            self.assertEqual(
-                (row["python"], row["writes_inputs"], row["draws"]), (6, 0, 0)
-            )
-        elif program == "float":
-            # Today's graph has the float as an input and its doubling as a
-            # node; the built graph has the product as a constant. The call
-            # that is traced is the fourth.
-            self.assertEqual(
-                (row["b"], row["cls"], row["floats"]), ("built", "float-input", [3.5])
-            )
-            self.assertEqual(
-                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (7, 7, 8)
-            )
-        elif program == "inplace":
-            # What the trace's record of writes runs before an in-place
-            # operator (a copy of the written memory) is none of the log's.
-            self.assertEqual((row["b"], row["cls"]), ("built", "equal"))
-            self.assertEqual(
-                (row["ops_top"], row["ops_norm"], row["ops_fx"]), (6, 6, 6)
-            )
-        elif program == "data":
-            # Today's tracer makes the tensor a constant of its graph.
-            self.assertEqual(
-                (row["b"], row["cls"]), ("filled-without-operator", "not compared")
-            )
-        else:
-            self.assertEqual(
-                (row["b"], row["cls"], row["detail"]),
-                ("reads-value", "not compared", "aten::item"),
-            )
-
-    def test_the_report_and_its_table(self):
-        tools = os.path.join(os.path.dirname(CRATE), "tools", "shadow_sum.py")
-        if not os.path.exists(tools):
-            self.skipTest("the executor's source is not beside the tests")
-        with tempfile.TemporaryDirectory() as d:
-            report = os.path.join(d, "rows.jsonl")
-            for program in SHADOW_PROGRAMS:
-                self.assertEqual(shadow_child(program, "both", report)["rows"], [])
-            with open(report) as f:
-                rows = [json.loads(line) for line in f]
-            self.assertEqual(
-                [r["cls"] for r in rows],
-                ["equal", "float-input", "not compared", "not compared", "equal"],
-            )
-            ran = subprocess.run(
-                [sys.executable, tools, report],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-        table = ran.stdout
-        self.assertIn("5 traces of 2 places", table)
-        self.assertIn("today's trace: traced 5", table)
-        for line in (
-            "2  EQUAL",
-            "1  EQUAL but for float inputs",
-            "1  REFUSED by build: filled-without-operator",
-            "1  REFUSED by build: reads-value",
-            "places with a float that is an input of today's graph: 1; traced with two values of it: 0",
-        ):
-            self.assertIn(line, table)
-
-    def test_what_today_gave_up_has_a_row_too(self):
-        import torch._rust_inductor.shadow as shadow
-
-        # Without a kept log (no trace ran under `both` in this process).
-        before = len(shadow.ROWS)
-        shadow.gave_up("a place", [], 0, RuntimeError("it stopped"))
-        row = shadow.ROWS.pop()
-        self.assertEqual(len(shadow.ROWS), before)
-        self.assertEqual(
-            (row["place"], row["fx"]), ("a place", "gave up: RuntimeError: it stopped")
-        )
-        self.assertEqual((row["b"], row["cls"]), ("no log", "not compared"))
-        # Today's float inputs taken at their values, their arithmetic done.
-        graph = torch.fx.Graph()
-        x, rate = graph.placeholder("x"), graph.placeholder("rate")
-        k = graph.call_function(operator.mul, (rate, 2.0))
-        graph.output((graph.call_function(torch.ops.aten.mul.Tensor, (x, k)),))
-        baked = shadow._baked(torch.fx.GraphModule(torch.nn.Module(), graph), 1, [3.5])
-        (call,) = [n for n in baked.graph.nodes if n.op == "call_function"]
-        self.assertEqual((call.target, call.args[1]), (torch.ops.aten.mul.Tensor, 7.0))
-
-
-instantiate_parametrized_tests(TestVmShadowMeter)
 
 
 # A child process of TestVmEngineTakesItsOwn: `KIND NAME` on the command
@@ -36455,11 +35892,15 @@ class TestVmLogTrace(TestCase):
             msg=str(said["places"]),
         )
 
-    def test_the_default_is_the_trace_from_the_log(self):
+    def test_the_trace_from_the_log_is_the_only_one(self):
+        # TORCH_RUST_TRACE selects nothing: the names it once took too.
         source = LOGTRACE_ORDINARY["arithmetic"] + LOGTRACE_TAIL
-        for mode, name in ((None, "log"), ("fx", "fx")):
+        places = None
+        for mode in (None, "fx", "both", "log"):
             said = logtrace_child(source, mode)
-            self.assertEqual((said["mode"], said["same"]), (name, [True] * 10))
+            self.assertEqual((said["mode"], said["same"]), ("log", [True] * 10))
+            places = places or said["places"]
+            self.assertEqual(said["places"], places, msg=str(mode))
 
 
 instantiate_parametrized_tests(TestVmLogTrace)
@@ -37030,9 +36471,9 @@ class TestVmLogTraceWhich(TestCase):
     bits and by nothing else. A trace whose body asks which object a float
     is (`is` between two floats; a NaN handed to a container's comparison
     or to a hash, which go by identity first) is abandoned and the code
-    runs as written; 0.0 and -0.0 are two values; two equal ints that are
-    two objects are told apart as before. Each cell is one program in a
-    process of its own."""
+    runs as written; 0.0 and -0.0 are two values; `is` between two ints is
+    abandoned likewise (TestVmIsBetweenValues). Each cell is one program in
+    a process of its own."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -37075,12 +36516,20 @@ class TestVmLogTraceWhich(TestCase):
         self.assertEqual(said["regions"][0][:2], ["region", 1], msg=str(said))
         self.assertEqual(said["runs"][4:], [1] * 4, msg=str(said))
 
-    # A NaN in arithmetic, a float that is no NaN in a list, `id` of a
-    # float (no instruction of a region) and two equal ints that are two
-    # objects: eager's results, and a region that runs.
-    @parametrize(
-        "case", ["nan_arith", "float_in_list", "id_float", "ints", "ints_late"]
-    )
+    # Two equal ints that are two objects (the program's result is the same
+    # for either answer: tanh of 2 ** 40): no region, as for two floats.
+    @parametrize("case", ["ints", "ints_late"])
+    def test_which_object_an_int_is_is_no_region(self, case):
+        said = logtrace_which(case)
+        self.assertEqual(said["same"], [True] * 8, msg=str(said))
+        self.assertEqual(said["runs"], [0] * 8, msg=str(said))
+        self.assertEqual(said["regions"][0][0], "refused", msg=str(said))
+        self.assertIn("asks which object a value is", said["regions"][0][2])
+
+    # A NaN in arithmetic, a float that is no NaN in a list and `id` of a
+    # float (no instruction of a region): eager's results, and a region
+    # that runs.
+    @parametrize("case", ["nan_arith", "float_in_list", "id_float"])
     def test_what_the_value_decides_stays_a_region(self, case):
         said = logtrace_which(case)
         self.assertEqual(said["same"], [True] * 8, msg=str(said))
@@ -38492,6 +37941,16 @@ def unused_quotient(x, t):
     return work(x, t * 2.0)
 
 
+def unused_root(x, t):
+    w = math.sqrt(t)
+    return work(x, t * 2.0)
+
+
+def unused_log(x, t):
+    w = math.log(t)
+    return work(x, t * 2.0)
+
+
 def through_equal(y, *rates):
     if rates == (0.5,):
         return y * 2.0
@@ -38663,6 +38122,8 @@ ARGS = {
     "quotient": lambda call: (0.0 if call == 10 else THREE[call % 3],),
     "doubled": lambda call: (math.nan if call == 10 else THREE[call % 3],),
     "unused_quotient": lambda call: (0.0 if call == 10 else THREE[call % 3],),
+    "unused_root": lambda call: (-1.0 if call == 10 else THREE[call % 3],),
+    "unused_log": lambda call: (0.0 if call == 10 else THREE[call % 3],),
 }
 # Per member: what the program does in front of call `call`. `math.sqrt` is
 # another function on calls 5 to 8, or from the first traced call on (one
@@ -38853,10 +38314,17 @@ class TestVmLogTraceFloats(TestCase):
     def test_a_number_the_arithmetic_does_not_take_is_a_miss(self):
         # Call 10 hands -1.0 to a square root, 0.0 to a division, a NaN to a
         # product: eager raises (or computes a NaN) and so does the call,
-        # which the region's entry turned down. So does a quotient that
-        # nothing uses, beside a product of the same argument that an
-        # operator takes.
-        for member in ("root", "quotient", "doubled", "unused_quotient"):
+        # which the region's entry turned down. So does a quotient, a
+        # square root or a logarithm that nothing uses, beside a product of
+        # the same argument that an operator takes.
+        for member in (
+            "root",
+            "quotient",
+            "doubled",
+            "unused_quotient",
+            "unused_root",
+            "unused_log",
+        ):
             with self.subTest(member=member):
                 variants, values, runs, misses = self.row(member)
                 self.assertEqual(values, [])
@@ -41204,6 +40672,834 @@ class TestVmGateCaptureGivenUp(TestCase):
             sources += [inspect.getsource(getattr(found, n)) for n in helpers]
             self.assertTrue(any("capture_given_up(" in t for t in sources), msg=key)
             self.assertLessEqual(len(reason.split()), 7, msg=key)
+
+
+# What a program met while a block was traced under make_fx, and no longer
+# meets: the traced call is an ordinary run. One member per process (argv[1],
+# and for some a second word); the last line printed is JSON.
+ONE_TRACER_PROGRAM = r"""
+import collections
+import functools
+import itertools
+import json
+import signal
+import sys
+import threading
+
+import torch
+from torch import vm
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
+from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+EFFECTS = (*EARLY, vm.passes.Effects())
+APPLY = torch.autograd.Function.__dict__["apply"]
+MEMBER, WORD = sys.argv[1], (sys.argv[2:] or [""])[0]
+
+
+def rows(g, name):
+    return [[r["state"], r.get("why"), r.get("runs", 0)] for r in vm.regions(g) if r["where"].startswith(name + ":")]
+
+
+def state():
+    # What code that is none of the traced body's finds of a tracer.
+    return [
+        [type(m).__name__ for m in _get_current_dispatch_mode_stack()],
+        torch._C._len_torch_function_stack(),
+        get_proxy_mode() is not None,
+        torch.autograd.Function.__dict__["apply"] is not APPLY,
+        "__init__" in torch.autograd.function.BackwardCFunction.__dict__,
+    ]
+
+
+PLAIN = [[], 0, False, False, False]
+
+
+def chained(x, k):
+    y = x.sin() * 2
+    for _ in range(k):
+        y = (y + 1).cos().tanh().exp()
+    return y
+
+
+def again(round):
+    # A function of its own for every round: each is traced on its third call.
+    return vm(type(chained)(chained.__code__, dict(chained.__globals__), f"chained{round}"), passes=EARLY)
+
+
+class Double(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, g):
+        return g * 2
+
+
+def thread():
+    stop, raised, done = threading.Event(), [], [0]
+
+    def plain():
+        x = torch.ones(4, requires_grad=True)
+        while not stop.is_set():
+            try:
+                Double.apply(x).sum().backward()
+                done[0] += 1
+            except BaseException as e:
+                raised.append(f"{type(e).__name__}: {e}"[:120])
+                return
+
+    t = threading.Thread(target=plain)
+    t.start()
+    regions = 0
+    for round in range(12):
+        g = again(round)
+        for call in range(5):
+            g(torch.randn(64, 64), 40)
+        regions += sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+    stop.set()
+    t.join()
+    return {"raised": raised, "plain_calls": done[0] > 0, "regions": regions}
+
+
+def handler():
+    seen = []
+
+    def inner(x):
+        return (x.sin() * 2 + 1).cos().tanh().exp()
+
+    compiled = vm(inner, passes=EARLY)
+    x = torch.randn(8, 8)
+    want = inner(x)
+
+    def on_alarm(signum, frame):
+        out = compiled(x)
+        seen.append([type(out).__name__, bool(torch.equal(out, want)), state()])
+
+    signal.signal(signal.SIGALRM, on_alarm)
+    same = []
+    for round in range(12):
+        g = again(round)
+        for call in range(5):
+            t = torch.randn(64, 64)
+            signal.setitimer(signal.ITIMER_REAL, 0.0004 * (1 + round % 7))
+            got = g(t, 60)
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            same.append(bool(torch.equal(got, chained(t, 60))))
+    return {"same": all(same), "handler_runs": len(seen), "not_plain": [s for s in seen if s != ["Tensor", True, PLAIN]][:3]}
+
+
+def asked():
+    def f(x):
+        y = x.sin() * 2
+        flag = torch._C._has_torch_function((x,))
+        return (y + 1).cos().tanh().exp(), flag
+
+    g, x = vm(f, passes=EARLY), torch.randn(4, 4)
+    found = [(g(x), f(x)) for _ in range(8)]
+    return {"flags": [got[1] for got, _ in found], "same": all(bool(torch.equal(got[0], want[0])) for got, want in found), "rows": rows(g, "asked.<locals>.f")}
+
+
+def finalizer():
+    seen = []
+
+    class Dies:
+        def __init__(self, t, s):
+            self.t, self.s = t, s
+
+        def __del__(self):
+            t = getattr(self, "t", None)
+            seen.append([state(), type(getattr(self, "s", None)).__name__, None if t is None else float(t.sum())])
+
+    def f(x, s):
+        y = x * 2.0
+        y = y + 1.0
+        d = Dies(y, s * 2.0)
+        del d
+        z = (y * s).relu()
+        return ((z + y) * z).sum()
+
+    g, x = vm(f, passes=EARLY), torch.arange(6.0).reshape(2, 3)
+    runs, same = [], []
+    for call in range(8):
+        before = len(seen)
+        got = g(x, 0.5 + call)
+        runs.append(len(seen) - before)
+        same.append(float(got) == float(f(x, 0.5 + call)))
+        del seen[before + 1 :]
+    return {"same": all(same), "runs": runs, "not_plain": [s for s in seen if s != [PLAIN, "float", 36.0]][:3]}
+
+
+KEEP = set()
+
+
+def holder(x, s):
+    t = s * 2.0
+    y = (x.sin() * 2 + 1).cos().tanh().exp()
+    if WORD == "chain":
+        return y, itertools.chain([t], [t + 1.0])
+    if WORD == "enumerate":
+        return y, enumerate([t, t + 1.0])
+    if WORD == "zip":
+        return y, zip([t], [t + 1.0])
+    if WORD == "partial":
+        return y, functools.partial(functools.partial(max, t), t + 1.0)
+    if WORD == "set":
+        KEEP.add(t)
+        return y, None
+    deep = [t]
+    for _ in range(20):
+        deep = [deep]
+    return y, deep
+
+
+def floats(out):
+    if out is None:
+        found = list(KEEP)
+    elif isinstance(out, functools.partial):
+        found = [*out.args, *getattr(out.func, "args", ())]
+    elif isinstance(out, list):
+        while isinstance(out, list):
+            out = out[0]
+        found = [out]
+    else:
+        found = [v for item in out for v in (item if isinstance(item, tuple) else (item,))]
+    return {type(v).__name__ for v in found}
+
+
+def stood_in():
+    g, x = vm(holder, passes=EFFECTS if WORD == "set" else EARLY), torch.randn(4, 4)
+    classes, same = set(), []
+    for call in range(8):
+        KEEP.clear()
+        want, _ = holder(x, 0.5 + call)
+        KEEP.clear()
+        got, out = g(x, 0.5 + call)
+        classes |= floats(out)
+        same.append(bool(torch.equal(want, got)))
+    return {"same": all(same), "classes": sorted(classes - {"int"})}
+
+
+def ordered():
+    def store(d, x):
+        d["new"] = x.sum()
+        y = (x.sin() * 2 + 1).cos().tanh().exp()
+        return torch.unique((y * 2).round())
+
+    def delete(d, x):
+        del d["a"]
+        y = (x.sin() * 2 + 1).cos().tanh().exp()
+        return torch.unique((y * 2).round())
+
+    fn = store if WORD == "store" else delete
+    make = collections.OrderedDict if WORD == "store" else dict
+    g, x = vm(fn, passes=EFFECTS), torch.randn(4, 4)
+    same, orders, sound = [], [], []
+    for call in range(8):
+        mine, theirs = make(a=1, b=2, c=3), make(a=1, b=2, c=3)
+        want, got = fn(theirs, x), g(mine, x)
+        same.append(bool(torch.equal(want, got)))
+        orders.append(list(mine) == list(theirs))
+        if WORD == "store":
+            # A corrupt OrderedDict: its dict has four keys and its list of
+            # them does not (asked of C alone, before anything walks it).
+            sound.append(dict.__len__(mine) == 4 and len(mine) == 4 and next(reversed(mine)) == "new")
+    states = [r[0] for r in rows(g, f"ordered.<locals>.{fn.__name__}")]
+    return {"same": all(same), "orders": all(orders), "sound": all(sound), "states": states}
+
+
+def which():
+    def f(x, a, b):
+        y = (x.sin() * 2 + 1).cos().tanh().exp()
+        return y, (a in [b]) if WORD == "list" else (a in {b: 1})
+
+    g, x = vm(f, passes=EARLY), torch.randn(4, 4)
+    wrong = []
+    for call in range(12):
+        one, other = float("nan"), float("nan")
+        pair = (one, one) if call % 2 == 0 else (one, other)
+        if f(x, *pair)[1] != g(x, *pair)[1]:
+            wrong.append(call)
+    return {"wrong": wrong}
+
+
+members = {"thread": thread, "handler": handler, "asked": asked, "finalizer": finalizer, "stood_in": stood_in, "ordered": ordered, "which": which}
+print(json.dumps({"mode": torch._rust._trace_mode(), **members[MEMBER]()}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmOneTracer(TestCase):
+    """A traced call is an ordinary run of the program: no mode of a tracer
+    is on while its code runs, nothing of the process is patched for it, no
+    object stands in for a float, and nothing it wrote is taken back. Each
+    member is a program that met one of those under the tracer that ran a
+    block under make_fx (the comment says what it met). One process each."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, member, word=""):
+        command = [sys.executable, "-c", ONE_TRACER_PROGRAM, member, word]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-3000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said.pop("mode"), "log")
+        return said
+
+    def test_a_thread_of_plain_pytorch_beside_a_trace(self):
+        # A custom autograd.Function applied on another thread was raised
+        # the tracer's refusal: its patch of the class was the process's.
+        said = self.said("thread")
+        self.assertEqual(said["raised"], [])
+        self.assertTrue(said["plain_calls"])
+        self.assertGreater(said["regions"], 0)
+
+    def test_a_signal_handler_that_calls_a_compiled_function_under_a_trace(self):
+        # The handler's call ran under the tracer's modes and failed on the
+        # tracer's tensors.
+        said = self.said("handler")
+        self.assertEqual((said["same"], said["not_plain"]), (True, []), msg=str(said))
+        self.assertGreater(said["handler_runs"], 0)
+
+    def test_what_a_traced_body_asks_of_torch_function(self):
+        # `torch._C._has_torch_function` answered True in the traced call
+        # and in every run of the region.
+        said = self.said("asked")
+        self.assertEqual(said["flags"], [False] * 8)
+        self.assertTrue(said["same"])
+        self.assertEqual([r[0] for r in said["rows"]], ["region"], msg=str(said))
+        self.assertGreater(said["rows"][0][2], 0)
+
+    def test_a_temporary_with_a_finalizer_that_the_body_drops(self):
+        # In the traced call the finalizer ran twice, the first time on an
+        # object whose stores had been taken back.
+        said = self.said("finalizer")
+        self.assertEqual(said, {"same": True, "runs": [1] * 8, "not_plain": []})
+
+    @parametrize("holder", ["chain", "enumerate", "zip", "partial", "set", "nested"])
+    def test_a_float_computed_from_an_argument_is_a_float(self, holder):
+        # Inside lists nested over sixteen levels (and, before, inside the
+        # other holders) the program was handed the tracer's stand-in.
+        said = self.said("stood_in", holder)
+        self.assertEqual(said, {"same": True, "classes": ["float"]})
+
+    @parametrize("write", ["store", "delete"])
+    def test_a_trace_given_up_behind_a_write_into_a_dict(self, write):
+        # The store was taken back through dict's own methods, which left
+        # an OrderedDict corrupt (a program that walked it never ended),
+        # and a deletion that was taken back put the key last.
+        said = self.said("ordered", write)
+        states = said.pop("states")
+        self.assertEqual(said, {"same": True, "orders": True, "sound": True})
+        self.assertNotIn("region", states)
+
+    @parametrize("container", ["list", "dict"])
+    def test_one_nan_passed_twice_and_looked_up(self, container):
+        # The region answered for every later call what the traced call
+        # was answered, whichever objects the two arguments were.
+        self.assertEqual(self.said("which", container), {"wrong": []})
+
+
+instantiate_parametrized_tests(TestVmOneTracer)
+
+
+# Functions that ask WHICH OBJECT a value is with `is`, inside a function the
+# compiled one calls, inside a span, or as a number; argv: the function and
+# the kind of the two operands. Fourteen calls; on the traced call the two
+# operands are one object, and calls 7, 9, 10 and 12 hand an equal value that
+# is another object. Per call: whether the result is eager's and how many
+# regions ran; then the places.
+IS_BETWEEN_VALUES_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+
+class Thing:
+    pass
+
+
+def pick(y, a, b):
+    if a is b:
+        return y * 2.0
+    return y * 3.0
+
+
+def callee(x, a, b):
+    z = pick(x.sin() * 2, a, b) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def pick_not(y, a, b):
+    if a is not b:
+        return y * 3.0
+    return y * 2.0
+
+
+def callee_not(x, a, b):
+    z = pick_not(x.sin() * 2, a, b) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def counted(y, a, b):
+    return y * (2.0 + (a is b))
+
+
+def callee_value(x, a, b):
+    z = counted(x.sin() * 2, a, b) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def callee_larger(x, a, b):
+    z = pick(x.sin() * 2, max(b, a), a) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def span(x, flag, a, b):
+    z = x * 2 if flag else x * 3
+    z = z + (1 if a is b else 2)
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def callee_made(x, a, b):
+    z = pick(x.sin() * 2, a, [*b]) + 1
+    return ((z * 3).cos() + 1).tanh().exp()
+
+
+def one_block(x, a, b):
+    same = a is b
+    return ((x.sin() * 2 + same).cos() + 1).tanh().exp()
+
+
+case, kind = sys.argv[1], sys.argv[2]
+T1, T2 = Thing(), Thing()
+fresh = {
+    "tuple": lambda: tuple([1, 2]),
+    "str": lambda: "".join(["me", "an"]),
+    "int": lambda: int("1" + "0" * 20),
+    "list": lambda: [0.5, 1.5],
+    "dict": lambda: {"k": 1},
+}.get(kind)
+other = lambda call: call in (7, 9, 10, 12)
+
+
+def given(call):
+    if kind == "none":
+        return (None if other(call) else (1, 2), None)
+    if kind == "object":
+        return (T2 if other(call) else T1, T1)
+    if kind == "classes":
+        return ((1, 2), [1, 2])
+    one = fresh()
+    return (one, fresh() if other(call) else one)
+
+
+fn = globals()[case]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+g = vm(fn, passes=EARLY)
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+
+
+same, runs = [], []
+for call in range(14):
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    args = given(call) if case != "span" else (True, *given(call))
+    before = total()
+    same.append(torch.equal(fn(x, *args), g(x, *args)))
+    runs.append(total() - before)
+rows = [[r["state"], str(r.get("why"))] for r in vm.regions(g)]
+print(json.dumps({"same": same, "runs": runs, "regions": rows}))
+"""
+IS_BETWEEN_VALUES_WHY = "a region knows such an object by its value"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmIsBetweenValues(TestCase):
+    """`is` and `is not` between two ints, strs, tuples, lists or dicts that
+    were there before the run. A region compares such an object by its value
+    or finds it by where it is among the arguments, never by which object it
+    is: a traced body that asks is no region, and a later call that hands an
+    equal value that is another object gets eager's answer. An operand that
+    is None, an object of a class of the program, an object of another class
+    than the other operand, or a list the run made settles the answer for
+    every call a region takes, and the place stays a region; so does a test
+    in the block's own reads, whose answer is an input of the region. Each
+    cell is one program in a process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def is_between_values(self, case, kind):
+        command = [sys.executable, "-c", IS_BETWEEN_VALUES_PROGRAM, case, kind]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        return said
+
+    @parametrize(
+        "case,kind",
+        [
+            ("callee", "tuple"),
+            ("callee", "str"),
+            ("callee", "int"),
+            ("callee", "list"),
+            ("callee", "dict"),
+            ("callee_not", "str"),
+            ("callee_value", "tuple"),
+            ("callee_larger", "tuple"),
+            ("span", "tuple"),
+            ("span", "int"),
+        ],
+    )
+    def test_which_object_a_value_is_is_no_region(self, case, kind):
+        said = self.is_between_values(case, kind)
+        whys = [why for state, why in said["regions"] if state == "refused"]
+        self.assertTrue(any(IS_BETWEEN_VALUES_WHY in w for w in whys), msg=str(said))
+
+    @parametrize(
+        "case,kind",
+        [
+            ("callee", "none"),
+            ("callee", "object"),
+            ("callee", "classes"),
+            ("callee_made", "list"),
+            ("one_block", "tuple"),
+        ],
+    )
+    def test_what_the_entry_settles_stays_a_region(self, case, kind):
+        said = self.is_between_values(case, kind)
+        whys = [why for state, why in said["regions"]]
+        self.assertFalse(any(IS_BETWEEN_VALUES_WHY in w for w in whys), msg=str(said))
+        self.assertGreaterEqual(sum(said["runs"]), 6, msg=str(said))
+
+
+# Functions that hand on two of their arguments (in a tuple or a list they
+# return, in a store, to a call the block ends in front of); argv: the
+# function and the kind of the arguments. Fourteen calls: up to call 6 the
+# two arguments are ONE object, from call 7 on two ("two": two from the
+# start). Per call: whether the tensor, what was handed on, and which of the
+# handed-on objects is which argument are eager's, and how many regions ran;
+# then the places.
+ONE_OBJECT_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+LOG = []
+
+
+class Holder:
+    pass
+
+
+H = Holder()
+
+
+def note(y, a, b):
+    LOG.append((a, b))
+    return y
+
+
+def returned(x, a, b):
+    y = (x.sin() * 2.0).cos().tanh()
+    return y.exp(), (a, b)
+
+
+def in_a_list(x, a, b):
+    y = (x.sin() * 2.0).cos().tanh()
+    return y.exp(), [a, b]
+
+
+def stored(x, a, b):
+    y = (x.sin() * 2.0).cos().tanh()
+    H.t = b
+    return y.exp(), a
+
+
+def handed_to_a_call(x, a, b):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, a, b)
+
+
+case, kind = sys.argv[1], sys.argv[2]
+fresh = {
+    "float": lambda: float("0.1"),
+    "tuple": lambda: tuple([1, 2]),
+    "str": lambda: "".join(["me", "an"]),
+    "list": lambda: [0.5, 1.5],
+    "none": lambda: None,
+    "two": lambda: tuple([1, 2]),
+}[kind]
+
+
+def given(call):
+    one = fresh()
+    if kind == "none" and call >= 7:
+        return (5.0, None)
+    return (one, fresh() if call >= 7 or kind == "two" else one)
+
+
+fn = globals()[case]
+passes = (*vm.DEFAULT_PASSES, vm.passes.Effects()) if case == "stored" else vm.DEFAULT_PASSES
+g = vm(fn, passes=vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1))
+
+
+def outcome(f, args, call):
+    del LOG[:]
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    out = f(x, *args)
+    handed = {
+        "returned": lambda: out[1],
+        "in_a_list": lambda: out[1],
+        "stored": lambda: (out[1], H.t),
+        "handed_to_a_call": lambda: LOG[-1],
+    }[case]()
+    which = [h is a for h in handed for a in args]
+    tensor = out if case == "handed_to_a_call" else out[0]
+    return tensor.tolist(), repr(tuple(handed)), which
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+
+
+same, runs = [], []
+for call in range(14):
+    args = given(call)
+    want = outcome(fn, args, call)
+    before = total()
+    same.append(want == outcome(g, args, call))
+    runs.append(total() - before)
+rows = [
+    [r["state"], r.get("variants"), r.get("misses"), str(r.get("why"))]
+    for r in vm.regions(g)
+    if r.get("kind") in ("block", "span")
+]
+print(json.dumps({"same": same, "runs": runs, "regions": rows}))
+"""
+ONE_OBJECT_MISS = "which of its arguments' objects are one object"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmOneObjectAtTwoArguments(TestCase):
+    """A region hands on an argument by its place. A traced call whose
+    arguments held ONE object at two places says of what it hands on only
+    which object it was, not which of the two places the body took it from:
+    the region is for the calls whose two places hold one object still. A
+    later call that brings two objects there is a miss and gets a region of
+    its own, in which each place hands on its own: the tuple a function
+    returns, the value it stores and the operands of the call its block
+    ends in front of are eager's objects (and eager's values, where the two
+    arguments are no longer equal). Each cell is one program in a process
+    of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def one_object(self, case, kind):
+        command = [sys.executable, "-c", ONE_OBJECT_PROGRAM, case, kind]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        ((state, variants, misses, _),) = said["regions"]
+        self.assertEqual(state, "region", msg=str(said))
+        return said, variants, misses
+
+    @parametrize(
+        "case,kind",
+        [
+            ("returned", "float"),
+            ("returned", "tuple"),
+            ("returned", "str"),
+            ("returned", "list"),
+            ("in_a_list", "float"),
+            ("in_a_list", "str"),
+            ("stored", "float"),
+            ("handed_to_a_call", "float"),
+            ("handed_to_a_call", "none"),
+        ],
+    )
+    def test_two_objects_where_the_trace_had_one(self, case, kind):
+        said, variants, misses = self.one_object(case, kind)
+        self.assertEqual(variants, 2, msg=str(said))
+        self.assertEqual(misses, {ONE_OBJECT_MISS: 1}, msg=str(said))
+        self.assertEqual(said["runs"][4:7], [1] * 3, msg=str(said))
+        self.assertEqual(said["runs"][8:], [1] * 6, msg=str(said))
+
+    @parametrize("case", ["returned", "in_a_list", "handed_to_a_call"])
+    def test_two_objects_from_the_start_are_one_region(self, case):
+        said, variants, misses = self.one_object(case, "two")
+        self.assertEqual((variants, misses), (1, {}), msg=str(said))
+        self.assertEqual(said["runs"][4:], [1] * 10, msg=str(said))
+
+
+# A function that stores into an object that was there before it (a global,
+# an argument, an object with a slot) or deletes an attribute of one; argv:
+# the member. Fourteen calls; before call 8 the object is given another
+# class, whose own __setattr__ (__delattr__) logs and stores another value.
+# Per call: whether the result, what the object holds and the log are
+# eager's, and how many regions ran; then the places.
+CLASS_ASSIGNED_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+LOG = []
+
+
+class Holder:
+    pass
+
+
+class Other:
+    def __setattr__(self, name, value):
+        LOG.append(("set", name))
+        object.__setattr__(self, name, (value, "other"))
+
+    def __delattr__(self, name):
+        LOG.append(("del", name))
+
+
+class Slotted:
+    __slots__ = ("t",)
+
+
+class OtherSlotted:
+    __slots__ = ("t",)
+
+    def __setattr__(self, name, value):
+        LOG.append(("set", name))
+        object.__setattr__(self, name, (value, "other"))
+
+
+H = Holder()
+S = Slotted()
+
+
+def a_global(x):
+    y = (x.sin() * 2.0).cos().tanh()
+    H.t = y
+    return y.exp()
+
+
+def an_argument(x, o):
+    y = (x.sin() * 2.0).cos().tanh()
+    o.t = y
+    return y.exp()
+
+
+def deleted(x):
+    y = (x.sin() * 2.0).cos().tanh()
+    del H.t
+    return y.exp()
+
+
+def a_slot(x):
+    y = (x.sin() * 2.0).cos().tanh()
+    S.t = y
+    return y.exp()
+
+
+def made_by_the_run(x):
+    y = (x.sin() * 2.0).cos().tanh()
+    h = Holder()
+    h.t = y
+    return y.exp(), h.t
+
+
+member = sys.argv[1]
+fn = globals()[member]
+passes = (*vm.DEFAULT_PASSES, vm.passes.Effects())
+g = vm(fn, passes=vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1))
+target, other = (S, OtherSlotted) if member == "a_slot" else (H, Other)
+
+
+def held(o):
+    t = o.__dict__.get("t") if hasattr(o, "__dict__") else getattr(o, "t", None)
+    if isinstance(t, tuple):
+        return [t[0].tolist(), t[1]]
+    return t.tolist() if isinstance(t, torch.Tensor) else t
+
+
+def outcome(f, call):
+    del LOG[:]
+    if member == "deleted":
+        H.__dict__["t"] = 1.0
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    out = f(x, H) if member == "an_argument" else f(x)
+    outs = out if isinstance(out, tuple) else (out,)
+    return [t.tolist() for t in outs], held(target), [*LOG]
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+
+
+same, runs = [], []
+for call in range(14):
+    if call == 8 and member != "made_by_the_run":
+        target.__class__ = other
+    want = outcome(fn, call)
+    before = total()
+    same.append(want == outcome(g, call))
+    runs.append(total() - before)
+rows = [
+    [r["state"], r.get("variants"), r.get("misses")]
+    for r in vm.regions(g)
+    if r["where"].startswith(member + ":")
+]
+print(json.dumps({"same": same, "runs": runs, "regions": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmClassAssigned(TestCase):
+    """A region makes a plain attribute store (or delete) again as its trace
+    made it: into the instance's dict, or through the slot. How a store is
+    carried out is decided by the object's class, and an object that was
+    there before the run can be given another class (`o.__class__ = Other`)
+    whose own `__setattr__` runs for the store. Which class the object is of
+    is one of the region's reads: after the assignment the region is not
+    entered and the store is the new class's. An object the run made itself
+    is not asked (a region makes its own). Each cell is one program in a
+    process of its own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def class_assigned(self, member):
+        command = [sys.executable, "-c", CLASS_ASSIGNED_PROGRAM, member]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        return said
+
+    @parametrize("member", ["a_global", "an_argument", "deleted", "a_slot"])
+    def test_a_store_into_an_object_given_another_class(self, member):
+        said = self.class_assigned(member)
+        # The region of the plain store ran until the class was assigned,
+        # and the call behind the assignment did not enter it.
+        self.assertEqual(said["runs"][4:9], [1, 1, 1, 1, 0], msg=str(said))
+        misses = said["regions"][0][2]
+        self.assertGreaterEqual(sum(misses.values()), 1, msg=str(said))
+
+    def test_an_object_the_run_made_is_not_asked(self):
+        said = self.class_assigned("made_by_the_run")
+        self.assertEqual(said["runs"][4:], [1] * 10, msg=str(said))
+        self.assertEqual(said["regions"], [["region", 1, {}]], msg=str(said))
 
 
 if __name__ == "__main__":

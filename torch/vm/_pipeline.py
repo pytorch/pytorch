@@ -413,7 +413,7 @@ class Pipeline:
         """Compares each version with the one below on the traced run's inputs
         and drops those that differ (within their replacements' tolerances).
         They run as a region runs them: with autocast off (see
-        torch._rust_inductor.trace_region)."""
+        torch._rust_inductor._region_of_graph)."""
         from torch._rust_inductor import autocast_on
 
         with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
@@ -464,7 +464,7 @@ def _dispatch(versions: list[Version]) -> Callable:
         base.hits += 1
         return run_base(*inputs)
 
-    # For torch._rust_inductor.trace_region, which binds per region.
+    # For torch._rust_inductor._region_of_graph, which binds per region.
     calls = [run_base, *(call for _, call in guarded)]
     if any(isinstance(call, BoundLowering) for call in calls):
         bind = functools.partial(bind_versions, base, run_base, guarded)

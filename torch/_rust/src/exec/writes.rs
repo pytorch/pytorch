@@ -36,12 +36,8 @@
 //     __setattr__, a property, a __setitem__) is none itself: that code runs
 //     under the executor, and the stores it makes are the writes.
 //   - A write that cannot be made again (a C setter, a C container other
-//     than a dict or a list) is not made at all: its token is REFUSED and
-//     the trace is refused as any other is (region.rs's _region_refuse,
-//     through torch._rust_inductor._refuse): the executor raises the refusal
-//     in the write's place, and the trace is given up even if the body's
-//     code caught it. No write this module could not record is ever made
-//     with the tracer's stand-ins in it.
+//     than a dict or a list) abandons the trace (trace_switch::abandon) and
+//     is made as the program makes it, with no record.
 //   - ONE answer to "is this call a write a region takes": writer(). What
 //     it names, write_call records or refuses, case by case; there is no
 //     third outcome. An answer of "none" (token 0) is given only where it
@@ -49,22 +45,16 @@
 //     target is the trace's own, code of the target's class runs in its
 //     place, or C code is certain to raise.
 //   - Before it records a store, a deletion or a membership change it asks
-//     the dict or the set about the key (an undo puts back what was there)
+//     the dict or the set about the key (what was there: wrote.rs)
 //     only where that runs no code of the program (keys.rs); under any
-//     other key the trace is refused, but for a dict or a set the run
-//     made itself, whose write is then not recorded: it needs no undo and
+//     other key the trace is abandoned, but for a dict or a set the run
+//     made itself, whose write is then not recorded:
 //     no region makes it again. (The read of a defaultdict, which records
 //     no write, asks as the reads do: load_item.)
-//   - take_back() takes back what a trace that is given up wrote, the last
-//     write first, before the trace's gate, for the executor to run the code
-//     again as it is; a write that cannot be taken back is an error raised
-//     in the program (undo), never a run over what is half taken back.
+//   - Nothing a trace wrote is taken back, whatever becomes of the trace.
 //   - No record of a write is dropped between the body's last instruction
-//     and the trace's gate: what a store replaced, a write nothing can see
-//     and a write that was taken back are parked (parked.rs) and let go of
-//     at the gate, behind the tracer's modes. An object the program gave a
-//     finalizer therefore never dies of this module while the tracer's
-//     dispatch modes are on.
+//     and the trace's gate: what a store replaced and a write nothing can
+//     see are parked (parked.rs) and let go of at the gate.
 //   - replay() builds what every write takes before it makes the first: a
 //     region that raises before then has written nothing.
 //
@@ -94,7 +84,6 @@ use super::covered;
 use super::keys;
 use super::made;
 use super::parked;
-use super::scalars;
 use super::wrote::How;
 use super::{Prepared, types};
 use crate::cfg::ir::{Instr, Op, RegionOut, ValueId};
@@ -278,8 +267,6 @@ struct Writers {
     list_insert: Py<PyAny>,
     set_add: Py<PyAny>,
     set_discard: Py<PyAny>,
-    // The class of the cells of a closure.
-    cell: Py<PyAny>,
     // collections.defaultdict, and the descriptor of its default_factory.
     defaultdict: Py<PyAny>,
     default_factory: Py<PyAny>,
@@ -307,7 +294,6 @@ static W: Table<Writers> = Table::new(|py| {
         list_insert: at(c"list.__dict__['insert']")?,
         set_add: at(c"set.__dict__['add']")?,
         set_discard: at(c"set.__dict__['discard']")?,
-        cell: at(c"__import__('types').CellType")?,
         defaultdict: at(c"__import__('collections').defaultdict")?,
         default_factory: at(c"__import__('collections').defaultdict.__dict__['default_factory']")?,
         asked: [at(c"'__setattr__'")?, at(c"'__delattr__'")?, at(c"'__setitem__'")?, at(c"'__delitem__'")?],
@@ -385,8 +371,9 @@ unsafe fn dict_slot(f: *mut PyObject) -> Option<Writer> {
 // ---- Recording, while the body is traced ---------------------------------
 
 // A write of the traced run: `how` called with the target and `args`, and
-// the call that takes it back if the trace gives up and its code is run
-// again (None: nothing to take back).
+// under `undo` what the store replaced (with the call that would put it
+// back, which nothing makes): held until the body is over (let_go), so that
+// a replaced value dies at the trace's gate.
 struct Write {
     how: Py<PyAny>,
     target: Py<PyAny>,
@@ -405,49 +392,29 @@ impl parked::Holds for Write {
 
 thread_local! {
     // The writes of the trace on this thread, in order: from begin() until
-    // _region_writes takes them or undo() takes them back.
+    // _region_writes takes them.
     static WRITES: RefCell<Vec<Write>> = const { RefCell::new(Vec::new()) };
-    // The first error of a write that could not be taken back, until the
-    // executor raises it (undo).
-    static NOT_UNDONE: RefCell<Option<PyErr>> = const { RefCell::new(None) };
-    // The first error of a place the run wrote a stand-in of the tracer's
-    // to that could not be given the plain value, until the executor raises
-    // it (stood).
-    static NOT_PLAIN: RefCell<Option<PyErr>> = const { RefCell::new(None) };
 }
 
-// A token of a write recorded before it is made: 0 for none; REFUSED for a
-// write that was not to be made (see refused).
+// A token of a write recorded before it is made: 0 for none.
 pub type Token = usize;
-pub const REFUSED: Token = usize::MAX;
 
 // Starts the writes of a trace on this thread.
 pub fn begin() {
     // Looked up here, outside the executor: not a read of the body's.
     writers();
     WRITES.with_borrow_mut(|w| w.clear());
-    NOT_UNDONE.set(None);
-    NOT_PLAIN.set(None);
 }
 
 fn recording() -> bool {
     reads::on() && !covered::trusted()
 }
 
-// The trace cannot make this write again: it is not made, and the trace is
-// refused (the executor raises the refusal in the write's place).
+// The trace cannot make this write again: the trace is abandoned, and the
+// write is made as the program makes it, with no record.
 fn refused(why: String) -> Token {
-    // TORCH_RUST_TRACE=log: the trace is abandoned, and the write is made
-    // as the program makes it, with no record.
-    if super::trace_switch::log() {
-        super::trace_switch::abandon(&format!("it {why}"), false);
-        return 0;
-    }
-    let py = unsafe { Python::assume_attached() };
-    if let Err(e) = crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (format!("it {why}"),))) {
-        super::region::_region_refuse(e.into_value(py).into_any());
-    }
-    REFUSED
+    super::trace_switch::abandon(&format!("it {why}"), false);
+    0
 }
 
 unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], undo: Option<(&Py<PyAny>, Vec<*mut PyObject>)>) -> Token {
@@ -466,7 +433,7 @@ unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], u
 
 // The write recorded as `token` was made (`ok`), or raised: then it is none.
 pub fn done(token: Token, ok: bool) {
-    if token != 0 && token != REFUSED && !ok {
+    if token != 0 && !ok {
         let last = WRITES.with_borrow_mut(|ws| ws.len() == token && ws.pop().is_some());
         if last {
             reads::unwrote(token);
@@ -496,105 +463,6 @@ unsafe fn store(holder: *mut PyObject, how: How, target: *mut PyObject, key: *mu
     token
 }
 
-// What an exact tuple, list, set, frozenset or dict holds (a dict: its keys
-// and its values), borrowed. None: `x` is none of those.
-unsafe fn held(x: *mut PyObject) -> Option<Vec<*mut PyObject>> {
-    let mut found = vec![];
-    if ffi::PyTuple_CheckExact(x) != 0 {
-        found.extend((0..ffi::PyTuple_GET_SIZE(x)).map(|i| ffi::PyTuple_GET_ITEM(x, i)));
-    } else if ffi::PyList_CheckExact(x) != 0 {
-        found.extend((0..ffi::PyList_GET_SIZE(x)).map(|i| ffi::PyList_GET_ITEM(x, i)));
-    } else if ffi::PyDict_CheckExact(x) != 0 {
-        let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
-        while ffi::PyDict_Next(x, &mut pos, &mut k, &mut v) != 0 {
-            found.extend([k, v]);
-        }
-    } else if ffi::PyAnySet_CheckExact(x) != 0 {
-        let (mut pos, mut k, mut hash) = (0, std::ptr::null_mut(), 0);
-        while _PySet_NextEntry(x, &mut pos, &mut k, &mut hash) != 0 {
-            found.push(k);
-        }
-    } else {
-        return None;
-    }
-    Some(found)
-}
-
-// How deep exact containers are followed for a stand-in (as the tracer's
-// _holds and _kept_by do).
-const DEPTH: u32 = 4;
-
-// Whether `x` is a stand-in of the tracer's for a float, or an exact
-// container or the cell of a closure that holds one.
-unsafe fn holds(x: *mut PyObject, depth: u32) -> bool {
-    if scalars::stand_in(x) {
-        return true;
-    }
-    if depth >= DEPTH {
-        return false;
-    }
-    let mut inner = held(x).unwrap_or_default();
-    if ffi::Py_TYPE(x) as *mut PyObject == writers().cell.as_ptr() {
-        parked::owned(x, &mut inner);
-    }
-    inner.iter().any(|y| holds(*y, depth + 1))
-}
-
-// The class of an object in `value` that would keep a stand-in of the
-// tracer's for a float when the trace is over, where the pass list lets a
-// region write to what outlives it. The tracer gives a written place its
-// float where the place holds the stand-in itself or holds it inside exact
-// tuples, lists, dicts and sets (torch/vm/_writes.py, _plain_result): so a
-// stand-in that a recorded write of this trace put into an object (into a
-// field, a slot, its __dict__) is not kept. What an object of any other
-// class refers to is not reached (a partial, a slice, a function's
-// defaults or cells, an iterator that C code made over it): the program
-// would find an object of the tracer's there. The rule is the one for
-// what a traced run hands on (torch._rust_inductor._kept_by), asked of
-// what it stores. None: nothing in `value` keeps one.
-unsafe fn keeps(value: *mut PyObject, depth: u32) -> Option<String> {
-    if scalars::stand_in(value) {
-        return None;
-    }
-    if depth < DEPTH && let Some(inner) = held(value) {
-        return inner.iter().find_map(|y| keeps(*y, depth + 1));
-    }
-    let mut owned = vec![];
-    parked::owned(value, &mut owned);
-    // Whether a recorded write put `place` into `value` (or into `dict`,
-    // the dict `value` keeps its attributes in).
-    let written = |place: *mut PyObject, dict: *mut PyObject| {
-        WRITES.with_borrow(|ws| ws.iter().any(|w| (w.target.as_ptr() == value || w.target.as_ptr() == dict) && w.args.iter().any(|a| a.as_ptr() == place)))
-    };
-    for y in owned {
-        if !holds(y, 0) {
-            continue;
-        }
-        let kept = if ffi::PyDict_CheckExact(y) != 0 {
-            let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
-            let mut kept = false;
-            while ffi::PyDict_Next(y, &mut pos, &mut k, &mut v) != 0 {
-                kept |= holds(k, 1) || (holds(v, 1) && !written(v, y));
-            }
-            kept
-        } else {
-            !written(y, std::ptr::null_mut())
-        };
-        if kept {
-            return Some(reads::type_name(value));
-        }
-    }
-    None
-}
-
-// Why the trace does not make a write that stores `value`: see keeps.
-unsafe fn kept(value: *mut PyObject) -> Option<String> {
-    if !taking() {
-        return None;
-    }
-    keeps(value, 0).map(|class| format!("stores a {class} that keeps a float the call computed from a float it was given: nothing gives that object the float when the trace is over"))
-}
-
 // Why this module does not ask `holder` (a dict or a set) what it has under
 // `key`: the lookup would run code of the program (keys.rs). None: it is C
 // code that reads the key and the holder's keys alone.
@@ -616,9 +484,6 @@ pub unsafe fn store_attr(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
         return 0;
     }
     let del = value.is_null();
-    if !del && let Some(why) = kept(value) {
-        return refused(why);
-    }
     let w = writers();
     let (set, delete) = ((&w.setattr, &w.setattr), (&w.delattr, &w.delattr));
     // How the store is carried out is decided by what obj's class has under
@@ -670,9 +535,6 @@ pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *m
     }
     let w = writers();
     let del = value.is_null();
-    if !del && let Some(why) = kept(value) {
-        return refused(why);
-    }
     let py = Python::assume_attached();
     // Whether code of the container's class runs for the instruction is
     // decided by what the class has under __setitem__ (__delitem__): a read.
@@ -846,9 +708,6 @@ pub unsafe fn write_call(callee: *mut PyObject, args: &[*mut PyObject], keywords
             if reads::owned(all[0]) {
                 return 0;
             }
-            if let Some(why) = kept(all[1]) {
-                return refused(why);
-            }
             changes(all[0]);
             let token = push(&w.list_append, all[0], &[all[1]], Some((&w.list_pop, vec![])));
             reads::wrote(all[0], token, How::Append, std::ptr::null_mut(), all[1], 1);
@@ -893,75 +752,8 @@ pub unsafe fn writes_call(callee: *mut PyObject) -> bool {
 
 // ---- When the body is over -------------------------------------------------
 
-// The trace gave up: what it wrote is taken back, the last write first.
-// Each undo is C code on what the write left; it can fail only where
-// something that is no recorded write changed the target since (a callee
-// the pass list declares pure that writes, a finalizer). Every write is
-// tried, whatever one before it did; the first failure is kept for undo().
-// Called before the trace's gate (region::trace; and by the tracer in front
-// of what it gives its arguments' containers back: _region_given_up). The
-// records are parked: a value the trace stored, which its record alone
-// holds once the store is taken back, dies at the gate.
-pub(super) fn take_back() {
-    let ws = WRITES.take();
-    let py = unsafe { Python::assume_attached() };
-    for w in ws.into_iter().rev() {
-        if let Some((f, args)) = &w.undo {
-            let all: Vec<Py<PyAny>> = std::iter::once(&w.target).chain(args).map(|x| x.clone_ref(py)).collect();
-            if let Err(err) = pyo3::types::PyTuple::new(py, all).and_then(|t| f.bind(py).call1(t)) {
-                NOT_UNDONE.with_borrow_mut(|first| {
-                    first.get_or_insert(err);
-                });
-            }
-        }
-        parked::park(w);
-    }
-}
-
-// The trace gave up and the executor is about to run its code again. What
-// the trace wrote was taken back before its gate (take_back). Err: a write
-// could not be taken back. What the trace wrote to is then neither as the
-// call found it nor as the code leaves it, and the code is not run again
-// over it: the error is raised in the program, in the place of the code.
-pub fn undo() -> PyResult<()> {
-    let Some(cause) = NOT_UNDONE.take() else { return Ok(()) };
-    let py = unsafe { Python::assume_attached() };
-    let err = pyo3::exceptions::PyRuntimeError::new_err(
-        "torch.vm: a trace was given up and what it had written could not be taken back, so the objects it wrote to are not as the call found them. \
-         Something that is no store of the traced code changed one of them meanwhile (a function the pass list declares pure that writes, a finalizer).",
-    );
-    err.set_cause(py, Some(cause));
-    Err(err)
-}
-
-/// The run of the trace on this thread stands, and a place it wrote one of
-/// the tracer's stand-ins for a float to could not be given the float
-/// (torch/vm/_writes.py): ``error`` says why. The executor raises it in the
-/// program when the trace is over, in the place of going on with an object
-/// of the tracer's in the program's state.
-#[pyfunction]
-pub fn _region_not_plain(error: Bound<'_, PyAny>) {
-    NOT_PLAIN.with_borrow_mut(|first| {
-        first.get_or_insert_with(|| PyErr::from_value(error));
-    });
-}
-
-// The trace is over and the run of its body stands. Err: a place the run
-// wrote to still holds a stand-in of the tracer's (_region_not_plain). The
-// error is raised in the program behind the traced code.
-pub fn stood() -> PyResult<()> {
-    let Some(cause) = NOT_PLAIN.take() else { return Ok(()) };
-    let py = unsafe { Python::assume_attached() };
-    let err = pyo3::exceptions::PyRuntimeError::new_err(
-        "torch.vm: a traced call stored a float it computed from a float argument, and the object of the tracer's that stood for the float while the call was traced could not be replaced by the float: the object it was stored into still holds it.",
-    );
-    err.set_cause(py, Some(cause));
-    Err(err)
-}
-
-// The body is over and its run stands: nothing is taken back from here on,
-// and the records no longer count what the stores replaced. The tracer's
-// modes are still on: a replaced value is parked, in the order of the
+// The body is over: the records no longer count what the stores replaced.
+// A replaced value is parked, in the order of the
 // stores, and dies at the trace's gate (parked.rs), where the finalizer the
 // program may have given it runs as the program's code.
 pub(super) fn let_go() {

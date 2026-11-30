@@ -1,5 +1,4 @@
-"""The trace of ``TORCH_RUST_TRACE=log``: a place's region made from an
-ORDINARY run of its body.
+"""The trace of a place: its region made from an ORDINARY run of its body.
 
 The executor (exec/region.rs ``trace_log``) calls ``begin`` before the body
 runs, runs the body itself under a window of the operator log (exec/oplog.rs:
@@ -22,7 +21,7 @@ no graph can come of it), ``why`` / ``later``: the reason the trace was
 abandoned on the way (exec/trace_switch.rs) and whether its place is left
 open, and ``wrote``: a row of the rule table said the run writes an operand
 or draws, and ``floats``: the executor's table of the body's floats (None
-where no graph can come of the log). It returns what ``trace_region`` returns: (func, outputs, objects,
+where no graph can come of the log). It returns (func, outputs, objects,
 checks, reads, quick checks, keys, writes), or None.
 
 FLOATS. There are no stand-ins. A float argument is a value the region
@@ -34,28 +33,16 @@ to operators: the entry then checks that the argument is a float, does that
 arithmetic again on the call's value and hands the results to the graph as
 scalar inputs (``_End.graph``, ``Floats.at_entry``).
 
-WHAT IS A COPY, AND OF WHAT. Until the trace under make_fx is deleted, the
-code below repeats parts of ``_trace_region`` in ``__init__.py`` (lines as
-of the commit that added this file; the helpers are called, not copied):
-  ``begin``          lines 3354-3415, 3434-3446: the allow-list, the neutral
-                     thread, the word, ``_plan`` / ``_inputs`` /
-                     ``_span_checks``, ``given``, ``pinned`` / ``old`` /
-                     ``placed`` / ``roots``, autocast; 3483 (``before``).
-                     Not copied: undo, as_given, the stand-ins (3416-3432),
-                     the two class patches (3603-3605).
-  ``_End.settle``    lines 3518-3576 of ``body()``: ``_region_settled``,
-                     ``written.record``, the change of a container it was
-                     given, ``_held``, ``_shared_container``, ``_template``,
-                     ``written.plan``.
-  ``_End.graph``     replaces line 3611 (``make_fx``); 3642-3654 (the reads,
-                     ``_lost``, ``unreachable``); 3691-3716 (dead code,
-                     unread inputs, the count of operators, "too small").
-                     Not copied: 3657-3674 (values read from tensors,
-                     the arithmetic on stand-ins).
-What follows the graph is not a copy: ``_End.region`` calls
-``_region_of_graph``, the end of ``_trace_region`` itself (constants, where
-the results were, ``_overlap``, ``_compile``, the reads' pins, the thread's
-state, the place's row, ``func``), with no stand-in among the inputs.
+THE STEPS. ``begin``: the allow-list, the neutral thread, the word,
+``_plan`` / ``_inputs`` / ``_span_checks``, ``given``, ``pinned`` / ``old`` /
+``placed`` / ``roots``, autocast, ``before``. ``_End.settle``:
+``_region_settled``, ``written.record``, the change of a container it was
+given, ``_held``, ``_shared_container``, ``_template``, ``written.plan``.
+``_End.graph``: the reads, ``_lost``, ``unreachable``, the graph built from
+the log, dead code, unread inputs, the count of operators. ``_End.region``
+calls ``_region_of_graph`` in ``__init__.py`` (constants, where the results
+were, ``_overlap``, ``_compile``, the reads' pins, the thread's state, the
+place's row, ``func``).
 """
 
 from __future__ import annotations
@@ -175,7 +162,7 @@ def begin(
     o.types = types
     o.word = rust._ambient_word()
     try:
-        o.checks, o.plan = _t._plan(args, set(unused), span, scalars=False)
+        o.checks, o.plan = _t._plan(args, set(unused), span)
         example = _t._inputs(args, o.plan)
         o.own_checks = _t._span_checks(o.checks) if span else []
     except _t._Refused as e:
@@ -299,7 +286,7 @@ class _End:
     def settle(self) -> str | None:
         """The body is over and its run stands: what it read is compared
         with what is there, its writes are taken, and what it hands on is
-        described (see ``_trace_region``'s ``body``)."""
+        described."""
         o, rust, written = self.o, _t._rust(), self.written
         alive, self.handed = _live(self.log, o.example)
         # The trace's own tensors: its inputs, whether or not an operator
@@ -417,7 +404,7 @@ class _End:
 
     def region(self):
         """The region of the graph, or None (the place's row is written):
-        the end of every trace, ``_region_of_graph`` in ``__init__.py``."""
+        ``_region_of_graph`` in ``__init__.py``."""
         o = self.o
         # The floats among the arguments: compared by value at every entry.
         values = [

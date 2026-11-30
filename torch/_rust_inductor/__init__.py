@@ -1,12 +1,13 @@
 # mypy: allow-untyped-defs
 """Compiles pure blocks of the torch._rust CFG executor with Inductor.
 
-The executor calls ``trace_region`` on a run of a pure block's version (see
-torch/_rust/src/exec/region.rs) with the block's params and inputs. It runs
-the body once under ``make_fx`` on the real inputs, so the run is also the
-trace, and compiles the aten graph with ``compile_fx``. Tensors the body read
-that aren't inputs (module parameters and buffers) become extra graph inputs,
-held by the region, so autograd reaches them.
+The executor traces a run of a pure block's version (see
+torch/_rust/src/exec/region.rs) with the block's params and inputs: the run
+is an ordinary one under a window of the operator log, and the graph is built
+afterwards from the log (logtrace.py, build.py) and compiled with
+``compile_fx``. Tensors the body read that aren't inputs (module parameters
+and buffers) become extra graph inputs, held by the region, so autograd
+reaches them.
 
 The executor adds a version calling the region's ``func`` on the block's
 params and inputs, guarded on what the trace specialized on: the guard checks
@@ -22,17 +23,13 @@ training mode isn't entered in evaluation mode, which gets one of its own.
 """
 
 import collections
-import contextlib
 import dataclasses
 import functools
 import gc
-import inspect
 import itertools
 import logging
-import math
 import operator
 import os
-import re
 import types
 import weakref
 from collections.abc import Callable
@@ -41,19 +38,9 @@ from typing import Any, TypeGuard
 import torch
 import torch.fx
 import torch.utils._pytree as pytree
-from torch.fx.experimental.proxy_tensor import (
-    disable_proxy_modes_tracing,
-    get_proxy_mode,
-    make_fx,
-    ProxyTorchDispatchMode,
-    PythonKeyTracer,
-    track_tensor_tree,
-)
-from torch.overrides import TorchFunctionMode
-from torch.utils._python_dispatch import TorchDispatchMode
-from torch.vm import _writes
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from . import results as _results, shadow as _shadow, stays as _stays, undo as _undo
+from . import results as _results, stays as _stays
 
 
 log = logging.getLogger(__name__)
@@ -100,10 +87,9 @@ class _OwnModules:
     set aside: torch.fx puts a graph's constants on modules of its own with
     ``register_buffer`` and ``setattr``, and those are no modules of the
     program's. A hook called for one would run once more than in eager, and a
-    hook that computes (``buffer + 1``) while make_fx finishes a graph is
+    hook that computes (``buffer + 1``) while a graph is made would be
     recorded into that graph, whose new constant is registered in turn,
-    without end. ``program()`` puts the hooks back while the program's own
-    code runs. The dicts are the program's: emptied and filled in place, in
+    without end. The dicts are the program's: emptied and filled in place, in
     their order, and a hook registered meanwhile stays."""
 
     def __init__(self) -> None:
@@ -125,25 +111,6 @@ class _OwnModules:
                 hooks.update(items)
                 hooks.update(late)
 
-    @contextlib.contextmanager
-    def program(self, root: torch.nn.Module):
-        """The program's code runs: its hooks are back, but for what fx
-        registers on ``root``, its own module, while that code runs (a
-        parameter the graph takes as a constant)."""
-        register = root.register_parameter
-
-        def quiet(name: str, param: torch.nn.Parameter | None) -> None:
-            with _OwnModules():
-                register(name, param)
-
-        object.__setattr__(root, "register_parameter", quiet)
-        self.__exit__()
-        try:
-            yield
-        finally:
-            self.__enter__()
-            object.__delattr__(root, "register_parameter")
-
 
 _SCALARS = (bool, int, float, type(None))
 _IMMUTABLE = (
@@ -158,66 +125,23 @@ _IMMUTABLE = (
     torch.memory_format,
 )
 _SKIP_OPS = {torch.ops.aten._local_scalar_dense.default, torch.ops.aten.item.default}
-
-
-def _cpu_read(n: torch.fx.Node) -> bool:
-    """A read of a CPU tensor's value (no sync), which torch.vm traces."""
-    v = getattr(n.args[0], "meta", {}).get("val")
-    return isinstance(v, torch.Tensor) and v.device.type == "cpu"
-
-
 _CONTAINERS = (list, tuple, dict)
 
 
 class _Scalar(float):
-    """A float a region takes as a graph input (in torch.vm): while the region
-    is traced, the Python arithmetic on it is recorded as graph nodes (the
-    value is computed as on plain floats, so a graph run reproduces it
-    exactly), so it may differ on the next call. Branching on it, comparing
-    or hashing it specializes the region on the value of every input it came
-    from: the region is checked on that value, and a call with another gets
-    a region of its own. So does handing it to C code that reads the number
-    inside it without calling any of its methods (``float(t)``, ``"%f" % t``,
-    ``1j * t``, numpy): the executor reports those (exec/scalars.rs, to
-    ``_scalars_read`` and ``_c_call``). The functions of ``math`` that
-    compute a float from floats are recorded as graph nodes instead."""
+    """Nothing makes one. The class is what the rule table's group of it and
+    exec/scalars.rs name (they go with the executor's side of the trace that
+    made stand-ins of it)."""
 
-    # expr: ("input", k) for the region's k-th float input, else (op, args)
-    # with args _Scalars of the same trace or numbers. trace: the
-    # _scalar_state of the trace that made it.
-    __slots__ = ("expr", "deps", "trace")
-    expr: tuple[Any, ...]
-    deps: frozenset[int]
-    trace: dict[str, Any] | None
-
-
-# While a region is traced in torch.vm: the float inputs (by position among
-# the graph's float inputs) it specialized on, and _DATA if it branched on a
-# value it read from a tensor.
-_scalar_state: dict[str, Any] | None = None
-_DATA = -1
-
-
-def _new_scalar(value: float, expr: tuple[Any, ...], deps: frozenset) -> _Scalar:
-    s = _Scalar(value)
-    s.expr = expr
-    s.deps = deps
-    s.trace = _scalar_state
-    return s
-
-
-def _plain(x):
-    return float.__float__(x) if type(x) is _Scalar else x
+    __slots__ = ()
 
 
 def _is_float(x) -> bool:
-    """Whether x can be a float input of a region: a float and nothing more
-    (or the stand-in an earlier trace left in a frame, which is one). A float
-    of a subclass (a ``numpy.float64``) is an object of its class: its
-    arithmetic is its class's, a stand-in would not be one of it, and the
-    region is found by which object it is, as for any other object."""
-    t = type(x)
-    return t is float or t is _Scalar
+    """Whether x can be a float input of a region: a float and nothing more.
+    A float of a subclass (a ``numpy.float64``) is an object of its class:
+    its arithmetic is its class's, and the region is found by which object it
+    is, as for any other object."""
+    return type(x) is float
 
 
 def _same_value(x, kind: type, want) -> bool:
@@ -225,445 +149,6 @@ def _same_value(x, kind: type, want) -> bool:
     region's check asks: not equal (0.0 and -0.0, True and 1, 1 and 1.0 are)
     but the same to whatever reads it, by the one rule of exec/exact.rs."""
     return type(x) is kind and _rust()._same(x, want)
-
-
-def _tracer() -> PythonKeyTracer:
-    """The tracer of the make_fx trace running (the region's)."""
-    mode = get_proxy_mode()
-    if mode is None or not isinstance(mode.tracer, PythonKeyTracer):
-        raise AssertionError("no make_fx trace is running")
-    return mode.tracer
-
-
-_TUPLE_ITERATOR, _LIST_ITERATOR = type(iter(())), type(iter([]))
-
-
-def _plain_result(x, depth=0):
-    """x as the program is to see it once a trace is over: each _Scalar in it
-    replaced by the float it is. Exact tuples and frozensets are rebuilt, and
-    so is the iterator of a tuple (at the item it is at); exact lists, dicts
-    (their keys too) and sets are changed in place (the run that was traced
-    made them). The executor calls this on what a traced run leaves behind
-    (see exec/region.rs); what it does not reach is _kept_by's to find."""
-    t = type(x)
-    if t is _Scalar:
-        return float.__float__(x)
-    if depth >= 16:
-        return x
-    if t is tuple or t is frozenset:
-        new = [_plain_result(y, depth + 1) for y in x]
-        return t(new) if any(a is not b for a, b in zip(new, x)) else x
-    if t is list:
-        for k, y in enumerate(x):
-            z = _plain_result(y, depth + 1)
-            if z is not y:
-                x[k] = z
-    elif t is dict:
-        items = [
-            (_plain_result(k, depth + 1), _plain_result(y, depth + 1))
-            for k, y in x.items()
-        ]
-        if any(k is not old for (k, _), old in zip(items, x)):
-            # In the order they were put in.
-            x.clear()
-            x.update(items)
-        else:
-            for k, y in items:
-                if y is not x[k]:
-                    x[k] = y
-    elif t is set:
-        new = [_plain_result(y, depth + 1) for y in x]
-        if any(a is not b for a, b in zip(new, x)):
-            x.clear()
-            x.update(new)
-    elif t is _TUPLE_ITERATOR or t is _LIST_ITERATOR:
-        state = x.__reduce__()
-        if len(state) == 3:
-            seq = _plain_result(state[1][0], depth + 1)
-            if seq is not state[1][0]:
-                x = iter(seq)
-                x.__setstate__(state[2])
-    return x
-
-
-def _holds(x, depth=0) -> bool:
-    """Whether x is a _Scalar of the trace running, or an exact container (or
-    the iterator of a tuple or a list, or the cell of a closure) that holds
-    one."""
-    t = type(x)
-    if t is _Scalar:
-        return _live(x)
-    if t is types.CellType and depth < 4:
-        try:
-            return _holds(x.cell_contents, depth + 1)
-        except ValueError:
-            # An empty cell.
-            return False
-    if t is _TUPLE_ITERATOR or t is _LIST_ITERATOR:
-        state = x.__reduce__()
-        return len(state) == 3 and _holds(state[1][0], depth + 1)
-    if depth < 4 and t in (tuple, list, set, frozenset):
-        return any(_holds(y, depth + 1) for y in x)
-    if depth < 4 and t is dict:
-        return any(_holds(k, depth + 1) or _holds(y, depth + 1) for k, y in x.items())
-    return False
-
-
-def _kept_by(outs) -> str | None:
-    """The class of an object among what a traced run hands on that keeps a
-    stand-in for a float where _plain_result does not reach (a generator, a
-    partial, an object the run made, an iterator over something else than a
-    tuple or a list), or None. The program would get the stand-in out of it
-    later: an object that is no float for code that asks its class. Looked
-    for in what each output refers to itself, exact containers followed."""
-    import gc
-
-    def look(x, depth):
-        t = type(x)
-        if t is _Scalar or isinstance(x, (torch.Tensor, str, bytes, int, float, type)):
-            return None
-        if t in (tuple, list, set, frozenset, dict) and depth < 4:
-            inner = [*x.keys(), *x.values()] if t is dict else x
-            return next(
-                (k for y in inner if (k := look(y, depth + 1)) is not None), None
-            )
-        if t is _TUPLE_ITERATOR or t is _LIST_ITERATOR:
-            return None
-        return t.__name__ if any(_holds(y) for y in gc.get_referents(x)) else None
-
-    return next((k for o in outs if (k := look(o, 0)) is not None), None)
-
-
-def _live(x) -> bool:
-    """Whether x is a _Scalar of the trace running (one an earlier trace left
-    in a frame is a plain float)."""
-    return type(x) is _Scalar and _scalar_state is not None and x.trace is _scalar_state
-
-
-def _arith(op, reflected=False):
-    def method(self, other):
-        if type(other) is not _Scalar and type(other) not in (int, float):
-            return NotImplemented
-        a, b = (other, self) if reflected else (self, other)
-        value = op(_plain(a), _plain(b))
-        if type(value) is not float or not (_live(a) or _live(b)):
-            return value
-        deps = frozenset().union(*(x.deps for x in (a, b) if _live(x)))
-        return _new_scalar(
-            value, (op, tuple(x if _live(x) else _plain(x) for x in (a, b))), deps
-        )
-
-    return method
-
-
-def _unary(op):
-    def method(self):
-        value = op(float.__float__(self))
-        if not _live(self):
-            return value
-        return _new_scalar(value, (op, (self,)), self.deps)
-
-    return method
-
-
-def _specializing(name):
-    base = getattr(float, name)
-
-    def method(self, *args):
-        if _scalar_state is not None:
-            _scalar_state["specialized"].update(
-                *(a.deps for a in (self, *args) if _live(a))
-            )
-        return base(float.__float__(self), *map(_plain, args))
-
-    return method
-
-
-for _name, _op in (
-    ("add", operator.add),
-    ("sub", operator.sub),
-    ("mul", operator.mul),
-    ("truediv", operator.truediv),
-    ("floordiv", operator.floordiv),
-    ("mod", operator.mod),
-    ("pow", operator.pow),
-):
-    setattr(_Scalar, f"__{_name}__", _arith(_op))
-    setattr(_Scalar, f"__r{_name}__", _arith(_op, reflected=True))
-for _name, _op in (("neg", operator.neg), ("pos", operator.pos), ("abs", operator.abs)):
-    setattr(_Scalar, f"__{_name}__", _unary(_op))
-for _name in (
-    "__bool__",
-    "__eq__",
-    "__ne__",
-    "__lt__",
-    "__le__",
-    "__gt__",
-    "__ge__",
-    "__int__",
-    "__hash__",
-    "__round__",
-    "__trunc__",
-    "__floor__",
-    "__ceil__",
-    "__format__",
-    "__repr__",
-    "__str__",
-    "__divmod__",
-    "__rdivmod__",
-    "is_integer",
-    "as_integer_ratio",
-    "hex",
-):
-    setattr(_Scalar, _name, _specializing(_name))
-
-
-# The functions of ``math`` that compute one float from numbers and do nothing
-# else: called on a stand-in, the call is a node of the graph like the
-# arithmetic on it, by id.
-_FLOAT_MATH = {
-    id(getattr(math, n))
-    for n in [
-        "sqrt",
-        "exp",
-        "expm1",
-        "log",
-        "log2",
-        "log10",
-        "log1p",
-        "sin",
-        "cos",
-        "tan",
-        "asin",
-        "acos",
-        "atan",
-        "atan2",
-        "sinh",
-        "cosh",
-        "tanh",
-        "asinh",
-        "acosh",
-        "atanh",
-        "pow",
-        "fabs",
-        "hypot",
-        "degrees",
-        "radians",
-        "erf",
-        "erfc",
-        "gamma",
-        "lgamma",
-        "copysign",
-        "fmod",
-    ]
-}
-# Builtins that take an object as it is, or read a number only through its
-# own methods (which record, or specialize), by id; those of them that call
-# another function on what they are given when asked to by keyword.
-_OBJECT_BUILTINS = {
-    id(f)
-    for f in (
-        *(
-            isinstance,
-            issubclass,
-            type,
-            id,
-            callable,
-            abs,
-            pow,
-            round,
-            divmod,
-            min,
-            max,
-        ),
-        *(sum, sorted, int, bool, str, repr, format, hash, tuple, list, dict, set),
-        *(frozenset, zip, enumerate, reversed, iter, next),
-    )
-}
-_KEYED = {id(min), id(max), id(sorted)}
-# Methods of builtin types that store or hand on what they are given.
-_OBJECT_METHODS = (
-    (list, ("append", "insert", "extend")),
-    (dict, ("__setitem__", "setdefault", "get", "update", "pop")),
-    (set, ("add",)),
-    (object, ("__setattr__",)),
-)
-
-
-def _reads_through_methods(callee, keywords: int) -> bool:
-    """Whether C code ``callee``, handed a stand-in for a scalar input, leaves
-    the number in it alone or reads it by the stand-in's methods: torch's own
-    functions (the trace's torch-function mode sees the call), the builtins
-    and methods listed above, the ``__new__`` of a builtin container, and a
-    class whose objects Python code makes."""
-    if id(callee) in _OBJECT_BUILTINS:
-        return not (keywords and id(callee) in _KEYED)
-    if isinstance(callee, type):
-        new, init = callee.__new__, callee.__init__
-        python = types.FunctionType
-        return (new is object.__new__ or isinstance(new, python)) and (
-            init is object.__init__ or isinstance(init, python)
-        )
-    module = getattr(callee, "__module__", None)
-    owner = getattr(callee, "__self__", None)
-    if owner is None:
-        owner = getattr(callee, "__objclass__", None)
-    name = getattr(callee, "__name__", None)
-    if isinstance(owner, torch.Tensor) or (
-        isinstance(module, str) and module.split(".")[0] == "torch"
-    ):
-        return True
-    if isinstance(owner, type):
-        if name == "__new__" and owner in (object, tuple, list, dict, set, frozenset):
-            return True
-        if any(issubclass(owner, c) and name in ns for c, ns in _OBJECT_METHODS[:3]):
-            return True
-        module = owner.__module__
-    else:
-        if any(isinstance(owner, c) and name in ns for c, ns in _OBJECT_METHODS):
-            return True
-        module = getattr(owner, "__name__", None)
-    return isinstance(module, str) and module.split(".")[0] == "torch"
-
-
-def _scalars_read(*objs) -> None:
-    """The stand-ins among ``objs`` (and in the tuples, lists and dicts
-    among them) were handed to code that reads the number without them
-    seeing it (exec/scalars.rs): the region is checked on the value of the
-    inputs each came from."""
-    if _scalar_state is not None:
-        _scalar_state["specialized"].update(
-            *(x.deps for x in _floats_in(list(objs), []) if _live(x))
-        )
-
-
-def _c_call(callee, args, keywords: int, result):
-    """The executor's report of a call that ran C code for ``callee`` itself
-    with a stand-in among ``args`` (the receiver of a bound method first; the
-    last ``keywords`` given by keyword): what the call's result is. A
-    function of ``math`` computing a float from numbers gives a stand-in
-    computed in the graph from its arguments; code that reads the number in
-    another way has the region checked on the value (``_scalars_read``)."""
-    live = [x for x in _floats_in(list(args), []) if _live(x)]
-    if not live or _scalar_state is None:
-        return result
-    if callee is type and len(args) == 1:
-        # What the program would be told of the float it passed. Of a
-        # container that holds one it is told the container's class, which
-        # reads nothing of the float.
-        return float if type(args[0]) is _Scalar else result
-    numbers = all(type(a) in (float, int, _Scalar) for a in args)
-    if id(callee) in _FLOAT_MATH and numbers and not keywords and type(result) is float:
-        deps = frozenset().union(*(x.deps for x in live))
-        expr = (callee, tuple(a if _live(a) else _plain(a) for a in args))
-        return _new_scalar(result, expr, deps)
-    if not _reads_through_methods(callee, keywords):
-        _scalars_read(*live)
-    return result
-
-
-def _has_floats(p) -> bool:
-    return p is not None and (
-        p[0] == "float" or (p[0] == "tree" and any(c[0] == _FLOAT for c in p[2]))
-    )
-
-
-# Whether _skip_tracer_frames has run.
-_tracer_frames_skipped = False
-
-
-def _skip_tracer_frames() -> None:
-    """While a region's body is traced the executor runs the frames under it,
-    so that what they read is recorded (torch/_rust/src/exec/reads.rs). The
-    trace's own Python is not the body's. The executor leaves the frames of
-    this file, of torch.fx and of torch.overrides to CPython and takes the
-    frames they enter back (a function mode's handler calls the body's
-    function). Those listed here run on CPython with everything they call:
-    the float subclass, the handlers of the dispatch modes, the stand-in
-    for ``autograd.Function.apply``, whose forward the graph calls anew on
-    every run, and what the trace does for itself (the judgment of a
-    call's operator, the node for a scalar's value, a refusal): a traced body runs only
-    code the optimizer judged, and that is none of the body's."""
-    global _tracer_frames_skipped
-    if _tracer_frames_skipped:
-        return
-    _cfg_skip = _rust()._cfg_skip
-
-    own = [
-        *vars(_Scalar).values(),
-        _RefuseImpure.__torch_dispatch__,
-        ProxyTorchDispatchMode.__torch_dispatch__,
-        _tracing_apply,
-        _refusing_init,
-        _opaque_call,
-        _scalars_decide_no_size,
-        _item_node,
-        _refuse,
-    ]
-    for f in own:
-        if hasattr(f, "__code__"):
-            _cfg_skip(f, True)
-    _tracer_frames_skipped = True
-
-
-def _plain_tree(x) -> bool:
-    t = type(x)
-    if t is list or t is tuple:
-        return all(map(_plain_tree, x))
-    if t is dict:
-        return all(map(_plain_tree, x.values()))
-    if _made_of(x) is not None:
-        # A float in a cell can't be swapped for the trace: it is a value.
-        return False
-    return not _is_tree(x) and (not isinstance(x, float) or t is float or t is _Scalar)
-
-
-def _substitute(x, scalars, restore, n, locs, where):
-    """x with each float leaf (in _walk's order) replaced by the next of
-    `scalars`: lists and dicts changed in place (undone from `restore`:
-    (container, key, what was there, what was put there)),
-    tuples rebuilt. `n` counts leaves; `locs` gets (arg, leaf index) per
-    float."""
-    t = type(x)
-    if t is float or t is _Scalar:
-        locs.append((where[0], n[0] if where[1] else None))
-        n[0] += 1
-        return next(scalars)
-    if t is list or t is dict:
-        items = list(x.items()) if t is dict else list(enumerate(x))
-        for k, y in items:
-            z = _substitute(y, scalars, restore, n, locs, (where[0], True))
-            if z is not y:
-                restore.append((x, k, y, z))
-                x[k] = z
-        return x
-    if t is tuple:
-        new = tuple(
-            _substitute(y, scalars, restore, n, locs, (where[0], True)) for y in x
-        )
-        return new if any(a is not b for a, b in zip(new, x)) else x
-    n[0] += 1
-    return x
-
-
-def _floats_in(x, out):
-    """Appends the floats in x (args, kwargs: nested lists, tuples, dicts) to
-    out, in order."""
-    if isinstance(x, float):
-        out.append(x)
-    elif isinstance(x, (list, tuple)):
-        for y in x:
-            _floats_in(y, out)
-    elif isinstance(x, dict):
-        for y in x.values():
-            _floats_in(y, out)
-    return out
-
-
-# Methods that hand a tensor's values to Python as a list or an array
-# without running an operator: a region that held one would give back the
-# traced call's values (its trace is refused, as for a branch on a value).
-_VALUES_OUT = (torch.Tensor.tolist, torch.Tensor.numpy, torch.Tensor.__array__)
 
 
 def _scalars_decide_no_size(node: torch.fx.Node, args, kwargs) -> bool:
@@ -710,78 +195,6 @@ def _int_sequence(x) -> TypeGuard[list[int] | tuple[int, ...]]:
     return isinstance(x, (list, tuple)) and all(type(i) is int for i in x)
 
 
-def _item_node(t: torch.Tensor):
-    """The value of the CPU scalar ``t`` as eager reads it (no sync), and the
-    graph node that reads it on every call of the region."""
-    with torch.utils._python_dispatch._disable_current_modes():
-        value = t.item()
-    tracer = _tracer()
-    proxy = tracer.create_proxy(
-        "call_function",
-        torch.ops.aten._local_scalar_dense.default,
-        (tracer.unwrap_proxy(t),),
-        {},
-    )
-    proxy.node.meta["val"] = value
-    return value, proxy.node
-
-
-# What a torch function mode is handed for a read of a tensor's ``.data``
-# (the stubs give ``data`` as an attribute of an instance: on the class it is
-# the descriptor).
-_DATA_GETTER = torch.Tensor.data.__get__  # pyrefly: ignore [missing-attribute]
-
-
-def _read_data(graph: torch.fx.Graph, t: torch.Tensor) -> torch.Tensor:
-    """``t.data`` for the body being traced, recorded in ``graph`` as that
-    read (``getattr(t, "data")``). make_fx records ``aten.detach``, which is
-    another tensor: what ``detach`` gives shares the version counter of
-    ``t``, what ``.data`` gives has one of its own, so an in-place operator
-    on it writes the memory of ``t`` and counts no version of ``t``. A run
-    of the graph as traced reads ``.data`` again, and a graph with such a
-    read is given to no block pass (see torch.vm._graph.data_reads)."""
-    last = graph._root.prev
-    out = _DATA_GETTER(t)
-    made = []
-    node = last.next
-    while node is not graph._root:
-        if node.op == "call_function":
-            made.append(node)
-        node = node.next
-    if (
-        len(made) != 1
-        or made[0].target is not torch.ops.aten.detach.default
-        or len(made[0].args) != 1
-        or made[0].kwargs
-    ):
-        raise _refuse("it reads .data of a tensor in a way its trace cannot record")
-    made[0].target = getattr
-    made[0].args = (made[0].args[0], "data")
-    made[0]._rename("data")
-    return out
-
-
-# Where torch keeps the callable it generates for an operator, under the
-# operator's name: that callable parses a call's arguments into the
-# parameters of one overload of the operator, positions in the operator's
-# order and keywords by the parameters' names, and calls it with them.
-_BINDINGS = (
-    torch._C._VariableFunctions,
-    torch._C.TensorBase,
-    torch._C._nn,
-    torch._C._linalg,
-    torch._C._special,
-    torch._C._fft,
-    torch._C._sparse,
-)
-# The Python functions of torch that call a binding with the very arguments
-# they were called with (torch/_tensor.py: `__pow__` and `__ipow__` are that
-# wrapper around the binding, and a torch-function mode is handed the
-# wrapper), each with its binding.
-_CALLS_BINDING = (
-    (torch.Tensor.__pow__, torch._C.TensorBase.pow),
-    (torch.Tensor.__ipow__, torch._C.TensorBase.pow_),
-)
 # By the name of an operator: whether one of its overloads only calls other
 # operators (_decomposes).
 _decomposing: dict[str, bool] = {}
@@ -812,226 +225,6 @@ def _decomposes(op: torch._ops.OpOverload) -> bool:
             has_kernel(full, composite) for full in overloads if full in _dispatched
         )
     return _decomposing[name]
-
-
-def _floats_at(x, at, out):
-    """Appends (where, float) for every float in x, where _floats_in finds
-    them: the indices and keys that lead to it."""
-    if isinstance(x, float):
-        out.append((at, x))
-    elif isinstance(x, (list, tuple)):
-        for k, y in enumerate(x):
-            _floats_at(y, (*at, k), out)
-    elif isinstance(x, dict):
-        for k, y in x.items():
-            _floats_at(y, (*at, k), out)
-    return out
-
-
-def _handed_on(func, made, args, kwargs):
-    """The args and kwargs of the one node a call of ``func`` traced
-    (``made``: its nodes) with the call's own floats where the node has the
-    dispatcher's copies of them, or None: the trace does not show which
-    float of the call each float of a node is.
-
-    It shows it for a call that traced ONE node, of an operator that
-    ``func`` is the binding of (or the operator itself) and none of whose
-    overloads decomposes: the node is then the overload the binding called,
-    with the arguments it parsed, and a float of the node is the call's
-    float in the same parameter, at the same place in it. Every float of
-    the call must be found so, bit for bit, and every float of the node.
-
-    Nothing else shows it. A callee that calls other operators hands them
-    numbers of its own: `torch.dropout(x, p, True)` runs `bernoulli_(1 - p)`
-    and `div_(1 - p)`, and at p = 0.5 the one float its nodes show (the
-    other is the parameter's default, which a node leaves out) is equal to
-    p and is not p. A call that names its floats by keyword hands them in
-    its own order, not the operator's. And Python code under ``func`` does
-    with a float what this mode does not see."""
-    if len(made) != 1 or not isinstance(made[0].target, torch._ops.OpOverload):
-        return None
-    node, op = made[0], made[0].target
-    space, _, name = op._schema.name.partition("::")
-    func = next((binding for f, binding in _CALLS_BINDING if f is func), func)
-    own = func is op or func is op.overloadpacket
-    if not own and space == "aten":
-        own = any(getattr(holder, name, None) is func for holder in _BINDINGS)
-    if not own or _decomposes(op):
-        return None
-    names = [a.name for a in op._schema.arguments]
-    if len(args) > len(names) or len(node.args) > len(names):
-        return None
-    if not set(kwargs).isdisjoint(names[: len(args)]) or not set(kwargs) <= set(names):
-        return None
-    call = {**dict(zip(names, args)), **kwargs}
-    traced = {**dict(zip(names, node.args)), **node.kwargs}
-    put: dict[str, Any] = {}
-    for parameter in dict.fromkeys([*names, *traced]):
-        value = traced.get(parameter)
-        want = _floats_at(value, (), [])
-        have = _floats_at(call.get(parameter), (), [])
-        # (float.hex: -0.0 is not 0.0, and no method of a stand-in runs.)
-        if [(at, float.hex(x)) for at, x in want] != [
-            (at, float.hex(x)) for at, x in have
-        ]:
-            return None
-        floats = iter([x for _, x in have])
-        put[parameter] = torch.fx.node.map_aggregate(
-            value, lambda a: next(floats, a) if isinstance(a, float) else a
-        )
-    return (
-        tuple(put[parameter] for parameter in names[: len(node.args)]),
-        {parameter: put[parameter] for parameter in node.kwargs},
-    )
-
-
-class _ScalarArgs(TorchFunctionMode):
-    """Puts the _Scalars a torch call is given back into the node the call
-    traced: the dispatcher hands make_fx new Python floats. A float of the
-    node is the call's float only where the trace shows it (_handed_on: the
-    call traced one node, of the operator the callee is the binding of, and
-    the float is in the same parameter). Where it does not, or where it is
-    not established of the node's operator that no scalar decides a size
-    (_scalars_decide_no_size), the region is specialized on those _Scalars
-    instead: it is checked on their values."""
-
-    def __init__(self, graph: torch.fx.Graph) -> None:
-        super().__init__()
-        self.graph = graph
-        # Looked up here: an import under the body would be a frame of it.
-        self.value_read = _rust()._region_value_read
-
-    def __torch_function__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        if func in _DATA_SIZED_CALLS and any(
-            isinstance(a, torch.Tensor) for a in (*args[1:], *kwargs.values())
-        ):
-            raise _refuse(
-                f"it runs {func.__name__} on a tensor of cuts, which makes tensors whose size depends on the data"
-            )
-        if func in _VALUES_OUT and _scalar_state is not None:
-            # The tensor's values, handed to Python as they are: nothing a
-            # graph gives back on a later call.
-            _scalar_state["specialized"].add(_DATA)
-        if func == _DATA_GETTER and len(args) == 1 and not kwargs:
-            return _read_data(self.graph, args[0])
-        if (
-            func is torch.Tensor.item
-            and not kwargs
-            and len(args) == 1
-            and _scalar_state is not None
-        ):
-            t = args[0]
-            if (
-                isinstance(t, torch.Tensor)
-                and t.device.type == "cpu"
-                and t.numel() == 1
-            ):
-                # A CPU scalar's value: a graph node, so the region reads
-                # it on every call.
-                value, node = _item_node(t)
-                if type(value) is float:
-                    # Where the region ends if the run needs the float in
-                    # Python (see exec/value_reads.rs).
-                    self.value_read()
-                    return _new_scalar(value, ("node", node), frozenset([_DATA]))
-                _scalar_state["specialized"].add(_DATA)
-                return value
-        given = _floats_in([args, kwargs], [])
-        live = [x for x in given if _live(x)]
-        if not live:
-            return func(*args, **kwargs)
-        last = self.graph._root.prev
-        out = func(*args, **kwargs)
-        made = []
-        node = last.next
-        while node is not self.graph._root:
-            if node.op == "call_function":
-                made.append(node)
-            node = node.next
-        handed = _handed_on(func, made, args, kwargs)
-        if handed is not None and _scalars_decide_no_size(made[0], args, kwargs):
-            made[0].args, made[0].kwargs = handed
-        elif _scalar_state is not None:
-            _scalar_state["specialized"].update(*(x.deps for x in live))
-        return out
-
-
-def _scalars_to_nodes(
-    gm: torch.fx.GraphModule, inputs: list[torch.fx.Node], state: dict[str, Any]
-) -> list[tuple[Any, list[Any]]]:
-    """Replaces the _Scalars of the trace (`state`) in gm's nodes by nodes
-    computing them from the float `inputs`, each made before its first use.
-    Others (an earlier trace's) are their values. Returns the arithmetic that
-    is done on the float inputs alone, in order, for _arithmetic: (op, args)
-    with each arg ("input", k), ("step", j) or ("value", number)."""
-    made: dict[int, Any] = {}
-    steps: list[tuple[Any, list[Any]]] = []
-    refs: dict[int, tuple[str, Any]] = {}
-
-    def ref(x):
-        if type(x) is _Scalar and x.trace is state:
-            return refs.get(id(x))
-        return ("value", _plain(x))
-
-    def build(a, before):
-        if type(a) is not _Scalar:
-            return a
-        if a.trace is not state:
-            return float.__float__(a)
-        if id(a) not in made:
-            if a.expr[0] == "input":
-                made[id(a)] = inputs[a.expr[1]]
-                refs[id(a)] = ("input", a.expr[1])
-            elif a.expr[0] == "node":
-                made[id(a)] = a.expr[1]
-            else:
-                op, given = a.expr
-                args = tuple(build(x, before) for x in given)
-                with gm.graph.inserting_before(before):
-                    made[id(a)] = gm.graph.call_function(op, args)
-                made[id(a)].meta["val"] = float.__float__(a)
-                of = [ref(x) for x in given]
-                if None not in of:
-                    refs[id(a)] = ("step", len(steps))
-                    steps.append((op, of))
-        return made[id(a)]
-
-    for node in list(gm.graph.nodes):
-        node.args = torch.fx.node.map_aggregate(node.args, lambda a: build(a, node))
-        node.kwargs = torch.fx.node.map_aggregate(node.kwargs, lambda a: build(a, node))
-    return steps
-
-
-def _arithmetic(steps):
-    """A check that the arithmetic a region does on its float inputs
-    (``steps``, from _scalars_to_nodes) can be done on those of a call. In
-    eager the same arithmetic raises for a number outside what it takes (a
-    division by zero, the root of a negative number), where the code around
-    it may catch the error; in a region it would raise from the graph. Such
-    a call is not the region's: the code runs as it is."""
-
-    def holds(floats) -> bool:
-        done: list[Any] = []
-        try:
-            for op, args in steps:
-                done.append(
-                    op(
-                        *(
-                            floats[x]
-                            if kind == "input"
-                            else done[x]
-                            if kind == "step"
-                            else x
-                            for kind, x in args
-                        )
-                    )
-                )
-        except (ArithmeticError, ValueError):
-            return False
-        return True
-
-    return holds if steps else None
 
 
 def _paths(args, plan) -> dict[int, tuple[int, tuple[Any, ...]]]:
@@ -1266,29 +459,8 @@ _compiled: dict[Any, Any] = {}
 
 
 class _Refused(Exception):
-    # Whether the place is traced again: refused for code that had not run.
-    later = False
-
-
-def _refuse(why: str, later: bool = False) -> _Refused:
-    """The exception to raise into the code a trace is running, to refuse
-    the trace where it is. That code may catch it (an ``except Exception``
-    of the program's around the place) and go on, so the executor is told as
-    well: it gives the trace up when its body ends, whatever path the code
-    took from here, and runs the block as it is."""
-    e = _Refused(why)
-    e.later = later
-    _rust()._region_refuse(e)
-    return e
-
-
-# Makes autograd.Function.apply raise, before the forward runs, while a region
-# is traced, unless it's _tracing_apply's: the trace would have the forward's
-# ops and lose the backward, and the forward may have effects (torchrec's
-# launch collectives). apply makes the Function's ctx (a BackwardCFunction)
-# first.
-def _refusing_init(ctx, *a, **kw):
-    raise _refuse(f"it calls the autograd.Function {ctx._forward_cls.__name__}")
+    """Why a trace is no region, raised by the tracer's own code behind (or
+    before) the body and caught by it."""
 
 
 def autocast_on():
@@ -1301,7 +473,7 @@ def autocast_on():
 
 def _under(autocast, fn):
     """``fn``, run with the autocast keys ``autocast`` on again. A region's
-    graph runs with the autocast keys of its trace off (see trace_region); a
+    graph runs with the autocast keys of its trace off (see _region_of_graph); a
     node that calls back into the program runs what the program ran, the way
     the program ran it."""
     if not autocast.raw_repr():
@@ -1314,59 +486,6 @@ def _under(autocast, fn):
             return fn(*args, **kwargs)
 
     return call
-
-
-_function_apply = torch.autograd.Function.__dict__["apply"]
-# The graph's target for each autograd.Function's apply (one per class and
-# set of autocast keys it is called under, so that graphs of the same code
-# are the same).
-_appliers: dict[tuple[type, int], Any] = {}
-
-
-def _applier(cls, autocast):
-    fn = _appliers.get((cls, autocast.raw_repr()))
-    if fn is None:
-        apply = _under(autocast, _function_apply.__get__(None, cls))
-
-        def fn(*args):
-            return apply(*args)
-
-        name = f"apply_{cls.__name__}"
-        if name in globals():
-            name = f"{name}_{len(_appliers)}"
-        fn.__name__ = fn.__qualname__ = name
-        # A graph's code calls it as torch._rust_inductor.<name>, as it does
-        # anything from torch.
-        globals()[name] = fn
-        _appliers[cls, autocast.raw_repr()] = fn
-    return fn
-
-
-def _tracing_apply(cls, *args, **kwargs):
-    """autograd.Function.apply while a region is traced: one node calling the
-    real apply, which the backend's tracing then runs with autograd, so the
-    graph keeps the Function's own backward (as Dynamo's
-    autograd_function_apply does). Purity has judged its forward."""
-    mode = get_proxy_mode()
-    if mode is None:
-        # Not tracing (a call site that recorded this as its callee while a
-        # trace ran, or one inside the Function's own forward): the real apply.
-        return _function_apply.__get__(None, cls)(*args, **kwargs)
-    if kwargs:
-        raise _refuse(f"it calls the autograd.Function {cls.__name__} with keywords")
-    target = _applier(cls, autocast_on())
-    Backward = torch.autograd.function.BackwardCFunction
-    with disable_proxy_modes_tracing():
-        del Backward.__init__
-        try:
-            out = target(*args)
-        finally:
-            Backward.__init__ = _refusing_init
-    tracer = _tracer()
-    proxy = tracer.create_proxy(
-        "call_function", target, tuple(pytree.tree_map(tracer.unwrap_proxy, args)), {}
-    )
-    return track_tensor_tree(out, proxy, constant=None, tracer=tracer)
 
 
 class _Effect:
@@ -1415,223 +534,11 @@ def _effect(fn, autocast) -> _Effect:
 
 def _opaque_call(fn, *args, **kwargs):
     """A call of `fn` (see torch.vm.Cfg.merge_across) while a region is
-    traced: run as it is, and recorded as one graph node calling it."""
-    mode = get_proxy_mode()
-    if mode is None:
-        if _rust()._trace_mode() == "log":
-            # No mode is on: the call is one record of the operator log.
-            from . import logtrace
+    traced: run as it is, and one record of the operator log, of which the
+    graph gets one node calling it (logtrace.py ``merged``)."""
+    from . import logtrace
 
-            return logtrace.merged(fn, args, kwargs)
-        return fn(*args, **kwargs)
-    target = _effect(fn, autocast_on())
-    # As eager runs it: no tracing modes, its floats plain; the tensors it
-    # writes in place backed up, as the trace's own (the executor runs the
-    # block again if the trace gives up).
-    global _scalar_state
-    state, _scalar_state = _scalar_state, None
-    try:
-        with (
-            torch.utils._python_dispatch._disable_current_modes(),
-            torch._C.DisableTorchFunction(),
-        ):
-            with (
-                _RefuseImpure(_trace_undo, refuse=False)
-                if _trace_undo is not None
-                else contextlib.nullcontext()
-            ):
-                out = fn(*args, **kwargs)
-    finally:
-        _scalar_state = state
-    tracer = _tracer()
-    proxy = tracer.create_proxy(
-        "call_function",
-        target,
-        tuple(pytree.tree_map(tracer.unwrap_proxy, args)),
-        pytree.tree_map(tracer.unwrap_proxy, kwargs),
-    )
-    return track_tensor_tree(out, proxy, constant=None, tracer=tracer)
-
-
-# The record of what the trace that is running does to memory that outlives
-# it: its writes to tensors and its draws, in order (undo.py). Everybody who
-# knows of a write tells this one record, before the write (_row_writes,
-# _RefuseImpure).
-_trace_undo: _undo.Undo | None = None
-
-
-def _row_writes(tensors: list[torch.Tensor], declared: bool, draws: bool) -> None:
-    """Told by the executor (exec/covered.rs), before a call of the traced
-    body runs whose row of the rule table (exec/rules/torch.rs) says that
-    the callee writes the memory of ``tensors``: what calls of that callee
-    were measured to write, which
-    is more than the operators' schemas say (``batch_norm`` in training
-    writes its running statistics; no schema declares it and no version
-    counter moves). The trace's record is told of each (undo.py): a trace
-    that is given up takes its writes back, the last first, and a body with
-    such a call is not one that leaves nothing behind.
-    ``declared``: a schema declares every one of these writes; if not, the
-    order of reads and writes that the graph's schemas tell is not the
-    program's, and the trace's graph gets no host prologue (_compile).
-    ``draws``: the row says that the call moves the state of a default
-    random generator; the record is told of each of them first.
-    Raises, and the trace is then refused, where no trace keeps a record."""
-    undo = _trace_undo
-    if undo is None:
-        raise AssertionError("a row writes tensors and no trace is running")
-    if draws:
-        for g in _generators((), {}):
-            undo.draw(g)
-    for t in tensors:
-        undo.write(t, declared)
-
-
-def _generators(args, kwargs) -> list[torch.Generator]:
-    """The generators a random operator may draw from: those it is handed,
-    wherever among its arguments (most schemas have ``generator`` behind the
-    star and a dispatch mode finds it among the keywords; ``poisson`` and
-    ``binomial`` are handed theirs by position, however the program passed
-    it), else the default one of the CPU and of every CUDA device in use."""
-    given = [a for a in (*args, *kwargs.values()) if isinstance(a, torch.Generator)]
-    if given:
-        return given
-    if not torch.cuda.is_initialized():
-        return [torch.default_generator]
-    return [torch.default_generator, *torch.cuda.default_generators]
-
-
-def _in_order(x) -> list[Any]:
-    """What the list, dict or set ``x`` holds, in its order (of a dict: each
-    key, then its value)."""
-    return [o for item in x.items() for o in item] if type(x) is dict else list(x)
-
-
-def _hand_back(as_given: list[tuple[Any, list[Any]]]) -> None:
-    """Gives the lists, dicts and sets among a trace's args (``as_given``:
-    each with what it held when the trace began, see _in_order) their
-    contents back where an instruction of the body filled one, before the
-    executor runs the code of a trace that is given up again from those very
-    objects. The instructions that fill a display or a call's arguments
-    (LIST_EXTEND, LIST_APPEND, DICT_MERGE, DICT_UPDATE, MAP_ADD and those of
-    a set) change their container in place, and an earlier block may have
-    made it: run a second time they would add the same items again. Only a
-    container the executor saw such an instruction fill is given back: what
-    anything else did to one meanwhile (the tracer's imports to
-    ``sys.modules``) is not the body's to take back. What the body stored or
-    appended is taken back first (exec/writes.rs: the last write first), so
-    that nothing is taken out of a container that already holds what it
-    held. ``as_given`` is left empty."""
-    filled = set(_rust()._region_given_up()) if as_given else ()
-    for x, items in as_given:
-        now = _in_order(x)
-        # (What the body put there is counted until the trace's gate: it
-        # does not die in here.)
-        _rust()._region_keep(now)
-        if id(x) not in filled or (
-            len(now) == len(items) and all(map(operator.is_, now, items))
-        ):
-            continue
-        if type(x) is list:
-            x[:] = items
-        else:
-            x.clear()
-            x.update(zip(items[::2], items[1::2]) if type(x) is dict else items)
-    as_given.clear()
-
-
-# Operators whose result's size depends on the data and whose schema does
-# not say so (no ``dynamic_output_shape`` tag), by name. Packing a padded
-# sequence reads the lengths from the tensor's memory.
-_DATA_SIZED = frozenset({"torchvision::nms", "aten::_pack_padded_sequence"})
-# Calls that read where to cut from a tensor's memory (the indices, a packed
-# sequence's batch sizes) and run no operator of their own (the dispatcher
-# shows only the cuts): seen where they are called, with a tensor to read.
-_DATA_SIZED_CALLS = (
-    torch.tensor_split,
-    torch.Tensor.tensor_split,
-    torch._VF._pad_packed_sequence,  # type: ignore[attr-defined]
-)
-
-
-def _data_sized(func, args, kwargs) -> str | None:
-    """Why the size of what ``func`` makes of these arguments is not a
-    function of the sizes it is given, or None. A region checks the sizes of its inputs
-    and takes every size inside for what its trace saw: right for an
-    operator whose result's size follows from its arguments' sizes, and for
-    no other. Those are the operators tagged ``dynamic_output_shape``
-    (``nonzero``, ``masked_select``, the ``unique`` family, ``bincount``,
-    ``repeat_interleave`` with a tensor of repeats, ``one_hot``, and
-    ``index`` where an index is a mask: with integer indices its result has
-    the indices' size), those of ``_DATA_SIZED``, and every operator on a
-    tensor that is not strided (a sparse tensor stores as many elements as
-    its data has nonzeros)."""
-    tensors = [
-        x
-        for a in (*args, *kwargs.values())
-        for x in (a if isinstance(a, (list, tuple)) else (a,))
-        if isinstance(x, torch.Tensor)
-    ]
-    if any(t.layout is not torch.strided for t in tensors):
-        return "takes a tensor that is not strided"
-    if func._schema.name in _DATA_SIZED:
-        return "makes a tensor whose size depends on the data"
-    if torch.Tag.dynamic_output_shape not in func.tags:
-        return None
-    masks = (torch.bool, torch.uint8)
-    if func is torch.ops.aten.index.Tensor and all(
-        t.dtype not in masks for t in tensors[1:]
-    ):
-        return None
-    return "makes a tensor whose size depends on the data"
-
-
-class _RefuseImpure(TorchDispatchMode):
-    """Raises before an op a region can't hold runs: a collective, one
-    reading a tensor's value, or one whose result's size depends on the data
-    (see _data_sized; and after one that made a tensor that is not strided),
-    and gives the trace up when an op raises an error of its own.
-    The executor then runs the block as usual,
-    which is only sound if nothing it did under tracing had an effect: so
-    the trace's record (``undo``, see undo.py) is told of each tensor an op
-    may write (stays.written), and of each generator a random op may draw
-    from, before the op runs, for the caller to take back."""
-
-    def __init__(self, undo: _undo.Undo, refuse: bool = True) -> None:
-        super().__init__()
-        self.undo = undo
-        self.refuse = refuse
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if self.refuse and (
-            func.namespace in ("c10d", "_c10d_functional")
-            or torch.Tag.data_dependent_output in func.tags
-        ):
-            raise _refuse(f"it runs {func}")
-        kwargs = kwargs or {}
-        if self.refuse and (why := _data_sized(func, args, kwargs)) is not None:
-            raise _refuse(f"it runs {func}, which {why}")
-        if torch.Tag.nondeterministic_seeded in func.tags:
-            for g in _generators(args, kwargs):
-                self.undo.draw(g)
-        for t, declared, out in _stays.written(func, args, kwargs):
-            self.undo.write(t, declared, grows=out)
-        try:
-            out = func(*args, **kwargs)
-        except _Refused:
-            raise
-        except Exception as e:
-            # The program may catch it and go another way, which is then the
-            # way of this call alone: the error may be the trace's own, or
-            # depend on the data (an index out of range). No region.
-            _refuse(f"{func} raised {type(e).__name__}")
-            raise
-        if (
-            self.refuse
-            and isinstance(out, torch.Tensor)
-            and out.layout is not torch.strided
-        ):
-            raise _refuse(f"it runs {func}, which makes a tensor that is not strided")
-        return out
+    return logtrace.merged(fn, args, kwargs)
 
 
 def _run_graph(record: Trace, repeatable: bool, call, *args):
@@ -1698,9 +605,8 @@ def _has_number(kind) -> bool:
 
 
 # How func reads a leaf of a container arg: as a graph input (a tensor,
-# checked by metadata, or a float, checked by value once the trace
-# specialized on it), or checked by value or identity.
-_TENSOR, _VALUE, _IS, _FLOAT = 0, 1, 2, 3
+# checked by metadata), or checked by value or identity.
+_TENSOR, _VALUE, _IS = 0, 1, 2
 
 
 class _Pinned:
@@ -1729,9 +635,7 @@ class _Pinned:
         return was is not None and now is was
 
 
-def _leaf_check(leaf, where, scalars=False):
-    if scalars and _is_float(leaf):
-        return (_FLOAT, None)
+def _leaf_check(leaf, where):
     if isinstance(leaf, torch.Tensor):
         return (_TENSOR, _meta(leaf, where))
     if type(leaf) in _IMMUTABLE or isinstance(leaf, torch.Size):
@@ -1741,13 +645,14 @@ def _leaf_check(leaf, where, scalars=False):
     return (_IS, _Pinned(leaf))
 
 
-def _plan(args, unused, span=False, scalars=False):
+def _plan(args, unused, span=False):
     """What the guard checks (Rust) and what func reads and checks (Python),
-    by arg: ("tensor",), ("float", value or None), ("equal", type, value) for
+    by arg: ("tensor",), ("equal", type, value) for
     an immutable value that isn't a number, ("tree", spec, leaf
     checks, a TreeChecks or None: see rust.TreeChecks) or None (nothing). Args at `unused` the block doesn't read, or
-    only passes on. With `scalars`, floats (and those in plain containers)
-    are graph inputs."""
+    only passes on. (("float", None), a float argument the entry reads
+    whatever its value, is put in by the trace that found the body only
+    computing with it: logtrace.py.)"""
     checks: list[tuple[Any, ...]] = [("grad_enabled", torch.is_grad_enabled())]
     is_checks: list[tuple[Any, ...]] = []
     plan: list[Any] = []
@@ -1763,8 +668,6 @@ def _plan(args, unused, span=False, scalars=False):
             _meta(a, f"arg {i}")
             checks.append(("tensor", i, a))
             plan.append(("tensor",))
-        elif scalars and _is_float(a):
-            plan.append(("float", None))
         elif type(a) in _SCALARS:
             checks.append(("value", i, a))
             plan.append(None)
@@ -1785,12 +688,9 @@ def _plan(args, unused, span=False, scalars=False):
                         raise _Refused(
                             f"arg {i} holds a {kind.__name__} with the key {k!r}, which can be equal to a key that is not the same"
                         )
-            plain = scalars and _plain_tree(a)
-            leaf_checks = [_leaf_check(x, f"arg {i}", plain) for x in leaves]
+            leaf_checks = [_leaf_check(x, f"arg {i}") for x in leaves]
             fast = None
-            if all(c[0] != _FLOAT for c in leaf_checks) and not any(
-                _has_number(s[2]) for s in keyed
-            ):
+            if not any(_has_number(s[2]) for s in keyed):
                 try:
                     fast = _rust().TreeChecks(a)
                 except TypeError:
@@ -1824,12 +724,12 @@ def _inputs(args, plan, why=None):
             continue
         if p[0] == "float":
             if not _is_float(a) or (
-                p[1] is not None and not _same_value(float.__float__(a), float, p[1])
+                p[1] is not None and not _same_value(a, float, p[1])
             ):
                 if why is not None:
                     why.append(f"arg {i} (float)")
                 return None
-            floats.append(float.__float__(a))
+            floats.append(a)
             continue
         if p[0] == "equal":
             if not _rust()._same(a, p[2]):
@@ -1855,28 +755,15 @@ def _inputs(args, plan, why=None):
                     inputs.append(leaf)
             elif kind == _VALUE:
                 ok = _same_value(leaf, *want)
-            elif kind == _FLOAT:
-                ok = _is_float(leaf) and (
-                    want is None or _same_value(float.__float__(leaf), float, want)
-                )
-                if ok:
-                    floats.append(float.__float__(leaf))
             else:
                 ok = want.holds(leaf)
             if not ok:
                 if why is not None:
                     why.append(
-                        f"arg {i} leaf {k} ({type(leaf).__name__}, checked by {('meta', 'value', 'identity', 'float value')[kind]})"
+                        f"arg {i} leaf {k} ({type(leaf).__name__}, checked by {('meta', 'value', 'identity')[kind]})"
                     )
                 return None
     return inputs + floats
-
-
-@functools.cache
-def _fx_wrapper_code():
-    from torch.fx._symbolic_trace import _create_wrapped_func
-
-    return _create_wrapped_func(len).__code__
 
 
 def _template(o, args, tensor_outs, objects, old):
@@ -1885,9 +772,6 @@ def _template(o, args, tensor_outs, objects, old):
     for i, a in enumerate(args):
         if o is a:
             return ("arg", i)
-    if type(o) is _Scalar:
-        tensor_outs.append(o)
-        return ("out", len(tensor_outs) - 1)
     if isinstance(o, (list, dict, set)) and id(o) in old:
         # A container that was there before the run, which the version reads
         # (from an object the guard pins) rather than makes: the same one.
@@ -2010,9 +894,6 @@ def _template(o, args, tensor_outs, objects, old):
             len(objects) - 1,
             [_template(x, args, tensor_outs, objects, old) for x in held],
         )
-    if isinstance(o, types.FunctionType) and o.__code__ is _fx_wrapper_code():
-        # A function fx.wrap registered, which make_fx patches while tracing.
-        o = inspect.unwrap(o, stop=lambda f: f.__code__ is not _fx_wrapper_code())
     if isinstance(o, types.FunctionType) and "<locals>" in o.__code__.co_qualname:
         # Maybe made by the run (a new closure each time), not pinnable.
         raise _Refused(f"an output is a local function {o.__qualname__}")
@@ -2022,6 +903,30 @@ def _template(o, args, tensor_outs, objects, old):
     # are assumed not to be reassigned, like the parameters a region holds.
     objects.append(o)
     return ("obj", len(objects) - 1)
+
+
+def _one_object(args, templates) -> list[tuple[int, int]]:
+    """``(i, j)`` for each argument ``i`` that a template of an output or of
+    a write names (``("arg", i)``: _template finds what a run hands on among
+    the arguments by which object it is, at the first place that has it) and
+    each other argument ``j`` that was that very object on the traced call.
+    The run may have taken the object from either place and a region hands
+    on the one at ``i``: it is for the calls on which the two places hold
+    one object still (func asks)."""
+    named: set[int] = set()
+    todo = [templates]
+    while todo:
+        t = todo.pop()
+        if type(t) is tuple and len(t) == 2 and type(t[0]) is str and t[0] == "arg":
+            named.add(t[1])
+        elif type(t) in (tuple, list):
+            todo.extend(t)
+    return [
+        (i, j)
+        for i in sorted(named)
+        for j, a in enumerate(args)
+        if j != i and a is args[i]
+    ]
 
 
 def _old_containers(args, depth: int = 3, limit: int = 20000) -> dict[int, Any]:
@@ -2604,7 +1509,7 @@ def _const_homes(args, consts):
     that is a parameter, a buffer or an attribute of a module among ``args``
     (or of a submodule), or an attribute of another object among them. The
     region only runs while each of those still holds its tensor: they are
-    added to its reads (see trace_region)."""
+    added to its reads (see _region_of_graph)."""
     want = {id(c): c for c in consts}
     homes = []
     if not want:
@@ -2775,7 +1680,6 @@ def _input_types(args, plan, types, consts):
             if isinstance(x, torch.Tensor):
                 out.append(_types.exact(x))
                 out[-1].made_by = _made_by(x)
-        floats.extend(_types.FloatType(c[1]) for c in p[2] if c[0] == _FLOAT)
     return out + floats + [_types.exact(c, const=True) for c in consts]
 
 
@@ -2854,7 +1758,7 @@ def _compile(
     place that says so; without a pipeline Inductor has). ``shares``:
     how the traced call's tensors stand in memory, as a key (_overlap).
     ``undeclared``: a call of the trace wrote a tensor that no schema says it
-    writes (_row_writes): no prologue then, since _split_host orders reads
+    writes (the rule table's rows): no prologue then, since _split_host orders reads
     and writes by the schemas of the graph's operators. ``unlowered``: why
     block passes are not given the graph, if the results of the traced call
     are what no lowering hands back (results.py)."""
@@ -3332,425 +2236,6 @@ def _shared_container(outs, old=()) -> bool:
     return False
 
 
-def trace_region(
-    name: str,
-    args: tuple[Any, ...],
-    unused: list[int],
-    span: bool = False,
-    types: list[Any] | None = None,
-    asked: bool = False,
-):
-    """Runs the block being traced (via torch._rust._region_body) and returns
-    (func, outputs, objects, checks, reads, quick checks, keys, writes) for
-    its region, or None. A None before
-    the body ran leaves running it to the executor. A span's region (`span`)
-    makes the checks itself. ``types``: what the VM recorded at each arg over
-    the runs before (see torch.vm.Type). ``asked``: a span a cfg pass asked
-    for (``merge_blocks``), a region however few ops it runs. The modules
-    built on the way are the engine's own (see _OwnModules)."""
-    with _OwnModules() as own:
-        return _trace_region(own, name, args, unused, span, types, asked)
-
-
-def _trace_region(
-    own: _OwnModules,
-    name: str,
-    args: tuple[Any, ...],
-    unused: list[int],
-    span: bool,
-    types: list[Any] | None,
-    asked: bool,
-):
-    _region_body, _region_reads = _rust()._region_body, _rust()._region_reads
-
-    allow = os.environ.get("TORCH_RUST_REGION_ALLOW")
-    if allow is not None and not re.search(allow, name):
-        return None
-    # A mode, a transform or a tracer of the program is to see the program's
-    # own calls: a trace under one would keep what it did, and a region makes
-    # no calls (see exec/ambient.rs: no region is entered under one either).
-    not_neutral = _rust()._not_neutral()
-    if not_neutral is not None:
-        stats["refused"] += 1
-        _traced(name, "refused", not_neutral)
-        return None
-    # The word the region will be for (exec/region.rs takes the same).
-    word = _rust()._ambient_word()
-    try:
-        checks, plan = _plan(
-            args, set(unused), span, scalars=block_pipeline is not None
-        )
-        example = _inputs(args, plan)
-        own_checks = _span_checks(checks) if span else []
-    except _Refused as e:
-        stats["refused"] += 1
-        _traced(name, "refused", str(e))
-        if DEBUG:
-            print(f"region {name}: refused: {e}")
-        return None
-    if example is None:
-        raise AssertionError(f"region {name}: the inputs don't match their own trace")
-    if os.environ.get("TORCH_RUST_REGION_DEBUG") == "2":
-        kinds = [
-            p[0] if p else ("unread" if i in unused else "checked")
-            for i, p in enumerate(plan)
-        ]
-        print(
-            f"region {name}: args {[(type(a).__name__, k) for a, k in zip(args, kinds)]}"
-        )
-
-    result: dict[str, Any] = {}
-    # The writes of the traced run to what outlives it (see torch/vm/_writes.py).
-    written = _writes.Written()
-    # The args as the call found them: a list among them may be one the body
-    # appends to, and what a region's place asks first is of the call's entry.
-    given = tuple(list(a) if type(a) is list else a for a in args)
-    Backward = torch.autograd.function.BackwardCFunction
-    if "__init__" in Backward.__dict__:
-        raise AssertionError("expected BackwardCFunction to inherit __init__")
-
-    # Whatever of the program's the tracer holds from before the body ran is
-    # counted by the engine until the trace's gate (exec/foreign.rs): an
-    # object the body lets go of dies there, where the code its death runs
-    # is seen, and not somewhere in this function.
-    keep = _rust()._region_keep
-    keep((args, given, checks, plan, example))
-    pinned = {c[1] for c in checks if c[0] == "is"}
-    unpinned = _old_containers([a for i, a in enumerate(args) if i not in pinned])
-    # By id: whether only args the guard pins hold it.
-    old: dict[int, Any] = {
-        k: k not in unpinned for k in _old_containers([args[i] for i in pinned])
-    }
-    old.update(dict.fromkeys(unpinned, False))
-    old.update(_paths(args, plan))
-    # The holders inside the args, where the call hands them over.
-    placed, unplaced = _places(args, plan)
-    n_floats = sum(1 for p in plan if p is not None and p[0] == "float") + sum(
-        1
-        for p in plan
-        if p is not None and p[0] == "tree"
-        for c in p[2]
-        if c[0] == _FLOAT
-    )
-    n_tensors = len(example) - n_floats
-    # What the traced run does to memory that outlives it (undo.py).
-    undo = _undo.Undo()
-    # The lists, dicts and sets among the args, each with what it holds as
-    # the call hands it over (see _hand_back).
-    as_given = [(a, _in_order(a)) for a in args if type(a) in (list, dict, set)]
-    locs: list[Any] = []
-    state = {"specialized": set()}
-    # The dataclass instances the run made that the region builds anew.
-    rebuilt: list[Any] = []
-
-    # What was there before the run for sure: the arguments, and what a
-    # tuple or a list among them holds.
-    roots = [*args, *(i for a in args if isinstance(a, (tuple, list)) for i in a)]
-    keep((old, unpinned, tuple(as_given), roots, placed))
-    in_vm = block_pipeline is not None
-    _skip_tracer_frames()
-    # The trace records below autocast: the graph holds the casts autocast
-    # made, and what an operator autocast treated ran with it off. Run with
-    # autocast on, its operators would be treated a second time: func runs it
-    # with the autocast keys that are on now turned off. (A region is only
-    # entered in the autocast state of its trace: see exec/reads.rs.)
-    autocast = autocast_on()
-    below_autocast = bool(autocast.raw_repr())
-
-    fx_tracers: list[PythonKeyTracer] = []
-
-    def body(*xs):
-        global _scalar_state, _trace_undo
-        fx_tracers.append(_tracer())
-        # make_fx tracks the input tensors by identity, wherever args hold them;
-        # floats are swapped for _Scalars of their placeholders.
-        call_args, restore = args, []
-        if in_vm:
-            _scalar_state = state
-        if n_floats:
-            scalars = iter(
-                [
-                    _new_scalar(v, ("input", k), frozenset([k]))
-                    for k, v in enumerate(xs[n_tensors:])
-                ]
-            )
-            call_args = tuple(
-                _substitute(a, scalars, restore, [0], locs, (i, p[0] == "tree"))
-                if _has_floats(p)
-                else a
-                for i, (a, p) in enumerate(zip(args, plan))
-            )
-        try:
-            _rust()._region_own(_writes.own(_tracer()))
-            _rust()._region_callbacks(_writes.callbacks(_tracer()))
-            # What is bound on the program's classes for the trace alone (by
-            # fx, and below): a class read under one of these names is
-            # checked on what it has once they are taken off again.
-            module = vars(torch.nn.Module)
-            fx_bound = (module.get("__call__"), module.get("__getattr__"))
-            _rust()._region_bound(
-                [f for f in fx_bound if hasattr(f, "_fx_already_patched")]
-                + [_refusing_init, applying]
-            )
-            before = _contents(call_args)
-            keep((call_args, restore, before))
-            scalar_args = (
-                _ScalarArgs(_tracer().graph) if in_vm else contextlib.nullcontext()
-            )
-            with scalar_args, _RefuseImpure(undo):
-                _trace_undo = undo
-                try:
-                    with own.program(_tracer().root):
-                        outs = _region_body(*call_args)
-                finally:
-                    _trace_undo = None
-                    result["undeclared"] = undo.undeclared
-            # The tensors fx lifted out of the body as constants are the
-            # program's too (the tracer's root module holds them). The
-            # tracer's own modules are not kept: what their death runs (a
-            # table of Dynamo's takes them out) is no code of the program's.
-            root = _tracer().root
-            lifted = [v for v in vars(root).values() if isinstance(v, torch.Tensor)]
-            keep((lifted, list(root.parameters()), list(root.buffers())))
-            # The executor goes on from where the body left off: what it did
-            # stands even if no region comes of it.
-            result["repeatable"] = undo.empty()
-            keep(undo.kept())
-            undo.clear()
-            as_given.clear()
-            # In this order (exec/reads.rs): the record of the run's writes
-            # lets go of what its stores replaced, and a finalizer that runs
-            # for it changes what it changes; then, with the stand-ins where
-            # the body found them or wrote them, what the run read that is
-            # no longer as it was read and that its own writes do not
-            # explain is noted (both in _region_settled); only then do the
-            # writes turn into what a region makes again. And which tensors
-            # are the trace's own, while it still knows: its inputs and the
-            # results of the operators it recorded.
-            _rust()._region_settled(list(fx_tracers[-1].tensor_tracker.keys()))
-            # The record is taken here; the places it wrote to keep the
-            # stand-ins until the writes are planned (below: a float inside
-            # a list the run stored is described by the stand-in it is, not
-            # by the number of this call), and are given their floats on
-            # every way out (finally).
-            written.record(_rust()._region_writes())
-            # A comprehension's loop body adds to a container it was given
-            # (which purity doesn't see): a region would skip that, unless
-            # the change is one of the writes it makes again.
-            for x, items in before.values():
-                if id(x) not in written.targets and _contents([x])[id(x)][1] != items:
-                    result["refused"] = f"it changes a {type(x).__name__} it was given"
-                    return []
-            # A container or an iterator that was there before the run is
-            # handed back as the object it is, never as a copy, whatever the
-            # run came by it through; and so is one the run stored into
-            # something that outlives it (a region makes that write again).
-            tensor_outs: list[Any] = []
-            objects: list[Any] = []
-
-            def made(x):
-                # What a region builds anew, or what dies with the run.
-                kind = isinstance(x, (list, dict, set)) or _init_fields(x)
-                return bool(kind) and _rust()._region_made(x)
-
-            try:
-                stored = [
-                    v
-                    for _, target, vs in written.recorded
-                    if not made(target)
-                    for v in vs
-                ]
-                handed = [*outs, *stored]
-                result["held"] = _held(handed, old, roots, call_args, pinned, rebuilt)
-            except _Refused as e:
-                result["refused"] = str(e)
-                return []
-            # (A block that ends in front of a call hands on what the call
-            # is to be handed, next to its locals: `out.append(y)` with the
-            # list `out` made in the block.)
-            if _shared_container(outs, old):
-                result["refused"] = "its outputs share a container"
-                return []
-
-            def describe(o):
-                return _template(o, call_args, tensor_outs, objects, old)
-
-            try:
-                result["outputs"] = [describe(o) for o in outs]
-                written.plan(
-                    outs, call_args, old, objects, describe, _shared_container, made
-                )
-            except (_Refused, _writes.Unrepeatable) as e:
-                result["refused"] = str(e)
-                return []
-            result["objects"] = objects
-            result["tensors"] = tensor_outs
-            return tensor_outs
-        finally:
-            _scalar_state = None
-            try:
-                # A body that ran to its end stands, whatever becomes of the
-                # trace (an error of the code above, an interrupt): on every
-                # way out, what it wrote holds plain values.
-                if _rust()._region_stood():
-                    if written.taken:
-                        written.finish(_plain_result)
-                    else:
-                        written.take(_rust()._region_writes(), _plain_result)
-            except BaseException as e:
-                # A place that keeps a stand-in: the executor raises this
-                # in the program (exec/writes.rs's stood).
-                _rust()._region_not_plain(e)
-                raise
-            finally:
-                for container, k, v, stand_in in reversed(restore):
-                    # Only where the stand-in still is: a slot the body wrote
-                    # to (or took out) keeps what the body left there.
-                    try:
-                        if container[k] is stand_in:
-                            container[k] = v
-                    except (KeyError, IndexError):
-                        pass
-
-    applying = classmethod(_tracing_apply)
-    Backward.__init__ = _refusing_init
-    torch.autograd.Function.apply = applying
-    try:
-        # An explicit (empty) table: without one make_fx turns `detach` into
-        # an alias, and the region's graph, which autograd differentiates
-        # again when it runs, would let gradients through where the program
-        # cut them.
-        gm = make_fx(body, decomposition_table={}, tracing_mode="real")(*example)
-    except Exception as e:
-        # The executor runs the block again from its start: what the trace
-        # wrote in place and drew is taken back first, the last first (the
-        # block's writes and draws are then the ones eager makes, once).
-        # Not for a body that ran to its end: its run stands, and the
-        # executor goes on behind it, whatever failed here afterwards.
-        if not _rust()._region_stood():
-            undo.back()
-            _hand_back(as_given)
-        if _shadow.on():
-            _shadow.gave_up(name, example, n_tensors, e)
-        if isinstance(e, _Refused):
-            _traced(name, "not yet" if e.later else "refused", str(e))
-        else:
-            _traced(name, "gave up", f"{type(e).__name__}: {e}")
-        raise
-    finally:
-        del Backward.__init__
-        torch.autograd.Function.apply = _function_apply
-        # fx tracks the tensors of the traced call by weak reference, each
-        # with a callback (Python code) for the tensor's death, and the
-        # tracker lives on in garbage until the collector next runs. Until
-        # then a tensor of the program's that dies would run the callback
-        # under whichever instruction of the program is running, and the
-        # executor would take it for something that instruction does.
-        for tracer in fx_tracers:
-            tracer.tensor_tracker.clear()
-            tracer.script_object_tracker.clear()
-    stats["traced"] += 1
-    # What the body read from outside its args (see exec/reads.rs).
-    reads, unchecked = _region_reads(_tree_holders(args, plan))
-    # A container the region hands back as it is, and an object it writes to
-    # and holds itself, are the right ones on a later call only if what the
-    # run read leads to them.
-    unchecked = (
-        unchecked
-        or _lost(reads, result.get("held", ()), roots)
-        or written.unreachable(reads, roots)
-    )
-    if reads is None and unchecked is None:
-        unchecked = "its reads were not recorded"
-    if unchecked is not None:
-        result.setdefault("refused", unchecked)
-    # Whether the code is planned again with its regions ending in front of
-    # the read: the place as it is goes, and gets no row.
-    cut_at_read = False
-    if _DATA in state["specialized"]:
-        result["refused"] = "it branches on a value it reads from a tensor"
-        cut_at_read = _rust()._region_value_needed()
-    elif in_vm:
-        result["arithmetic"] = _arithmetic(
-            _scalars_to_nodes(
-                gm, list(gm.graph.find_nodes(op="placeholder"))[n_tensors:], state
-            )
-        )
-        for k in state["specialized"]:
-            (i, leaf), value = locs[k], example[n_tensors + k]
-            where = f"arg {i}" if leaf is None else f"arg {i}, leaf {leaf}"
-            result.setdefault("values", []).append(f"{where} (float) == {value!r}")
-            if leaf is None:
-                plan[i] = ("float", value)
-            else:
-                plan[i][2][leaf] = (_FLOAT, value)
-    if _shadow.on():
-        _shadow.meter(name, gm, example, n_tensors, result)
-    if "refused" in result:
-        stats["refused"] += 1
-        if not cut_at_read:
-            _traced(name, "refused", result["refused"])
-        if DEBUG:
-            print(f"region {name}: refused: {result['refused']}")
-        return None
-    # A parameter only dead code reads would still be an input whose
-    # AccumulateGrad the backward runs (with no gradient), which DDP counts as
-    # the parameter being used, unlike eager: dead code's parameters are
-    # dropped (AOT lifts every parameter of the module), and an input nothing
-    # reads goes in detached.
-    # (A call that writes to an argument its schema does not mark is not
-    # dead when nothing reads its results: stays.UNDECLARED.)
-    gm.graph.eliminate_dead_code(lambda n: n.is_impure() or _stays.unmarked(n))
-    gm.recompile()
-    read = {n.target for n in gm.graph.find_nodes(op="get_attr")}
-    for k in [*gm._parameters, *gm._buffers]:
-        if k not in read:
-            delattr(gm, k)
-    # Of the inputs that are one tensor the trace, which knows a tensor by its
-    # identity, read the last: the others are that tensor too, not unread.
-    pairs = list(zip(gm.graph.find_nodes(op="placeholder"), example))
-    used = {id(x) for n, x in pairs if n.users}
-    is_tensor = [isinstance(n.meta.get("val"), torch.Tensor) for n, _ in pairs]
-    unread = [i for i, (_, x) in enumerate(pairs) if is_tensor[i] and id(x) not in used]
-    ops = [n for n in gm.graph.nodes if n.op == "call_function"]
-    if any(n.target in _SKIP_OPS and not (in_vm and _cpu_read(n)) for n in ops):
-        stats["refused"] += 1
-        _traced(name, "refused", "it reads a tensor's value")
-        if DEBUG:
-            print(f"region {name}: refused: reads a tensor's value")
-        return None
-    n_ops = sum(1 for n in ops if n.target is not operator.getitem)
-    if n_ops < MIN_OPS and not asked:
-        stats["small"] += 1
-        _traced(name, "too small", f"{n_ops} ops, fewer than {MIN_OPS}", ops=n_ops)
-        if DEBUG:
-            print(f"region {name}: {n_ops} ops, too small")
-        return None
-    return _region_of_graph(
-        name=name,
-        gm=gm,
-        example=example,
-        n_tensors=n_tensors,
-        args=args,
-        plan=plan,
-        types=types,
-        reads=reads,
-        result=result,
-        written=written,
-        n_ops=n_ops,
-        own_checks=own_checks,
-        unread=unread,
-        rebuilt=rebuilt,
-        placed=placed,
-        unplaced=unplaced,
-        word=word,
-        autocast=autocast,
-        below_autocast=below_autocast,
-        given=given,
-        checks=checks,
-    )
-
-
 def _region_of_graph(
     *,
     name,
@@ -3776,8 +2261,8 @@ def _region_of_graph(
     checks,
 ):
     """The region of a traced call's graph, or None with the place's row
-    written: the end of every trace, whichever way its graph was made
-    (make_fx in ``_trace_region``, the operator log in logtrace.py).
+    written: the end of every trace (logtrace.py, whose graph is built from
+    the operator log).
     ``example``: the graph's inputs, the first ``n_tensors`` of them
     tensors. ``result``: of the traced call, "tensors" (its results),
     "outputs" and "objects" (their description), and where given
@@ -3785,7 +2270,7 @@ def _region_of_graph(
     graph's scalar inputs computed from a call's float arguments, or None:
     a miss; logtrace.py). The other
     arguments are what the trace read before its body ran, by the names
-    ``_trace_region`` has for them."""
+    logtrace.py has for them."""
     lowered = block_pipeline is None or not block_pipeline.as_traced
     try:
         consts = _lift_constants(gm)
@@ -3916,6 +2401,13 @@ def _region_of_graph(
     if COUNT:
         name = f"{name} {n_ops}ops"
 
+    # The places of the arguments that held one object, one of which the
+    # outputs or the writes name.
+    one = _one_object(args, (result["outputs"], written.templates))
+    # The objects the writes go to that are an argument or held by the
+    # region, each with the class its trace found it of (_writes.Written).
+    held = result["objects"]
+    targets = [(w, cls) for w, cls in written.classes if w[0] in ("arg", "obj")]
     arithmetic = result.get("arithmetic")
     scalars = result.get("floats")
     # The graph as traced: what a pass made of it raises errors of its own.
@@ -3931,6 +2423,15 @@ def _region_of_graph(
             return None
         why = [] if DEBUG else None
         inputs = _inputs(region_args, plan, why)
+        if inputs is not None and any(
+            region_args[j] is not region_args[i] for i, j in one
+        ):
+            inputs, why = None, ["which of its arguments' objects are one object"]
+        if inputs is not None and any(
+            type(region_args[k] if kind == "arg" else held[k]) is not cls()
+            for (kind, k), cls in targets
+        ):
+            inputs, why = None, ["the class of an object it stores into"]
         if inputs is not None and identity is not None:
             if not identity.holds(region_args):
                 inputs, why = None, ["which of its arguments' objects are one object"]

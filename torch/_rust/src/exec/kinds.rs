@@ -42,7 +42,7 @@ use std::ops::Range;
 use pyo3::ffi::PyObject;
 
 use super::types::{self, Ty};
-use super::{opcodes, scalars, Op, Prepared, ValueId};
+use super::{opcodes, Op, Prepared, ValueId};
 use super::locks::Mutex;
 
 // The kinds of every operand of one instruction, as one verdict found them
@@ -124,7 +124,7 @@ impl Shown {
         // thread adds after the copy is not in it: the operand is then
         // named, and the trace refused, as if this thread had asked a
         // moment earlier.)
-        let by_class: Vec<usize> = at.filter(|i| !objs[*i].is_null() && !scalars::stand_in(objs[*i]) && types::by_class(objs[*i], inplace)).collect();
+        let by_class: Vec<usize> = at.filter(|i| !objs[*i].is_null() && types::by_class(objs[*i], inplace)).collect();
         if by_class.is_empty() {
             return None;
         }

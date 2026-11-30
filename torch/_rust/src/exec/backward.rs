@@ -83,10 +83,5 @@ pub unsafe fn is(callable: *mut PyObject) -> bool {
     !owner.is_null() && ffi::PyObject_TypeCheck(owner, class as *mut ffi::PyTypeObject) != 0 && tr_bound_function(callable) as usize == run
 }
 
-// Refuses the trace running on this thread where its body calls the engine.
-pub fn refuse() {
-    super::region::refuse(unsafe { Python::assume_attached() }, WHY, false);
-}
-
-// Why a trace ends at a backward (TORCH_RUST_TRACE=log abandons with it).
+// Why a trace ends at a backward (it is abandoned with it).
 pub const WHY: &str = "it runs a backward, which writes .grad and frees the graph it went through";

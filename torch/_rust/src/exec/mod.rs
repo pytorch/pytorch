@@ -41,7 +41,6 @@ pub mod reads;
 pub mod region;
 mod rows;
 pub mod rules;
-pub mod scalars;
 mod run;
 mod shown;
 mod spans;
@@ -1194,9 +1193,10 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     let gen_frame = tr_frame_owned_by_generator(frame) != 0;
     let own = gen_frame && own::take(frame);
     // A frame under a trace that no instruction of the traced body called
-    // (foreign.rs): the trace is no region, unless the frame is one of the
-    // trace's own callbacks (the guard lives while it runs).
-    let _callback = if foreign::judged(ACTIVE.get() != 0) { foreign::entered(frame) } else { None };
+    // (foreign.rs): the trace is no region.
+    if foreign::judged(ACTIVE.get() != 0) {
+        foreign::entered(frame);
+    }
     if ACTIVE.get() == 0 {
         return prev(tstate, frame, throwflag);
     }
@@ -1311,10 +1311,10 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
         if hook {
             return Runs::Hook;
         }
-        // TORCH_RUST_TRACE=log: what a collection's callback runs is no
+        // What a collection's callback runs is no
         // operator of the traced body's: the body's window is abandoned
         // before it runs.
-        if tracing && trace_switch::log() && reads::on() {
+        if tracing && reads::on() {
             trace_switch::abandon("a callback of the collector ran while its body ran: its operators are none of the body's", false);
         }
         return Runs::CPython { deep: true };

@@ -38,31 +38,17 @@ pub(super) unsafe fn writing_call(row: &Row, what: &What, site: &Site) -> Result
     writes_of(row, what, site).map(|_| ())
 }
 
-// Hands the tensors that a call with the row `row` writes, and whether it
-// draws from the default generators, to the trace that
-// is running, before the call runs (covered::step, for the trace of today's
-// engine; not a part of the license: the recorder asks the same rows). The
-// trace's record of its writes is told of each (torch._rust_inductor
-// ._row_writes, undo.py: Python, outside the executor): given up, the trace
-// undoes its writes, the last first; and it no longer takes its body for
-// one that leaves nothing behind. Err if the trace did not take them: the
-// call then runs under no trace.
+// Tells the trace that is running, before a call with the row `row` runs
+// (covered::step; not a part of the license: the recorder asks the same
+// rows), that the call writes an operand or draws from the default
+// generators: it no longer takes its body for one that leaves nothing
+// behind. Nothing is undone, so no tensor is handed over. Err: the row's
+// writes cannot be said of this call, and it runs under no trace.
 pub unsafe fn hand_over(row: &Row, what: &What, site: &Site) -> Result<(), String> {
-    let Some((tensors, declared)) = writes_of(row, what, site)? else { return Ok(()) };
-    // TORCH_RUST_TRACE=log: nothing is undone, so no tensor is handed
-    // over; the trace is told that its run writes or draws.
-    if crate::exec::trace_switch::log() {
-        let _ = (tensors, declared);
+    if writes_of(row, what, site)?.is_some() {
         crate::exec::trace_switch::wrote();
-        return Ok(());
     }
-    let py = Python::assume_attached();
-    let handed = pyo3::types::PyList::new(py, tensors.into_iter().map(|t| Bound::from_borrowed_ptr(py, t))).map_err(|_| "the tensors it writes could not be listed".to_string())?;
-    let flag = |b: bool| pyo3::types::PyBool::new(py, b).to_owned().into_any();
-    match scalars::tell(py, "_row_writes", vec![handed.into_any(), flag(declared), flag(matches!(row.writes, Write::Draws(_)))]) {
-        Some(_) => Ok(()),
-        None => Err("the trace did not take the tensors it writes, or the generators it draws from".into()),
-    }
+    Ok(())
 }
 
 // Whether every row of the member `f` calls says that the call only

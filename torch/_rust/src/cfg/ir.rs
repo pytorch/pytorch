@@ -686,11 +686,9 @@ pub struct Span {
     pub blocks: Vec<BlockId>,
     // Those never seen run: a trace that runs one gives up.
     pub never: Vec<BlockId>,
-    // The locals it may read before writing them, and those it writes that
-    // may be read after it.
-    pub live_in: Vec<u32>,
+    // The locals it writes that may be read after it.
     pub live_out: Vec<u32>,
-    // The region's args: live_in's locals, or for one the span only reads
+    // The region's args: the locals it may read before writing them, or for one the span only reads
     // attributes of, those attributes (read on entry: nothing it runs can
     // change them), as (slot, Some(name index)); then the contents of the
     // cells it reads (it writes none), as (slot, Some(CELL)).

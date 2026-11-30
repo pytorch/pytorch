@@ -19,7 +19,6 @@ pub struct Found {
     pub entry: BlockId,
     pub exit: Option<BlockId>,
     pub never: Vec<BlockId>,
-    pub live_in: Vec<u32>,
     pub live_out: Vec<u32>,
     pub inputs: Vec<(u32, Option<u32>)>,
     pub passed: Vec<u32>,
@@ -434,7 +433,7 @@ pub fn find(
         let passed = passed_on(cfg, &seen_blocks, e, exit);
         why(e, &format!("span to {:?}, {} blocks, {work} ops", exit.map(|x| x.0), seen_blocks.len()));
         used.extend(r.iter().copied());
-        found.push(Found { entry: e, exit, never: r.iter().copied().filter(|b| never(*b)).collect(), live_in, live_out, inputs, passed, asked: forced_exit.is_some() });
+        found.push(Found { entry: e, exit, never: r.iter().copied().filter(|b| never(*b)).collect(), live_out, inputs, passed, asked: forced_exit.is_some() });
     }
     found
 }
@@ -621,7 +620,6 @@ pub fn place(cfg: &Cfg, found: Vec<Found>, renumbered: &[Option<BlockId>], qualn
             exit,
             blocks,
             never,
-            live_in: f.live_in,
             live_out: f.live_out,
             inputs: f.inputs,
             passed: f.passed,

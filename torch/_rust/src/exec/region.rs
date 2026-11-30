@@ -1,9 +1,9 @@
 // Regions: a pure block's version compiled as one graph.
 //
 // Once a pure block's (unguarded beyond the optimizer's own checks) version
-// has run often enough, its next run is traced: torch._rust_inductor's
-// trace_region runs the body (through _region_body) under make_fx on the
-// real inputs, and hands the aten graph to a backend (Inductor). The block
+// has run often enough, its next run is traced: it is an ordinary run under
+// a window of the operator log, and torch._rust_inductor's logtrace builds
+// the aten graph from the log and hands it to a backend (Inductor). The block
 // then gets a version in front of the others whose guard adds what the trace
 // depended on (each tensor's dtype, device, sizes, strides and requires_grad,
 // each scalar's value, each object's identity, grad mode) and whose body is
@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::PyTuple;
 
 use crate::bindings::ffi as tffi;
 use crate::cfg::ir::{Check, RegionOut, RegionSpec};
@@ -146,93 +146,7 @@ pub unsafe fn observe(types: &mut Vec<Slot>, args: &[*mut PyObject]) {
 pub type Body<'a> = dyn FnMut(&[*mut PyObject]) -> Result<Vec<*mut PyObject>, ()> + 'a;
 
 thread_local! {
-    static BODY: Cell<Option<*mut Body<'static>>> = const { Cell::new(None) };
     static TRACING: Cell<bool> = const { Cell::new(false) };
-    // Whether the body of the trace on this thread ran to its end: its run
-    // stands, whatever becomes of the trace (see _region_body, trace).
-    static STOOD: Cell<bool> = const { Cell::new(false) };
-    // The exception by which the trace running on this thread was refused
-    // while its body ran (see _region_refuse).
-    static REFUSAL: std::cell::RefCell<Option<Py<PyAny>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The trace running on this thread is refused, by `why`, an exception the
-/// caller raises into the traced code right after. That code may catch it
-/// and go on: from here on the body is no run of the program's, so when it
-/// ends without an error the executor raises `why` again, and the block
-/// runs as it is.
-#[pyfunction]
-pub fn _region_refuse(why: Py<PyAny>) {
-    REFUSAL.with_borrow_mut(|r| {
-        r.get_or_insert(why);
-    });
-}
-
-/// The trace running on this thread is given up and the executor runs its
-/// code again: takes back what the body stored or appended (see writes.rs;
-/// region::trace, which does so for every trace that is given up, then
-/// finds nothing left to take back; the executor raises the error of a
-/// write that could not be), and returns the addresses of the containers
-/// its instructions filled in place (see covered.rs), for the tracer to
-/// give those among its args back what they held
-/// (torch._rust_inductor._hand_back), which must come after the writes are
-/// taken back. Nothing dies here: the records of the writes are parked
-/// until the trace's gate.
-#[pyfunction]
-pub fn _region_given_up() -> Vec<usize> {
-    super::writes::take_back();
-    super::covered::filled()
-}
-
-/// Whether the body of the trace running on this thread ran to its end:
-/// its run then stands, whatever becomes of the trace, and what it wrote
-/// with the tracer's stand-ins in it is the tracer's to make plain
-/// (torch/vm/_writes.py) on every way out of its code.
-#[pyfunction]
-pub fn _region_stood() -> bool {
-    STOOD.get()
-}
-
-// Refuses the trace running on this thread from the executor, in place of
-// what its body was about to do: the refusal (`why`: "it ...", as any) is
-// the error raised there. `later`: the place is traced again (see
-// covered.rs), which torch.vm.regions shows as "not yet".
-pub fn refuse(py: Python<'_>, why: &str, later: bool) {
-    match crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_refuse", (why, later))) {
-        Ok(e) => PyErr::from_value(e).restore(py),
-        Err(e) => e.restore(py),
-    }
-}
-
-// Asked when a traced body is over, of what it hands on (`outs`, borrowed,
-// NULL allowed): a stand-in for a float kept where `plain` cannot give the
-// float back refuses the trace (torch._rust_inductor._kept_by says where),
-// so that the run does not stand and the program never gets the stand-in.
-// No exception is left set.
-pub unsafe fn kept(outs: &[*mut PyObject]) {
-    let py = Python::assume_attached();
-    let handed: Vec<Bound<'_, PyAny>> = outs.iter().filter(|o| !o.is_null()).map(|o| Bound::from_borrowed_ptr(py, *o)).collect();
-    let handed = PyList::new(py, handed);
-    let by = super::outside_executor(|| {
-        handed.and_then(|l| crate::exec::interp::module(py, "torch._rust_inductor")?.call_method1("_kept_by", (l,))).and_then(|k| k.extract::<Option<String>>())
-    });
-    if let Ok(Some(class)) = by {
-        refuse(py, &format!("it hands a float argument on in a {class}, which a region cannot make again"), false);
-        ffi::PyErr_Clear();
-    }
-}
-
-// Whether the trace that runs (or the last that ran) on this thread was
-// refused while its body ran.
-pub fn refused() -> bool {
-    REFUSAL.with_borrow(|r| r.is_some())
-}
-
-// Raises the refusal again, for a body that went on past it.
-pub fn raise_refusal(py: Python<'_>) {
-    if let Some(why) = REFUSAL.with_borrow(|r| r.as_ref().map(|w| w.clone_ref(py))) {
-        PyErr::from_value(why.into_bound(py)).restore(py);
-    }
 }
 
 // Whether a trace is running on this thread: its tracer records what the
@@ -252,69 +166,9 @@ pub fn engaged() -> bool {
     TRACING.get() || super::foreign::closing()
 }
 
-// While a region is traced, the floats it computes with are instances of a
-// float subclass (torch._rust_inductor._Scalar), so that the arithmetic on
-// them is recorded. The traced run is also the call's own run, so what it
-// leaves behind (a block's outputs; a span's locals, stack values and return
-// value) is given to the program as floats: `o` (borrowed, NULL allowed) with
-// each such instance replaced by the float it is, in `o` itself and in the
-// exact tuples, lists and dicts it holds. A new reference, to `o` where there
-// was nothing to replace.
-pub unsafe fn plain(o: *mut PyObject) -> *mut PyObject {
-    if o.is_null() {
-        return o;
-    }
-    let py = Python::assume_attached();
-    let made = crate::exec::interp::module(py, "torch._rust_inductor")
-        .and_then(|m| m.getattr("_plain_result"))
-        .and_then(|f| f.call1((Bound::from_borrowed_ptr(py, o),)));
-    match made {
-        Ok(x) => x.into_ptr(),
-        Err(_) => {
-            ffi::PyErr_Clear();
-            ffi::Py_INCREF(o);
-            o
-        }
-    }
-}
-
 fn null_sentinel(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     static NULL: super::locks::Once<Py<PyAny>> = super::locks::Once::lazy();
     NULL.get_or_try_init(|| Ok::<_, PyErr>(crate::exec::interp::module(py, "torch._rust_inductor")?.getattr("NULL")?.unbind())).map(|n| n.bind(py).clone())
-}
-
-/// Runs the body of the block being traced (see torch._rust_inductor), once.
-#[pyfunction]
-#[pyo3(signature = (*args))]
-pub fn _region_body<'py>(py: Python<'py>, args: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyTuple>> {
-    let Some(body) = BODY.take() else {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err("no region body is being traced"));
-    };
-    let null = null_sentinel(py)?;
-    let objs: Vec<*mut PyObject> = args.iter().map(|a| if a.is(&null) { std::ptr::null_mut() } else { a.as_ptr() }).collect();
-    // The trace runs outside the executor; the body runs in it again, so
-    // that the frames it enters are the executor's and what they read is
-    // recorded (see reads.rs).
-    let outs = {
-        let _exec = super::ExecGuard::new();
-        let _recording = super::reads::Recording::start();
-        let _shadow = super::trace_switch::Shadow::begin();
-        unsafe { (*body)(&objs) }
-    };
-    STOOD.set(outs.is_ok());
-    match outs {
-        Ok(outs) => {
-            // (Counted until the trace's gate, like everything the tracer's
-            // Python code is handed: foreign.rs.)
-            outs.iter().for_each(|o| unsafe { super::foreign::keep(*o) });
-            let items: Vec<Bound<'py, PyAny>> = outs
-                .into_iter()
-                .map(|o| unsafe { Bound::from_owned_ptr_or_opt(py, o) }.unwrap_or_else(|| null.clone()))
-                .collect();
-            PyTuple::new(py, items)
-        }
-        Err(()) => Err(PyErr::fetch(py)),
-    }
 }
 
 // A check a variant makes of its place's args (by position), beyond those of
@@ -833,110 +687,15 @@ unsafe fn parse_facts(keys: &[Bound<'_, PyTuple>]) -> PyResult<(Vec<(Pos, u64)>,
 // first), the region makes all its checks itself; with `asked` (a span a cfg
 // pass asked for) it is a region however few ops it runs.
 // With the result, the guard under which no trace begins: the caller keeps
-// it until it has read what the trace left for it (whether it was refused,
-// covered::later, writes::undo and writes::stood).
+// it until it has read what the trace left for it (whether it was
+// abandoned, covered::later).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn trace(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> (PyResult<Option<Traced>>, super::foreign::Closing) {
     let closing = super::foreign::Closing::start();
-    (trace_closed(name, args, types, unread, span, asked, f, body), closing)
+    (trace_log(name, args, types, unread, span, asked, f, body), closing)
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> PyResult<Option<Traced>> {
-    if super::trace_switch::log() {
-        return trace_log(name, args, types, unread, span, asked, f, body);
-    }
-    let py = Python::assume_attached();
-    let null = null_sentinel(py)?;
-    // The word the region is for: read here, before anything of the trace
-    // runs. A thread without one is not traced (the tracer says why: it is
-    // not neutral).
-    let word = super::ambient::word();
-    let items: Vec<Bound<'_, PyAny>> =
-        args.iter().map(|a| Bound::from_borrowed_ptr_or_opt(py, *a).unwrap_or_else(|| null.clone())).collect();
-    let n_args = args.len();
-    let args = PyTuple::new(py, items)?;
-    let types = (0..args.len())
-        .map(|i| match types.get(i).and_then(|s| s.ty.as_ref()) {
-            Some(t) => t.to_py(py),
-            None => Ok(py.None().into_bound(py)),
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let body: *mut Body<'_> = body;
-    BODY.set(Some(std::mem::transmute::<*mut Body<'_>, *mut Body<'static>>(body)));
-    TRACING.set(true);
-    STOOD.set(false);
-    REFUSAL.set(None);
-    super::reads::begin();
-    super::backward::init();
-    super::writes::begin();
-    super::hist::begin();
-    let r = crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("trace_region", (name, &args, unread.to_vec(), span, types, asked)));
-    let made = {
-        // What the trace still holds goes here (the reads of a trace that
-        // came to nothing, the tracer's result but for what the region
-        // keeps), where a frame run by a release is seen (foreign.rs).
-        let _releasing = super::foreign::Releasing::start();
-        // A body that did not run to its end is no run of the program's:
-        // the executor runs its code again, and what the trace wrote is
-        // taken back here, in front of everything the trace lets go of
-        // (the tracer has done so already where it had containers to give
-        // back: _region_given_up). A body that ran to its end stands, and
-        // its writes with it.
-        if !STOOD.get() {
-            super::writes::take_back();
-        }
-        super::reads::end();
-        TRACING.set(false);
-        BODY.set(None);
-        // A refusal is asked about until the next trace begins (see refused):
-        // what it keeps then is its text, not the frames it was raised through
-        // and the tensors in them.
-        REFUSAL.with_borrow(|e| {
-            if let Some(e) = e {
-                ffi::PyException_SetTraceback(e.as_ptr(), ffi::Py_None());
-                ffi::PyException_SetContext(e.as_ptr(), std::ptr::null_mut());
-            }
-        });
-        let made = r.and_then(|r| traced(name, r, n_args, span, f, word));
-        drop(args);
-        made
-    };
-    // THE GATE: nothing the trace held is released behind this line, so it
-    // is the one moment at which what a region will ask at its next entry
-    // can be compared with what IS. WHAT A REGION RESTS ON, from here:
-    //   1. No frame ran since the body's first instruction that no
-    //      instruction of the body called, whatever let go of the object it
-    //      ran for (foreign.rs). Such a frame is code of the program's that
-    //      the region would leave out.
-    //   2. With everything let go of, the thread is in the state the trace
-    //      began in, the objects the region is found by live, and each of
-    //      its reads is as it was read or as the run's own recorded writes
-    //      left it (Variant::parted). Code that a death runs WITHOUT a
-    //      frame (a C callable as the callback of a weak reference) is seen
-    //      by nothing; what it changed of what the region checks is found
-    //      here, whenever the object died: under the body, where the
-    //      comparisons of _region_settled found it too, or behind them,
-    //      when the trace let go of what it still held.
-    // What neither gives: code a death runs without a frame that changes
-    // nothing the region checks; what such code does to the call's
-    // arguments (Variant::parted says why they are not asked); a death the
-    // REGION puts off, by what it counts itself (its constants, the
-    // objects its writes are made on).
-    let why = super::foreign::gate();
-    match made? {
-        Some(made) => match why.or_else(|| made.variant.parted()) {
-            Some(why) => {
-                crate::exec::interp::module(py, "torch._rust_inductor")?.call_method1("_unmade", (made.variant.spec.func.clone_ref(py), why))?;
-                Ok(None)
-            }
-            None => Ok(Some(made)),
-        },
-        None => Ok(None),
-    }
-}
-
-// TORCH_RUST_TRACE=log. The trace of a place as an ORDINARY RUN of its body:
+// The trace of a place as an ORDINARY RUN of its body:
 //   1. the tracer's `begin` (torch/_rust_inductor/logtrace.py), outside the
 //      executor and before anything of the body runs: what the place's
 //      region will check of a call's args, read off the args as the call
@@ -954,7 +713,7 @@ unsafe fn trace_closed(name: &str, args: &[*mut PyObject], types: &[Slot], unrea
 //      the log and the body's outputs, or says why there is none: the body
 //      was left by an exception, the trace was abandoned on the way
 //      (trace_switch::abandon), the log is no graph (build.py), or any
-//      reason today's trace has behind its body.
+//      reason the tracer has behind its body.
 // Then the gate, as for any trace. An exception of the program's is put
 // aside while the tracer's code and the gate run and is set again as the
 // last thing: the caller finds it as the body left it.
@@ -975,8 +734,6 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
         .collect::<PyResult<Vec<_>>>()?;
     let tracer = super::interp::module(py, "torch._rust_inductor.logtrace")?;
     TRACING.set(true);
-    STOOD.set(false);
-    REFUSAL.set(None);
     super::trace_switch::begin();
     super::reads::begin();
     super::backward::init();
@@ -1008,7 +765,6 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
         };
         // (Taken on every way out: the table holds floats of the run.)
         let floats = super::floats::take(py);
-        STOOD.set(outs.is_ok());
         let gone = super::trace_switch::why();
         let (why, later) = gone.map_or((None, false), |(why, later)| (Some(why), later));
         let (handed, left) = match outs {
@@ -1049,7 +805,27 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
         drop(args);
         made
     };
-    // THE GATE (see trace_closed).
+    // THE GATE: nothing the trace held is released behind this line, so it
+    // is the one moment at which what a region will ask at its next entry
+    // can be compared with what IS. WHAT A REGION RESTS ON, from here:
+    //   1. No frame ran since the body's first instruction that no
+    //      instruction of the body called, whatever let go of the object it
+    //      ran for (foreign.rs). Such a frame is code of the program's that
+    //      the region would leave out.
+    //   2. With everything let go of, the thread is in the state the trace
+    //      began in, the objects the region is found by live, and each of
+    //      its reads is as it was read or as the run's own recorded writes
+    //      left it (Variant::parted). Code that a death runs WITHOUT a
+    //      frame (a C callable as the callback of a weak reference) is seen
+    //      by nothing; what it changed of what the region checks is found
+    //      here, whenever the object died: under the body, where the
+    //      comparisons of _region_settled found it too, or behind them,
+    //      when the trace let go of what it still held.
+    // What neither gives: code a death runs without a frame that changes
+    // nothing the region checks; what such code does to the call's
+    // arguments (Variant::parted says why they are not asked); a death the
+    // REGION puts off, by what it counts itself (its constants, the
+    // objects its writes are made on).
     let why = super::foreign::gate();
     let made = match made {
         Ok(Some(made)) => match why.or_else(|| made.variant.parted()) {

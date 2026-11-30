@@ -15,6 +15,17 @@
 // Guarantees: `asks` is Some(why), and the caller abandons the trace before
 // the instruction runs, for
 //   - `is` and `is not` between two exact floats;
+//   - `is` and `is not` between two objects of one exact class whose objects
+//     a region does not know apart either: an int, a str, a bytes, a tuple,
+//     a torch.Size or a torch.device (compared by value: exact.rs), and a
+//     list, a dict or a set (found by where it is among the arguments),
+//     unless the run made one of the two (made.rs: such a one is no object
+//     that was there before) or its reads lead to one of the two from
+//     outside the arguments (reads::led_to: the region's reads hold to that
+//     object, and identity.rs says of every holder inside the arguments
+//     whether it is that one). Two objects of two classes are never one,
+//     and an object of any other class is None, True or False, or is
+//     compared by which object it is wherever a region checks it;
 //   - an instruction that is handed a NaN (an exact float operand, or one
 //     inside an exact tuple, list, dict or set that is an operand), unless
 //     the instruction only moves its operands or reads a float operand's
@@ -32,8 +43,8 @@
 //
 // May not assume: that it sees a float that C code comes by another way (an
 // attribute of an operand, a container of another class, deeper than DEPTH);
-// that an int is asked about (see the test class: two equal ints that are
-// two objects are told apart by the entry).
+// that C code which tells two objects apart is seen (`id`, `operator.is_`:
+// the rule table takes neither into a region).
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -48,6 +59,7 @@ const DEPTH: usize = 16;
 const ITEMS: u32 = 65536;
 
 pub const IS: &str = "it asks which object a float argument is (`is` between two floats), and a region knows a float by its value";
+pub const ONE: &str = "it asks which object a value is (`is` between two ints, strs or tuples, or two containers that its run neither made nor read from outside its arguments), and a region knows such an object by its value or by where it is among the arguments";
 pub const NAN: &str = "it hands a NaN to code that tells objects apart before it compares values (a container's comparison, a hash), and a region knows a float by its value";
 
 // Whether `o` is or holds a NaN; `left`: how many more items are looked at,
@@ -106,7 +118,17 @@ unsafe fn python(callee: Option<*mut PyObject>) -> bool {
 pub unsafe fn asks(ins: &Instr, callee: Option<*mut PyObject>, operands: &[*mut PyObject]) -> Option<&'static str> {
     use opcodes::*;
     if matches!(ins.op, Op::Bytecode { opcode: IS_OP, .. }) {
-        return (operands.len() == 2 && operands.iter().all(|o| !o.is_null() && ffi::PyFloat_CheckExact(*o) != 0)).then_some(IS);
+        let &[a, b] = operands else { return None };
+        if a.is_null() || b.is_null() || ffi::Py_TYPE(a) != ffi::Py_TYPE(b) {
+            return None;
+        }
+        if ffi::PyFloat_CheckExact(a) != 0 {
+            return Some(IS);
+        }
+        let held = ffi::PyList_CheckExact(a) != 0 || ffi::PyDict_CheckExact(a) != 0 || (ffi::PyAnySet_CheckExact(a) != 0 && ffi::PyFrozenSet_CheckExact(a) == 0);
+        let valued = ffi::PyLong_CheckExact(a) != 0 || ffi::PyUnicode_CheckExact(a) != 0 || ffi::PyBytes_CheckExact(a) != 0 || ffi::PyTuple_CheckExact(a) != 0 || super::torch_value_types().contains(&(ffi::Py_TYPE(a) as usize));
+        let known = |o: *mut PyObject| super::made::is(o) || super::reads::led_to(o);
+        return (valued || (held && !known(a) && !known(b))).then_some(ONE);
     }
     let at = |k: usize| operands.get(k).copied().unwrap_or(std::ptr::null_mut());
     // What is looked through, and whether an operand that is itself a float
