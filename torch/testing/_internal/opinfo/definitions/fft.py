@@ -355,7 +355,7 @@ op_db: list[OpInfo] = [
         check_batched_gradgrad=False,
         decorators=[
             DecorateInfo(
-                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                precisionOverride({torch.float: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
                 device_type="xpu",
@@ -507,7 +507,7 @@ op_db: list[OpInfo] = [
         check_batched_grad=False,
         decorators=[
             DecorateInfo(
-                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                precisionOverride({torch.float: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
                 device_type="xpu",
@@ -710,7 +710,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.rfft",
         decorators=[
             DecorateInfo(
-                precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
+                precisionOverride({torch.float: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
                 device_type="xpu",
@@ -746,7 +746,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.ihfft",
         decorators=[
             DecorateInfo(
-                precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
+                precisionOverride({torch.float: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
                 device_type="xpu",
