@@ -25,6 +25,7 @@ from torch._subclasses.complex_tensor import (
     InterleavedComplexTensor,
     WrapComplexMode,
 )
+from torch._subclasses.complex_tensor._ops.common import INDUCTOR_OVERLOADS
 from torch.fx.experimental.proxy_tensor import make_fx
 
 
@@ -208,6 +209,11 @@ def decompose_complex_in_graph(
         return gm
 
     interleaved = _needs_interleaved(gm)
+    # `register_inductor` ops reject `ComplexTensor` inputs that require grad.
+    if torch.is_grad_enabled() and any(
+        n.target in INDUCTOR_OVERLOADS for n in gm.graph.nodes
+    ):
+        interleaved = [True] * len(interleaved)
     out_nodes, out_spec = pytree.tree_flatten(gm.graph.output_node().args[0])
     out_metas = [getattr(n, "meta", {}).get("val") for n in out_nodes]
     view_bases = _output_view_bases(out_nodes, out_metas)
