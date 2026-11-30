@@ -491,6 +491,96 @@ class StrictNumericsCompileTest(TestCase):
         self.assertGreater(metrics.generated_kernel_count, 0)
         self.assertEqual(metrics.generated_fallback_kernel_count, 0)
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("upcast", (False, True))
+    @parametrize("consumer", ("cube", "sum", "negative_square"))
+    def test_cube_fused_consumers(self, device, dtype, numerics, upcast, consumer):
+        x = torch.linspace(-1.3, 1.3, 1024, device=device).to(dtype)
+
+        def fn(x):
+            cube = x.pow(3)
+            if consumer == "cube":
+                return cube.pow(3)
+            if consumer == "negative_square":
+                return cube.pow(-2)
+            return cube.sum()
+
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("exponent", (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7))
+    @parametrize("upcast", (False, True))
+    def test_cpu_scalar_power(self, device, dtype, exponent, upcast):
+        x = torch.linspace(-2.0, 2.0, 8192, device=device, dtype=dtype)
+        exponent = torch.tensor(exponent)
+
+        def fn(x, exponent):
+            return x.pow(exponent)
+
+        metrics.reset()
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={
+                "numerics": "strict_pointwise",
+                "triton.codegen_upcast_to_fp32": upcast,
+            },
+        )(x, exponent)
+        self.assertEqual(actual, fn(x, exponent), atol=0, rtol=0)
+        self.assertGreater(metrics.generated_kernel_count, 0)
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("upcast", (False, True))
+    def test_double_to_narrow_rounding(self, device, dtype, numerics, upcast):
+        mantissa_bits = 10 if dtype == torch.float16 else 7
+        midpoint = 1.0 + 2.0 ** (-mantissa_bits - 1)
+        values = [midpoint - 2**-40, midpoint, midpoint + 2**-40]
+        x = torch.tensor(
+            values + [-v for v in values], device=device, dtype=torch.float64
+        )
+
+        def fn(x):
+            result = x.to(dtype)
+            return result, result.double()
+
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in actual),
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(x)),
+        )
+
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("upcast", (False, True))
+    def test_cube_intermediate_rounding(self, device, dtype, numerics, upcast):
+        x = _exhaustive_16bit(dtype, device)
+
+        def fn(x):
+            result = x.pow(3)
+            return result, result.double()
+
+        actual = torch.compile(
+            fn,
+            fullgraph=True,
+            options={"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast},
+        )(x)
+        self.assertEqual(
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in actual),
+            tuple(t.view(_BIT_VIEW[t.dtype]) for t in fn(x)),
+        )
+
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize("op_name", ("floor_divide", "remainder", "true_divide"))
     @parametrize("numerics", ("strict_pointwise", "strict"))
@@ -2110,10 +2200,6 @@ BACKWARD_XFAIL = frozenset(
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("double", "bfloat16"),
-        ("double", "float16"),
-        ("float_power", "bfloat16"),
-        ("float_power", "float16"),
         ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
@@ -2126,8 +2212,6 @@ BACKWARD_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("rsqrt", "bfloat16"),
-        ("rsqrt", "float16"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -2156,6 +2240,8 @@ NONFLOAT_XFAIL = frozenset(
 # Preserve all floating dtype coverage after removing repaired xfail entries.
 FULL_DTYPE_BACKWARD_OPS = frozenset(
     {
+        "double",
+        "float_power",
         "__rmod__",
         "addcdiv",
         "div_floor_rounding",
@@ -2190,6 +2276,7 @@ FULL_DTYPE_BACKWARD_OPS = frozenset(
         "rad2deg",
         "sinc",
         "special_ndtr",
+        "rsqrt",
     }
 )
 
