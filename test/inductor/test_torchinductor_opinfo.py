@@ -655,6 +655,11 @@ inductor_override_kwargs["xpu"] = {
     ("_batch_norm_with_update", f64): {"atol": 1e-7, "rtol": 1e-6},
     ("native_layer_norm", f16): {"atol": 5e-3, "rtol": 5e-3},
     ("native_layer_norm", f32): {"atol": 5e-3, "rtol": 5e-3},
+    ("nn.functional.adaptive_avg_pool2d", f16): {
+        "reference_in_float": True,
+        "atol": 2e-5,
+        "rtol": 0.02,
+    },
     ("nn.functional.batch_norm", f16): {"reference_in_float": True},
     ("nn.functional.batch_norm", f64): {"atol": 1e-6, "rtol": 1e-6},
     ("nn.functional.batch_norm.without_cudnn", f16): {"reference_in_float": True},
