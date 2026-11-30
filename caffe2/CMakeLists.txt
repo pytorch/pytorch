@@ -1504,7 +1504,20 @@ if(USE_ROCM)
     # rocSHMEM >= 3.5.0 exports the device reduce used by Triton.
     if(rocshmem_FOUND AND rocshmem_VERSION VERSION_GREATER_EQUAL "3.5.0")
       # rocSHMEM upstream ships device code for a subset of AMD gfx targets only.
+      # gfx1250-strict is its own offload target. Older rocSHMEM packages ship
+      # gfx1250 device code and not gfx1250-strict, so the strict image fails
+      # to link. Include it only when building against ROCm >= 10.3.
       set(ROCSHMEM_SUPPORTED_ARCH gfx90a gfx942 gfx950 gfx1100 gfx1201 gfx1250)
+      if(ROCM_VERSION_DEV VERSION_GREATER_EQUAL "10.3.0")
+        list(APPEND ROCSHMEM_SUPPORTED_ARCH gfx1250-strict)
+      else()
+        list(FIND PYTORCH_ROCM_ARCH "gfx1250-strict" _strict_requested)
+        if(NOT _strict_requested EQUAL -1)
+          message(STATUS
+            "Omitting gfx1250-strict from the rocSHMEM build: "
+            "requires ROCm >= 10.3 (found ${ROCM_VERSION_DEV})")
+        endif()
+      endif()
       set(_torch_rocshmem_build_arches)
       foreach(_arch ${PYTORCH_ROCM_ARCH})
         list(FIND ROCSHMEM_SUPPORTED_ARCH "${_arch}" _rocsmem_supported_idx)
@@ -1914,6 +1927,17 @@ if(BUILD_STATIC_RUNTIME_BENCHMARK)
   add_executable(static_runtime_test "${STATIC_RUNTIME_TEST_SRCS}")
   target_link_libraries(static_runtime_bench torch_library benchmark)
   target_link_libraries(static_runtime_test torch_library gtest_main gtest)
+endif()
+
+# The vec tests compare vectorized code and scalar references compiled in the
+# same file, often from the same source (e.g. complex division): contracting
+# them into FMAs differently would round them differently. This also applies
+# to the vectorized code under test, which is inlined, unlike in kernels, which
+# keep the compiler's default.
+if(NOT MSVC)
+  set_property(
+    SOURCE ${TORCH_ROOT}/aten/src/ATen/test/vec_test_all_types.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 
 # ---[ Test binaries.
