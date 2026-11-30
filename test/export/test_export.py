@@ -2523,7 +2523,6 @@ graph():
         y = torch.tensor([5, 10])
         self.assertTrue(torch.allclose(ep.module()(y), m(y)))
 
-
     def test_boolean_mask_setitem_unbacked(self):
         class M(torch.nn.Module):
             def forward(self, labels, mask):
@@ -10825,9 +10824,6 @@ def forward(self, b_a_buffer, x):
                 len([node for node in gm.graph.nodes if node.op == "placeholder"]), 1
             )
 
-
-
-
     # associative_scan is not supported by the cpp (NativeRT) runtime yet
     @testing.expectedFailureCppRuntime
     def test_export_associative_scan_pointwise_cpu(self):
@@ -17823,7 +17819,6 @@ class GraphModule(torch.nn.Module):
             ignore_empty_lines=True,
         )
 
-
     @testing.expectedFailureStrict  # test_hop doesn't have a dynamo implementation
     @testing.expectedFailureStrictV2  # test_hop doesn't have a dynamo implementation
     @testing.expectedFailureRetraceability  # test_hop doesn't have a dynamo implementation
@@ -19999,6 +19994,7 @@ class TestExportAutocastException(TorchTestCase):
                     strict=False,
                 ).module()
 
+
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExportAssociativeScan(TorchTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -20090,13 +20086,14 @@ class TestExportAssociativeScan(TorchTestCase):
                 1,
             )
 
+
 @unittest.skipIf(not torchdynamo.is_dynamo_supported(), "dynamo isn't support")
 class TestExportModuleToDevice(TorchTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def test_module_to_with_shared_weights(self, device):
-
         device_type = torch.device(device).type
+
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -20168,6 +20165,7 @@ def forward(self, x):
             eager_out_v2 = container_eager(inp)
             self.assertEqual(export_out_v2, eager_out_v2)
 
+
 # Split out of TestExport for device-agnostic coverage. Wrapper suites
 # (strict/serdes/retrace/...) only clone TestExport; they must also mock +
 # instantiate these via this list, or those cases silently drop.
@@ -20201,7 +20199,9 @@ DEVICE_EXPORT_TEST_CLASSES = tuple(
 instantiate_device_type_tests(
     TestExportAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
-instantiate_device_type_tests(TestExportRNN, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(
+    TestExportRNN, globals(), except_for="cpu", allow_xpu=True
+)
 instantiate_device_type_tests(
     TestExportAutocastException, globals(), except_for="cpu", allow_xpu=True
 )
