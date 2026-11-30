@@ -1,0 +1,6 @@
+Python_add_library(_driver_history MODULE WITH_SOABI allocation_history.cpp)
+target_compile_features(_driver_history PRIVATE cxx_std_17)
+target_include_directories(_driver_history PRIVATE ${CUPTI_INCLUDE_DIR} ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(_driver_history PRIVATE c10 pybind::pybind11 ${CMAKE_DL_LIBS})
+set_target_properties(_driver_history PROPERTIES INSTALL_RPATH "$ORIGIN/../../lib")
+install(TARGETS _driver_history LIBRARY DESTINATION profiler/_cuspy)
