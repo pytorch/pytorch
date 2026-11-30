@@ -8,6 +8,7 @@ import logging
 import math
 import operator
 import os
+import struct
 import sys
 import warnings
 from collections import Counter, defaultdict
@@ -8674,7 +8675,7 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-@register_lowering([aten.mul], broadcast=True)
+@register_lowering([aten.mul], type_promotion_kind=None)
 def mul(a, b):
     for tensor, scalar in ((a, b), (b, a)):
         if (
@@ -8686,6 +8687,42 @@ def mul(a, b):
             return make_pointwise(ops.mul, round_scalars_to_tensor_dtype=True)(
                 tensor, scalar
             )
+    (a, b), _ = transform_args(
+        [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
+    )
+    for tensor, scalar in ((a, b), (b, a)):
+        if (
+            isinstance(tensor, TensorBox)
+            and isinstance(scalar, float)
+            and math.isnan(scalar)
+            and is_strict_cuda_triton(tensor.get_device())
+            and tensor.get_dtype()
+            in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        ):
+            # CUDA gives a CPU scalar NaN priority on either side of multiplication.
+            dtype = tensor.get_dtype()
+            int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
+            if dtype == torch.float64:
+                bits = (
+                    struct.unpack("q", struct.pack("d", scalar))[0] | 0x0008000000000000
+                )
+            else:
+                bits = (1 << (dtype.itemsize * 8 - 1)) - 1
+            return to_dtype_bitcast(full_like(tensor, bits, dtype=int_dtype), dtype)
+        if (
+            isinstance(tensor, TensorBox)
+            and isinstance(scalar, (int, float))
+            and is_strict_cuda_triton(tensor.get_device())
+            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
+        ):
+            # CUDA keeps CPU scalars at opmath precision, unlike tensor inputs.
+            def scalar_mul(x):
+                return ops.mul(
+                    ops.to_dtype(x, torch.float32),
+                    ops.constant(scalar, torch.float32),
+                )
+
+            return make_pointwise(scalar_mul)(tensor)
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
         return logical_and(a, b)
