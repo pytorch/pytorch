@@ -212,6 +212,15 @@ class DynamicShapesOpTests:
                 self.assertEqual(compiled_fn(x), fn(x))
         self.assertEqual(counter.frame_count, 1)
 
+    def test_truncdiv_invalid_nan_comparison(self):
+        def fn(x, y):
+            n = torch.div(x.shape[1], y.shape[1], rounding_mode="trunc")
+            return x.new_zeros(()) + n
+
+        x = torch.randn(2, 512, device=self.device)
+        y = torch.randn(2, 64, device=self.device)
+        self.assertEqual(torch.compile(fn, dynamic=True)(x, y), fn(x, y))
+
     @torch._dynamo.config.patch(assume_static_by_default=False)
     def test_prod_backward_keeps_input_shape_dynamic(self):
         def fn(x):
@@ -223,6 +232,16 @@ class DynamicShapesOpTests:
             check_gradient=True,
             assert_dynamic_dims={0: (0, 1, 2, 3)},
         )
+
+    def test_float_pow_symint_exponent(self):
+        # Bias correction as in Adam-like optimizers: FloatPow(0.95, ToFloat(s0))
+        def fn(x):
+            return torch.lerp(x, x * 2, 0.05 / (1.0 - 0.95 ** x.shape[0]))
+
+        cfn = torch.compile(fn, fullgraph=True, dynamic=True)
+        for n in (8, 13):
+            x = torch.randn(n, device=self.device)
+            self.assertEqual(cfn(x), fn(x))
 
 
 if RUN_CPU:
