@@ -1417,15 +1417,20 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(bytearray.fromhex("  1A 2B  30   "), b)
         self.assertEqual(bytearray.fromhex(" 1A\n2B\t30\v"), b)
         self.assertIs(type(bytearray.fromhex("00")), bytearray)
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "takes exactly one argument"):
             bytearray.fromhex()
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "must be str"):
             bytearray.fromhex(1)
-        with self.assertRaises(TypeError):
-            bytearray.fromhex(b"1B")
+        if sys.version_info >= (3, 14):
+            # gh-129349: 3.14 accepts ASCII bytes-like input.
+            self.assertEqual(bytearray.fromhex(b"1B"), bytearray(b"\x1b"))
+        else:
+            with self.assertRaisesRegex(TypeError, "must be str, not bytes"):
+                bytearray.fromhex(b"1B")
         with self.assertRaisesRegex(ValueError, "at position 3"):
             bytearray.fromhex("12 x4 56")
-        with self.assertRaises(ValueError):
+        # The message for an odd digit count differs between 3.13 and 3.14.
+        with self.assertRaisesRegex(ValueError, r"fromhex\(\) arg"):
             bytearray.fromhex("a")
 
     def test_fromhex_result_is_mutable(self):
