@@ -25,6 +25,8 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, cast, Optional, TYPE_CHECKING
 
+from torch._C._dynamo import eval_frame
+
 from . import config
 from .bytecode_analysis import (
     get_indexof,
@@ -37,6 +39,9 @@ from .utils import is_safe_constant
 
 if TYPE_CHECKING:
     from .output_graph import DynamoTracerOutput
+
+
+_new_code = getattr(eval_frame, "_new_code", types.CodeType)
 
 
 @dataclasses.dataclass(slots=True)
@@ -1714,7 +1719,7 @@ def clean_and_assemble_instructions(
 
     code_options["co_nlocals"] = len(code_options["co_varnames"])
     # temporary code object with updated names
-    tmp_code = types.CodeType(*[code_options[k] for k in keys])
+    tmp_code = _new_code(*[code_options[k] for k in keys])
     varname_from_oparg = tmp_code._varname_from_oparg  # type: ignore[attr-defined]
     fix_vars(instructions, code_options, varname_from_oparg=varname_from_oparg)
 
@@ -1742,7 +1747,7 @@ def clean_and_assemble_instructions(
         compute_exception_table(instructions)
     )
 
-    return instructions, types.CodeType(*[code_options[k] for k in keys])
+    return instructions, _new_code(*[code_options[k] for k in keys])
 
 
 def populate_kw_names_argval(instructions: Sequence[Instruction], consts: Any) -> None:
