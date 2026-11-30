@@ -325,6 +325,108 @@ PyObject* tr_code_localsplusnames(PyCodeObject* code) {
   return code->co_localsplusnames;
 }
 
+// The code object named `name` among the constants of the code of `func`, a
+// Python function by exact type: the code of a function `func` defines.
+// NULL where `func` is no such function, or where none or several of its
+// constants are so named.
+PyObject* tr_function_inner_code(PyObject* func, const char* name) {
+  if (func == NULL || !PyFunction_Check(func)) {
+    return NULL;
+  }
+  PyObject* consts = ((PyCodeObject*)PyFunction_GET_CODE(func))->co_consts;
+  PyObject* found = NULL;
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(consts); i++) {
+    PyObject* c = PyTuple_GET_ITEM(consts, i);
+    if (PyCode_Check(c) &&
+        PyUnicode_CompareWithASCIIString(((PyCodeObject*)c)->co_name, name) ==
+            0) {
+      if (found != NULL) {
+        return NULL;
+      }
+      found = c;
+    }
+  }
+  return found;
+}
+
+// What `func`, a Python function by exact type, closes over under the free
+// variable `name`: what that cell holds (borrowed). NULL where `func` is no
+// such function, has no such free variable, or the cell is empty.
+PyObject* tr_function_free(PyObject* func, const char* name) {
+  if (func == NULL || !PyFunction_Check(func)) {
+    return NULL;
+  }
+  PyCodeObject* code = (PyCodeObject*)PyFunction_GET_CODE(func);
+  PyObject* closure = PyFunction_GET_CLOSURE(func);
+  if (closure == NULL || !PyTuple_CheckExact(closure) ||
+      PyTuple_GET_SIZE(closure) != code->co_nfreevars) {
+    return NULL;
+  }
+  // The free variables are the last of the code's names.
+  Py_ssize_t first = code->co_nlocalsplus - code->co_nfreevars;
+  for (Py_ssize_t i = 0; i < code->co_nfreevars; i++) {
+    PyObject* cell = PyTuple_GET_ITEM(closure, i);
+    if (PyCell_Check(cell) &&
+        PyUnicode_CompareWithASCIIString(
+            PyTuple_GET_ITEM(code->co_localsplusnames, first + i), name) == 0) {
+      return PyCell_GET(cell);
+    }
+  }
+  return NULL;
+}
+
+// The Python function behind `obj` (borrowed): `obj` itself where it is one
+// by exact type, else what the dict of `obj` has under `__wrapped__` where
+// that is one (what functools.wraps and functools.cache leave there). NULL
+// for everything else. Looks nothing up through a class.
+PyObject* tr_function_behind(PyObject* obj) {
+  if (obj == NULL || PyFunction_Check(obj)) {
+    return obj;
+  }
+  PyObject** at = _PyObject_GetDictPtr(obj);
+  PyObject* dict = at == NULL ? NULL : *at;
+  PyObject *k, *v;
+  Py_ssize_t pos = 0;
+  while (dict != NULL && PyDict_CheckExact(dict) &&
+         PyDict_Next(dict, &pos, &k, &v)) {
+    if (PyUnicode_CheckExact(k) &&
+        PyUnicode_CompareWithASCIIString(k, "__wrapped__") == 0) {
+      return PyFunction_Check(v) ? v : NULL;
+    }
+  }
+  return NULL;
+}
+
+// What the globals of `func`, a Python function by exact type, have under
+// the name of its code (borrowed), or NULL: the object its module binds
+// where the function was defined.
+PyObject* tr_function_home(PyObject* func) {
+  PyObject* name = ((PyCodeObject*)PyFunction_GET_CODE(func))->co_name;
+  PyObject* globals = PyFunction_GET_GLOBALS(func);
+  PyObject *k, *v;
+  Py_ssize_t pos = 0;
+  while (PyDict_CheckExact(globals) && PyDict_Next(globals, &pos, &k, &v)) {
+    if (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0) {
+      return v;
+    }
+  }
+  return NULL;
+}
+
+// What the local `name` of a frame that is being entered holds (borrowed),
+// or NULL: an argument as the call bound it, a keyword-only one from the
+// function's defaults where the call gave none.
+PyObject* tr_frame_argument(_PyInterpreterFrame* f, const char* name) {
+  PyObject* names = f->f_code->co_localsplusnames;
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(names); i++) {
+    if (PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(names, i), name) ==
+        0) {
+      return f->localsplus[i];
+    }
+  }
+  return NULL;
+}
+
 // Whether CPython's eval breaker is set: a signal, pending call, scheduled
 // GC, GIL drop request or async exception is waiting.
 // The interpreter's eval-breaker flag (an _Py_atomic_int), read relaxed.

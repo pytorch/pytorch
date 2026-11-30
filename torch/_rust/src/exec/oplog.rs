@@ -25,7 +25,8 @@
 // inference mode, forward grad, autocast per device type, the default
 // dtype); which arguments its schema says it writes; its tags; whether it
 // raised; whether the autograd engine ran it; whether a Python frame was
-// entered while it ran.
+// entered while it ran (not a frame of a kernel that is the operator's own,
+// nor one entered under such a frame: `Kernel`).
 //
 // What it guarantees
 //   - THE LOG HOLDS NOTHING OF THE PROGRAM: a tensor the program lets go of
@@ -185,6 +186,11 @@ thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(false) };
     // How many `Paused` live on this thread.
     static PAUSES: Cell<u32> = const { Cell::new(0) };
+    // How many `Kernel` live on this thread.
+    static KERNELS: Cell<u32> = const { Cell::new(0) };
+    // Whether the frame this thread entered last is what flagged the
+    // operator in flight (`Log.python`): `kernel` takes that flag back.
+    static FLAGGED: Cell<bool> = const { Cell::new(false) };
 }
 
 // An open window: a value of the scope that opened it (see the head).
@@ -290,6 +296,40 @@ impl Drop for Paused {
     }
 }
 
+// Whether an operator that the window of this thread logs is in flight: one
+// that began under the window, while it collected, and has not returned.
+pub fn under() -> bool {
+    LIVE.get() && PAUSES.get() == 0 && OPEN.with_borrow(|o| o.as_ref().is_some_and(|log| op_hook_depth() > log.base))
+}
+
+// Lives while the dispatcher runs a kernel written in Python that is the
+// operator's own (router.rs says which is): its frame and the frames
+// entered meanwhile are inside the operator, as the operators they run are,
+// and flag no record. A value of the scope that runs the kernel's frame.
+pub struct Kernel {
+    here: PhantomData<*const ()>,
+}
+
+// For the frame that `frame_entered` was told of last: the hook calls it
+// before it runs that frame, with no frame entered in between.
+pub fn kernel() -> Kernel {
+    if FLAGGED.take() {
+        OPEN.with_borrow_mut(|o| {
+            if let Some(log) = o.as_mut() {
+                log.python = false;
+            }
+        });
+    }
+    KERNELS.set(KERNELS.get() + 1);
+    Kernel { here: PhantomData }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        KERNELS.set(KERNELS.get() - 1);
+    }
+}
+
 // One record for a call that is no operator (see the head): `index` names
 // it for the consumer, `args` and `outs` are the tensors it was handed and
 // returned (Python objects, borrowed; an object that is no tensor makes the
@@ -303,16 +343,20 @@ pub fn call(index: i64, args: &[usize], outs: &[usize]) {
 
 // From exec::enter, for every Python frame entered on this thread.
 pub fn frame_entered() {
-    // (Paused: what runs is not the window's to see; `Paused` looks again.)
-    if !LIVE.get() || PAUSES.get() != 0 {
+    FLAGGED.set(false);
+    // (Paused: what runs is not the window's to see; `Paused` looks again.
+    // Under a kernel that is its operator's own: the operator's.)
+    if !LIVE.get() || PAUSES.get() != 0 || KERNELS.get() != 0 {
         return;
     }
     let depth = op_hook_depth();
     let under = OPEN.with_borrow_mut(|o| {
         o.as_mut().is_some_and(|log| {
             log.frames += 1;
-            log.python |= depth > log.base;
-            depth > log.base
+            let under = depth > log.base;
+            FLAGGED.set(under && !log.python);
+            log.python |= under;
+            under
         })
     });
     // Under a logged operator the key is out for that operator's sake.

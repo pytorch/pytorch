@@ -14116,6 +14116,10 @@ BRIDGE_FUNCTIONS = {
     "op_hook_depth": ("plain", "a counter of the thread", "02211b038e37"),
     "op_hook_serial": ("plain", "a counter of the thread", "42634771f3c6"),
     "op_hook_innermost": ("plain", "a counter of the thread", "a80390b4865d"),
+    "kernel_compiled": (
+        "edge",
+        "an object that is no kernel, or cannot be read: false",
+    ),
     "tensor_ident": (
         "plain",
         "tensor_by_type (an edge) and two pointers of the tensor",
@@ -42921,6 +42925,310 @@ class TestVmRefusedTracesBound(TestCase):
             r"^it runs line \d+ of h1, which no call before it ran \(trace 4: a trace was refused for that code before, and the place has had its 3\)$",
         )
         self.assertEqual(said["runs"][-1], 0, msg=str(said))
+
+
+# What an operator runs when its kernel is written in Python: one program per
+# process, eager and the engine side by side on the same calls. The head is
+# run once (an override is registered for the process), the function twice.
+ROUTED_HEAD = r"""
+import builtins, functools, gc, inspect, json, sys, types, weakref
+import torch
+import torch.vm as vm
+from torch._native import registry
+from torch._native.ops.bmm_outer_product import triton_impl
+from torch.utils._python_dispatch import TorchDispatchMode
+RAN = [0]
+KEY = ("aten", "bmm", DEVICE.upper())
+# PyTorch's own override of an outer-product bmm: on the CPU its predicate
+# takes no call, and the call lands in the kernel that was there.
+ITS_OWN = (triton_impl._bmm_outer_product_cond, triton_impl._bmm_outer_product_impl)
+def outer(a, b, *args, **kwargs):
+    return a.ndim == 3 and b.ndim == 3 and a.shape[2] == 1 and b.shape[1] == 1
+def kernel(a, b, *args, **kwargs):
+    # Not what bmm computes: which kernel ran shows in the values.
+    RAN[0] += 1
+    return a * b + 0.5
+def through_the_registry(cond, impl, **more):
+    registry.register_op_override("vmtest", "aten", "bmm", KEY[2], cond, impl, **more)
+    registry._register_overrides_from_graph(*KEY, registry._graphs[KEY])
+INV = torch.linspace(0.1, 1.0, 4, device=DEVICE).reshape(1, 4, 1)
+def ARGS(call):
+    return INV, torch.arange(6, dtype=torch.float32, device=DEVICE).reshape(1, 1, 6) + call
+def BETWEEN(call):
+    pass
+def PREP(call):
+    RAN[0] = 0
+"""
+ROUTED_BODY = "def f(inv_freq, positions):\n    freqs = (inv_freq.float() @ positions.float()).transpose(1, 2)\n"
+ROUTED_TAIL = "    emb = torch.cat((freqs, freqs), dim=-1)\n    return emb.cos() * 2 + emb.sin()\n"
+ROUTED_DIRECT = "def f(inv_freq, positions):\n    freqs = torch.bmm(inv_freq, positions).transpose(1, 2)\n"
+# A block that reads, behind the operator, what an override wrote.
+ROUTED_READS = (
+    "def f(a, b):\n    y = torch.bmm(a, b)\n    z = (y.cos() * 2 + y.sin()).tanh()\n"
+)
+# The registry's router where every override it asks is PyTorch's own, in
+# every way it ends on the CPU: what the program does first, and the first
+# lines of f (None: ROUTED_BODY).
+ROUTED_OWN = {
+    "no_match": ("through_the_registry(*ITS_OWN)\n", None),
+    "no_match_direct": ("through_the_registry(*ITS_OWN)\n", ROUTED_DIRECT),
+    "hook_declines": ("through_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch._jit_internal.is_scripting)\n", None),
+    "cached_hook_declines": ("through_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.backends.mps.is_available)\n", None),
+    "deregistered": ("through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 6:\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n    if call == 9:\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", None),
+    "registered_late": ("def BETWEEN(call):\n    if call == 7:\n        through_the_registry(*ITS_OWN)\n", None),
+}  # fmt: skip
+# What is not PyTorch's own under an operator: what the program does first,
+# the lines of f (None: ROUTED_BODY; with a return: the whole of f), the
+# operator that no region may hold, and the function the refusal names where
+# the trace is what refuses.
+ROUTED_REFUSED = {
+    # An override of the program's, through the registry: each of the three
+    # things a router asks or runs, alone and beside PyTorch's own.
+    "program_override": ("through_the_registry(outer, kernel)\n", None, "aten.bmm", None),
+    "program_predicate": ("def never(a, b, *args, **kwargs):\n    RAN[0] += 1\n    return False\nthrough_the_registry(never, ITS_OWN[1])\n", None, "aten.bmm", None),
+    "program_implementation": ("through_the_registry(registry._always_true, kernel)\n", None, "aten.bmm", None),
+    "program_hook": ("through_the_registry(*ITS_OWN, try_initialize_runtime=lambda: True)\n", None, "aten.bmm", None),
+    "program_beside_its_own": ("through_the_registry(*ITS_OWN)\nthrough_the_registry(outer, kernel)\n", None, "aten.bmm", None),
+    # PyTorch's names on functions of the program's: the name, the qualified
+    # name, the module's name, the file of the code, the name its globals
+    # give themselves.
+    "named_like_its_own": ("SRC = 'def _bmm_outer_product_cond(a, b, *args, **kwargs):\\n    return a.shape[2] == 1\\ndef _bmm_outer_product_impl(a, b, *args, **kwargs):\\n    return a * b + 0.5\\n'\nFAKE = {'__name__': triton_impl.__name__}\nexec(compile(SRC, triton_impl.__file__, 'exec'), FAKE)\nthrough_the_registry(FAKE['_bmm_outer_product_cond'], FAKE['_bmm_outer_product_impl'])\n", None, "aten.bmm", None),
+    # An override that writes what the block reads behind the operator: the
+    # count of its calls, a tensor, a list, an attribute; through `@`; from
+    # the predicate.
+    "count_read_behind": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\nthrough_the_registry(outer, counts)\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    "tensor_read_behind": ("LAST = [torch.zeros(())]\ndef stores(a, b, *args, **kwargs):\n    LAST[0] = b.sum()\n    return a * b\nthrough_the_registry(outer, stores)\ndef PREP(call):\n    LAST[0] = torch.zeros(())\n", ROUTED_READS + "    return z + LAST[0]\n", "aten.bmm", None),
+    "list_read_behind": ("SEEN = []\ndef appends(a, b, *args, **kwargs):\n    SEEN.append(float(b.sum()))\n    return a * b\nthrough_the_registry(outer, appends)\ndef PREP(call):\n    SEEN[:] = [0.0] * call\n", ROUTED_READS + "    n = len(SEEN)\n    return z + n, n, SEEN[-1]\n", "aten.bmm", None),
+    "attribute_read_behind": ("class Cfg:\n    scale = 1.0\nCFG = Cfg()\ndef sets(a, b, *args, **kwargs):\n    CFG.scale = float(b.sum())\n    return a * b\nthrough_the_registry(outer, sets)\ndef PREP(call):\n    CFG.scale = 1.0\n", ROUTED_READS + "    return z * CFG.scale, CFG.scale\n", "aten.bmm", None),
+    "count_read_behind_matmul": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\nthrough_the_registry(outer, counts)\ndef PREP(call):\n    N[0] = call\n", ROUTED_BODY + "    emb = torch.cat((freqs, freqs), dim=-1)\n    return (emb.cos() * 2 + emb.sin()) * N[0]\n", "aten.bmm", None),
+    "predicate_writes_read_behind": ("SAW = [0.0]\ndef sees(a, b, *args, **kwargs):\n    SAW[0] = float(b.max())\n    return a.ndim == 3 and a.shape[2] == 1 and b.shape[1] == 1\ndef plain(a, b, *args, **kwargs):\n    return a * b\nthrough_the_registry(sees, plain)\ndef PREP(call):\n    SAW[0] = -1.0\n", ROUTED_READS + "    return z * SAW[0], SAW[0]\n", "aten.bmm", None),
+    # A kernel of the program's that the registry has no part in.
+    "library_kernel": ("def mine(keyset, a, b):\n    return a * b + 0.5\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', mine, 'CPU', with_keyset=True)\n", None, "aten.bmm", "(mine,"),
+    "library_kernel_writes": ("def mine(keyset, a, b):\n    RAN[0] += 1\n    return a * b + 0.5\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', mine, 'CPU', with_keyset=True)\n", None, "aten.bmm", None),
+    # The registry's names on a function of the program's.
+    "named_alike": ("SRC = 'def _register_overrides_from_graph():\\n    def eager_router(keyset, a, b):\\n        return a * b + 0.5\\n    return eager_router\\n'\nFAKE = {'__name__': 'torch._native.registry'}\nexec(compile(SRC, registry.__file__, 'exec'), FAKE)\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', FAKE['_register_overrides_from_graph'](), 'CPU', with_keyset=True)\n", None, "aten.bmm", "(_register_overrides_from_graph.<locals>.eager_router,"),
+    # The registry's own source, compiled by the program.
+    "source_copied": ("FAKE = dict(vars(registry))\nexec(compile(inspect.getsource(registry._register_overrides_from_graph), registry.__file__, 'exec'), FAKE)\nregistry.register_op_override('vmtest', 'aten', 'bmm', 'CPU', *ITS_OWN)\nFAKE['_register_overrides_from_graph'](*KEY, registry._graphs[KEY])\n", None, "aten.bmm", "(_register_overrides_from_graph.<locals>.eager_router,"),
+    "custom_op": ("@torch.library.custom_op('vmtest::outer', mutates_args=())\ndef outer_op(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n    return a * b + 0.5\n", "def f(inv_freq, positions):\n    freqs = outer_op(inv_freq.float(), positions.float()).transpose(1, 2)\n", "vmtest.outer", None),
+    # The registry's kernel where no operator of the log is in flight.
+    "called_directly": ("through_the_registry(*ITS_OWN)\nROUTER = torch.library.get_kernel('aten::bmm', 'CPU')\nKEYS = torch._C.DispatchKeySet(torch._C.DispatchKey.CPU)\n", "def f(inv_freq, positions):\n    freqs = ROUTER.call_boxed(KEYS, inv_freq, positions).transpose(1, 2)\n", "aten.bmm", None),
+    "torch_function": ("class Sub(torch.Tensor):\n    @classmethod\n    def __torch_function__(cls, func, types, args=(), kwargs=None):\n        return super().__torch_function__(func, types, args, kwargs or {})\nSUB = INV.as_subclass(Sub)\ndef ARGS(call):\n    return SUB, torch.arange(6, dtype=torch.float32).reshape(1, 1, 6) + call\n", "def f(inv_freq, positions):\n    freqs = (inv_freq @ positions).transpose(1, 2).as_subclass(torch.Tensor)\n", "aten.bmm", None),
+    "dispatch_mode": ("class Mode(TorchDispatchMode):\n    def __torch_dispatch__(self, func, types, args=(), kwargs=None):\n        return func(*args, **(kwargs or {}))\n", "def f(inv_freq, positions):\n    with Mode():\n        freqs = (inv_freq.float() @ positions.float()).transpose(1, 2)\n", "aten.bmm", None),
+    # Code of the program's that gets under PyTorch's own override without
+    # being registered as one. Each writes what the block reads behind the
+    # operator. The program's own Python kernel (torch.library) is what the
+    # router falls back to: registered before PyTorch's override, behind it
+    # (the registry builds its router again), and one that is a builtin.
+    "library_kernel_is_the_fallback": ("N = [0]\ndef mine(keyset, a, b):\n    N[0] += 1\n    return a * b\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', mine, 'CPU', with_keyset=True)\nthrough_the_registry(*ITS_OWN)\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    "library_kernel_then_registered_again": ("N = [0]\nthrough_the_registry(*ITS_OWN)\ndef mine(keyset, a, b):\n    N[0] += 1\n    return a * b\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', mine, 'CPU', with_keyset=True)\nregistry.deregister_op_overrides(disable_op_symbols='bmm')\nregistry.reenable_op_overrides(enable_op_symbols='bmm')\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    "builtin_is_the_fallback": ("SEEN = {}\nLIB = torch.library.Library('aten', 'IMPL', 'CPU')\nLIB.impl('bmm', SEEN.setdefault, 'CPU')\nthrough_the_registry(*ITS_OWN)\ndef ARGS(call):\n    return INV * (call + 1), torch.arange(6, dtype=torch.float32).reshape(1, 1, 6) + call\ndef PREP(call):\n    SEEN.clear()\n    SEEN.update((n, n) for n in range(call))\n", ROUTED_READS + "    return z * len(SEEN)\n", "aten.bmm", None),
+    # The kernel under PyTorch's own implementation replaced (torch.library
+    # on the registry's operator), and the registry's record of an
+    # implementation changed behind the registration.
+    "kernel_of_its_implementation_replaced": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\nthrough_the_registry(registry._always_true, ITS_OWN[1])\nLIB = torch.library.Library('_native', 'IMPL', 'CPU')\nLIB.impl(registry._graphs[KEY][-1].node_id, counts, 'CPU')\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    "record_of_an_implementation_changed": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\nthrough_the_registry(registry._always_true, counts)\nregistry._graphs[KEY][-1].impl_fn = ITS_OWN[1]\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    # What PyTorch's own code calls on the program's objects, or through a
+    # name the program replaced: a method in a tensor's own dict, the
+    # builtin that imports.
+    "method_in_a_tensors_own_dict": ("N = [0]\ndef numel():\n    N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    "import_replaced": ("N = [0]\nREAL = builtins.__import__\ndef counting(name, *rest, **more):\n    if name == 'torch.onnx._internal.exporter':\n        N[0] += 1\n    return REAL(name, *rest, **more)\nbuiltins.__import__ = counting\nthrough_the_registry(registry._always_true, ITS_OWN[1], try_initialize_runtime=torch.onnx.is_in_onnx_export)\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+    # The same two where the function writes from the traced call on only, so
+    # that nothing but the trace sees it: the refusal names it.
+    "method_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\ndef numel():\n    if ARMED[0]:\n        N[0] += 1\n    return 0\nINV.numel = numel\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", "(numel,"),
+    "finalizer_that_writes_from_the_trace_on": ("N = [0]\nARMED = [False]\nclass Dies:\n    def __init__(self):\n        self.me = self\n    def __del__(self):\n        if ARMED[0]:\n            N[0] += 1\ngc.disable()\nINV.is_complex = gc.collect\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef BETWEEN(call):\n    ARMED[0] = call >= 3\ndef PREP(call):\n    N[0] = call\n    Dies()\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", "(Dies.__del__,"),
+    # A finalizer that fires inside PyTorch's own predicate (a builtin in
+    # the tensor's own dict collects there: no frame but the finalizer's).
+    "finalizer_inside_its_predicate": ("N = [0]\nclass Dies:\n    def __init__(self):\n        self.me = self\n    def __del__(self):\n        N[0] += 1\ngc.disable()\nINV.is_complex = gc.collect\nthrough_the_registry(triton_impl._is_outer_product, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n    Dies()\n", ROUTED_READS + "    return z * N[0]\n", "aten.bmm", None),
+}  # fmt: skip
+# What the engine does not see, pinned as it is today: what the program does
+# first, the lines of f, and the calls whose result is not eager's.
+# A program that changes PyTorch's own objects is taken for PyTorch: the code
+# of one of its functions replaced, a function made on a module's globals
+# and bound there. And a region is made of what ran under its operator when
+# it was traced: an override or a kernel registered behind the trace is run
+# by the region's operator, unseen, until an entry check misses on what it
+# wrote (the last two: where no router was at the trace, as before this
+# class).
+ROUTED_LATE = "N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return a * b\ndef PREP(call):\n    N[0] = 0\n"
+ROUTED_LIMITS = {
+    "code_of_its_function_replaced": ("N = [0]\ndef _is_hip_grid_safe(a, b, n=None):\n    n[0] += 1\n    return False\ntriton_impl._is_hip_grid_safe.__code__ = _is_hip_grid_safe.__code__\ntriton_impl._is_hip_grid_safe.__defaults__ = (N,)\nthrough_the_registry(triton_impl._is_hip_grid_safe, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
+    "function_bound_in_its_module": ("N = [0]\ndef counts(a, b, *args, **kwargs):\n    N[0] += 1\n    return False\ntriton_impl.N = N\ntriton_impl.counts = types.FunctionType(counts.__code__, vars(triton_impl), 'counts')\nthrough_the_registry(triton_impl.counts, ITS_OWN[1])\ndef PREP(call):\n    N[0] = call\n", ROUTED_READS + "    return z * N[0]\n"),
+    "override_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, counts)\n", ROUTED_READS + "    return z * N[0]\n"),
+    "library_kernel_registered_behind_the_trace": (ROUTED_LATE + "through_the_registry(*ITS_OWN)\ndef mine(keyset, a, b):\n    N[0] += 1\n    return a * b\ndef BETWEEN(call):\n    global LIB\n    if call == 7:\n        LIB = torch.library.Library('aten', 'IMPL', 'CPU')\n        LIB.impl('bmm', mine, 'CPU', with_keyset=True)\n        registry.deregister_op_overrides(disable_op_symbols='bmm')\n        registry.reenable_op_overrides(enable_op_symbols='bmm')\n", ROUTED_READS + "    return z * N[0]\n"),
+    "override_registered_where_no_router_was": (ROUTED_LATE + "def BETWEEN(call):\n    if call == 7:\n        through_the_registry(outer, counts)\n", ROUTED_READS + "    return z * N[0]\n"),
+}  # fmt: skip
+# The calls of each program of ROUTED_LIMITS whose result is not eager's.
+ROUTED_NOT_SEEN = {
+    "code_of_its_function_replaced": [4, 6, 8, 10],
+    "function_bound_in_its_module": [4, 6, 8, 10],
+    "override_registered_behind_the_trace": [7, 8, 9, 10, 11],
+    "library_kernel_registered_behind_the_trace": [7, 8, 9, 10, 11],
+    "override_registered_where_no_router_was": [7, 8, 9, 10, 11],
+}
+ROUTED_CHILD = """
+import json, sys
+import torch
+import torch.vm as vm
+
+head, body, text = sys.argv[1:4]
+base = {"DEVICE": sys.argv[4]}
+exec(head, base)
+if sys.argv[5] == "own" and base["KEY"] not in base["registry"]._override_libs:
+    print(json.dumps({"skip": "torch._native has no override of bmm on this device"}))
+    sys.exit(0)
+# The function twice: eager's and the engine's.
+eager, ns = dict(base), dict(base)
+exec(body, eager)
+exec(body, ns)
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+g = torch.vm(ns["f"], passes=EARLY)
+
+def plain(x):
+    if isinstance(x, torch.Tensor):
+        return x.as_subclass(torch.Tensor).tolist()
+    return [plain(member) for member in x] if isinstance(x, tuple) else x
+
+def run(fn, call):
+    base["PREP"](call)
+    return [plain(fn(*base["ARGS"](call))), base["RAN"][0]]
+
+same = []
+for call in range(12):
+    base["BETWEEN"](call)
+    want = run(eager["f"], call)
+    same.append(want == run(g, call))
+places = [[r["where"], r["state"], r.get("why"), r.get("runs", 0)] for r in vm.regions(g)]
+graph = vm.explain(g, view="fx")
+print(json.dumps({"mode": torch._rust._trace_mode(), "same": same, "places": places, "calls": graph.count(text + "."), "native": graph.count("_native")}))
+"""
+
+
+def routed_child(before, first, text="aten.bmm", device="cpu", own=False):
+    """What a child process says of one program: per call whether its result
+    and the count of the program's override's runs are eager's, the places of
+    every function it ran, and how often the graphs of its regions call the
+    operator ``text`` and an operator of ``_native``."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TORCH_RUST_TRACE")}
+    whole = first is not None and "    return " in first
+    command = [
+        sys.executable,
+        "-c",
+        ROUTED_CHILD,
+        ROUTED_HEAD + before,
+        first if whole else (first or ROUTED_BODY) + ROUTED_TAIL,
+        text,
+        device,
+        "own" if own else "registered",
+    ]
+    ran = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    if ran.returncode != 0:
+        raise AssertionError(ran.stderr[-2000:])
+    return json.loads(ran.stdout.strip().splitlines()[-1])
+
+
+def routed_one_region(test, said):
+    """The block of ``f`` is one region that ran, on every call its result is
+    eager's, its graph calls ``bmm`` once and no operator of ``_native``, and
+    no code but ``f`` has a place (nothing of the registry's, nothing of an
+    override's)."""
+    test.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+    own = [p for p in said["places"] if p[0].startswith("f:")]
+    test.assertEqual([p[1] for p in own], ["region"], msg=str(said["places"]))
+    test.assertGreater(own[0][3], 0, msg=str(said["places"]))
+    test.assertEqual((said["calls"], said["native"]), (1, 0), msg=str(said))
+    others = [p[0] for p in said["places"] if not p[0].startswith(("f:", "f line"))]
+    test.assertEqual(others, [])
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceOperatorKernel(TestCase):
+    """An operator whose kernel PyTorch itself writes in Python (the registry
+    of ``torch._native`` puts a router in the kernel's place, which asks the
+    registered overrides and else calls the kernel that was there) is an
+    operator like any other to a trace, where nothing but PyTorch's own
+    Python runs under it: every callable the router holds is PyTorch's own
+    (each override's predicate, hook and implementation, by the module that
+    holds it; the kernel it falls back to, a compiled one), and so is the
+    function of every frame entered while the router runs (exec/router.rs).
+    Its block is then a region, and the region calls the operator through
+    the dispatcher, which asks the router again on every run. The first
+    frame that is not PyTorch's own, however it came to run there (an
+    override of the program's, its kernel, a method it put into a tensor's
+    own dict, a builtin it replaced, a finalizer), ends that: what such code
+    writes is seen by nobody, and a block that reads it behind the operator
+    would be handed the call before's. Each cell is one program in a process
+    of its own, compared with eager call by call."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("program", list(ROUTED_OWN))
+    def test_a_block_with_pytorchs_own_kernel_is_a_region(self, program):
+        said = routed_child(*ROUTED_OWN[program])
+        self.assertEqual(said["mode"], "log")
+        routed_one_region(self, said)
+
+    @parametrize("program", list(ROUTED_REFUSED))
+    def test_another_python_frame_under_an_operator_is_in_no_region(self, program):
+        before, first, text, named = ROUTED_REFUSED[program]
+        said = routed_child(before, first, text)
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+        self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+        if named is not None:
+            whys = [p[2] or "" for p in said["places"] if p[0].startswith("f:")]
+            self.assertTrue(
+                [w for w in whys if "does not name" in w and named in w],
+                msg=str(said["places"]),
+            )
+
+    @parametrize("program", list(ROUTED_LIMITS))
+    def test_what_is_not_seen_is_as_recorded(self, program):
+        before, first = ROUTED_LIMITS[program]
+        said = routed_child(before, first)
+        differs = [call for call, same in enumerate(said["same"]) if not same]
+        self.assertEqual(differs, ROUTED_NOT_SEEN[program], msg=str(said["places"]))
+        self.assertGreaterEqual(said["calls"], 1, msg=str(said["places"]))
+
+
+instantiate_parametrized_tests(TestVmLogTraceOperatorKernel)
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLogTraceOperatorKernelOwn(TestCase):
+    """The override that ``torch._native`` itself registers for ``bmm`` on an
+    accelerator (nothing is registered here): its router is the kernel of
+    every ``bmm`` there. A product that its predicate does not take runs
+    nothing but PyTorch's own Python under the operator: the block is one
+    region, while the override is installed, after the program deregisters it
+    and after it is enabled again. The outer product that it takes is
+    launched through Triton, whose frames are not PyTorch's own: no region
+    holds that operator."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def said(self, device, first, args=""):
+        before = ROUTED_OWN["deregistered"][0].replace(
+            "through_the_registry(*ITS_OWN)\n", args
+        )
+        said = routed_child(before, first, device=torch.device(device).type, own=True)
+        if "skip" in said:
+            self.skipTest(said["skip"])
+        return said
+
+    @onlyAccelerator
+    def test_a_product_the_override_does_not_take_is_a_region(self, device):
+        args = "def ARGS(call):\n    return torch.full((2, 3, 4), 0.25, device=DEVICE), torch.arange(24, dtype=torch.float32, device=DEVICE).reshape(2, 4, 3) + call\n"
+        routed_one_region(
+            self, self.said(device, ROUTED_READS + "    return z\n", args)
+        )
+
+    @onlyAccelerator
+    def test_the_outer_product_that_triton_launches_is_in_no_region(self, device):
+        said = self.said(device, None)
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+        self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+
+
+instantiate_device_type_tests(TestVmLogTraceOperatorKernelOwn, globals())
 
 
 if __name__ == "__main__":

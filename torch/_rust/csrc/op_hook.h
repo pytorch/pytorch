@@ -34,6 +34,14 @@ std::uint64_t op_hook_serial();
 // The serial of the innermost reported op in flight on this thread (0: none).
 std::uint64_t op_hook_innermost();
 
+// Whether `held` (a Python object, borrowed) is, by exact type, a kernel
+// that torch.library.get_kernel handed out and the dispatcher runs it as
+// compiled code: it has an unboxed function. A kernel written in Python has
+// none (it is a boxed functor that calls a Python object), nor has one that
+// was made of a boxed function. False for every other object, and where the
+// answer cannot be read. Needs the GIL; runs no Python code.
+bool kernel_compiled(std::uintptr_t held) noexcept;
+
 // The operator log (src/exec/oplog.rs; the encoder is csrc/oplog.cpp): while
 // wanted on a thread, every op that reaches the PreDispatch key with as many
 // reported ops in flight as there were at this call is handed to Rust's

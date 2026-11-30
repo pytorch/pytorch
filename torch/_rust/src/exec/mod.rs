@@ -39,6 +39,7 @@ pub mod program;
 mod raises;
 pub mod reads;
 pub mod region;
+mod router;
 mod rows;
 pub mod rules;
 mod run;
@@ -1111,6 +1112,10 @@ enum Runs<'a> {
     // a region's body is traced: as CPython { deep: true }, and the window
     // of the operator log is paused while it runs.
     Hook,
+    // The kernel that PyTorch itself wrote in Python for an operator, while
+    // no body is traced (router.rs): _PyEval_EvalFrameDefault, and the
+    // frames it enters are asked whether they are PyTorch's own.
+    Kernel,
     // An exception is set that came while its code's first plan was made
     // and says nothing of the code (Lookup::Error): the frame raises it.
     Failed,
@@ -1200,12 +1205,41 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     if ACTIVE.get() == 0 {
         return prev(tstate, frame, throwflag);
     }
+    // A frame entered while a kernel that PyTorch itself wrote in Python
+    // runs as its operator's own (router.rs): PyTorch's own too, or the
+    // first that is not, which ends that: a traced body's window is
+    // abandoned before it runs, and from here every frame is judged as
+    // without the kernel. (A hook the interpreter calls for an event while
+    // a body is traced is asked of nothing, as under an instruction:
+    // who_runs.)
+    if router::in_flight() {
+        if router::frame_own(frame) {
+            let _under = foreign::InFlight::unjudged();
+            return prev(tstate, frame, throwflag);
+        }
+        if gen_frame || !region::tracing() || tr_event_hook(tr_frame_func(frame)) == 0 {
+            router::ended();
+            if foreign::in_flight(true) {
+                foreign::uncalled(frame);
+            }
+        }
+    }
     // TORCH_RUST_TRACE=log: a frame inside an instruction in flight that
     // the instruction does not name, and that is neither the executor's
     // own function, nor of the code CPython runs for a trace, nor a hook
     // the interpreter itself calls for an event (who_runs), abandons the
     // window before it runs (foreign.rs).
     if foreign::in_flight(true) && !foreign::called(frame, gen_frame) && !trampoline::is_own(tr_frame_func(frame)) && tracer_code(tr_frame_code(frame)).is_none() && (gen_frame || tr_event_hook(tr_frame_func(frame)) == 0) {
+        // Not the kernel that torch._native's registry gives an operator,
+        // where the dispatcher runs it for an operator of the body's own
+        // log and it holds nothing but PyTorch's own (router.rs): that is
+        // the operator's. CPython runs it, it is told to no recorder of
+        // the trace, and every frame it enters is asked above.
+        if router::of_logged_operator(frame) {
+            let _kernel = router::kernel(true);
+            let _under = foreign::InFlight::unjudged();
+            return prev(tstate, frame, throwflag);
+        }
         foreign::uncalled(frame);
     }
     // An exception thrown into the frame is put aside while the entry
@@ -1231,6 +1265,11 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
             prev(tstate, frame, throwflag)
         }
         Runs::CPython { deep: true } => outside_executor(|| prev(tstate, frame, throwflag)),
+        Runs::Kernel => {
+            let _kernel = router::kernel(false);
+            let _under = foreign::InFlight::unjudged();
+            prev(tstate, frame, throwflag)
+        }
         Runs::Hook => {
             // What it runs is none of a traced body's operators.
             let _paused = oplog::pause();
@@ -1293,6 +1332,16 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
             reads::refuse(format!("it runs {name}, which the VM was told to skip"));
         }
         return Runs::CPython { deep: true };
+    }
+    // The kernel that torch._native's registry gives an operator, where it
+    // holds nothing but PyTorch's own, is no code of the program's
+    // (router.rs): while no body is traced, CPython runs it and it is no
+    // place of its own; every frame it enters is asked in `enter`.
+    if !tracing && router::begins(frame) {
+        if shadow {
+            calls::record::frame(frame, false);
+        }
+        return Runs::Kernel;
     }
     // What the interpreter runs from wherever something happens is no code
     // of the instr running then: a collection's callback, and, while a

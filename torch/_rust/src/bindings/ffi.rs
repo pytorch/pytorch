@@ -167,6 +167,7 @@ pub mod op_hook {
         fn op_hook_depth() -> u32;
         fn op_hook_serial() -> u64;
         fn op_hook_innermost() -> u64;
+        fn kernel_compiled(held: usize) -> bool;
         fn tensor_ident(py_obj: usize, out: &mut TensorIdent);
     }
 

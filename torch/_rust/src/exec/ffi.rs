@@ -44,6 +44,11 @@ unsafe extern "C" {
     pub fn tr_gen_suspend(t: *mut PyThreadState, f: *mut Frame, unit: c_int);
     pub fn tr_gen_exit(t: *mut PyThreadState, f: *mut Frame);
     pub fn tr_code_localsplusnames(code: *mut PyObject) -> *mut PyObject;
+    pub fn tr_function_inner_code(func: *mut PyObject, name: *const std::os::raw::c_char) -> *mut PyObject;
+    pub fn tr_function_free(func: *mut PyObject, name: *const std::os::raw::c_char) -> *mut PyObject;
+    pub fn tr_function_behind(obj: *mut PyObject) -> *mut PyObject;
+    pub fn tr_function_home(func: *mut PyObject) -> *mut PyObject;
+    pub fn tr_frame_argument(f: *mut Frame, name: *const std::os::raw::c_char) -> *mut PyObject;
     pub fn tr_eval_breaker_flag(t: *mut PyThreadState) -> *mut c_int;
 
     // exec_ops.c
@@ -57,6 +62,7 @@ unsafe extern "C" {
     pub fn tr_partial_func(callable: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_function(obj: *mut PyObject, getattr: c_int) -> *mut PyObject;
     pub fn tr_instr_names(operands: *const *mut PyObject, n: isize, func: *mut PyObject, generator: *mut PyObject) -> c_int;
+    pub fn tr_function_placed(func: *mut PyObject) -> c_int;
     pub static mut PyMethod_Type: pyo3::ffi::PyTypeObject;
     // The classes of cells, of a slot wrapper bound to an object, of
     // namespaces and of ordered dicts: type objects of the interpreter's.

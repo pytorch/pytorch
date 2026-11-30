@@ -91,7 +91,7 @@ fn c(name: &str) -> PyResult<CString> {
 }
 
 // What dict `d` has under the str `name`, borrowed, or null.
-unsafe fn item(d: *mut PyObject, name: &CStr) -> *mut PyObject {
+pub unsafe fn item(d: *mut PyObject, name: &CStr) -> *mut PyObject {
     let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
     while !d.is_null() && ffi::PyDict_Check(d) != 0 && ffi::PyDict_Next(d, &mut pos, &mut k, &mut v) != 0 {
         if ffi::PyUnicode_CheckExact(k) != 0 && ffi::PyUnicode_CompareWithASCIIString(k, name.as_ptr()) == 0 {
@@ -142,11 +142,17 @@ pub fn module<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyModule>
 // the program runs (both dicts are walked, see item): for the hook that
 // enters frames, where an import would run the program's finders.
 pub unsafe fn loaded_item(module: &CStr, name: &CStr) -> *mut PyObject {
+    item(loaded_namespace(module), name)
+}
+
+// The namespace of the module loaded under `module`, a module itself
+// (borrowed), or null: as loaded_item finds it.
+pub unsafe fn loaded_namespace(module: &CStr) -> *mut PyObject {
     let m = item(ffi::PyImport_GetModuleDict(), module);
     if m.is_null() || ffi::Py_TYPE(m) != &raw mut ffi::PyModule_Type {
         return std::ptr::null_mut();
     }
-    item(ffi::PyModule_GetDict(m), name)
+    ffi::PyModule_GetDict(m)
 }
 
 // The builtin function `name` for the engine to call now: the interpreter's

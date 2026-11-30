@@ -3,8 +3,10 @@
 #include <torch/_rust/csrc/tensor_ffi.h>
 
 #include <ATen/core/PythonFallbackKernel.h>
+#include <ATen/core/boxing/KernelFunction.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/SmallVector.h>
+#include <torch/csrc/utils/pybind.h>
 #include "torch_rust/src/bindings/ffi.rs.h"
 
 #include <algorithm>
@@ -482,6 +484,27 @@ void tensor_ident(std::uintptr_t py_obj, TensorIdent& out) noexcept {
   out.storage = 0;
   if (const Tensor* t = tensor_by_type(py_obj)) {
     identify(*t, out);
+  }
+}
+
+bool kernel_compiled(std::uintptr_t held) noexcept {
+  try {
+    // By exact type: an instance of a subclass is not asked, and nothing
+    // of the object's class is looked up.
+    PyObject* obj = reinterpret_cast<PyObject*>(held);
+    pybind11::handle type = pybind11::detail::get_type_handle(
+        typeid(c10::SafeKernelFunction), false);
+    if (obj == nullptr || !type ||
+        Py_TYPE(obj) != reinterpret_cast<PyTypeObject*>(type.ptr())) {
+      return false;
+    }
+    return pybind11::handle(obj)
+        .cast<const c10::SafeKernelFunction&>()
+        .kernelFunction()
+        .isValidUnboxed();
+  } catch (...) {
+    PyErr_Clear();
+    return false;
   }
 }
 

@@ -348,6 +348,134 @@ static int type_names(PyTypeObject* tp, PyObject* func) {
   return 0;
 }
 
+// Whether `code` is `in` or, `depth` levels down at most, among the code
+// objects in its constants: a function, a class body, a lambda or a
+// comprehension that the source of `in` holds.
+static int code_within(PyCodeObject* in, PyObject* code, int depth) {
+  if ((PyObject*)in == code) {
+    return 1;
+  }
+  PyObject* consts = in->co_consts;
+  for (Py_ssize_t i = 0; depth > 0 && i < PyTuple_GET_SIZE(consts); i++) {
+    PyObject* c = PyTuple_GET_ITEM(consts, i);
+    if (PyCode_Check(c) && code_within((PyCodeObject*)c, code, depth - 1)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// What `value` (what a namespace has under a name) holds as a function, for
+// `placed`: `value` itself, or what its own dict has under __wrapped__ (as
+// functools.wraps and functools.cache leave it), four deep at most. With
+// `nested` the function sought is one whose code `code` lies inside the
+// code of a function held here that has the same globals; else it is
+// `func` itself, by identity.
+static int holds_function(PyObject* value, PyObject* func, PyObject* code, int nested) {
+  for (int depth = 0; value != NULL && depth < 4; depth++) {
+    if (PyFunction_Check(value)) {
+      if (!nested) {
+        if (value == func) {
+          return 1;
+        }
+      } else if (PyFunction_GET_GLOBALS(value) == PyFunction_GET_GLOBALS(func) &&
+                 code_within((PyCodeObject*)PyFunction_GET_CODE(value), code, 8)) {
+        return 1;
+      }
+    }
+    PyObject** at = _PyObject_GetDictPtr(value);
+    PyObject* dict = at == NULL ? NULL : *at;
+    PyObject *k, *v;
+    Py_ssize_t pos = 0;
+    value = NULL;
+    while (dict != NULL && PyDict_CheckExact(dict) && PyDict_Next(dict, &pos, &k, &v)) {
+      if (PyUnicode_CheckExact(k) && PyUnicode_CompareWithASCIIString(k, "__wrapped__") == 0) {
+        value = v;
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+// Whether `func`, a Python function by exact type, STANDS WHERE THE
+// QUALIFIED NAME OF ITS CODE SAYS IT WAS DEFINED, starting at its globals.
+// The name only guides the walk; what is compared is an object:
+//   - `a`: the globals have `func` itself under `a`, or an object that
+//     holds it (holds_function);
+//   - `A.b` (and `A.B.c`): the globals have a class under `A`, whose own
+//     dict has under `b` the function, an object that holds it, or a
+//     property, a classmethod or a staticmethod by exact type that does;
+//   - `a.<locals>...` and `A.b.<locals>...`: the function found at `a` or
+//     `A.b` has the globals of `func`, and the code of `func` is among the
+//     constants of its code, eight levels down at most (a function, a
+//     lambda, a comprehension or a method of a class that it defines).
+// Every other shape is not placed: a name that is not ASCII, a module's own
+// code, a lambda bound to a name, a function made by exec. 0: not placed;
+// 1: `func` itself stands there; 2: a function stands there that defines
+// it. The dicts are read as C containers: runs no Python code.
+int tr_function_placed(PyObject* func) {
+  if (func == NULL || !PyFunction_Check(func)) {
+    return 0;
+  }
+  PyObject* code = PyFunction_GET_CODE(func);
+  PyObject* qual = ((PyCodeObject*)code)->co_qualname;
+  PyObject* dict = PyFunction_GET_GLOBALS(func);
+  if (qual == NULL || !PyUnicode_CheckExact(qual) || !PyUnicode_IS_ASCII(qual) || !PyDict_CheckExact(dict)) {
+    return 0;
+  }
+  const char* text = (const char*)PyUnicode_DATA(qual);
+  Py_ssize_t len = PyUnicode_GET_LENGTH(qual);
+  // The dict of the class that is being read, counted while it is.
+  PyObject* held = NULL;
+  int found = 0;
+  for (Py_ssize_t at = 0; at < len;) {
+    Py_ssize_t end = at;
+    while (end < len && text[end] != '.') {
+      end++;
+    }
+    PyObject *k, *value = NULL;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(dict, &pos, &k, &value)) {
+      if (PyUnicode_CheckExact(k) && PyUnicode_IS_ASCII(k) && PyUnicode_GET_LENGTH(k) == end - at &&
+          memcmp(PyUnicode_DATA(k), text + at, end - at) == 0) {
+        break;
+      }
+      value = NULL;
+    }
+    if (value == NULL) {
+      break;
+    }
+    int nested = len - end >= 10 && memcmp(text + end, ".<locals>.", 10) == 0;
+    if (end == len || nested) {
+      if (Py_IS_TYPE(value, &PyProperty_Type)) {
+        tr_propertyobject* p = (tr_propertyobject*)value;
+        found = holds_function(p->prop_get, func, code, nested) || holds_function(p->prop_set, func, code, nested) ||
+                holds_function(p->prop_del, func, code, nested);
+      } else if (Py_IS_TYPE(value, &PyClassMethod_Type) || Py_IS_TYPE(value, &PyStaticMethod_Type)) {
+        found = holds_function(((tr_methodobject*)value)->cm_callable, func, code, nested);
+      } else {
+        found = holds_function(value, func, code, nested);
+      }
+      found = found ? 1 + nested : 0;
+      break;
+    }
+    if (!PyType_Check(value)) {
+      break;
+    }
+    dict = PyType_GetDict((PyTypeObject*)value);
+    Py_XDECREF(held);
+    held = dict;
+    if (dict == NULL || !PyDict_CheckExact(dict)) {
+      PyErr_Clear();
+      break;
+    }
+    at = end + 1;
+  }
+  Py_XDECREF(held);
+  return found;
+}
+
 // Whether `o` names the frame that is entered: with `generator`, the frame
 // of that generator: `o` is it; else a frame of the Python function `func`:
 // `o` is it, a method of it, an object whose class has it under a name
