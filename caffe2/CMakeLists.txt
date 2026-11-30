@@ -417,6 +417,11 @@ if(USE_CUDA AND BUILD_PYTHON)
     string(REGEX MATCH "CUSPY_STUBS_HEADER=([^\r\n]+)" _ "${CUPTI_STUBS_OUT}")
     if(CMAKE_MATCH_1)
       get_filename_component(CUPTI_INCLUDE_DIR "${CMAKE_MATCH_1}" DIRECTORY)
+      # The fallback CUPTI headers suffice for stub generation on older CUDA
+      # toolkits, but compiling the driver callback structs needs matching cuda.h.
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.5)
+        add_subdirectory("${TORCH_SRC_DIR}/csrc/profiler/cuspy/driver_history" cuspy_driver_history)
+      endif()
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_MATCH_1}" "${CUPTI_INCLUDE_DIR}/cupti_version.h")
     endif()

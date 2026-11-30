@@ -303,10 +303,7 @@ class CUDAGraphTreeAllocatorInterface(GraphTreeAllocatorInterface):
         return torch._C._cuda_isHistoryEnabled()
 
     def record_memory_history(self, enabled: bool) -> None:
-        if enabled:
-            torch.cuda.memory._record_memory_history()
-        else:
-            torch.cuda.memory._record_memory_history(None)
+        torch.cuda.memory._record_memory_history_impl("all" if enabled else None)
 
 
 _registry_lock = threading.Lock()
