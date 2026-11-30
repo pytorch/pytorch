@@ -1,6 +1,7 @@
 import logging
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import auto, Enum
 from functools import wraps
@@ -28,9 +29,8 @@ R = TypeVar("R")
 _OpCondFn = Callable[P, bool]
 _OpImplFn = Callable[P, R]
 _OpRuntimeInitFn = Callable[[], bool]
-_Routes = list[
-    tuple[_OpCondFn, str, _OpRuntimeInitFn | None, "DeferredInstallation | None", bool]
-]
+_Route = tuple[_OpCondFn, str, _OpRuntimeInitFn | None]
+_Routes = list[_Route]
 _registration_lock = threading.RLock()
 
 
@@ -41,6 +41,56 @@ class _InstallationState(Enum):
     READY = auto()
     UNAVAILABLE = auto()
     FAILED = auto()
+
+
+class _ActivationContext(threading.local):
+    def __init__(self) -> None:
+        self.depth = 0
+        self.running = False
+        self.pending: set[DeferredInstallation] = set()
+        self.rebuild: set[tuple[str, str, str]] = set()
+
+
+_activation_context = _ActivationContext()
+
+
+@contextmanager
+def _activation_batch() -> Iterator[None]:
+    context = _activation_context
+    context.depth += 1
+    try:
+        yield
+    except Exception:
+        if context.depth == 1:
+            context.pending.clear()
+            context.rebuild.clear()
+        raise
+    finally:
+        context.depth -= 1
+    if context.depth == 0:
+        _flush_activation()
+
+
+def _flush_activation() -> None:
+    context = _activation_context
+    if context.running:
+        return
+    context.running = True
+    try:
+        while context.rebuild or context.pending:
+            keys = tuple(context.rebuild)
+            context.rebuild.clear()
+            for key in keys:
+                with _registration_lock:
+                    graph = _graphs.get(key)
+                    if graph is not None:
+                        _register_overrides_from_graph(*key, graph)
+            groups = tuple(context.pending)
+            context.pending.clear()
+            for group in groups:
+                group._start()
+    finally:
+        context.running = False
 
 
 class DeferredInstallation:
@@ -61,6 +111,30 @@ class DeferredInstallation:
         self._error: Exception | None = None
         self._keys: set[tuple[str, str, str]] = set()
 
+    def _fail(self, error: Exception, *, rebuild: bool = True) -> None:
+        self._state = _InstallationState.FAILED
+        self._error = error
+        if rebuild:
+            _activation_context.rebuild.update(self._keys)
+
+    def _condition(self, cond: _OpCondFn) -> _OpCondFn:
+        inactive = (_InstallationState.FAILED, _InstallationState.UNAVAILABLE)
+
+        def eligible(*args: Any, **kwargs: Any) -> bool:
+            return self._state not in inactive and cond(*args, **kwargs)
+
+        return eligible
+
+    def _require(self, eager: bool, symbol: str) -> None:
+        if self._state in (
+            _InstallationState.FAILED,
+            _InstallationState.UNAVAILABLE,
+        ) or (eager and self._state is not _InstallationState.READY):
+            raise RuntimeError(
+                f"Required deferred installation is unavailable for {symbol}"
+            ) from self._error
+
+    @_activation_batch()
     def _start(self) -> None:
         with _registration_lock:
             if self._state is not _InstallationState.PENDING:
@@ -70,13 +144,13 @@ class DeferredInstallation:
             self._schedule(self._activate)
         except Exception as error:
             with _registration_lock:
-                self._state = _InstallationState.FAILED
-                self._error = error
+                self._fail(error)
             log.warning(
                 "Deferred override scheduling failed",
                 exc_info=True,
             )
 
+    @_activation_batch()
     def _activate(self) -> None:
         with _registration_lock:
             if self._state is not _InstallationState.SCHEDULED:
@@ -92,8 +166,7 @@ class DeferredInstallation:
                 raise TypeError("resolve must return (bool, optional callable)")
         except Exception as error:
             with _registration_lock:
-                self._state = _InstallationState.FAILED
-                self._error = error
+                self._fail(error, rebuild=False)
             log.warning(
                 "Deferred override support check failed",
                 exc_info=True,
@@ -122,10 +195,15 @@ class DeferredInstallation:
                     if self._state is _InstallationState.FAILED:
                         raise RuntimeError("Deferred override preparation failed")
             except Exception as error:
-                self._state = _InstallationState.FAILED
-                self._error = error
                 for key, snapshot in previous.items():
                     _restore_routes(key, snapshot)
+                if isinstance(error, _PreparationFailure):
+                    if error.node.installation is not self:
+                        raise error.error from error
+                    error = error.error
+                self._fail(
+                    self._error if self._error is not None else error, rebuild=False
+                )
                 log.warning(
                     "Deferred override installation failed; retaining previous routes",
                     exc_info=True,
@@ -135,8 +213,9 @@ class DeferredInstallation:
 def _locked(fn: Callable[P, R]) -> Callable[P, R]:
     @wraps(fn)
     def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-        with _registration_lock:
-            return fn(*args, **kwargs)
+        with _activation_batch():
+            with _registration_lock:
+                return fn(*args, **kwargs)
 
     return wrapped
 
@@ -187,7 +266,7 @@ class _OverrideNode:
     unconditional_override: bool = False
     active: bool = True
     try_initialize_runtime: _OpRuntimeInitFn | None = None
-    # Inspect original arguments before scalar wrapping or operator admission.
+    # Reject incompatible eager calls before coverage and operator predicates.
     eager_guard: _OpCondFn | None = None
     installation: DeferredInstallation | None = None
 
@@ -309,9 +388,8 @@ _filter_state: _FilterState = _FilterState()
 # Store torch.library.Library instances
 _libs: dict[tuple[str, str], torch.library.Library] = {}
 
-# Decomposition-style routers for the compile / export path, keyed by the
-# overridden op's OpOverload. Built in `_register_overrides_from_graph`
-# alongside the eager `Library.impl` routers.
+# Compile/export routers keyed by (OpOverload, dispatch key), built alongside
+# the eager Library.impl routers.
 #
 # This dict is *not* written into any global compile/export decomp table (in
 # particular, not into torch._inductor.decomposition.decompositions). Users
@@ -333,9 +411,6 @@ _libs: dict[tuple[str, str], torch.library.Library] = {}
 _native_decomp_overrides: dict[tuple[object, str], Callable] = {}
 
 
-# Re-entrancy guard for the Dynamo shortcut in `eager_router` (see the
-# comment at its use site). Thread-local because compile sessions on one
-# thread must not mask the shortcut on another.
 class _DispatchKeyRouter:
     """Select a compile router without losing another backend's registration."""
 
@@ -349,38 +424,26 @@ class _DispatchKeyRouter:
         ).remove(torch._C.DispatchKey.PythonDispatcher)
         for key in self.routers:
             self.keys = self.keys.add(key)
+        self.ordered = tuple(
+            self.routers[key]
+            for key in sorted(self.routers, key=lambda key: key.value, reverse=True)
+        )
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        keys = torch._C.DispatchKeySet(torch._C.DispatchKey.Undefined)
-        has_tensors = False
-
-        def include(value: Any) -> None:
-            nonlocal keys, has_tensors
-            if isinstance(value, torch.Tensor):
-                keys = keys | torch._C._dispatch_keys(value)
-                has_tensors = True
-            elif isinstance(value, (tuple, list)):
-                for item in value:
-                    include(item)
-            elif isinstance(value, dict):
-                for item in value.values():
-                    include(item)
-
-        include(args)
-        include(kwargs)
-        if has_tensors:
-            keys = keys | torch._C._dispatch_tls_local_include_set()
-            keys = keys - torch._C._dispatch_tls_local_exclude_set()
-            key = (keys & self.keys).highestPriorityTypeId()
+        tensors = torch._ops._get_tensors(args, kwargs)
+        if tensors:
+            key = torch._ops.key_extractor(tensors, self.keys).highestPriorityTypeId()
             router = self.routers.get(key)
             return NotImplemented if router is None else router(*args, **kwargs)
-        for key in sorted(self.routers, key=lambda key: key.value, reverse=True):
-            result = self.routers[key](*args, **kwargs)
+        for router in self.ordered:
+            result = router(*args, **kwargs)
             if result is not NotImplemented:
                 return result
         return NotImplemented
 
 
+# Dynamo can leave its folded flag in eager frames (#186354).
+# Re-entry and COW calls must bypass the shortcut; track re-entry per thread.
 _router_active = threading.local()
 
 
@@ -507,7 +570,6 @@ _defined_native_ops: set[str] = set()
 # library is the only teardown mechanism.
 _override_libs: dict[tuple[str, str, str], torch.library.Library] = {}
 _eager_overrides: dict[tuple[str, str, str], Callable] = {}
-_prepared_impls: dict[tuple[str, str], Callable] = {}
 
 
 def _get_def_library(namespace: str) -> torch.library.Library:
@@ -681,9 +743,6 @@ def _register_node_impl(
             f"_OverrideNode must have a non-empty node_id before registration "
             f"(dsl_name={node.dsl_name!r}, op_symbol={node.op_symbol!r})"
         )
-    key = (node.node_id, dispatch_key)
-    if _prepared_impls.get(key) is node.impl_fn:
-        return
     _define_native_op_once(node.node_id, node.lib_symbol, node.op_symbol)
     lib.impl(
         node.node_id,
@@ -692,7 +751,6 @@ def _register_node_impl(
         with_keyset=False,
         allow_override=True,
     )
-    _prepared_impls[key] = node.impl_fn
 
 
 def _resolve_iterable(iterable: str | Iterable[str] | None) -> Iterable[str]:
@@ -926,8 +984,8 @@ def register_op_override(
         try_initialize_runtime: Optional initialization hook run after `cond`
             matches and immediately before `impl`. A false result continues
             routing; the hook is not run during compile/export routing.
-        eager_guard: Optional predicate on original arguments before scalar
-            conversion and coverage. Used only by eager routing.
+        eager_guard: Cheap compatibility check on original eager arguments.
+            False skips these overrides; True continues normal routing.
         installation: Optional shared backend readiness policy. Graphs remain
             visible while pending; the resolver supplies the eager guard.
         allow_multiple_override: Allow overriding an existing override
@@ -1223,6 +1281,7 @@ def native_decomp_table(
     return table
 
 
+@_activation_batch()
 def _register_overrides_from_graph(
     lib_symbol: str,
     op_symbol: str,
@@ -1236,34 +1295,14 @@ def _register_overrides_from_graph(
         previous = _snapshot_routes(key)
         try:
             _register_graph(*key, graph, filter_state=filter_state or _filter_state)
-        except _PreparationFailure as failure:
-            installation = failure.node.installation
-            if installation is not None:
-                installation._state = _InstallationState.FAILED
-                installation._error = failure.error
-            _restore_routes(key, previous)
-            if installation is None or failure.node.unconditional_override:
-                raise failure.error from failure
-            log.warning(
-                "Deferred node preparation failed for %s; retaining previous routes",
-                key,
-                exc_info=True,
-            )
         except Exception as error:
-            groups = {
-                node.installation for node in graph if node.installation is not None
-            }
-            for group in groups:
-                group._state = _InstallationState.FAILED
-                group._error = error
             _restore_routes(key, previous)
-            if not groups or any(node.unconditional_override for node in graph):
-                raise
-            log.warning(
-                "Deferred graph preparation failed for %s; retaining previous routes",
-                key,
-                exc_info=True,
-            )
+            if isinstance(error, _PreparationFailure):
+                raise error.error from error
+            raise
+        _activation_context.pending.update(
+            node.installation for node in graph if node.installation is not None
+        )
 
 
 def _register_graph(
@@ -1278,40 +1317,47 @@ def _register_graph(
     lib = _get_or_create_library(dispatch_key)
 
     cond_impl: _Routes = []
-    eager_routes: _Routes = []
-    route_guards: list[int] = []
+    eager_records: list[tuple[int, _Route]] = []
     guards_by_id: dict[int, _OpCondFn | None] = {}
+    required: set[DeferredInstallation] = set()
 
     # node.node_id is minted once at `register_op_override` time and is
     # stable across reorder / deregister / reenable -- never regenerate it
     # here, since `_defined_native_ops` pins a fake kernel against each id.
     for node in graph:
-        enable = True
-        if filter_state:
-            enable = filter_state.check_enabled(node)
-
         installation = node.installation
-        enable = enable and (
-            installation is None
-            or installation._state is not _InstallationState.FAILED
-            or node.unconditional_override
-        )
-        node.active = enable
-        if enable:
-            if (
-                installation is None
-                or installation._state is not _InstallationState.FAILED
-            ):
-                try:
-                    _register_node_impl(lib, node, dispatch_key)
-                except Exception as error:
+        node.active = filter_state is None or filter_state.check_enabled(node)
+        if node.active and (
+            installation is None or installation._state is not _InstallationState.FAILED
+        ):
+            try:
+                _register_node_impl(lib, node, dispatch_key)
+            except Exception as error:
+                if installation is None or node.unconditional_override:
+                    if installation is not None:
+                        installation._fail(error)
                     raise _PreparationFailure(node, error) from error
+                installation._fail(error)
+                log.warning("Deferred node preparation failed", exc_info=True)
+
+    for node in graph:
+        installation = node.installation
+        if (
+            installation is not None
+            and installation._state is _InstallationState.FAILED
+        ):
+            node.active = node.active and node.unconditional_override
+        if node.active:
+            cond = node.cond_fn
+            if installation is not None:
+                if node.unconditional_override:
+                    required.add(installation)
+                else:
+                    cond = installation._condition(cond)
             route = (
-                node.cond_fn,
+                cond,
                 node.node_id,
                 node.try_initialize_runtime,
-                installation,
-                node.unconditional_override,
             )
             cond_impl.append(route)
             if (
@@ -1322,8 +1368,7 @@ def _register_graph(
                 guard = (
                     node.eager_guard if installation is None else installation._guard
                 )
-                eager_routes.append(route)
-                route_guards.append(id(guard))
+                eager_records.append((id(guard), route))
                 guards_by_id[id(guard)] = guard
         else:
             node.active = False
@@ -1381,7 +1426,9 @@ def _register_graph(
     from . import aot_manifest
 
     coverage = aot_manifest.get_coverage(op_symbol, dispatch_key)
+    eager_routes = [route for _, route in eager_records]
     guards = tuple(guards_by_id.items())
+    guarded = any(guard is not None for _, guard in guards)
 
     def eager_candidates(
         args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -1392,11 +1439,7 @@ def _register_graph(
         allowed = {
             ident for ident, guard in guards if guard is None or guard(*args, **kwargs)
         }
-        routes = [
-            route
-            for guard, route in zip(route_guards, eager_routes)
-            if guard in allowed
-        ]
+        routes = [route for guard, route in eager_records if guard in allowed]
         return routes or None
 
     def _dispatch(
@@ -1407,34 +1450,10 @@ def _register_graph(
         initialize_runtime: bool,
         candidates: _Routes = cond_impl,
     ) -> Any:
-        for _, _, _, installation, required in candidates:
-            if (
-                required
-                and installation is not None
-                and (
-                    installation._state
-                    in (
-                        _InstallationState.FAILED,
-                        _InstallationState.UNAVAILABLE,
-                    )
-                    or (
-                        initialize_runtime
-                        and installation._state is not _InstallationState.READY
-                    )
-                )
-            ):
-                raise RuntimeError(
-                    f"Required deferred installation is unavailable for {lib_symbol}::{op_symbol}"
-                ) from installation._error
         # covers() degrades exceptions to "uncovered", so this is safe on FakeTensors.
         if coverage is not None and coverage.covers(args, kwargs):
             return _NO_MATCH
-        for cond, impl_name, try_initialize_runtime, installation, _ in candidates:
-            if installation is not None and installation._state in (
-                _InstallationState.FAILED,
-                _InstallationState.UNAVAILABLE,
-            ):
-                continue
+        for cond, impl_name, try_initialize_runtime in candidates:
             try:
                 matched = cond(*args, **kwargs)
             except Exception:
@@ -1452,6 +1471,42 @@ def _register_graph(
                 return native_impl(*args, **kwargs)
         return _NO_MATCH
 
+    dispatch: Callable[..., Any] = _dispatch
+    if required:
+        requirements = tuple(required)
+
+        symbol = f"{lib_symbol}::{op_symbol}"
+
+        def required_dispatch(*args: Any, **kwargs: Any) -> Any:
+            for installation in requirements:
+                installation._require(kwargs["initialize_runtime"], symbol)
+            return _dispatch(*args, **kwargs)
+
+        dispatch = required_dispatch
+
+    eager_dispatch = dispatch
+    if guarded:
+
+        def guarded_dispatch(
+            args: tuple[Any, ...], kwargs: dict[str, Any], **options: Any
+        ) -> Any:
+            candidates = eager_routes
+            if not torch.compiler.is_dynamo_compiling():
+                candidates = eager_candidates(args, kwargs)
+                if candidates is None:
+                    return _NO_MATCH
+            return dispatch(args, kwargs, candidates=candidates, **options)
+
+        eager_dispatch = guarded_dispatch
+    elif len(eager_routes) != len(cond_impl):
+
+        def pending_dispatch(
+            args: tuple[Any, ...], kwargs: dict[str, Any], **options: Any
+        ) -> Any:
+            return dispatch(args, kwargs, candidates=eager_routes, **options)
+
+        eager_dispatch = pending_dispatch
+
     def eager_router(
         keyset: "torch._C.DispatchKeySet",
         *args: Any,
@@ -1461,9 +1516,6 @@ def _register_graph(
     ) -> Any:
         r"""Redispatch to ATen while Dynamo traces; otherwise select an eager override.
         Preserve COW inputs and bypass the shortcut on re-entrant calls."""
-        candidates = eager_candidates(args, kwargs)
-        if candidates is None:
-            return _fallback.call_boxed(keyset, *args, **kwargs)
         if (
             torch.compiler.is_dynamo_compiling()
             and _orig_overload is not None
@@ -1476,19 +1528,18 @@ def _register_graph(
             finally:
                 _router_active.on = False
 
-        result = _dispatch(
+        result = eager_dispatch(
             args,
             kwargs,
             swallow_cond_exceptions=False,
             initialize_runtime=True,
-            candidates=candidates,
         )
         if result is _NO_MATCH:
             return _fallback.call_boxed(keyset, *args, **kwargs)
         return result
 
     def compile_router(*args, **kwargs):
-        result = _dispatch(
+        result = dispatch(
             args,
             kwargs,
             swallow_cond_exceptions=True,
@@ -1510,26 +1561,17 @@ def _register_graph(
         _native_decomp_overrides[(overload, dispatch_key)] = compile_router
 
 
+@_activation_batch()
 def _register_all_overrides() -> None:
     """Prepare declared graphs, then schedule deferred installation outside the lock."""
     with _registration_lock:
-        keys = list(_graphs)
-    for key in keys:
-        with _registration_lock:
+        for key in list(_graphs):
             graph = _graphs.get(key)
             if graph is not None:
                 _register_overrides_from_graph(*key, graph, filter_state=_filter_state)
-    with _registration_lock:
-        groups = {
-            node.installation
-            for graph in _graphs.values()
-            for node in graph
-            if node.installation is not None
-        }
-    for group in groups:
-        group._start()
 
 
+@_activation_batch()
 def reorder_graphs_from_user_function(
     fn: UserOrderingFn,
     *,
