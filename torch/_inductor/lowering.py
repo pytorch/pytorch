@@ -9357,6 +9357,14 @@ def signbit(x):
         torch.uint64,
     ):
         return full_like(x, False, dtype=torch.bool)
+    if is_strict_cuda_triton(x.get_device()) and x.get_dtype() in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        return make_pointwise(
+            lambda bits: ops.lt(bits, ops.constant(0, torch.int16)),
+            override_return_dtype=torch.bool,
+        )(to_dtype_bitcast(x, torch.int16))
     fn = ops_wrapper("signbit")
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
