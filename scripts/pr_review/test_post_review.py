@@ -2354,6 +2354,254 @@ class TestWorkflowWiring(unittest.TestCase):
         self.assertIn("REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}", step)
         self.assertIn("pull-requests: write", publish.split("steps:", 1)[0])
 
+    def test_publish_gets_the_time_the_conversation_was_read(self):
+        text = WORKFLOW.read_text()
+        prepare = text.split("\n  prepare:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertIn(
+            "fetched_at: ${{ steps.conversation.outputs.fetched_at }}", prepare
+        )
+        publish = text.split("\n  publish:\n", 1)[1]
+        step = publish.split("- name: Post the automated review on the PR", 1)[1]
+        step = step.split("\n      - name:", 1)[0]
+        for line in (
+            "CONVERSATION_FETCHED_AT: ${{ needs.prepare.outputs.fetched_at }}",
+            "REVIEW_LABEL: ${{ env.REVIEW_LABEL }}",
+            "DONE_LABEL: ${{ env.DONE_LABEL }}",
+        ):
+            self.assertIn(line, step)
+
+
+# The review read the conversation at FETCHED; BEFORE and AFTER are either side.
+FETCHED = "2026-11-24T20:45:00.000"
+BEFORE = "2026-11-24T20:40:00Z"
+AFTER = "2026-11-24T20:51:02Z"
+PR_AUTHOR = "contributor"
+# pytorch-bot's command pattern, as in test-infra's cliParser.ts.
+BOT_COMMAND = re.compile(r"(?m)^ *@pytorch(merge|)bot .+$")
+
+
+class LateFake(FakeGitHub):
+    """FakeGitHub plus the PR author, issue comments, reactions and access."""
+
+    def __init__(self, *, issue_comments=(), reactions=None, maintainers=(), **kw):
+        kw.setdefault("labels", ("in progress",))
+        super().__init__(**kw)
+        self.issue_comments = list(issue_comments)
+        self.reactions = reactions or {}
+        self.maintainers = set(maintainers)
+        self.fail_permission = False
+
+    def request(self, method, path, body=None, idempotent=None):
+        if method == "GET" and path == "/repos/o/r/pulls/1":
+            self.calls.append((method, path, body))
+            return {"head": {"sha": self.head}, "user": {"login": PR_AUTHOR}}
+        if path.startswith("/repos/o/r/issues/1/comments"):
+            self.calls.append((method, path, body))
+            if method == "POST":
+                self.issue_comments.append(
+                    {
+                        "user": {"login": AUTHOR},
+                        "body": body["body"],
+                        "created_at": "2026-11-24T20:56:00Z",
+                    }
+                )
+                return {}
+            return self.issue_comments if page(path) == 1 else []
+        if method == "GET" and "/reactions" in path:
+            self.calls.append((method, path, body))
+            cid = int(path.split("/")[6])
+            return self.reactions.get(cid, []) if page(path) == 1 else []
+        if method == "GET" and "/collaborators/" in path:
+            self.calls.append((method, path, body))
+            if self.fail_permission:
+                raise GitHubError(500, "boom")
+            login = urllib.parse.unquote(path.split("/")[5])
+            if login not in self.maintainers:
+                raise GitHubError(404, "Not Found")
+            return {"user": {"permissions": {"triage": True}}}
+        return super().request(method, path, body, idempotent)
+
+    def asked(self):
+        return [
+            c["body"]
+            for c in self.issue_comments
+            if c["body"].startswith(post_review.RERUN_TAG)
+        ]
+
+
+def said(login, when, body="Kept fp32 on purpose: it is faster for 3 shapes."):
+    return {"user": {"login": login, "type": "User"}, "body": body, "created_at": when}
+
+
+def finding(cid, downvotes=0):
+    return {
+        **comment(cid, 5),
+        "reactions": {"-1": downvotes},
+        "created_at": "2026-11-24T20:07:00Z",
+    }
+
+
+def late(gh, fetched_at=FETCHED):
+    return run(gh, row(), 1, SHA, "no automated review", AUTHOR, fetched_at=fetched_at)
+
+
+class TestActivityDuringTheReviewAsksForAFreshOne(unittest.TestCase):
+    def test_an_author_reply_after_the_read_replaces_the_review_with_a_request(self):
+        gh = LateFake(issue_comments=[said(PR_AUTHOR, AFTER)])
+        late(gh)
+        self.assertEqual(gh.posted(), [])
+        [body] = gh.asked()
+        self.assertEqual(BOT_COMMAND.findall(body), [""])
+        self.assertRegex(body, r"(?m)^@pytorchbot review$")
+        self.assertIn("the PR author commented", body)
+        self.assertIn(SHA[:12], body)
+
+    def test_the_request_names_nobody(self):
+        gh = LateFake(issue_comments=[said(PR_AUTHOR, AFTER)])
+        late(gh)
+        [body] = gh.asked()
+        self.assertNotIn(PR_AUTHOR, body)
+        self.assertEqual(re.findall(r"@[\w-]+", body), ["@pytorchbot"])
+
+    def test_a_maintainer_comment_or_review_after_the_read_counts(self):
+        for kw in (
+            {"issue_comments": [said("jeff", AFTER)]},
+            {
+                "reviews": [
+                    old_review(5),
+                    {
+                        **old_review(6, author="jeff", body="", state="APPROVED"),
+                        "user": {"login": "jeff", "type": "User"},
+                        "submitted_at": AFTER,
+                    },
+                ]
+            },
+            {"comments": [{**comment(70, 6, author="jeff"), "created_at": AFTER}]},
+        ):
+            gh = LateFake(maintainers={"jeff"}, **kw)
+            late(gh)
+            self.assertEqual(gh.posted(), [], kw)
+            self.assertIn("a maintainer", gh.asked()[0])
+
+    def test_a_thumbs_down_on_a_finding_after_the_read_counts(self):
+        gh = LateFake(
+            reviews=[old_review(5)],
+            comments=[finding(50, downvotes=1)],
+            reactions={50: [{"user": {"login": PR_AUTHOR}, "created_at": AFTER}]},
+        )
+        late(gh)
+        self.assertEqual(gh.posted(), [])
+        self.assertIn("gave a finding a thumbs-down", gh.asked()[0])
+
+    def test_activity_before_the_read_posts_the_review(self):
+        gh = LateFake(
+            issue_comments=[said(PR_AUTHOR, BEFORE)],
+            reviews=[old_review(5)],
+            comments=[finding(50, downvotes=1)],
+            reactions={50: [{"user": {"login": PR_AUTHOR}, "created_at": BEFORE}]},
+        )
+        late(gh)
+        self.assertEqual(len(gh.posted()), 1)
+        self.assertEqual(gh.asked(), [])
+
+    def test_what_the_review_would_not_be_shown_posts_the_review(self):
+        for c in (
+            said("passerby", AFTER),
+            said(PR_AUTHOR, AFTER, body="@pytorchbot merge\n@pytorchbot drci"),
+            said("pytorch-bot[bot]", AFTER),
+            {**said("dr-ci", AFTER), "user": {"login": "dr-ci", "type": "Bot"}},
+            said(PR_AUTHOR, AFTER, body="  "),
+        ):
+            gh = LateFake(issue_comments=[c])
+            late(gh)
+            self.assertEqual(len(gh.posted()), 1, c)
+            self.assertEqual(gh.asked(), [], c)
+
+    def test_only_once_in_a_row(self):
+        request = {
+            "user": {"login": AUTHOR},
+            "created_at": "2026-11-24T20:30:00Z",
+            "body": post_review.rerun_body(SHA, ["the PR author commented"]),
+        }
+        earlier = {**old_review(5), "submitted_at": "2026-11-24T20:00:00Z"}
+        gh = LateFake(
+            issue_comments=[request, said(PR_AUTHOR, AFTER)], reviews=[earlier]
+        )
+        late(gh)
+        self.assertEqual(len(gh.posted()), 1)
+        self.assertEqual(len(gh.asked()), 1)
+
+    def test_a_request_older_than_the_latest_review_does_not_count(self):
+        request = {
+            "user": {"login": AUTHOR},
+            "created_at": "2026-11-24T19:00:00Z",
+            "body": post_review.rerun_body(SHA, ["the PR author commented"]),
+        }
+        earlier = {**old_review(5), "submitted_at": "2026-11-24T20:00:00Z"}
+        gh = LateFake(
+            issue_comments=[request, said(PR_AUTHOR, AFTER)], reviews=[earlier]
+        )
+        late(gh)
+        self.assertEqual(gh.posted(), [])
+        self.assertEqual(len(gh.asked()), 2)
+
+    def test_a_pr_pytorch_bot_would_not_rerun_gets_the_review(self):
+        for labels in ((), ("in progress", "ready for review")):
+            gh = LateFake(labels=labels, issue_comments=[said(PR_AUTHOR, AFTER)])
+            late(gh)
+            self.assertEqual(len(gh.posted()), 1, labels)
+            self.assertEqual(gh.asked(), [], labels)
+
+    def test_without_the_read_time_the_review_is_posted(self):
+        for fetched_at in ("", "not a time"):
+            gh = LateFake(issue_comments=[said(PR_AUTHOR, AFTER)])
+            late(gh, fetched_at)
+            self.assertEqual(len(gh.posted()), 1, fetched_at)
+            self.assertEqual(gh.asked(), [], fetched_at)
+
+    def test_an_unreadable_access_check_counts_the_commenter(self):
+        gh = LateFake(issue_comments=[said("jeff", AFTER)])
+        gh.fail_permission = True
+        with redirect_stdout(io.StringIO()):
+            late(gh)
+        self.assertEqual(gh.posted(), [])
+        self.assertEqual(len(gh.asked()), 1)
+
+    def test_a_failure_while_checking_posts_the_review(self):
+        class Broken(LateFake):
+            def request(self, method, path, body=None, idempotent=None):
+                if path.startswith("/repos/o/r/issues/1/comments"):
+                    raise GitHubError(502, "bad gateway")
+                return super().request(method, path, body, idempotent)
+
+        gh = Broken(issue_comments=[said(PR_AUTHOR, AFTER)])
+        with redirect_stdout(io.StringIO()) as out:
+            late(gh)
+        self.assertEqual(len(gh.posted()), 1)
+        self.assertIn("posting it", out.getvalue())
+
+    def test_main_passes_the_read_time_and_labels(self):
+        env = {
+            "GH_TOKEN": "t",
+            "REPO": "o/r",
+            "PR_NUMBER": "1",
+            "REVIEWED_SHA": SHA,
+            "CONVERSATION_FETCHED_AT": FETCHED,
+            "REVIEW_LABEL": "x",
+            "DONE_LABEL": "y",
+        }
+        with (
+            mock.patch.dict("os.environ", env, clear=True),
+            mock.patch.object(post_review, "run", return_value=0) as run_,
+            mock.patch.object(sys, "argv", ["p", "--row-file", __file__]),
+            mock.patch.object(post_review.Path, "read_text", return_value="{}"),
+        ):
+            post_review.main()
+        self.assertEqual(
+            run_.call_args.kwargs,
+            {"fetched_at": FETCHED, "review_label": "x", "done_label": "y"},
+        )
+
 
 APP = "pytorch-pr-review[bot]"
 
