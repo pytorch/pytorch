@@ -438,6 +438,15 @@ c10::intrusive_ptr<Work> ProcessGroupWrapper::allreduce_coalesced(
   return backend_->allreduce_coalesced(tensors, opts);
 }
 
+c10::intrusive_ptr<Work> ProcessGroupWrapper::all_reduce_out(
+    at::Tensor& outputBuffer,
+    at::Tensor& inputBuffer,
+    const AllreduceOptions& opts) {
+  std::vector<at::Tensor> inputTensors({inputBuffer});
+  runCollectiveChecks(OpType::ALLREDUCE, inputTensors);
+  return backend_->all_reduce_out(outputBuffer, inputBuffer, opts);
+}
+
 c10::intrusive_ptr<Work> ProcessGroupWrapper::allreduce_sparse(
     std::vector<at::Tensor>& tensors,
     const AllreduceOptions& opts) {
