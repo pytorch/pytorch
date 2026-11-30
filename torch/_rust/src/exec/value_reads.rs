@@ -172,21 +172,12 @@ pub fn _region_value_needed() -> bool {
 // code unit; built.rs: a call that was taken to only compute by its
 // callee): again() is true once for the Compiled that runs the trace, which
 // plans the code again when its frame is over. ONCE per Compiled and site:
-// a trace it runs that meets the site again asks for no plan.
+// a trace it runs that meets the site again asks for no plan. (While the
+// pair is among the newest REMEMBERED, see mod.rs: for one that went, one
+// more plan.)
 pub(super) fn plan_again(site: (usize, u32)) {
     let (code, compiled) = TRACE.get();
-    if code == 0 {
-        return;
-    }
-    let pair = (compiled, site.0, site.1);
-    let newly = REPLANNED.locked(|pairs| {
-        let newly = !pairs.contains(&pair);
-        if newly {
-            pairs.push(pair);
-        }
-        newly
-    });
-    if !newly {
+    if code == 0 || !REPLANNED.locked(|pairs| super::remember(pairs, (compiled, site.0, site.1))) {
         return;
     }
     PLAN.locked(|plan| {
@@ -195,6 +186,11 @@ pub(super) fn plan_again(site: (usize, u32)) {
         }
     });
     ANY.store(true, Ordering::Relaxed);
+}
+
+// How many pairs REPLANNED holds.
+pub(super) fn remembered() -> usize {
+    REPLANNED.locked(|pairs| pairs.len())
 }
 
 // Whether `c`, whose frame is over, is to be planned again (asked once).

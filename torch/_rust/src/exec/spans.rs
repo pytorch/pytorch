@@ -22,6 +22,7 @@ pub struct Found {
     pub live_out: Vec<u32>,
     pub inputs: Vec<(u32, Option<u32>)>,
     pub passed: Vec<u32>,
+    pub through: Vec<Option<u32>>,
     // A cfg pass asked for it.
     pub asked: bool,
 }
@@ -430,10 +431,10 @@ pub fn find(
         cells.sort();
         cells.dedup();
         inputs.extend(cells.into_iter().map(|s| (s, Some(CELL))));
-        let passed = passed_on(cfg, &seen_blocks, e, exit);
+        let (through, passed) = handed_through(cfg, &seen_blocks, e, exit, passed_on(cfg, &seen_blocks, e, exit));
         why(e, &format!("span to {:?}, {} blocks, {work} ops", exit.map(|x| x.0), seen_blocks.len()));
         used.extend(r.iter().copied());
-        found.push(Found { entry: e, exit, never: r.iter().copied().filter(|b| never(*b)).collect(), live_out, inputs, passed, asked: forced_exit.is_some() });
+        found.push(Found { entry: e, exit, never: r.iter().copied().filter(|b| never(*b)).collect(), live_out, inputs, passed, through, asked: forced_exit.is_some() });
     }
     found
 }
@@ -493,6 +494,92 @@ fn passed_on(cfg: &Cfg, blocks: &[BlockId], e: BlockId, exit: Option<BlockId>) -
         }
     }
     cfg.explicit_params(e).iter().enumerate().filter(|(_, p)| !used.contains(p)).map(|(k, _)| k as u32).collect()
+}
+
+// What the exit of a span is handed that IS one of the entry's explicit
+// params, as the blocks themselves say it. By explicit param of the exit
+// (one entry for what a span without an exit returns): Some(k) where, on
+// every way through `blocks`, the value is the entry's k-th explicit param,
+// handed from block to block by their edges alone; None where an
+// instruction made it on some way, a handler was handed it, or two ways
+// bring two values. A region names an argument for such an output on this
+// word and on no other (run.rs's span_trace): of a param it does not read
+// nothing else is known. So, with it, `passed` without the params that may
+// reach the exit at a place that is not theirs on every way: such a param
+// is read, and checked, like any other.
+fn handed_through(cfg: &Cfg, blocks: &[BlockId], e: BlockId, exit: Option<BlockId>, passed: Vec<u32>) -> (Vec<Option<u32>>, Vec<u32>) {
+    // What no edge handed on: an instruction's result, a handler's param.
+    const MADE: u32 = u32::MAX;
+    let within: HashSet<BlockId> = blocks.iter().copied().collect();
+    // By explicit param of a block of the span: the entry's explicit params
+    // (and MADE) that it may be.
+    let mut may: HashMap<ValueId, HashSet<u32>> = HashMap::new();
+    for &b in blocks {
+        for h in cfg[b].handlers.iter().filter(|h| within.contains(h)) {
+            may.extend(cfg.explicit_params(*h).into_iter().map(|p| (p, HashSet::from([MADE]))));
+        }
+    }
+    for (k, p) in cfg.explicit_params(e).into_iter().enumerate() {
+        may.entry(p).or_default().insert(k as u32);
+    }
+    let of = |may: &HashMap<ValueId, HashSet<u32>>, v: ValueId| may.get(&v).cloned().unwrap_or_else(|| HashSet::from([MADE]));
+    let places = exit.map_or(1, |x| cfg.explicit_params(x).len());
+    let mut at_exit: Vec<HashSet<u32>> = vec![HashSet::new(); places];
+    // A param no edge of the span reaches (yet) is nothing; one that none
+    // reached when nothing changes any more was handed over another way.
+    let mut settled = false;
+    loop {
+        let mut changed = false;
+        for &b in blocks {
+            let blk = &cfg[b];
+            let Some(ver) = blk.versions.first() else { continue };
+            let out = |i: &OutIdx| ver.outputs[*i as usize];
+            for x in blk.term.exits() {
+                match x {
+                    Exit::Block(edge) if Some(edge.target) == exit => {
+                        for (k, a) in edge.args.iter().enumerate().take(places) {
+                            let from = of(&may, out(a));
+                            changed |= !from.is_subset(&at_exit[k]);
+                            at_exit[k].extend(from);
+                        }
+                    }
+                    Exit::Block(edge) if within.contains(&edge.target) => {
+                        for (a, q) in edge.args.iter().zip(cfg.explicit_params(edge.target)) {
+                            let from = of(&may, out(a));
+                            let to = may.entry(q).or_default();
+                            changed |= !from.is_subset(to);
+                            to.extend(from);
+                        }
+                    }
+                    Exit::Return(i) if exit.is_none() => {
+                        let from = of(&may, out(i));
+                        changed |= !from.is_subset(&at_exit[0]);
+                        at_exit[0].extend(from);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            continue;
+        }
+        if settled {
+            break;
+        }
+        settled = true;
+        for &b in blocks {
+            for p in cfg.explicit_params(b) {
+                let known = may.entry(p).or_default();
+                if known.is_empty() {
+                    known.insert(MADE);
+                }
+            }
+        }
+    }
+    let one = |s: &HashSet<u32>| if s.len() == 1 { s.iter().next().copied().filter(|k| *k != MADE) } else { None };
+    let through: Vec<Option<u32>> = at_exit.iter().map(one).collect();
+    let passed = passed.into_iter().filter(|p| at_exit.iter().zip(&through).all(|(s, t)| !s.contains(p) || *t == Some(*p))).collect();
+    (through, passed)
 }
 
 // The locals every path through `order` (RPO, from `entry`) writes before
@@ -623,6 +710,7 @@ pub fn place(cfg: &Cfg, found: Vec<Found>, renumbered: &[Option<BlockId>], qualn
             live_out: f.live_out,
             inputs: f.inputs,
             passed: f.passed,
+            through: f.through,
             asked: f.asked,
             name: format!("{qualname}:span bb{}", entry.0),
             state: Default::default(),

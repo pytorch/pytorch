@@ -26978,6 +26978,9 @@ LOCKS_KNOWN = {
 #     (`before`): renumber_blocks (exec/effects.rs) moves the entries of a
 #     map; the entries that go hold strings.
 #   origins, text (exec/mod.rs, inside _cfg_plan_stats): sums of lengths.
+#   remember (exec/mod.rs): puts an address, or a tuple of addresses and
+#     numbers, at the end of a list of them unless it is there, and takes
+#     the first one out where the list is full.
 #   text (exec/calls/run.rs, of What): a match to literals.
 # and of other crates: as_ptr (pyo3: the address a held reference has,
 # compared and never followed); strong_count, upgrade (std, of a Weak to a
@@ -26998,8 +27001,9 @@ LOCKS_SITES = {
         "LAST_JOINT: Some last text",
     ],
     "exec/built.rs": [
-        "UNLICENSED: contains push site sites",
+        "UNLICENSED: remember site sites super",
         "UNLICENSED: code contains sites unit",
+        "UNLICENSED: len sites",
     ],
     "exec/calls/mod.rs": [
         "self.stopped: as_ref clone entry live map restartable s text what",
@@ -27020,10 +27024,11 @@ LOCKS_SITES = {
             "known known_before len or_default push resize seen u usize vec"
         ),
         "c.covered.called: any as_ptr called f g get is_some_and iter k unit usize",
+        "REFUSED_FOR: codes len",
         "c.covered.seen: copied get seen unit unwrap_or usize",
         "units.seen: is_empty seen",
         "c.covered.seen: is_empty seen",
-        "REFUSED_FOR: codes contains fresh named push",
+        "REFUSED_FOR: codes named remember super",
         "c.declared: contains d unit",
     ],
     "exec/effects.rs": [
@@ -27118,8 +27123,9 @@ LOCKS_SITES = {
         "MARKED: code contains ins marked origin",
         "MARKED: before code contains len marked push unit units",
         "PLAN: compiled plan push",
-        "REPLANNED: contains newly pair pairs push",
+        "REPLANNED: compiled pairs remember site super",
         "PLAN: compiled contains plan push",
+        "REPLANNED: len pairs",
         "PLAN: at len n p plan retain",
     ],
     "exec/writes.rs": [
@@ -27162,6 +27168,7 @@ LOCKS_CALLEES = {
         "map mem n s self seqs site std take"
     ),
     ("exec/mod.rs", "origins"): ("cfg flatten instrs iter len map o origins p sum"),
+    ("exec/mod.rs", "remember"): ("REMEMBERED contains len list push remove x"),
     ("exec/mod.rs", "take_out"): (
         "Ordering Plan Relaxed Vec _ collect enumerate gone i into_iter keeps "
         "kept last len load map mem p partition plans prep std take users usize"
@@ -41538,16 +41545,21 @@ ONE_OBJECT_MISS = "which of its arguments' objects are one object"
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
 @instantiate_parametrized_tests
 class TestVmOneObjectAtTwoArguments(TestCase):
-    """A region hands on an argument by its place. A traced call whose
-    arguments held ONE object at two places says of what it hands on only
-    which object it was, not which of the two places the body took it from:
-    the region is for the calls whose two places hold one object still. A
-    later call that brings two objects there is a miss and gets a region of
-    its own, in which each place hands on its own: the tuple a function
-    returns, the value it stores and the operands of the call its block
-    ends in front of are eager's objects (and eager's values, where the two
-    arguments are no longer equal). Each cell is one program in a process
-    of its own."""
+    """A region hands on an argument by its place. Where the body puts two
+    arguments into a tuple or a list or stores one, the place is found by
+    which object was handed on, and a traced call whose arguments held ONE
+    object at two places says of it only which object it was, not which of
+    the two places the body took it from: the region is for the calls whose
+    two places hold one object still. A later call that brings two objects
+    there is a miss and gets a region of its own, in which each place hands
+    on its own: the tuple a function returns, the value it stores and the
+    operands of the call its block ends in front of are eager's objects
+    (and eager's values, where the two arguments are no longer equal). Of
+    the operands of that call, which the block hands on untouched, the
+    executor says which argument each is; a region asks of them what it
+    asks of the others all the same: that word decides how an output is
+    named and nothing a region assumes of a call. Each cell is one program
+    in a process of its own."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -43229,6 +43241,867 @@ class TestVmLogTraceOperatorKernelOwn(TestCase):
 
 
 instantiate_device_type_tests(TestVmLogTraceOperatorKernelOwn, globals())
+
+
+# Functions that hand something on (to the call their block ends in front
+# of, in a tuple they return, in a store) beside an argument; argv: the
+# member. Fourteen calls: up to call 6 the argument is the member's first
+# kind of value, from call 7 on its second. Per call: whether the tensor,
+# what was handed on, what the stores left, and which of the handed-on
+# objects is which argument or global are eager's, and how many regions ran;
+# then the places.
+WHICH_ARGUMENT_PROGRAM = r"""
+import dis
+import json
+import sys
+
+import torch
+import torch._rust_inductor.logtrace as logtrace
+from torch import vm
+
+LOG = []
+
+
+class Holder:
+    pass
+
+
+H, OTHER = Holder(), Holder()
+W = torch.ones(8)
+CONF = (W, 3)
+SCALE = float("0.1")
+ITEMS = [2.0, 3.0]
+PAIR = (torch.ones(8), torch.ones(8) * 2)
+
+
+def note(y, *handed):
+    # Reads a tensor's value: no region holds the call.
+    LOG.append((float(y.sum()), *handed))
+    return y
+
+
+def last(a, b, y):
+    LOG.append((float(y.sum()), a, b))
+    return y
+
+
+# What the block hands on beside an argument it does not read.
+def a_constant(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, None, a)
+
+
+def a_small_int(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, 1, a)
+
+
+def a_constant_tuple(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, (None, 1), a)
+
+
+def a_stored_constant(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    H.t = None
+    return note(y, a)
+
+
+def a_store_into_a_global(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    H.t = y
+    return note(y, a)
+
+
+def a_constant_of_a_span(x, flag, a):
+    return last(
+        (a if flag else a),
+        None,
+        ((x.sin().cos() if flag else x.cos()).tanh().exp() if flag else x).sin().cos().tanh().exp(),
+    )
+
+
+def a_global_tensor(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, W, a)
+
+
+def a_global_tuple(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, CONF, a)
+
+
+# Two values on the stack across a span.
+def through_a_span(x, flag, a, b):
+    return last(
+        a,
+        b,
+        ((x.sin().cos() if flag else x.cos()).tanh().exp() if flag else x).sin().cos().tanh().exp(),
+    )
+
+
+def through_a_loop(x, flag, a):
+    for _, w in enumerate(a):
+        if flag:
+            x = x.sin().cos().tanh().exp()
+        x = note((x * 2.0).tanh().exp().sin().cos(), w)
+    return x
+
+
+def gathered(a, b, ys):
+    LOG.append((float(ys[-1].sum()), a, b))
+    return ys[-1]
+
+
+# No compiler writes this: a loop between the operands of a call whose body
+# swaps the two operands that are on the stack below it, once per item. The
+# two filters of the comprehension (LOAD_FAST, POP_JUMP_IF_TRUE,
+# JUMP_BACKWARD, twice) are overwritten with three SWAPs and three NOPs.
+SWAPPING = '''
+def a_loop_that_swaps_two_stack_values(x, flag, ks, s, t):
+    return gathered(
+        (s if flag else s),
+        (t if flag else t),
+        [(x * k).sin().cos().tanh().exp() for k in ks if k if k],
+    )
+'''
+
+
+def swapping():
+    made = {"gathered": gathered}
+    exec(SWAPPING, made)
+    f = made["a_loop_that_swaps_two_stack_values"]
+    raw = bytearray(f.__code__.co_code)
+    jumps = [i.offset for i in dis.get_instructions(f) if i.opname == "POP_JUMP_IF_TRUE"]
+    if len(jumps) != 2 or jumps[1] - jumps[0] != 6:
+        raise AssertionError(f"not the bytecode this cell patches: {jumps}")
+    swap, nop = dis.opmap["SWAP"], dis.opmap["NOP"]
+    start = jumps[0] - 2
+    raw[start : start + 12] = bytes([swap, 5, swap, 4, swap, 5, nop, 0, nop, 0, nop, 0])
+    f.__code__ = f.__code__.replace(co_code=bytes(raw))
+    return f
+
+
+a_loop_that_swaps_two_stack_values = swapping()
+
+
+# An argument that is handed on.
+def passed_on(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, a)
+
+
+def in_a_tuple(x, a):
+    y = (x.sin() * 2.0).cos().tanh()
+    return y.exp(), (1, a)
+
+
+def stored(x, a):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    H.t = a
+    return note(y, 1)
+
+
+def keep(o):
+    return o
+
+
+def through_a_callee(x, a):
+    # The operand is the result of an instruction (the call the region
+    # holds), and the argument's object.
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    return note(y, keep(a))
+
+
+# An argument the block reads, beside the global whose object it was.
+def a_tensor_it_adds(x, a):
+    y = ((x + a).sin() * 2.0).cos().tanh().exp()
+    return note(y, W)
+
+
+def a_tensor_it_adds_in_a_tuple(x, a):
+    y = ((x + a).sin() * 2.0).cos().tanh().exp()
+    return y, (1, W)
+
+
+def a_tensor_it_adds_stored(x, a):
+    y = ((x + a).sin() * 2.0).cos().tanh().exp()
+    H.t = W
+    return note(y, 1)
+
+
+def a_float_it_computes_with(x, a):
+    y = ((x * (a * 2.0)).sin() * 2.0).cos().tanh().exp()
+    return y, (1, SCALE)
+
+
+def a_float_it_computes_with_stored(x, a):
+    y = ((x * (a * 2.0)).sin() * 2.0).cos().tanh().exp()
+    H.t = SCALE
+    return note(y, 1)
+
+
+def a_list_it_reads(x, a):
+    y = ((x * a[0]).sin() * 2.0).cos().tanh().exp()
+    return y, (1, ITEMS)
+
+
+def a_tuple_of_tensors_it_reads(x, a):
+    y = ((x + a[0]).sin() * 2.0).cos().tanh().exp()
+    return y, (1, PAIR)
+
+
+member, kind = sys.argv[1], sys.argv[2]
+fresh = {
+    "float": lambda call: float("0.1"),
+    "floats": lambda call: 0.5 + call,
+    "list": lambda call: [0.5, 1.5],
+    "object": lambda call: Holder(),
+    "pinned": lambda call: OTHER,
+}
+# By member: the argument up to call 6 and from call 7 on.
+GIVEN = {
+    "a_constant": (lambda call: (None,), lambda call: (5.0,)),
+    "a_small_int": (lambda call: (1,), lambda call: (2,)),
+    "a_constant_tuple": (lambda call: (None,), lambda call: (5.0,)),
+    "a_stored_constant": (lambda call: (None,), lambda call: (5.0,)),
+    "a_store_into_a_global": (lambda call: (H,), lambda call: (OTHER,)),
+    "a_constant_of_a_span": (lambda call: (True, None), lambda call: (True, 5.0)),
+    "a_global_tensor": (lambda call: (W,), lambda call: (torch.zeros(8),)),
+    "a_global_tuple": (lambda call: (W,), lambda call: (torch.zeros(8),)),
+    "through_a_span": (lambda call: (True, None, None), lambda call: (True, 5.0, None)),
+    "through_a_loop": (lambda call: (True, [0.5, 1.5]), lambda call: (True, [0.5, 1.5])),
+    "a_loop_that_swaps_two_stack_values": (
+        lambda call: (True, [1.0, 2.0, 3.0], float("0.5"), float("7.5")),
+        lambda call: (True, [1.0, 2.0, 3.0], float("1.5"), float("7.5")),
+    ),
+    "a_tensor_it_adds": (lambda call: (W,), lambda call: (torch.zeros(8),)),
+    "a_tensor_it_adds_in_a_tuple": (lambda call: (W,), lambda call: (torch.zeros(8),)),
+    "a_tensor_it_adds_stored": (lambda call: (W,), lambda call: (torch.zeros(8),)),
+    "a_float_it_computes_with": (lambda call: (SCALE,), lambda call: (0.25,)),
+    "a_float_it_computes_with_stored": (lambda call: (SCALE,), lambda call: (0.25,)),
+    "a_list_it_reads": (lambda call: (ITEMS,), lambda call: ([2.0, 3.0],)),
+    "a_tuple_of_tensors_it_reads": (lambda call: (PAIR,), lambda call: ((torch.zeros(8), torch.zeros(8)),)),
+}
+early, late = GIVEN.get(member, (lambda call: (fresh[kind](call),),) * 2)
+fn = globals()[member]
+if kind == "a word one output short":
+    # The executor's word as no executor gives it: not as long as the
+    # outputs of the run.
+    heard = logtrace.begin
+
+    def begin(name, args, unused, same, *more):
+        return heard(name, args, unused, same[:-1], *more)
+
+    logtrace.begin = begin
+passes = (*vm.DEFAULT_PASSES, vm.passes.Effects()) if "stor" in member else vm.DEFAULT_PASSES
+g = vm(fn, passes=vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1))
+KNOWN = (H, OTHER, W, CONF, SCALE, ITEMS, PAIR)
+
+
+def shown(o):
+    if isinstance(o, torch.Tensor):
+        return o.tolist()
+    if isinstance(o, (tuple, list)):
+        return [type(o).__name__, *map(shown, o)]
+    return repr(o) if not isinstance(o, Holder) else "a Holder"
+
+
+def leaves(o):
+    return [o, *(leaf for x in o for leaf in leaves(x))] if isinstance(o, (tuple, list)) else [o]
+
+
+def outcome(f, args, call):
+    del LOG[:]
+    for o in (H, OTHER):
+        o.__dict__.pop("t", None)
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    out = f(x, *args)
+    tensor, rest = (out[0], out[1:]) if isinstance(out, tuple) else (out, ())
+    handed = [*rest, *(row[1:] for row in LOG), H.__dict__.get("t"), OTHER.__dict__.get("t")]
+    which = [h is o for h in leaves(handed) for o in (*leaves(list(args)), *KNOWN)]
+    return tensor.tolist(), shown(handed), which
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+
+
+same, runs = [], []
+for call in range(14):
+    args = (early if call < 7 else late)(call)
+    want = outcome(fn, args, call)
+    before = total()
+    same.append(want == outcome(g, args, call))
+    runs.append(total() - before)
+rows = [
+    [r["state"], r.get("variants"), r.get("misses"), r.get("values"), str(r.get("why"))]
+    for r in vm.regions(g)
+    if r.get("kind") in ("block", "span") and r["where"].startswith(member + ":")
+]
+print(json.dumps({"same": same, "runs": runs, "regions": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmWhichArgumentIsHandedOn(TestCase):
+    """A region says of everything its block hands on (a result, an operand
+    of the call the block ends in front of, a stored value, the object a
+    store goes to) where it comes from on a later call. It names an argument
+    only where the engine knows the object is that argument's. The executor
+    says of a block's or a span's outputs which of them are arguments handed
+    on untouched, and that an argument no instruction takes is in nothing
+    else: a constant, a global or a constant tuple's item that happens to be
+    the object of such an argument on the traced call (None, a small int, a
+    tensor, the object a store goes to) is handed on as what it is, whatever
+    a later call brings at the argument. An argument the body reads may be
+    named by which object it is, because the entry checks it: by value, by
+    identity, and a tensor, a list or the tensors of a tuple that the body
+    also read from somewhere (the global whose object the argument was) as
+    that object. Each cell is one program in a process of its own. (The
+    last two tests pin what held before the executor's word was heard.)"""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def which_argument(self, member, kind="-"):
+        command = [sys.executable, "-c", WHICH_ARGUMENT_PROGRAM, member, kind]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        return said
+
+    @parametrize(
+        "member",
+        [
+            "a_constant",
+            "a_small_int",
+            "a_constant_tuple",
+            "a_stored_constant",
+            "a_store_into_a_global",
+        ],
+    )
+    def test_beside_an_argument_the_body_does_not_read(self, member):
+        # The argument is another object from call 7 on; nothing compares
+        # it, and the one region hands on what the body hands on.
+        said = self.which_argument(member)
+        self.assertTrue(said["regions"], msg=str(said))
+        for state, variants, misses, _, _ in said["regions"]:
+            self.assertEqual(
+                (state, variants, misses), ("region", 1, {}), msg=str(said)
+            )
+        self.assertEqual(said["runs"][4:], [len(said["regions"])] * 10, msg=str(said))
+
+    @parametrize(
+        "member,handed_both", [("a_constant_of_a_span", 1), ("through_a_span", 2)]
+    )
+    def test_two_values_below_a_span_that_were_one_object(self, member, handed_both):
+        # Two operands lie on the stack below the span (the argument and the
+        # constant None; the two arguments), and up to call 6 they are one
+        # object, None. Each is handed on as what it is on every call (the
+        # constant as None whatever the argument is). A place that is handed
+        # both (the block behind the span; of the two arguments the span as
+        # well, where the constant is one the span loads itself) is for the
+        # calls on which they are one object still
+        # (TestVmOneObjectAtTwoArguments): call 7, which brings 5.0 and
+        # None, is a miss there and gets a region of its own.
+        said = self.which_argument(member)
+        places = said["regions"]
+        self.assertEqual({state for state, *_ in places}, {"region"}, msg=str(said))
+        asked = [(variants, misses) for _, variants, misses, _, _ in places if misses]
+        self.assertEqual(
+            asked, [(2, {ONE_OBJECT_MISS: 1})] * handed_both, msg=str(said)
+        )
+        for state, variants, misses, _, _ in places:
+            self.assertEqual(variants, 2 if misses else 1, msg=str(said))
+        on_every_call = said["runs"][4:7] + said["runs"][8:]
+        self.assertEqual(on_every_call, [len(places)] * 9, msg=str(said))
+
+    def test_stack_values_that_a_loop_of_a_span_swaps_are_read(self):
+        # The span's exit is handed the two operands in the order of the
+        # way taken (three items: swapped), so the executor has no word on
+        # them, and the one that was on the stack before the span is no
+        # longer a value the span only hands on: the entry compares it. Up
+        # to call 6 it is 0.5, from call 7 on 1.5: the first region is not
+        # entered by the later calls, and each call's callee is handed the
+        # call's own two floats, in eager's order.
+        member = "a_loop_that_swaps_two_stack_values"
+        said = self.which_argument(member)
+        ((state, variants, misses, _, _),) = said["regions"]
+        self.assertEqual((state, variants), ("region", 2), msg=str(said))
+        self.assertEqual(misses, {"an argument": 1}, msg=str(said))
+        self.assertGreaterEqual(
+            min(said["runs"][4:7] + said["runs"][8:]), 1, msg=str(said)
+        )
+
+    def test_a_word_that_is_not_as_long_as_the_outputs_is_no_region(self):
+        # The default of the tracer for a word it cannot hold against the
+        # outputs one by one: no region, and the program runs as written.
+        said = self.which_argument("a_constant", "a word one output short")
+        ((state, _, _, _, why),) = said["regions"]
+        self.assertEqual(state, "refused", msg=str(said))
+        self.assertIn("the executor's word on its outputs", why, msg=str(said))
+        self.assertEqual(said["runs"], [0] * 14, msg=str(said))
+
+    @parametrize("member", ["a_global_tensor", "a_global_tuple"])
+    def test_a_global_tensor_beside_an_argument_that_was_it(self, member):
+        # (A tensor that no operator of the block takes is no output of a
+        # graph: the place has no region today, with or without the
+        # argument. Only the values are asserted.)
+        self.which_argument(member)
+
+    @parametrize(
+        "member,kind",
+        [
+            ("passed_on", "floats"),
+            ("passed_on", "list"),
+            ("passed_on", "object"),
+            ("in_a_tuple", "float"),
+            ("in_a_tuple", "list"),
+            ("in_a_tuple", "pinned"),
+            ("stored", "float"),
+            ("stored", "pinned"),
+            ("through_a_callee", "float"),
+            ("through_a_callee", "list"),
+            ("through_a_callee", "pinned"),
+            ("through_a_loop", "-"),
+        ],
+    )
+    def test_an_argument_handed_on_is_the_call_s_own(self, member, kind):
+        # Another object on every call (for "pinned": one the entry finds
+        # by identity): one region, entered by every call, hands on the
+        # call's object.
+        said = self.which_argument(member, kind)
+        self.assertTrue(said["regions"], msg=str(said))
+        for state, variants, misses, _, _ in said["regions"]:
+            self.assertEqual((state, misses), ("region", {}), msg=str(said))
+            # (A loop's body has a region per item of the list.)
+            if member != "through_a_loop":
+                self.assertEqual(variants, 1, msg=str(said))
+        self.assertEqual(min(said["runs"][4:]), max(said["runs"][4:]), msg=str(said))
+        self.assertGreaterEqual(min(said["runs"][4:]), 1, msg=str(said))
+
+    @parametrize(
+        "member,miss",
+        [
+            ("a_tensor_it_adds", "how its tensors share memory"),
+            ("a_tensor_it_adds_in_a_tuple", "how its tensors share memory"),
+            ("a_tensor_it_adds_stored", "how its tensors share memory"),
+            ("a_list_it_reads", ONE_OBJECT_MISS),
+            ("a_tuple_of_tensors_it_reads", "how its tensors share memory"),
+            ("a_float_it_computes_with", None),
+            ("a_float_it_computes_with_stored", None),
+        ],
+    )
+    def test_an_argument_the_body_reads_that_was_a_global_s_object(self, member, miss):
+        # From call 7 on the argument is another object than the global the
+        # body hands on: the region traced with the one object is not
+        # entered (its entry asks which object the tensor or the list is,
+        # and compares the float by value).
+        said = self.which_argument(member)
+        ((state, _, misses, values, _),) = said["regions"]
+        self.assertEqual(state, "region", msg=str(said))
+        self.assertEqual(said["runs"][4:7], [1] * 3, msg=str(said))
+        if miss is None:
+            self.assertIn("arg 1 (float) == 0.1", values, msg=str(said))
+        else:
+            self.assertGreaterEqual(misses.get(miss, 0), 1, msg=str(said))
+
+
+# Functions that hand on untouched something that was there before they ran
+# (an argument that is an operand of the call their block ends in front of,
+# an iterator that lies on the stack across the body of a loop); argv: the
+# member. Fourteen calls. Per call: whether the tensor, which argument each
+# object that was handed on is, the log, what the arguments hold behind the
+# call and the global list are eager's, and how many regions ran; then the
+# places.
+HANDED_ON_WAS_THERE_PROGRAM = r"""
+import dataclasses
+import json
+import sys
+
+import torch
+from torch import vm
+
+LOG = []
+ACC = []
+DEEP = ((((ACC,),),),)
+LONG = [[i] for i in range(25000)]
+LONG_DICT = {i: [i] for i in range(25000)}
+
+
+@dataclasses.dataclass
+class Sub:
+    k: int
+
+
+@dataclasses.dataclass
+class Cfg:
+    enc: Sub
+    dec: Sub
+
+
+SUB = Sub(1)
+CFG = Cfg(SUB, SUB)
+
+
+def note(y, *handed):
+    # Reads a tensor's value: no region holds the call.
+    LOG.append((float(y.sum()), *handed))
+    return y
+
+
+# A store into an argument, or into a list inside one, that is handed on.
+def an_append_beside_a_long_list(x, acc, long):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    acc.append(y)
+    return note(y, acc, long)
+
+
+def an_item_set_beside_a_long_dict(x, acc, long):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    acc["y"] = y
+    return note(y, acc, long)
+
+
+def an_append_to_a_list_deep_in_a_tuple(x, deep):
+    y = (x.sin() * 2.0).cos().tanh().exp()
+    ACC.append(y)
+    return note(y, deep)
+
+
+# Iterators that lie on the stack across the block and are handed on.
+def a_list_of_lists(x, rows):
+    for row in rows:
+        for v in row:
+            x = (x * v).sin().cos().tanh().exp()
+            LOG.append(v)
+    return x
+
+
+def a_dict_of_lists(x, rows):
+    for row in rows.values():
+        for v in row:
+            x = (x * v).sin().cos().tanh().exp()
+            LOG.append(v)
+    return x
+
+
+def the_same_list_twice(x, ws):
+    for u in ws:
+        for v in ws:
+            x = (x * v).sin().cos().tanh().exp()
+            LOG.append(v)
+    return x
+
+
+def rows_enumerated(x, rows):
+    for i, row in enumerate(rows):
+        for j, v in enumerate(row):
+            x = (x * v).sin().cos().tanh().exp()
+            LOG.append(j)
+    return x
+
+
+def a_list_zipped_with_itself(x, ws):
+    for u, v in zip(ws, ws):
+        x = (x * v).sin().cos().tanh().exp()
+        LOG.append(u)
+    return x
+
+
+def a_dict_resized_under_its_iterator(x, d):
+    for k in d:
+        d["new"] = 2.5
+        x = (x * 2.0).sin().cos().tanh().exp()
+        LOG.append(k)
+        if k:
+            break
+    return x
+
+
+# One object at two places of what is handed on.
+def two_fields_that_are_one_object(x, cfg):
+    return note((x.sin() * 2.0).cos().tanh().exp(), cfg)
+
+
+def one_object_at_two_arguments(x, p, q):
+    return note((x.sin() * 2.0).cos().tanh().exp(), q, p)
+
+
+def two_iterators_over_one_list(x, its):
+    return note((x.sin() * 2.0).cos().tanh().exp(), its)
+
+
+def pair_of_iterators(call):
+    ws = [0.5, 1.5]
+    return ((iter(ws), iter(ws)),)
+
+
+member = sys.argv[1]
+GIVEN = {
+    "an_append_beside_a_long_list": lambda call: ([], LONG),
+    "an_item_set_beside_a_long_dict": lambda call: ({}, LONG_DICT),
+    "an_append_to_a_list_deep_in_a_tuple": lambda call: (DEEP,),
+    "a_list_of_lists": lambda call: ([[0.5, 1.5], [2.5]],),
+    "a_dict_of_lists": lambda call: ({"a": [0.5, 1.5], "b": [2.5]},),
+    "the_same_list_twice": lambda call: ([0.5, 1.5],),
+    "rows_enumerated": lambda call: ([[0.5, 1.5], [2.5]],),
+    "a_list_zipped_with_itself": lambda call: ([0.5, 1.5, 2.5],),
+    "a_dict_resized_under_its_iterator": lambda call: ({"a": 0.5, "b": 1.5},),
+    "two_fields_that_are_one_object": lambda call: (CFG,),
+    "one_object_at_two_arguments": lambda call: (CFG, CFG),
+    "two_iterators_over_one_list": pair_of_iterators,
+}
+fn = globals()[member]
+passes = (*vm.DEFAULT_PASSES, vm.passes.Effects()) if "_append_" in member or "_set_" in member else vm.DEFAULT_PASSES
+g = vm(fn, passes=vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1))
+
+
+def shown(o):
+    if isinstance(o, torch.Tensor):
+        return o.tolist()
+    if isinstance(o, (tuple, list)):
+        # (The long list by its length.)
+        return [type(o).__name__, len(o)] if len(o) > 100 else [type(o).__name__, *map(shown, o)]
+    if isinstance(o, dict):
+        return ["dict", len(o)] if len(o) > 100 else ["dict", *([k, shown(v)] for k, v in o.items())]
+    if type(o) is type(iter([])):
+        # What is left of an iterator that was handed on.
+        return ["iterator", *o]
+    return repr(o)
+
+
+def outcome(f, call):
+    del LOG[:], ACC[:]
+    args = GIVEN[member](call)
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    out = f(x, *args)
+    handed = [h for row in LOG if type(row) is tuple for h in row[1:]]
+    # Which argument each object that was handed on is.
+    which = [h is a for h in handed for a in args]
+    return out.tolist(), which, shown(LOG), shown(list(args)), shown(ACC)
+
+
+def total():
+    return sum(r.get("runs", 0) for r in vm.regions(g) if r["state"] == "region")
+
+
+same, runs = [], []
+for call in range(14):
+    want = outcome(fn, call)
+    before = total()
+    same.append(want == outcome(g, call))
+    runs.append(total() - before)
+rows = [
+    [r["state"], r.get("variants"), r.get("misses"), str(r.get("why"))]
+    for r in vm.regions(g)
+    if r.get("kind") in ("block", "span") and r["where"].startswith(member + ":")
+]
+print(json.dumps({"same": same, "runs": runs, "regions": rows}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmHandedOnWasThere(TestCase):
+    """What a block hands on untouched was there before its run: an argument
+    that is an operand of the call the block ends in front of, an iterator
+    that lies on the stack across the body of a loop. The executor's word on
+    such an output decides its name and nothing else. A region hands on the
+    very object and builds nothing of it anew, whether or not the bounded
+    walk over the arguments came to it before the run: a store that the run
+    made into it (or into a list inside a tuple that is handed on) is a
+    store the region makes again, and two ways to one list, iterator or
+    dataclass instance through what is handed on are not a container the
+    region would build twice. Each cell is one program in a process of its
+    own."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def was_there(self, member):
+        command = [sys.executable, "-c", HANDED_ON_WAS_THERE_PROGRAM, member]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        return said
+
+    @parametrize(
+        "member",
+        [
+            "an_append_beside_a_long_list",
+            "an_item_set_beside_a_long_dict",
+            "an_append_to_a_list_deep_in_a_tuple",
+        ],
+    )
+    def test_a_store_into_what_is_handed_on_is_made_on_every_run(self, member):
+        # The list (the dict) the body stores into is handed on, and the
+        # walk over the arguments before the run does not come to it: it
+        # stands beside an argument of 25,000 lists, where the walk stops
+        # counting, or four tuples deep in the argument, where the walk
+        # stops going down. Behind every call the call's own list holds the
+        # call's tensor, and from call 4 on it is the region that put it
+        # there.
+        said = self.was_there(member)
+        self.assertEqual(said["regions"], [["region", 1, {}, "None"]], msg=str(said))
+        self.assertEqual(said["runs"][4:], [1] * 10, msg=str(said))
+
+    @parametrize(
+        "member,times",
+        [
+            ("a_list_of_lists", 3),
+            ("a_dict_of_lists", 3),
+            ("the_same_list_twice", 4),
+            ("rows_enumerated", 3),
+            ("a_list_zipped_with_itself", 3),
+            ("a_dict_resized_under_its_iterator", 1),
+            ("two_fields_that_are_one_object", 1),
+            ("one_object_at_two_arguments", 1),
+            ("two_iterators_over_one_list", 1),
+        ],
+    )
+    def test_what_is_handed_on_untouched_is_not_built_twice(self, member, times):
+        # The two iterators of a loop inside a loop lead to one list (the
+        # outer one is over the list that holds what the inner one is
+        # over); so do two fields of a dataclass instance, two arguments,
+        # the two iterators in a tuple. None of them is the region's to
+        # build, and nothing asks an iterator that is only handed on what it
+        # is over (a dict that was resized under its iterator would refuse
+        # the answer). The place is a region, and from call 4 on it runs
+        # every time its code is reached: ``times`` per call.
+        said = self.was_there(member)
+        self.assertEqual(len(said["regions"]), 1, msg=str(said))
+        self.assertEqual(said["regions"][0][0], "region", msg=str(said))
+        self.assertEqual(said["runs"][4:], [times] * 10, msg=str(said))
+
+
+REMEMBERED_CHILD = r"""
+import json, sys
+import torch
+import torch.vm as vm
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+KEPT, said, same = [], {}, True
+
+
+def held():
+    return dict(torch._rust._cfg_plan_stats())
+
+
+class Program:
+    # One program: its text run twice (eager's and the engine's own
+    # namespace) and its body (a name of its own: the rows of a report go
+    # by name) put on the VM.
+
+    def __init__(self, text, given=None):
+        self.name = f"f{len(KEPT)}"
+        text = text.replace("def f(", f"def {self.name}(")
+        self.eager, self.ns = dict(given or {}), dict(given or {})
+        exec(text, self.eager)
+        exec(text, self.ns)
+        self.g = torch.vm(self.ns[self.name], passes=EARLY)
+        self.call = 0
+        # (Kept: a code that is let go gives its address to the next one.)
+        KEPT.append(self)
+
+    def calls(self, n, extra=lambda call: ()):
+        global same
+        for call in range(self.call, self.call + n):
+            x = torch.randn(4, 4, generator=torch.Generator().manual_seed(call))
+            same = same and self.eager[self.name](x, *extra(call)).tolist() == self.g(x, *extra(call)).tolist()
+        self.call += n
+        return self
+
+    def traces(self):
+        return [[t[0], t[1]] for r in vm.regions(self.g) if r["where"].startswith(self.name + ":") for t in r.get("traces", [])]
+
+
+def helpers(n):
+    return "".join(f"def h{k}(y, late):\n    if late:\n        y = y - {k}\n    return y * {k + 2}\n" for k in range(n)) + "HELPERS = [" + ", ".join(f"h{k}" for k in range(n)) + "]\n"
+
+
+BODY = "def f(x, k, late):\n    z = HELPERS[k](x.sin() * 2, late)\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+N = int(sys.argv[2])
+if sys.argv[1] == "codes":
+    # Three traced calls that each run a helper no call ran, then one that
+    # takes a branch of the first of those helpers that no call took: `old`
+    # has its three, then N programs whose every traced call runs a helper
+    # no call ran (eight codes a trace is refused for each), then `new` has
+    # its three, then each makes its fourth.
+    late = lambda call: (1, True) if call >= 9 else (min(max(call - 1, 0) // 2, 3), False)
+    old = Program(helpers(12) + BODY).calls(9, late)
+    for _ in range(N):
+        Program(helpers(12) + BODY).calls(18, lambda call: (max(call - 1, 0) // 2, False))
+    new = Program(helpers(12) + BODY).calls(9, late)
+    said["held"] = held().get("codes refused for")
+    said["oldest"] = old.calls(3, late).traces()
+    said["newest"] = new.calls(3, late).traces()
+else:
+    # The traced call of each of N programs comes to a call of torch.tensor
+    # on a number itself, in a function of its own; then a new caller of
+    # the first program's function, and one of the last's.
+    TEXT = "def g(y):\n    return y + torch.tensor(2.5)\ndef f(x):\n    return ((g(x.sin() * 2) * 3).cos() + 1).tanh().exp()\n"
+    CALLER = "def f(x):\n    return ((g(x.cos() * 3) * 2).sin() + 1).tanh().exp()\n"
+    made = [Program(TEXT, {"torch": torch}).calls(5) for _ in range(N)]
+    stats = held()
+    said["held"] = [stats.get("unlicensed calls"), stats.get("plans asked again")]
+    said["oldest"] = Program(CALLER, {"g": made[0].ns["g"]}).calls(8).traces()
+    said["newest"] = Program(CALLER, {"g": made[-1].ns["g"]}).calls(8).traces()
+said["same"] = same
+print(json.dumps(said))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmRememberedLists(TestCase):
+    """The engine keeps three lists of what it met, by address: the codes a
+    trace was refused for, the calls of ``torch.tensor`` that no region
+    makes again, and the plans it asked for again for one. A program can
+    make code on every call, so each holds its newest 1024 and no more;
+    one that went is met again as if for the first time, and a new one is
+    known. Every call computes what eager does. One process per member:
+    over a thousand small programs."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def ran(self, member, programs):
+        command = [sys.executable, "-c", REMEMBERED_CHILD, member, str(programs)]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertTrue(said["same"], msg=str(said))
+        return said
+
+    def test_the_codes_a_trace_was_refused_for(self):
+        # 3 + 128 * 8 + 3 codes: the first three went.
+        said = self.ran("codes", 128)
+        self.assertEqual(said["held"], 1024, msg=str(said))
+        oldest, newest = said["oldest"], said["newest"]
+        self.assertEqual([state for state, _ in newest], ["not yet"] * 3 + ["refused"])
+        self.assertRegex(
+            newest[3][1],
+            r"^it runs line \d+ of h1, which no call before it ran \(trace 4: a trace was refused for that code before, and the place has had its 3\)$",
+        )
+        self.assertEqual(
+            [state for state, _ in oldest], ["not yet"] * 4 + ["region"], msg=str(said)
+        )
+        self.assertRegex(
+            oldest[3][1],
+            r"^it runs line \d+ of h1, which no call before it ran \(trace 4: no trace was refused for that code before, so it is not one of the 3 of a place, of 8 at most: ",
+        )
+
+    def test_the_calls_no_region_makes_again_and_the_plans_asked_again(self):
+        said = self.ran("sites", 1030)
+        self.assertEqual(said["held"], [1024, 1024], msg=str(said))
+        # A caller of the newest function is planned with the call where it
+        # is; a caller of the oldest meets it in a trace, once more.
+        refused = "it calls torch.tensor at line 2 of g on what no region makes a tensor of again"
+        for name, times in (("newest", 0), ("oldest", 1)):
+            whys = [why or "" for _, why in said[name]]
+            self.assertEqual(sum(refused in why for why in whys), times, msg=str(said))
+            self.assertIn("region", [state for state, _ in said[name]], msg=str(said))
 
 
 if __name__ == "__main__":

@@ -682,7 +682,9 @@ unsafe fn parse_facts(keys: &[Bound<'_, PyTuple>]) -> PyResult<(Vec<(Pos, u64)>,
 // Traces a run of a block's version. `args`: its params then inputs
 // (borrowed, NULL allowed), of which those at `unread` aren't read by the
 // version's instrs (NULL if not used at all), and `types` their types over
-// the runs observed (see observing); `body` runs it in frame `f`. Ok(None):
+// the runs observed (see observing); `same`, by output of the body: the arg
+// that the output IS (the value itself, handed on untouched), None for one
+// an instruction made; `body` runs it in frame `f`. Ok(None):
 // not worth a region. With `span` (a span's run, which no guard checks
 // first), the region makes all its checks itself; with `asked` (a span a cfg
 // pass asked for) it is a region however few ops it runs.
@@ -690,9 +692,9 @@ unsafe fn parse_facts(keys: &[Bound<'_, PyTuple>]) -> PyResult<(Vec<(Pos, u64)>,
 // it until it has read what the trace left for it (whether it was
 // abandoned, covered::later).
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn trace(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> (PyResult<Option<Traced>>, super::foreign::Closing) {
+pub unsafe fn trace(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], same: &[Option<u32>], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> (PyResult<Option<Traced>>, super::foreign::Closing) {
     let closing = super::foreign::Closing::start();
-    (trace_log(name, args, types, unread, span, asked, f, body), closing)
+    (trace_log(name, args, types, unread, same, span, asked, f, body), closing)
 }
 
 // The trace of a place as an ORDINARY RUN of its body:
@@ -718,7 +720,7 @@ pub unsafe fn trace(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
 // aside while the tracer's code and the gate run and is set again as the
 // last thing: the caller finds it as the body left it.
 #[allow(clippy::too_many_arguments)]
-unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> PyResult<Option<Traced>> {
+unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: &[u32], same: &[Option<u32>], span: bool, asked: bool, f: *mut Frame, body: &mut Body<'_>) -> PyResult<Option<Traced>> {
     let py = Python::assume_attached();
     let null = null_sentinel(py)?;
     let word = super::ambient::word();
@@ -739,7 +741,7 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
     super::backward::init();
     super::writes::begin();
     super::hist::begin();
-    let open = tracer.call_method1("begin", (name, &args, unread.to_vec(), span, types, asked));
+    let open = tracer.call_method1("begin", (name, &args, unread.to_vec(), same.to_vec(), span, types, asked));
     // The program's exception, if the body was left by one (owned).
     let mut raised: *mut PyObject = std::ptr::null_mut();
     let r = open.and_then(|open| {

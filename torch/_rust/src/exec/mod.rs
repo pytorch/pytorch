@@ -136,6 +136,27 @@ fn why(s: String) {
 // How deep clones nest (a clone's instrs get clones of their own).
 const MAX_CLONE_DEPTH: u32 = 32;
 
+// How many entries a list of the process holds that keeps what the executor
+// met by address (a code, its Compiled, an instruction of one): the newest.
+// A program can make code on every call, so such a list would grow for as
+// long as the process runs. An entry that went is met again as if for the
+// first time: each list says what that costs (built.rs UNLICENSED,
+// value_reads.rs REPLANNED, covered.rs REFUSED_FOR).
+pub(super) const REMEMBERED: usize = 1024;
+
+// Puts `x` behind what `list` holds unless it is there (the oldest goes for
+// it where the list is full); whether it did.
+pub(super) fn remember<T: PartialEq>(list: &mut Vec<T>, x: T) -> bool {
+    if list.contains(&x) {
+        return false;
+    }
+    if list.len() >= REMEMBERED {
+        list.remove(0);
+    }
+    list.push(x);
+    true
+}
+
 // A copy of a callee's Compiled that only frames entered from one site run,
 // so its observations are that site's (see Prepared::clones).
 pub struct SiteClone {
@@ -1767,7 +1788,10 @@ fn optimize(py: Python<'_>, c: &Compiled, block: Option<BlockId>) -> PyResult<()
 /// CPython (see _cfg_bypass_cold); the plans of all of these; the instrs of
 /// the plans' CFGs, and of the CFGs of their blocks' origins; the bytes of
 /// the text every CFG carries (the reprs of the code's constants, its
-/// names).
+/// names); and how many entries the lists hold that keep what the executor
+/// met by address (see REMEMBERED): the calls of torch.tensor no region
+/// makes again, the plans asked for again for one, the codes a trace was
+/// refused for.
 #[pyfunction]
 pub fn _cfg_plan_stats() -> Vec<(&'static str, usize)> {
     fn origins(p: &Prepared) -> usize {
@@ -1800,7 +1824,18 @@ pub fn _cfg_plan_stats() -> Vec<(&'static str, usize)> {
         in_origins += o;
         bytes += b;
     }
-    vec![("code objects", codes), ("clones", clones), ("cold", cold), ("plans", plans), ("instrs", instrs), ("instrs of origins", in_origins), ("bytes of text", bytes)]
+    vec![
+        ("code objects", codes),
+        ("clones", clones),
+        ("cold", cold),
+        ("plans", plans),
+        ("instrs", instrs),
+        ("instrs of origins", in_origins),
+        ("bytes of text", bytes),
+        ("unlicensed calls", built::remembered()),
+        ("plans asked again", value_reads::remembered()),
+        ("codes refused for", covered::remembered()),
+    ]
 }
 
 /// Optimize every code the executor ran (and every clone) again, from what

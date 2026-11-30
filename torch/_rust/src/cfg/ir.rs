@@ -698,6 +698,11 @@ pub struct Span {
     // params; its outputs the live_out locals, then the exit's explicit
     // params (or what it returns).
     pub passed: Vec<u32>,
+    // By explicit param of the exit (one entry for what a span without an
+    // exit returns): the entry's explicit param (by position) that it IS on
+    // every way through the span, where the blocks only hand that param
+    // from edge to edge; None for anything else (exec/spans.rs).
+    pub through: Vec<Option<u32>>,
     // A cfg pass asked for it (merge_blocks): a region however few ops it
     // runs.
     pub asked: bool,

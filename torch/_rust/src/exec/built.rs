@@ -58,6 +58,10 @@
 //! instruction once (value_reads::plan_again keeps the pairs); a trace it
 //! runs that meets the same instruction again is refused and nothing
 //! else, and its place is left as any refused place is.
+//! UNLICENSED holds the newest REMEMBERED instructions (mod.rs). One that
+//! went is a call that only computes again for the next plan of its code:
+//! the next trace that comes to it is refused as the first was, and the
+//! instruction is kept again.
 //!
 //! Interface. `refusal(callee, handed, result)` is asked by reads.rs of
 //! each call the traced run makes that the executor does not run itself (a
@@ -286,11 +290,7 @@ pub(super) unsafe fn before(c: Option<&Compiled>, refuses: bool, ins: &Instr, ca
     }
     let at = c.map_or(String::new(), |c| {
         let site = (c.code, ins.origin);
-        UNLICENSED.locked(|sites| {
-            if !sites.contains(&site) {
-                sites.push(site);
-            }
-        });
+        UNLICENSED.locked(|sites| super::remember(sites, site));
         // (Once per body and instruction: see the head.)
         super::value_reads::plan_again(site);
         format!(" at line {} of {}", c.line(ins.origin), c.qualname)
@@ -305,6 +305,11 @@ pub(super) unsafe fn before(c: Option<&Compiled>, refuses: bool, ins: &Instr, ca
 // it is handed is asked when a trace runs it (`before`).
 pub(super) fn licensed(callee: *mut PyObject, code: usize, unit: u32) -> bool {
     tensor_ctor(callee) && !UNLICENSED.locked(|sites| sites.contains(&(code, unit)))
+}
+
+// How many instructions UNLICENSED holds.
+pub(super) fn remembered() -> usize {
+    UNLICENSED.locked(|sites| sites.len())
 }
 
 // `callee` was handed `handed` and just returned `result` (NULL: it raised)

@@ -146,7 +146,9 @@ impl Drop for Units {
 pub const LATER: u32 = 3;
 const CAP: u32 = 8;
 // The codes that a trace of the process was refused for here, by the
-// address of each code's own Compiled (compared, never read through).
+// address of each code's own Compiled (compared, never read through): the
+// newest REMEMBERED (mod.rs). A trace refused for one that went is once
+// more none of a place's LATER; no place has more than CAP.
 static REFUSED_FOR: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // How many frames of a code are observed again for one refusal.
 const FRAMES: u32 = 8;
@@ -317,6 +319,11 @@ pub fn place(tried: u32) {
     AGAIN.set(false);
     NAMED.set((0, 0));
     raises::begin();
+}
+
+// How many codes REFUSED_FOR holds.
+pub(super) fn remembered() -> usize {
+    REFUSED_FOR.locked(|codes| codes.len())
 }
 
 // Whether the trace that just failed on this thread was refused for code
@@ -538,13 +545,7 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
             // frames are observed, and the place is traced again.
             let nth = TRIED.get() + 1;
             let named = o as *const Compiled as usize;
-            let fresh = REFUSED_FOR.locked(|codes| {
-                let fresh = !codes.contains(&named);
-                if fresh {
-                    codes.push(named);
-                }
-                fresh
-            });
+            let fresh = REFUSED_FOR.locked(|codes| super::remember(codes, named));
             let again = verdict != Some(false) && (nth < LATER || (fresh && nth < CAP));
             if again && units.wanted.swap(unit + 1, Ordering::Relaxed) == 0 {
                 WANTED.fetch_add(1, Ordering::Relaxed);

@@ -1778,6 +1778,10 @@ impl Act<'_> {
         };
         let types = sp.state.types.locked(|types| types.clone());
         let passed: Vec<u32> = sp.passed.iter().map(|k| sp.inputs.len() as u32 + k).collect();
+        // Which output IS which arg: of the locals nothing is said (each is
+        // written somewhere in the span), of the exit's explicit params (or
+        // what the span returns) what its blocks hand through (spans.rs).
+        let same: Vec<Option<u32>> = sp.live_out.iter().map(|_| None).chain(sp.through.iter().map(|t| t.map(|k| sp.inputs.len() as u32 + k))).collect();
         // A span is traced MAX_GAVE_UP times at most, whatever gave it up.
         super::covered::place(sp.state.gave_up.load(std::sync::atomic::Ordering::Relaxed));
         let (traced_code, traced_by) = self.c.map_or((0, 0), |c| (c.code, c as *const super::Compiled as usize));
@@ -1787,7 +1791,7 @@ impl Act<'_> {
         }
         // (`_closing`: no trace begins on this thread until this function
         // has read what the trace left: foreign::Closing.)
-        let (traced, _closing) = super::outside_executor(|| super::region::trace(&sp.name, args, &types, &passed, true, sp.asked, self.f, &mut body));
+        let (traced, _closing) = super::outside_executor(|| super::region::trace(&sp.name, args, &types, &passed, &same, true, sp.asked, self.f, &mut body));
         let debug = std::env::var_os("TORCH_RUST_REGION_DEBUG").is_some();
         sp.state.runs.store(0, std::sync::atomic::Ordering::Relaxed);
         if super::trace_switch::interrupted() {
@@ -2020,13 +2024,16 @@ impl Act<'_> {
         // passes on.
         let read: std::collections::HashSet<ValueId> = ver.body.iter().flat_map(|v| cfg[*v].args.iter().copied()).collect();
         let unread: Vec<u32> = (0..ids.len() as u32).filter(|i| unused.contains(i) || !read.contains(&ids[*i as usize])).collect();
+        // Which output IS which arg: the value itself is one of `ids`. Every
+        // other output is the result of an instruction of the body.
+        let same: Vec<Option<u32>> = ver.outputs.iter().map(|o| ids.iter().position(|x| x == o).map(|i| i as u32)).collect();
         let types = (*self.p.region_types[b.idx()].get()).clone();
         let later = &self.p.region_later[b.idx()];
         super::covered::place(later.load(std::sync::atomic::Ordering::Relaxed));
         super::value_reads::begin(c.code, c as *const super::Compiled as usize);
         // (`_closing`: no trace begins on this thread until this function
         // has read what the trace left: foreign::Closing.)
-        let (traced, _closing) = super::outside_executor(|| super::region::trace(&name, &args, &types, &unread, false, false, self.f, &mut body));
+        let (traced, _closing) = super::outside_executor(|| super::region::trace(&name, &args, &types, &unread, &same, false, false, self.f, &mut body));
         // Refused for code no call ran before: the block runs it now, as
         // written, and is traced again (see covered.rs).
         let again = super::covered::later();

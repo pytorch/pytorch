@@ -15,6 +15,21 @@ values to compare, ``_inputs``), and what was there before the run (the
 containers among the arguments and what they hold). What it holds of the
 program's is counted by the engine until the trace's gate (exec/foreign.rs).
 
+WHICH ARGUMENT AN OUTPUT IS. ``begin`` is given the executor's word on it:
+``unused``, the arguments no instruction of the body takes, and ``same``, by
+output, the argument that the output IS (the body hands the value on
+untouched: exec/run.rs, exec/spans.rs). An argument of ``unused`` reaches
+what the body hands on in the outputs of ``same`` alone: nothing took it, so
+it is in no container the body builds and in no store it makes. A region
+therefore names an argument for what it hands on in two cases and no other:
+the executor says the output is that argument; or the object is the object
+of an argument the body READS (``_Open.read``), whose value or identity the
+entry checks on every call, so that naming it hands on what the body's own
+way to the object hands on (``_template``). The word decides the name and
+nothing else: an output it names was there before the run like any argument
+that is handed on, and ``_held``, ``_shared_container``, the plan of the
+writes and ``_one_object`` are given it as they are given every output.
+
 What ``end`` is given: the body's outputs (None: the run did not come to the
 end its trace is for, ``left`` says how), the log as plain data (None where
 no graph can come of it), ``why`` / ``later``: the reason the trace was
@@ -37,7 +52,9 @@ THE STEPS. ``begin``: the allow-list, the neutral thread, the word,
 ``_plan`` / ``_inputs`` / ``_span_checks``, ``given``, ``pinned`` / ``old`` /
 ``placed`` / ``roots``, autocast, ``before``. ``_End.settle``:
 ``_region_settled``, ``written.record``, the change of a container it was
-given, ``_held``, ``_shared_container``, ``_template``, ``written.plan``.
+given, the length of the executor's word on the outputs, ``_held``,
+``_shared_container``, the outputs' names (that word, or ``_template``),
+``written.plan``, ``_one_object``.
 ``_End.graph``: the reads, ``_lost``, ``unreachable``, the graph built from
 the log, dead code, unread inputs, the count of operators. ``_End.region``
 calls ``_region_of_graph`` in ``__init__.py`` (constants, where the results
@@ -68,6 +85,11 @@ class _Open:
     def __init__(self, name: str, args: tuple[Any, ...], span: bool, asked: bool):
         self.name = name
         self.args = args
+        # ``args`` with NULL for those the body does not read: the arguments
+        # that an object the body hands on may be named as (``_template``).
+        self.read: tuple[Any, ...] = args
+        # By output: the argument the executor says it is, or None.
+        self.same: list[int | None] = []
         self.span = span
         self.asked = asked
         self.types: list[Any] | None = None
@@ -79,6 +101,14 @@ class _Open:
         # The args as the call found them (a list among them: a copy).
         self.given: tuple[Any, ...] = ()
         self.pinned: set[int] = set()
+        # What was there before the run, by id: the lists, dicts and sets
+        # the arguments reach (``begin``: a bounded walk; one inside an
+        # argument read as a tree with its path), and what ``_held`` adds
+        # when the body is over: every list, dict, set, iterator and
+        # dataclass instance the run hands on that it did not make. A region
+        # hands on the very object and builds nothing of it anew: the walks
+        # that look for a container built twice pass over it, and a store
+        # into it is a store the region makes again (``_writes``).
         self.old: dict[int, Any] = {}
         self.placed: Any = None
         self.unplaced: Any = None
@@ -144,6 +174,7 @@ def begin(
     name: str,
     args: tuple[Any, ...],
     unused: list[int],
+    same: list[int | None],
     span: bool,
     types: list[Any] | None,
     asked: bool,
@@ -171,6 +202,14 @@ def begin(
     if example is None:
         raise AssertionError(f"region {name}: the inputs don't match their own trace")
     o.example = example
+    # An argument the body does not read gains no check, and nothing the
+    # body hands on is found among the arguments as its object: nothing the
+    # body builds or stores can hold what no instruction took. (`return y,
+    # (u, state)`: the display takes `state`, which is therefore read, and
+    # checked.) Where the body hands such an argument on untouched, ``same``
+    # says so.
+    o.read = tuple(_t.NULL if i in unused else a for i, a in enumerate(args))
+    o.same = same
     o.given = tuple(list(a) if type(a) is list else a for a in args)
     # Counted by the engine until the trace's gate (exec/foreign.rs): an
     # object the body lets go of that this holds dies there.
@@ -264,6 +303,8 @@ class _End:
         self.fills = _t._rust()._built_fills()
         self.written = _writes.Written()
         self.held: list[Any] = []
+        # See ``_one_object``.
+        self.one: list[tuple[int, int]] = []
         self.rebuilt: list[Any] = []
         self.outputs: list[Any] = []
         self.objects: list[Any] = []
@@ -284,7 +325,7 @@ class _End:
 
     def describe(self, x):
         o = self.o
-        return _t._template(x, o.args, self.tensor_outs, self.objects, o.old)
+        return _t._template(x, o.read, self.tensor_outs, self.objects, o.old)
 
     def filled(self, first: int, end: int, numbers) -> torch.Tensor | None:
         """A tensor of the tracer's own that equals what a call of
@@ -315,6 +356,15 @@ class _End:
         for x, items in o.before.values():
             if id(x) not in written.targets and _t._contents([x])[id(x)][1] != items:
                 return f"it changes a {type(x).__name__} it was given"
+        if len(o.same) != len(self.outs):
+            return (
+                "the executor's word on its outputs is not for the outputs of this run"
+            )
+        # The executor's word decides how an output is NAMED and nothing
+        # else. An output it says is an argument is, like every other, among
+        # what ``_held`` judges (by all the arguments: it is one of them) and
+        # enters into ``old``: it was there before the run, and what follows
+        # must not take it for something the region builds anew.
         try:
             stored = [
                 v
@@ -325,15 +375,21 @@ class _End:
             self.held = _t._held(
                 [*self.outs, *stored], o.old, o.roots, o.args, o.pinned, self.rebuilt
             )
+            # (Inside the ``try``: the walk asks an iterator the run made
+            # what it is over, and that can refuse.)
+            if _t._shared_container(self.outs, o.old):
+                return "its outputs share a container"
         except _t._Refused as e:
             return str(e)
-        if _t._shared_container(self.outs, o.old):
-            return "its outputs share a container"
         try:
-            self.outputs = [self.describe(x) for x in self.outs]
+            # (NULL: no object, as before.)
+            self.outputs = [
+                self.describe(x) if i is None or x is _t.NULL else ("arg", i)
+                for x, i in zip(self.outs, o.same)
+            ]
             written.plan(
                 self.outs,
-                o.args,
+                o.read,
                 o.old,
                 self.objects,
                 self.describe,
@@ -342,6 +398,10 @@ class _End:
             )
         except (_t._Refused, _writes.Unrepeatable) as e:
             return str(e)
+        # Asked of every output that names an argument, by the executor's
+        # word too, and against every argument, read or not: as before the
+        # word was heard.
+        self.one = _t._one_object(o.args, (self.outputs, written.templates))
         return None
 
     def graph(self) -> str | None:
@@ -435,6 +495,7 @@ class _End:
         result = {
             "tensors": self.tensor_outs,
             "outputs": self.outputs,
+            "one": self.one,
             "objects": self.objects,
             "values": values,
             "repeatable": self.repeatable,

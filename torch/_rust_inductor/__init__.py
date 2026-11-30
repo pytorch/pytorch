@@ -769,6 +769,26 @@ def _inputs(args, plan, why=None):
 
 
 def _template(o, args, tensor_outs, objects, old):
+    """How a region makes ``o``, something its traced run handed on (an
+    output without the executor's word on it, an item of one, a value it
+    stored, the target of a store), on a later call. ``args``: the arguments
+    the body READS (NULL at the others: logtrace.py ``_Open.read``).
+
+    ``("arg", i)`` where ``o`` is the object of argument i. Nothing says
+    that the body took the object from that argument and not from a
+    constant of its code, a global or an attribute that holds the same
+    object; the entry's checks make the two the same thing on every call
+    the region takes. An argument checked by value (None, a bool, an int, a
+    float, a str, a tuple of ints, a device, a dtype) is equal to what the
+    trace had; one checked by identity is that object. A tensor argument,
+    known by its key, that the run also read from somewhere is that object
+    (exec/overlap.rs ``also_read``), and so is a list, a dict or a function
+    made of parts inside the arguments that the reads lead to another way
+    (``_one_or_two``). A float argument the entry reads by type is never
+    handed on: every float a body hands on is known by value
+    (exec/floats.rs). An argument the body does not read is not named here:
+    the executor says where it is handed on, and that nothing else of the
+    body took it."""
     if o is NULL:
         return ("null",)
     for i, a in enumerate(args):
@@ -909,12 +929,18 @@ def _template(o, args, tensor_outs, objects, old):
 
 def _one_object(args, templates) -> list[tuple[int, int]]:
     """``(i, j)`` for each argument ``i`` that a template of an output or of
-    a write names (``("arg", i)``: _template finds what a run hands on among
-    the arguments by which object it is, at the first place that has it) and
-    each other argument ``j`` that was that very object on the traced call.
-    The run may have taken the object from either place and a region hands
-    on the one at ``i``: it is for the calls on which the two places hold
-    one object still (func asks)."""
+    a write names (``("arg", i)``) and each other argument ``j`` that was
+    that very object on the traced call: a region is for the calls on which
+    the two places hold one object still (func asks). ``args``: all the
+    arguments of the traced call. Where _template found the name (among the
+    arguments the body reads, by which object the value is, at the first
+    place that has it), the run may have taken the object from either place
+    and a region hands on the one at ``i``. Where the executor says the
+    output is argument ``i``, the place is known and the question is more
+    than the name needs: it is asked all the same, of arguments the body
+    reads and of those it does not, as it was before the executor's word
+    was heard. That word changes how an output is named and nothing that a
+    region assumes of a call."""
     named: set[int] = set()
     todo = [templates]
     while todo:
@@ -1912,7 +1938,7 @@ def _region_of_graph(
     the operator log).
     ``example``: the graph's inputs, the first ``n_tensors`` of them
     tensors. ``result``: of the traced call, "tensors" (its results),
-    "outputs" and "objects" (their description), and where given
+    "outputs" and "objects" (their description), "one" (_one_object), and where given
     "values", "repeatable", "floats" (the
     graph's scalar inputs computed from a call's float arguments, or None:
     a miss; logtrace.py). The other
@@ -2045,8 +2071,8 @@ def _region_of_graph(
         name = f"{name} {n_ops}ops"
 
     # The places of the arguments that held one object, one of which the
-    # outputs or the writes name.
-    one = _one_object(args, (result["outputs"], written.templates))
+    # outputs or the writes name (_one_object).
+    one = result["one"]
     # The objects the writes go to that are an argument or held by the
     # region, each with the class its trace found it of (_writes.Written).
     held = result["objects"]
