@@ -1129,7 +1129,13 @@ Tensor logsumexp_backward(
     grad = unsqueeze_multiple(grad, dim, self.dim());
     result = unsqueeze_multiple(result, dim, self.dim());
   }
-  return grad * (self - result).exp().conj();
+  // exp(self - result) is softmax(self) only if result is exact. Rounding
+  // result scales every entry of a slice by the same factor, which is far from
+  // 1 when |result| is large. Normalizing cancels that factor. Slices with a
+  // non-finite result keep the unnormalized value.
+  auto exps = (self - result).exp();
+  auto sums = at::where(result.isfinite(), exps.sum(dim, /*keepdim=*/true), 1);
+  return (grad / sums.conj()) * exps.conj();
 }
 
 Tensor logcumsumexp_backward(

@@ -14493,6 +14493,20 @@ class TestAutogradDeviceType(TestCase):
         self.assertEqual(model.a.grad.device, torch.device("cpu"))
         self.assertEqual(model.b.grad.device, torch.device("cpu"))
 
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_logsumexp_backward_large_offset(self, device, dtype):
+        # logsumexp(x) is rounded to the spacing of dtype near the offset, but
+        # the gradient must still be softmax(x).
+        offset = {
+            torch.half: -1000.0,
+            torch.bfloat16: -100.0,
+            torch.float: -1e4,
+            torch.double: 1e16,
+        }[dtype]
+        x = torch.full((3, 2), offset, device=device, dtype=dtype, requires_grad=True)
+        torch.logsumexp(x, dim=1).sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 0.5))
+
     @dtypes(torch.double)
     def test_cdist_gradgrad(self, device, dtype):
         # Second-order (double) backward for cdist / _cdist_backward. p < 1 is
