@@ -354,20 +354,23 @@ def _check_method_arity(
     # Centralized arity check for a tp_methods handler, driven by MethodFlags,
     # raising the same TypeErrors CPython raises for builtin methods. Shared by
     # Method and callers that run the handler directly (e.g. tensor.py).
-    n = len(args)
-    prefix = (
-        vt.python_type_name()
-        if owner is None
-        else type.__dict__["__qualname__"].__get__(owner)
-    )
-    qualname = f"{prefix}.{name}"
-    if kwargs and not (flags & MethodFlags.KEYWORDS):
-        raise_type_error(tx, f"{qualname}() takes no keyword arguments")
-    if flags & (MethodFlags.NOARGS | MethodFlags.O):
-        if flags & MethodFlags.NOARGS and args:
-            raise_type_error(tx, f"{qualname}() takes no arguments ({n} given)")
-        if flags & MethodFlags.O and n != 1:
-            raise_type_error(tx, f"{qualname}() takes exactly one argument ({n} given)")
+    if error := _method_arity_error(flags, args, kwargs):
+        prefix = (
+            vt.python_type_name()
+            if owner is None
+            else type.__dict__["__qualname__"].__get__(owner)
+        )
+        raise_type_error(tx, f"{prefix}.{name}() {error}")
+
+
+def _method_arity_error(flags: MethodFlags, args: Any, kwargs: Any) -> str | None:
+    if kwargs and not flags & MethodFlags.KEYWORDS:
+        return "takes no keyword arguments"
+    if flags & MethodFlags.NOARGS and args:
+        return f"takes no arguments ({len(args)} given)"
+    if flags & MethodFlags.O and len(args) != 1:
+        return f"takes exactly one argument ({len(args)} given)"
+    return None
 
 
 # CPython PyMethodDef.ml_flags bits (Include/methodobject.h); MethodFlags above
@@ -661,8 +664,6 @@ def _wrap_unaryfunc(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 0)
     return func(self, tx)
 
@@ -674,8 +675,6 @@ def _wrap_hashfunc(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 0)
     from .builder import SourcelessBuilder
     from .constant import ConstantVariable, FakeValueKind
@@ -704,8 +703,6 @@ def _wrap_binaryfunc(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     other = args[0]
     return func(self, tx, other)
@@ -719,8 +716,6 @@ def _wrap_binaryfunc_r(
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
     # Reflected binary op (``__radd__``): same impl, operands from the right.
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     other = args[0]
     return func(self, tx, other, reverse=True)
@@ -786,8 +781,6 @@ def _wrap_sq_item(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     from .object_protocol import getindex
 
     check_num_args(tx, args, 1)
@@ -835,8 +828,6 @@ def _wrap_delitem(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     [key] = args
     return func(self, tx, key, None)
@@ -849,8 +840,6 @@ def _wrap_sq_delitem(
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     from .object_protocol import getindex
 
     check_num_args(tx, args, 1)
@@ -867,8 +856,6 @@ def _wrap_objobjproc(
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
     # sq_contains via __contains__: one arg, impl returns a bool.
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     [other] = args
     return func(self, tx, other)
@@ -894,8 +881,6 @@ def _make_richcmp(
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if kwargs:
-            raise_type_error(tx, "this method takes no keyword arguments")
         check_num_args(tx, args, 1)
         return func(self, tx, args[0], op)
 
@@ -972,8 +957,6 @@ def _wrap_delattr(
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
     # tp_setattro via __delattr__: (name,).
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     if not issubclass(args[0].python_type(), str):
         raise_type_error(
@@ -990,8 +973,6 @@ def _wrap_getattro(
     kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
     # tp_getattro via __getattribute__: impl takes the attribute name as a str.
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     name = args[0].as_python_constant()
     if not isinstance(name, str):
@@ -1042,8 +1023,6 @@ def _wrap_descr_delete(
 ) -> VariableTracker:
     # tp_descr_set via __delete__(obj): value=None signals delete (CPython
     # passes value==NULL to the shared tp_descr_set slot).
-    if kwargs:
-        raise_type_error(tx, "this method takes no keyword arguments")
     check_num_args(tx, args, 1)
     return func(self, tx, args[0], None)
 

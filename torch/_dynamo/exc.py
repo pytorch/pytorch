@@ -820,7 +820,8 @@ def unimplemented(
         preserve_skip_frame_after_inline: Keep skip_frame=True if this graph break
                  is raised from an inlined function and bubbles to the parent frame.
         apply_to_code: Cache the resulting frame execution strategy on the code object.
-        cache_eager: Skip the whole frame under the guards for these inputs.
+        cache_eager: Skip this invocation through inlining. Only ordinary compilation caches it,
+                 under unfiltered guards. A wrapping call must opt in again.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
