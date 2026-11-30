@@ -397,6 +397,7 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
                 return grad_output
 
         if overridden:
+
             def setup_context(ctx, inputs, output):
                 pass
 
