@@ -180,9 +180,7 @@ class PrecompileContext:
         dynamo_entries = cls._dynamo_cache_entries
         backend_artifacts = cls._backend_artifacts_by_key
 
-        debug_info = PrecompileContext.dump_debug_info(
-            dynamo_entries, backend_artifacts
-        )
+        debug_info = cls.dump_debug_info(dynamo_entries, backend_artifacts)
         debug_str = json.dumps(
             {"num_entries": len(dynamo_entries), "artifacts": debug_info}
         )
