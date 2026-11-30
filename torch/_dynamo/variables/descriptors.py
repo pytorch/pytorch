@@ -605,8 +605,7 @@ def _bind_builtin_method(descriptor: Any, obj: Any) -> Any:
 
 
 def _bound_method_hash(tx, descriptor, obj, *, filtered=False) -> tuple[int, bool]:
-    # CPython hashes the original receiver by identity. Only ordinary compilation
-    # can pin a constant receiver across runs.
+    # Only ordinary compilation can pin a constant receiver for CPython's identity-based hash.
     obj = obj.realize()
     receiver = _bound_method_receiver(tx, obj)
     method = _bind_builtin_method(descriptor, receiver)
@@ -732,8 +731,7 @@ class BoundBuiltinMethodVariable(VariableTracker):  # noqa: RVT001
             receiver = tracker.add_receiver(tx, obj.source)
             return hash(_bind_builtin_method(self.descriptor, receiver)), True
         if self._has_fresh_receiver():
-            # Internal bucket; equality still distinguishes C functions.
-            return id(obj), True
+            return id(obj), True  # equality also checks the C function
         # Constant receivers may alias inputs but cannot join a source guard.
         return self.tp_hash_impl(tx)
 
