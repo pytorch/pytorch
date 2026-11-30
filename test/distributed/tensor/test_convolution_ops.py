@@ -117,8 +117,7 @@ class _ConvolutionRedistributeMixin:
         grad_dt = distribute_tensor(grad, mesh, out.placements)
         with CommDebugMode() as comm_mode:
             out.backward(grad_dt)
-        if not any(p.is_partial() for p in x_placements):
-            self.assertEqual(self._comm_counts(comm_mode), expected)
+        self.assertEqual(self._comm_counts(comm_mode), expected)
         ref_out.backward(grad)
         for dt, ref in zip(dts, refs, strict=True):
             self._check_dtensor(dt.grad, ref.grad)

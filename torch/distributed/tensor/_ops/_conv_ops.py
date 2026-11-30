@@ -153,6 +153,8 @@ def convolution_backward_single_dim_strategy(
     stride, padding, dilation = args_schema[4:7]
     transposed = args_schema[7]
     has_bias = bias_sizes is not None
+    # TODO: Respect output_mask by using None for masked outputs, as the all-Replicate
+    # rule does. Until then, mixing that rule with these on a multi-dim mesh can fail.
     # outputs: [grad_input, grad_weight, grad_bias]
     # inputs: [grad_output, input, weight]
     rule: list[Placement | _ShardingPlaceholder | None] = [
