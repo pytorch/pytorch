@@ -5975,10 +5975,7 @@ class TestFakeTensorPreferDeviceType(TestCase):
     def test_fake_tensor_prefer_device_type_fallback(
         self, reverse, devices, preference, expected_device
     ):
-        # _avoid_device_init keeps this synthetic-index test free of runtime
-        # probes on any build; it originally guarded the init_gpu_context
-        # warm-up removed in this PR and stays as a cheap defense-in-depth
-        # patch around the converter path exercised below.
+        # Synthetic accelerator indices must not initialize GPU contexts.
         with (
             patch(
                 "torch._subclasses.fake_tensor._avoid_device_init", return_value=True
