@@ -34,7 +34,7 @@ from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     TEST_WITH_ROCM,
 )
-from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON
+from torch.testing._internal.inductor_utils import HAS_TRITON, RUN_CPU
 
 
 def checkpoint_wrapper(fn):
@@ -3035,13 +3035,16 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(SDPAPatternRewriterCudaTests, globals(), only_for="cuda")
 
 
-if HAS_CPU:
+if RUN_CPU:
     instantiate_device_type_tests(
         SDPAPatternRewriterCpuTests, globals(), only_for="cpu"
     )
     instantiate_device_type_tests(
         SDPAPatternRewriterPatternGuardCpuTests, globals(), only_for="cpu"
     )
+else:
+    del SDPAPatternRewriterCpuTests
+    del SDPAPatternRewriterPatternGuardCpuTests
 if __name__ == "__main__":
     if IS_LINUX:
         run_tests()
