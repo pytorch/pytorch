@@ -1488,7 +1488,13 @@ class TritonOverrides(OpOverrides):
                     f"tl.full((), {nan_bits}, {int_type})"
                     f".to({triton_type(dtype)}, bitcast=True).to({out_dtype})"
                 )
-                return f"tl.where({x} != {x}, {nan}, {x}.to({out_dtype}))"
+                finite = f"{x}.to({out_dtype})"
+                if src_dtype == torch.float64 and dtype in (
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    finite = f"triton_helpers.round_to_odd_float32({x}).to({out_dtype})"
+                return f"tl.where({x} != {x}, {nan}, {finite})"
 
         return f"{x}.to({out_dtype})"
 
@@ -1514,9 +1520,26 @@ class TritonOverrides(OpOverrides):
 
     @staticmethod
     def _shaped_constant(value, dtype, shape):
+        if config.strict_pointwise and dtype == torch.bfloat16 and math.isnan(value):
+            # Host Scalar conversion canonicalizes bfloat16 NaNs before filling.
+            value = float("nan")
         type_ = torch._prims_common.dtype_to_type(dtype)
         triton_val = constant_repr(type_(value))
         triton_type = triton_compute_type(dtype)
+
+        if (
+            config.strict_pointwise
+            and math.isnan(value)
+            and triton_type in ("tl.float16", "tl.bfloat16")
+        ):
+            raw = (
+                0x7FC0
+                if dtype == torch.bfloat16
+                else int.from_bytes(struct.pack("<e", value), "little")
+            )
+            return (
+                f"tl.full({shape}, {raw:#x}, tl.uint16).to({triton_type}, bitcast=True)"
+            )
 
         # Preserve encodings that floating scalar constants can canonicalize.
         if triton_type in ("tl.float32", "tl.float64") and (
