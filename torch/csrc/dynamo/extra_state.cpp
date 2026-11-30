@@ -227,7 +227,8 @@ bool commit_hit(
     return false;
   }
   CacheEntry* entry = find_entry(extra_state, candidate);
-  if (entry == nullptr || !PyCode_Check(entry->code.ptr())) {
+  if (entry == nullptr || !PyCode_Check(entry->code.ptr()) ||
+      (entry->run_original && get_fullgraph_compiled_frame_count() >= 0)) {
     return false;
   }
   if (use_lru) {
@@ -236,6 +237,7 @@ bool commit_hit(
   }
   result->code = entry->code;
   result->trace_annotation = entry->trace_annotation;
+  result->run_original = entry->run_original;
   return true;
 }
 
@@ -542,6 +544,7 @@ CacheLookupResult record_compile_result(
     entry.guard_manager.attr("code_ref") = py::weakref((PyObject*)code);
     result.code = entry.code;
     result.trace_annotation = entry.trace_annotation;
+    result.run_original = entry.run_original;
   }
 
   int64_t id = get_current_isolate_recompiles_id();

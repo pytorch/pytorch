@@ -43,6 +43,7 @@ typedef struct VISIBILITY_HIDDEN CacheEntry {
   py::object guard_manager;
   // modified user bytecode (protected by guard_manager's guards)
   py::object code;
+  bool run_original{false};
   // CompileId corresponding to this compilation
   py::object compile_id;
   // root guard manager if exists
