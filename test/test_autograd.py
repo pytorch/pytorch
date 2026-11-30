@@ -13953,6 +13953,38 @@ class TestAutogradDeviceType(TestCase):
             non_dual.copy_(x_dual)
             self.assertTrue(fwAD.unpack_dual(non_dual).tangent is not tangent)
 
+    def test_layer_norm_rms_norm_forward_ad_dtype(self, device):
+        # https://github.com/pytorch/pytorch/issues/207119
+        # The forward-mode tangent of layer_norm/rms_norm must keep the
+        # input dtype. On CUDA the saved mean/rstd are float for half
+        # inputs, which used to promote the tangent to float32.
+        from torch.func import jvp
+
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.randn(4, 8, dtype=dtype, device=device)
+            tangent = torch.randn_like(x)
+            weight = torch.randn(8, dtype=dtype, device=device)
+
+            for fn in (
+                lambda x: torch.nn.functional.layer_norm(x, (8,)),
+                lambda x: torch.nn.functional.layer_norm(x, (8,), weight),
+                lambda x: torch.nn.functional.rms_norm(x, (8,)),
+                lambda x: torch.nn.functional.rms_norm(x, (8,), weight),
+            ):
+                out, out_tangent = jvp(fn, (x,), (tangent,))
+                self.assertEqual(out.dtype, dtype)
+                self.assertEqual(out_tangent.dtype, dtype)
+
+            # The tangent dtype mismatch used to break the next op.
+            linear_weight = torch.randn(8, 8, dtype=dtype, device=device)
+            jvp(
+                lambda x: torch.nn.functional.linear(
+                    torch.nn.functional.layer_norm(x, (8,)), linear_weight
+                ),
+                (x,),
+                (tangent,),
+            )
+
     @onlyAccelerator
     def test_simple_reentrant_cross_device(self, device):
         class ReentrantFunc(Function):
