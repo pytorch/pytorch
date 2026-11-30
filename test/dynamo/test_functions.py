@@ -67,6 +67,8 @@ from torch.testing._internal.triton_utils import *  # noqa: F403
 
 
 T = TypeVar("T")
+_HASH_ESCAPE = "Conversion of compile-time-only hash value"
+_RECEIVER_IDENTITY = "receiver identity guards"
 
 d = torch.ones(10, 10)
 e = torch.nn.Linear(10, 10)
@@ -235,9 +237,6 @@ def _mutate(sequence, operation, *args, **kwargs):
     return list(sequence)
 
 
-_HASH_ESCAPE = "Conversion of compile-time-only hash value"
-
-
 class FunctionTests(torch._dynamo.test_case.TestCase):
     def _check_fallback(self, fn, inputs, error):
         x = torch.ones(1)
@@ -286,7 +285,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             lambda d, _: dict.popitem(d),
         ],
     )
-    def test_prebound_dict_write_ordered_fallback(self, write):
+    @parametrize("filtered", [False, True])
+    def test_prebound_dict_write_ordered_fallback(self, write, filtered):
         def fn(x, mapping, setter):
             same = write(mapping, setter) is mapping
             return x + same, list(dict.items(mapping)), list(mapping) if mapping else []
@@ -295,11 +295,30 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             d = cls(a=1)
             return run_fn(torch.ones(1), d, dict.__setitem__.__get__(d))
 
-        with self.assertRaisesRegex(Unsupported, "storage mutation on OrderedDict"):
-            run(torch.compile(fn, backend="eager", fullgraph=True), OrderedDict)
-        fallback = torch.compile(fn, backend="eager")
-        for cls in (dict, OrderedDict):
+        backend, failures = torch._dynamo.testing.CompileCounter(), []
+        hooks = {"guard_fail_fn": failures.append}
+        if filtered:
+            hooks["guard_filter_fn"] = lambda guards: [False] * len(guards)
+        fallback = torch._dynamo.optimize(backend, **hooks)(fn)
+        names = set(fn.__globals__)
+        manager = "torch._dynamo.convert_frame.CheckFunctionManager"
+        with patch(manager, side_effect=ValueError):
+            self.assertEqual(run(fallback, OrderedDict), run(fn, OrderedDict))
+        self.assertEqual(set(fn.__globals__), names)  # no leaked trace globals
+        for cls in (OrderedDict, dict):
             self.assertEqual(run(fallback, cls), run(fn, cls))
+            attempts = counters["frames"]["total"]
+            self.assertEqual(run(fallback, cls), run(fn, cls))
+            self.assertEqual(counters["frames"]["total"], attempts)
+            if cls is OrderedDict:
+                error = "storage mutation on OrderedDict"
+                with torch._dynamo.error_on_graph_break(True):
+                    self.assertRaisesRegex(Unsupported, error, run, fallback, cls)
+                strict = torch.compile(fn, backend=backend, fullgraph=True)
+                self.assertRaisesRegex(Unsupported, error, run, strict, cls)
+                failures.clear()
+        self.assertEqual(backend.frame_count, 1)
+        self.assertEqual([failure.orig_code for failure in failures], [fn.__code__])
 
     @parametrize("observe", [lambda a, b: len({a: 1, b: 2}), operator.eq])
     @parametrize("capture", ["ordinary", "aot", "cache"])
@@ -308,7 +327,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         first, bind = {}, dict.__setitem__.__get__
         cases = [(bind(first), bind(other)) for other in (first, {}, first)]
         if capture != "ordinary":
-            return self._refuses_capture(fn, cases[1], capture, "identity guards")
+            return self._refuses_capture(fn, cases[1], capture, _RECEIVER_IDENTITY)
         compiled, _ = self._check_reuse(fn, cases)
         x = torch.ones(1)
         with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
@@ -7612,9 +7631,8 @@ class GraphModule(torch.nn.Module):
     @parametrize("inline", [False, True])
     @parametrize("as_key", [False, True])
     def test_literal_tuple_method_receiver(self, inline, as_key):
-        bind = tuple.count.__get__
-
         def fn(x, receiver):
+            bind = tuple.count.__get__
             left, right = bind((1, 2) if inline else receiver), bind((1, 2))
             return x + (len({left, right}) if as_key else left == right)
 
@@ -7659,20 +7677,8 @@ class GraphModule(torch.nn.Module):
         self._check_fallback(fresh, (None,), "unstable receiver")
         get_hash = lambda: hash((1, 2).count)
         fn = lambda x, active: (x + 1, get_hash() if active else None)
-
-        def raw_write(x, d):
-            dict.update(d, key=3)
-            return x + d["key"]
-
         with config.patch(accumulated_recompile_limit=3):
             self._check_reuse(fn, (True,) * 5 + (False,), frames=1, fullgraph=False)
-            counter = torch._dynamo.testing.CompileCounter()
-            compiled = torch.compile(raw_write, backend=counter)
-            for cls in (OrderedDict,) * 5 + (dict,):
-                mapping = cls(key=-1)
-                self.assertEqual(compiled(x, mapping), x + 3)
-                self.assertEqual(mapping["key"], 3)
-            self.assertEqual(counter.frame_count, 1)
 
     @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
     def test_bound_method_constant_receiver_hash(self, bind):
@@ -7696,9 +7702,7 @@ class GraphModule(torch.nn.Module):
             return x + 1, hash(frozenset((m,)) if source == "aggregate" else m)
 
         args = ([], []) if source == "compare" else value
-        reason = (
-            "hash value" if source in ("prebound", "aggregate") else "identity guards"
-        )
+        reason = _RECEIVER_IDENTITY if text or source == "compare" else _HASH_ESCAPE
         self._refuses_capture(fn, args, capture, reason)
 
     @parametrize("mode", ["hash", "literal", "alias"])
@@ -7751,10 +7755,9 @@ class GraphModule(torch.nn.Module):
         self._check_reuse(fn, (keys,), frames=1)
 
     def test_builtin_method_subtype(self):
-        real = re.compile("a").match
+        real, again = (re.compile("a", flags).match for flags in (0, re.IGNORECASE))
         self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
         fn = lambda x, m: (x + isinstance(m, type(real)), m.__self__, type(m))
-        again = re.compile("a", re.IGNORECASE).match
         compiled, _ = self._check_reuse(fn, (real, again, real))
         self.assertIs(compiled(torch.ones(1), again)[1], again.__self__)
 
@@ -7778,8 +7781,8 @@ class GraphModule(torch.nn.Module):
             obj = receiver if sourced else make()
             return x + len({bind(obj), bind(obj)}), len({bind(obj), bind(make())})
 
-        obj = make()
-        self._check_reuse(fn, (obj, make()), frames=2 if sourced and size == 2 else 1)
+        frames = 2 if sourced and size == 2 else 1
+        self._check_reuse(fn, (make(), make()), frames=frames)
 
     def test_prebound_method_descriptor_bypasses_subclass_override(self):
         class L(list):
@@ -8166,8 +8169,7 @@ class GraphModule(torch.nn.Module):
     def _check_method_bindings(self, fn, methods, capture, frames):
         x = torch.ones(1)
         counter = None if capture == "aot" else torch._dynamo.testing.CompileCounter()
-        # The synthetic nested-call wrapper has no portable package name.
-        cache = capture == "cache"
+        cache = capture == "cache"  # synthetic nested wrappers cannot be packaged
         nested = config.debug_force_nested_calls and not cache
         with config.patch(caching_precompile=cache, debug_force_nested_calls=nested):
             compiled = torch.compile(fn, backend=counter or "eager", fullgraph=True)
@@ -8201,7 +8203,6 @@ class GraphModule(torch.nn.Module):
         [repr, str, bool, hex, bin, oct, format]
         + [lambda h: h % 997, lambda h: repr(h % 997), lambda h: repr(-h)]
         + [
-            # Cancel the temporary ID so eager repetitions remain comparable.
             lambda h: repr((local_id := id(object())) + h - local_id),
             lambda h: ["0", "1"][h % 2],
             lambda h: [1, 2][: h % 2],
@@ -8298,9 +8299,8 @@ class GraphModule(torch.nn.Module):
                 x.add_(1)
                 return "after"
 
-        day, stamp = Day(2020, 1, 1), datetime.datetime.min
-        clock = datetime.time(13, 45, tzinfo=datetime.UTC)
-        amount = decimal.Decimal("1.25")
+        day, amount = Day(2020, 1, 1), decimal.Decimal("1.25")
+        stamp, clock = datetime.datetime.min, datetime.time(13, 45, tzinfo=datetime.UTC)
         inputs = [(torch.arange(n), MyCls(), day, amount) for n in (2, 4)]
         run, _ = self._check_reuse(fn, inputs, frames=1, dynamic=True)
         pair = SeqSpec([None, None, ObjectSpec({"year": 3})])

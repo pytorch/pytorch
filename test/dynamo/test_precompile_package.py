@@ -778,7 +778,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
             {
                 "DICT_KEYS_MATCH": 1,
                 "MODULE_MATCH": 1,
-                "CLASS_MATCH": class_matches + 1,  # include the tensor type
+                "CLASS_MATCH": class_matches + 1,  # pytree realizes type(x) as a key
                 "ID_MATCH": id_matches,
                 "FUNCTION_CODE_MATCH": 4,
             },
