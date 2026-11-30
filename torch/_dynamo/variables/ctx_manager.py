@@ -1759,10 +1759,13 @@ class DynamoConfigPatchVariable(ContextWrappingVariable):
         super().__init__(
             target_values=(target_values_tuple,), initial_values=None, **kwargs
         )
+        # Save the raw override rather than the resolved value so that exiting
+        # leaves a previously unset key unset.
+        entries = torch._dynamo.config._config  # type: ignore[attr-defined]
         # pyrefly: ignore [implicit-any]
         initial_values_dict = {}
         for key, _ in target_values_tuple:
-            initial_values_dict[key] = torch._dynamo.config.__getattr__(key)  # type: ignore[attr-defined]
+            initial_values_dict[key] = entries[key].user_override.get()
         self.initial_values = (tuple(initial_values_dict.items()),)
 
     def _call_func(self, tx: "InstructionTranslatorBase", values: Any) -> None:
@@ -1835,13 +1838,6 @@ class GuardContextVariable(ContextWrappingVariable):
         if name == "label":
             return variables.ConstantVariable.create(self.target_values[0])
         return super().tp_getattro_impl(tx, name)
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        if self.source is not None:
-            codegen(self.source)
-        else:
-            super().reconstruct(codegen)
-
 
 class ErrorOnGraphBreakVariable(ContextWrappingVariable):
     """represents torch._dynamo.error_on_graph_break"""
