@@ -138,25 +138,31 @@ def _count_tensor_meta_values(value: object) -> int:
 
 
 def _clone_schema_info(
-    schema_info: RuntimeSchemaInfo | None, *, needs_pytree: bool | None = None
+    schema_info: RuntimeSchemaInfo | None,
+    *,
+    needs_pytree: bool | None = None,
+    extra_static_kwargkey: Sequence[str] = (),
 ) -> RuntimeSchemaInfo | None:
     """Copy schema cache metadata, optionally overriding pytree flattening.
 
     Auto-registered variants should inherit the base op cache behavior unless
-    their argument structure changes, as foreach does with Tensor lists.
+    their argument structure changes, as foreach does with Tensor lists, or
+    out variants do with their output kwargs (whose placements decide the
+    output placement, so they must be part of the cache key).
     """
     if schema_info is None:
-        if needs_pytree is None:
+        if needs_pytree is None and not extra_static_kwargkey:
             return None
-        return RuntimeSchemaInfo(needs_pytree=needs_pytree)
+        schema_info = RuntimeSchemaInfo()
 
+    static_kwargkey = list(schema_info.static_kwargkey or []) + [
+        key
+        for key in extra_static_kwargkey
+        if key not in (schema_info.static_kwargkey or [])
+    ]
     return RuntimeSchemaInfo(
         static_argnum=schema_info.static_argnum,
-        static_kwargkey=(
-            list(schema_info.static_kwargkey)
-            if schema_info.static_kwargkey is not None
-            else None
-        ),
+        static_kwargkey=static_kwargkey or None,
         needs_pytree=schema_info.needs_pytree if needs_pytree is None else needs_pytree,
     )
 
@@ -172,6 +178,7 @@ def _clone_strategy_info(
         func=func,
         allow_unbacked_sharding=info.allow_unbacked_sharding,
         allow_uneven_sharding=info.allow_uneven_sharding,
+        full_mesh_strategy_filter=info.full_mesh_strategy_filter,
         different_mesh_args=(
             list(info.different_mesh_args)
             if info.different_mesh_args is not None
@@ -548,7 +555,9 @@ def auto_register_op_variants() -> None:
                         info.func, base_op, out_op, output_arg_names
                     ),
                 ),
-                _clone_schema_info(base_schema_info),
+                _clone_schema_info(
+                    base_schema_info, extra_static_kwargkey=output_arg_names
+                ),
             )
             already_registered.add(out_op)
 

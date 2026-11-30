@@ -3434,6 +3434,11 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         test_pixel_shuffle_unshuffle_4D()
         test_pixel_shuffle_unshuffle_5D()
 
+    def test_pixel_unshuffle_empty_batch(self):
+        x = torch.empty(0, 2, 4, 4)
+        self.assertEqual(F.pixel_unshuffle(x, 2).shape, (0, 8, 2, 2))
+        self.assertEqual(F.pixel_shuffle(x.view(0, 8, 2, 2), 2).shape, (0, 2, 4, 4))
+
     def test_pixel_shuffle_unshuffle_non_positive_factor(self):
         """The meta and decomposition paths must reject a non-positive factor
         the same way eager does, rather than dividing by it."""
