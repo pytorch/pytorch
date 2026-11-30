@@ -531,6 +531,195 @@ inline void TCCLEngine::broadcast(
       });
 }
 
+// all_gather
+inline void TCCLEngine::all_gather(
+    const void* in,
+    const std::vector<void*>& out_ptrs,
+    std::size_t per_rank_bytes) {
+  if (per_rank_bytes == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      in != nullptr,
+      "TCCL mesh: all_gather called with null input pointer.");
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      static_cast<int>(out_ptrs.size()) == size_,
+      "TCCL mesh: all_gather expects ",
+      size_,
+      " output pointers, got ",
+      out_ptrs.size());
+
+  const char* in_base = reinterpret_cast<const char*>(in);
+
+  // Self-placement: our own shard goes into our slot.
+  std::memcpy(out_ptrs[rank_], in_base, per_rank_bytes);
+  if (size_ <= 1) {
+    return;
+  }
+
+  mesh_exchange<true>(
+      per_rank_bytes,
+      // Send every peer our whole shard at `offset`.
+      [&](int /*peer*/, std::size_t offset) -> const void* {
+        return in_base + offset;
+      },
+      // Receive from every peer.
+      [](int /*peer*/) { return true; },
+      // Place the peer's shard at its destination slot.
+      [&](int peer,
+          const void* recv_ptr,
+          std::size_t offset,
+          std::size_t chunk_bytes) {
+        std::memcpy(
+            reinterpret_cast<char*>(out_ptrs[peer]) + offset,
+            recv_ptr,
+            chunk_bytes);
+      });
+}
+
+// gather (rooted): root collects each shard; non-root sends to root.
+inline void TCCLEngine::gather(
+    const void* in,
+    const std::vector<void*>& out_ptrs,
+    std::size_t per_rank_bytes,
+    int root) {
+  if (per_rank_bytes == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError, in != nullptr,
+      "TCCL mesh: gather called with null input pointer.");
+  TORCH_CHECK_WITH(
+      DistBackendError, root >= 0 && root < size_,
+      "TCCL mesh: gather root ", root, " out of range [0, ", size_, ").");
+  const bool is_root = (rank_ == root);
+  const char* in_base = reinterpret_cast<const char*>(in);
+  if (is_root) {
+    TORCH_CHECK_WITH(
+        DistBackendError, static_cast<int>(out_ptrs.size()) == size_,
+        "TCCL mesh: gather expects ", size_, " output pointers on the root.");
+    // Root's own shard.
+    std::memcpy(out_ptrs[rank_], in_base, per_rank_bytes);
+  }
+  if (size_ <= 1) {
+    return;
+  }
+  mesh_exchange<true>(
+      per_rank_bytes,
+      // Non-root sends its shard to root.
+      [&](int peer, std::size_t offset) -> const void* {
+        return (!is_root && peer == root) ? (in_base + offset) : nullptr;
+      },
+      // Only root receives.
+      [&](int /*peer*/) { return is_root; },
+      // Place each peer's shard.
+      [&](int peer,
+          const void* recv_ptr,
+          std::size_t offset,
+          std::size_t chunk_bytes) {
+        std::memcpy(
+            reinterpret_cast<char*>(out_ptrs[peer]) + offset,
+            recv_ptr,
+            chunk_bytes);
+      });
+}
+
+// scatter (rooted): root sends each slice; non-root receives from root.
+inline void TCCLEngine::scatter(
+    const std::vector<const void*>& in_ptrs,
+    void* out,
+    std::size_t per_rank_bytes,
+    int root) {
+  if (per_rank_bytes == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError, out != nullptr,
+      "TCCL mesh: scatter called with null output pointer.");
+  TORCH_CHECK_WITH(
+      DistBackendError, root >= 0 && root < size_,
+      "TCCL mesh: scatter root ", root, " out of range [0, ", size_, ").");
+  const bool is_root = (rank_ == root);
+  char* out_base = reinterpret_cast<char*>(out);
+  if (is_root) {
+    TORCH_CHECK_WITH(
+        DistBackendError, static_cast<int>(in_ptrs.size()) == size_,
+        "TCCL mesh: scatter expects ", size_, " input pointers on the root.");
+    // Root's own slice.
+    std::memcpy(out_base, in_ptrs[rank_], per_rank_bytes);
+  }
+  if (size_ <= 1) {
+    return;
+  }
+  mesh_exchange<true>(
+      per_rank_bytes,
+      // Root sends each peer its slice.
+      [&](int peer, std::size_t offset) -> const void* {
+        return is_root
+            ? (reinterpret_cast<const char*>(in_ptrs[peer]) + offset)
+            : nullptr;
+      },
+      // Only non-root receives, from root.
+      [&](int peer) { return !is_root && peer == root; },
+      // Store the received slice.
+      [&](int /*peer*/,
+          const void* recv_ptr,
+          std::size_t offset,
+          std::size_t chunk_bytes) {
+        std::memcpy(out_base + offset, recv_ptr, chunk_bytes);
+      });
+}
+
+// reduce_scatter
+template <typename T, typename ReduceOp>
+void TCCLEngine::reduce_scatter(
+    const std::vector<const T*>& in_chunks,
+    T* out,
+    std::size_t count_per_rank,
+    ReduceOp reduce_op) {
+  if (count_per_rank == 0) {
+    return;
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      static_cast<int>(in_chunks.size()) == size_ && out != nullptr,
+      "TCCL mesh: reduce_scatter expects size_ input-chunk pointers and a "
+      "non-null output.");
+
+  // Seed our output with our own contribution - our chunk destined for rank_.
+  // (Out-of-place, so we cannot rely on `out` already holding it the way an
+  // in-place ring reduce-scatter would.)
+  std::memcpy(
+      out, in_chunks[rank_], count_per_rank * sizeof(T));
+  if (size_ <= 1) {
+    return;
+  }
+
+  const std::size_t per_rank_bytes = count_per_rank * sizeof(T);
+
+  mesh_exchange(
+      per_rank_bytes,
+      // Send peer p the chunk of our input destined for it: in_chunks[p].
+      [&](int peer, std::size_t offset) -> const void* {
+        return reinterpret_cast<const char*>(in_chunks[peer]) + offset;
+      },
+      // Receive from every peer.
+      [](int /*peer*/) { return true; },
+      // Reduce the peer's contribution (their chunk destined for rank_) into
+      // our output in place.
+      [&](int /*peer*/,
+          const void* recv_ptr,
+          std::size_t offset,
+          std::size_t chunk_bytes) {
+        reduce_op(
+            static_cast<const T*>(recv_ptr),
+            reinterpret_cast<T*>(reinterpret_cast<char*>(out) + offset),
+            chunk_bytes / sizeof(T));
+      });
+}
+
 // point-to-point send / recv
 inline void TCCLEngine::P2pStreams::addSend(
     int peer, const char* ptr, std::size_t bytes, std::size_t tag) {
@@ -639,6 +828,59 @@ inline bool TCCLEngine::P2pStreams::empty() const {
     }
   }
   return true;
+}
+
+// all-to-all (mesh / direct)
+inline void TCCLEngine::all_to_all(
+    const char* send_base,
+    char* recv_base,
+    const std::vector<std::size_t>& send_off,
+    const std::vector<std::size_t>& send_bytes,
+    const std::vector<std::size_t>& recv_off,
+    const std::vector<std::size_t>& recv_bytes) {
+  // Self slot: local copy (no wire).
+  if (send_bytes[rank_] > 0) {
+    std::memcpy(
+        recv_base + recv_off[rank_], send_base + send_off[rank_],
+        send_bytes[rank_]);
+  }
+  if (size_ <= 1) {
+    return;
+  }
+
+  std::vector<std::vector<SendSeg>> sends(size_);
+  std::vector<std::vector<RecvSeg>> recvs(size_);
+  for (int p = 0; p < size_; ++p) {
+    if (p == rank_) continue;
+    sends[p].push_back({send_base + send_off[p], send_bytes[p]});
+    recvs[p].push_back({recv_base + recv_off[p], recv_bytes[p]});
+  }
+  exchange(sends, recvs, "TCCL alltoall(mesh)");
+}
+
+inline void TCCLEngine::exchange(
+    const std::vector<std::vector<SendSeg>>& sends,
+    const std::vector<std::vector<RecvSeg>>& recvs,
+    const char* what) {
+  P2pStreams streams(*this);
+  for (int p = 0; p < size_; ++p) {
+    if (p == rank_) continue;
+    for (const SendSeg& g : sends[p]) {
+      streams.addSend(p, g.ptr, g.bytes, 0);
+    }
+    for (const RecvSeg& g : recvs[p]) {
+      streams.addRecv(p, g.ptr, g.bytes, 0);
+    }
+  }
+  std::vector<std::size_t> done;
+  auto deadline = std::chrono::steady_clock::now() + timeout_;
+  while (!streams.empty()) {
+    if (streams.poll(done, what)) {
+      deadline = std::chrono::steady_clock::now() + timeout_;
+    } else if (std::chrono::steady_clock::now() > deadline) {
+      throwTimeout(what, timeout_, "");
+    }
+  }
 }
 
 } // namespace c10d

@@ -286,6 +286,71 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
         c10d.broadcast(t, src=0)
         self._assert(t, _fill_value(0, dtype), dtype)
 
+    # ---- allgather (byte-copy) ------------------------------------------------
+    @parametrize("dtype", COPY_DTYPES)
+    def test_allgather_base(self, dtype):
+        ws = self.world_size
+        inp = self._full(dtype, n=1024)
+        out = torch.empty(1024 * ws, dtype=dtype, device=self.device)
+        c10d.all_gather_into_tensor(out, inp)
+        for r in range(ws):
+            exp = torch.full(
+                (1024,), _fill_value(r, dtype), dtype=dtype, device=self.device
+            )
+            self.assertEqual(out[r * 1024 : (r + 1) * 1024], exp, **_tol(dtype))
+
+    # ---- reduce_scatter (coalesced; TP sequence-parallel / DTensor path) ------
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("op", ["SUM", "MIN", "MAX"])
+    def test_reduce_scatter_sum_minmax(self, dtype, op):
+        import torch.distributed._functional_collectives as funcol
+
+        ws = self.world_size
+        inp = self._full(dtype, n=1024 * ws)
+        out = funcol.reduce_scatter_tensor(
+            inp,
+            op.lower(),
+            scatter_dim=0,
+            group=c10d.distributed_c10d._get_default_group(),
+        )
+        out = out.wait() if hasattr(out, "wait") else out
+        if dtype == torch.bool:
+            want = op in ("SUM", "MAX")
+            self._assert(out, want, dtype)
+        else:
+            want = {"SUM": ws * (ws + 1) // 2, "MIN": 1, "MAX": ws}[op]
+            self._assert(out, want, dtype)
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    def test_reduce_scatter_avg(self, dtype):
+        import torch.distributed._functional_collectives as funcol
+
+        ws = self.world_size
+        inp = self._full(dtype, n=1024 * ws)
+        out = funcol.reduce_scatter_tensor(
+            inp, "avg", scatter_dim=0, group=c10d.distributed_c10d._get_default_group()
+        )
+        out = out.wait() if hasattr(out, "wait") else out
+        self._assert(out, (ws + 1) / 2.0, dtype)
+
+    @parametrize("dtype", REDUCE_DTYPES)
+    def test_reduce_scatter_product(self, dtype):
+        import torch.distributed._functional_collectives as funcol
+
+        ws = self.world_size
+        inp = self._full(dtype, n=1024 * ws)
+        out = funcol.reduce_scatter_tensor(
+            inp,
+            "product",
+            scatter_dim=0,
+            group=c10d.distributed_c10d._get_default_group(),
+        )
+        out = out.wait() if hasattr(out, "wait") else out
+        if dtype == torch.bool:
+            self._assert(out, False, dtype)
+        else:
+            self._assert(out, math.factorial(ws), dtype)
+
     # ---- barrier --------------------------------------------------------------
     def test_barrier(self):
         c10d.barrier()  # no data; should not raise
@@ -324,6 +389,162 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             for k in range(1, self.world_size + 1):
                 expected *= k
             self._assert(t, expected, dtype)
+
+    # ---- gather (root collects every rank's tensor) ---------------------------
+    # Byte-copy -> any dtype. Root slot k == fill(k). Mesh-only; ring rejects it.
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.complex64])
+    def test_gather(self, dtype):
+        if _ring_topology():
+            self.skipTest(
+                "gather is mesh-only; ring rejects it "
+                "(see ProcessGroupTcclContractTest)"
+            )
+        ws, r, dev, n = self.world_size, self.rank, self.device, 1024
+        inp = self._full(dtype, n=n)
+        if r == 0:
+            out = [torch.empty(n, dtype=dtype, device=dev) for _ in range(ws)]
+            c10d.gather(inp, gather_list=out, dst=0)
+            for k in range(ws):
+                exp = torch.full((n,), _fill_value(k, dtype), dtype=dtype, device=dev)
+                self.assertEqual(out[k], exp, **_tol(dtype))
+        else:
+            c10d.gather(inp, gather_list=None, dst=0)
+
+    def test_gather_nonzero_root(self):
+        if _ring_topology():
+            self.skipTest("gather is mesh-only; ring rejects it")
+        ws, r, dev, n = self.world_size, self.rank, self.device, 1024
+        root = ws - 1
+        inp = self._full(torch.float32, n=n)
+        if r == root:
+            out = [torch.empty(n, dtype=torch.float32, device=dev) for _ in range(ws)]
+            c10d.gather(inp, gather_list=out, dst=root)
+            for k in range(ws):
+                self.assertEqual(out[k], torch.full((n,), float(k + 1), device=dev))
+        else:
+            c10d.gather(inp, gather_list=None, dst=root)
+
+    # ---- scatter (root distributes a per-rank slice) --------------------------
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.complex64])
+    def test_scatter(self, dtype):
+        if _ring_topology():
+            self.skipTest(
+                "scatter is mesh-only; ring rejects it "
+                "(see ProcessGroupTcclContractTest)"
+            )
+        ws, r, dev, n = self.world_size, self.rank, self.device, 1024
+        out = torch.empty(n, dtype=dtype, device=dev)
+        if r == 0:
+            sl = [
+                torch.full((n,), _fill_value(k, dtype), dtype=dtype, device=dev)
+                for k in range(ws)
+            ]
+            c10d.scatter(out, scatter_list=sl, src=0)
+        else:
+            c10d.scatter(out, scatter_list=None, src=0)
+        self._assert(out, _fill_value(r, dtype), dtype)
+
+    def test_scatter_nonzero_root(self):
+        if _ring_topology():
+            self.skipTest("scatter is mesh-only; ring rejects it")
+        ws, r, dev, n = self.world_size, self.rank, self.device, 1024
+        root = ws - 1
+        out = torch.empty(n, dtype=torch.float32, device=dev)
+        if r == root:
+            sl = [
+                torch.full((n,), float(k + 1), dtype=torch.float32, device=dev)
+                for k in range(ws)
+            ]
+            c10d.scatter(out, scatter_list=sl, src=root)
+        else:
+            c10d.scatter(out, scatter_list=None, src=root)
+        self.assertEqual(out, torch.full((n,), float(r + 1), device=dev))
+
+    # ---- reduce_scatter, tensor form (FSDP reduce_scatter_tensor ->
+    #      _reduce_scatter_base). Same fill -> same expected value
+    #      as the coalesced path: out[k] = reduction over ranks of (rank+1).
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("op", ["SUM", "MIN", "MAX"])
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_base_sum_minmax(self, dtype, op, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            inp = self._full(dtype, n=1024 * ws)
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            c10d.reduce_scatter_tensor(out, inp, op=getattr(c10d.ReduceOp, op))
+            if dtype == torch.bool:
+                self._assert(out, op in ("SUM", "MAX"), dtype)  # SUM/MAX=OR, MIN=AND
+            else:
+                self._assert(
+                    out, {"SUM": ws * (ws + 1) // 2, "MIN": 1, "MAX": ws}[op], dtype
+                )
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_base_avg(self, dtype, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            inp = self._full(dtype, n=1024 * ws)
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            c10d.reduce_scatter_tensor(out, inp, op=c10d.ReduceOp.AVG)
+            self._assert(out, (ws + 1) / 2.0, dtype)
+
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_base_product(self, dtype, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            inp = self._full(dtype, n=1024 * ws)
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            c10d.reduce_scatter_tensor(out, inp, op=c10d.ReduceOp.PRODUCT)
+            if dtype == torch.bool:
+                self._assert(out, False, dtype)
+            else:
+                self._assert(out, math.factorial(ws), dtype)
+
+    # ---- reduce_scatter, list form (dist.reduce_scatter -> the `reduce_scatter`
+    #      virtual). out (on rank r) = reduction over ranks of in_list[r]; every
+    #      rank fills each in_list[j] = rank+1, so out = reduction over ranks of
+    #      (rank+1) — same expected value. Exercises the zero-copy per-rank-pointer
+    #      path.
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("op", ["SUM", "MIN", "MAX"])
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_list(self, dtype, op, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            in_list = [self._full(dtype, n=1024) for _ in range(ws)]
+            c10d.reduce_scatter(out, in_list, op=getattr(c10d.ReduceOp, op))
+            if dtype == torch.bool:
+                self._assert(out, op in ("SUM", "MAX"), dtype)
+            else:
+                self._assert(
+                    out, {"SUM": ws * (ws + 1) // 2, "MIN": 1, "MAX": ws}[op], dtype
+                )
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_list_avg(self, dtype, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            in_list = [self._full(dtype, n=1024) for _ in range(ws)]
+            c10d.reduce_scatter(out, in_list, op=c10d.ReduceOp.AVG)
+            self._assert(out, (ws + 1) / 2.0, dtype)
+
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("algo", ["mesh"])
+    def test_reduce_scatter_list_product(self, dtype, algo):
+        with _force_algo(algo):
+            ws = self.world_size
+            out = torch.empty(1024, dtype=dtype, device=self.device)
+            in_list = [self._full(dtype, n=1024) for _ in range(ws)]
+            c10d.reduce_scatter(out, in_list, op=c10d.ReduceOp.PRODUCT)
+            if dtype == torch.bool:
+                self._assert(out, False, dtype)
+            else:
+                self._assert(out, math.factorial(ws), dtype)
 
     # ---- send / recv (point-to-point over the per-peer UC QP) -----------------
     # Byte-copy, any dtype. The worker runs a send or recv together with the
@@ -611,6 +832,99 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             c10d.recv(t, src=0)
             self.assertEqual(t, torch.full((n,), 5.0, device=dev))
 
+    # ---- alltoall_base (MoE / sequence-parallel) ------------------------------
+    # Equal split: rank r fills its whole input with fill(r); each output block i
+    # (received from rank i) must be fill(i). Byte-copy -> a few dtypes; both ring
+    # and mesh (ring needs ws>2, else falls back to mesh — still correct).
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
+    @parametrize("algo", ["mesh"])
+    def test_alltoall_equal(self, dtype, algo):
+        with _force_algo(algo):
+            ws, r, dev = self.world_size, self.rank, self.device
+            seg = 256
+            inp = torch.full(
+                (seg * ws,), _fill_value(r, dtype), dtype=dtype, device=dev
+            )
+            out = torch.empty(seg * ws, dtype=dtype, device=dev)
+            c10d.all_to_all_single(out, inp)
+            for i in range(ws):
+                exp = torch.full((seg,), _fill_value(i, dtype), dtype=dtype, device=dev)
+                self.assertEqual(out[i * seg : (i + 1) * seg], exp, **_tol(dtype))
+
+    def test_alltoall_uneven(self):
+        # alltoallv (variable splits -> mesh). rank r sends (j+1) rows to rank j and
+        # fills its input with (r+1); so rank r receives (r+1) rows from each src,
+        # each block valued (src+1). Splits are consistent across ranks.
+        if _ring_topology():
+            self.skipTest(
+                "uneven alltoall is mesh-only; ring rejects it "
+                "(see ProcessGroupTcclRingRejectTest)"
+            )
+        ws, r, dev = self.world_size, self.rank, self.device
+        in_splits = [j + 1 for j in range(ws)]
+        out_splits = [r + 1 for _ in range(ws)]
+        inp = torch.full(
+            (sum(in_splits),), float(r + 1), dtype=torch.float32, device=dev
+        )
+        out = torch.empty(sum(out_splits), dtype=torch.float32, device=dev)
+        c10d.all_to_all_single(out, inp, out_splits, in_splits)
+        off = 0
+        for src in range(ws):
+            self.assertEqual(
+                out[off : off + (r + 1)],
+                torch.full((r + 1,), float(src + 1), device=dev),
+            )
+            off += r + 1
+
+    @parametrize("algo", ["mesh"])
+    def test_alltoall_large_multichunk(self, algo):
+        # Equal split, 1 MB fp32 per segment (> the 512 KB chunk) -> chunk loop.
+        with _force_algo(algo):
+            ws, r, dev = self.world_size, self.rank, self.device
+            seg = 256 * 1024
+            inp = torch.full((seg * ws,), float(r + 1), dtype=torch.float32, device=dev)
+            out = torch.empty(seg * ws, dtype=torch.float32, device=dev)
+            c10d.all_to_all_single(out, inp)
+            for i in range(ws):
+                self.assertEqual(
+                    out[i * seg : (i + 1) * seg],
+                    torch.full((seg,), float(i + 1), device=dev),
+                )
+
+    # ---- allgather, list form (dist.all_gather -> the `allgather` virtual) -----
+    # The byte-copy paths are dtype-agnostic (proven across dtypes via the _base
+    # form above); here we just exercise the separate list-form code path DDP
+    # construction uses. fp32 is representative.
+    def test_allgather_list(self):
+        ws = self.world_size
+        inp = self._full(torch.float32, n=1024)
+        outs = [
+            torch.empty(1024, dtype=torch.float32, device=self.device)
+            for _ in range(ws)
+        ]
+        c10d.all_gather(outs, inp)
+        for r in range(ws):
+            self.assertEqual(
+                outs[r], torch.full((1024,), float(r + 1), device=self.device)
+            )
+
+    # ---- allgather coalesced (funcol -> allgather_into_tensor_coalesced) -------
+    # The DTensor/TP entry point, distinct from _base (eager) above.
+    def test_allgather_coalesced(self):
+        import torch.distributed._functional_collectives as funcol
+
+        ws = self.world_size
+        inp = self._full(torch.float32, n=1024)
+        out = funcol.all_gather_tensor(
+            inp, gather_dim=0, group=c10d.distributed_c10d._get_default_group()
+        )
+        out = out.wait() if hasattr(out, "wait") else out
+        for r in range(ws):
+            self.assertEqual(
+                out[r * 1024 : (r + 1) * 1024],
+                torch.full((1024,), float(r + 1), device=self.device),
+            )
+
     # ---- large allreduce: crosses the 512 KB mesh chunk boundary. Tiny dtype-matrix
     #      cells never reach it. ---------------------------------------------------
     def test_allreduce_large_fp32(self):
@@ -650,11 +964,42 @@ class ProcessGroupTcclContractTest(TcclTestBase):
 
     hw_classification = HardwareClassification.MPS
 
+    def test_empty_tensors_are_noops(self):
+        # A zero-element tensor has no MPS buffer; every collective must return
+        # at once without touching one.
+        dev, ws = self.device, self.world_size
+        e = torch.zeros(0, device=dev)
+        c10d.all_reduce(e)
+        c10d.reduce(e, dst=0)
+        c10d.broadcast(e, src=0)
+        c10d.all_gather([torch.zeros(0, device=dev) for _ in range(ws)], e)
+        c10d.all_gather_into_tensor(torch.zeros(0, device=dev), e)
+        c10d.reduce_scatter_tensor(torch.zeros(0, device=dev), e)
+        c10d.all_to_all_single(torch.zeros(0, device=dev), e)
+        parts = [torch.zeros(0, device=dev) for _ in range(ws)]
+        if not _ring_topology():  # gather/scatter are mesh-only
+            c10d.gather(e, parts if self.rank == 0 else None, dst=0)
+            c10d.scatter(e, parts if self.rank == 0 else None, src=0)
+        c10d.reduce_scatter(e, parts)
+        if self.rank == 0:
+            c10d.send(e, dst=1)
+        elif self.rank == 1:
+            c10d.recv(e, src=0)
+        self.assertEqual(e.numel(), 0)
+
     def test_avg_integer_rejects(self):
         # AVG is float-only (matches NCCL); integer AVG must raise.
         t = self._full(torch.int32)
         with self.assertRaises(Exception):
             c10d.all_reduce(t, op=c10d.ReduceOp.AVG)
+
+    def test_all_to_all_single_negative_split_rejects(self):
+        # [3, -1] still sums to dim 0; it must be rejected before any copy.
+        ws, dev = self.world_size, self.device
+        out = torch.zeros(ws, device=dev)
+        inp = torch.zeros(2, device=dev)
+        with self.assertRaisesRegex(Exception, "non-negative"):
+            c10d.all_to_all_single(out, inp, [1] * ws, [3, -1] + [0] * (ws - 2))
 
     def test_uint16_reduce_rejects(self):
         # uint16/32/64 have no MPS add kernel -> reduce must reject.
