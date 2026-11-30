@@ -1322,7 +1322,9 @@ def make_test_case(name, source_device, tests, variant, check_code=True):
         # do not declare device at all; only restore it when it existed.
         had_device = hasattr(tests, "device")
         previous_device = getattr(tests, "device", None)
-        tests.device = device
+        # GPUTests.device holds a bare device type; the guards in
+        # test_torchinductor compare it against "cuda"/"xpu".
+        tests.device = torch.device(device).type
         tests.setUpClass()
         tests.setUp()
         try:
