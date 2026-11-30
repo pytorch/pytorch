@@ -44,6 +44,7 @@ from torch.testing._internal.common_optimizers import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     HardwareClassification,
+    instantiate_parametrized_tests,
     markDynamoStrictTest,
     parametrize,
     run_tests,
@@ -3107,6 +3108,7 @@ def _make_mixed_module():
     return Model()
 
 
+@instantiate_parametrized_tests
 class TestParamGroupsForMuon(TestCase):
     """Device-independent tests for the ``param_groups_for_muon`` partitioning helper."""
 
@@ -3173,13 +3175,23 @@ class TestParamGroupsForMuon(TestCase):
         self.assertIn(id(model[0].weight), {id(p) for p in muon_params})
         self.assertIn(id(model[1].weight), {id(p) for p in other_params})
 
-    def test_parametrized_transposed_conv_routed_to_other(self):
-        model = torch.nn.utils.parametrizations.weight_norm(
-            torch.nn.ConvTranspose2d(6, 3, 3)
-        )
+    @parametrize(
+        "wrap",
+        [
+            torch.nn.utils.parametrizations.weight_norm,
+            torch.nn.utils.parametrizations.spectral_norm,
+            torch.nn.utils.weight_norm,
+            torch.nn.utils.spectral_norm,
+        ],
+        name_fn=lambda f: f"{f.__module__.rsplit('.', 1)[-1]}_{f.__name__}",
+    )
+    def test_reparametrized_transposed_conv_routed_to_other(self, wrap):
+        model = wrap(torch.nn.ConvTranspose2d(6, 3, 3))
         muon_params, other_params = torch.optim.param_groups_for_muon(model)
         self.assertEqual(muon_params, [])
-        self.assertEqual(len(other_params), 3)
+        self.assertEqual(
+            {id(p) for p in other_params}, {id(p) for p in model.parameters()}
+        )
 
     def test_rejects_lazy_params(self):
         with self.assertRaisesRegex(ValueError, "uninitialized"):
@@ -3238,6 +3250,13 @@ class TestMuon(TestCase):
         self.assertFalse(torch.equal(p, original))
         self.assertEqual(opt.state[p]["momentum_buffer"].shape, original.shape)
 
+    @parametrize("shape", [(0, 5), (0, 3, 2, 2)])
+    def test_muon_zero_size_param(self, device, shape):
+        p = torch.nn.Parameter(torch.randn(*shape, device=device))
+        p.grad = torch.randn_like(p)
+        torch.optim.Muon([p], lr=0.01).step()
+        self.assertEqual(p.shape, shape)
+
     @parametrize("nesterov", [True, False])
     @parametrize("adjust_lr_fn", [None, "match_rms_adamw", "spectral_unclamped"])
     def test_muon_flatten_equivalence(self, device, nesterov, adjust_lr_fn):
@@ -3262,28 +3281,25 @@ class TestMuon(TestCase):
     @parametrize("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_muon_conv2d_training(self, device, memory_format):
         torch.manual_seed(0)
+        # Bias-free so Muon is the only optimizer making progress.
         model = torch.nn.Sequential(
-            torch.nn.Conv2d(3, 8, 3, padding=1),
+            torch.nn.Conv2d(3, 8, 3, padding=1, bias=False),
             torch.nn.ReLU(),
-            torch.nn.Conv2d(8, 4, 3),
+            torch.nn.Conv2d(8, 4, 3, bias=False),
         ).to(device=device, memory_format=memory_format)
-        muon_params, other_params = torch.optim.param_groups_for_muon(model)
-        opt_muon = torch.optim.Muon(muon_params, lr=0.02)
-        opt_other = torch.optim.AdamW(other_params, lr=1e-3)
+        opt = torch.optim.Muon(model.parameters(), lr=0.02, weight_decay=0)
         x = torch.randn(4, 3, 8, 8, device=device)
         target = torch.randn(4, 4, 6, 6, device=device)
 
         losses = []
         for _ in range(10):
-            opt_muon.zero_grad()
-            opt_other.zero_grad()
+            opt.zero_grad()
             loss = torch.nn.functional.mse_loss(model(x), target)
             loss.backward()
-            opt_muon.step()
-            opt_other.step()
+            opt.step()
             losses.append(loss.item())
 
-        self.assertLess(losses[-1], losses[0])
+        self.assertLess(losses[-1], 0.9 * losses[0])
 
     def test_muon_state_dict_round_trip_mixed(self, device):
         torch.manual_seed(0)

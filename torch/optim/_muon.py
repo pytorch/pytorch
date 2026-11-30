@@ -8,7 +8,6 @@ from collections.abc import Callable, MutableMapping, Sequence
 import torch
 from torch import Tensor
 from torch.nn.parameter import is_lazy
-from torch.nn.utils import parametrize
 
 from .optimizer import (
     _disable_dynamo_if_unsupported,
@@ -56,11 +55,11 @@ def _zeropower_via_newtonschulz(
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
     a, b, c = ns_coefficients
     # Higher-rank tensors (e.g. conv filters) are flattened to [fan_out, fan_in].
-    # Copying into a contiguous bf16 buffer first lets view() flatten without a
-    # second copy for channels_last inputs.
+    # Copying into a contiguous bf16 buffer first lets flatten() return a view
+    # for channels_last inputs instead of making a second copy.
     ortho_grad = grad.to(
         dtype=torch.bfloat16, memory_format=torch.contiguous_format, copy=True
-    ).view(grad.size(0), -1)
+    ).flatten(1)
     transpose = ortho_grad.size(0) > ortho_grad.size(1)
     if transpose:
         ortho_grad = ortho_grad.T
@@ -497,15 +496,14 @@ def param_groups_for_muon(
         raise TypeError(
             f"exclude_name_patterns must contain only strings, got {patterns!r}"
         )
-    transposed_conv_weights: set[Tensor] = set()
-    for m in module.modules():
-        if isinstance(m, torch.nn.modules.conv._ConvTransposeNd):
-            if parametrize.is_parametrized(m, "weight"):
-                transposed_conv_weights.update(
-                    m.get_submodule("parametrizations.weight").parameters()
-                )
-            else:
-                transposed_conv_weights.add(m.weight)
+    # All parameters of the module, so weights reparametrized by
+    # torch.nn.utils.parametrize or legacy weight_norm/spectral_norm are covered.
+    transposed_conv_params = {
+        p
+        for m in module.modules()
+        if isinstance(m, torch.nn.modules.conv._ConvTransposeNd)
+        for p in m.parameters()
+    }
     excluded_by_param: dict[torch.nn.Parameter, bool] = {}
     for name, p in module.named_parameters(remove_duplicate=False):
         if is_lazy(p):
@@ -517,7 +515,7 @@ def param_groups_for_muon(
             continue
         excluded_by_param[p] = excluded_by_param.get(p, False) or (
             p.ndim < 2
-            or p in transposed_conv_weights
+            or p in transposed_conv_params
             or any(pat in name for pat in patterns)
             or (exclude_predicate is not None and exclude_predicate(name, p))
         )
