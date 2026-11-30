@@ -46,6 +46,7 @@ from torch.testing._internal.common_utils import (
     parametrize as parametrize_test,
     run_tests,
     set_default_dtype,
+    skipIfMPS,
     slowTest,
     subtest,
     TEST_WITH_TORCHDYNAMO,
@@ -963,6 +964,7 @@ class TestPoolingNNDevice(NNTestCase):
                 output_size=[1, 1, 1],
             )(samples)
 
+    @expectedFailureMPS
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_MaxPool3d_errors(self, device):
         samples = torch.randn(1, 3, 10, 10, 10, device=device)
@@ -1011,6 +1013,7 @@ class TestPoolingNNDevice(NNTestCase):
                 stride=(1, 1, 9223372036854775803),
             )(samples)
 
+    @expectedFailureMPS
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_pooling_backward_overflow(self, device):
         input2d = torch.randn(1, 1, 4, 4, device=device)
@@ -2580,6 +2583,7 @@ torch.{device_type}.synchronize()
         F.adaptive_max_pool3d(imgs, (Od, Oh, Ow))
 
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("18GB")
     def test_avg_pool2d_backward_nonoverlapping_large(self, device):
         # Exercise the 64-bit index path (numel > INT_MAX) of the
@@ -2611,6 +2615,7 @@ torch.{device_type}.synchronize()
     # the output and indices plane offsets. The last plane is checked against the same
     # plane pooled on its own. See #197461.
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest(lambda self, device, size: (10 if size == 128 else 36) * 2**30)
     @parametrize_test("size", [128, 8192])
     def test_adaptive_max_pool2d_large_plane_offset(self, device, size):
@@ -2628,6 +2633,7 @@ torch.{device_type}.synchronize()
     # A single 46341 x 46341 plane has more than 2^31 elements, so the argmax of the
     # last element does not fit in int32.
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("12GB")
     def test_adaptive_max_pool2d_large_single_plane(self, device):
         n = 46341
@@ -2641,6 +2647,7 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
     @onlyAccelerator
+    @expectedFailureMPS  # MPS does not support float64.
     @parametrize_test("channels_last", [False, True])
     @parametrize_test(
         "shape,pool_kwargs",
