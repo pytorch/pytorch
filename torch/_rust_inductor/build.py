@@ -29,6 +29,11 @@ What a built graph is
     and its result were made up, ``shape``): the node makes the call again
     on every run. Such a graph is not one a place may run again in the
     region's stead (``Built.calls``);
+  - one ``get_attr`` and a ``clone`` of it for the records of a call of
+    ``torch.tensor`` on Python numbers (``fills``; exec/built.rs says which
+    calls): the constant is a tensor of the caller's own that equals what
+    the call made, and the clone is the tensor the call handed out, a new
+    one on every run;
   - a tensor argument is, in this order: the result of the LAST earlier
     record that returned that tensor, an input, a tensor of ``led``;
   - everything else is a constant of the graph BY VALUE, floats and the
@@ -100,6 +105,14 @@ REASONS = (
 )
 
 _UNFILLED = ("aten::empty", "aten::new_empty", "aten::resize_")
+# The records of one call of ``torch.tensor`` on Python numbers: C++ makes
+# the tensor, stores the numbers with no operator, and hands it on.
+_FILL = (
+    ("aten::empty", "memory_format"),
+    ("aten::to", "device"),
+    ("aten::lift_fresh", ""),
+    ("aten::detach_", ""),
+)
 _COLLECTIVE = ("c10d::", "_c10d_functional::")
 _DATA_SIZED = frozenset({"torchvision::nms", "aten::_pack_padded_sequence"})
 _MASKS = (torch.bool, torch.uint8)
@@ -405,6 +418,37 @@ class _Builder:
             return ("none",)
         return ("list", [self.value_of(member, outs) for member in made])
 
+    def fill(self, at, ops, const):
+        """The records ``ops`` (from ``at`` on) of ONE call of
+        ``torch.tensor`` on Python numbers: ``const`` becomes a constant of
+        the graph, and a ``clone`` of it stands for the tensor the call
+        handed out. Anything that is not exactly such a call's records
+        (``fill_facts``), or a ``const`` that is not as the log read that
+        tensor, is the refusal it was without ``fills``."""
+        t = fill_facts(ops, self.word)
+        if (
+            t is None
+            or not isinstance(const, torch.Tensor)
+            or const.requires_grad
+            or const.layout is not torch.strided
+            or tuple(const.shape) != t["sizes"]
+            or const.stride() != t["strides"]
+            or const.dtype != t["dtype"]
+            or const.device != t["device"]
+        ):
+            raise _Stop(
+                "filled-without-operator",
+                "the records of a call that fills a tensor from numbers are not those of one such call",
+            )
+        name = f"c{len(self.consts)}"
+        setattr(self.root, name, const)
+        self.consts.append(const)
+        self.const_facts.append(t)
+        made = self.graph.call_function(
+            torch.ops.aten.clone.default, (self.graph.get_attr(name),)
+        )
+        self.returned(("tensor", t), made, at + len(ops) - 1)
+
     def record(self, at, op):
         flags = op["flags"]
         name = op["name"]
@@ -498,6 +542,37 @@ class _Builder:
             )
 
 
+def fill_facts(ops, word) -> dict[str, Any] | None:
+    """What the log read of the tensor that ONE call of ``torch.tensor`` on
+    Python numbers handed out, if ``ops`` are exactly the records of such a
+    call under ``word``: ``empty`` made a tensor, ``to`` took that one,
+    ``lift_fresh`` took what ``to`` returned and ``detach_`` what
+    ``lift_fresh`` returned, each record with no flag, and what came out is
+    a strided tensor that does not require grad. Else None."""
+    if tuple((op["name"], op["overload"]) for op in ops) != _FILL:
+        return None
+    if any(op["flags"] or op["word"] != word for op in ops):
+        return None
+    passed = None
+    for k, op in enumerate(ops):
+        outs = op["outs"]
+        if len(outs) != 1 or outs[0][0] != "tensor":
+            return None
+        if k and (op["args"][0][0] != "tensor" or op["args"][0][1]["id"] != passed):
+            return None
+        passed = outs[0][1]["id"]
+    t = ops[-1]["outs"][0][1]
+    if (
+        t["layout"] is not torch.strided
+        or t["sizes"] is None
+        or t["strides"] is None
+        or t["requires_grad"]
+        or t["grad_fn"]
+    ):
+        return None
+    return t
+
+
 def build(
     log,
     inputs,
@@ -507,6 +582,7 @@ def build(
     calls=(),
     scalars=None,
     values=(),
+    fills=(),
 ) -> Built | Refused:
     """See the module. ``inputs``, ``outputs`` and ``led`` are tensors:
     the place's inputs in order, what the graph hands on in order, and what
@@ -520,7 +596,11 @@ def build(
     not one inside a list), and ``values`` those inputs' values in the
     logged run: the graph has a placeholder ``s<j>`` for each behind the
     tensors', and the node of such a record takes the placeholder where
-    the record has the float."""
+    the record has the float. ``fills``: per call of ``torch.tensor`` on
+    Python numbers (exec/built.rs), (from, to, tensor): the records of the
+    log that are the call's, and a tensor of the caller's own that equals
+    what the call made (``_Builder.fill``). The records of a fill are not
+    read one by one."""
     if log["abandoned"] is not None:
         return Refused("abandoned", None, log["abandoned"])
     ident = torch._rust._oplog_id
@@ -535,9 +615,24 @@ def build(
                     "custom-function",
                     "a tensor with the node of a torch.autograd.Function",
                 )
+        filled = {first: (end, const) for first, end, const in fills}
+        behind, taken = 0, 0
         for at, op in enumerate(log["ops"]):
-            b.record(at, op)
+            if at < behind:
+                continue
+            if at in filled:
+                behind, const = filled[at]
+                b.fill(at, log["ops"][at:behind], const)
+                taken += 1
+            else:
+                b.record(at, op)
         at = None
+        if taken != len(fills):
+            # Two for one record, or one that begins inside another's.
+            raise _Stop(
+                "filled-without-operator",
+                "a call that fills a tensor from numbers names records that are not its own",
+            )
         handed = []
         for t in outputs:
             key = ident(t)

@@ -151,7 +151,6 @@ CAPTURE_GIVEN_UP = {
     "TestVmKinds.test_operand_of_a_kind_no_call_showed/defaultdict_traced": "a subscript runs a defaultdict's factory",
     "TestVmValueReads.test_float_item_handed_to_the_graph_stays_in_the_region": "reads a value out of a tensor",
     "TestVmValueReads.test_float_item_the_run_needs_ends_the_region": "reads a value out of a tensor",
-    "TestVmReportRows.test_call_inside_a_region_has_no_row": "makes a tensor from Python data",
     "TestVmScalarSizes.test_value_read_from_a_tensor": "reads a value out of a tensor",
     "TestVmScalarSizes.test_scalars_that_stay_inputs": "a float as a fill value or keyword",
     "TestVmData.test_write_through_data_counts_no_version": "reads .data of a tensor",
@@ -4721,8 +4720,7 @@ class TestVmReportRows(TestCase):
         # torch.tensor(...) detaches what it makes: the verdict on the call
         # alone refuses it, the rule for torch's own functions takes it.
         rows = self.rows(modes_rows_literal, device)
-        if not capture_given_up(self, rows):
-            self.assertEqual([r["ops"] for r in rows if r["state"] == "region"], [11])
+        self.assertEqual([r["ops"] for r in rows if r["state"] == "region"], [11])
         self.assertEqual([r for r in rows if r["state"] == "not movable"], [])
 
     @isolated

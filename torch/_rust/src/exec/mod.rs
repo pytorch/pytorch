@@ -7,7 +7,7 @@ pub mod ambient;
 mod asked;
 pub mod autograd;
 mod backward;
-mod built;
+pub mod built;
 pub mod calls;
 mod compilers;
 pub(crate) mod covered;
@@ -3724,11 +3724,17 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
         return Err(format!("{} called a function behind functools.lru_cache, whose cache no region checks", here()));
     }
     let effects = unsafe { &*prep.effects.get() };
+    // torch.tensor ends with `detach_` on the tensor it just made, which is
+    // no state of a tensor the program had. By the callee alone, of a plain
+    // call of the function itself: what the call is handed is asked when a
+    // trace runs it (built.rs).
+    let itself = matches!(ins.op, Op::Call { .. }) && callees.get(&v).and_then(|c| c.via()) == Some(effects::Via::Callable);
+    let fills = itself && callees.get(&v).and_then(|c| c.get(py)).is_some_and(|f| built::licensed(f.as_ptr(), code, ins.origin));
     let (mut frames, mut torch_ops, mut indirect) = (None, false, false);
     for (seq, _) in effects.get(Site::Instr(v)) {
         for e in seq {
             match e {
-                effects::Effect::TorchOp { op, args } if impure_op(op, args) => return Err(format!("{} ran {op}", here())),
+                effects::Effect::TorchOp { op, args } if impure_op(op, args) && !(fills && op == "aten::detach_") => return Err(format!("{} ran {op}", here())),
                 effects::Effect::TorchOp { .. } => torch_ops = true,
                 effects::Effect::Frame { func, how: effects::How::Direct } => frames = Some(func.clone()),
                 effects::Effect::Frame { func, how: effects::How::Indirect } => {

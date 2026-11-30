@@ -259,6 +259,9 @@ class _End:
         self.calls = calls
         # A row of the rule table said the run writes an operand or draws.
         self.wrote = wrote
+        # The calls of torch.tensor on Python numbers the run made: their
+        # records in the log and a copy of their data (exec/built.rs).
+        self.fills = _t._rust()._built_fills()
         self.written = _writes.Written()
         self.held: list[Any] = []
         self.rebuilt: list[Any] = []
@@ -282,6 +285,21 @@ class _End:
     def describe(self, x):
         o = self.o
         return _t._template(x, o.args, self.tensor_outs, self.objects, o.old)
+
+    def filled(self, first: int, end: int, numbers) -> torch.Tensor | None:
+        """A tensor of the tracer's own that equals what a call of
+        ``torch.tensor`` on Python numbers made (exec/built.rs: ``numbers``
+        is a copy of its data, and the records ``first`` to ``end`` of the
+        log are the call's): made of the copy with the dtype and on the
+        device the log read of the call's tensor. None where the records
+        are not one such call's, or no tensor can be made."""
+        t = _build.fill_facts(self.log["ops"][first:end], self.log["word"])
+        if t is None:
+            return None
+        try:
+            return torch.tensor(numbers, dtype=t["dtype"], device=t["device"])
+        except Exception:
+            return None
 
     def settle(self) -> str | None:
         """The body is over and its run stands: what it read is compared
@@ -348,6 +366,7 @@ class _End:
         floats = self.floats
         floats.shown(self.log)
         floats.settle()
+        fills = [(a, b, self.filled(a, b, numbers)) for a, b, numbers in self.fills]
         while True:
             built = _build.build(
                 self.log,
@@ -357,6 +376,7 @@ class _End:
                 calls=self.calls,
                 scalars=floats.at,
                 values=floats.values(),
+                fills=fills,
             )
             if isinstance(built, _build.Refused):
                 at = "" if built.at is None else f" at operator {built.at}"

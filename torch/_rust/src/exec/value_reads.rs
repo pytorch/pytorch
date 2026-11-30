@@ -61,6 +61,9 @@ static MARKED: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 // The Compileds to plan again, by address.
 static PLAN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+// The Compileds, by address, that were planned again for an instruction a
+// verdict was wrong about, with that instruction (see plan_again).
+static REPLANNED: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
 
 thread_local! {
     // The code and the Compiled of the trace running on this thread, the
@@ -162,6 +165,36 @@ pub fn _region_value_needed() -> bool {
     ANY.store(true, Ordering::Relaxed);
     PLAN.locked(|plan| plan.push(compiled));
     true
+}
+
+// The code whose block or span is traced on this thread was planned on a
+// verdict that no longer holds for the instruction `site` (a code and a
+// code unit; built.rs: a call that was taken to only compute by its
+// callee): again() is true once for the Compiled that runs the trace, which
+// plans the code again when its frame is over. ONCE per Compiled and site:
+// a trace it runs that meets the site again asks for no plan.
+pub(super) fn plan_again(site: (usize, u32)) {
+    let (code, compiled) = TRACE.get();
+    if code == 0 {
+        return;
+    }
+    let pair = (compiled, site.0, site.1);
+    let newly = REPLANNED.locked(|pairs| {
+        let newly = !pairs.contains(&pair);
+        if newly {
+            pairs.push(pair);
+        }
+        newly
+    });
+    if !newly {
+        return;
+    }
+    PLAN.locked(|plan| {
+        if !plan.contains(&compiled) {
+            plan.push(compiled);
+        }
+    });
+    ANY.store(true, Ordering::Relaxed);
 }
 
 // Whether `c`, whose frame is over, is to be planned again (asked once).

@@ -162,6 +162,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::calls::shadow::_calls_later, m)?)?;
     m.add_function(wrap_pyfunction!(exec::trace_switch::_trace_mode, m)?)?;
     m.add_function(wrap_pyfunction!(exec::unlogged::_unlogged, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::built::_built_fills, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_abandon, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_id, m)?)?;

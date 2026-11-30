@@ -51,7 +51,14 @@
 //   - THE BOUND. later() says whether the place is left open ("not yet" in
 //     torch.vm.regions, with which trace of LATER it was): the first
 //     LATER - 1 traces of a place that are refused here, unless the code
-//     is known to do more than compute. The place's owner counts;
+//     is known to do more than compute. The place's owner counts. A trace
+//     that is refused for a code NO trace of the process was refused for
+//     before (by the code's own Compiled: another instruction of a code
+//     that was named is no new code) leaves the place open whatever the
+//     count: a call chain through functions that C code enters is learned
+//     one function a trace, and each is learned once. THE HARD CAP: no
+//     place is traced more than CAP times here, whatever its traces name
+//     (a place whose every trace comes to code nobody ran before);
 //   - TORCH'S HAND-OVER TO A FUNCTION MODE is the trace's machinery, not
 //     the program's: a block of torch's own library that no call entered,
 //     whose only call is of `handle_torch_function`, and that writes
@@ -134,8 +141,13 @@ impl Drop for Units {
 }
 
 // How many traces of one place may be refused for code no call ran before
-// the place is closed.
+// the place is closed, and how many when each of those behind the first
+// LATER - 1 is refused for a code no trace was refused for before.
 pub const LATER: u32 = 3;
+const CAP: u32 = 8;
+// The codes that a trace of the process was refused for here, by the
+// address of each code's own Compiled (compared, never read through).
+static REFUSED_FOR: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 // How many frames of a code are observed again for one refusal.
 const FRAMES: u32 = 8;
 // How many codes are being observed again (the frame hook asks at every
@@ -444,6 +456,13 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
         let at = c.map_or(String::new(), |c| format!(" at line {} of {}", c.line(ins.origin), c.qualname));
         return Err(format!("it runs an instruction{at} that the engine's rules have no row for: {why}"));
     }
+    // A call of torch.tensor on Python numbers is told before it runs; in
+    // a frame under the body, one in a form no region makes again is where
+    // the optimizer took the call by its callee alone (built.rs).
+    if let Some(why) = super::built::before(c, under && !trusted, ins, callee, operands, site.kwnames) {
+        AGAIN.set(false);
+        return Err(why);
+    }
     if trusted {
         raises::over();
         return Ok(false);
@@ -518,7 +537,15 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
             // The place's run as written comes to this code next: its
             // frames are observed, and the place is traced again.
             let nth = TRIED.get() + 1;
-            let again = verdict != Some(false) && nth < LATER;
+            let named = o as *const Compiled as usize;
+            let fresh = REFUSED_FOR.locked(|codes| {
+                let fresh = !codes.contains(&named);
+                if fresh {
+                    codes.push(named);
+                }
+                fresh
+            });
+            let again = verdict != Some(false) && (nth < LATER || (fresh && nth < CAP));
             if again && units.wanted.swap(unit + 1, Ordering::Relaxed) == 0 {
                 WANTED.fetch_add(1, Ordering::Relaxed);
             }
@@ -531,14 +558,20 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
                 Some(k) => format!("it runs {line}{} on a {k}, which no call before it showed there", c.qualname),
                 None => format!("it runs {line}{}, which no call before it ran", c.qualname),
             };
-            return Err(if again {
+            return Err(if again && nth < LATER {
                 format!("{what} (trace {nth} of {LATER}: that code is observed as the place runs as written, then the place is traced again)")
+            } else if again {
+                format!("{what} (trace {nth}: no trace was refused for that code before, so it is not one of the {LATER} of a place, of {CAP} at most: that code is observed as the place runs as written, then the place is traced again)")
             } else if more {
                 format!("{what}, and which did more than compute when it was observed")
             } else if let Some(why) = why {
                 format!("{what}, and as it was observed since: {why}")
             } else if verdict == Some(false) {
                 what
+            } else if nth >= CAP {
+                format!("{what} (trace {nth} of {CAP} at most)")
+            } else if nth > LATER {
+                format!("{what} (trace {nth}: a trace was refused for that code before, and the place has had its {LATER})")
             } else {
                 format!("{what} (trace {nth} of {LATER})")
             });

@@ -121,14 +121,12 @@ def isolated(test):
 # capture beside it, under `else`: the day the capture is back the test
 # fails and says what to do. The value is the reason, in six words at most.
 CAPTURE_GIVEN_UP = {
-    "TestVmDataSizes.test_index_with_integers_is_a_region": "makes a tensor from Python data",
     "TestVmFloatArguments.test_predicate_on_a_value_read_from_a_tensor": "reads a value from a tensor",
     "TestVmReads.test_list_inside_the_tuple_of_a_tensor_subscript": "makes a tensor from Python data",
     "TestVmReads.test_list_three_tuples_deep": "makes a tensor from Python data",
     "TestVmReads.test_rows_of_a_nested_list_made_into_a_tensor": "makes a tensor from Python data",
     "TestVmReads.test_every_item_of_a_nested_list_is_an_entry_of_the_region": "makes a tensor from Python data",
     "TestVmReads.test_nested_list_that_is_an_argument_of_the_block": "makes a tensor from Python data",
-    "TestVmTensorFacts.test_tensor_filled_from_a_list_of_numbers_is_in_a_region": "makes a tensor from Python data",
     "TestVmTensorStores.test_rows_of_an_argument_stored_into_other_rows_of_it": "makes a tensor from Python data",
     "TestVmTensorStores.test_lists_a_store_reads_its_index_from_change_in_place/stores_into_rows_kept": "makes a tensor from Python data",
     "TestVmTensorStores.test_lists_a_store_reads_its_index_from_change_in_place/stores_into_columns_kept": "makes a tensor from Python data",
@@ -1295,8 +1293,8 @@ class TestVmTensorFacts(TestCase):
         # reads the value of each tensor in the list with every mode off:
         # no operator of a log fills the tensor that is made, so the trace
         # is no region. (A list of numbers fills it without an operator as
-        # well: the place has no region from its first trace on, see
-        # test_tensor_filled_from_a_list_of_numbers_is_in_a_region.)
+        # well: but for a plain call of torch.tensor itself, which a region
+        # makes again, the place has no region from its first trace on.)
         global CTOR_ITEMS
         CTOR_ITEMS = [0.5, 0.25]
         g = vm_early(fn)
@@ -1316,9 +1314,12 @@ class TestVmTensorFacts(TestCase):
             for state, why in r["traces"]
             if state == "refused"
         ]
-        if fn is ctor_starred:
-            # (A call with a star is refused by the rule table, which has no
-            # row for the call in that form, before the trace runs it.)
+        if fn in (ctor_tensor, ctor_keyword, ctor_starred, ctor_nested):
+            # (A call of torch.tensor itself. While its list holds numbers
+            # the place is a region, or, with a star, refused by the rule
+            # table, which has no row for the call in that form. Once the
+            # list holds tensors the rule table refuses the trace before the
+            # call runs.)
             self.assertTrue(
                 any(
                     "torch.tensor has no row for these operands" in why for why in whys
@@ -1345,13 +1346,8 @@ class TestVmTensorFacts(TestCase):
             for r in vm.regions(g)
             if r["function"] == "ctor_tensor" and r["kind"] == "block"
         )
-        if capture_given_up(self, [row], NO_GRAPH.format(3, FILLED_FROM_DATA)):
-            pass
-        else:
-            self.assertEqual(
-                (row["state"], row["variants"]), ("region", 3), msg=str(row)
-            )
-            self.assertGreater(row["runs"], 3, msg=str(row))
+        self.assertEqual((row["state"], row["variants"]), ("region", 3), msg=str(row))
+        self.assertGreater(row["runs"], 3, msg=str(row))
 
 
 instantiate_device_type_tests(TestVmTensorFacts, globals())
@@ -2458,10 +2454,7 @@ class TestVmDataSizes(TestCase):
         # The result has the size of the index. (The index is made from a
         # list of numbers on every call.)
         (row,) = self.rows(sized_integer_index, device)
-        if capture_given_up(self, [row], NO_GRAPH.format(3, FILLED_FROM_DATA)):
-            pass
-        else:
-            self.assertEqual((row["state"], row["runs"]), ("region", 6), msg=str(row))
+        self.assertEqual((row["state"], row["runs"]), ("region", 6), msg=str(row))
 
     @isolated
     def test_fill_through_a_mask_is_a_region(self, device):

@@ -86,7 +86,6 @@ CRATE = os.path.join(os.path.dirname(TEST_DIR), "torch", "_rust", "src")
 # another float none runs. No cell of TestVmEffectsStoredFloats and of
 # TestVmEffectsWrites runs a region.)
 CAPTURE_GIVEN_UP = {
-    "TestVmRulesTorch.test_a_region_runs_over_a_form_that_reads_no_value/tensor": "makes a tensor from Python data",
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/noop, head": "hands a torch.Generator to an operator",
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/noop, new": "hands a torch.Generator to an operator",
     "TestVmWhatRuns.test_a_graph_that_holds_an_object/read, head": "hands a torch.Generator to an operator",
@@ -9672,13 +9671,8 @@ class TestVmRulesTorch(TestCase):
             and r["lines"] is not None
             and r["lines"][0] < 10 < r["lines"][1]
         ]
-        # (The form of `tensor` that reads no value is filled from a list.)
-        why = NO_GRAPH.format(5, FILLED_FROM_DATA)
-        if capture_given_up(self, over, why, member=name):
-            pass
-        else:
-            runs = sum(r["runs"] for r in over if r["state"] == "region")
-            self.assertGreater(runs, 0, msg=str(vm.regions(compiled)))
+        runs = sum(r["runs"] for r in over if r["state"] == "region")
+        self.assertGreater(runs, 0, msg=str(vm.regions(compiled)))
 
     def keyword_lines(self):
         """The lines of the forms that tell the keywords a call passes, by
@@ -26999,6 +26993,10 @@ LOCKS_SITES = {
         "LAST_JOINT: clone last",
         "LAST_JOINT: Some last text",
     ],
+    "exec/built.rs": [
+        "UNLICENSED: contains push site sites",
+        "UNLICENSED: code contains sites unit",
+    ],
     "exec/calls/mod.rs": [
         "self.stopped: as_ref clone entry live map restartable s text what",
         "self.stopped: as_mut live map mem s std take",
@@ -27021,6 +27019,7 @@ LOCKS_SITES = {
         "c.covered.seen: copied get seen unit unwrap_or usize",
         "units.seen: is_empty seen",
         "c.covered.seen: is_empty seen",
+        "REFUSED_FOR: codes contains fresh named push",
         "c.declared: contains d unit",
     ],
     "exec/effects.rs": [
@@ -27115,6 +27114,8 @@ LOCKS_SITES = {
         "MARKED: code contains ins marked origin",
         "MARKED: before code contains len marked push unit units",
         "PLAN: compiled plan push",
+        "REPLANNED: contains newly pair pairs push",
+        "PLAN: compiled contains plan push",
         "PLAN: at len n p plan retain",
     ],
     "exec/writes.rs": [
@@ -41812,6 +41813,1114 @@ class TestVmOrderedDictViews(TestCase):
         said = self.ordered_views("logged_keys")
         self.assertEqual(said["start"], [True] * 40, msg=str(said))
         self.assertEqual(said["before"], [], msg=str(said))
+
+
+# A class whose __getattr__ answers a name from a dict, as nn.Module's does
+# for a buffer, and a program that asks about the name (`FORM`: how) between
+# operators. 40 calls with one object under the name; 8 calls with another
+# object there before each (the same values); one call with nothing there;
+# 3 calls with the first object again. Every call is compared with eager
+# (the result, and what the program left). Prints the runs of regions in
+# the first 40 calls, in the 8 and in the last 3.
+PRESENCE_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+FORM = sys.argv[1]
+KEEP = torch.ones(3)
+SEEN = []
+
+
+def lookup(table, name):
+    return table[name]
+
+
+class Box:
+    # Names it does not have itself are items of its table, as the buffers
+    # of an nn.Module are.
+    def __init__(self):
+        self.table = {"t": KEEP}
+        self.listed = [KEEP]
+
+    def __getattr__(self, name):
+        table = self.__dict__["table"]
+        if name in table:
+            return table[name]
+        raise AttributeError(name)
+
+
+def not_the_last_instruction(self, name):
+    table = self.__dict__["table"]
+    if name in table:
+        found = table[name]
+        len(name)
+        return found
+    raise AttributeError(name)
+
+
+def kept_elsewhere(self, name):
+    table = self.__dict__["table"]
+    if name in table:
+        found = table[name]
+        SEEN.append(found)
+        return found
+    raise AttributeError(name)
+
+
+def returned_by_a_callee(self, name):
+    table = self.__dict__["table"]
+    if name in table:
+        return lookup(table, name)
+    raise AttributeError(name)
+
+
+def item_of_a_list(self, name):
+    if name == "t":
+        return self.__dict__["listed"][0]
+    raise AttributeError(name)
+
+
+def own_getattribute(self, name):
+    if name == "t":
+        table = object.__getattribute__(self, "__dict__")["table"]
+        if name in table:
+            return table[name]
+        raise AttributeError(name)
+    return object.__getattribute__(self, name)
+
+
+OTHER_SHAPES = (
+    "not_the_last_instruction",
+    "kept_elsewhere",
+    "returned_by_a_callee",
+    "item_of_a_list",
+)
+if FORM in OTHER_SHAPES:
+    Box.__getattr__ = globals()[FORM]
+elif FORM == "own_getattribute":
+    del Box.__getattr__
+    Box.__getattribute__ = own_getattribute
+BOX = Box()
+
+
+def asks_hasattr():
+    return hasattr(BOX, "t")
+
+
+def asks_hasattr_of_a_missing_name():
+    return hasattr(BOX, "u")
+
+
+def asks_getattr_with_a_default():
+    return getattr(BOX, "t", None) is KEEP
+
+
+def asks_loaded():
+    return BOX.t is KEEP
+
+
+def asks_loaded_then_hasattr():
+    return BOX.t is KEEP and hasattr(BOX, "t")
+
+
+def asks_hasattr_then_loaded():
+    return hasattr(BOX, "t") and BOX.t is KEEP
+
+
+def asks_called_by_the_program():
+    Box.__getattr__(BOX, "t")
+    return True
+
+
+ASKS = globals().get("asks_" + FORM, asks_hasattr)
+
+
+def body(y):
+    # (In a function of its own: the branch is then inside one call of the
+    # program's block.)
+    if ASKS():
+        y = y * 3 - 1
+    if FORM == "stored_in_the_call":
+        BOX.table["t"] = y
+    return y
+
+
+def program(x):
+    y = torch.sigmoid(x) * 2 + 1
+    y = body(y)
+    return torch.exp(y * 0.1) + y
+
+
+def state():
+    held = BOX.table.get("t")
+    return [len(SEEN), bool(SEEN) and SEEN[-1] is held, held is not None]
+
+
+def one(fn, x):
+    del SEEN[:]
+    try:
+        out = fn(x)
+    except AttributeError as e:
+        out = torch.tensor(float(len(str(e))))
+    return out, state()
+
+
+def runs(fn):
+    return sum(r["runs"] for r in vm.regions(fn) if r["state"] == "region")
+
+
+passes = vm.DEFAULT_PASSES
+if FORM in ("stored_in_the_call", "kept_elsewhere"):
+    # They write to what outlives the call: the region takes the write.
+    passes = (*passes, vm.passes.Effects())
+torch.manual_seed(0)
+x = torch.rand(2, 3)
+compiled = vm(program, passes=passes)
+same = []
+with torch.no_grad():
+    for _ in range(40):
+        got = one(compiled, x)
+        BOX.table["t"] = KEEP
+        want = one(program, x)
+        same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+        BOX.table["t"] = KEEP
+    before = runs(compiled)
+    # Another object under the name before every call (the same values).
+    for _ in range(8):
+        BOX.table["t"] = torch.ones(3)
+        BOX.listed[0] = torch.ones(3)
+        kept = BOX.table["t"]
+        got = one(compiled, x)
+        BOX.table["t"] = kept
+        want = one(program, x)
+        same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+    replaced = runs(compiled)
+    # Nothing under the name, then something again.
+    BOX.table.pop("t", None)
+    got = one(compiled, x)
+    BOX.table.pop("t", None)
+    want = one(program, x)
+    same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+    BOX.table["t"] = KEEP
+    BOX.listed[0] = KEEP
+    for _ in range(3):
+        got = one(compiled, x)
+        BOX.table["t"] = KEEP
+        want = one(program, x)
+        same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+        BOX.table["t"] = KEEP
+back = runs(compiled) - replaced
+print(json.dumps({"same": same, "before": before, "replaced": replaced - before, "back": back}))
+"""
+# A module that assigns a registered buffer in its forward (`FORM`: by an
+# assignment, or by register_buffer with persistent=False) and reads it
+# again, under vm.passes.Effects(). 48 calls, each compared with eager: the
+# result, the buffer's values, that it is another object than before the
+# call, and where the module keeps it.
+PRESENCE_MODULE_PROGRAM = r"""
+import json
+import sys
+
+import torch
+from torch import vm
+
+FORM = sys.argv[1]
+
+
+class Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("grid", torch.zeros(2, 3))
+
+    def forward(self, p):
+        made = torch.sigmoid(p) * 2
+        if FORM == "assigned":
+            self.grid = made
+        else:
+            self.register_buffer("grid", made, persistent=False)
+        return torch.exp(p + self.grid) * 2 + 1 - self.grid
+
+
+def state(m, was):
+    return [
+        m.grid.tolist(),
+        m.grid is not was,
+        sorted(m._buffers),
+        sorted(m._non_persistent_buffers_set),
+        sorted(m.state_dict()),
+        "grid" in m.__dict__,
+    ]
+
+
+def rows(fn):
+    return [
+        [r["runs"], r["variants"], sorted(r["effects"])]
+        for r in vm.regions(fn)
+        if r["state"] == "region"
+    ]
+
+
+torch.manual_seed(0)
+xs = [torch.rand(2, 3) for _ in range(4)]
+eager, mine = Layer().eval(), Layer().eval()
+compiled = vm(lambda x: mine(x), passes=(*vm.DEFAULT_PASSES, vm.passes.Effects()))
+same = []
+with torch.no_grad():
+    for i in range(48):
+        if i == 40:
+            before = rows(compiled)
+        x = xs[i % 4]
+        was = eager.grid
+        want = [eager(x), state(eager, was)]
+        was = mine.grid
+        got = [compiled(x), state(mine, was)]
+        same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+print(json.dumps({"same": same, "before": before, "after": rows(compiled)}))
+"""
+# `hasattr(BOX, "k")` in a block, where other code than hasattr may be handed
+# what a __getattr__ returns (`FORM`). 40 calls; eight with another object of
+# the same kind under the key before each; three with one that lacks the
+# attribute a getter of C reads, three with the first again; three with
+# nothing under the key, three with the first again. Every call is compared
+# with eager.
+PRESENCE_ASKED_PROGRAM = r"""
+import json
+import operator
+import sys
+
+import torch
+from torch import vm
+
+FORM = sys.argv[1]
+
+
+class Flagged:
+    def __init__(self):
+        self.flag = 1
+
+
+class Plain:
+    pass
+
+
+FIRST = Flagged()
+
+
+def note(name):
+    return len(name)
+
+
+def answer(self, name):
+    store = self.__dict__["store"]
+    if name in store:
+        return store[name]
+    raise AttributeError(name)
+
+
+def answer_noted(self, name):
+    # A second frame under the question.
+    note(name)
+    store = self.__dict__["store"]
+    if name in store:
+        return store[name]
+    raise AttributeError(name)
+
+
+def answer_straight(self, name):
+    # (A name that is not there leaves it with a KeyError.)
+    store = self.__dict__["store"]
+    return store[name]
+
+
+def answer_tried(self, name):
+    try:
+        return self.__dict__["store"][name]
+    except KeyError:
+        raise AttributeError(name) from None
+
+
+def raises(self):
+    raise AttributeError("k")
+
+
+def own_lookup(self, name):
+    return object.__getattribute__(self, name)
+
+
+class Inner:
+    def __init__(self):
+        self.__dict__["store"] = {"k": FIRST}
+
+    __getattr__ = answer
+
+
+class Box:
+    def __init__(self):
+        self.__dict__["store"] = {"k": FIRST, "k2": FIRST}
+        self.__dict__["inner"] = Inner()
+
+    __getattr__ = answer
+
+
+class Slotted:
+    # A descriptor of C under the name, which raises with no frame while
+    # the slot is empty.
+    __slots__ = ("k", "__dict__")
+
+    def __init__(self):
+        self.__dict__["store"] = {"k": FIRST}
+
+    __getattr__ = answer
+
+
+BOX = Slotted() if FORM == "slot_of_that_name" else Box()
+# Which dict holds what the question comes to, and under which key.
+HELD, KEY = BOX.store, "k"
+if FORM == "c_getter_for_another_name":
+    # hasattr(BOX, "k") -> the property -> attrgetter, C code that is handed
+    # what __getattr__(BOX, "k2") returns and reads `.flag` of it.
+    del BOX.store["k"]
+    Box.k = property(operator.attrgetter("k2.flag"))
+    KEY = "k2"
+elif FORM == "c_getter_for_another_object":
+    # ... what Inner.__getattr__(BOX.inner, "k") returns.
+    del BOX.store["k"]
+    Box.k = property(operator.attrgetter("inner.k.flag"))
+    HELD = BOX.inner.store
+elif FORM == "property_that_raises":
+    Box.k = property(raises)
+elif FORM == "python_getattribute":
+    Box.__getattribute__ = own_lookup
+elif FORM == "function_called_first":
+    Box.__getattr__ = answer_noted
+elif FORM in ("answer_straight", "answer_tried"):
+    Box.__getattr__ = globals()[FORM]
+
+
+def body(y):
+    r = hasattr(BOX, "k")
+    y = y * 3 - 1 if r else y + 1
+    return y, r
+
+
+def program(x):
+    y = torch.sigmoid(x) * 2 + 1
+    y, r = body(y)
+    return torch.exp(y * 0.01) - y, r
+
+
+def runs(fn):
+    return sum(r["runs"] for r in vm.regions(fn) if r["state"] == "region")
+
+
+torch.manual_seed(0)
+x = torch.rand(2, 3)
+compiled = vm(program)
+same = []
+
+
+def call():
+    want = program(x)
+    got = compiled(x)
+    same.append(torch.equal(got[0], want[0]) and got[1] == want[1])
+
+
+with torch.no_grad():
+    for _ in range(40):
+        call()
+    before = runs(compiled)
+    # Another object of the same kind under the key before every call.
+    for _ in range(8):
+        HELD[KEY] = Flagged()
+        call()
+    replaced = runs(compiled) - before
+    # One without the attribute that a getter of C reads; then the first.
+    for held in (Plain(), FIRST):
+        HELD[KEY] = held
+        for _ in range(3):
+            call()
+    # Nothing under the key; then the first again.
+    del HELD[KEY]
+    for _ in range(0 if FORM == "answer_straight" else 3):
+        call()
+    HELD[KEY] = FIRST
+    for _ in range(3):
+        call()
+print(json.dumps({"same": same, "before": before, "replaced": replaced}))
+"""
+# Form: whether the item under the key is read for its presence (the region
+# then runs for each of the eight other objects), and whether a region holds
+# the question at all.
+PRESENCE_ASKED_FORMS = {
+    # The one way to the frame: the fallback of the ordinary lookup.
+    "plain": (True, True),
+    # A property of the class under the name, whose getter is C code that
+    # calls __getattr__ for another name, or of another object, and reads
+    # an attribute of what that returns.
+    "c_getter_for_another_name": (False, True),
+    "c_getter_for_another_object": (False, True),
+    # A descriptor of C under the name that raises with no frame: the
+    # frame is the fallback's, and the class still has something there.
+    "slot_of_that_name": (False, True),
+    # A property under the name whose getter is Python and raises.
+    "property_that_raises": (False, False),
+    # A __getattribute__ of the class in Python, in front of __getattr__.
+    "python_getattribute": (False, True),
+    # A second frame under the question.
+    "function_called_first": (False, True),
+    # Other layouts of the same __getattr__: the object stays.
+    "answer_straight": (False, True),
+    "answer_tried": (False, True),
+}
+# Form: whether the item is read for its presence (a region then runs for
+# whichever object is there), and whether a region holds the question at
+# all. Every form but the first two keeps the entry of the object.
+PRESENCE_FORMS = {
+    "hasattr": (True, True),
+    "stored_in_the_call": (True, True),
+    "not_the_last_instruction": (False, True),
+    "returned_by_a_callee": (False, True),
+    "item_of_a_list": (False, True),
+    "own_getattribute": (False, True),
+    "getattr_with_a_default": (False, True),
+    "loaded": (False, True),
+    "loaded_then_hasattr": (False, True),
+    "hasattr_then_loaded": (False, True),
+    "called_by_the_program": (False, True),
+    "kept_elsewhere": (False, False),
+    "hasattr_of_a_missing_name": (False, False),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmReadForPresence(TestCase):
+    """What the __getattr__ of a class returns to the builtin `hasattr` is
+    read for THAT it returned: hasattr drops it. Where the frame's last
+    instruction is a subscript of a dict and the frame returns what that
+    found, the region is entered for whichever object is under the key, and
+    not entered when nothing is. It is so for that one shape only: a value
+    the frame hands to anything else (another instruction behind the
+    subscript, a callee that returns it, a store), an item of a list, a
+    __getattribute__ of the class, `getattr` with a default, a load of the
+    attribute before or behind the question and a call of __getattr__ by
+    the program keep the entry of the object, and a region traced for one
+    object is not entered for another. And it is so only where hasattr's
+    own lookup is the one way to the frame: the class has nothing under the
+    name (a property whose getter is C code may call a __getattr__, for
+    another name or of another object, and read what it returns), its
+    __getattribute__ is object's, and the frame is the only one under the
+    question, of this object and this name. Every call computes and leaves
+    what eager does. A module that assigns a registered buffer in its
+    forward (whose register_buffer asks `hasattr(self, name)`) then has one
+    region that runs on every call. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def presence(self, program, form):
+        command = [sys.executable, "-c", program, form]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    @parametrize("form", sorted(PRESENCE_FORMS))
+    def test_only_what_hasattr_drops_is_read_for_its_presence(self, form):
+        present, region = PRESENCE_FORMS[form]
+        said = self.presence(PRESENCE_PROGRAM, form)
+        self.assertEqual(said["same"], [True] * 52, msg=str(said))
+        if not region:
+            runs = (said["before"], said["replaced"], said["back"])
+            self.assertEqual(runs, (0, 0, 0), msg=str(said))
+            return
+        self.assertGreater(said["before"], 0, msg=str(said))
+        # Another object under the name before each of 8 calls.
+        self.assertEqual(said["replaced"], 8 if present else 0, msg=str(said))
+        # The first object again: the region traced for it runs.
+        self.assertEqual(said["back"], 3, msg=str(said))
+
+    @parametrize("form", sorted(PRESENCE_ASKED_FORMS))
+    def test_what_other_code_may_be_handed_keeps_the_object(self, form):
+        present, region = PRESENCE_ASKED_FORMS[form]
+        said = self.presence(PRESENCE_ASKED_PROGRAM, form)
+        self.assertEqual(said["same"], [True] * len(said["same"]), msg=str(said))
+        self.assertGreaterEqual(len(said["same"]), 57, msg=str(said))
+        self.assertEqual(said["before"] > 0, region, msg=str(said))
+        self.assertEqual(said["replaced"], 8 if present else 0, msg=str(said))
+
+    @parametrize("form", ["assigned", "registered"])
+    def test_a_buffer_assigned_in_forward_is_one_region_on_every_call(self, form):
+        said = self.presence(PRESENCE_MODULE_PROGRAM, form)
+        self.assertEqual(said["same"], [True] * 48, msg=str(said))
+        ((runs, variants, effects),) = said["before"]
+        ((runs_after, variants_after, _),) = said["after"]
+        self.assertEqual((variants, variants_after), (1, 1), msg=str(said))
+        self.assertGreater(runs, 0, msg=str(said))
+        self.assertEqual(runs_after, runs + 8, msg=str(said))
+        kept = "discard" if form == "assigned" else "add"
+        wrote = ["setitem 'grid' of a dict", f"{kept} 'grid' of a set"]
+        self.assertEqual(effects, sorted(wrote), msg=str(said))
+
+
+# One call of torch.tensor on Python data per form, on 48 calls beside eager
+# (TestVmTensorFromNumbers). `end` is the rest of the block: nine operators.
+NUMBERS_PROGRAM = r"""
+import functools
+import json
+import sys
+
+import torch
+from torch import vm
+
+FORM, DEVICE = sys.argv[1], sys.argv[4]
+# Floats that are constants of no code: the process is handed them.
+HALF, QUARTER = float(sys.argv[2]), float(sys.argv[3])
+# A float that is the same object as the literal 0.5 of every function
+# below: one compilation unit shares its equal constants.
+SAME = 0.5
+ITEMS = [1, 2]
+FLOATS = [HALF, QUARTER]
+KIND = torch.float32
+STARRED = ([1, 2],)
+FLOAT_OF = functools.partial(torch.tensor, dtype=torch.float)
+
+
+class Three(int):
+    pass
+
+
+def end(x, t):
+    y = torch.sigmoid(x) * 2 + torch.exp(x)
+    return (y - 1 + y * y) * t.sum(), t
+
+
+def helper(n):
+    return torch.tensor([n, 2])
+
+
+def helper_without_a_licence():
+    return torch.tensor(FLOATS, pin_memory=False)
+
+
+def calls_the_helper():
+    return helper_without_a_licence()
+
+
+def packed(*rates):
+    return torch.tensor(rates)
+
+
+def float_argument(x, a):
+    # `a` is also where only an operator takes it: checked by its type
+    # alone there, were it not in the data.
+    t = torch.tensor([a, 0.5])
+    return x * a + t.sum(), t
+
+
+def float_argument_alone(x, a):
+    t = torch.tensor([a])
+    return (x * a + t.sum()) * 0.5, t
+
+
+def float_argument_packed(x, a):
+    t = packed(a, 0.5)
+    return x * a + t.sum(), t
+
+
+class Layer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("ng", torch.zeros(2))
+
+    def sizes(self, ng):
+        self.ng = torch.tensor(ng, dtype=torch.float)
+
+    def forward(self, x):
+        self.sizes((x.shape[1], x.shape[0]))
+        return end(x, self.ng)
+
+
+def written(x):
+    t = torch.tensor([1, 2])
+    t.mul_(3)
+    return end(x, t)
+
+
+def in_a_callee(x):
+    y = torch.sigmoid(x) * 2 + torch.exp(x)
+    t = helper(x.shape[1])
+    return (y - 1 + y * y) * t.sum(), t
+
+
+def unlicensed_in_a_callee(x):
+    y = torch.sigmoid(x) * 2 + torch.exp(x)
+    t = helper_without_a_licence()
+    z = (y - 1 + y * y) * t.sum()
+    return z.tanh().cos().exp(), t
+
+
+def unlicensed_two_calls_down(x):
+    y = torch.sigmoid(x) * 2 + torch.exp(x)
+    t = calls_the_helper()
+    z = (y - 1 + y * y) * t.sum()
+    return z.tanh().cos().exp(), t
+
+
+FORMS = {
+    "ints": lambda x: end(x, torch.tensor([1, 2])),
+    "bools": lambda x: end(x, torch.tensor([True, False])),
+    "ints_and_bools": lambda x: end(x, torch.tensor([3, True])),
+    "nested": lambda x: end(x, torch.tensor([[1, 2], (3, 4)])),
+    "empty": lambda x: end(x, torch.tensor([])),
+    "float_constants": lambda x: end(x, torch.tensor([0.5, 0.25, 2])),
+    "tuple_of_an_argument": lambda x, ng: end(x, torch.tensor(ng, dtype=torch.float)),
+    "of_a_shape": lambda x: end(x, torch.tensor((x.shape[1], x.shape[0]))),
+    "list_in_state": lambda x: end(x, torch.tensor(ITEMS)),
+    "dtype_in_state": lambda x: end(x, torch.tensor([1, 2], dtype=KIND)),
+    "device_of_a_tensor": lambda x: end(x, torch.tensor([0, 2], device=x.device)),
+    "data_by_keyword": lambda x: end(x, torch.tensor(data=[1, 2], dtype=torch.int16)),
+    "written_behind": written,
+    "in_a_callee": in_a_callee,
+    "stored_then_read": None,
+    "floats_in_state": lambda x: end(x, torch.tensor(FLOATS)),
+    "float_computed": lambda x, ng: end(x, torch.tensor([ng[0] * HALF, 0.25])),
+    "float_argument": float_argument,
+    "float_argument_alone": float_argument_alone,
+    "float_argument_packed": float_argument_packed,
+    "requires_grad": lambda x: end(x, torch.tensor([0.5, 0.25], requires_grad=True)),
+    "pin_memory": lambda x: end(x, torch.tensor([1, 2], pin_memory=False)),
+    "a_number_itself": lambda x: end(x, torch.tensor(3)),
+    "int_of_a_subclass": lambda x: end(x, torch.tensor([Three(3), 4])),
+    "as_tensor": lambda x: end(x, torch.as_tensor([1, 2])),
+    "new_tensor": lambda x: end(x, x.new_tensor([1, 2])),
+    "tensor_class": lambda x: end(x, torch.LongTensor([1, 2])),
+    "starred": lambda x: end(x, torch.tensor(*STARRED)),
+    "partial": lambda x: end(x, FLOAT_OF([1, 2])),
+    "unlicensed_in_a_callee": unlicensed_in_a_callee,
+    "unlicensed_two_calls_down": unlicensed_two_calls_down,
+}
+
+
+def change(i):
+    # The state a call finds, every four calls another, and what it is
+    # handed besides x.
+    global KIND
+    second = (i // 4) % 2 == 1
+    if FORM == "list_in_state":
+        ITEMS[0] = 5 if second else 1
+    if FORM == "floats_in_state":
+        FLOATS[0] = HALF * 3 if second else HALF
+    if FORM == "dtype_in_state":
+        KIND = torch.int16 if second else torch.float32
+    if FORM == "float_constants":
+        torch.set_default_dtype(torch.float64 if second else torch.float32)
+    if FORM in ("tuple_of_an_argument", "float_computed"):
+        return ((5, 6) if second else (3, 4),)
+    if FORM.startswith("float_argument"):
+        return (0.75 if second else SAME,)
+    return ()
+
+
+def facts(t):
+    return [
+        type(t).__name__,
+        str(t.dtype),
+        str(t.device),
+        list(t.shape),
+        t.tolist(),
+        t._version,
+        t.is_leaf,
+        t.requires_grad,
+        t.grad_fn is None,
+        t.is_contiguous(),
+    ]
+
+
+def one(fn, model, x, extra, made):
+    y, t = fn(x, *extra)
+    # Another object than every tensor an earlier call handed out.
+    said = [y.tolist(), facts(t), all(t is not other for other in made)]
+    if model is not None:
+        said += [t is model.ng, sorted(model._buffers), sorted(model.state_dict())]
+    made.append(t)
+    # The caller writes what it was handed: no later call hands that out.
+    if not t.requires_grad:
+        t.zero_()
+    return said
+
+
+def rows(fn):
+    return [
+        [r["where"], r["state"], r["runs"], r["variants"], r["ops"], sorted(r["misses"]), str(r["why"])]
+        for r in vm.regions(fn)
+        if r["kind"] != "call"
+    ]
+
+
+def refused(fn):
+    # Every trace that was refused, of every place.
+    found = [why for r in vm.regions(fn) for state, why in r.get("traces", ()) if state == "refused"]
+    return sorted(str(why) for why in found)
+
+
+torch.manual_seed(0)
+xs = [torch.rand(n, 6, device=DEVICE) for n in (2, 2, 3, 3)]
+stored = FORM == "stored_then_read"
+eager_model, model = (Layer().eval(), Layer().eval()) if stored else (None, None)
+eager_fn = (lambda x: eager_model(x)) if stored else FORMS[FORM]
+fn = (lambda x: model(x)) if stored else FORMS[FORM]
+effects = (vm.passes.Effects(),) if stored else ()
+compiled = vm(fn, passes=(*vm.DEFAULT_PASSES, *effects))
+same, eager_made, made = [], [], []
+with torch.no_grad():
+    for i in range(48):
+        if i == 40:
+            before = rows(compiled)
+        x = xs[(i // 2) % 4] if FORM in ("of_a_shape", "stored_then_read") else xs[i % 2]
+        want = one(eager_fn, eager_model, x, change(i), eager_made)
+        got = one(compiled, model, x, change(i), made)
+        same.append(got == want)
+    count = len(torch._rust._oplog(eager_fn, xs[0], *change(0))[1]["ops"])
+out = {"same": same, "before": before, "after": rows(compiled), "eager_ops": count, "last": got[1][:5]}
+out["refused"] = refused(compiled)
+out["shared"] = any(c is SAME for c in float_argument.__code__.co_consts)
+print(json.dumps(out))
+"""
+# The forms with a licence (exec/built.rs): the dtype, the sizes and the
+# values of the tensor the last call made, how many variants the place has
+# after 48 calls and what its regions missed on.
+NUMBERS_LICENSED = {
+    "ints": ("torch.int64", [2], [1, 2], 1, []),
+    "bools": ("torch.bool", [2], [True, False], 1, []),
+    "ints_and_bools": ("torch.int64", [2], [3, 1], 1, []),
+    "nested": ("torch.int64", [2, 2], [[1, 2], [3, 4]], 1, []),
+    "empty": ("torch.float32", [0], [], 1, []),
+    # (The default dtype is another every four calls.)
+    "float_constants": (
+        "torch.float64",
+        [3],
+        [0.5, 0.25, 2.0],
+        2,
+        ["read: thread state"],
+    ),
+    "tuple_of_an_argument": ("torch.float32", [2], [5.0, 6.0], 2, []),
+    "of_a_shape": ("torch.int64", [2], [6, 3], 2, []),
+    "list_in_state": (
+        "torch.int64",
+        [2],
+        [5, 2],
+        2,
+        ["read: a namespace or a container"],
+    ),
+    "dtype_in_state": (
+        "torch.int16",
+        [2],
+        [1, 2],
+        2,
+        ["read: a namespace or a container"],
+    ),
+    "device_of_a_tensor": ("torch.int64", [2], [0, 2], 1, []),
+    "data_by_keyword": ("torch.int16", [2], [1, 2], 1, []),
+    "written_behind": ("torch.int64", [2], [3, 6], 1, []),
+    "in_a_callee": ("torch.int64", [2], [6, 2], 1, []),
+    "stored_then_read": ("torch.float32", [2], [6.0, 3.0], 2, []),
+    # A float is licensed like an int: the entry has its value. One in
+    # state is a recorded read; one computed from an argument's int follows
+    # the int; an ARGUMENT that is a float (0.5, then 0.75: every four
+    # calls the other) is compared by value because it is in the data.
+    "floats_in_state": (
+        "torch.float32",
+        [2],
+        [1.5, 0.25],
+        2,
+        ["read: a namespace or a container"],
+    ),
+    "float_computed": ("torch.float32", [2], [2.5, 0.25], 2, []),
+    "float_argument": ("torch.float32", [2], [0.75, 0.5], 2, []),
+    "float_argument_alone": ("torch.float32", [1], [0.75], 2, []),
+    "float_argument_packed": ("torch.float32", [2], [0.75, 0.5], 2, []),
+}
+# The forms without one: what the place that holds the call says (None: the
+# call ends a block, and no place holds it).
+NUMBERS_UNLICENSED = {
+    "requires_grad": "it makes a tensor that requires grad, which a region makes without",
+    "pin_memory": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "a_number_itself": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "int_of_a_subclass": "torch.tensor has no row for these operands: it is handed a Three",
+    "as_tensor": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "new_tensor": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "tensor_class": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "starred": NO_GRAPH.format(1, FILLED_FROM_DATA),
+    "partial": None,
+}
+
+
+def numbers_said(test, form, device="cpu"):
+    """What NUMBERS_PROGRAM says of `form` in a process of its own: every
+    call was as eager's."""
+    command = [sys.executable, "-c", NUMBERS_PROGRAM, form, "0.5", "0.25", device]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+    test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+    said = json.loads(ran.stdout.strip().splitlines()[-1])
+    test.assertEqual(said["same"], [True] * 48, msg=str(said))
+    return said
+
+
+def numbers_licensed(test, form, device):
+    """A form of NUMBERS_LICENSED with its tensors on `device`."""
+    dtype, sizes, values, variants, misses = NUMBERS_LICENSED[form]
+    said = numbers_said(test, form, device)
+    # (Only one form names a device: the others make it on the CPU.)
+    on = device if form == "device_of_a_tensor" else "cpu"
+    test.assertEqual(said["last"], ["Tensor", dtype, on, sizes, values], msg=str(said))
+    # (The argument of the float_argument forms is the literal's object.)
+    test.assertTrue(said["shared"], msg=str(said))
+    # One place, a region: the four records of the call are one operator
+    # of its graph, and each of the last eight calls runs it.
+    ((_, state, runs, _, _, _, _),) = said["before"]
+    ((_, state_after, runs_after, found, ops, missed, _),) = said["after"]
+    test.assertEqual((state, state_after), ("region", "region"), msg=str(said))
+    test.assertEqual(ops, said["eager_ops"] - 3, msg=str(said))
+    test.assertEqual(runs_after, runs + 8, msg=str(said))
+    test.assertEqual((found, missed), (variants, misses), msg=str(said))
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmTensorFromNumbers(TestCase):
+    """A call of `torch.tensor` itself on an exact list or tuple of exact
+    ints, bools and floats (nested lists and tuples of those too), with at
+    most `dtype=` a torch.dtype and `device=` a torch.device, sits in a
+    region, in the block itself and in a function the block calls: the
+    region hands out a NEW tensor on every run (a clone of a constant of
+    its graph), with what eager's has: its class, dtype (inferred from the
+    numbers and the default dtype where none is given), device, sizes,
+    values, `_version` (0, or what the block's own in-place operators
+    behind the call make it), `is_leaf`, no `requires_grad`, no `grad_fn`.
+    A caller that writes the tensor it was handed changes no later call's.
+    Numbers that are another call's (an argument, a list in state, a size
+    of an input), another dtype in state and another default dtype are
+    another variant or a miss, never the traced call's tensor: so for a
+    float ARGUMENT of the block that the block also hands to an operator
+    (which alone would leave it checked by its type), also where it is the
+    same object as a literal of the block's code. Every other form is as
+    it was: no region holds the call, and the block around it computes
+    what eager does; where a function the block calls makes such a call,
+    each function between the block and the call is traced once with it,
+    refused, and planned again without it, and no more. One program per
+    process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("form", sorted(NUMBERS_LICENSED))
+    def test_a_licensed_call_is_made_again_by_a_region(self, form):
+        numbers_licensed(self, form, "cpu")
+
+    @parametrize("form", sorted(NUMBERS_UNLICENSED))
+    def test_a_call_without_a_licence_is_as_it_was(self, form):
+        why = NUMBERS_UNLICENSED[form]
+        said = numbers_said(self, form)
+        after = said["after"]
+        # No region has more than the nine operators of the rest.
+        regions = [r for r in after if r[1] == "region"]
+        self.assertEqual([r[4] for r in regions], [9], msg=str(said))
+        self.assertGreater(regions[0][2], 0, msg=str(said))
+        refused = [r[6] for r in after if r[1] == "refused"]
+        if why is None:
+            self.assertEqual(refused, [], msg=str(said))
+        else:
+            self.assertEqual(len(refused), 1, msg=str(said))
+            self.assertIn(why, refused[0], msg=str(said))
+
+    @parametrize(
+        "form,between",
+        [("unlicensed_in_a_callee", 1), ("unlicensed_two_calls_down", 2)],
+    )
+    def test_a_callee_without_a_licence_is_traced_once_and_left_out(
+        self, form, between
+    ):
+        said = numbers_said(self, form)
+        before = {r[0].partition(" ")[0]: r for r in said["before"] if r[1] == "region"}
+        after = {r[0].partition(" ")[0]: r for r in said["after"] if r[1] == "region"}
+        # The operators in front of the call and behind it: two regions, as
+        # before the rule, that each of the last eight calls runs.
+        self.assertEqual(sorted(r[4] for r in after.values()), [4, 8], msg=str(said))
+        for where, row in after.items():
+            self.assertEqual(row[2], before[where][2] + 8, msg=str(said))
+        # In 48 calls: ONE trace refused for the call per function between
+        # the block and it (each is planned again once), and the trace of
+        # the call's own block, whose log is no graph. No place is traced
+        # for it call after call.
+        why = r"^it calls torch\.tensor at line \d+ of helper_without_a_licence on what no region makes a tensor of again"
+        refused = said["refused"]
+        self.assertEqual(len(refused), between + 1, msg=str(said))
+        for sentence in refused[:between]:
+            self.assertRegex(sentence, why)
+        self.assertEqual(refused[between], NO_GRAPH.format(1, FILLED_FROM_DATA))
+
+    def test_the_records_of_a_fill_are_exactly_those_of_one_call(self):
+        # The graph builder takes a fill only for the four records of one
+        # call, and a constant that is as the log read the call's tensor.
+        from torch._rust_inductor import build
+
+        def body(x):
+            return x + torch.tensor([1, 2])
+
+        x = torch.rand(2)
+        out, log = torch._rust._oplog(body, x)
+        const = torch.tensor([1, 2])
+        built = build.build(log, [x], [out], fills=[(0, 4, const)])
+        self.assertIsInstance(built, build.Built)
+        targets = [n.target for n in built.gm.graph.nodes if n.op == "call_function"]
+        self.assertEqual(
+            targets, [torch.ops.aten.clone.default, torch.ops.aten.add.Tensor]
+        )
+        self.assertIs(built.consts[0], const)
+        (again,) = built.gm(x)
+        self.assertEqual(again, out)
+        for fills in (
+            (),
+            [(0, 3, const)],
+            [(1, 4, const)],
+            [(0, 5, const)],
+            [(0, 4, None)],
+            [(0, 4, const), (0, 4, const)],
+            [(0, 4, const), (2, 6, const)],
+            [(0, 4, const), (7, 11, const)],
+            [(0, 4, torch.tensor([1.0, 2.0]))],
+            [(0, 4, torch.tensor([1, 2, 3]))],
+            [(0, 4, torch.tensor([[1, 2], [3, 4]])[:, 0])],
+            [(0, 4, torch.tensor([1.0, 2.0], requires_grad=True))],
+        ):
+            refused = build.build(log, [x], [out], fills=fills)
+            self.assertIsInstance(refused, build.Refused, msg=str(fills))
+            self.assertEqual(refused.reason, "filled-without-operator", msg=str(fills))
+        # The records of another callee (three) are no fill.
+        out, log = torch._rust._oplog(lambda x: x + torch.as_tensor([1, 2]), x)
+        for end in (3, 4):
+            refused = build.build(log, [x], [out], fills=[(0, end, const)])
+            self.assertIsInstance(refused, build.Refused, msg=str(end))
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmTensorFromNumbersOnADevice(TestCase):
+    """TestVmTensorFromNumbers with the block's tensors on a device: a call
+    with `device=x.device` makes its tensor there (the call's `to` copies
+    what C++ filled on the CPU), and one without makes it on the CPU."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("form", ["device_of_a_tensor", "stored_then_read"])
+    def test_a_licensed_call_is_made_again_by_a_region(self, device, form):
+        numbers_licensed(self, form, str(torch.empty(0, device=device).device))
+
+
+instantiate_device_type_tests(TestVmTensorFromNumbersOnADevice, globals())
+
+
+# A block that calls one of twelve helpers by an index of the call (`k`), on
+# 24 calls beside eager (TestVmRefusedTracesBound). The fourth call is the
+# first that is traced; the call behind a trace that is refused for code no
+# call ran is observed, and the one after it is traced again.
+REFUSED_BOUND_CHILD = r"""
+import json, sys
+import torch
+import torch.vm as vm
+
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+HELPERS = "".join(
+    f"def h{k}(y, late):\n    if late:\n        y = y - {k}\n    return y * {k + 2}\n" for k in range(12)
+) + "HELPERS = [" + ", ".join(f"h{k}" for k in range(12)) + "]\n"
+BODY = "def f(x, k, late):\n    z = HELPERS[k](x.sin() * 2, late)\n    return ((z * 3).cos() + 1).tanh().exp()\n"
+text = HELPERS + BODY + sys.argv[1]
+eager, ns = {}, {}
+exec(text, eager)
+exec(text, ns)
+g = torch.vm(ns["f"], passes=EARLY)
+same, traces, runs = [], [], []
+for call in range(24):
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    want = eager["f"](x, *eager["EXTRA"](call)).tolist()
+    got = g(x, *ns["EXTRA"](call)).tolist()
+    same.append(want == got)
+    mine = [r for r in vm.regions(g) if r["where"].startswith("f:")]
+    traces.append(sum(len(r.get("traces", [])) for r in mine))
+    runs.append(sum(r.get("runs", 0) for r in mine))
+said = [[t[0], t[1]] for r in vm.regions(g) if r["where"].startswith("f:") for t in r.get("traces", [])]
+at = [i for i in range(24) if traces[i] > (traces[i - 1] if i else 0)]
+print(json.dumps({"same": same, "at": at, "runs": runs, "said": said}))
+"""
+REFUSED_BOUND = {
+    # Each of the first four traced calls runs a helper no call ran; the
+    # fifth runs the fourth's again.
+    "chain": "EXTRA = lambda call: (min(max(call - 1, 0) // 2, 4), False)\n",
+    # Every traced call runs a helper no call ran.
+    "endless": "EXTRA = lambda call: (max(call - 1, 0) // 2, False)\n",
+    # Three traced calls that each run a helper no call ran, then one that
+    # takes a branch of the first of those helpers that no call took.
+    "old_code": "EXTRA = lambda call: (1, True) if call >= 9 else (min(max(call - 1, 0) // 2, 3), False)\n",
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmRefusedTracesBound(TestCase):
+    """A place has three traces that may be refused for code no call ran
+    before. A trace that is refused for a code NO trace was refused for
+    before is none of the three: a chain of functions that is learned one
+    function a trace gets its region. One that is refused for another
+    instruction of a code a trace was refused for is one of them, as
+    before (TestVmLogTraceObserved, the cell of three branches). And no
+    place is traced more than eight times so: one whose every trace comes
+    to a function nobody ran is closed at the eighth and runs as written.
+    Every call computes what eager does. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def bound(self, program):
+        command = [sys.executable, "-c", REFUSED_BOUND_CHILD, REFUSED_BOUND[program]]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 24, msg=str(said))
+        return (
+            said,
+            [state for state, _ in said["said"]],
+            [why for _, why in said["said"]],
+        )
+
+    def test_a_chain_of_new_functions_gets_its_region(self):
+        said, states, whys = self.bound("chain")
+        self.assertEqual(states, ["not yet"] * 4 + ["region"], msg=str(said))
+        self.assertEqual(said["at"], [3, 5, 7, 9, 11], msg=str(said))
+        for k, of in enumerate(
+            ("trace 1 of 3", "trace 2 of 3", "trace 3: no trace", "trace 4: no trace")
+        ):
+            self.assertIn(
+                f"it runs h{k + 1}, which no call before it ran ({of}", whys[k]
+            )
+        # The region runs from the call behind its trace on, in every call.
+        self.assertEqual(said["runs"][11:], list(range(13)), msg=str(said))
+
+    def test_a_place_whose_every_trace_runs_new_code_is_closed_at_the_cap(self):
+        said, states, whys = self.bound("endless")
+        self.assertEqual(states, ["not yet"] * 7 + ["refused"], msg=str(said))
+        self.assertEqual(said["at"], [3, 5, 7, 9, 11, 13, 15, 17], msg=str(said))
+        self.assertEqual(
+            whys[7], "it runs h8, which no call before it ran (trace 8 of 8 at most)"
+        )
+        self.assertEqual(said["runs"][-1], 0, msg=str(said))
+
+    def test_a_trace_for_code_that_was_named_is_one_of_the_three(self):
+        said, states, whys = self.bound("old_code")
+        self.assertEqual(states, ["not yet"] * 3 + ["refused"], msg=str(said))
+        self.assertEqual(said["at"], [3, 5, 7, 9], msg=str(said))
+        self.assertRegex(
+            whys[3],
+            r"^it runs line \d+ of h1, which no call before it ran \(trace 4: a trace was refused for that code before, and the place has had its 3\)$",
+        )
+        self.assertEqual(said["runs"][-1], 0, msg=str(said))
 
 
 if __name__ == "__main__":

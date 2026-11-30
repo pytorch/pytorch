@@ -53,6 +53,16 @@
 // A tuple or a frozenset itself isn't recorded (its items can't be bound
 // anew); the containers it holds are.
 //
+// ONE READ OF A VALUE IS A READ OF ITS PRESENCE: what the __getattr__ of a
+// class returns to the builtin `hasattr`. hasattr's C code calls it where
+// the lookup found nothing, takes that it returned for "yes" and drops what
+// it returned. Where the last instruction of that frame is a subscript of a
+// dict and the frame returns what the subscript found (`return d[name]`:
+// the value has no other use), the item is recorded as present, not as
+// that object: no later call can tell which object it was. It is so only
+// for that callee, that function and that shape (see asked_whether); a
+// value that reaches anything else is recorded as the object it is.
+//
 // Values are compared by exact type and value if they are an int, a float
 // (by bits) or a str (exec/exact.rs), and by identity otherwise. The entries are grouped by
 // holder; a dict or a class whose CPython version tag is the one it had when
@@ -191,6 +201,41 @@ struct Item {
     // What the run's own recorded writes since the read left here, if one
     // was to it (see Left): the same of every `left` below.
     left: Option<Left>,
+}
+
+// A frame under the traced body that is running: its function, when it was
+// entered (as frames() counts), and the last subscript of a dict in it that
+// left an entry holding the object it found.
+#[derive(Clone, Copy)]
+struct Running {
+    func: usize,
+    entered: u64,
+    read: Option<Subscript>,
+}
+
+// Such a subscript: the dict, the key and what was found, by address; the
+// instruction it was (INSTRS); the frame's first two locals when it ran (by
+// address, never read through; 0: the thread's innermost frame was not one
+// of the frame's function); and what the item's entry wanted before it,
+// and since when (None: there was no entry).
+#[derive(Clone, Copy)]
+struct Subscript {
+    holder: usize,
+    key: usize,
+    value: usize,
+    instr: u64,
+    locals: (usize, usize),
+    before: Option<(Want, usize)>,
+}
+
+// The reference an entry counted for a value it no longer holds to: parked
+// until the trace's gate, as every record the trace lets go of.
+struct LetGo(Pin);
+
+impl parked::Holds for LetGo {
+    fn each(&self, f: &mut dyn FnMut(*mut PyObject)) {
+        self.0.counts().into_iter().for_each(|o| f(o.as_ptr()));
+    }
 }
 
 struct Whole {
@@ -440,6 +485,11 @@ struct Trace {
     // something that is neither a value nor a pair whose first is one
     // (see frame_gives).
     given: HashMap<u32, [Option<(u64, String)>; 2]>,
+    // The frames under the body that are running, by depth, and the one
+    // that ended last if it returned what its last instruction, a subscript
+    // of a dict, found (see asked_whether).
+    running: HashMap<u32, Running>,
+    ended: Option<(u32, Running)>,
 }
 
 // What an instruction or a callee of C does with what it is handed, as far
@@ -510,6 +560,10 @@ thread_local! {
     // How many frames the executor is running on this thread, one inside
     // the other.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    // How often an instruction of a frame that records its reads began or
+    // went on (after a frame under it) on this thread: two reads of one
+    // count are of one instruction with no frame in between.
+    static INSTRS: Cell<u64> = const { Cell::new(0) };
 }
 
 // The executor starts to run a frame (or to run one on: a generator).
@@ -528,6 +582,9 @@ pub fn frame_begins() {
 pub unsafe fn frame_gives(value: *mut PyObject) {
     let depth = DEPTH.get();
     DEPTH.set(depth.saturating_sub(1));
+    if ON.get() {
+        with(|t| t.frame_ends(depth, value));
+    }
     if ON.get() && !value.is_null() && !plain_value(value, 0) {
         let pair = ffi::PyTuple_CheckExact(value) != 0 && ffi::PyTuple_GET_SIZE(value) == 2 && plain_value(ffi::PyTuple_GET_ITEM(value, 0), 0);
         with(|t| {
@@ -553,6 +610,9 @@ pub fn in_instr() -> bool {
 
 #[inline]
 pub fn set_in_instr(on: bool) -> bool {
+    if on {
+        INSTRS.set(INSTRS.get().wrapping_add(1));
+    }
     IN_INSTR.replace(on)
 }
 
@@ -1290,6 +1350,110 @@ impl Trace {
         }
         self.count += 1;
         self.group(holder, kind).items.push(Item { key: own(key), want, value, after, left: None });
+    }
+
+    // What the entry of item `key` of `holder` wants, and since when.
+    fn item_wants(&self, holder: *mut PyObject, key: *mut PyObject) -> Option<(Want, usize)> {
+        let items = &self.entries.groups[*self.group_of.get(&(holder as usize))?].items;
+        items.iter().find(|i| i.key.as_ptr() == key).map(|i| (i.want, i.after))
+    }
+
+    // A subscript of the dict `holder` by `key` was just recorded; `before`:
+    // item_wants before it. Noted for the frame it ran in if the entry holds
+    // the object it found.
+    unsafe fn subscripted(&mut self, holder: *mut PyObject, key: *mut PyObject, before: Option<(Want, usize)>) {
+        let found = self.group_of.get(&(holder as usize)).and_then(|g| self.entries.groups[*g].items.iter().find(|i| i.key.as_ptr() == key));
+        let value = found.filter(|i| i.want == Want::Is).and_then(|i| i.value.as_ref()).map(|v| v.as_ptr() as usize);
+        if let Some(r) = self.running.get_mut(&DEPTH.get()) {
+            // (Where a frame starts this module is told its function, not
+            // the frame: its locals are read here, where it runs.)
+            let frame = tr_current_frame(ffi::PyThreadState_Get());
+            let mut locals = (0, 0);
+            if !frame.is_null() && tr_frame_func(frame) as usize == r.func && tr_frame_nlocalsplus(frame) >= 2 {
+                let slots = tr_frame_localsplus(frame);
+                locals = (*slots as usize, *slots.add(1) as usize);
+            }
+            r.read = value.map(|value| Subscript { holder: holder as usize, key: key as usize, value, instr: INSTRS.get(), locals, before });
+        }
+    }
+
+    // The frame at `depth` gives `value` (NULL: it raised) to what called
+    // it. It is kept as the frame that ended last only if it returns what
+    // its last instruction, a subscript of a dict, found.
+    fn frame_ends(&mut self, depth: u32, value: *mut PyObject) {
+        let ran = self.running.remove(&depth);
+        self.ended = ran.filter(|r| !value.is_null() && r.read.is_some_and(|s| s.value == value as usize && s.instr == INSTRS.get())).map(|r| (depth, r));
+    }
+
+    // `hasattr(obj, name)` ran frames since `since` and said yes. Its C
+    // code drops what it is handed, so a value that reached nothing else
+    // was read for its presence. That is taken to be so only where the
+    // frame that returned the value was entered by CPython's own fallback
+    // for a name the ordinary lookup does not find (slot_tp_getattr_hook:
+    // `type(obj).__getattr__(obj, name)`, whose result goes to hasattr and
+    // nowhere else), which is so where ALL of this holds; the item's entry
+    // is then "something is there":
+    //   - the class of obj has NOTHING under `name` (no descriptor of any
+    //     kind: a property's getter, an operator.attrgetter, is other C
+    //     code that may be handed what a __getattr__ returns and read it)
+    //     and its __getattribute__ is object's own. Both are reads the
+    //     entry checks (see attr): a property added later is a miss;
+    //   - ONE frame was entered under this call, one deeper than the
+    //     call: no frame before it, none after it;
+    //   - its function is what the class of obj has under __getattr__
+    //     (looked up in C), and where its last subscript ran its first two
+    //     locals were obj and hasattr's own name object: not a frame of
+    //     that function for another object or another name;
+    //   - its last instruction was a subscript of a dict by a key the
+    //     engine looks up itself, and it returned the object that found:
+    //     nothing else of the frame was handed the value;
+    //   - the entry holds that object because of that subscript: one that
+    //     held it before (an earlier read of the value) stays, and one
+    //     that wanted "present" before (`name in d`) wants that again.
+    // Anything else leaves the entry as the subscript made it.
+    unsafe fn asked_whether(&mut self, obj: *mut PyObject, name: *mut PyObject, since: u64) {
+        let Some((depth, ran)) = self.ended.take() else { return };
+        let Some(read) = ran.read else { return };
+        let tp = ffi::Py_TYPE(obj);
+        // What the class has under a name the engine spells (borrowed;
+        // None: no such str could be made).
+        let under = |spelled: &std::ffi::CStr| {
+            let special = ffi::PyUnicode_InternFromString(spelled.as_ptr());
+            if special.is_null() {
+                ffi::PyErr_Clear();
+                return None;
+            }
+            // (Recorded with the name where the lookup of hasattr itself
+            // was: a class that is given another is a miss.)
+            let read = self.seen.contains(&(tp as usize, special as usize)) || tr_type_immutable(tp) != 0;
+            let found = tr_type_lookup(tp, special);
+            ffi::Py_DECREF(special);
+            read.then_some(found)
+        };
+        let (Some(getattr), Some(getattribute)) = (under(c"__getattr__"), under(c"__getattribute__")) else { return };
+        let generic = getattribute as usize == builtins().getattribute;
+        let recorded = self.seen.contains(&(tp as usize, name as usize)) || tr_type_immutable(tp) != 0;
+        if !generic || !recorded || !tr_type_lookup(tp, name).is_null() {
+            return;
+        }
+        let only = ran.entered == FRAMES.get() && ran.entered == since.wrapping_add(1);
+        if depth != DEPTH.get() + 1 || !only || getattr.is_null() || ran.func != getattr as usize || read.locals != (obj as usize, name as usize) {
+            return;
+        }
+        let Some(g) = self.group_of.get(&read.holder) else { return };
+        let Some(i) = self.entries.groups[*g].items.iter_mut().find(|i| i.key.as_ptr() as usize == read.key) else { return };
+        if i.want != Want::Is || !i.value.as_ref().is_some_and(|v| v.as_ptr() as usize == read.value) {
+            return;
+        }
+        let after = match read.before {
+            None => i.after,
+            Some((Want::Present, after)) => after,
+            Some(_) => return,
+        };
+        (i.want, i.after) = (Want::Present, after);
+        if let Some(pin) = i.value.take() {
+            parked::park(LetGo(pin));
+        }
     }
 
     // Whether the engine finds item `key` of the dict `d` itself, to record
@@ -2741,7 +2905,10 @@ pub unsafe fn super_attr(cls: *mut PyObject, obj: *mut PyObject, name: *mut PyOb
 
 // A frame of the Python function `f` starts under the traced body.
 pub unsafe fn function(f: *mut PyObject) {
-    with(|t| t.function(f));
+    with(|t| {
+        t.function(f);
+        t.running.insert(DEPTH.get(), Running { func: f as usize, entered: FRAMES.get(), read: None });
+    });
 }
 
 // obj, which is no function, was called: its class's __call__ ran, and if
@@ -2777,7 +2944,9 @@ pub unsafe fn subscript(container: *mut PyObject, key: *mut PyObject, ran: bool)
             // the key absent. Nor does the frame of a defaultdict's factory
             // read that the key was missing.
             if !ran || find(container, key).0.is_null() || t.filled.contains_key(&(container as usize)) {
+                let before = t.item_wants(container, key);
                 t.dict_item(container, key, false);
+                t.subscripted(container, key, before);
             }
         } else if ffi::PyList_Check(container) != 0 && ffi::Py_TYPE(key) == &raw mut ffi::PyLong_Type && !ran {
             let i = ffi::PyLong_AsSsize_t(key);
@@ -3036,6 +3205,9 @@ unsafe fn call_read(callee: *mut PyObject, args: &[*mut PyObject], result: *mut 
             Some(name) if f == b.getattr || f == b.getattribute || f == b.hasattr => {
                 let value = if f == b.hasattr { std::ptr::null_mut() } else { result };
                 with(|t| t.attr(all[0], name, value, ran, f == b.getattribute));
+                if f == b.hasattr && ran && all.len() == 2 && result == ffi::Py_True() {
+                    with(|t| t.asked_whether(all[0], name, since));
+                }
             }
             // Another class's own way to resolve a name (a module's, a
             // class's), called as a function.
@@ -3190,11 +3362,9 @@ unsafe fn unseen(f: usize) -> bool {
 // `callee`, which is no Python function, was handed `args` (positional, then
 // keyword values) and returned `result` (NULL: it raised) to the traced
 // run: what it built that the region's graph does not make refuses the
-// trace (built.rs).
+// trace (built.rs, which is told of a call that raised too).
 pub unsafe fn built(callee: *mut PyObject, args: &[*mut PyObject], result: *mut PyObject) {
-    if !result.is_null()
-        && let Some(why) = super::built::refusal(callee, args, result)
-    {
+    if let Some(why) = super::built::refusal(callee, args, result) {
         refuse(why);
     }
 }
