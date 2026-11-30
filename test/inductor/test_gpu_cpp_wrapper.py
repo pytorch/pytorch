@@ -67,10 +67,12 @@ except unittest.SkipTest:
 
 
 def _register_fbcode_cpp_wrapper_arg_helper_op(m, device):
+    device_type = torch.device(device).type
+
     def impl(xs, dtype, device_arg, layout, memory_format):
         if dtype != torch.float32:
             raise AssertionError(f"Unexpected dtype: {dtype}")
-        if torch.device(device_arg).type != device:
+        if torch.device(device_arg).type != device_type:
             raise AssertionError(f"Unexpected device: {device_arg}")
         if layout != torch.strided:
             raise AssertionError(f"Unexpected layout: {layout}")
@@ -96,7 +98,7 @@ def _register_fbcode_cpp_wrapper_arg_helper_op(m, device):
         "Layout layout, MemoryFormat memory_format"
         ") -> Tensor"
     )
-    m.impl("arg_helpers", impl, device.upper())
+    m.impl("arg_helpers", impl, device_type.upper())
     m.impl("arg_helpers", meta, "Meta")
 
 
@@ -232,6 +234,7 @@ class TestGpuWrapper(InductorTestCase):
 
     @config.patch(implicit_fallbacks=True)
     def test_custom_op_fallback_symint_dispatch(self, device):
+        device_type = torch.device(device).type
         # A custom op with a SymInt argument (e.g.
         # fbgemm::permute_2D_sparse_data_input1D) must not be routed to the
         # StableIValue path.  SymInt is reported as IntType by JitType.type, so
@@ -240,7 +243,7 @@ class TestGpuWrapper(InductorTestCase):
         # must use the boxed dispatch path, which handles c10::SymInt correctly.
         with torch.library._scoped_library("mylib_symint", "FRAGMENT") as m:
             m.define("add_symint(Tensor x, SymInt n) -> Tensor")
-            m.impl("add_symint", lambda x, n: x + n, device.upper())
+            m.impl("add_symint", lambda x, n: x + n, device_type.upper())
             m.impl("add_symint", lambda x, n: torch.empty_like(x), "Meta")
 
             op = torch.ops.mylib_symint.add_symint.default
@@ -475,6 +478,7 @@ class TestGpuWrapper(InductorTestCase):
         self.assertEqual(opt_fn(xs), expected)
 
     def test_any_fallback_cpp_wrapper(self, device):
+        device_type = torch.device(device).type
         with torch.library._scoped_library("mylib_fallback", "FRAGMENT") as m:
             m.define("any_fallback(Tensor x, Any y) -> Tensor")
 
@@ -482,7 +486,7 @@ class TestGpuWrapper(InductorTestCase):
                 torch._check(y is not None)
                 return x.clone()
 
-            m.impl("any_fallback", any_fallback, device.upper())
+            m.impl("any_fallback", any_fallback, device_type.upper())
             m.impl("any_fallback", any_fallback, "Meta")
 
             @torch.compile(fullgraph=True, options={"cpp_wrapper": True})
