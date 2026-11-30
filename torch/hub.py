@@ -866,9 +866,10 @@ def load_state_dict_from_url(
         ValueError: If the download name (``file_name``, or the name taken from ``url`` when
             ``file_name`` is not set) does not name a file inside ``model_dir``
             (see ``file_name``).
+
     Example:
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_HUB)
-        >>> state_dict = torch.hub.load_state_dict_from_url(    
+        >>> state_dict = torch.hub.load_state_dict_from_url(
         ...     "https://s3.amazonaws.com/pytorch/models/resnet18-5c106cde.pth"
         ... )
 
@@ -906,11 +907,11 @@ def load_state_dict_from_url(
             f"inside model_dir '{model_dir}'"
         )
     # Join with os.path.join rather than str(joined): pathlib drops a
-        # leading "." from model_dir, which would let a file_name starting
-        # with "~" become the first path component, and download_url_to_file
-        # expands a leading "~" to the user's home directory. Keeping
-        # model_dir as the first component keeps such a name a literal
-        # directory inside model_dir.
+    # leading "." from model_dir, which would let a file_name starting
+    # with "~" become the first path component, and download_url_to_file
+    # expands a leading "~" to the user's home directory. Keeping
+    # model_dir as the first component keeps such a name a literal
+    # directory inside model_dir.
     cached_file = os.path.join(model_dir, filename)
     if not os.path.exists(cached_file):
         sys.stdout.write(f'Downloading: "{url}" to {cached_file}\n')
