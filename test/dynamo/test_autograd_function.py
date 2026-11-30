@@ -492,6 +492,19 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
             ):
                 opt_fn(x)
 
+    def test_grad_frame_skip_retries_after_enabling_tracing(self):
+        def fn(x):
+            y = x.square()
+            return torch.autograd.grad(3 * y, y)[0]
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.tensor(2.0, requires_grad=True)
+        for enabled in (False, True):
+            with torch._dynamo.config.patch(trace_autograd_ops=enabled):
+                self.assertEqual(compiled(x), fn(x))
+                self.assertEqual(counter.frame_count, int(enabled))
+
     @torch._dynamo.config.patch(caching_precompile=True, error_on_recompile=True)
     def test_cached_apply_checks_method(self):
         fn = torch.compile(lambda x, method: method(x), backend="eager", fullgraph=True)
