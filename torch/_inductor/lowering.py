@@ -3448,7 +3448,8 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
         ]
         if values and all(
             isinstance(value, torch.Tensor)
-            and value.dtype in (torch.float64, torch.complex64, torch.complex128)
+            and value.dtype
+            in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
             and is_strict_cuda_triton(value.device)
             for value in values
         ):
@@ -4194,6 +4195,13 @@ def constrain_to_fake_tensors(args, kwargs, fake_args, fake_kwargs, *, fx_node):
         for arg, fake_arg in zip(args, fake_args)
     )
     kwargs = {k: constrain_to_fake_tensor(v, fake_kwargs[k]) for k, v in kwargs.items()}
+    for arg in pytree.tree_leaves((args, kwargs)):
+        if _is_tensor_irnode(arg) and is_strict_cuda_triton(arg.get_device()):
+            arg.realize()
+            V.graph.preserve_input_alignment(
+                (arg.get_name(),),
+                "strict CUDA exact-stride kernels require original input pointer alignment",
+            )
     return args, kwargs
 
 
@@ -9917,7 +9925,8 @@ def cuda_pointwise_iteration(
 ):
     if not all(
         inp.get_dtype() == inputs[0].get_dtype()
-        and inp.get_dtype() in (torch.float64, torch.complex64, torch.complex128)
+        and inp.get_dtype()
+        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
         and is_strict_cuda_triton(inp.get_device())
         for inp in inputs
     ):
