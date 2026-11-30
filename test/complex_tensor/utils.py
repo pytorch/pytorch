@@ -209,7 +209,9 @@ class TestCase(PytorchTestCase):
 
             self.assertSameResult(expected, actual, **kwargs)
 
-    def check_consistency_compiled(self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant):
+    def check_consistency_compiled(
+        self, device: str, dtype: torch.dtype, op: OpInfo, variant: Variant
+    ):
         if variant != Variant.Op:
             raise AssertionError(
                 f"`check_consistency` called with the wrong `variant`: {variant}"
