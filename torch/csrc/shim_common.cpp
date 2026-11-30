@@ -1,3 +1,4 @@
+#include <ATen/core/operator_name.h>
 #include <ATen/cpu/Utils.h>
 #include <ATen/native/CPUBlas.h>
 #include <c10/core/Device.h>
@@ -463,7 +464,7 @@ using SchemaAdapterFn = std::function<torch::jit::Stack(
 class SchemaAdapterRegistry {
  private:
   std::unordered_map<
-      std::string,
+      c10::OperatorName,
       std::vector<std::pair<uint64_t, SchemaAdapterFn>>>
       adapters_;
 
@@ -474,7 +475,7 @@ class SchemaAdapterRegistry {
   }
 
   void register_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t
           applies_to_versions_below, // versions below this need the adapter
       SchemaAdapterFn adapter) {
@@ -488,7 +489,7 @@ class SchemaAdapterRegistry {
   }
 
   std::optional<SchemaAdapterFn> get_adapter(
-      const std::string& op_name,
+      const c10::OperatorName& op_name,
       uint64_t extension_version) {
     auto it = adapters_.find(op_name);
     if (it == adapters_.end())
@@ -510,12 +511,15 @@ class SchemaAdapterRegistry {
 // extension_build_version < applies_to_versions_below.
 [[maybe_unused]] AOTITorchError register_schema_adapter(
     const char* op_name,
+    const char* overload_name,
     uint64_t applies_to_versions_below,
     SchemaAdapterFn adapter_fn) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     auto& registry = SchemaAdapterRegistry::instance();
     registry.register_adapter(
-        std::string(op_name), applies_to_versions_below, std::move(adapter_fn));
+        {op_name, overload_name},
+        applies_to_versions_below,
+        std::move(adapter_fn));
   });
 }
 
@@ -529,6 +533,7 @@ static AOTITorchError _register_adapters() {
   //
   // if (auto err = register_schema_adapter(
   //         "aten::your_op",
+  //         "", // default overload
   //         VERSION_FOO, // applies to versions < VERSION_FOO
   //         adapt_v1_to_vfoo)) {
   //   return err;
@@ -562,7 +567,8 @@ AOTI_TORCH_EXPORT AOTITorchError torch_call_dispatcher(
     auto& registry = SchemaAdapterRegistry::instance();
 
     // Check if we need an adapter for this operation
-    if (auto adapter = registry.get_adapter(opName, extension_build_version)) {
+    if (auto adapter =
+            registry.get_adapter(op.operator_name(), extension_build_version)) {
       // Use adapter to create IValue stack
       ivalue_stack = (*adapter)(schema, stack, extension_build_version);
     } else {
