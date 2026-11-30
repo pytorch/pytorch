@@ -5940,9 +5940,12 @@ class SourcelessBuilder:
 
     @staticmethod
     def create_internal_fake_id(
-        value: int, kind: FakeValueKind = FakeValueKind.ID
+        value: int,
+        kind: FakeValueKind = FakeValueKind.ID,
+        *,
+        obj: VariableTracker | None = None,
     ) -> FakeIdVariable:
-        return FakeIdVariable(value, kind=kind)
+        return FakeIdVariable(value, kind=kind, obj=obj)
 
     @staticmethod
     def create_internal_frame_summary(value: Any) -> FrameSummaryVariable:
