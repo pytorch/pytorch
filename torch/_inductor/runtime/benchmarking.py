@@ -600,7 +600,10 @@ class TritonBenchmarker(Benchmarker):
                 del kwargs[kwarg]
         try:
             if "quantiles" in kwargs:
-                return self.triton_do_bench(_callable, **kwargs)[0]
+                result = self.triton_do_bench(_callable, **kwargs)
+                # Triton returns a scalar float for a single quantile and a
+                # list otherwise, so only index into a list result.
+                return result[0] if isinstance(result, list) else result
             elif "return_mode" in kwargs:
                 return self.triton_do_bench(_callable, **kwargs)
             return self.triton_do_bench(_callable, **kwargs, return_mode="median")

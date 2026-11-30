@@ -100,6 +100,39 @@ class TestBenchmarker(TestCase):
         self.assertGreater(timing, 0)
         self.assertEqual(self.get_counter_value(benchmarker_cls, "benchmark_gpu"), 1)
 
+    def test_benchmark_gpu_single_quantile_returns_scalar(self):
+        """Triton's do_bench returns a scalar float for a single quantile."""
+        benchmarker = TritonBenchmarker()
+
+        def fake_do_bench(_callable, quantiles=None, **kwargs):
+            # Mirror Triton's _summarize_statistics: a single quantile
+            # unwraps to a scalar float, multiple quantiles stay a list.
+            if quantiles is not None and len(quantiles) == 1:
+                return 0.5
+            return [0.9, 0.5]
+
+        # patch.dict shadows the cached_property without evaluating it,
+        # so the test also runs where Triton is not installed.
+        with patch.dict(benchmarker.__dict__, {"triton_do_bench": fake_do_bench}):
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None, is_vetted_benchmarking=True, quantiles=[0.5]
+                ),
+                0.5,
+            )
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None, is_vetted_benchmarking=True, quantiles=(0.5,)
+                ),
+                0.5,
+            )
+            self.assertEqual(
+                benchmarker.benchmark_gpu(
+                    lambda: None, is_vetted_benchmarking=True, quantiles=[0.9, 0.5]
+                ),
+                0.9,
+            )
+
     @unittest.skipIf(not HAS_CPU and not HAS_GPU, "requires CPU or GPU")
     @unittest.expectedFailure
     @parametrize("benchmarker_cls", ALL_BENCHMARKER_CLASSES)
