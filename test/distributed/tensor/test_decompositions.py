@@ -131,6 +131,47 @@ class TestDecompSharding(TestCase):
             cache = _get_python_sharding_prop_cache_info()
             self.assertEqual(cache_size, cache.currsize)
 
+    def test_decomp_mean_uneven_shards(self):
+        """
+        The decomposition is traced on a size-1 mesh, where every shard is
+        even. A Partial("avg") output must still be rejected when the real
+        mesh shards an input unevenly (equal-weight averaging of per-rank
+        means is biased, and an empty shard's mean is NaN).
+        """
+        from torch.distributed._local_tensor import LocalTensorMode
+
+        with torch.library._scoped_library("sharding_decomps", "FRAGMENT") as my_lib:
+            my_lib.define("square_mean(Tensor x) -> Tensor")
+
+            @torch.library.impl(my_lib, "square_mean", "CPU")
+            def square_mean_impl(x):
+                return (x * x).mean()
+
+            @torch.library.register_fake("sharding_decomps::square_mean")
+            def square_mean_meta(x):
+                return x.new_empty(())
+
+            @register_decomposition(torch.ops.sharding_decomps.square_mean.default)
+            def square_mean_decomp(x):
+                return (x * x).mean()
+
+            with LocalTensorMode(self.world_size):
+                mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+                # even, uneven, and with an empty shard
+                for n, placement in (
+                    (16, Partial("avg")),
+                    (10, Replicate()),
+                    (3, Replicate()),
+                ):
+                    x = torch.arange(n, dtype=torch.float32)
+                    out = torch.ops.sharding_decomps.square_mean(
+                        distribute_tensor(x, mesh, [Shard(0)])
+                    )
+                    self.assertEqual(out.placements, (placement,))
+                    self.assertEqual(
+                        out.full_tensor()._local_tensors[0], (x * x).mean()
+                    )
+
     def test_misc_ops_with_no_sharding_rules(self):
         """miscellaneous aten ops"""
         from torch.distributed.tensor import empty as d_empty

@@ -405,21 +405,42 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         ones_expected = torch.ones(dist_tensor.shape)
         self.assertEqual(ones_expected, ones_like_dt.full_tensor())
 
-    def test_fill_inplace_partial_sum(self):
+    def test_fill_inplace_partial(self):
         device_mesh = self.build_device_mesh()
-        shard_spec = [Partial()]
+        input_tensor = torch.randn(4, 8)
 
-        input_tensor = torch.randn(4, 8, requires_grad=True)
-        dist_tensor = DTensor.from_local(input_tensor, device_mesh, shard_spec)
-        if not (dist_tensor.shape == (4, 8)):
-            raise AssertionError(f"Expected shape (4, 8), got {dist_tensor.shape}")
+        # Every rank writes the same value, so a pending sum would give
+        # world_size * value. fill_ is in-place, so it cannot reduce first.
+        dist_tensor = DTensor.from_local(input_tensor.clone(), device_mesh, [Partial()])
+        with self.assertRaisesRegex(RuntimeError, "in-place operations"):
+            torch.fill_(dist_tensor, 8)
 
-        # inplace partial sum should keep partial
-        torch.fill_(dist_tensor, 8)
-        fill_expected = torch.full(
-            dist_tensor.shape, 8 * self.world_size, dtype=input_tensor.dtype
-        )
-        self.assertEqual(fill_expected, dist_tensor.full_tensor())
+        for reduce_op in ("avg", "max", "min"):
+            dist_tensor = DTensor.from_local(
+                input_tensor.clone(), device_mesh, [Partial(reduce_op)]
+            )
+            torch.fill_(dist_tensor, 8)
+            self.assertEqual(dist_tensor.placements, (Partial(reduce_op),))
+            self.assertEqual(
+                dist_tensor.full_tensor(), torch.full(dist_tensor.shape, 8.0)
+            )
+
+    def test_view_dtype_partial(self):
+        device_mesh = self.build_device_mesh()
+        full = torch.tensor([[1.0, -2.0], [4.0, -6.0]]).repeat(self.world_size, 1)
+        dt = distribute_tensor(full, device_mesh, [Shard(0)])
+        # Reinterpreting bits commutes with no reduction (negative floats
+        # reverse the integer order, so not even max/min).
+        for partial, expected in (
+            (dt.sum(0), full.sum(0)),
+            (dt.amax(0), full.amax(0)),
+            (dt.amin(0), full.amin(0)),
+        ):
+            result = partial.view(torch.int32)
+            self.assertEqual(result.placements, (Replicate(),))
+            self.assertEqual(result.full_tensor(), expected.view(torch.int32))
+            # Same dtype is a plain view, so the pending reduction is kept.
+            self.assertEqual(partial.view(torch.float32).placements, partial.placements)
 
     def test_zeros_like_partial_sum(self):
         device_mesh = self.build_device_mesh()

@@ -239,7 +239,34 @@ class DecompShardingStrategy:
         n_outputs = len(output_placements)
         strategy_schema = self.sharding_prop._wrap_with_op_strategy(op_schema)
         # Import here to avoid circular import at module load time
-        from torch.distributed.tensor._ops.utils import expand_to_full_mesh_op_strategy
+        from torch.distributed.tensor._ops.utils import (
+            expand_to_full_mesh_op_strategy,
+            is_tensor_evenly_shardable,
+        )
+
+        def avg_needs_even_inputs(
+            input_specs: list[DTensorSpec],
+            output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+        ) -> bool:
+            # The fake mesh has size 1, so every shard is even while tracing and
+            # e.g. aten.mean's uneven-shard filter never fires. A Partial("avg")
+            # output averages per-rank results with equal weights, which is only
+            # right when every rank holds the same number of elements.
+            outputs = (
+                output_specs if isinstance(output_specs, tuple) else (output_specs,)
+            )
+            if not any(
+                p.is_partial("avg")
+                for spec in outputs
+                if spec is not None
+                for p in spec.placements
+            ):
+                return True
+            return all(
+                spec.tensor_meta is None
+                or is_tensor_evenly_shardable(spec.tensor_meta.shape, spec)
+                for spec in input_specs
+            )
 
         return expand_to_full_mesh_op_strategy(
             mesh,
@@ -247,6 +274,7 @@ class DecompShardingStrategy:
             single_dim_strategies,
             input_index=n_outputs,
             output_tensor_meta=output_tensor_meta,
+            full_mesh_strategy_filter=avg_needs_even_inputs,
         )
 
     def _propagate_through_decomp(
