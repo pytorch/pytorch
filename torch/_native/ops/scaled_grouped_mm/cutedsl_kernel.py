@@ -213,8 +213,6 @@ def launch(
     *,
     nvfp4: bool,
 ) -> None:
-    if not out.numel():
-        return
     rows_per_stripe = _TILE_M * offs.numel()
     stripes = min(65535, cute.ceil_div(a.size(0), rows_per_stripe))
     _compile_sm121(nvfp4, out.dtype)(

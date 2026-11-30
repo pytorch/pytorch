@@ -3371,6 +3371,14 @@ class FakeTensorMode(TorchDispatchMode):
 
         self._validate_cache_key(func, args, kwargs)
 
+        # FP32 grouped GEMM support can depend on mutable Python-native overrides.
+        if (
+            func is aten._scaled_grouped_mm_v2.default
+            and isinstance(output, Tensor)
+            and output.dtype == torch.float32
+        ):
+            raise _BypassDispatchCache("Python-native grouped GEMM override state")
+
         # For hops, lets look at the output tensor to find any unbacked symints.
         # If there are none, then we rely on the existing checks to validate
         # caching.

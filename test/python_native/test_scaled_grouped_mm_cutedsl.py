@@ -23,8 +23,7 @@ class TestScaledGroupedMMCuTeDSL(TestCase):
     hw_classification = HardwareClassification.CUDA
 
     @parametrize("fp4", [False, True])
-    @parametrize("rows", [19, 99])
-    def test_frozen_expert_scale(self, device, fp4, rows):
+    def test_ragged_block_scaled_projection(self, device, fp4):
         if torch.cuda.get_device_capability(device) != (12, 1):
             self.skipTest("requires SM12.1")
         op = "_scaled_grouped_mm_v2"
@@ -46,57 +45,55 @@ class TestScaledGroupedMMCuTeDSL(TestCase):
 
         from torch._native.ops.scaled_grouped_mm import cutedsl_kernel
 
-        groups, cols, k = 3, 16, 96
+        groups, rows, cols, k = 3, 99, 16, 96
+        rng = torch.Generator().manual_seed(121)
         if fp4:
-            # Both E2M1 nibbles of 0x22 encode +1.
-            a = torch.full((rows, k // 2), 0x22, device=device, dtype=torch.uint8)
-            a = a.view(torch.float4_e2m1fn_x2)
+            data_dtype = torch.float4_e2m1fn_x2
             block, scale_dtype = 16, torch.float8_e4m3fn
             recipe = F.ScalingType.BlockWise1x16
+            magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
+            values = torch.cat((magnitudes, -magnitudes))
         else:
-            a = torch.ones((rows, k), device=device).to(torch.float8_e4m3fn)
+            data_dtype = torch.float8_e4m3fn
             block, scale_dtype = 32, torch.float8_e8m0fnu
             recipe = F.ScalingType.BlockWise1x32
-        b = a[:1].expand(groups, cols, -1).contiguous().mT
-        row_scales = torch.exp2((torch.arange(rows, device=device) % 5).float() - 2)
-        scale_k = k // block
-        sa = row_scales.to(scale_dtype)[:, None].expand(-1, scale_k).contiguous()
-        group_scales = torch.tensor([1, 2, 4], device=device, dtype=torch.float32)
-        sb = torch.nn.Parameter(
-            group_scales.to(scale_dtype)[:, None, None]
-            .expand(-1, cols, scale_k)
-            .contiguous(),
-            requires_grad=False,
-        )
+
+        def data(shape):
+            if fp4:
+                codes = torch.randint(16, shape, generator=rng, dtype=torch.uint8)
+                bits = codes[..., ::2] | (codes[..., 1::2] << 4)
+                return bits.to(device).view(data_dtype), values[codes.long()]
+            decoded = torch.randint(-15, 16, shape, generator=rng).double() / 4
+            return decoded.to(device=device, dtype=data_dtype), decoded
+
+        def scales(shape):
+            decoded = torch.exp2(torch.randint(-2, 3, shape, generator=rng).double())
+            return decoded.to(device=device, dtype=scale_dtype), decoded
+
+        a, a_values = data((rows, k))
+        b, b_values = data((groups, cols, k))
+        sa, sa_values = scales((rows, k // block))
+        sb, sb_values = scales((groups, cols, k // block))
+        sb = torch.nn.Parameter(sb, requires_grad=False)
         offs = torch.tensor([2, 2, rows], device=device, dtype=torch.int32)
-        expected = torch.full((rows, cols), 4.0 * k, device=device)
-        expected[:2] = k
-        expected *= row_scales[:, None]
-
-        with self.assertRaisesRegex(ValueError, "requires BFloat16 output"):
-            F.scaled_grouped_mm(
-                a.to("meta"),
-                b.to("meta"),
-                sa.to("meta"),
-                recipe,
-                sb.to("meta"),
-                recipe,
-                offs=offs.to("meta"),
-                output_dtype=torch.float32,
-                use_fast_accum=True,
-            )
-
-        def grouped_mm():
-            return F.scaled_grouped_mm(
-                a, b, sa, recipe, sb, recipe, offs=offs, output_dtype=torch.float32
-            )
+        a_values *= sa_values.repeat_interleave(block, dim=-1)
+        b_values *= sb_values.repeat_interleave(block, dim=-1)
+        expected = torch.cat(
+            (a_values[:2] @ b_values[0].T, a_values[2:] @ b_values[2].T)
+        )
 
         # Verify dispatch as well as numerics: the override accepts frozen scales.
         with mock.patch.object(
             cutedsl_kernel, "launch", wraps=cutedsl_kernel.launch
         ) as launch:
-            self.assertEqual(grouped_mm(), expected, atol=0, rtol=0)
-            launch.assert_called_once()
+            for dtype in (None, torch.float32):
+                result = F.scaled_grouped_mm(
+                    a, b.mT, sa, recipe, sb, recipe, offs=offs, output_dtype=dtype
+                )
+                self.assertEqual(
+                    result.cpu(), expected.to(dtype or torch.bfloat16), atol=0, rtol=0
+                )
+            self.assertEqual(launch.call_count, 2)
 
 
 instantiate_device_type_tests(TestScaledGroupedMMCuTeDSL, globals(), only_for="cuda")

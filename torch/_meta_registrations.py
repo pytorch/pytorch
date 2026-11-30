@@ -9295,9 +9295,10 @@ def meta_scaled_grouped_mm_v2(
 ):
     r"""Infer output shape without requiring concrete dimensions.
 
-    This Python meta overrides the C++ validator under FakeTensor and compile.
-    It checks recipe-specific output dtype and offset contiguity; bias, offset dtype/rank, and
-    dimension alignment are validated by the eager C++ path at execution.
+    This Python meta checks recipe-specific output dtype and offset contiguity.
+    The Python-native FP32 path also checks its operand metadata and, for
+    FakeTensors, the local execution target. Runtime addresses and offset
+    values are not available to Meta.
     """
     _out_dtype = out_dtype or torch.bfloat16
     torch._check_value(
@@ -9337,44 +9338,45 @@ def meta_scaled_grouped_mm_v2(
         and scale_recipe_b[0] in (vec128, block128)
         and vec128 in (scale_recipe_a[0], scale_recipe_b[0])
     )
-    no_swizzle = ([], [SwizzleType.NO_SWIZZLE.value])
-    allow_unswizzled_fp32 = (
-        _out_dtype == torch.float32
-        and torch.version.hip is None
-        and device_hint(mat_a) in ("cuda", "meta")
-        and not use_fast_accum
-        and bias is None
-        and offs is not None
-        and (not contraction_dim or tuple(contraction_dim) == (-1, -2))
-        and len(scale_a) == len(scale_b) == 1
-        and mat_a.ndim == 2
-        and mat_b.ndim == 3
-        and scale_recipe_a == scale_recipe_b
-        and swizzle_a in no_swizzle
-        and swizzle_b in no_swizzle
-        and (
-            (
-                mat_a.dtype == mat_b.dtype == torch.float8_e4m3fn
-                and scale_a[0].dtype == scale_b[0].dtype == torch.float8_e8m0fnu
-                and scale_recipe_a == [vec32]
-            )
-            or (
-                mat_a.dtype == mat_b.dtype == torch.float4_e2m1fn_x2
-                and scale_a[0].dtype == scale_b[0].dtype == torch.float8_e4m3fn
-                and scale_recipe_a == [ScalingType.BlockWise1x16.value]
-            )
-        )
-    )
     bf16_only = (
         not fp32_block
         and not has_mnk4
-        and not allow_unswizzled_fp32
         and (scale_recipe_a != tensorwise or scale_recipe_b != tensorwise)
     )
     message = "Grouped scaling configuration requires BFloat16 output"
     if rowwise:
         message = "Rowwise grouped GEMM requires BFloat16 output"
-    torch._check_value(not bf16_only or _out_dtype == torch.bfloat16, lambda: message)
+    if bf16_only and _out_dtype == torch.float32 and torch.version.hip is None:
+        from torch._native.ops.scaled_grouped_mm.cutedsl_impl import (
+            _eligible_metadata,
+            _supports_fp32_meta,
+        )
+
+        torch._check_value(
+            _eligible_metadata(
+                mat_a,
+                mat_b,
+                scale_a,
+                scale_recipe_a,
+                swizzle_a,
+                scale_b,
+                scale_recipe_b,
+                swizzle_b,
+                offs,
+                bias,
+                out_dtype,
+                contraction_dim,
+                use_fast_accum,
+            ),
+            lambda: message,
+        )
+        torch._check_value(
+            _supports_fp32_meta(mat_a),
+            lambda: "FP32 output for unswizzled grouped GEMM requires an active "
+            "CuTeDSL override on a local SM12.1 CUDA device",
+        )
+    elif bf16_only:
+        torch._check_value(_out_dtype == torch.bfloat16, lambda: message)
     if offs is not None:
         torch._check_value(
             offs.is_contiguous(), lambda: "Offsets have to be contiguous"
