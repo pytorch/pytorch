@@ -10,10 +10,7 @@ import operator
 from onnxscript.onnx_opset import opset18 as op
 
 import torch
-from torch.onnx._internal.exporter._torchlib._tensor_typing import (
-    TFloat,
-    TRealOrUInt8,
-)
+from torch.onnx._internal.exporter._torchlib._tensor_typing import TFloat, TRealOrUInt8
 from torch.onnx._internal.exporter._torchlib._torchlib_registry import onnx_impl
 
 
