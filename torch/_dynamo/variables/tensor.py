@@ -40,6 +40,7 @@ from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
+from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
@@ -2845,11 +2846,6 @@ class TensorVariable(VariableTracker):
         input_node = self.as_proxy().node
         if input_node.op == "placeholder":
             ev = input_node.meta.get("example_value")
-            from torch._subclasses.fake_tensor import (
-                is_fake_tensor,
-                maybe_get_fake_mode,
-            )
-
             if is_fake_tensor(ev):
                 from torch._subclasses.fake_impls import fast_detach
 
