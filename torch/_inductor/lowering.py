@@ -106,6 +106,7 @@ from .utils import (
     pad_listlike,
     register_op_dtype_propagation_rules,
     register_op_requires_libdevice_fp64,
+    round_scalar_to_dtype,
     sympy_product,
     use_scatter_fallback,
 )
@@ -675,7 +676,7 @@ def promote_constants(
     tensor_dtype = ex.get_dtype()
 
     # Round scalars to the tensor's dtype where eager does; see docstring.
-    if tensor_dtype in (
+    should_round_scalar = tensor_dtype in (
         torch.bfloat16,
         torch.float16,
     ) and (
@@ -685,10 +686,7 @@ def promote_constants(
             round_scalars_to_tensor_dtype
             and ex.get_device_or_error().type in ("cpu", "mps")
         )
-    ):
-        _round_scalar = lambda v: torch.tensor(v, dtype=tensor_dtype).item()  # noqa: E731
-    else:
-        _round_scalar = lambda v: v  # noqa: E731
+    )
 
     out = []
     for x in inputs:
@@ -696,7 +694,9 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     ir.Constant(
-                        value=_round_scalar(x),
+                        value=round_scalar_to_dtype(x, tensor_dtype)
+                        if should_round_scalar
+                        else x,
                         dtype=tensor_dtype,
                         device=ex.get_device_or_error(),
                     ),
@@ -3907,6 +3907,7 @@ def sdpa_constraint(fx_node, *args, **kwargs):
             fx_node.target
             == aten._scaled_dot_product_efficient_attention_backward.default
             and idx in (0, 5)
+            and (meta_val.is_cuda or meta_val.is_xpu)
         ):
             if len(stride_order) != 4:
                 raise AssertionError("expected: len(stride_order) == 4")
@@ -4103,6 +4104,7 @@ make_fallback(aten.histc)
 make_fallback(aten.histogram.bin_ct)
 make_fallback(aten._histogramdd_bin_edges.default)
 make_fallback(aten._histogramdd_from_bin_cts.default)
+make_fallback(aten._histogramdd_from_bin_tensors.default)
 
 # Need templated kernel
 make_fallback(aten.addbmm)
@@ -4658,7 +4660,7 @@ def tensor(data, *, dtype=None, device=None, layout=None, pin_memory=False):
 
     elif isinstance(data, (float, int)):
         if _truncate_fp and isinstance(data, float):
-            data = torch.tensor(data, dtype=dtype).item()
+            data = cast(float, round_scalar_to_dtype(data, dtype))
 
         def inner_fn(index):
             return ops.constant(data, dtype)
@@ -5561,6 +5563,9 @@ def scatter_fallback(
 def scatter_(self, dim: int, index, src, *, reduce: str | None = None):
     if reduce not in (None, "add", "multiply"):
         raise AssertionError('expected: reduce in (None, "add", "multiply")')
+    # Early return when index is empty to avoid generating a no-op fallback kernel
+    if index.get_numel() == 0:
+        return self
     if reduce is None:
         op_overload = getattr(aten.scatter_, V.graph.current_node.target._overloadname)  # type: ignore[union-attr]
         fallback_result = scatter_fallback(
@@ -5624,6 +5629,9 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
     if not (isinstance(self, TensorBox)):
         raise AssertionError("expected: isinstance(self, TensorBox)")
 
+    if index.get_numel() == 0:
+        return self
+
     ndim = len(self.get_size())
     if ndim == 0:
         self = view(self, [1])
@@ -5633,9 +5641,6 @@ def scatter_reduce_(self, dim: int, index, src, reduce, *, include_self: bool = 
 
     if isinstance(index, TensorBox) and len(index.get_size()) == 0:
         index = view(index, [1])
-
-    if index.get_numel() == 0:
-        return self
 
     if "int" not in str(index.get_dtype()):
         raise AssertionError('expected: "int" in str(index.get_dtype())')
