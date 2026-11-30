@@ -1991,6 +1991,25 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self.assertIn(aten.copy_.default, targets)
         self._assert_graph_matches(gm, model, (x, indices, values, replacement))
 
+    @inductor_config.patch(reinplace_whenever_possible=True)
+    @parametrize("return_view", [False, True])
+    def test_input_view_copyback_does_not_alias_returned_result(self, return_view):
+        def f(x, indices, values):
+            updated = x.view(2, 4).index_put((indices,), values)
+            x.copy_(updated.split(2)[0].view(8))
+            return updated[0] if return_view else updated
+
+        eager_x = torch.arange(8, dtype=torch.float32)
+        compiled_x = eager_x.clone()
+        indices = torch.tensor([0])
+        values = torch.ones(1, 4)
+        expected = f(eager_x, indices, values)
+        actual = torch.compile(f, fullgraph=True)(compiled_x, indices, values)
+        self.assertEqual(compiled_x, eager_x)
+        self.assertEqual(actual, expected)
+        compiled_x.zero_()
+        self.assertEqual(actual, expected)
+
     @parametrize("alias_source", [False, True])
     def test_input_view_aliased_copyback_keeps_functional(self, alias_source):
         def f(x, indices, values):

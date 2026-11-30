@@ -1233,6 +1233,16 @@ def reinplace_inplaceable_ops_core(
                         mutated_arg_base, copy_node.args[1], mutated_arg, result
                     ):
                         return False
+                    # The copy preserves values here, but a returned result must
+                    # stay independent of subsequent writes to the input.
+                    if any(
+                        user.op == "output"
+                        for alias in result_views
+                        if (storages := node_to_storage_ids.get(alias)) is None
+                        or overwrite_source_storage in storages
+                        for user in alias.users
+                    ):
+                        return False
                     preserved_copyback_storage = overwrite_source_storage
 
             if result_views:
