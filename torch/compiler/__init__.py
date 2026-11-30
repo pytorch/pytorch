@@ -979,7 +979,7 @@ def nested_compile_region(
     Outside a ``torch.compile`` context—i.e., in standard eager execution—the
     call is a no-op, so existing workflows remain unaffected.
 
-    A custom hash must encode all dependencies. The following guarantee applies to automatic reuse.
+    With ``reuse_hash_fn``, the key must encode all dependencies. The guarantee below applies to automatic reuse.
     Note that ``nested_compile_region`` **does not** promise that a region will
     be compiled exactly once.  If the compiler detects that new input conditions
     (shape, dtype, device, stride, globals etc.) make the cached version invalid
@@ -998,8 +998,9 @@ def nested_compile_region(
             Inductor config keys {supported_config_keys}.
             Warning: this is an experimental feature under development and
             not ready for use yet.
-        max_reuse_entries: Exceeding the per-code-object limit raises ``RuntimeError``. Automatic
-            reuse isolates functions with closures, defaults or a different globals dictionary.
+        max_reuse_entries: Maximum entries per code object (distinct keys with ``reuse_hash_fn``). Automatic
+            reuse counts per function for closures, defaults or globals differing from the outer frame.
+            Exceeding the limit raises ``RuntimeError``.
         reuse_hash_fn: Optional callable that takes the same ``*args, **kwargs``
             as the wrapped function and returns an integer hash key. When
             provided, Dynamo traces this function to obtain a constant integer
@@ -1008,8 +1009,7 @@ def nested_compile_region(
             same hash key reuse the same cached subgraph. The hash function
             must be fully traceable (no graph breaks) and must return a
             constant integer.
-            Reuse is scoped to a code object. Encode relevant defaults, aliases, globals,
-            closures and branches on captured shapes in the returned key.
+            Encode relevant defaults, aliases, globals, closures and captured shape branches in the key.
     """
 
     if options is not None:

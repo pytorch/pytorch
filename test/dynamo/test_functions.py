@@ -330,7 +330,7 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         first, bind = {}, dict.__setitem__.__get__
         cases = [(bind(first), bind(other)) for other in (first, {}, first)]
         if capture != "ordinary":
-            return self._refuses_capture(fn, cases[1], capture, "pass in the hash")
+            return self._refuses_capture(fn, cases[1], capture, "identity guards")
         compiled, _ = self._check_reuse(fn, cases)
         x = torch.ones(1)
         with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
@@ -7632,7 +7632,7 @@ class GraphModule(torch.nn.Module):
         saved, fresh = (getattr(receiver, name) for _ in range(2))
         pair = (saved, saved)
         if capture == "saved":
-            return self._refuses_capture(fn, pair, "cache", "compare the wrappers")
+            return self._refuses_capture(fn, pair, "cache", "wrapper identity guards")
         self._check_reuse(fn, (pair, (saved, fresh), pair))
 
     @parametrize("inline", [False, True])
@@ -7685,11 +7685,20 @@ class GraphModule(torch.nn.Module):
         self._check_fallback(fresh, (None,), "unstable receiver")
         get_hash = lambda: hash((1, 2).count)
         fn = lambda x, active: (x + 1, get_hash() if active else None)
-        raw_write = lambda x, d: (x + 1, dict.update(d, key=3))
+
+        def raw_write(x, d):
+            dict.update(d, key=3)
+            return x + d["key"]
+
         with config.patch(accumulated_recompile_limit=3):
-            opts = {"frames": 1, "fullgraph": False}
-            self._check_reuse(fn, (True,) * 5 + (False,), **opts)
-            self._check_reuse(raw_write, (OrderedDict(key=3),) * 5 + ({},), **opts)
+            self._check_reuse(fn, (True,) * 5 + (False,), frames=1, fullgraph=False)
+            counter = torch._dynamo.testing.CompileCounter()
+            compiled = torch.compile(raw_write, backend=counter)
+            for cls in (OrderedDict,) * 5 + (dict,):
+                mapping = cls(key=-1)
+                self.assertEqual(compiled(x, mapping), x + 3)
+                self.assertEqual(mapping["key"], 3)
+            self.assertEqual(counter.frame_count, 1)
 
     @parametrize("bind", [None, lambda s: s.upper, lambda s: str.upper.__get__(s)])
     def test_bound_method_constant_receiver_hash(self, bind):
@@ -7713,7 +7722,10 @@ class GraphModule(torch.nn.Module):
             return x + 1, hash(frozenset((m,)) if source == "aggregate" else m)
 
         args = ([], []) if source == "compare" else value
-        self._refuses_capture(fn, args, capture, "hash value|receiver identity guards")
+        reason = (
+            "hash value" if source in ("prebound", "aggregate") else "identity guards"
+        )
+        self._refuses_capture(fn, args, capture, reason)
 
     @parametrize("mode", ["hash", "literal", "alias"])
     def test_bound_builtin_method_integer_receiver(self, mode):
@@ -7724,7 +7736,8 @@ class GraphModule(torch.nn.Module):
                 return x + 1, hash(descriptor.__get__(other, int)) == hash(method)
             if mode == "hash":
                 return x + method.__self__, x + method(), len({method: 1})
-            return x + 1, descriptor.__get__(10001, int) == method
+            bound = descriptor.__get__(10001, int)
+            return x + 1, bound == method, bound
 
         literal, other = 10001, int("10001")
         self.assertIsNot(literal, other)
@@ -7768,7 +7781,9 @@ class GraphModule(torch.nn.Module):
         real = re.compile("a").match
         self.assertFalse(utils.is_function(unittest.mock.Mock(spec=type(real))))
         fn = lambda x, m: (x + isinstance(m, type(real)), m.__self__, type(m))
-        self._check_reuse(fn, (real,), frames=1)
+        again = re.compile("a", re.IGNORECASE).match
+        compiled, _ = self._check_reuse(fn, (real, again, real))
+        self.assertIs(compiled(torch.ones(1), again)[1], again.__self__)
 
     @parametrize("participating", [False, True])
     def test_saved_method_key_custom_collision(self, participating):
