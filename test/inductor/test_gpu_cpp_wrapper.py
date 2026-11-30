@@ -1474,12 +1474,12 @@ if RUN_GPU:
         BaseTest("test_pointwise_hermite_polynomial_h"),
         BaseTest(
             "test_foreach_cpp_wrapper",
-            device=device_type,
+            device=None,
             tests=foreach_cpp_wrapper_tests(),
         ),  # test foreach
         BaseTest(
             "test_enable_dynamic_shapes_cpp_wrapper",
-            device=device_type,
+            device=None,
             tests=foreach_cpp_wrapper_tests(),
         ),
         BaseTest(
