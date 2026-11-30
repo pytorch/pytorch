@@ -3440,19 +3440,8 @@ class VariableBuilder:
         if value in self.tx.output.side_effects:
             raise AssertionError("Tensor is already tracked in side effects")
 
-        # A ZeroTensor has no storage, so it is materialized in-graph below. Export
-        # skips this: an ExportedProgram has no dispatch key guard to recompile on.
-        # Tensor._is_zerotensor() would dispatch to a subclass __torch_function__.
-        keys = torch._C._dispatch_keys(value)
-        is_zerotensor = keys.has(torch._C.DispatchKey.ZeroTensor) and not self.tx.export
-        if is_zerotensor and (value.requires_grad or infer_subclass_type(value)):
-            unimplemented(
-                gb_type="Attempted to wrap a ZeroTensor input that requires grad or is a subclass",
-                context=f"type: {type(value)}; requires_grad: {value.requires_grad}",
-                explanation="torch.compile materializes ZeroTensor inputs as dense "
-                "zeros, which would drop requires_grad and the tensor subclass.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
+        # A ZeroTensor has no storage, so it is materialized in-graph below.
+        is_zerotensor = should_materialize_zerotensor(self.tx, value)
 
         is_static_input = get_static_address_type(value) is not None
 
@@ -4872,6 +4861,28 @@ def handle_traced_output(
             explanation="torch.* ops that return a non-Tensor cannot be traced into the Dynamo FX graph output",
             hints=[],
         )
+
+
+def should_materialize_zerotensor(
+    tx: "InstructionTranslatorBase", value: torch.Tensor
+) -> bool:
+    # Tensor._is_zerotensor() would dispatch to a subclass __torch_function__.
+    if not torch._C._dispatch_keys(value).has(torch._C.DispatchKey.ZeroTensor):
+        return False
+    # An ExportedProgram has no dispatch key guard to recompile on a dense input.
+    if tx.export or torch.compiler.is_exporting():
+        return False
+    if value.requires_grad or infer_subclass_type(value):
+        unimplemented(
+            gb_type="ZeroTensor that requires grad or is a tensor subclass",
+            context=f"type: {type(value)}; requires_grad: {value.requires_grad}",
+            explanation="torch.compile replaces a ZeroTensor with dense zeros in the "
+            "graph, which would drop requires_grad and the tensor subclass.",
+            hints=[
+                "Call `.clone()` on the tensor before it reaches the compiled code.",
+            ],
+        )
+    return True
 
 
 def infer_subclass_type(value: T) -> type[T] | None:

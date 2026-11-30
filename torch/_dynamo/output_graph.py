@@ -185,6 +185,7 @@ from .utils import (
 from .variables.builder import (
     BackwardStateGraphArg,
     GraphArg,
+    should_materialize_zerotensor,
     SourcelessUserDefinedObjectBuilder,
     TrackedFake,
     VariableBuilder,
@@ -1962,6 +1963,8 @@ class OutputGraph(OutputGraphCommon):
                 elif not is_constant_source(source):
                     install_guard(source.make_guard(GuardBuilder.TENSOR_MATCH))
 
+                # See the ZeroTensor note in VariableBuilder.wrap_tensor.
+                is_zerotensor = should_materialize_zerotensor(self.root_tx, target)
                 attr_proxy = tracer.create_proxy("get_attr", module_key, (), {})
                 vt = wrap_fx_proxy(
                     self.root_tx, attr_proxy, example_value=target, **options
@@ -1974,9 +1977,7 @@ class OutputGraph(OutputGraphCommon):
                 # pyrefly: ignore [bad-argument-type]
                 attr_proxy.node.meta["tensor_dict"] = _extract_tensor_dict(target)
 
-                # See the ZeroTensor note in VariableBuilder.wrap_tensor.
-                keys = torch._C._dispatch_keys(target)
-                if keys.has(torch._C.DispatchKey.ZeroTensor) and not self.export:
+                if is_zerotensor:
                     vt = wrap_fx_proxy(
                         self.root_tx,
                         tracer.create_proxy(
@@ -3746,6 +3747,8 @@ class OutputGraph(OutputGraphCommon):
                 if (
                     node.op == "get_attr"
                     or (node.op == "call_function" and node.target is operator.getitem)
+                    # e.g. an unused materialization of a ZeroTensor input
+                    or (node.op == "call_function" and node.target is torch.zeros_like)
                     or (
                         node.op == "call_function"
                         and node.target is torch._check

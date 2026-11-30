@@ -9100,25 +9100,42 @@ SavedForBackwardsAOTOutput(idx=5)""",
             self.assertTrue(z._is_zerotensor())
             return z
 
+        # ZeroTensor first: a later dense input must not reuse the zeros graph.
         z = make_zerotensor()
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
+        backend = EagerAndRecordGraphs()
+        opt_fn = torch.compile(fn, backend=backend, fullgraph=True)
         self.assertEqual(opt_fn(z), fn(z))
-        self.assertEqual(cnt.frame_count, 2)
+        self.assertIn("zeros_like", backend.graphs[0].code)
+        self.assertEqual(opt_fn(torch.ones(3)), fn(torch.ones(3)))
+        self.assertEqual(len(backend.graphs), 2)
+        self.assertNotIn("zeros_like", backend.graphs[1].code)
 
         torch._dynamo.reset()
-        self.assertEqual(torch.compile(fn, backend="inductor")(z), fn(z))
+        inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(inductor_fn(z), fn(z))
 
         torch._dynamo.reset()
         z = make_zerotensor()
         torch._dynamo.mark_static_address(z, guard=True)
-        self.assertEqual(torch.compile(fn, backend="inductor")(z), fn(z))
+        inductor_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+        self.assertEqual(inductor_fn(z), fn(z))
 
         torch._dynamo.reset()
-        z = make_zerotensor()
+        free_z = make_zerotensor()
+
+        def free_fn():
+            return free_z[-1] + 10
+
         with torch._dynamo.config.patch(install_free_tensors=True):
-            self.assertEqual(torch.compile(fn, backend="inductor")(z), fn(z))
+            inductor_fn = torch.compile(free_fn, backend="inductor", fullgraph=True)
+            self.assertEqual(inductor_fn(), free_fn())
+
+    def test_zerotensor_unused_materialization_removed(self):
+        # A frame that only reads metadata is skipped, as it is for a dense input.
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(lambda t: t.shape[0], backend=cnt)
+        self.assertEqual(opt_fn(torch._efficientzerotensor(3)), 3)
+        self.assertEqual(cnt.frame_count, 0)
 
     def test_zerotensor_optimizer_grad_guarded(self):
         # Optimizer grads are normally guarded with NOT_NONE_MATCH only.
@@ -9132,12 +9149,15 @@ SavedForBackwardsAOTOutput(idx=5)""",
         step()
         self.assertEqual(p, torch.zeros(3))
 
-    def test_zerotensor_input_strict_export(self):
+    @parametrize("legacy_capture", [True, False])
+    def test_zerotensor_input_strict_export(self, legacy_capture):
         class M(torch.nn.Module):
             def forward(self, t):
                 return t + 10
 
-        ep = torch.export.export(M(), (torch._efficientzerotensor(3),), strict=True)
+        z = torch._efficientzerotensor(3)
+        with torch._export.config.patch(use_legacy_dynamo_graph_capture=legacy_capture):
+            ep = torch.export.export(M(), (z,), strict=True)
         self.assertEqual(ep.module()(torch.ones(3)), torch.full((3,), 11.0))
 
     def test_zerotensor_input_requires_grad_or_subclass_graph_breaks(self):
@@ -9158,6 +9178,24 @@ SavedForBackwardsAOTOutput(idx=5)""",
             torch._dynamo.reset()
             with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "ZeroTensor"):
                 torch.compile(fn, backend="eager", fullgraph=True)(t)
+
+    def test_zerotensor_parameter_requires_grad_graph_breaks(self):
+        # parameters() on a specialized module skips VariableBuilder.wrap_tensor.
+        class M(torch.nn.Module):
+            torchdynamo_force_dynamic = False
+
+            def __init__(self):
+                super().__init__()
+                self.p = torch.nn.Parameter(torch._efficientzerotensor(3))
+
+            def forward(self, x):
+                for p in self.parameters():
+                    x = x + p * 2
+                return x.sum()
+
+        m = M()
+        torch.compile(m, backend="eager")(torch.ones(3)).backward()
+        self.assertEqual(m.p.grad, torch.full((3,), 2.0))
 
     def test_zerotensor_check_skips_torch_function(self):
         class MyTensor(torch.Tensor):
