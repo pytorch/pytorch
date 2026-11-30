@@ -53,8 +53,8 @@ if TYPE_CHECKING:
     _ALLOW_SERVE_TIME_COMPILES: bool = False
     # Per backend id, the Inductor config that backend is post-compiled under:
     # CUDA graphs on if one of its graphs compiled for them, and the capture's
-    # cudagraph_trees. Empty for a backend other than Inductor, whose subgraphs
-    # have none.
+    # cudagraph_trees. A backend other than Inductor has no entry: its
+    # subgraphs have none.
     CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
     # The capture's normalized mode/options, which a serve-time compile uses;
     # None when they have no literal form.
