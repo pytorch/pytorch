@@ -1,57 +1,25 @@
-// Declarations for the ROCm cached-row LayerNorm / RMSNorm kernels (see LayerNormROCm.cuh). The kernels are
-// instantiated per dtype in LayerNormROCm{Float,Half,BFloat16}.cu so they compile in parallel.
+// ROCm cached-row LayerNorm / RMSNorm kernels (LayerNormROCm.cu), instantiated for float, Half and BFloat16.
+//
+// Both entry points return false, having launched nothing, when they do not take the problem: an architecture
+// the kernels are not enabled on, unaligned pointers, a row shape without a fitting configuration, or (backward)
+// no dX, no gamma or neither dgamma nor dbeta requested. The caller then runs its existing kernels.
+// gamma, beta, dgamma and dbeta may be null; mean is not accessed for RMSNorm.
 #pragma once
 
 #ifdef USE_ROCM
 
 #include <cstdint>
 
-#include <cuda_runtime_api.h>
+namespace at::native {
 
-namespace at::native::rocm_ln {
-
-struct FwdArgs {
-  const void* X;
-  const void* gamma;  // may be null
-  const void* beta;   // may be null (always null for RMSNorm)
-  void* Y;
-  float* mean;  // null for RMSNorm
-  float* rstd;
-  int64_t M, N;
-  float eps;
-  bool rms;
-  cudaStream_t stream;
-};
-
-struct BwdArgs {
-  const void* dY;
-  const void* X;
-  const float* mean;  // null for RMSNorm
-  const float* rstd;
-  const void* gamma;  // required when dgamma / dbeta are requested
-  void* dX;           // required
-  void* dgamma;       // may be null
-  void* dbeta;        // may be null (always null for RMSNorm)
-  int64_t M, N;
-  bool rms;
-  int sm_count;
-  cudaStream_t stream;
-};
-
-// Workspace provider for the backward kernel: alloc(n) returns n floats that stay valid until the stream has run
-// the launched kernels (a caching-allocator tensor kept alive by the caller is enough).
-struct WsAlloc {
-  float* (*fn)(void* ctx, int64_t n);
-  void* ctx;
-  float* operator()(int64_t n) const { return fn(ctx, n); }
-};
-
-// Return false (and launch nothing) when the problem is not taken; the caller keeps its existing kernels.
 template <typename T>
-bool forward(const FwdArgs& k);
-template <typename T>
-bool backward(const BwdArgs& k, const WsAlloc& alloc);
+bool layer_norm_fwd_rocm(const T* X, const T* gamma, const T* beta, T* Y, float* mean, float* rstd, int64_t M,
+                         int64_t N, float eps, bool rms);
 
-}  // namespace at::native::rocm_ln
+template <typename T>
+bool layer_norm_bwd_rocm(const T* dY, const T* X, const float* mean, const float* rstd, const T* gamma, T* dX,
+                         T* dgamma, T* dbeta, int64_t M, int64_t N, bool rms);
+
+}  // namespace at::native
 
 #endif  // USE_ROCM

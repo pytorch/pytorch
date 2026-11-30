@@ -1190,15 +1190,13 @@ void LayerNormKernelImplInternal(
   bool can_vec_beta = beta.defined() ? can_vectorize(beta_data, alignment) : true;
 
 #ifdef USE_ROCM
-  // Cached-row kernels for wave64 (CDNA) devices; they decline (return false) for shapes or pointers they do not
-  // handle, and the kernels below take over.
+  // Cached-row kernels (LayerNormROCm.cu) on the architectures they are enabled for. They return false, having
+  // launched nothing, for other architectures and for shapes or pointers they do not handle; the kernels below
+  // then run as before.
   if constexpr (std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
-    if (at::cuda::warp_size() == 64) {
-      rocm_ln::FwdArgs args{X_data, gamma_data, beta_data, Y_data, mean_data, rstd_data, M, N,
-                            static_cast<float>(eps), rms_norm, at::cuda::getCurrentCUDAStream()};
-      if (rocm_ln::forward<T>(args)) {
-        return;
-      }
+    if (layer_norm_fwd_rocm(
+            X_data, gamma_data, beta_data, Y_data, mean_data, rstd_data, M, N, static_cast<float>(eps), rms_norm)) {
+      return;
     }
   }
 #endif
@@ -1736,39 +1734,16 @@ void LayerNormBackwardKernelImplInternal(
   const int warp_size = at::cuda::warp_size();
 
 #ifdef USE_ROCM
-  // Fused persistent kernel: dX plus register-resident dgamma/dbeta partials and a small second stage. Declines
-  // (returns false, launches nothing) when dX or gamma is missing, for unaligned or odd shapes, or when no
-  // configuration fits in registers; the kernels below then run as before.
+  // Fused persistent kernel (LayerNormROCm.cu): dX plus register-resident dgamma/dbeta partials and a small second
+  // stage. It returns false, having launched nothing, on architectures it is not enabled for, when dX or gamma is
+  // missing or neither dgamma nor dbeta is wanted, and for shapes or pointers it does not handle; the kernels below
+  // then run as before.
   if constexpr (std::is_same_v<T, float> || std::is_same_v<T, at::Half> || std::is_same_v<T, at::BFloat16>) {
-    if (dX_data != nullptr && gamma_data != nullptr && warp_size == 64 && (dgamma->defined() || dbeta->defined())) {
-      struct Workspace {
-        Tensor buf;
-        const Tensor* like;
-      } ws{Tensor(), &dY};
-      rocm_ln::WsAlloc alloc{
-          [](void* ctx, int64_t n) -> float* {
-            auto* w = static_cast<Workspace*>(ctx);
-            w->buf = at::empty({n}, w->like->options().dtype(at::kFloat));
-            return w->buf.template data_ptr<float>();
-          },
-          &ws};
-      rocm_ln::BwdArgs args{
-          dY_data,
-          X_data,
-          rms_norm ? nullptr : mean_data,
-          rstd_data,
-          gamma_data,
-          dX_data,
-          dgamma->defined() ? dgamma->template data_ptr<T>() : nullptr,
-          (!rms_norm && dbeta->defined()) ? dbeta->template data_ptr<T>() : nullptr,
-          M,
-          N,
-          rms_norm,
-          at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
-          cuda_stream};
-      if (rocm_ln::backward<T>(args, alloc)) {
-        return;
-      }
+    if (layer_norm_bwd_rocm(
+            dY_data, X_data, mean_data, rstd_data, gamma_data, dX_data,
+            dgamma->defined() ? dgamma->template data_ptr<T>() : nullptr,
+            !rms_norm && dbeta->defined() ? dbeta->template data_ptr<T>() : nullptr, M, N, rms_norm)) {
+      return;
     }
   }
 #endif
