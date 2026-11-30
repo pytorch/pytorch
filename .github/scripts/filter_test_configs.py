@@ -39,9 +39,9 @@ SUPPORTED_PERIODICAL_MODES: dict[
 }
 
 # The link to the published list of disabled jobs
-DISABLED_JOBS_URL = "https://ossci-metrics.s3.amazonaws.com/disabled-jobs.json"
+DISABLED_JOBS_URL = "https://ossci-metrics.s3.amazonaws.com/disabled-jobs.json?versionId=Q6oiKr2or.i1W8dqwBLwnyYujPe0yiye"
 # and unstable jobs
-UNSTABLE_JOBS_URL = "https://ossci-metrics.s3.amazonaws.com/unstable-jobs.json"
+UNSTABLE_JOBS_URL = "https://ossci-metrics.s3.amazonaws.com/unstable-jobs.json?versionId=cksTBVagpxkNKO1xrRi5tPhx0e7tyaVH"
 
 # Some constants used to handle disabled and unstable jobs
 JOB_NAME_SEP = "/"

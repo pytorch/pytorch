@@ -24,7 +24,7 @@ jobs:
     if: >-
       github.repository == 'pytorch/pytorch' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/ciflow/cpp-faketensor/'))
-    uses: pytorch/pytorch/.github/workflows/_runner-determinator.yml@main
+    uses: pytorch/pytorch/.github/workflows/_runner-determinator.yml@release/2.16
     with:
       triggering_actor: ${{ github.triggering_actor }}
       issue_owner: ""
