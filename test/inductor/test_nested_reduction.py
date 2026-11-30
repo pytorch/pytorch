@@ -2,6 +2,7 @@
 
 """End-to-end nested-reduction behavior and kernel-form tests."""
 
+import contextlib
 import re
 from unittest.mock import patch
 
@@ -15,19 +16,19 @@ from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_inductor_cache, run_and_get_code
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
+from torch.testing._internal.common_cuda import SM100OrLater
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipCUDAIf,
+)
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     add_skip_condition,
-    instantiate_parametrized_tests,
     parametrize,
     skipIfRocm,
     skipIfXpu,
 )
-from torch.testing._internal.inductor_utils import (
-    get_func_call,
-    get_kernel_launch,
-    GPU_TYPE,
-    HAS_GPU,
-)
+from torch.testing._internal.inductor_utils import get_func_call, get_kernel_launch
 
 
 MXFP4_RECIP_UE8M0_ASM = (
@@ -100,11 +101,11 @@ class TestBase(TestCase):
         act = torch.compile(f)(*args)
         self.assertEqual(act, ref, atol=tol, rtol=tol)
 
-    def _check_looped_internal_source(self, f, shape, expected_passes):
+    def _check_looped_internal_source(self, f, device, shape, expected_passes):
         if self.force_persistent_outer_reduction is not False:
             self.skipTest("requires a looped reduction")
 
-        x = torch.randn(*shape, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(*shape, device=device, dtype=torch.bfloat16)
         expected = self.get_unnested_reference(f, (x,))
         actual, sources = run_and_get_code(torch.compile(f), x)
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
@@ -302,13 +303,31 @@ def _rmsnorm_mxfp8_scale_swizzle(x, weight, G):
     return payload.view(B, D), _swizzle_scale(scale_u8)
 
 
-@instantiate_parametrized_tests
-class _NestedReductionBase:
-    """Tests for fusing dependent cross-axis reductions into a single kernel."""
+class NestedReductionTest(TestBase):
+    """End-to-end nested-reduction tests with a persistent outer reduction.
+
+    Also hosts the looped (non-persistent) variants: the
+    ``NestedReductionNonPersistentTest`` subclass re-runs the same methods with
+    ``force_persistent_outer_reduction = False``.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+    force_persistent_outer_reduction = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._stack = contextlib.ExitStack()
+        cls._stack.enter_context(inductor_config.patch("force_disable_caches", True))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stack.close()
+        super().tearDownClass()
 
     # ---- Small dim in X falls back ----
 
-    def _weighted_norm_reduce_k(self, norm, reduce_fn, B, K, D):
+    def _weighted_norm_reduce_k(self, norm, reduce_fn, B, K, D, device):
         rfn = {
             "sum": torch.Tensor.sum,
             "amax": torch.Tensor.amax,
@@ -320,32 +339,32 @@ class _NestedReductionBase:
             x_normed = norm(x.reshape(x.shape[0] * K, D)).reshape(x.shape)
             return rfn(w[:, :, None] * x_normed, dim=1)
 
-        x = torch.randn(B, K, D, device=GPU_TYPE)
-        w = torch.randn(B, K, device=GPU_TYPE)
+        x = torch.randn(B, K, D, device=device)
+        w = torch.randn(B, K, device=device)
         self.check_numeric(f, (x, w))
         self.check_no_fusion()
 
     @parametrize("B", [32, 256])
     @parametrize("K", [16, 32])
-    def test_rmsnorm_weighted_sum(self, B, K):
-        self._weighted_norm_reduce_k(_rmsnorm, "sum", B, K, 4096)
+    def test_rmsnorm_weighted_sum(self, B, K, device):
+        self._weighted_norm_reduce_k(_rmsnorm, "sum", B, K, 4096, device)
 
     @parametrize("K", [16, 32])
-    def test_rmsnorm_weighted_max(self, K):
-        self._weighted_norm_reduce_k(_rmsnorm, "amax", 64, K, 4096)
+    def test_rmsnorm_weighted_max(self, K, device):
+        self._weighted_norm_reduce_k(_rmsnorm, "amax", 64, K, 4096, device)
 
     @parametrize("reduce_fn", ["sum", "amax", "amin"])
-    def test_rmsnorm_weighted_reduce_B1(self, reduce_fn):
+    def test_rmsnorm_weighted_reduce_B1(self, reduce_fn, device):
         """B=1 flattened small_dim_in_x still falls back."""
-        self._weighted_norm_reduce_k(_rmsnorm, reduce_fn, 1, 16, 1024)
+        self._weighted_norm_reduce_k(_rmsnorm, reduce_fn, 1, 16, 1024, device)
 
-    def test_layernorm_weighted_sum(self):
-        self._weighted_norm_reduce_k(_layernorm, "sum", 64, 16, 4096)
+    def test_layernorm_weighted_sum(self, device):
+        self._weighted_norm_reduce_k(_layernorm, "sum", 64, 16, 4096, device)
 
-    def test_layernorm_weighted_sum_B1(self):
-        self._weighted_norm_reduce_k(_layernorm, "sum", 1, 16, 1024)
+    def test_layernorm_weighted_sum_B1(self, device):
+        self._weighted_norm_reduce_k(_layernorm, "sum", 1, 16, 1024, device)
 
-    def test_fullres_prologue_small_dim_in_x_loop_order(self):
+    def test_fullres_prologue_small_dim_in_x_loop_order(self, device):
         """Remap full-res prologue from physical [B*K, D] to logical [B, K, D]."""
 
         B, K, D = 16, 16, 1024
@@ -358,15 +377,15 @@ class _NestedReductionBase:
             )
             return y, (w[:, :, None] * y).sum(dim=1)
 
-        x = torch.randn(B, K, D, device=GPU_TYPE)
-        w = torch.randn(B, K, device=GPU_TYPE)
-        bias = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, K, D, device=device)
+        w = torch.randn(B, K, device=device)
+        bias = torch.randn(B, D, device=device)
         self.check_numeric(f, (x, w, bias))
         self.check_no_fusion()
 
     # ---- Small dim in R: norm + block reduce ----
 
-    def _norm_block_reduce(self, norm, reduce_fn, B, D, G):
+    def _norm_block_reduce(self, norm, reduce_fn, B, D, G, device):
         rfn = {
             "sum": torch.Tensor.sum,
             "amax": torch.Tensor.amax,
@@ -382,7 +401,7 @@ class _NestedReductionBase:
                 return grouped.abs().amax(dim=-1)
             return rfn(grouped, dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_numeric(f, (x,))
         self.check_fusion()
 
@@ -394,17 +413,17 @@ class _NestedReductionBase:
             (4, 384, 128),
         ],
     )
-    def test_layernorm_block_amax(self, B, D, G):
-        self._norm_block_reduce(_layernorm, "amax", B, D, G)
+    def test_layernorm_block_amax(self, B, D, G, device):
+        self._norm_block_reduce(_layernorm, "amax", B, D, G, device)
 
-    def test_nested_reduction_skips_benchmark_fusion(self):
+    def test_nested_reduction_skips_benchmark_fusion(self, device):
         B, D, G = 32, 4096, 16
 
         def f(x):
             x = _layernorm(x)
             return x.reshape(B, D // G, G).abs().amax(dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         ref = f(x)
         with inductor_config.patch("benchmark_fusion", True):
             act = torch.compile(f)(x)
@@ -412,10 +431,10 @@ class _NestedReductionBase:
         self.check_fusion(expected_kernels=None)
 
     @parametrize("G", [8, 16])
-    def test_rmsnorm_block_amax(self, G):
-        self._norm_block_reduce(_rmsnorm, "amax", 128, 8192, G)
+    def test_rmsnorm_block_amax(self, G, device):
+        self._norm_block_reduce(_rmsnorm, "amax", 128, 8192, G, device)
 
-    def test_multiple_parent_reductions_block_amax(self):
+    def test_multiple_parent_reductions_block_amax(self, device):
         B, D, G = 32, 4096, 16
 
         def f(x):
@@ -425,12 +444,12 @@ class _NestedReductionBase:
             block_amax = normalized.reshape(B, D // G, G).abs().amax(dim=-1)
             return block_amax, row_sum, row_square_sum
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_numeric(f, (x,))
         self.check_fusion()
 
     @parametrize("masked_dim", [0, 1])
-    def test_block_amax_epilogue_index_mask(self, masked_dim):
+    def test_block_amax_epilogue_index_mask(self, masked_dim, device):
         # The epilogue reads its own iteration index, which lives in the
         # reduced domain rather than the parent reduction's.
         B, D, G = 256, 4096, 32
@@ -442,47 +461,47 @@ class _NestedReductionBase:
             keep = (iota < size - 7).unsqueeze(1 - masked_dim)
             return torch.where(keep, block_amax, torch.zeros_like(block_amax))
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
     @parametrize("reduce_fn", ["sum", "amin"])
-    def test_layernorm_block_reduce(self, reduce_fn):
-        self._norm_block_reduce(_layernorm, reduce_fn, 64, 4096, 16)
+    def test_layernorm_block_reduce(self, reduce_fn, device):
+        self._norm_block_reduce(_layernorm, reduce_fn, 64, 4096, 16, device)
 
-    def test_layernorm_block_prod(self):
+    def test_layernorm_block_prod(self, device):
         B, D, G = 64, 4096, 8
 
         def f(x):
             x_normed = torch.tanh(_layernorm(x))
             return x_normed.reshape(B, D // G, G).prod(dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        ref = f(x.cpu()).to(GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        ref = f(x.cpu()).to(device)
         act = torch.compile(f)(x)
         self.assertEqual(act, ref, atol=1e-3, rtol=1e-3)
         self.check_fusion()
 
-    def test_layernorm_block_amax_group_size_512(self):
-        self._norm_block_reduce(_layernorm, "amax", 32, 4096, 512)
+    def test_layernorm_block_amax_group_size_512(self, device):
+        self._norm_block_reduce(_layernorm, "amax", 32, 4096, 512, device)
 
-    def test_layernorm_block_amax_non_power_of_2_groups(self):
+    def test_layernorm_block_amax_non_power_of_2_groups(self, device):
         """D/G need not be a power of 2."""
-        self._norm_block_reduce(_layernorm, "amax", 16, 6144, 128)
+        self._norm_block_reduce(_layernorm, "amax", 16, 6144, 128, device)
 
     # ---- Epilogue dtype conversion ----
 
-    def test_weighted_rmsnorm_reduce_k_bf16_epilogue(self):
+    def test_weighted_rmsnorm_reduce_k_bf16_epilogue(self, device):
         def f(x, w):
             x_normed = _rmsnorm(x.reshape(x.shape[0] * 16, 4096)).reshape(x.shape)
             return (w[:, :, None] * x_normed).sum(dim=1).to(torch.bfloat16)
 
-        x = torch.randn(64, 16, 4096, device=GPU_TYPE)
-        w = torch.randn(64, 16, device=GPU_TYPE)
+        x = torch.randn(64, 16, 4096, device=device)
+        w = torch.randn(64, 16, device=device)
         self.check_numeric(f, (x, w))
         self.check_no_fusion()
 
-    def test_layernorm_block_amax_bf16_epilogue(self):
+    def test_layernorm_block_amax_bf16_epilogue(self, device):
         def f(x):
             return (
                 _layernorm(x)
@@ -492,13 +511,13 @@ class _NestedReductionBase:
                 .to(torch.bfloat16)
             )
 
-        x = torch.randn(64, 4096, device=GPU_TYPE)
+        x = torch.randn(64, 4096, device=device)
         self.check_numeric(f, (x,))
         self.check_fusion()
 
     # ---- Downstream pointwise fusion ----
 
-    def test_weighted_rmsnorm_reduce_k_pointwise_epilogue(self):
+    def test_weighted_rmsnorm_reduce_k_pointwise_epilogue(self, device):
         """Weighted small-dim-in-X reduction with a pointwise epilogue falls back."""
 
         def f(x, w, scale, bias):
@@ -506,14 +525,14 @@ class _NestedReductionBase:
             out = (w[:, :, None] * x_normed).sum(dim=1)
             return out * scale + bias
 
-        x = torch.randn(64, 16, 4096, device=GPU_TYPE)
-        w = torch.randn(64, 16, device=GPU_TYPE)
-        scale = torch.randn(64, 4096, device=GPU_TYPE)
-        bias = torch.randn(64, 4096, device=GPU_TYPE)
+        x = torch.randn(64, 16, 4096, device=device)
+        w = torch.randn(64, 16, device=device)
+        scale = torch.randn(64, 4096, device=device)
+        bias = torch.randn(64, 4096, device=device)
         self.check_numeric(f, (x, w, scale, bias))
         self.check_no_fusion()
 
-    def test_layernorm_block_amax_reduced_pointwise_epilogue(self):
+    def test_layernorm_block_amax_reduced_pointwise_epilogue(self, device):
         """Fuse out * scale + bias after reduced-output block amax."""
 
         def f(x, scale, bias):
@@ -525,16 +544,16 @@ class _NestedReductionBase:
             )
             return out * scale + bias
 
-        x = torch.randn(64, 4096, device=GPU_TYPE)
-        scale = torch.randn(64, 256, device=GPU_TYPE)
-        bias = torch.randn(64, 256, device=GPU_TYPE)
+        x = torch.randn(64, 4096, device=device)
+        scale = torch.randn(64, 256, device=device)
+        bias = torch.randn(64, 256, device=device)
         self.check_numeric(f, (x, scale, bias))
         self.check_fusion()
 
-    def test_rmsnorm_block_scale_swizzle(self):
+    def test_rmsnorm_block_scale_swizzle(self, device):
         B, D, G = 128, 4096, 32
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
 
         def f(x, weight):
             return _rmsnorm_block_scale_swizzle(x, weight, G)
@@ -551,19 +570,19 @@ class _NestedReductionBase:
         "B,D,G",
         [(256, 4096, 16), (128, 4096, 32), (256, 8192, 32)],
     )
-    def test_edge_B_equals_D_over_G(self, B, D, G):
+    def test_edge_B_equals_D_over_G(self, B, D, G, device):
         """When B == D/G, size-based matching is ambiguous."""
-        self._norm_block_reduce(_layernorm, "amax", B, D, G)
+        self._norm_block_reduce(_layernorm, "amax", B, D, G, device)
 
     @parametrize("BK", [16, 32])
-    def test_edge_B_equals_K(self, BK):
+    def test_edge_B_equals_K(self, BK, device):
         """When B == K, size-based matching is ambiguous."""
-        self._weighted_norm_reduce_k(_rmsnorm, "sum", BK, BK, 4096)
+        self._weighted_norm_reduce_k(_rmsnorm, "sum", BK, BK, 4096, device)
 
     # ---- Dynamic shapes ----
 
     @parametrize("dynamic", [False, True])
-    def test_shapes_weighted_rmsnorm_reduce_k(self, dynamic):
+    def test_shapes_weighted_rmsnorm_reduce_k(self, dynamic, device):
         """Dynamic small-dim-in-x falls back."""
         K = 16
 
@@ -576,8 +595,8 @@ class _NestedReductionBase:
 
         compiled = torch.compile(f, dynamic=dynamic)
         for B, D in [(32, 1024), (64, 2048), (128, 4096)] if dynamic else [(32, 4096)]:
-            x = torch.randn(B, K, D, device=GPU_TYPE)
-            w = torch.randn(B, K, device=GPU_TYPE)
+            x = torch.randn(B, K, D, device=device)
+            w = torch.randn(B, K, device=device)
             if dynamic:
                 torch._dynamo.mark_static(x, 1)
                 torch._dynamo.mark_static(w, 1)
@@ -587,17 +606,17 @@ class _NestedReductionBase:
         self.check_no_fusion()
 
     @parametrize("dynamic", [False, True])
-    def test_shapes_layernorm_block_amax(self, dynamic):
+    def test_shapes_layernorm_block_amax(self, dynamic, device):
         def f(x):
             return _layernorm(x).reshape(x.shape[0], -1, 16).abs().amax(dim=-1)
 
         compiled = torch.compile(f, dynamic=dynamic)
         for B in [32, 64, 256] if dynamic else [32]:
-            x = torch.randn(B, 4096, device=GPU_TYPE)
+            x = torch.randn(B, 4096, device=device)
             self.assertEqual(compiled(x), f(x), atol=1e-2, rtol=1e-2)
         self.check_fusion()
 
-    def test_dynamic_shapes_varying_batch_and_dim(self):
+    def test_dynamic_shapes_varying_batch_and_dim(self, device):
         """Dynamic shapes: vary both B and D at runtime."""
 
         def f(x, weight):
@@ -607,15 +626,15 @@ class _NestedReductionBase:
 
         compiled = torch.compile(f, dynamic=True)
         for B, D in [(4, 512), (8, 1024), (16, 2048)]:
-            x = torch.randn(B, D, device=GPU_TYPE)
-            w = torch.randn(D, device=GPU_TYPE)
+            x = torch.randn(B, D, device=device)
+            w = torch.randn(D, device=device)
             ref = f(x, w)
             act = compiled(x, w)
             self.assertEqual(act, ref, atol=1e-2, rtol=1e-2)
         self.check_fusion()
 
     @parametrize("dynamic", ["mark", "automatic"])
-    def test_dynamic_materialized_parent_output(self, dynamic):
+    def test_dynamic_materialized_parent_output(self, dynamic, device):
         D, G = 1024, 32
 
         def f(x):
@@ -624,11 +643,11 @@ class _NestedReductionBase:
             return normalized, groups.abs().amax(dim=-1)
 
         compiled = torch.compile(f, fullgraph=True)
-        first = torch.randn(32, D, device=GPU_TYPE)
+        first = torch.randn(32, D, device=device)
         if dynamic == "mark":
             torch._dynamo.mark_dynamic(first, 0)
         self.assertEqual(compiled(first), f(first), atol=1e-3, rtol=1e-3)
-        second = torch.randn(48, D, device=GPU_TYPE)
+        second = torch.randn(48, D, device=device)
         self.assertEqual(compiled(second), f(second), atol=1e-3, rtol=1e-3)
         expected_kernels = 1 if dynamic == "mark" else 2
         self.assertEqual(metrics.codegen_nested_reduction, expected_kernels)
@@ -640,7 +659,7 @@ class _NestedReductionBase:
     # NestedReduction.can_fuse.
 
     @parametrize("B", [1, 128])
-    def test_producer_consumer_rmsnorm_amax(self, B):
+    def test_producer_consumer_rmsnorm_amax(self, B, device):
         """RMS norm materializes output, amax reads it."""
         D, G = 4096, 16
 
@@ -648,12 +667,12 @@ class _NestedReductionBase:
             x = F.rms_norm(x, (D,), weight)
             return x.view(B, D // G, G).abs().amax(dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         self.check_numeric(f, (x, w))
         self.check_fusion()
 
-    def test_grouped_reduction_input_broadcast_parent_axis(self):
+    def test_grouped_reduction_input_broadcast_parent_axis(self, device):
         B, D, G = 16, 1024, 16
 
         def f(x):
@@ -661,7 +680,7 @@ class _NestedReductionBase:
             y = torch.ops._inductor_test.realize(s.expand_as(x))
             return y.reshape(B, D // G, G).amax(dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_numeric(f, (x,))
         self.check_fusion()
 
@@ -671,6 +690,7 @@ class _NestedReductionBase:
         self,
         pointwise_kind,
         epilogue_resolution,
+        device,
     ):
         B, D, G = 128, 4096, 128
 
@@ -690,8 +710,8 @@ class _NestedReductionBase:
                 return out
             return (x / (out.abs() + 1e-6)[:, :, None]).view(B, D)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         prologue_extra_shape = {
             "full": (B, D),
             "row_broadcast": (B, 1),
@@ -702,12 +722,12 @@ class _NestedReductionBase:
             "row_broadcast": (B, 1),
             "col_broadcast": (D // G,),
         }[pointwise_kind]
-        prologue_extra = torch.randn(prologue_extra_shape, device=GPU_TYPE)
-        epilogue_extra = torch.randn(epilogue_extra_shape, device=GPU_TYPE)
+        prologue_extra = torch.randn(prologue_extra_shape, device=device)
+        epilogue_extra = torch.randn(epilogue_extra_shape, device=device)
         self.check_numeric(f, (x, w, prologue_extra, epilogue_extra))
         self.check_fusion()
 
-    def test_reduced_resolution_pointwise_prologue(self):
+    def test_reduced_resolution_pointwise_prologue(self, device):
         from torch._inductor.scheduler import FusedNestedReductions
 
         B, D, G = 128, 4096, 128
@@ -720,9 +740,9 @@ class _NestedReductionBase:
             out = (x + group_extra[:, :, None]).abs().amax(dim=-1)
             return out + epilogue_extra
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        group_extra = torch.randn(B, D // G, device=GPU_TYPE)
-        epilogue_extra = torch.randn(B, D // G, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        group_extra = torch.randn(B, D // G, device=device)
+        epilogue_extra = torch.randn(B, D // G, device=device)
         saw_reduced_prologue = False
 
         def check_reduction_fusion(nodes):
@@ -756,7 +776,7 @@ class _NestedReductionBase:
 
     # ---- Exotic indexing ----
 
-    def test_transposed_input(self):
+    def test_transposed_input(self, device):
         """Non-contiguous (transposed) input - numerics must be correct."""
 
         def f(x):
@@ -765,10 +785,10 @@ class _NestedReductionBase:
             x_norm = x / rms
             return x_norm.reshape(x.shape[0], -1, 16).abs().amax(dim=-1)
 
-        x = torch.randn(4096, 64, device=GPU_TYPE)
+        x = torch.randn(4096, 64, device=device)
         self.check_numeric(f, (x,))
 
-    def test_strided_slice_input(self):
+    def test_strided_slice_input(self, device):
         """Stride-2 slice input - numerics must be correct."""
 
         def f(x):
@@ -777,10 +797,10 @@ class _NestedReductionBase:
             x_norm = x / rms
             return x_norm.reshape(x.shape[0], -1, 16).abs().amax(dim=-1)
 
-        x = torch.randn(32, 4096, device=GPU_TYPE)
+        x = torch.randn(32, 4096, device=device)
         self.check_numeric(f, (x,))
 
-    def test_multi_op_prologue_and_epilogue(self):
+    def test_multi_op_prologue_and_epilogue(self, device):
         """Prologue does mul+add+relu, epilogue does log1p+clamp."""
         B, D, G = 64, 4096, 128
 
@@ -790,15 +810,15 @@ class _NestedReductionBase:
             amax = x_scaled.view(B, D // G, G).abs().amax(dim=-1)
             return torch.clamp(torch.log1p(amax), min=0.0, max=10.0)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
-        bias = torch.randn(D, device=GPU_TYPE)
-        scale = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
+        bias = torch.randn(D, device=device)
+        scale = torch.randn(D, device=device)
         self.check_numeric(f, (x, w, bias, scale))
         self.check_fusion()
 
     @inductor_config.patch(emulate_precision_casts=True)
-    def test_fullres_epilogue_with_multiple_outputs(self):
+    def test_fullres_epilogue_with_multiple_outputs(self, device):
         """Full-res epilogue producing both converted output and scale."""
         B, D, G = 64, 4096, 128
         qmax = 448.0
@@ -811,12 +831,12 @@ class _NestedReductionBase:
             x_quant = (x_groups / scale.unsqueeze(-1)).to(torch.float16)
             return x_quant.view(B, D).float(), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, w))
         self.check_fusion()
 
-    def test_grouped_reduction_with_weight_mul(self):
+    def test_grouped_reduction_with_weight_mul(self, device):
         """Grouped reduction input involves element-wise weight multiply."""
         B, D, G = 128, 4096, 32
 
@@ -826,16 +846,16 @@ class _NestedReductionBase:
             weighted = x * group_weight
             return weighted.view(B, D // G, G).abs().amax(dim=-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
-        gw = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
+        gw = torch.randn(D, device=device)
         self.check_numeric(f, (x, w, gw))
         self.check_fusion()
 
     # ---- Producer-consumer ----
 
     @inductor_config.patch(emulate_precision_casts=True)
-    def test_producer_consumer_rmsnorm_scale(self):
+    def test_producer_consumer_rmsnorm_scale(self, device):
         """RMS norm + amax + converted scale epilogue."""
         B, D, G = 128, 4096, 16
 
@@ -846,14 +866,14 @@ class _NestedReductionBase:
             scale = (amax / 448.0).clamp(min=1e-12).to(torch.float16)
             return scale.float()
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         self.check_numeric(f, (x, w), tol=0.01)
         self.check_fusion()
 
     @inductor_config.patch(emulate_precision_casts=True)
     @parametrize("B", [128, 1])
-    def test_producer_consumer_rmsnorm_quant(self, B):
+    def test_producer_consumer_rmsnorm_quant(self, B, device):
         """RMS norm + amax + scale + full-res convert epilogue."""
         D, G = 4096, 128
         qmax = 448.0
@@ -866,8 +886,8 @@ class _NestedReductionBase:
             x_quant = (x_groups / scale.unsqueeze(-1)).to(torch.float16)
             return x_quant.view(B, D).float(), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, w))
         self.check_fusion()
 
@@ -888,7 +908,7 @@ class _NestedReductionBase:
             "leading_singleton_full",
         ],
     )
-    def test_producer_consumer_residual_rmsnorm_quant(self, weight_layout):
+    def test_producer_consumer_residual_rmsnorm_quant(self, weight_layout, device):
         B, D, G = 128, 2048, 128
         qmax = 448.0
         min_scale = 1.0 / (qmax * 512.0)
@@ -905,8 +925,8 @@ class _NestedReductionBase:
             x_quant = x_scaled.to(torch.float16).view(B, D)
             return x_quant.float(), scales.squeeze(-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        residual = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         weight_shapes = {
             "scalar": (),
             "scalar_1d": (1,),
@@ -921,7 +941,7 @@ class _NestedReductionBase:
             "leading_singleton_full": (1, B, D),
         }
         w = torch.randn(
-            weight_shapes[weight_layout], device=GPU_TYPE, dtype=torch.bfloat16
+            weight_shapes[weight_layout], device=device, dtype=torch.bfloat16
         )
 
         weighted = x.to(torch.bfloat16) * w
@@ -934,7 +954,7 @@ class _NestedReductionBase:
         "B,K,D",
         [(64, 16, 4096), (1, 16, 1024)],
     )
-    def test_fullres_epilogue_small_dim_in_x(self, B, K, D):
+    def test_fullres_epilogue_small_dim_in_x(self, B, K, D, device):
         """Small-dim-in-X full-res consumer falls back."""
 
         def f(x, w):
@@ -942,12 +962,12 @@ class _NestedReductionBase:
             s = (w[:, :, None] * x_normed).sum(dim=1)
             return x_normed + s[:, None, :]
 
-        x = torch.randn(B, K, D, device=GPU_TYPE)
-        w = torch.randn(B, K, device=GPU_TYPE)
+        x = torch.randn(B, K, D, device=device)
+        w = torch.randn(B, K, device=device)
         self.check_numeric(f, (x, w))
         self.check_no_fusion()
 
-    def test_nested_reduction_rejects_shifted_parent_output(self):
+    def test_nested_reduction_rejects_shifted_parent_output(self, device):
         B, D, G = 4, 1024, 16
 
         def f(x):
@@ -956,7 +976,7 @@ class _NestedReductionBase:
             scale = shifted.view(B, D // G, G).abs().amax(dim=-1)
             return y, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_numeric(f, (x,))
         self.check_no_fusion()
 
@@ -969,7 +989,7 @@ class _NestedReductionBase:
     @parametrize("D,G", [(1024, 2), (1024, 16), (4608, 16)])
     @parametrize("benchmark_fusion", [False, True])
     def test_producer_consumer_rmsnorm_interleaved_pair_epilogue(
-        self, D, G, benchmark_fusion
+        self, D, G, benchmark_fusion, device
     ):
         B = 32
 
@@ -981,13 +1001,13 @@ class _NestedReductionBase:
             packed_surrogate = (pairs[..., 0] + 2 * pairs[..., 1]) / scale.unsqueeze(-1)
             return packed_surrogate, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         with inductor_config.patch("benchmark_fusion", benchmark_fusion):
             self.check_nested_matches_unnested(f, (x, weight))
         self.check_fusion(expected_kernels=None if benchmark_fusion else 1)
 
-    def test_nested_reduction_reduced_only_consumer_group_size_two(self):
+    def test_nested_reduction_reduced_only_consumer_group_size_two(self, device):
         B, D, G = 32, 1024, 2
 
         def f(x, weight):
@@ -995,8 +1015,8 @@ class _NestedReductionBase:
             scale = y.view(B, D // G, G).abs().amax(dim=-1)
             return scale * 2
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x, weight))
         self.check_fusion()
 
@@ -1011,7 +1031,7 @@ class _NestedReductionBase:
             "\n\n".join(source_codes)
         )
 
-    def test_standalone_sub_parent_preserves_indirect_index_mask(self):
+    def test_standalone_sub_parent_preserves_indirect_index_mask(self, device):
         B, D = 64, 4608
 
         def f(x, table):
@@ -1023,12 +1043,12 @@ class _NestedReductionBase:
             )
             return table[index] * scale + pairs[..., 1] * scale, scale
 
-        x = torch.ones(B, D, device=GPU_TYPE)
-        table = torch.randn(4, device=GPU_TYPE)
+        x = torch.ones(B, D, device=device)
+        table = torch.randn(4, device=device)
         self._check_sub_parent_indirect_index_mask(f, (x, table))
 
     @parametrize("G", [2, 16])
-    def test_nested_sub_parent_preserves_indirect_index_mask(self, G):
+    def test_nested_sub_parent_preserves_indirect_index_mask(self, G, device):
         B, D = 64, 4608
 
         def f(x, table):
@@ -1039,12 +1059,14 @@ class _NestedReductionBase:
             index = (1e-11 / scale).long().unsqueeze(-1).expand_as(pairs[..., 0])
             return table[index] + pairs[..., 1] / scale.unsqueeze(-1), scale
 
-        x = torch.ones(B, D, device=GPU_TYPE)
-        table = torch.randn(4, device=GPU_TYPE)
+        x = torch.ones(B, D, device=device)
+        table = torch.randn(4, device=device)
         self._check_sub_parent_indirect_index_mask(f, (x, table))
 
     @parametrize("scale_first", (False, True))
-    def test_sub_parent_fusion_is_independent_of_nested_append_order(self, scale_first):
+    def test_sub_parent_fusion_is_independent_of_nested_append_order(
+        self, scale_first, device
+    ):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1055,13 +1077,13 @@ class _NestedReductionBase:
             packed = (pairs[..., 0] + 2 * pairs[..., 1]) / scale.unsqueeze(-1)
             return (scale, packed) if scale_first else (packed, scale)
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x, weight))
         self.check_fusion()
 
     @parametrize("dynamic_axis", ["batch", "reduction"])
-    def test_dynamic_sub_parent_epilogue(self, dynamic_axis):
+    def test_dynamic_sub_parent_epilogue(self, dynamic_axis, device):
         G = 16
 
         def f(x, weight):
@@ -1079,8 +1101,8 @@ class _NestedReductionBase:
         )
         inputs = [
             (
-                torch.randn(B, D, device=GPU_TYPE),
-                torch.randn(D, device=GPU_TYPE),
+                torch.randn(B, D, device=device),
+                torch.randn(D, device=device),
             )
             for B, D in shapes
         ]
@@ -1097,7 +1119,7 @@ class _NestedReductionBase:
         self.assertEqual(metrics.generated_kernel_count, 1)
 
     @parametrize("gate", ["max_fusion_size", "no_fuse_buffer"])
-    def test_sub_parent_append_respects_fusion_gate(self, gate):
+    def test_sub_parent_append_respects_fusion_gate(self, gate, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1122,8 +1144,8 @@ class _NestedReductionBase:
         }
         patch = patches[gate]
         patch["fx_graph_cache"] = False
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         with inductor_config.patch(patch):
             self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
@@ -1135,17 +1157,15 @@ class _NestedReductionBase:
     )
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
     @inductor_config.patch(emulate_precision_casts=True)
-    def test_producer_consumer_rmsnorm_nvfp4_inline_asm(self, B, D, swizzled):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    def test_producer_consumer_rmsnorm_nvfp4_inline_asm(self, B, D, swizzled, device):
         def f(x, weight):
             packed, scale = _rmsnorm_nvfp4(x, weight)
             return packed, _swizzle_scale(scale) if swizzled else scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        w = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        w = torch.randn(D, device=device, dtype=torch.bfloat16)
 
         # inline_asm_elementwise has no eager implementation.
         ref = self.get_unnested_reference(f, (x, w), fullgraph=True)
@@ -1157,17 +1177,15 @@ class _NestedReductionBase:
     @parametrize("B", [1, 128])
     @skipIfRocm
     @skipIfXpu(msg="MXFP4 inline asm requires CUDA")
-    def test_producer_consumer_rmsnorm_mxfp4_inline_asm(self, B):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("MXFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "MXFP4 inline asm requires SM100+")
+    def test_producer_consumer_rmsnorm_mxfp4_inline_asm(self, B, device):
         D, G = 4096, 32
 
         def f(x, weight):
             return _rmsnorm_mxfp4(x, weight, G)
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
 
         # inline_asm_elementwise has no eager implementation.
         expected = self.get_unnested_reference(f, (x, weight), fullgraph=True)
@@ -1175,7 +1193,7 @@ class _NestedReductionBase:
         self.assertEqual(actual, expected)
         self.check_fusion()
 
-    def test_producer_consumer_rejects_broadcast_parent_source(self):
+    def test_producer_consumer_rejects_broadcast_parent_source(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1186,13 +1204,13 @@ class _NestedReductionBase:
             shifted = yg[..., 2].unsqueeze(-1).expand(B, D // G, G // 2)
             return shifted / scale.unsqueeze(-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_producer_consumer_rejects_conflicting_parent_source_index(self):
+    def test_producer_consumer_rejects_conflicting_parent_source_index(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1206,13 +1224,13 @@ class _NestedReductionBase:
             odd = yg[..., 1] / scale.unsqueeze(-1)
             return even, odd, scale, side
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_producer_consumer_sub_parent_mutation(self):
+    def test_producer_consumer_sub_parent_mutation(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight, out):
@@ -1223,9 +1241,9 @@ class _NestedReductionBase:
             out.copy_((pairs[..., 0] + 2 * pairs[..., 1]) / scale.unsqueeze(-1))
             return scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
-        out = torch.empty(B, D // G, G // 2, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
+        out = torch.empty(B, D // G, G // 2, device=device)
         ref_out = torch.empty_like(out)
         expected = f(x, weight, ref_out)
         actual = torch.compile(f, fullgraph=True)(x, weight, out)
@@ -1233,7 +1251,7 @@ class _NestedReductionBase:
         self.assertEqual(out, ref_out)
         self.check_fusion()
 
-    def test_producer_consumer_sub_parent_source_mutated_later(self):
+    def test_producer_consumer_sub_parent_source_mutated_later(self, device):
         B, D, G = 8, 1024, 16
 
         def f(x):
@@ -1245,7 +1263,7 @@ class _NestedReductionBase:
             x.add_(3.0)
             return packed, scale, x
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         ref_x = x.clone()
         expected = f(ref_x)
         actual = torch.compile(f, fullgraph=True)(x)
@@ -1253,7 +1271,7 @@ class _NestedReductionBase:
         self.assertEqual(x, ref_x)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
-    def test_producer_consumer_rejects_sub_parent_grouped_axis_x(self):
+    def test_producer_consumer_rejects_sub_parent_grouped_axis_x(self, device):
         B, K, D = 8, 16, 1024
 
         def f(x, weight):
@@ -1263,12 +1281,12 @@ class _NestedReductionBase:
             packed = pairs[:, :, 0] + 2 * pairs[:, :, 1]
             return packed / scale.unsqueeze(1), scale
 
-        x = torch.randn(B, K, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, K, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.check_no_fusion()
 
-    def test_producer_consumer_rejects_sub_parent_output_reader(self):
+    def test_producer_consumer_rejects_sub_parent_output_reader(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1280,13 +1298,13 @@ class _NestedReductionBase:
             full = even.repeat_interleave(2, dim=-1).view(B, D)
             return even, full, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_numeric(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_rejects_shifted_sub_parent_intermediate(self):
+    def test_producer_consumer_rejects_shifted_sub_parent_intermediate(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1297,13 +1315,13 @@ class _NestedReductionBase:
             even = torch.ops._inductor_test.realize(pairs[..., 0] / scale.unsqueeze(-1))
             return even, torch.roll(even, 1, dims=-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_rejects_transposed_sub_parent_frame(self):
+    def test_producer_consumer_rejects_transposed_sub_parent_frame(self, device):
         B, D, G = 8, 512, 16
 
         def f(x):
@@ -1319,12 +1337,12 @@ class _NestedReductionBase:
             )
             return even, transposed / scale.unsqueeze(-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_rejects_shifted_reduced_source(self):
+    def test_producer_consumer_rejects_shifted_reduced_source(self, device):
         B, D, G = 4, 1024, 16
 
         def f(x):
@@ -1339,12 +1357,12 @@ class _NestedReductionBase:
                 scale,
             )
 
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         self.check_nested_matches_unnested(f, (x,))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_producer_consumer_sub_parent_intermediate(self):
+    def test_producer_consumer_sub_parent_intermediate(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1355,12 +1373,12 @@ class _NestedReductionBase:
             even = torch.ops._inductor_test.realize(pairs[..., 0] / scale.unsqueeze(-1))
             return even + 1, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.check_fusion()
 
-    def test_producer_consumer_broadcasts_outer_reduction_output(self):
+    def test_producer_consumer_broadcasts_outer_reduction_output(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -1376,12 +1394,14 @@ class _NestedReductionBase:
             ) / scale.unsqueeze(-1)
             return packed, scale, row_sum
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
     @parametrize("shared_external_source", [False, True])
-    def test_producer_consumer_inlined_parent_full_source(self, shared_external_source):
+    def test_producer_consumer_inlined_parent_full_source(
+        self, shared_external_source, device
+    ):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1399,8 +1419,8 @@ class _NestedReductionBase:
                 packed = pairs[..., 0] + 2 * pairs[..., 1]
             return packed, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         expected = f(x, weight)
         actual, sources = run_and_get_code(torch.compile(f), x, weight)
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
@@ -1414,7 +1434,7 @@ class _NestedReductionBase:
             3 if self.force_persistent_outer_reduction is False else 2,
         )
 
-    def test_producer_consumer_lane_fold_splits_computed_value(self):
+    def test_producer_consumer_lane_fold_splits_computed_value(self, device):
         """Lanes split the normalized value once, not the raw x and w loads."""
         B, D, G = 32, 1024, 16
 
@@ -1426,8 +1446,8 @@ class _NestedReductionBase:
             inv = scale.reciprocal().unsqueeze(-1)
             return pairs[..., 0] * inv, pairs[..., 1] * inv, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         expected = self.get_unnested_reference(f, (x, weight))
         actual, sources = run_and_get_code(torch.compile(f), x, weight)
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
@@ -1438,7 +1458,7 @@ class _NestedReductionBase:
             "[1, (R0_BLOCK//2), 2]"
         ).run("\n".join(sources))
 
-    def test_producer_consumer_independent_sub_parent_source(self):
+    def test_producer_consumer_independent_sub_parent_source(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight, z):
@@ -1448,13 +1468,13 @@ class _NestedReductionBase:
             pairs = yg.view(B, D // G, G // 2, 2)
             return (pairs[..., 0] + 2 * pairs[..., 1] + z) / scale.unsqueeze(-1)
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
-        z = torch.randn(B, D // G, G // 2, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
+        z = torch.randn(B, D // G, G // 2, device=device)
         self.check_nested_matches_unnested(f, (x, weight, z))
         self.check_fusion()
 
-    def test_producer_consumer_rejects_shifted_inlined_parent_full_source(self):
+    def test_producer_consumer_rejects_shifted_inlined_parent_full_source(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1465,13 +1485,13 @@ class _NestedReductionBase:
             shifted = source[..., 2].unsqueeze(-1).expand(B, D // G, G // 2)
             return shifted / scale.unsqueeze(-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_producer_consumer_rejects_sub_parent_output_fullres_reader(self):
+    def test_producer_consumer_rejects_sub_parent_output_fullres_reader(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1484,13 +1504,13 @@ class _NestedReductionBase:
             full = torch.stack([even, odd], dim=-1).view(B, D)
             return even, odd, full, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_rejects_sub_parent_output_reduction_reader(self):
+    def test_producer_consumer_rejects_sub_parent_output_reduction_reader(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -1503,18 +1523,16 @@ class _NestedReductionBase:
             reduced = even.sum(dim=-1) + odd.sum(dim=-1)
             return even, odd, reduced, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        weight = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        weight = torch.randn(D, device=device)
         self.check_nested_matches_unnested(f, (x, weight))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_standalone_nvfp4_inline_asm(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_standalone_nvfp4_inline_asm(self, device):
         B, D, G = 32, 4096, 16
 
         def f(x):
@@ -1536,7 +1554,7 @@ class _NestedReductionBase:
             )
             return packed.to(torch.uint8).view(B, D // 2), scale.view(B, D // G)
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
 
         ref = self.get_unnested_reference(f, (x,), fullgraph=True)
         act = torch.compile(f, fullgraph=True)(x)
@@ -1546,10 +1564,8 @@ class _NestedReductionBase:
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_standalone_nvfp4_inline_asm_rejects_fullres_reader(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_standalone_nvfp4_inline_asm_rejects_fullres_reader(self, device):
         B, D, G = 32, 4096, 16
 
         def f(x):
@@ -1575,7 +1591,7 @@ class _NestedReductionBase:
             extra = (even.repeat_interleave(2, dim=-1) + 1.0).view(B, D)
             return packed.to(torch.uint8).view(B, D // 2), scale.view(B, D // G), extra
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         ref = self.get_unnested_reference(f, (x,), fullgraph=True)
         act = torch.compile(f, fullgraph=True)(x)
         self.assertEqual(act[0], ref[0])
@@ -1585,7 +1601,7 @@ class _NestedReductionBase:
 
     # Cover non-power-of-two X and R extents.
     @parametrize("B,D,G", [(32, 1024, 16), (1, 16, 16), (3, 16, 16), (3, 72, 24)])
-    def test_standalone_sub_parent_epilogue(self, B, D, G):
+    def test_standalone_sub_parent_epilogue(self, B, D, G, device):
         def f(x):
             xg = x.view(B, D // G, G)
             amax = xg.float().abs().amax(dim=-1)
@@ -1596,12 +1612,12 @@ class _NestedReductionBase:
             odd = ((xg[..., 1].float() / scale_f).to(torch.float16) - 1.0).float()
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
     @parametrize("dynamic_axis", ["batch", "reduction"])
-    def test_dynamic_standalone_sub_parent_epilogue(self, dynamic_axis):
+    def test_dynamic_standalone_sub_parent_epilogue(self, dynamic_axis, device):
         B, D = 4, 512
 
         def f(x):
@@ -1619,8 +1635,7 @@ class _NestedReductionBase:
             else [(B, dim) for dim in (510, 768, 1022)]
         )
         inputs = [
-            torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
-            for shape in shapes
+            torch.randn(shape, device=device, dtype=torch.bfloat16) for shape in shapes
         ]
         torch._dynamo.mark_dynamic(inputs[0], 0 if dynamic_axis == "batch" else 1)
         compiled = torch.compile(f, fullgraph=True)
@@ -1629,7 +1644,9 @@ class _NestedReductionBase:
         self.check_fusion()
 
     @parametrize("dynamic_axis", [None, "batch", "feature"])
-    def test_pointwise_producer_standalone_sub_parent_epilogue(self, dynamic_axis):
+    def test_pointwise_producer_standalone_sub_parent_epilogue(
+        self, dynamic_axis, device
+    ):
         B, D, G = 4, 512, 16
 
         def f(x):
@@ -1647,8 +1664,7 @@ class _NestedReductionBase:
             "feature": [(B, dim) for dim in (512, 768, 1024)],
         }[dynamic_axis]
         inputs = [
-            torch.randn(shape, device=GPU_TYPE, dtype=torch.bfloat16)
-            for shape in shapes
+            torch.randn(shape, device=device, dtype=torch.bfloat16) for shape in shapes
         ]
         if dynamic_axis is not None:
             torch._dynamo.mark_dynamic(inputs[0], 0 if dynamic_axis == "batch" else 1)
@@ -1658,7 +1674,7 @@ class _NestedReductionBase:
             self.assertEqual(compiled(x), f(x), atol=1e-2, rtol=1e-2)
         self.check_fusion()
 
-    def test_independent_sub_parent_source(self):
+    def test_independent_sub_parent_source(self, device):
         B, D = 4, 512
 
         def f(x, z):
@@ -1671,12 +1687,12 @@ class _NestedReductionBase:
             odd = (x_pairs[..., 1] + y_pairs[..., 1]).float() / scale
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         z = torch.randn_like(x)
         self.check_nested_matches_unnested(f, (x, z))
         self.check_fusion()
 
-    def test_cat_producer_standalone_sub_parent_epilogue(self):
+    def test_cat_producer_standalone_sub_parent_epilogue(self, device):
         B, D = 4, 512
 
         def f(x, y):
@@ -1691,12 +1707,12 @@ class _NestedReductionBase:
                 scale,
             )
 
-        x = torch.randn(B, D // 2, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D // 2, device=device, dtype=torch.bfloat16)
         y = torch.randn_like(x)
         self.check_nested_matches_unnested(f, (x, y))
         self.check_fusion()
 
-    def _standalone_sub_parent_graph(self, B=32, D=1024, G=16):
+    def _standalone_sub_parent_graph(self, B=32, D=1024, G=16, *, device):
         def f(x):
             xg = x.view(B, D // G, G)
             amax = xg.float().abs().amax(dim=-1)
@@ -1707,9 +1723,9 @@ class _NestedReductionBase:
             odd = ((xg2[..., 1].float() / sf).to(torch.float16) - 1.0).float()
             return even, odd, scale
 
-        return f, torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        return f, torch.randn(B, D, device=device, dtype=torch.bfloat16)
 
-    def test_standalone_sub_parent_has_staged_identity(self):
+    def test_standalone_sub_parent_has_staged_identity(self, device):
         from torch._inductor.scheduler import FusedStagedReduction
 
         saw_staged_reduction = False
@@ -1722,7 +1738,7 @@ class _NestedReductionBase:
             saw_staged_reduction = True
             return nodes
 
-        f, x = self._standalone_sub_parent_graph()
+        f, x = self._standalone_sub_parent_graph(device=device)
         with inductor_config.patch(
             _post_fusion_custom_pass=check_fusion,
             fx_graph_cache=False,
@@ -1731,11 +1747,11 @@ class _NestedReductionBase:
         self.assertTrue(saw_staged_reduction)
         self.check_fusion()
 
-    def test_standalone_sub_parent_rejects_incompatible_reduction(self):
+    def test_standalone_sub_parent_rejects_incompatible_reduction(self, device):
         from torch._inductor.scheduler import FusedStagedReduction
 
-        f, x = self._standalone_sub_parent_graph()
-        z = torch.randn(32 * 1024 // 16, 16, device=GPU_TYPE)
+        f, x = self._standalone_sub_parent_graph(device=device)
+        z = torch.randn(32 * 1024 // 16, 16, device=device)
         saw_staged_reduction = False
 
         def g(x, z):
@@ -1758,11 +1774,11 @@ class _NestedReductionBase:
             self.check_numeric(g, (x, z))
         self.assertTrue(saw_staged_reduction)
 
-    def test_looped_standalone_sub_parent_large_group(self):
+    def test_looped_standalone_sub_parent_large_group(self, device):
         if self.force_persistent_outer_reduction is not False:
             self.skipTest("requires a looped reduction")
 
-        f, x = self._standalone_sub_parent_graph(B=8, D=16384, G=16384)
+        f, x = self._standalone_sub_parent_graph(B=8, D=16384, G=16384, device=device)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
@@ -1772,24 +1788,24 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_standalone_sub_parent_declines_benchmark_fusion(self):
+    def test_standalone_sub_parent_declines_benchmark_fusion(self, device):
         # benchmark_fusion re-expands a group through generic scheduling, which
         # cannot represent the epilogue's derived group. The group must decline
         # benchmarking and still emit the staged kernel, not abort the compile.
         # Deliberately does not assert codegen_nested_reduction: benchmarking
         # times real kernels, so an unrelated pair winning or losing on noise
         # can change whether the group forms. Not aborting is the contract.
-        f, x = self._standalone_sub_parent_graph()
+        f, x = self._standalone_sub_parent_graph(device=device)
         ref = f(x)
         with inductor_config.patch({"benchmark_fusion": True}):
             act = torch.compile(f, fullgraph=True)(x)
         self.assertEqual(act, ref, atol=1e-2, rtol=1e-2)
 
-    def test_standalone_sub_parent_declines_combo_kernel(self):
+    def test_standalone_sub_parent_declines_combo_kernel(self, device):
         # Same for combo kernels. An independent same-shaped reduction gives
         # combo grouping something to try to combine the sub-parent node with.
-        f, x = self._standalone_sub_parent_graph()
-        z = torch.randn(32, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        f, x = self._standalone_sub_parent_graph(device=device)
+        z = torch.randn(32, 1024, device=device, dtype=torch.bfloat16)
 
         def g(x, z):
             return f(x), (z.float() ** 2).sum(dim=-1)
@@ -1802,14 +1818,14 @@ class _NestedReductionBase:
         self.assertEqual(act, ref, atol=1e-2, rtol=1e-2)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
-    def test_producer_consumer_mxfp6_four_to_three_pack(self):
+    def test_producer_consumer_mxfp6_four_to_three_pack(self, device):
         B, D, G = (
             (8, 16384, 16384)
             if self.force_persistent_outer_reduction is False
             else (32, 1024, 32)
         )
         values = torch.tensor(
-            [-1.5, -0.75, 0.25, 1.5], device=GPU_TYPE, dtype=torch.bfloat16
+            [-1.5, -0.75, 0.25, 1.5], device=device, dtype=torch.bfloat16
         )
         x = values.repeat(B, D // values.numel())
 
@@ -1826,23 +1842,23 @@ class _NestedReductionBase:
             "triton.coalesce_tiling_analysis": False,
         }
     )
-    def test_rmsnorm_factor4_three_output_epilogue(self):
+    def test_rmsnorm_factor4_three_output_epilogue(self, device):
         B, D, G = 8, 4096, 32
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(
             _rmsnorm_factor4_three_output_epilogue, (x, weight, G)
         )
         self.check_fusion()
 
-    def test_dynamic_batch_mxfp6_four_to_three_pack(self):
+    def test_dynamic_batch_mxfp6_four_to_three_pack(self, device):
         D = 1024
 
         def f(x):
             return _mxfp6_four_to_three_quantize(x, 32)
 
         inputs = [
-            torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16) for B in (8, 13)
+            torch.randn(B, D, device=device, dtype=torch.bfloat16) for B in (8, 13)
         ]
         for x in inputs:
             torch._dynamo.mark_static(x, 1)
@@ -1857,7 +1873,7 @@ class _NestedReductionBase:
             self.assertEqual(compiled(x), ref, atol=1e-2, rtol=1e-2)
         self.check_fusion()
 
-    def test_producer_consumer_mxfp6_four_to_three_pack_exact(self):
+    def test_producer_consumer_mxfp6_four_to_three_pack_exact(self, device):
         """Use an exact scale of one to compare eager packing bit-for-bit."""
         B, D, G = 32, 1024, 32
 
@@ -1867,7 +1883,7 @@ class _NestedReductionBase:
             values = (xg / scale.unsqueeze(-1)).round().to(torch.int32) & 0x3F
             return _mxfp6_pack_four_to_three(values).view(B, D // 4, 3), scale
 
-        group = torch.arange(G, device=GPU_TYPE, dtype=torch.float32) % 17 - 8
+        group = torch.arange(G, device=device, dtype=torch.float32) % 17 - 8
         x = group.repeat(B, D // G).view(B, D).contiguous()
         x[:, ::G] = 8.0  # pin the group max so the scale is exactly 1.0
 
@@ -1878,7 +1894,7 @@ class _NestedReductionBase:
         self.assertEqual(actual[1], expected[1], atol=0, rtol=0)
         self.check_fusion()
 
-    def test_looped_internal_source_uses_second_pass(self):
+    def test_looped_internal_source_uses_second_pass(self, device):
         B, D = 8, 16384
 
         def f(x):
@@ -1888,7 +1904,7 @@ class _NestedReductionBase:
             scale = scale.unsqueeze(-1)
             return pairs[..., 0] / scale, pairs[..., 1] / scale
 
-        self._check_looped_internal_source(f, (B, D), expected_passes=2)
+        self._check_looped_internal_source(f, device, (B, D), expected_passes=2)
 
     add_skip_condition(
         test_looped_internal_source_uses_second_pass,
@@ -1896,7 +1912,7 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_looped_internal_source_uses_reduced_output(self):
+    def test_looped_internal_source_uses_reduced_output(self, device):
         B, D = 8, 16384
 
         def f(x):
@@ -1908,7 +1924,7 @@ class _NestedReductionBase:
             pairs = source.view(B, D // 2, 2)
             return pairs[..., 0] + 1, pairs[..., 1] + 2
 
-        self._check_looped_internal_source(f, (B, D), expected_passes=2)
+        self._check_looped_internal_source(f, device, (B, D), expected_passes=2)
 
     add_skip_condition(
         test_looped_internal_source_uses_reduced_output,
@@ -1916,7 +1932,7 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_looped_internal_source_reuses_final_reduction_pass(self):
+    def test_looped_internal_source_reuses_final_reduction_pass(self, device):
         B, D = 8, 16384
 
         def f(x):
@@ -1928,7 +1944,7 @@ class _NestedReductionBase:
             pairs = source.view(B, D // 2, 2)
             return pairs[..., 0] + 2, pairs[..., 1] + 3, post_reduction
 
-        self._check_looped_internal_source(f, (B, D), expected_passes=2)
+        self._check_looped_internal_source(f, device, (B, D), expected_passes=2)
 
     add_skip_condition(
         test_looped_internal_source_reuses_final_reduction_pass,
@@ -1936,7 +1952,7 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_looped_internal_source_closes_final_reduction_pass(self):
+    def test_looped_internal_source_closes_final_reduction_pass(self, device):
         B, D = 8, 16384
 
         def f(x):
@@ -1949,7 +1965,7 @@ class _NestedReductionBase:
             pairs = source.view(B, D // 2, 2)
             return pairs[..., 0] / scale, pairs[..., 1] / scale
 
-        self._check_looped_internal_source(f, (B, D), expected_passes=3)
+        self._check_looped_internal_source(f, device, (B, D), expected_passes=3)
 
     add_skip_condition(
         test_looped_internal_source_closes_final_reduction_pass,
@@ -1958,13 +1974,15 @@ class _NestedReductionBase:
     )
 
     @parametrize("shifted", [False, True])
-    def test_producer_consumer_mxfp6_preshuffled_four_to_three_pack(self, shifted):
+    def test_producer_consumer_mxfp6_preshuffled_four_to_three_pack(
+        self, shifted, device
+    ):
         B, D = 128, 384
 
         def f(x):
             return _mxfp6_preshuffled_quantize(x, shifted)
 
-        x = (torch.arange(B * D, device=GPU_TYPE) % 29 - 14).to(torch.bfloat16).view(
+        x = (torch.arange(B * D, device=device) % 29 - 14).to(torch.bfloat16).view(
             B, D
         ) / 4
         expected = self.get_unnested_reference(f, (x,))
@@ -1979,13 +1997,13 @@ class _NestedReductionBase:
             self.check_fusion()
 
     @parametrize("shifted", [False, True])
-    def test_producer_consumer_mxfp6_pack_scale_swizzle(self, shifted):
+    def test_producer_consumer_mxfp6_pack_scale_swizzle(self, shifted, device):
         B, D = 128, 384
 
         def f(x):
             return _mxfp6_pack_scale_swizzle(x, shifted=shifted)
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.float16)
+        x = torch.randn(B, D, device=device, dtype=torch.float16)
         expected = self.get_unnested_reference(f, (x,))
         actual = torch.compile(f, fullgraph=True)(x)
         self.assertEqual(actual, expected)
@@ -1994,7 +2012,7 @@ class _NestedReductionBase:
             return
         self.check_fusion()
 
-    def test_producer_consumer_mxfp6_rejects_shifted_intermediate(self):
+    def test_producer_consumer_mxfp6_rejects_shifted_intermediate(self, device):
         B, D, G = 32, 1024, 32
 
         def f(x):
@@ -2016,11 +2034,11 @@ class _NestedReductionBase:
             low = torch.roll(low, 1, -1)
             return torch.stack((low, middle, high), dim=-1).to(torch.uint8), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_mxfp6_rejects_nontrailing_output_lane(self):
+    def test_producer_consumer_mxfp6_rejects_nontrailing_output_lane(self, device):
         B, D, G = 32, 1024, 32
 
         def f(x):
@@ -2033,11 +2051,11 @@ class _NestedReductionBase:
             high = ((values[..., 2] >> 4) & 0x03) | (values[..., 3] << 2)
             return torch.stack((low, middle, high), dim=-2).to(torch.uint8), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_non_leaf_epilogue_fallback()
 
-    def test_producer_consumer_mxfp6_rejects_source_read_by_reduction(self):
+    def test_producer_consumer_mxfp6_rejects_source_read_by_reduction(self, device):
         B, D, G = 32, 1024, 32
 
         def f(x):
@@ -2050,14 +2068,16 @@ class _NestedReductionBase:
             return _mxfp6_pack_four_to_three(values), reduced
 
         values = torch.tensor(
-            [-1.5, -0.75, 0.25, 1.5], device=GPU_TYPE, dtype=torch.bfloat16
+            [-1.5, -0.75, 0.25, 1.5], device=device, dtype=torch.bfloat16
         )
         x = values.repeat(B, D // values.numel())
         self.check_nested_matches_unnested(f, (x,))
         self.check_no_fusion()
 
     @parametrize("prologue_kind", ["output", "realized"])
-    def test_nested_sub_parent_rejects_parent_prologue_source(self, prologue_kind):
+    def test_nested_sub_parent_rejects_parent_prologue_source(
+        self, prologue_kind, device
+    ):
         B, G = 32, 16
         D = 4096 if self.force_persistent_outer_reduction is False else 512
 
@@ -2075,13 +2095,13 @@ class _NestedReductionBase:
             return (*outputs, prologue) if prologue_kind == "output" else outputs
 
         args = (
-            torch.randn(B, D, dtype=torch.bfloat16, device=GPU_TYPE),
-            torch.randn(D, dtype=torch.bfloat16, device=GPU_TYPE),
+            torch.randn(B, D, dtype=torch.bfloat16, device=device),
+            torch.randn(D, dtype=torch.bfloat16, device=device),
         )
         self.check_nested_matches_unnested(f, args)
         self.check_fusion(expected_kernels=2)
 
-    def test_nested_sub_parent_parent_stage_sibling_source(self):
+    def test_nested_sub_parent_parent_stage_sibling_source(self, device):
         # The sub-parent plan declines this topology, but so does the staged
         # fusion gate, so the kernel count below does not isolate the planner
         # guard; test_inductor_scheduler.py covers that directly.
@@ -2104,20 +2124,20 @@ class _NestedReductionBase:
             return even, odd, scale, prologue
 
         args = (
-            torch.randn(B, D, dtype=torch.bfloat16, device=GPU_TYPE),
-            torch.randn(D, dtype=torch.bfloat16, device=GPU_TYPE),
+            torch.randn(B, D, dtype=torch.bfloat16, device=device),
+            torch.randn(D, dtype=torch.bfloat16, device=device),
         )
         self.check_nested_matches_unnested(f, args)
         self.assertGreaterEqual(metrics.generated_kernel_count, 2)
 
-    def test_mxfp6_internal_source_full_resolution_fork(self):
-        x = torch.randn(32, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+    def test_mxfp6_internal_source_full_resolution_fork(self, device):
+        x = torch.randn(32, 1024, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(
             _mxfp6_internal_source_full_resolution_fork, (x,)
         )
         self.check_fusion()
 
-    def test_looped_mxfp6_rejects_source_before_reduction(self):
+    def test_looped_mxfp6_rejects_source_before_reduction(self, device):
         if self.force_persistent_outer_reduction is not False:
             self.skipTest("requires a looped reduction")
 
@@ -2131,7 +2151,7 @@ class _NestedReductionBase:
             scale = reduction_input.abs().amax(dim=-1)
             return _mxfp6_pack_four_to_three(source), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_no_fusion()
 
@@ -2141,7 +2161,7 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_looped_mxfp6_rejects_source_chain_used_by_reduction(self):
+    def test_looped_mxfp6_rejects_source_chain_used_by_reduction(self, device):
         if self.force_persistent_outer_reduction is not False:
             self.skipTest("requires a looped reduction")
 
@@ -2155,7 +2175,7 @@ class _NestedReductionBase:
             pairs = source.view(B, D // 2, 2)
             return pairs[..., 0], pairs[..., 1], scale, sibling
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_no_fusion()
 
@@ -2165,7 +2185,7 @@ class _NestedReductionBase:
         "requires a looped reduction",
     )
 
-    def test_standalone_sub_parent_rejects_output_fullres_reader(self):
+    def test_standalone_sub_parent_rejects_output_fullres_reader(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -2177,11 +2197,11 @@ class _NestedReductionBase:
             full = torch.stack([even, odd], dim=-1).view(B, D)
             return even, odd, full, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_non_leaf_epilogue_fallback()
 
-    def test_standalone_sub_parent_rejects_output_reduction_reader(self):
+    def test_standalone_sub_parent_rejects_output_reduction_reader(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -2193,11 +2213,11 @@ class _NestedReductionBase:
             reduced = even.sum(dim=-1) + odd.sum(dim=-1)
             return even, odd, reduced, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_non_leaf_epilogue_fallback()
 
-    def test_standalone_sub_parent_leaves_incompatible_reader_unfused(self):
+    def test_standalone_sub_parent_leaves_incompatible_reader_unfused(self, device):
         B, D = 4, 512
 
         def f(x):
@@ -2208,12 +2228,12 @@ class _NestedReductionBase:
             side = torch.sin(even[:, ::2])
             return even, odd, side, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertEqual(metrics.generated_kernel_count, 2)
 
-    def test_standalone_sub_parent_multidimensional_reduction(self):
+    def test_standalone_sub_parent_multidimensional_reduction(self, device):
         B, C, D = 4, 4, 16
 
         def f(x):
@@ -2226,11 +2246,11 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / scale_f
             return even, odd, scale
 
-        x = torch.randn(B, C, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, C, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
-    def test_standalone_sub_parent_rejects_mismatched_parent_coordinates(self):
+    def test_standalone_sub_parent_rejects_mismatched_parent_coordinates(self, device):
         def f(x):
             parent = torch.as_strided(x, (2, 6, 8), (100, 10, 1))
             scale = (parent.float().abs().amax(dim=-1) / 6.0).clamp(
@@ -2241,11 +2261,11 @@ class _NestedReductionBase:
             scale_f = scale.reshape(3, 4, 1)
             return even.float() / scale_f, odd.float() / scale_f, scale
 
-        x = torch.randn(256, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(256, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.check_no_fusion()
 
-    def test_standalone_sub_parent_rejects_offset_source(self):
+    def test_standalone_sub_parent_rejects_offset_source(self, device):
         B, D = 4, 16
 
         def f(storage):
@@ -2258,11 +2278,11 @@ class _NestedReductionBase:
                 scale,
             )
 
-        storage = torch.randn(B * (D + 1), device=GPU_TYPE, dtype=torch.bfloat16)
+        storage = torch.randn(B * (D + 1), device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (storage,))
         self.check_no_fusion()
 
-    def test_standalone_sub_parent_mismatched_masked_source(self):
+    def test_standalone_sub_parent_mismatched_masked_source(self, device):
         B, D = 4, 16
 
         def f(x):
@@ -2278,11 +2298,11 @@ class _NestedReductionBase:
                 scale,
             )
 
-        x = torch.randn(B, D - 2, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D - 2, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.check_fusion()
 
-    def test_standalone_sub_parent_masked_group_source_falls_back(self):
+    def test_standalone_sub_parent_masked_group_source_falls_back(self, device):
         B, D, G = 2, 48, 16
 
         def f(x):
@@ -2292,12 +2312,12 @@ class _NestedReductionBase:
             pairs = groups.view(B, D // G, G // 2, 2)
             return pairs[..., 0].float() / padded_scale.unsqueeze(-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.check_no_fusion()
         self.assertEqual(metrics.generated_kernel_count, 2)
 
-    def test_standalone_sub_parent_rejects_same_buffer_scalar(self):
+    def test_standalone_sub_parent_rejects_same_buffer_scalar(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -2311,12 +2331,12 @@ class _NestedReductionBase:
             odd = xg[..., 1].float() / scale_f - scalar
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.check_no_fusion()
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_standalone_sub_parent_rejects_shared_broadcast_source(self):
+    def test_standalone_sub_parent_rejects_shared_broadcast_source(self, device):
         B, D = 4, 16
 
         # A normalized dep cannot recover which nontrivial domain was broadcast.
@@ -2330,12 +2350,12 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / scale[:, None] - row
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        row = torch.randn(B, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        row = torch.randn(B, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x, row))
         self.check_no_fusion()
 
-    def test_standalone_sub_parent_parent_only_broadcast_source(self):
+    def test_standalone_sub_parent_parent_only_broadcast_source(self, device):
         B, D = 4, 16
 
         def f(x, row):
@@ -2347,12 +2367,12 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / scale[:, None]
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        row = torch.randn(B, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        row = torch.randn(B, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x, row))
         self.check_fusion()
 
-    def test_standalone_sub_parent_shared_scalar_source(self):
+    def test_standalone_sub_parent_shared_scalar_source(self, device):
         B, D = 4, 16
 
         def f(x, scalar):
@@ -2364,12 +2384,12 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / scale[:, None] - scalar
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        scalar = torch.tensor(2.0, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        scalar = torch.tensor(2.0, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x, scalar))
         self.check_fusion()
 
-    def test_standalone_sub_parent_rejects_ambiguous_source_load(self):
+    def test_standalone_sub_parent_rejects_ambiguous_source_load(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -2383,13 +2403,13 @@ class _NestedReductionBase:
             odd = xg[..., 1].float() / scale_f
             return even, odd, scale, side
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         # A persistent tile can fuse the fixed-lane side output, but the
         # incompatible even/odd consumers must retain a separate kernel.
         self.check_non_leaf_epilogue_fallback()
 
-    def test_standalone_sub_parent_rejects_shifted_reduction_output(self):
+    def test_standalone_sub_parent_rejects_shifted_reduction_output(self, device):
         B, D = 4, 512
 
         def f(x):
@@ -2400,12 +2420,12 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / shifted_scale
             return even, odd, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_numeric(f, (x,))
         self.check_no_fusion()
         self.assertGreater(metrics.generated_kernel_count, 1)
 
-    def test_standalone_sub_parent_rejects_transposed_sibling_frame(self):
+    def test_standalone_sub_parent_rejects_transposed_sibling_frame(self, device):
         B, D, G = 8, 512, 16
 
         def f(x):
@@ -2418,12 +2438,12 @@ class _NestedReductionBase:
             )
             return even, transposed.float() / scale.unsqueeze(-1), scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.check_non_leaf_epilogue_fallback()
 
-    def test_standalone_sub_parent_allows_reduced_sibling_source(self):
+    def test_standalone_sub_parent_allows_reduced_sibling_source(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, y):
@@ -2437,14 +2457,14 @@ class _NestedReductionBase:
             side = yg[..., 0].float() + scale
             return even, odd, side, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         y = torch.randn_like(x)
         self.check_nested_matches_unnested(f, (x, y))
         self.check_fusion()
 
     # TODO: Reduce the looped full-resolution plus sub-parent form from three
     # passes to two.
-    def test_standalone_sub_parent_allows_fullres_sibling(self):
+    def test_standalone_sub_parent_allows_fullres_sibling(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x):
@@ -2456,11 +2476,11 @@ class _NestedReductionBase:
             odd = pairs[..., 1].float() / scale.unsqueeze(-1)
             return even, odd, full, scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
         self.check_nested_matches_unnested(f, (x,))
         self.check_fusion()
 
-    def test_standalone_sub_parent_mutation(self):
+    def test_standalone_sub_parent_mutation(self, device):
         B, D, G = 32, 1024, 16
 
         def f(x, out):
@@ -2470,8 +2490,8 @@ class _NestedReductionBase:
             out.copy_(pairs[..., 0].float() / scale.unsqueeze(-1))
             return scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        out = torch.empty(B, D // G, G // 2, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        out = torch.empty(B, D // G, G // 2, device=device)
         ref_out = torch.empty_like(out)
         ref_scale = f(x, ref_out)
         act_scale = torch.compile(f, fullgraph=True)(x, out)
@@ -2479,7 +2499,7 @@ class _NestedReductionBase:
         self.assertEqual(out, ref_out, atol=1e-2, rtol=1e-2)
         self.check_fusion()
 
-    def test_standalone_sub_parent_rejects_shared_mutation_target(self):
+    def test_standalone_sub_parent_rejects_shared_mutation_target(self, device):
         """Two epilogues storing into one destination cannot both be hoisted."""
         B, D, G = 32, 1024, 16
 
@@ -2491,8 +2511,8 @@ class _NestedReductionBase:
             out[..., 4:].copy_(pairs[..., 1].float()[..., 4:] / scale.unsqueeze(-1))
             return scale
 
-        x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-        out = torch.randn(B, D // G, G // 2, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+        out = torch.randn(B, D // G, G // 2, device=device)
         ref_out = out.clone()
         ref_scale = f(x, ref_out)
         act_scale = torch.compile(f, fullgraph=True)(x, out)
@@ -2500,7 +2520,7 @@ class _NestedReductionBase:
         self.assertEqual(out, ref_out, atol=1e-2, rtol=1e-2)
         self.check_no_fusion()
 
-    def test_fullres_x_epilogue_rejects_intermediate_dependency(self):
+    def test_fullres_x_epilogue_rejects_intermediate_dependency(self, device):
         """Do not fuse a full-res consumer before its extra producer."""
         B, K, D = 16, 16, 1024
 
@@ -2510,12 +2530,12 @@ class _NestedReductionBase:
             row_sum = torch.ops._inductor_test.realize(s.sum(dim=-1, keepdim=True))
             return x_normed + s[:, None, :] + row_sum[:, None, :]
 
-        x = torch.randn(B, K, D, device=GPU_TYPE)
-        w = torch.randn(B, K, device=GPU_TYPE)
+        x = torch.randn(B, K, D, device=device)
+        w = torch.randn(B, K, device=device)
         self.check_numeric(f, (x, w))
         self.check_no_fusion()
 
-    def test_epilogue_rejects_intermediate_dependency(self):
+    def test_epilogue_rejects_intermediate_dependency(self, device):
         """Do not fuse a pointwise epilogue before another dependent node."""
         from torch._inductor.scheduler import FusedNestedReductions
 
@@ -2540,8 +2560,8 @@ class _NestedReductionBase:
             self.assertEqual(node2_pointwise, [])
             return nodes
 
-        x = torch.randn(B, D, device=GPU_TYPE)
-        w = torch.randn(D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
+        w = torch.randn(D, device=device)
         with inductor_config.patch(
             _post_fusion_custom_pass=check_reduction_fusion,
             fx_graph_cache=False,
@@ -2558,16 +2578,16 @@ class _NestedReductionBase:
         self.assertEqual(metrics.codegen_nested_reduction, 0)
 
     @parametrize("G", [17, 2048])
-    def test_reject_bad_group_size(self, G):
+    def test_reject_bad_group_size(self, G, device):
         """Non-power-of-2 or too-large group_size must not fuse."""
         D = G * 4
 
         def f(x):
             return _rmsnorm(x).reshape(4, -1, G).abs().amax(dim=-1)
 
-        self._check_rejected(f, (torch.randn(4, D, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(4, D, device=device),))
 
-    def test_two_grouped_stages_differing_group_size(self):
+    def test_two_grouped_stages_differing_group_size(self, device):
         """Planning a second grouped stage asks a min-block tiling question about
         an outer node that is already staged. Its [X, R/G] body has no split in
         the parent's (numel, rnumel) frame, so the planner must skip coalescing
@@ -2580,14 +2600,14 @@ class _NestedReductionBase:
             g2 = n.reshape(B, D // G2, G2).abs().amax(dim=-1)
             return n.reshape(B, D // G1, G1) / g1.unsqueeze(-1), g1, g2
 
-        args = (torch.randn(B, D, device=GPU_TYPE), torch.randn(D, device=GPU_TYPE))
+        args = (torch.randn(B, D, device=device), torch.randn(D, device=device))
         self.check_nested_matches_unnested(f, args)
 
-    def test_small_outer_reduction_fuses(self):
-        self._norm_block_reduce(_rmsnorm, "amax", 4, 128, 16)
+    def test_small_outer_reduction_fuses(self, device):
+        self._norm_block_reduce(_rmsnorm, "amax", 4, 128, 16, device)
 
     @parametrize("reduce_fn,G", [("argmax", 128), ("var", 128)])
-    def test_reject_unsupported_reduction_type(self, reduce_fn, G):
+    def test_reject_unsupported_reduction_type(self, reduce_fn, G, device):
         """argmax/var need special accumulator handling."""
         rfn = getattr(torch.Tensor, reduce_fn)
         kw = {"correction": 0} if reduce_fn == "var" else {}
@@ -2595,17 +2615,17 @@ class _NestedReductionBase:
         def f(x):
             return rfn(_rmsnorm(x).reshape(4, -1, G), dim=-1, **kw)
 
-        self._check_rejected(f, (torch.randn(4, 4096, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(4, 4096, device=device),))
 
-    def test_reject_three_iter_dims(self):
+    def test_reject_three_iter_dims(self, device):
         """[B, H, groups, G] needs explicit 3D mapping."""
 
         def f(x):
             return _rmsnorm(x.reshape(8, 1024)).reshape(4, 2, 8, 128).abs().amax(dim=-1)
 
-        self._check_rejected(f, (torch.randn(4, 2, 1024, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(4, 2, 1024, device=device),))
 
-    def test_reject_x_grouped_reduction_with_three_iter_dims(self):
+    def test_reject_x_grouped_reduction_with_three_iter_dims(self, device):
         """[B, H, K, D].sum(dim=2) needs explicit 3D X-axis mapping."""
         B, H, K, D = 2, 3, 16, 512
 
@@ -2613,11 +2633,11 @@ class _NestedReductionBase:
             x_normed = _rmsnorm(x.reshape(B * H * K, D)).reshape(B, H, K, D)
             return (w[:, :, :, None] * x_normed).sum(dim=2)
 
-        x = torch.randn(B, H, K, D, device=GPU_TYPE)
-        w = torch.randn(B, H, K, device=GPU_TYPE)
+        x = torch.randn(B, H, K, D, device=device)
+        w = torch.randn(B, H, K, device=device)
         self._check_rejected(f, (x, w))
 
-    def test_reject_transposed_parent_reduction_broadcast(self):
+    def test_reject_transposed_parent_reduction_broadcast(self, device):
         B, D, G = 64, 64, 16
 
         def f(x):
@@ -2625,9 +2645,9 @@ class _NestedReductionBase:
             expanded = column_sum[None, :].expand(B, D)
             return expanded.reshape(B, D // G, G).sum(dim=-1)
 
-        self._check_rejected(f, (torch.randn(B, D, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(B, D, device=device),))
 
-    def test_reject_transposed_grouped_pointwise_producer(self):
+    def test_reject_transposed_grouped_pointwise_producer(self, device):
         B, D, G = 64, 64, 16
 
         def f(x, bias):
@@ -2638,12 +2658,12 @@ class _NestedReductionBase:
             return grouped.sum(dim=-1)
 
         args = (
-            torch.randn(B, D, device=GPU_TYPE),
-            torch.randn(B, D // G, G, device=GPU_TYPE),
+            torch.randn(B, D, device=device),
+            torch.randn(B, D // G, G, device=device),
         )
         self._check_rejected(f, args)
 
-    def test_reject_transposed_grouped_internal_read(self):
+    def test_reject_transposed_grouped_internal_read(self, device):
         B = groups = G = 16
         D = groups * G
 
@@ -2655,14 +2675,14 @@ class _NestedReductionBase:
             return output.view(B, D), scale
 
         args = (
-            torch.randn(B, D, device=GPU_TYPE),
-            torch.randn(D, device=GPU_TYPE),
+            torch.randn(B, D, device=device),
+            torch.randn(D, device=device),
         )
         self.check_numeric(f, args)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
         self.assertEqual(metrics.generated_kernel_count, 2)
 
-    def test_reject_parent_read_from_local_reduction_input(self):
+    def test_reject_parent_read_from_local_reduction_input(self, device):
         B, D, G = 64, 512, 32
 
         def f(x):
@@ -2673,15 +2693,15 @@ class _NestedReductionBase:
             return centered, row_sum, block_max
 
         compiled = torch.compile(f)
-        compiled(torch.randn(B, D, device=GPU_TYPE))
-        x = torch.randn(B, D, device=GPU_TYPE) * 3.0
+        compiled(torch.randn(B, D, device=device))
+        x = torch.randn(B, D, device=device) * 3.0
         self.assertEqual(compiled(x), f(x), atol=1e-4, rtol=1e-4)
         self.assertGreater(metrics.generated_kernel_count, 1)
 
     # The group must stay a real reduction for the ambiguity to exist, and the
     # default threshold unrolls a group this small into pointwise ops.
     @inductor_config.patch("unroll_reductions_threshold", 4)
-    def test_reject_ambiguous_reduced_sub_parent_domain(self):
+    def test_reject_ambiguous_reduced_sub_parent_domain(self, device):
         """G equal to a sub-parent factor makes one lane match the reduced output."""
         B, D, G = 64, 512, 4
 
@@ -2691,29 +2711,29 @@ class _NestedReductionBase:
             amax = groups.abs().amax(dim=-1)
             return amax, groups[..., 0] / (amax + 1e-6)
 
-        args = (torch.randn(B, D, device=GPU_TYPE), torch.randn(D, device=GPU_TYPE))
+        args = (torch.randn(B, D, device=device), torch.randn(D, device=device))
         self._check_rejected(f, args)
         self.assertEqual(metrics.generated_kernel_count, 2)
 
-    def test_reject_multiple_reduce_dims(self):
+    def test_reject_multiple_reduce_dims(self, device):
         """[B, groups, G1, G2] needs one local reduce axis."""
 
         def f(x):
             return _rmsnorm(x).reshape(4, 32, 16, 8).abs().amax(dim=(-1, -2))
 
-        self._check_rejected(f, (torch.randn(4, 4096, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(4, 4096, device=device),))
 
-    def test_reject_split_reduction(self):
+    def test_reject_split_reduction(self, device):
         """True split reduction changes total numel."""
 
         def f(x):
             return x.reshape(4, 4, 512).sum(dim=-1).sum(dim=-1)
 
-        self._check_rejected(f, (torch.randn(4, 2048, device=GPU_TYPE),))
+        self._check_rejected(f, (torch.randn(4, 2048, device=device),))
 
     @inductor_config.patch("triton.multi_kernel", True)
     @parametrize("staged", [False, True])
-    def test_multi_kernel(self, staged):
+    def test_multi_kernel(self, staged, device):
         B, D, G = 32, 1024, 16
 
         def f(x, weight):
@@ -2726,14 +2746,14 @@ class _NestedReductionBase:
             scale_f = scale.unsqueeze(-1)
             return scale, pairs[..., 0] / scale_f, pairs[..., 1] / scale_f
 
-        args = (torch.randn(B, D, device=GPU_TYPE), torch.randn(D, device=GPU_TYPE))
+        args = (torch.randn(B, D, device=device), torch.randn(D, device=device))
         self.check_nested_matches_unnested(f, args)
         # A looped kernel has no persistent alternative to offer.
         expected_kernels = 1 if self.force_persistent_outer_reduction is False else 2
         self.check_fusion(expected_kernels)
 
     @parametrize("dtype", [torch.float16, torch.bfloat16])
-    def test_half_grouped_reduction_bitcast_epilogue(self, dtype):
+    def test_half_grouped_reduction_bitcast_epilogue(self, dtype, device):
         # The grouped amin over half precision reduces in fp32; a bitcast of its
         # result must see the half-precision value, not the fp32 tile.
         group = 8
@@ -2745,14 +2765,14 @@ class _NestedReductionBase:
             value = torch.ops._inductor_test.realize(value.to(dtype))
             return value.view(x.shape[0], -1, group).amin(-1).view(torch.int16) + 1
 
-        x = torch.randint(-64, 64, (37, 48 * group), device=GPU_TYPE).float() / 8
+        x = torch.randint(-64, 64, (37, 48 * group), device=device).float() / 8
         self.check_nested_matches_unnested(f, (x,), tol=0)
         self.check_fusion(expected_kernels=None)
 
     @parametrize("dtype", [torch.float16, torch.bfloat16])
     @parametrize("reduction", ["amin", "sum"])
     @inductor_config.patch("triton.codegen_upcast_to_fp32", False)
-    def test_half_grouped_reduction_without_fp32_upcast(self, reduction, dtype):
+    def test_half_grouped_reduction_without_fp32_upcast(self, reduction, dtype, device):
         # Loaded half-precision values stay half precision, but the grouped
         # reduction still accumulates in fp32 and hands it back, so it matches
         # eager exactly.
@@ -2764,18 +2784,14 @@ class _NestedReductionBase:
             groups = value.view(x.shape[0], -1, group)
             return getattr(groups, reduction)(-1).view(torch.int16) + 1
 
-        x = torch.randint(-64, 64, (37, 48 * group), device=GPU_TYPE).to(dtype) / 8
+        x = torch.randint(-64, 64, (37, 48 * group), device=device).to(dtype) / 8
         self.assertEqual(torch.compile(f)(x), f(x), atol=0, rtol=0)
         self.check_fusion(expected_kernels=None)
 
 
-@inductor_config.patch("force_disable_caches", True)
-class NestedReductionTest(_NestedReductionBase, TestBase):
-    force_persistent_outer_reduction = True
+class NestedReductionNonPersistentTest(NestedReductionTest):
+    """Re-runs the NestedReductionTest matrix with a looped outer reduction."""
 
-
-@inductor_config.patch("force_disable_caches", True)
-class NestedReductionNonPersistentTest(_NestedReductionBase, TestBase):
     force_persistent_outer_reduction = False
 
 
@@ -2885,6 +2901,7 @@ def _capture_layernorm_block_amax_kernel_sources(
     norm_kind: str = "layernorm",
     reduction: str = "amax",
     force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     def f(x, G):
         if norm_kind == "layernorm":
@@ -2904,17 +2921,21 @@ def _capture_layernorm_block_amax_kernel_sources(
             return grouped.amin(dim=-1)
         raise AssertionError(f"unsupported reduction: {reduction}")
 
-    x = torch.randn(batch_size, D, device=GPU_TYPE)
+    x = torch.randn(batch_size, D, device=device)
     return _run_and_capture_sources(
         f,
         (x, G),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_dynamic_layernorm_block_amax_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     def f(x):
         mean = x.mean(dim=-1, keepdim=True)
@@ -2922,18 +2943,22 @@ def _capture_dynamic_layernorm_block_amax_kernel_sources(
         x_normed = (x - mean) / torch.sqrt(var + 1e-6)
         return x_normed.reshape(x.shape[0], x.shape[1] // 16, 16).abs().amax(dim=-1)
 
-    x = torch.randn(batch_size, 4096, device=GPU_TYPE)
+    x = torch.randn(batch_size, 4096, device=device)
     return _run_and_capture_sources(
         f,
         (x,),
         "triton_red_fused",
         dynamic=True,
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_amax_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 16
 
@@ -2941,18 +2966,22 @@ def _capture_amax_kernel_sources(
         x = F.rms_norm(x, (D,), weight)
         return x.view(B, D // G, G).abs().amax(dim=-1)
 
-    x = torch.randn(B, D, device=GPU_TYPE)
-    w = torch.randn(D, device=GPU_TYPE)
+    x = torch.randn(B, D, device=device)
+    w = torch.randn(D, device=device)
     return _run_and_capture_sources(
         f,
         (x, w),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_producer_scale_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 16
 
@@ -2963,18 +2992,22 @@ def _capture_producer_scale_kernel_sources(
         scale = (amax / 448.0).clamp(min=1e-12).to(torch.float16)
         return scale.float()
 
-    x = torch.randn(B, D, device=GPU_TYPE)
-    w = torch.randn(D, device=GPU_TYPE)
+    x = torch.randn(B, D, device=device)
+    w = torch.randn(D, device=device)
     return _run_and_capture_sources(
         f,
         (x, w),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_fullres_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 128
     qmax = 448.0
@@ -2987,49 +3020,58 @@ def _capture_fullres_kernel_sources(
         x_quant = (x_groups / scale.unsqueeze(-1)).to(torch.float16)
         return x_quant.view(B, D).float(), scale
 
-    x = torch.randn(B, D, device=GPU_TYPE)
-    w = torch.randn(D, device=GPU_TYPE)
+    x = torch.randn(B, D, device=device)
+    w = torch.randn(D, device=device)
     return _run_and_capture_sources(
         f,
         (x, w),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_rmsnorm_block_scale_swizzle_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 32
 
     def f(x, weight):
         return _rmsnorm_block_scale_swizzle(x, weight, G)
 
-    x = torch.randn(B, D, device=GPU_TYPE)
-    weight = torch.randn(D, device=GPU_TYPE)
+    x = torch.randn(B, D, device=device)
+    weight = torch.randn(D, device=device)
     return _run_and_capture_sources(
         f,
         (x, weight),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_rmsnorm_mxfp8_scale_swizzle_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 32
 
     def f(x, weight):
         return _rmsnorm_mxfp8_scale_swizzle(x, weight, G)
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-    weight = torch.ones(D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+    weight = torch.ones(D, device=device, dtype=torch.bfloat16)
     return _run_and_capture_sources(
         f,
         (x, weight),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
@@ -3057,18 +3099,22 @@ def _rmsnorm_nvfp4(x, weight):
 
 
 def _capture_nvfp4_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D = batch_size, 4096
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-    w = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+    w = torch.randn(D, device=device, dtype=torch.bfloat16)
     with inductor_config.patch(emulate_precision_casts=True):
         return _run_and_capture_sources(
             _rmsnorm_nvfp4,
             (x, w),
             _nested_kernel_signature(force_persistent_outer_reduction),
             force_persistent_outer_reduction=force_persistent_outer_reduction,
+            device=device,
         )
 
 
@@ -3077,6 +3123,7 @@ def _capture_nvfp4_scale_swizzle_kernel_sources(
     hidden_size: int,
     *,
     force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D = batch_size, hidden_size
 
@@ -3084,14 +3131,15 @@ def _capture_nvfp4_scale_swizzle_kernel_sources(
         packed, scale = _rmsnorm_nvfp4(x, weight)
         return packed, _swizzle_scale(scale)
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-    w = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+    w = torch.randn(D, device=device, dtype=torch.bfloat16)
     with inductor_config.patch(emulate_precision_casts=True):
         return _run_and_capture_sources(
             f,
             (x, w),
             _nested_kernel_signature(force_persistent_outer_reduction),
             force_persistent_outer_reduction=force_persistent_outer_reduction,
+            device=device,
         )
 
 
@@ -3127,25 +3175,32 @@ def _rmsnorm_mxfp4(x, weight, G):
 
 
 def _capture_mxfp4_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 32
 
     def f(x, weight):
         return _rmsnorm_mxfp4(x, weight, G)
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
-    w = torch.randn(D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
+    w = torch.randn(D, device=device, dtype=torch.bfloat16)
     return _run_and_capture_sources(
         f,
         (x, w),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_standalone_nvfp4_kernel_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D, G = batch_size, 4096, 16
 
@@ -3168,37 +3223,46 @@ def _capture_standalone_nvfp4_kernel_sources(
         )
         return packed.to(torch.uint8).view(B, D // 2), scale.view(B, D // G)
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
     return _run_and_capture_sources(
         f,
         (x,),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_mxfp6_four_to_three_pack_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B, D = batch_size, 1024
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
     return _run_and_capture_sources(
         _mxfp6_four_to_three_quantize,
         (x,),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_mxfp6_internal_source_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
-    x = torch.randn(batch_size, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(batch_size, 1024, device=device, dtype=torch.bfloat16)
     return _run_and_capture_sources(
         _mxfp6_internal_source_full_resolution_fork,
         (x,),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
@@ -3207,6 +3271,7 @@ def _capture_standalone_sub_parent_epilogue_sources(
     variant: str = "plain",
     *,
     force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     B = batch_size
     D = 510 if variant == "dynamic_r" else 1024
@@ -3237,7 +3302,7 @@ def _capture_standalone_sub_parent_epilogue_sources(
         odd = ((xg[..., 1].float() / scale_f).to(torch.float16) - 1.0).float()
         return even, odd, scale
 
-    x = torch.randn(B, D, device=GPU_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(B, D, device=device, dtype=torch.bfloat16)
     if variant == "dynamic_r":
         torch._dynamo.mark_dynamic(x, 1)
     return _run_and_capture_sources(
@@ -3247,11 +3312,15 @@ def _capture_standalone_sub_parent_epilogue_sources(
             None if variant == "dynamic_r" else force_persistent_outer_reduction
         ),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_bf16_layernorm_block_amax_epilogue_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     def f(x):
         mean = x.mean(dim=-1, keepdim=True)
@@ -3264,17 +3333,21 @@ def _capture_bf16_layernorm_block_amax_epilogue_sources(
             .to(torch.bfloat16)
         )
 
-    x = torch.randn(batch_size, 4096, device=GPU_TYPE)
+    x = torch.randn(batch_size, 4096, device=device)
     return _run_and_capture_sources(
         f,
         (x,),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
 def _capture_layernorm_block_amax_pointwise_epilogue_sources(
-    batch_size: int, *, force_persistent_outer_reduction: bool | None = None
+    batch_size: int,
+    *,
+    force_persistent_outer_reduction: bool | None = None,
+    device,
 ) -> tuple[str, str]:
     def f(x, scale, bias):
         mean = x.mean(dim=-1, keepdim=True)
@@ -3283,23 +3356,44 @@ def _capture_layernorm_block_amax_pointwise_epilogue_sources(
         out = x_normed.reshape(x.shape[0], x.shape[1] // 16, 16).abs().amax(dim=-1)
         return out * scale + bias
 
-    x = torch.randn(batch_size, 4096, device=GPU_TYPE)
-    scale = torch.randn(batch_size, 256, device=GPU_TYPE)
-    bias = torch.randn(batch_size, 256, device=GPU_TYPE)
+    x = torch.randn(batch_size, 4096, device=device)
+    scale = torch.randn(batch_size, 256, device=device)
+    bias = torch.randn(batch_size, 256, device=device)
     return _run_and_capture_sources(
         f,
         (x, scale, bias),
         _nested_kernel_signature(force_persistent_outer_reduction),
         force_persistent_outer_reduction=force_persistent_outer_reduction,
+        device=device,
     )
 
 
-class _InternalsBase:
-    force_persistent_outer_reduction: bool | None = None
+class NestedReductionInternalsPersistentTest(TestCase):
+    """Kernel-form tests with a persistent outer reduction.
+
+    Also hosts the looped variants: the
+    ``NestedReductionInternalsNonPersistentTest`` subclass re-runs the same
+    methods with ``force_persistent_outer_reduction = False``.
+    """
+
+    hw_classification = HardwareClassification.ACCELERATOR
+    force_persistent_outer_reduction: bool | None = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._stack = contextlib.ExitStack()
+        cls._stack.enter_context(
+            inductor_config.patch("loop_ordering_after_fusion", True)
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._stack.close()
+        super().tearDownClass()
 
     def setUp(self):
         super().setUp()
-        self.enterContext(inductor_config.patch("loop_ordering_after_fusion", True))
         metrics.reset()
         torch._dynamo.utils.clear_compilation_metrics()
 
@@ -3395,6 +3489,7 @@ class _InternalsBase:
         self,
         capture,
         *capture_args,
+        device,
         input_counts: dict[int, int],
         num_outputs: int,
         num_store_instructions: int | None = None,
@@ -3409,6 +3504,7 @@ class _InternalsBase:
         wrapper_code, kernel_code = capture(
             *capture_args,
             force_persistent_outer_reduction=self.force_persistent_outer_reduction,
+            device=device,
         )
         if num_deallocs is None:
             num_deallocs = len(input_counts)
@@ -3449,7 +3545,7 @@ class _InternalsBase:
             wrapper_checks.run(wrapper_code)
         return kernel_code
 
-    def test_layernorm_block_amax_kernel_form(self):
+    def test_layernorm_block_amax_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_layernorm_block_amax_kernel_sources,
             32,
@@ -3464,18 +3560,20 @@ class _InternalsBase:
                 if self.force_persistent_outer_reduction is False
                 else None
             ),
+            device=device,
         )
 
-    def test_dynamic_layernorm_block_amax_kernel_form(self):
+    def test_dynamic_layernorm_block_amax_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_dynamic_layernorm_block_amax_kernel_sources,
             32,
             input_counts={0: 2},
             num_outputs=1,
             min_rblock=16,
+            device=device,
         )
 
-    def test_nested_kernel_disables_cooperative_reduction(self):
+    def test_nested_kernel_disables_cooperative_reduction(self, device):
         if self.force_persistent_outer_reduction is False:
             self.skipTest("cooperative reduction only applies to persistent kernels")
 
@@ -3494,6 +3592,7 @@ class _InternalsBase:
                 4096,
                 16,
                 force_persistent_outer_reduction=None,
+                device=device,
             )
 
         FileCheck().check_not("rsplit").check_not("RSPLIT").run(kernel_code)
@@ -3505,7 +3604,7 @@ class _InternalsBase:
         "cooperative reduction only applies to persistent kernels",
     )
 
-    def test_producer_consumer_amax_kernel_form(self):
+    def test_producer_consumer_amax_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_amax_kernel_sources,
             128,
@@ -3514,10 +3613,11 @@ class _InternalsBase:
             meta_num_load=self.looped_or_persistent(3, 2),
             min_rblock=16,
             extra_checks=FileCheck().check_not("tl.split("),
+            device=device,
         )
 
     @inductor_config.patch("triton.multi_kernel", True)
-    def test_producer_consumer_amax_multi_kernel_form(self):
+    def test_producer_consumer_amax_multi_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_amax_kernel_sources,
             128,
@@ -3527,9 +3627,10 @@ class _InternalsBase:
             min_rblock=16,
             extra_checks=FileCheck().check_not("tl.split("),
             wrapper_checks=self.multi_kernel_wrapper_checks(16),
+            device=device,
         )
 
-    def test_producer_consumer_scale_kernel_form(self):
+    def test_producer_consumer_scale_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_producer_scale_kernel_sources,
             128,
@@ -3537,9 +3638,10 @@ class _InternalsBase:
             num_outputs=1,
             meta_num_load=self.looped_or_persistent(3, 2),
             min_rblock=16,
+            device=device,
         )
 
-    def test_fullres_kernel_form(self):
+    def test_fullres_kernel_form(self, device):
         with patch(
             "torch._inductor.codegen.simd._SubParentValueResolver",
             side_effect=AssertionError("unexpected sub-parent resolver"),
@@ -3554,9 +3656,10 @@ class _InternalsBase:
                 extra_checks=FileCheck()
                 .check_not("tl.split(")
                 .check("tl.broadcast_to"),
+                device=device,
             )
 
-    def test_rmsnorm_block_scale_swizzle_kernel_form(self):
+    def test_rmsnorm_block_scale_swizzle_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_rmsnorm_block_scale_swizzle_sources,
             128,
@@ -3568,14 +3671,13 @@ class _InternalsBase:
                 r"tl\.store\(out_ptr[0-9]+ \+ \(4\*\(x0 // 32\) "
                 r"\+ 16\*\(\(x0 % 32\)\)"
             ),
+            device=device,
         )
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_nvfp4_inline_asm_kernel_form(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_nvfp4_inline_asm_kernel_form(self, device):
         kernel_code = self.assert_single_kernel_form(
             _capture_nvfp4_kernel_sources,
             128,
@@ -3588,6 +3690,7 @@ class _InternalsBase:
             .check("tl.broadcast_to")
             .check("tl.inline_asm_elementwise")
             .check("cvt.rn.satfinite.e2m1x2.f32"),
+            device=device,
         )
         self.assertEqual(kernel_code.count(".to(tl.float8e4nv)"), 1)
         self.assertNotIn(".to(tl.uint8, bitcast=True)", kernel_code)
@@ -3595,10 +3698,8 @@ class _InternalsBase:
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_nvfp4_scale_swizzle_reuses_group_scale(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_nvfp4_scale_swizzle_reuses_group_scale(self, device):
         kernel_code = self.assert_single_kernel_form(
             _capture_nvfp4_scale_swizzle_kernel_sources,
             128,
@@ -3608,6 +3709,7 @@ class _InternalsBase:
             meta_num_load=self.looped_or_persistent(3, 2),
             min_rblock=16,
             extra_checks=FileCheck().check("4*(x0 // 32) + 16*((x0 % 32))"),
+            device=device,
         )
         self.assertEqual(kernel_code.count(".to(tl.float8e4nv)"), 1)
         self.assertRegex(
@@ -3618,10 +3720,8 @@ class _InternalsBase:
 
     @skipIfRocm
     @skipIfXpu(msg="MXFP4 inline asm requires CUDA")
-    def test_mxfp4_inline_asm_kernel_form(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("MXFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "MXFP4 inline asm requires SM100+")
+    def test_mxfp4_inline_asm_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_mxfp4_kernel_sources,
             128,
@@ -3634,11 +3734,12 @@ class _InternalsBase:
             .check_count("ex2.approx.f32", 1, exactly=True)
             .check_not("libdevice.ldexp")
             .check_count("cvt.rn.satfinite.e2m1x2.f32", 1, exactly=True),
+            device=device,
         )
 
     @skipIfRocm
-    def test_rmsnorm_mxfp8_scale_swizzle_kernel_form(self):
-        if GPU_TYPE == "cuda":
+    def test_rmsnorm_mxfp8_scale_swizzle_kernel_form(self, device):
+        if torch.device(device).type == "cuda":
             if torch.cuda.get_device_capability() < (10, 0):
                 self.skipTest("E8M0 inline PTX requires SM100+")
             extra_checks = FileCheck().check_count(
@@ -3660,10 +3761,11 @@ class _InternalsBase:
             meta_num_load=self.looped_or_persistent(3, 2),
             min_rblock=32,
             extra_checks=extra_checks,
+            device=device,
         )
 
     def assert_standalone_nvfp4_inline_asm_kernel_form(
-        self, force_persistent_outer_reduction: bool | None
+        self, force_persistent_outer_reduction: bool | None, device
     ) -> None:
         def looped_or_persistent(looped, persistent):
             return looped if force_persistent_outer_reduction is False else persistent
@@ -3671,6 +3773,7 @@ class _InternalsBase:
         wrapper_code, kernel_code = _capture_standalone_nvfp4_kernel_sources(
             128,
             force_persistent_outer_reduction=force_persistent_outer_reduction,
+            device=device,
         )
         self.check_kernel_io_counts(
             kernel_code,
@@ -3699,23 +3802,19 @@ class _InternalsBase:
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_standalone_nvfp4_inline_asm_kernel_form(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
-
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_standalone_nvfp4_inline_asm_kernel_form(self, device):
         self.assert_standalone_nvfp4_inline_asm_kernel_form(
-            self.force_persistent_outer_reduction
+            self.force_persistent_outer_reduction, device
         )
 
     @skipIfRocm
     @skipIfXpu(msg="NVFP4 inline asm requires CUDA")
-    def test_standalone_nvfp4_inline_asm_default_kernel_form(self):
-        if torch.cuda.get_device_capability()[0] < 10:
-            self.skipTest("NVFP4 inline asm requires SM100+")
+    @skipCUDAIf(not SM100OrLater, "NVFP4 inline asm requires SM100+")
+    def test_standalone_nvfp4_inline_asm_default_kernel_form(self, device):
+        self.assert_standalone_nvfp4_inline_asm_kernel_form(None, device)
 
-        self.assert_standalone_nvfp4_inline_asm_kernel_form(None)
-
-    def test_mxfp6_four_to_three_pack_kernel_form(self):
+    def test_mxfp6_four_to_three_pack_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_mxfp6_four_to_three_pack_sources,
             32,
@@ -3727,9 +3826,10 @@ class _InternalsBase:
             min_xblock=None,
             min_rblock=4,
             extra_checks=FileCheck().check_count("tl.split(", 3, exactly=True),
+            device=device,
         )
 
-    def test_mxfp6_internal_source_kernel_form(self):
+    def test_mxfp6_internal_source_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_mxfp6_internal_source_sources,
             32,
@@ -3741,9 +3841,10 @@ class _InternalsBase:
             min_xblock=None,
             min_rblock=4,
             extra_checks=FileCheck().check_count("tl.split(", 3, exactly=True),
+            device=device,
         )
 
-    def test_standalone_sub_parent_epilogue_kernel_form(self):
+    def test_standalone_sub_parent_epilogue_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_standalone_sub_parent_epilogue_sources,
             128,
@@ -3758,10 +3859,11 @@ class _InternalsBase:
                 if self.force_persistent_outer_reduction is False
                 else FileCheck().check_count("tl.split(", 1, exactly=True)
             ),
+            device=device,
         )
 
     @inductor_config.patch("triton.multi_kernel", True)
-    def test_standalone_sub_parent_epilogue_multi_kernel_form(self):
+    def test_standalone_sub_parent_epilogue_multi_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_standalone_sub_parent_epilogue_sources,
             128,
@@ -3777,14 +3879,16 @@ class _InternalsBase:
                 else FileCheck().check_count("tl.split(", 1, exactly=True)
             ),
             wrapper_checks=self.multi_kernel_wrapper_checks(2),
+            device=device,
         )
 
     @inductor_config.patch(benchmark_kernel=True)
-    def test_standalone_sub_parent_epilogue_kernel_num_gb(self):
+    def test_standalone_sub_parent_epilogue_kernel_num_gb(self, device):
         B, D, G = 128, 1024, 16
         _wrapper_code, kernel_code = _capture_standalone_sub_parent_epilogue_sources(
             B,
             force_persistent_outer_reduction=self.force_persistent_outer_reduction,
+            device=device,
         )
         match = re.search(r"'kernel_num_gb': ([\d.eE+-]+)", kernel_code)
         if match is None:
@@ -3792,7 +3896,7 @@ class _InternalsBase:
         minimum_bytes = B * D * 2 + 2 * B * (D // 2) * 4 + B * (D // G) * 4
         self.assertGreaterEqual(float(match.group(1)), minimum_bytes / 1e9)
 
-    def test_pointwise_producer_sub_parent_kernel_form(self):
+    def test_pointwise_producer_sub_parent_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_standalone_sub_parent_epilogue_sources,
             128,
@@ -3807,9 +3911,10 @@ class _InternalsBase:
                 if self.force_persistent_outer_reduction is False
                 else FileCheck().check_count("tl.split(", 1, exactly=True)
             ),
+            device=device,
         )
 
-    def test_dynamic_r_sub_parent_kernel_form(self):
+    def test_dynamic_r_sub_parent_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_standalone_sub_parent_epilogue_sources,
             4,
@@ -3821,9 +3926,10 @@ class _InternalsBase:
             min_xblock=None,
             min_rblock=2,
             extra_checks=FileCheck().check_count("tl.split(", 0, exactly=True),
+            device=device,
         )
 
-    def test_bf16_layernorm_block_amax_epilogue_kernel_form(self):
+    def test_bf16_layernorm_block_amax_epilogue_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_bf16_layernorm_block_amax_epilogue_sources,
             64,
@@ -3831,9 +3937,10 @@ class _InternalsBase:
             num_outputs=1,
             meta_num_load=self.looped_or_persistent(2, 1),
             min_rblock=16,
+            device=device,
         )
 
-    def test_layernorm_block_amax_pointwise_epilogue_kernel_form(self):
+    def test_layernorm_block_amax_pointwise_epilogue_kernel_form(self, device):
         self.assert_single_kernel_form(
             _capture_layernorm_block_amax_pointwise_epilogue_sources,
             64,
@@ -3844,23 +3951,20 @@ class _InternalsBase:
             num_outputs=1,
             meta_num_load=self.looped_or_persistent(4, 3),
             min_rblock=16,
+            device=device,
         )
 
 
-class NestedReductionInternalsPersistentTest(_InternalsBase, TestCase):
-    __unittest_skip__ = not HAS_GPU
-    force_persistent_outer_reduction = True
+class NestedReductionInternalsNonPersistentTest(NestedReductionInternalsPersistentTest):
+    """Re-runs the internals matrix with a looped outer reduction."""
 
-
-class NestedReductionInternalsNonPersistentTest(_InternalsBase, TestCase):
-    __unittest_skip__ = not HAS_GPU
-    force_persistent_outer_reduction = False
+    force_persistent_outer_reduction: bool | None = False
 
 
 class NestedReductionAOTITest(TestCase):
-    __unittest_skip__ = not HAS_GPU
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    def test_rmsnorm_block_amax(self):
+    def test_rmsnorm_block_amax(self, device):
         B, D, G = 8, 1024, 32
 
         class Model(torch.nn.Module):
@@ -3870,7 +3974,7 @@ class NestedReductionAOTITest(TestCase):
                 return normalized, block_amax
 
         model = Model()
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         expected = model(x)
         metrics.reset()
         with fresh_inductor_cache():
@@ -3888,7 +3992,7 @@ class NestedReductionAOTITest(TestCase):
         self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
-    def test_rmsnorm_block_amax_multi_kernel(self):
+    def test_rmsnorm_block_amax_multi_kernel(self, device):
         """cpp-wrapper resolves the multi-kernel choice at compile time."""
         B, D, G = 8, 1024, 32
 
@@ -3899,7 +4003,7 @@ class NestedReductionAOTITest(TestCase):
                 return normalized, block_amax
 
         model = Model()
-        x = torch.randn(B, D, device=GPU_TYPE)
+        x = torch.randn(B, D, device=device)
         expected = model(x)
         metrics.reset()
         with fresh_inductor_cache():
@@ -3920,6 +4024,36 @@ class NestedReductionAOTITest(TestCase):
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
 
+# instantiate_device_type_tests strips the test methods from the class it
+# consumes, which would leave the NonPersistent subclasses with no tests to
+# inherit. Copy them into their own __dict__ before the base class is consumed.
+for _name, _fn in list(vars(NestedReductionTest).items()):
+    if _name.startswith("test"):
+        setattr(NestedReductionNonPersistentTest, _name, _fn)
+for _name, _fn in list(vars(NestedReductionInternalsPersistentTest).items()):
+    if _name.startswith("test"):
+        setattr(NestedReductionInternalsNonPersistentTest, _name, _fn)
+
+
+instantiate_device_type_tests(
+    NestedReductionTest, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    NestedReductionNonPersistentTest, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    NestedReductionInternalsPersistentTest, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    NestedReductionInternalsNonPersistentTest,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    NestedReductionAOTITest, globals(), except_for="cpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
-    if HAS_GPU:
-        run_tests()
+    run_tests()
