@@ -231,6 +231,7 @@ INDUCTOR_OPS = [
     aten._fft_c2r,
     aten._fft_r2c,
     aten._linalg_det,
+    aten._linalg_eigh,
     aten._linalg_eigvals,
     aten._linalg_slogdet,
     aten._linalg_solve_ex,
@@ -257,7 +258,9 @@ INDUCTOR_OPS = [
     aten.fft_rfftn,
     aten.linalg_cholesky_ex,
     aten.linalg_cross,
+    aten.linalg_eig,
     aten.linalg_eigvals,
+    aten.linalg_householder_product,
     aten.linalg_inv_ex,
     aten.linalg_ldl_factor_ex,
     aten.linalg_ldl_solve,
@@ -277,19 +280,6 @@ for inductor_op in INDUCTOR_OPS:
     globals()[_get_func_name(inductor_op)] = register_inductor(inductor_op)
 
 del inductor_op
-
-# Their backward formulas write in-place through views, which don't alias for
-# `ComplexTensor`, so they'd give silently wrong gradients.
-_linalg_eigh_impl = register_inductor(
-    aten._linalg_eigh,
-    backward_unsupported=lambda A, UPLO="L", compute_v=True, **kwargs: compute_v,
-)
-linalg_eig_impl = register_inductor(
-    aten.linalg_eig, backward_unsupported=lambda *args, **kwargs: True
-)
-linalg_householder_product_impl = register_inductor(
-    aten.linalg_householder_product, backward_unsupported=lambda *args, **kwargs: True
-)
 
 # some binary ops which we can stamp out
 mul_impl = register_binary_nonlinear(aten.mul)
@@ -1399,6 +1389,7 @@ def _to_copy_default(
         device=device,
         pin_memory=pin_memory,
         non_blocking=non_blocking,
+        copy=True,
         memory_format=memory_format,
         _op=aten._to_copy,
     )
@@ -1412,16 +1403,15 @@ def _to_copy_out(
     memory_format: torch.memory_format | None = None,
     out: torch.Tensor | ComplexTensor,
 ) -> ComplexTensor | torch.Tensor:
-    temp = _to_copy_default(
+    return _to_copy_default(
         self,
         dtype=out.dtype,
         layout=out.layout,
         device=out.device,
         pin_memory=out.is_pinned(),
+        memory_format=memory_format,
         non_blocking=non_blocking,
     )
-    out.copy_(temp)
-    return out
 
 
 @register_complex(aten.view.dtype)
