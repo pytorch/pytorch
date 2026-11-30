@@ -781,6 +781,45 @@ struct ReduceOp {
     }
   }
 
+#ifdef USE_ROCM
+  // [Last-block single-wave combine]
+  // On ROCm the last block of a block-x global reduction combines the staged values with the first
+  // wavefront only: plain loads plus warp shuffles, no shared memory and no barrier. The cross-wavefront
+  // shared-memory combine (block_y_reduce + block_x_reduce) occasionally lost one wavefront's values for
+  // 8-byte accumulators on MI300X/MI350X (gfx942/gfx950) while kernels on other streams shared the compute
+  // units. Only used on wave64 (gfx9) targets; on wave32 targets (gfx12) the bug was not observed and one
+  // wavefront makes large combines slower.
+  // Full groups of `unroll` loads first, then the rest one by one: guarding each load inside the unrolled loop
+  // changed register allocation of the whole kernel and made one-block launches, which never get here, up to
+  // 5% slower on gfx942. Vectorizing the loops (integer combines can be reassociated) costs ~50 VGPRs.
+  C10_DEVICE arg_t single_wave_combine(const std::array<arg_t, 1>* reduce_buffer) const {
+    constexpr int unroll = std::clamp<int>(32 / sizeof(arg_t), 1, 4);
+    const int n = config.ctas_per_output;
+    arg_t value = ident;
+    int base = threadIdx.x + threadIdx.y * blockDim.x;
+    #pragma clang loop vectorize(disable) interleave(disable)
+    for (; base + (unroll - 1) * C10_WARP_SIZE < n; base += unroll * C10_WARP_SIZE) {
+      arg_t next[unroll];
+      #pragma unroll
+      for (int u = 0; u < unroll; u++) {
+        next[u] = reduce_buffer[config.staging_memory_offset(base + u * C10_WARP_SIZE)][0];
+      }
+      #pragma unroll
+      for (int u = 0; u < unroll; u++) {
+        value = ops.combine(value, next[u]);
+      }
+    }
+    #pragma clang loop vectorize(disable) interleave(disable)
+    for (; base < n; base += C10_WARP_SIZE) {
+      value = ops.combine(value, reduce_buffer[config.staging_memory_offset(base)][0]);
+    }
+    for (int offset = 1; offset < std::min<int>(blockDim.x * blockDim.y, C10_WARP_SIZE); offset <<= 1) {
+      value = ops.combine(value, ops.warp_shfl_down(value, offset));
+    }
+    return value;
+  }
+#endif
+
   template <int output_vec_size>
   C10_DEVICE std::array<arg_t, output_vec_size> global_reduce(std::array<arg_t, output_vec_size> value, std::array<arg_t, output_vec_size> *acc, char* shared_memory) const {
     using arg_vec_t = std::array<arg_t, output_vec_size>;
@@ -831,7 +870,21 @@ struct ReduceOp {
       for (auto &v : value) {
         v = ident;
       }
-      if (config.should_block_x_reduce()) {
+#if defined(USE_ROCM) && defined(__GFX9__)
+      // [Last-block single-wave combine]; block-x configs always have output_vec_size == 1.
+      const bool single_wave = output_vec_size == 1 && config.should_block_x_reduce();
+#else
+      constexpr bool single_wave = false;
+#endif
+      if (single_wave) {
+#if defined(USE_ROCM) && defined(__GFX9__)
+        if constexpr (output_vec_size == 1) {
+          if (threadIdx.x + threadIdx.y * blockDim.x < C10_WARP_SIZE) {
+            value[0] = single_wave_combine(reduce_buffer);
+          }
+        }
+#endif
+      } else if (config.should_block_x_reduce()) {
         index_t input_offset = threadIdx.x + threadIdx.y * blockDim.x;
         index_t step = blockDim.x * blockDim.y;
         for (; input_offset < config.ctas_per_output; input_offset += step) {
@@ -880,9 +933,11 @@ struct ReduceOp {
         }
 #endif
       }
-      value = block_y_reduce<output_vec_size>(value, shared_memory);
-      if (config.should_block_x_reduce()) {
-        value = block_x_reduce<output_vec_size>(value, shared_memory);
+      if (!single_wave) {
+        value = block_y_reduce<output_vec_size>(value, shared_memory);
+        if (config.should_block_x_reduce()) {
+          value = block_x_reduce<output_vec_size>(value, shared_memory);
+        }
       }
       if (should_store) {
         if (accumulate) {
