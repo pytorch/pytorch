@@ -27,6 +27,7 @@ class _HooksFireForAllCollectives:
     world_size = 2
 
     def _check_hooks_fire_for_all_collectives(self, device):
+        self.assertEqual(self.world_size, 2)
         pg = _get_default_group()
         # The pre-hook fires before the op is issued, the post-hook after, with
         # a matching op_id correlating the two.
