@@ -835,7 +835,9 @@ class TestMatmulCuda(InductorTestCase):
     @onlyCUDA
     @skipIfRocm
     @dtypes(torch.float16, torch.bfloat16)
-    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15)])
+    # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
+    # affected, and selects pre-sm90 Split-K kernels instead.
+    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15)])
     def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape):
         # A Split-K bias epilogue must not round A @ B to the output dtype before
         # adding the bias. The data is built so that only this intermediate rounding can
