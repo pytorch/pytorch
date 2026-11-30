@@ -35,7 +35,6 @@ from torch.testing._internal.common_distributed import (
     DistributedTestBase,
     logger,
     MultiProcContinuousTest,
-    requires_ddp_rank,
     requires_gloo,
     skip_if_no_gpu,
     skip_if_win32,
@@ -64,6 +63,14 @@ def deterministic_algorithms(enabled=True):
         yield
     finally:
         torch.use_deterministic_algorithms(prev_state)
+
+
+def _requires_ddp_rank(device):
+    # DDP on accelerator backends needs the rank-local device index
+    # explicitly; only cpu runs without device_ids. File-local variant of
+    # common_distributed.requires_ddp_rank, whose hard-coded device list
+    # misses PrivateUse1 backends (e.g. npu).
+    return device != "cpu"
 
 
 class TestZeroRedundancyOptimizerContinuous(MultiProcContinuousTest):
@@ -358,7 +365,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
         return min(4, max(2, torch.get_device_module(self.device_type).device_count()))
 
     def _context(self, device):
-        if requires_ddp_rank(device):
+        if _requires_ddp_rank(device):
             return torch.get_device_module(device).device(self.rank)
         else:
             return nullcontext()
@@ -844,7 +851,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             sharded_ddp_model = DDP(
                 module=model,
-                device_ids=[self.rank] if requires_ddp_rank(device) else None,
+                device_ids=[self.rank] if _requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
@@ -856,7 +863,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
             )
             ddp_model = DDP(
                 local_model,
-                device_ids=[self.rank] if requires_ddp_rank(device) else None,
+                device_ids=[self.rank] if _requires_ddp_rank(device) else None,
                 broadcast_buffers=True,
                 find_unused_parameters=True,
             )
@@ -983,7 +990,7 @@ class TestZeroRedundancyOptimizerDistributed(TestZeroRedundancyOptimizerContinuo
                 else deterministic_algorithms(True)
             )
             with det_ctx:
-                device_ids = [rank] if requires_ddp_rank(device) else None
+                device_ids = [rank] if _requires_ddp_rank(device) else None
                 # Set up the DDP model overlapping with ZeRO
                 ddp_model_overlap = DDP(
                     copy.deepcopy(model).to(device),
@@ -1182,7 +1189,7 @@ class TestZeroRedundancyOptimizerDistributedFreshPGBase(DistributedTestBase):
         # local optimizers on uneven inputs should be equivalent to ZeRO on
         # uneven inputs with gradients being manually set
         ddp_model = (
-            DDP(model, device_ids=[rank]) if requires_ddp_rank(device) else DDP(model)
+            DDP(model, device_ids=[rank]) if _requires_ddp_rank(device) else DDP(model)
         )
         local_optim = torch.optim.Adam(ddp_model.parameters(), lr=LR)
         zero_model = copy.deepcopy(model)
