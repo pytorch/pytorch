@@ -124,6 +124,19 @@ def _import_module_directly(module_name, file_name):
     return module
 
 
+def _public_api(module: ModuleType) -> set[str]:
+    """Use explicit exports, or public definitions owned by the module."""
+    exports = getattr(module, "__all__", None)
+    if exports is not None:
+        return set(exports)
+    return {
+        name
+        for name, value in vars(module).items()
+        if not name.startswith("_")
+        and getattr(value, "__module__", None) == module.__name__
+    }
+
+
 class TestNativeDSLOps(TestCase):
     """Tests for the torch._native DSL ops framework."""
 
@@ -217,7 +230,7 @@ class TestNativeDSLOps(TestCase):
         public_apis = {}
         for module_name, mod in modules.items():
             with self.subTest(module=module_name, test="required_methods"):
-                public = {name for name in dir(mod) if not name.startswith("_")}
+                public = _public_api(mod)
                 public_apis[module_name] = public
 
                 self.assertTrue(
