@@ -1249,7 +1249,7 @@ def run():
         return _tma_copy(x)
 
     eager = fn(x)
-    torch.{device}.synchronize()
+    torch.{device_type}.synchronize()
     torch.testing.assert_close(eager, x)
 
     compiled = torch.compile(
@@ -1261,11 +1261,11 @@ def run():
         },
     )
     warmup = compiled(x)
-    torch.{device}.synchronize()
+    torch.{device_type}.synchronize()
     torch.testing.assert_close(warmup, x)
     # The warmup lazy-compiles through Python; the second call uses the cached C++ launch.
     out = compiled(x)
-    torch.{device}.synchronize()
+    torch.{device_type}.synchronize()
     torch.testing.assert_close(out, x)
 
 
@@ -1295,7 +1295,9 @@ class TestLazyTmaGlobalScratch(InductorTestCase):
             # subdir; see TestLazyCompileKernelCollision.
             cache_dir = os.path.join(tmp_dir, "inductor_cache")
             script_path = Path(tmp_dir) / "lazy_tma_global_scratch_repro.py"
-            script = _LAZY_TMA_GLOBAL_SCRATCH_SCRIPT.replace("{device}", device)
+            script = _LAZY_TMA_GLOBAL_SCRATCH_SCRIPT.replace(
+                "{device_type}", device_type
+            ).replace("{device}", device)
             script_path.write_text(script, encoding="utf-8")
             env = {
                 **os.environ,
