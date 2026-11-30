@@ -80,7 +80,7 @@ if TYPE_CHECKING:
 
     from .output_graph import DynamoTracerOutput
     from .symbolic_convert import InstructionTranslatorBase
-    from .types import DynamoFrameType, FrameExecStrategy
+    from .types import DynamoFrameType, FrameExecStrategy, GuardedCode
 
 
 def exportdb_error_message(case_name: str) -> str:
@@ -369,6 +369,12 @@ class CondOpArgsMismatchError(TorchDynamoException):
     """
     Internal error from cond() due to arguments mismatch.
     """
+
+
+class GuardedFrameFallback(Unsupported):
+    """Run the original frame eagerly for inputs matching the traced guards."""
+
+    guarded_code: GuardedCode | None = None
 
 
 class UserErrorType(Enum):
@@ -798,6 +804,7 @@ def unimplemented(
     skip_frame: bool = False,
     preserve_skip_frame_after_inline: bool = False,
     apply_to_code: bool = True,
+    cache_eager: bool = False,
 ) -> NoReturn:
     """
     Called within dynamo to cause a graph break.
@@ -810,12 +817,17 @@ def unimplemented(
         preserve_skip_frame_after_inline: Keep skip_frame=True if this graph break
                  is raised from an inlined function and bubbles to the parent frame.
         apply_to_code: Cache the resulting frame execution strategy on the code object.
+        cache_eager: Skip the whole frame under the guards for these inputs.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
 
     if log_warning:
         log.warning(msg)
+    error = GuardedFrameFallback if cache_eager else Unsupported
+    if cache_eager:
+        skip_frame = preserve_skip_frame_after_inline = True
+        apply_to_code = False
     options: dict[str, Any] = {
         "preserve_skip_frame_after_inline": preserve_skip_frame_after_inline,
         "apply_to_code": apply_to_code,
@@ -829,11 +841,11 @@ def unimplemented(
             msg = f"{from_exc.msg}\n\n*** While handling this graph break, another graph break occurred: ***\n\n{msg}"
         if isinstance(from_exc, Unsupported):
             # noqa: GB_REGISTRY
-            raise Unsupported(msg, gb_type, skip_frame, **options)
+            raise error(msg, gb_type, skip_frame, **options)
         # noqa: GB_REGISTRY
-        raise Unsupported(msg, gb_type, skip_frame, **options) from from_exc
+        raise error(msg, gb_type, skip_frame, **options) from from_exc
     # noqa: GB_REGISTRY
-    raise Unsupported(msg, gb_type, skip_frame, **options)
+    raise error(msg, gb_type, skip_frame, **options)
 
 
 def unimplemented_identity(context: str, *, skip_frame: bool = False) -> NoReturn:
@@ -842,9 +854,7 @@ def unimplemented_identity(context: str, *, skip_frame: bool = False) -> NoRetur
         context=context,
         explanation="Dynamo cannot preserve the object identity required by this operation.",
         hints=["Pass the computed result as an input to the compiled function."],
-        skip_frame=skip_frame,
-        preserve_skip_frame_after_inline=skip_frame,
-        apply_to_code=not skip_frame,
+        cache_eager=skip_frame,
     )
 
 
