@@ -555,7 +555,10 @@ TORCH_API std::optional<StepCallbacks> getStepCallbacksUnlessEmpty(
 namespace detail {
 // Global callbacks plus one per thread that has thread-local callbacks. Zero
 // means no thread can have active callbacks. May overcount (e.g. disabled
-// callbacks), never undercounts.
+// callbacks), never undercounts. Only record_function.cpp updates it.
+// getStepCallbacksUnlessEmptyInline compiles the zero check into every caller,
+// including already-built extensions, so zero must keep meaning that no
+// callback can run.
 extern TORCH_API std::atomic<int64_t> num_callback_sources;
 
 TORCH_API std::optional<StepCallbacks> getStepCallbacksUnlessEmptySlow(
@@ -567,6 +570,11 @@ TORCH_API bool hasCallbacksForScopeSlow(RecordScope scope);
 // callbacks at all inline, without a call or thread-local lookup.
 inline std::optional<StepCallbacks> getStepCallbacksUnlessEmptyInline(
     RecordScope scope) {
+#if defined(_WIN32)
+  // Reading an exported variable from another DLL needs dllimport, which code
+  // built without cmake_macros.h (e.g. Inductor's cpp_wrapper) doesn't get.
+  return getStepCallbacksUnlessEmpty(scope);
+#else
   // Relaxed: a callback registered on another thread is picked up on a later
   // call, as with the version check behind the slow path.
   if (detail::num_callback_sources.load(std::memory_order_relaxed) == 0)
@@ -574,6 +582,7 @@ inline std::optional<StepCallbacks> getStepCallbacksUnlessEmptyInline(
     return std::nullopt;
   }
   return detail::getStepCallbacksUnlessEmptySlow(scope);
+#endif
 }
 
 namespace detail {
