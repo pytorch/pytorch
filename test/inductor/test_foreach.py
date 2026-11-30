@@ -1778,7 +1778,6 @@ class ForeachCppWrapperTests(TestCase):
         super().tearDown()
         torch._inductor.metrics.reset()
 
-    # called in test_gpu_cpp_wrapper.py
     def test_foreach_cpp_wrapper(self, device):
         self._test_single_list_gpu(op=torch._foreach_add, device=device)
 
@@ -1804,7 +1803,6 @@ class ForeachCppWrapperTests(TestCase):
             device=device,
         )
 
-    # called in test_gpu_cpp_wrapper.py
     @torch._dynamo.config.patch("automatic_dynamic_shapes", False)
     @torch._dynamo.config.patch("assume_static_by_default", False)
     @torch._inductor.config.patch("combo_kernel_foreach_dynamic_shapes", True)
