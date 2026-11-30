@@ -151,6 +151,7 @@ op_db: list[OpInfo] = [
         check_batched_forward_grad=False,
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
@@ -247,6 +248,7 @@ op_db: list[OpInfo] = [
         ),
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -355,6 +357,7 @@ op_db: list[OpInfo] = [
         check_batched_gradgrad=False,
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -425,6 +428,7 @@ op_db: list[OpInfo] = [
         ),
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
@@ -507,6 +511,7 @@ op_db: list[OpInfo] = [
         check_batched_grad=False,
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
@@ -595,6 +600,7 @@ op_db: list[OpInfo] = [
         check_batched_gradgrad=False,
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -686,6 +692,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.fft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
@@ -698,6 +705,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.ifft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5, torch.cfloat: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
@@ -710,6 +718,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.rfft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -722,6 +731,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.irfft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -734,6 +744,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.hfft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 1e-4, torch.cfloat: 1e-4}),
                 "TestFFT",
                 "test_reference_1d",
@@ -746,6 +757,7 @@ python_ref_db: list[OpInfo] = [
         torch_opinfo_name="fft.ihfft",
         decorators=[
             DecorateInfo(
+                # Loosen tolerance for XPU MKL: it has different numerical behavior compared to CPU
                 precisionOverride({torch.float: 5e-5}),
                 "TestFFT",
                 "test_reference_1d",
