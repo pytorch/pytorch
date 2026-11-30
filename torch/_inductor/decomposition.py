@@ -42,12 +42,13 @@ from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
 from torch._higher_order_ops.out_dtype import out_dtype
-from torch._inductor.utils import pad_listlike
+from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     make_contiguous_strides_for,
+    NumberType,
     suggest_memory_format,
     type_to_dtype,
 )
@@ -618,15 +619,7 @@ def _clamp_default(
 
 
 def _cuda_tensor_iterator_cast(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    # TensorIterator narrows CUDA doubles through float32.
-    if x.dtype == torch.float64 and dtype in (torch.float16, torch.bfloat16):
-        x = x.float()
-    result = x.to(dtype)
-    if x.dtype == torch.float16 and dtype == torch.float64:
-        # CUDA's half-to-double path canonicalizes NaNs before widening.
-        bits = torch.where(torch.isnan(x), 0x7FFFFFFFE0000000, result.view(torch.int64))
-        result = bits.view(dtype)
-    return result
+    return x.to(dtype)
 
 
 def _clamp_nan_fill(x: torch.Tensor, value: torch.types.Number | None) -> torch.Tensor:
@@ -761,7 +754,7 @@ def silu(x: torch.Tensor) -> torch.Tensor:
 def gelu(a: torch.Tensor, approximate: str = "none") -> torch.Tensor:
     if (
         not is_strict_cuda_triton(a.device)
-        or a.dtype != torch.float32
+        or a.dtype not in (torch.float32, torch.float64)
         or approximate != "tanh"
     ):
         return cast(torch.Tensor, decomp_gelu(a, approximate))
@@ -805,18 +798,18 @@ def softplus_backward(
 
 
 def _strict_pointwise_inputs(
-    grad_output: torch.Tensor, self: torch.Tensor, dtype: torch.dtype | None = None
+    a: torch.Tensor, b: torch.Tensor, dtype: torch.dtype | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.dtype] | None:
-    if not is_strict_cuda_triton(self.device):
+    if not is_strict_cuda_triton(b.device):
         return None
-    dtype = torch.result_type(grad_output, self) if dtype is None else dtype
+    dtype = torch.result_type(a, b) if dtype is None else dtype
     if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         return None
     compute_dtype = utils.get_computation_dtype(dtype)
     # CUDA loads operands in the kernel dtype before converting to opmath.
     return (
-        _cuda_tensor_iterator_cast(grad_output, dtype).to(compute_dtype),
-        _cuda_tensor_iterator_cast(self, dtype).to(compute_dtype),
+        _cuda_tensor_iterator_cast(a, dtype).to(compute_dtype),
+        _cuda_tensor_iterator_cast(b, dtype).to(compute_dtype),
         dtype,
     )
 
@@ -855,11 +848,7 @@ def logit_backward(
         (self < 0) | (self > 1),
         (self < lo) | (self > 1.0 - lo),
     )
-    bits = (
-        0x7FF8000000000000
-        if dtype == torch.float64
-        else (0x7FC00000 if dtype == torch.float32 else 0x7FFFFFFF)
-    )
+    bits = 0x7FF8000000000000 if dtype == torch.float64 else 0x7FC00000
     nan = torch.full(
         (),
         bits,
@@ -1797,19 +1786,17 @@ def grid_sampler_2d(
 def _foreach_lerp_scalar(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: torch.types.Number,
+    weight: NumberType,
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> float | complex:
-        if isinstance(weight, complex) and not dtype.is_complex:
-            if weight.imag != 0:
-                return torch.tensor(weight, dtype=dtype).item()
-            return torch.tensor(weight.real, dtype=dtype).item()
-        return torch.tensor(weight, dtype=dtype).item()
+    def cast_weight(dtype: torch.dtype) -> NumberType:
+        if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
+            return round_scalar_to_dtype(weight.real, dtype)
+        return round_scalar_to_dtype(weight, dtype)
 
     def use_high_formula(dtype: torch.dtype) -> bool:
         casted_weight = cast_weight(dtype)
