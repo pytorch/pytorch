@@ -1527,6 +1527,8 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
   for (int i = 0; i < comm_size_; ++i) {
     ensureTensorContiguous(input_tensor_list[i]);
     ensureTensorContiguous(output_tensor_list[i]);
+    checkSameDtype(input_tensor_list[0], input_tensor_list[i]);
+    checkSameDtype(input_tensor_list[0], output_tensor_list[i]);
   }
 
   checkTensorsDevice(input_tensor_list);
@@ -1553,30 +1555,20 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
       "XCCL groupStart failed in all_to_all");
 
   for (int i = 0; i < comm_size_; ++i) {
-    if (input_tensor_list[i].numel() == 0) [[unlikely]] {
-      continue;
-    }
-    if (i == rank_) {
-      // Own contribution never goes on the wire; copy it locally.
-      c10::StreamGuard guard(stream);
-      output_tensor_list[i].copy_(input_tensor_list[i], /*non_blocking=*/true);
-      continue;
-    } else {
-      onecclResult_t result = xccl_api_->send(
-          input_tensor_list[i].data_ptr(),
-          input_tensor_list[i].numel(),
-          getXcclDataType(input_tensor_list[i]),
-          i,
-          xccl_comm_,
-          stream);
-      if (result != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
-        throw XCCLException(
-            *xccl_api_, "XCCL send failed in all_to_all", result);
-      }
+    onecclResult_t result = xccl_api_->send(
+        input_tensor_list[i].data_ptr(),
+        input_tensor_list[i].numel(),
+        getXcclDataType(input_tensor_list[i]),
+        i,
+        xccl_comm_,
+        stream);
+    if (result != onecclSuccess) [[unlikely]] {
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->groupEnd(),
+          "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
+      throw XCCLException(
+          *xccl_api_, "XCCL send failed in all_to_all", result);
     }
 
     onecclResult_t result = xccl_api_->recv(
