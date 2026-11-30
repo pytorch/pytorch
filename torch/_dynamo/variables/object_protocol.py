@@ -46,10 +46,12 @@ from ..exc import (
     raise_type_error,
     UnhandledDescriptorError,
     unimplemented,
+    unimplemented_identity,
 )
 from ..guards import GuardBuilder, install_guard
 from ..source import (
     AttrSource,
+    CallFunctionNoArgsSource,
     ConstantSource,
     DictGetItemSource,
     GenericAttrSource,
@@ -57,10 +59,12 @@ from ..source import (
     GlobalSource,
     is_constant_source,
     is_from_skip_guard_source,
+    ObjectHashSource,
     Source,
     TypeDictSource,
     TypeMROSource,
     TypeSource,
+    WeakRefCallSource,
 )
 from ..utils import (
     get_type_mro_no_user_code,
@@ -2156,13 +2160,59 @@ def generic_hash(
 
     https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1101-L1115
 
-    Wraps the result in ConstantVariable or FakeIdVariable depending on
-    whether the hash depends on a sourceless object's identity.
+    Read supported identity hashes from their live inputs. Other fake hashes
+    may only be used internally, for example as dictionary keys.
     """
     from .builder import SourcelessBuilder
     from .constant import ConstantVariable, FakeValueKind
 
+    if isinstance(obj, variables.WeakRefVariable):
+        # Hashing a live weakref mutates its cache. A direct return can emit the
+        # call on the original ref after the graph, without predicting its value.
+        source = WeakRefCallSource(obj.source) if obj.source is not None else None
+        referent = obj.referent_vt
+        if (
+            source is not None
+            and isinstance(referent, variables.UserDefinedObjectVariable)
+            and mro_lookup(klass := type(referent.value), "__hash__") is object.__hash__
+            and _can_guard_mro(tx, source)
+            and not is_constant_source(source)
+            and tx.output.is_root_tracer()
+            and tx.output.side_effects.is_empty()
+            and not (tx.export or tx.output.package or config.caching_precompile)
+        ):
+            frame = tx
+            while (
+                frame.next_instruction.opname == "RETURN_VALUE"
+                and not frame.block_stack
+            ):
+                if frame.parent is None:
+                    slot = mro_attr_source(tx, klass, TypeSource(source), "__hash__")
+                    if slot is not None:
+                        install_guard(slot.make_guard(GuardBuilder.FUNCTION_MATCH))
+                    call = CallFunctionNoArgsSource(AttrSource(source.base, "__hash__"))
+                    return variables.UnknownVariable(source=call)
+                frame = frame.parent
+        unimplemented_identity("hashing a weak reference can populate its cached hash")
+
     h, is_fake = generic_hash_impl(tx, obj)
+    if (
+        is_fake
+        and isinstance(obj, variables.UserDefinedObjectVariable)
+        and obj.source
+        and not is_constant_source(obj.source)
+        and not is_from_skip_guard_source(obj.source)
+    ):
+        from .lazy import LazyConstantVariable
+
+        klass = type(obj.value)
+        if mro_lookup(klass, "__hash__") is object.__hash__ and not any(
+            "__hash__" in attrs or "__bases__" in attrs
+            for attrs in tx.output.side_effects.store_attr_mutations.values()
+        ):
+            if not type_is_immutable(klass):
+                mro_attr_source(tx, klass, TypeSource(obj.source), "__hash__")
+            return LazyConstantVariable.create(h, ObjectHashSource(obj.source))
     if is_fake:
         return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
     return ConstantVariable.create(h)
