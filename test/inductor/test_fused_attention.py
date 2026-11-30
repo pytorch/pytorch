@@ -185,17 +185,18 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                 .matmul(value)
             )
 
+        device_type = torch.device(device).type
         for dtype in [torch.float, torch.half]:
             atol = 0.0015
             rtol = 1.3e-6 if dtype == torch.float else 0.7
-            if device in ["cpu", "xpu"] and dtype == torch.half:
+            if device_type in ("cpu", "xpu") and dtype == torch.half:
                 atol = 2e-3
                 rtol = 1e-2
             if TEST_WITH_ROCM and dtype == torch.float:
                 atol = 3e-3
                 rtol = 1e-2
             if (
-                device == "cuda"
+                device_type == "cuda"
                 and TEST_WITH_ROCM
                 and dtype == torch.half
                 and isRocmArchAnyOf(MI200_ARCH)
@@ -240,10 +241,11 @@ class TestSDPAPatternRewriterTemplate(TestCase):
                 .matmul(value)
             )
 
+        device_type = torch.device(device).type
         for dtype in [torch.half]:
             atol = 0.001
             rtol = 1.3e-6 if dtype == torch.float else 0.7
-            if device in ["cpu", "xpu"] and dtype == torch.half:
+            if device_type in ("cpu", "xpu") and dtype == torch.half:
                 atol = 2e-3
                 rtol = 1e-2
             with torch.no_grad():
@@ -1094,7 +1096,8 @@ class TestSDPAPatternRewriterTemplate(TestCase):
     def _test_pattern_fails_with_mismatched_view_grouping(
         self, device, use_static_shapes
     ):
-        if device == "cuda" and TEST_WITH_ROCM:
+        device_type = torch.device(device).type
+        if device_type == "cuda" and TEST_WITH_ROCM:
             # setUp sets fp32_precision="tf32", which hipBLASLt honors as XF32 on
             # gfx942 and gfx950, degrading the eager bmm reference while the fused
             # path runs full fp32. Unlike its neighbours, _sfdp_pattern_24 registers
