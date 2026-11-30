@@ -16,7 +16,7 @@ For overrides that always apply (no predicate), pass `unconditional_override=Tru
 
 ## A Note on Imports
 
-All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
+Graphs are declared during `import torch`. Ordinary routes install at its end; deferred routes install once their backend is ready. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
 
 Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_available()`, `get_device_capability()`, `device_count()` without NVML mode). These call `cuInit` which poisons `fork()` for any process importing torch. Use `torch.backends.cuda.is_built()` for build-time checks. Verify with:
 
@@ -108,6 +108,22 @@ def register_kernel_override():
         unconditional_override=True,
     )
 ```
+
+### Deferred installation
+
+`registry.DeferredInstallation(schedule=..., resolve=...)` shares installation state across a family.
+`register_op_override(..., installation=group)` declares its nodes immediately, preserving ordering and inspection.
+
+After graph preparation, `schedule(callback)` arranges a single resolution. `resolve()` returns
+`(supported, eager_guard)`: false retains native dispatch; true installs current enabled nodes.
+The optional guard receives original arguments before scalar wrapping or AOT coverage and applies only to eager routing.
+Unsupported and failed groups stay excluded after re-enablement; optional failures are logged and partial installations restored.
+
+The registry supplies no accelerator APIs: each backend owns scheduling and device-support resolution.
+Compile routes are prepared during import; optional routes decline if their group fails. Guarded and support-filtered routes must be conditional. A readiness-only group with no resolver can defer an unconditional implementation: mandatory preparation errors propagate, and failed activation raises on operator calls.
+
+`utils.installation.deferred_installation(backend="cuda", supports_device=...)` uses Torch backend readiness.
+It resolves support per device once, retaining an early eager guard on mixed-support systems; omit the predicate for readiness alone.
 
 ### Replacing a Subset of Calls
 
