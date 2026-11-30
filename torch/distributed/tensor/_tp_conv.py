@@ -8,7 +8,7 @@ import torch.distributed as dist
 import torch.distributed.tensor._api as dtensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
 from torch.distributed.tensor._op_schema import OpInfo, OpSchema, OutputSharding
-from torch.distributed.tensor.placement_types import _StridedShard, Shard
+from torch.distributed.tensor.placement_types import _is_shard_like
 
 
 aten = torch.ops.aten
@@ -20,7 +20,7 @@ aten = torch.ops.aten
 def _requires_data_exchange(padding, spec: DTensorSpec) -> bool:
     # Data exchange is not need if only sharded across batch dim. Check placements
     # since dim_map can't represent a batch dim sharded over several mesh dims.
-    if all(p.dim == 0 for p in spec.placements if isinstance(p, Shard | _StridedShard)):
+    if all(p.dim == 0 for p in spec.placements if _is_shard_like(p)):
         return False
     # TODO: whether there requires data exchange is currently determined by padding
     return padding[-1] != 0

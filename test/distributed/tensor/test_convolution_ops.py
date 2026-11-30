@@ -78,12 +78,16 @@ class _ConvolutionRedistributeMixin:
             self.assertEqual(dt.to_local(), expected_dt.to_local())
         self.assertEqual(dt.full_tensor(), expected)
 
+    def _comm_counts(self, comm_mode):
+        # Key by name, since assertEqual can't sort ops to report mismatched keys.
+        return {str(op): n for op, n in comm_mode.get_comm_counts().items()}
+
     def _count_moves(self, dts, placements):
-        """Communication needed to move each DTensor once, straight to its placements."""
+        """Collectives needed to move each DTensor once, straight to its placements."""
         with CommDebugMode() as comm_mode:
             for dt, target in zip(dts, placements, strict=True):
                 dt.detach().redistribute(dt.device_mesh, target)
-        return comm_mode.get_total_counts()
+        return self._comm_counts(comm_mode)
 
     def _check_conv(self, mesh, x, w, x_placements, w_placements, out_placements, **kw):
         transposed = kw.pop("transposed", False)
@@ -100,7 +104,12 @@ class _ConvolutionRedistributeMixin:
             self._distribute(t, mesh, p).detach().requires_grad_()
             for t, p in zip((x, w, b), all_placements, strict=True)
         ]
-        out = conv(*dts, **kw)
+        # Only the input and weight can need a move, to the same placements in
+        # forward and backward.
+        expected = self._count_moves(dts[:2], (out_placements, replicate))
+        with CommDebugMode() as comm_mode:
+            out = conv(*dts, **kw)
+        self.assertEqual(self._comm_counts(comm_mode), expected)
         self.assertEqual(out.placements, tuple(out_placements))
         self._check_dtensor(out, ref_out)
 
@@ -109,9 +118,7 @@ class _ConvolutionRedistributeMixin:
         with CommDebugMode() as comm_mode:
             out.backward(grad_dt)
         if not any(p.is_partial() for p in x_placements):
-            # grad_dt is already placed, so only the input and weight can need a move.
-            expected = self._count_moves(dts[:2], (out.placements, replicate))
-            self.assertEqual(comm_mode.get_total_counts(), expected)
+            self.assertEqual(self._comm_counts(comm_mode), expected)
         ref_out.backward(grad)
         for dt, ref in zip(dts, refs, strict=True):
             self._check_dtensor(dt.grad, ref.grad)
@@ -142,7 +149,7 @@ class _ConvolutionRedistributeMixin:
         if target is not None:
             replicate = [Replicate()] * mesh.ndim
             expected = self._count_moves(dts, (target, target, replicate))
-            self.assertEqual(comm_mode.get_total_counts(), expected)
+            self.assertEqual(self._comm_counts(comm_mode), expected)
             # The gradients follow the input's layout, not grad_output's.
             grad_weight = tuple(Partial() if p.is_shard() else p for p in target)
             self.assertEqual(outs[1].placements, grad_weight)
@@ -292,7 +299,6 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
         )
 
     @with_comms
-    @skip_if_lt_x_gpu(2)
     def test_conv_backward_none_grad_inp(self):
         device_mesh = self.build_device_mesh()
         conv = nn.Conv2d(64, 64, 3, padding=1).train()
@@ -367,7 +373,6 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
 
     @with_tf32_off
     @with_comms
-    @skip_if_lt_x_gpu(2)
     def test_conv2d_batch_shard_strided(self):
         """Batch-dim sharding with stride != 1 should not need communication."""
         device_mesh = self.build_device_mesh()
@@ -582,7 +587,6 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
 
     @with_tf32_off
     @with_comms
-    @skip_if_lt_x_gpu(2)
     def test_conv1d_batch_shard(self):
         device_mesh = self.build_device_mesh()
 
@@ -615,7 +619,6 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
 
     @with_tf32_off
     @with_comms
-    @skip_if_lt_x_gpu(2)
     def test_conv3d_batch_shard(self):
         device_mesh = self.build_device_mesh()
 
@@ -738,18 +741,12 @@ class DistConvolutionCompileTest(DTensorTestBase):
 DistConvolutionOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistConvolutionOpsTest,
     base_class=LocalDTensorContinuousTestBase,
-    # These were skipped because LocalTensor doesn't support send / recv. No conv
-    # strategy uses them now, so the skips may no longer be needed.
+    # These run every rank of a large model in one process, which takes over 5 GB of
+    # host memory. test_downsampling_convolution also calls .item() on values that
+    # differ between ranks by rounding on GPU, which LocalTensor rejects.
     skipped_tests=[
-        "test_conv_backward_none_grad_inp",
         "test_depthwise_convolution",
         "test_downsampling_convolution",
-        "test_conv2d_batch_shard_strided",
-        # New tests for Issue #167091
-        "test_conv2d_no_bias_backward",
-        "test_conv2d_module_no_bias",
-        "test_conv1d_batch_shard",
-        "test_conv3d_batch_shard",
     ],
 )
 
