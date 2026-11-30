@@ -333,10 +333,6 @@ WorkNCCL::WorkStatus WorkNCCL::State::checkStatus(
     return current;
   }
 
-  if (!endEventRecorded.load(std::memory_order_acquire)) {
-    return current;
-  }
-
   auto comm_error = comm->getError();
   if (comm_error == ErrorType::TIMEOUT) {
     setTerminalStatus(WorkStatus::TIMEDOUT);
@@ -345,6 +341,10 @@ WorkNCCL::WorkStatus WorkNCCL::State::checkStatus(
   if (comm_error != ErrorType::SUCCESS) {
     setTerminalStatus(WorkStatus::ERROR);
     return status();
+  }
+
+  if (!endEventRecorded.load(std::memory_order_acquire)) {
+    return current;
   }
 
   if (current == WorkStatus::NOT_STARTED) {
@@ -458,6 +458,10 @@ bool WorkNCCL::wait(std::chrono::milliseconds timeout) {
   // The window's work owns their synchronization after the group is issued.
   if (!state_->endEventRecorded.load(std::memory_order_acquire) &&
       state_->comm->isCoalescingThread()) {
+    const auto current = checkStatus();
+    if (current == WorkStatus::ERROR || current == WorkStatus::TIMEDOUT) {
+      std::rethrow_exception(exception());
+    }
     return true;
   }
   synchronize();

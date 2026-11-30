@@ -423,6 +423,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
 
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
 
   // Determine this rank's color and its rank within the child communicator.
   // color = lowest rank in the group (each rank joins exactly one group);
@@ -530,6 +531,10 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
 }
 
 void ProcessGroupNCCL::abort() {
+  TORCH_CHECK(
+      !coalescing_claimed_.test(std::memory_order_acquire) ||
+          isCoalescingThread(),
+      "Cannot abort while another thread is coalescing this process group");
   // User-initiated (backend.abort() / _abort_process_group()): tear the
   // communicator down and return. Never terminates the process, whatever
   // TORCH_NCCL_ASYNC_ERROR_HANDLING says -- that gate only covers failures the
@@ -549,9 +554,6 @@ void ProcessGroupNCCL::abort() {
     stopWatchdog();
     comm_state_ = CommState::ERROR;
     abortNcclComm();
-  }
-  if (isCoalescingThread()) {
-    closeCoalescing();
   }
 }
 
@@ -689,6 +691,11 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
+  auto operation_lock = acquireOperationLock(/*deferIfCoalescing=*/true);
+  if (!operation_lock.acquired()) {
+    return;
+  }
+  const auto group_result = endCoalescedGroupForCancellation();
   detachMemoryHook();
   retireComm();
   if (nccl_comm_) {
@@ -699,6 +706,9 @@ void ProcessGroupNCCL::abortNcclComm() {
         options_c10d_->timeout,
         "NCCL Abort failed");
     nccl_comm_ = nullptr;
+  }
+  if (group_result) {
+    finishCoalescedGroup(*group_result);
   }
 }
 
@@ -768,12 +778,16 @@ void ProcessGroupNCCL::handleWatchdogFailure(const std::string& reason) {
 void ProcessGroupNCCL::handleBlockingWaitFailure(
     WorkNCCL::WorkStatus status,
     int64_t reconfigure_uuid) {
+  auto operation_lock = acquireOperationLock(/*deferIfCoalescing=*/true);
   std::lock_guard reconfigureLock(reconfigure_mutex_);
   if (reconfigure_uuid_ != reconfigure_uuid) {
     return;
   }
   comm_state_ = status == WorkNCCL::WorkStatus::TIMEDOUT ? CommState::TIMEOUT
                                                          : CommState::ERROR;
+  if (!operation_lock.acquired()) {
+    return;
+  }
   if (options_c10d_->enable_reconfigure) {
     revokeNcclComm();
   } else {
@@ -783,6 +797,10 @@ void ProcessGroupNCCL::handleBlockingWaitFailure(
 }
 
 void ProcessGroupNCCL::revokeNcclComm() {
+  auto operation_lock = acquireOperationLock(/*deferIfCoalescing=*/true);
+  if (!operation_lock.acquired()) {
+    return;
+  }
   // Idempotent: the timeout watchdog and a synchronous collective may both
   // observe the same timeout and attempt a revoke. Run the teardown (abort
   // hooks, memory hook detach, commRevoke) at most once per communicator
@@ -791,6 +809,7 @@ void ProcessGroupNCCL::revokeNcclComm() {
   if (revoked_.exchange(true)) {
     return;
   }
+  const auto group_result = endCoalescedGroupForCancellation();
   TC_LOG(INFO, this) << "Calling abort hooks before commRevoke.";
   runAbortHooks();
   detachMemoryHook();
@@ -809,6 +828,9 @@ void ProcessGroupNCCL::revokeNcclComm() {
                           << rank_ << "; continuing teardown (best-effort): "
                           << e.what();
     }
+  }
+  if (group_result) {
+    finishCoalescedGroup(*group_result);
   }
 }
 
@@ -834,6 +856,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
 
@@ -891,6 +914,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
 
@@ -942,6 +966,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   TORCH_CHECK(!ops.empty(), "Cannot issue empty batch operation");
 
   // Collect input and output tensors for work tracking
@@ -1035,6 +1060,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::broadcastImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
 
@@ -1077,6 +1103,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_reduce(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
 
@@ -1121,6 +1148,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(tensor);
   checkTensorDevice(tensor);
 
@@ -1165,6 +1193,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_gather(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   TORCH_CHECK(
       tensor_list.size() == static_cast<size_t>(comm_size_),
       "tensor_list size must equal comm_size for all_gather");
@@ -1276,6 +1305,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherSingleImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output);
   ensureTensorContiguous(input);
   checkTensorDevice(output);
@@ -1329,6 +1359,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduce_scatter(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output);
 
   TORCH_CHECK(
@@ -1426,6 +1457,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterSingleImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output);
   ensureTensorContiguous(input);
   checkTensorDevice(output);
@@ -1482,6 +1514,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allToAllSingleImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output);
   ensureTensorContiguous(input);
   checkTensorDevice(output);
@@ -1577,6 +1610,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all_v_single(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output);
   ensureTensorContiguous(input);
   checkTensorDevice(output);
@@ -1705,6 +1739,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   checkTensorsDevice(output_tensor_list);
   checkTensorsDevice(input_tensor_list);
   TORCH_CHECK(
@@ -1787,6 +1822,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::barrierImpl(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
 
   // Allocated here rather than in initNcclResources() so that merely creating a
   // process group never touches the CUDA caching allocator. Eager init runs
@@ -1842,6 +1878,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
     std::chrono::milliseconds timeout) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(output_tensor);
   checkTensorDevice(output_tensor);
   checkTensorsDevice(input_tensor_list);
@@ -1964,6 +2001,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
     const MaterializedCollectiveConfig& native_config) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
+  auto operation_lock = acquireOperationLock();
   ensureTensorContiguous(input_tensor);
   checkTensorDevice(input_tensor);
   checkTensorsDevice(output_tensor_list);

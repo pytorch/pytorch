@@ -23,6 +23,7 @@
 #include <optional>
 #include <queue>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -247,13 +248,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   bool supportsCoalescing() const override {
     return true;
   }
-  bool supportsTimeEstimation() const override {
-#ifdef NCCL_SIM_INFO_INITIALIZER
-    return true;
-#else
-    return false;
-#endif
-  }
+  bool supportsTimeEstimation() const override;
   bool supportsSplitting() const override {
     // A lazy_init communicator is created by every member on the first
     // operation, so ranks agree once it has started.
@@ -477,6 +472,26 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   void beginCoalescedGroup();
   void endCoalescedGroup();
   void flushCoalescedGroup();
+  void finishCoalescedGroup(ncclResult_t result);
+  std::optional<ncclResult_t> endCoalescedGroupForCancellation();
+  class OperationGuard {
+   public:
+    OperationGuard(ProcessGroupNCCL& pg, bool deferIfCoalescing);
+    ~OperationGuard();
+    OperationGuard(const OperationGuard&) = delete;
+    OperationGuard& operator=(const OperationGuard&) = delete;
+    bool acquired() const {
+      return active_;
+    }
+
+   private:
+    static thread_local OperationGuard* current_;
+    ProcessGroupNCCL& pg_;
+    OperationGuard* previous_;
+    std::shared_lock<std::shared_timed_mutex> lock_;
+    bool active_ = false;
+  };
+  OperationGuard acquireOperationLock(bool deferIfCoalescing = false);
   void closeCoalescing();
   void finishWork(
       const c10::intrusive_ptr<WorkNCCL>& work,
@@ -782,12 +797,19 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // startCoalescing() and endCoalescing(); send()/recv() append into it.
   struct CoalescingThreadState {
     c10::intrusive_ptr<ProcessGroupNCCL> owner;
+    std::unique_lock<std::shared_timed_mutex> operation_lock;
     ~CoalescingThreadState();
   };
   static thread_local CoalescingThreadState coalescing_thread_;
+  // Issuance and cancellation share the gate; a coalescing scope owns it
+  // exclusively.
+  std::shared_timed_mutex operation_mutex_;
   std::atomic_flag coalescing_claimed_ = ATOMIC_FLAG_INIT;
+  std::atomic<size_t> reconfiguring_{0};
   size_t coalescing_depth_ = 0;
   bool nccl_group_active_ = false;
+  // Participants include operations flushed before their staging copies finish.
+  std::vector<c10::intrusive_ptr<WorkNCCL>> group_works_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> deferred_works_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> failed_works_;
   std::vector<c10::intrusive_ptr<WorkNCCL>> coalescing_future_works_;

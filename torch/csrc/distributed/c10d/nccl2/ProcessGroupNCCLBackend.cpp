@@ -286,15 +286,43 @@ c10::intrusive_ptr<::c10d::Backend::Options> ProcessGroupNCCL::
       options_c10d_);
 }
 
+bool ProcessGroupNCCL::supportsTimeEstimation() const {
+#ifdef NCCL_SIM_INFO_INITIALIZER
+  // NCCL's environment override takes precedence over the communicator config.
+  return !options_c10d_->enable_reconfigure &&
+      options_c10d_->config.blocking != 0 &&
+      c10::utils::get_env("NCCL_COMM_BLOCKING") !=
+      std::optional<std::string>("0");
+#else
+  return false;
+#endif
+}
+
 void ProcessGroupNCCL::startTimeEstimate() {
+  TORCH_CHECK(
+      supportsTimeEstimation(),
+      "NCCL time estimation requires a blocking communicator");
   TORCH_CHECK(
       coalescing_thread_.owner == nullptr,
       "Cannot estimate inside a coalescing group");
 #ifdef NCCL_SIM_INFO_INITIALIZER
   checkInitialized();
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  time_estimate_active_ = true;
+  TORCH_CHECK(
+      supportsTimeEstimation(),
+      "NCCL time estimation requires a blocking communicator");
+  beginCoalescedGroup();
+  try {
+    NCCL_CHECK(
+        nccl_api_,
+        nccl_comm_,
+        nccl_api_->groupStart(),
+        "NCCL GroupStart failed");
+    nccl_group_active_ = true;
+    time_estimate_active_ = true;
+  } catch (...) {
+    endCoalescedGroup();
+    throw;
+  }
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
 #endif
@@ -302,11 +330,20 @@ void ProcessGroupNCCL::startTimeEstimate() {
 
 float ProcessGroupNCCL::endTimeEstimate() {
 #ifdef NCCL_SIM_INFO_INITIALIZER
+  TORCH_CHECK(
+      isCoalescingThread() && time_estimate_active_,
+      "No time estimate is active");
+  CoalescingGuard group(*this, /*start=*/false);
+  if (!nccl_group_active_) {
+    time_estimate_active_ = false;
+    TORCH_CHECK(false, "NCCL time estimation was cancelled");
+  }
   ncclSimInfo_t simInfo = NCCL_SIM_INFO_INITIALIZER;
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
+  finishCoalescedGroup(result);
   time_estimate_configs_.clear();
-  NCCL_CHECK(nccl_api_, nccl_comm_, result, "NCCL GroupSimulateEnd failed");
+  group.finish();
   return simInfo.estimatedTime;
 #else
   TORCH_CHECK(false, "NCCL time estimation requires NCCL 2.22 or later");
@@ -315,6 +352,7 @@ float ProcessGroupNCCL::endTimeEstimate() {
 
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
+  auto operation_lock = acquireOperationLock();
   auto materialized = materializeCollConfig(config);
   if (time_estimate_active_ && materialized.owner) {
     // NCCL reads deferred configs when the estimate group ends.
@@ -1076,7 +1114,11 @@ void ProcessGroupNCCL::closeCoalescing() {
   coalescing_works_.clear();
   coalescing_depth_ = 1;
   try {
-    endCoalescedGroup();
+    if (time_estimate_active_) {
+      endTimeEstimate();
+    } else {
+      endCoalescedGroup();
+    }
   } catch (const std::exception& e) {
     TC_LOG(ERROR, this) << "Failed to close coalescing during teardown: "
                         << e.what();
@@ -1106,6 +1148,14 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   auto works = std::move(coalescing_works_);
   coalescing_works_.clear();
   auto batch_result = std::move(coalescing_result_);
+  if (getError() != ::c10d::ErrorType::SUCCESS) {
+    group.finish();
+    if (!batch_result->future->completed()) {
+      batch_result->future->markCompleted(
+          resultValue(::c10d::WorkResult::COMM_ERROR));
+    }
+    return c10::make_intrusive<CompletedWork>();
+  }
   if (!batch.ops.empty()) {
     c10::intrusive_ptr<WorkNCCL> work;
     try {
@@ -1141,6 +1191,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   // is not made to wait, and waits for every op issued on another stream, so
   // it completes after every op in the window. It is enqueued so the watchdog
   // completes its result future.
+  auto operation_lock = acquireOperationLock();
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t current = at::cuda::getCurrentCUDAStream(device_.index());
   bool off_current =
