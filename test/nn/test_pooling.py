@@ -50,6 +50,7 @@ from torch.testing._internal.common_utils import (
     parametrize as parametrize_test,
     run_tests,
     set_default_dtype,
+    skipIfMPS,
     slowTest,
     subtest,
     TEST_WITH_TORCHDYNAMO,
@@ -993,7 +994,7 @@ class TestPoolingNNDevice(NNTestCase):
                 output_size=[1, 1, 1],
             )(samples)
 
-    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @expectedFailureMPS
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_MaxPool3d_errors(self, device):
         samples = torch.randn(1, 3, 10, 10, 10, device=device)
@@ -1045,7 +1046,7 @@ class TestPoolingNNDevice(NNTestCase):
                 stride=(1, 1, 9223372036854775803),
             )(samples)
 
-    @skipMPSIf(True, "pooling int overflow check is CPU/CUDA only")
+    @expectedFailureMPS
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6031
     def test_pooling_backward_overflow(self, device):
         input2d = torch.randn(1, 1, 4, 4, device=device)
@@ -2196,6 +2197,7 @@ torch.{device_type}.synchronize()
         torch.accelerator.empty_cache()
 
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("18GB")
     @largeTensorTest("180GB", "cpu")
     def test_pool3d_large_size_int64(self, device):
@@ -2726,6 +2728,7 @@ torch.{device_type}.synchronize()
     # the output and indices plane offsets. The last plane is checked against the same
     # plane pooled on its own. See #197461.
     @onlyAccelerator
+    @skipIfMPS
     @largeMPSBufferTest(
         lambda self, device, size: (4.2 if size == 128 else 16.6) * 2**30
     )
@@ -2746,6 +2749,7 @@ torch.{device_type}.synchronize()
     # A single 46341 x 46341 plane has more than 2^31 elements, so the argmax of the
     # last element does not fit in int32.
     @onlyAccelerator
+    @skipIfMPS
     @largeMPSBufferTest(int(4.1 * 2**30))
     @largeTensorTest("12GB")
     def test_adaptive_max_pool2d_large_single_plane(self, device):
@@ -2760,6 +2764,7 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad.sum(dtype=torch.float).item(), 1024 * 1024)
 
     @onlyAccelerator
+    @skipIfMPS
     @largeTensorTest("18GB")
     def test_avg_pool2d_backward_nonoverlapping_large(self, device):
         # Exercise the 64-bit index path (numel > INT_MAX) of the
@@ -2787,6 +2792,7 @@ torch.{device_type}.synchronize()
         self.assertEqual(grad_input[..., :, pw * k :].count_nonzero().item(), 0)
 
     @onlyAccelerator
+    @expectedFailureMPS  # MPS does not support float64.
     @parametrize_test("channels_last", [False, True])
     @parametrize_test(
         "shape,pool_kwargs",
