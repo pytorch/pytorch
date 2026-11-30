@@ -2479,10 +2479,8 @@ class VariableBuilder:
                 )
                 owner_source = AttrSource(self.source, "__objclass__")
                 install_guard(owner_source.make_guard(GuardBuilder.BUILTIN_MATCH))
-                if isinstance(
-                    value.__self__,
-                    (types.GetSetDescriptorType, types.MemberDescriptorType),
-                ):
+                descriptors = (types.GetSetDescriptorType, types.MemberDescriptorType)
+                if isinstance(value.__self__, descriptors):
                     install_guard(obj_source.make_guard(GuardBuilder.ID_MATCH))
             obj_vt = VariableTracker.build(self.tx, value.__self__, obj_source)
             return MethodWrapperVariable(descriptor, obj_vt)

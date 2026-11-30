@@ -336,7 +336,13 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
         flags_source = LocalSource("flags")
         source = LocalSource("module")
         hooks_source = AttrSource(source, "_forward_hooks")
-        guard = source.make_guard(GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS)
+        guard = source.make_guard(
+            functools.partial(
+                GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS,
+                hooks_name="_forward_hooks",
+                flags_source=flags_source,
+            )
+        )
         root = RootGuardManager()
         managers = [
             root.dict_getitem_manager(name, name, value, default_mgr_enum)
@@ -353,14 +359,29 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
         builder.get_guard_manager_from_source.side_effect = (
             lambda item: managers[1] if item is flags_source else managers[0]
         )
-        GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS(
-            builder, guard, "_forward_hooks", flags_source
-        )
+        guard.create(builder)
         builder.arg_ref.assert_has_calls(
             [mock.call(flags_source.name), mock.call(hooks_source.name)]
         )
         self.assertEqual(builder.arg_ref.call_count, 2)
         return root
+
+    def test_hook_membership_arguments_are_keyword_only(self):
+        create = GuardBuilder.NN_MODULE_HOOKS_DICT_CONTAINS
+        guard = LocalSource("module").make_guard(create)
+        builder = mock.Mock(
+            spec=GuardBuilder, save_guards=False, already_added_code_parts=set()
+        )
+        builder.get.return_value = {}
+        self.assertRaisesRegex(
+            TypeError,
+            "positional",
+            create,
+            builder,
+            guard,
+            "_forward_hooks",
+            LocalSource("flags"),
+        )
 
     @parametrize("populated", [False, True])
     def test_hook_membership_builder_uses_builtin_dict_methods(self, populated):
@@ -459,7 +480,18 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
         flags[2] = flags.pop(1)
         self.assertTrue(root.check(inputs))
 
-    def test_hook_flag_validation_size_transitions(self):
+    def test_hook_flags_after_watched_dict_clone(self):
+        flags = {}
+        inputs = {"hooks": {1: None, 2: None}, "flags": flags}
+        root = self._membership_root(inputs, (False, False))
+        self.assertTrue(root.check(inputs))
+        version = guards.dict_version(flags)
+        flags.update({3: True, "invalid": True})
+        if guards.dict_version(flags) != version:
+            self.skipTest("dict clone changed the watched dictionary's version")
+        self.assertFalse(root.check(inputs))
+
+    def test_hook_flag_validation_after_clear_and_update(self):
         calls = []
 
         class Key(int):

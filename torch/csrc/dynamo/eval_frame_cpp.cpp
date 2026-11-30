@@ -456,6 +456,11 @@ PyObject* dynamo__custom_eval_frame(
   // original frame, we are responsible for clearing it - via
   // clear_old_frame_if_python_312_plus.
   auto eval_custom = [&]() {
+    if (cache_hit.run_original) {
+      // Preserve adaptive bytecode, including specialization-dependent errors.
+      eval_default();
+      return;
+    }
     if (get_fullgraph_compiled_frame_count() >= 0) {
       bump_fullgraph_compiled_frame_count();
       // Under fullgraph, disable or error Dynamo for sub-frames of compiled
