@@ -5469,39 +5469,35 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.compile(minimal, fullgraph=True, backend="eager")(x), minimal(x)
         )
 
-    @parametrize("nested", [False, True])
-    def test_deepcopy_ordered_dict_memo(self, nested):
+    @parametrize("mode", ["ordinary", "nested", "export"])
+    def test_deepcopy_ordered_dict_memo(self, mode):
         class Obj:
             def __deepcopy__(self, memo):
-                memo[id(self)] = ()
-                return () if nested else self
+                memo[self.key_id if mode == "export" else id(self)] = ()
+                return self if mode == "ordinary" else ()
 
         def region(x, m):
-            copied = copy.deepcopy(m, None if nested else {id(Obj()): None})
+            copied = copy.deepcopy(m, {id(Obj()): None} if mode == "ordinary" else None)
             return x + len(copied) + (copied["a"] is m["a"])
 
+        x = torch.tensor(1)
+        m = collections.OrderedDict(a=Obj(), b=[Obj()], c={"k": Obj()}, d=([],), e={1})
+        if mode == "export":
+            if not hasattr(copy, "_deepcopy_atomic"):
+                self.skipTest("requires legacy deepcopy")
+            m["a"].key_id = id(next(reversed(m)))
+            with self.assertRaisesRegex(Unsupported, "memo may already contain"):
+                torch._dynamo.export(region)(x, m)
+            return
+        nested = mode == "nested"
         run = torch.compiler.nested_compile_region(region) if nested else region
         fn = torch.compile(lambda x, m: run(x, m), backend="eager", fullgraph=True)
-        m = collections.OrderedDict(a=Obj(), b=[Obj()], c={"k": Obj()}, d=([],), e={1})
-        self.assertEqual(fn(torch.tensor(1), m), 1 + len(m) + (not nested))
+        self.assertEqual(fn(x, m), 1 + len(m) + (mode == "ordinary"))
         if nested:
-            report = torch._dynamo.explain(region)(torch.tensor(1), m)
+            report = torch._dynamo.explain(region)(x, m)
             self.assertEqual(report.graph_break_count, 0)
             names = [g.create_fn_name() for g in report.out_guards]
             self.assertNotIn("DEEPCOPY_MEMO_CONTAINS_ID", names)
-
-    @unittest.skipUnless(hasattr(copy, "_deepcopy_atomic"), "requires legacy deepcopy")
-    def test_deepcopy_ordered_dict_memo_export(self):
-        class Obj:
-            def __deepcopy__(self, memo):
-                memo[self.key_id] = ()
-                return ()
-
-        m = collections.OrderedDict(a=Obj(), b=0)
-        m["a"].key_id = id(next(reversed(m)))
-        export = torch._dynamo.export(lambda x, m: x + len(copy.deepcopy(m)))
-        with self.assertRaisesRegex(Unsupported, "memo may already contain"):
-            export(torch.ones(1), m)
 
     @parametrize("copier", [copy.copy, copy.deepcopy])
     def test_ordered_dict_copy_input_order(self, copier):
