@@ -2864,7 +2864,7 @@ def _build_multigraph_python_source(
     custom_op_modules: tuple[str, ...],
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
-    cudagraph_config: Mapping[str, bool] | None,
+    cudagraph_config: Mapping[str, Mapping[str, bool]] | None,
     inductor_options: Mapping[str, object] | None,
 ) -> str:
     """Render a multi-graph capture as ``python_code``.
@@ -2906,8 +2906,9 @@ def _build_multigraph_python_source(
         buf.writeline(f"INDUCTOR_OPTIONS = {options if recordable else None!r}")
     buf.writeline(f"FN_NAME = {entry.fn_name!r}")
     buf.writeline(f"ENTRY_MODULE = {entry.codes[0].python_module!r}")
-    buf.writeline("# The CUDA graph config load() post-compiles the subgraphs under.")
-    buf.writeline(f"CUDAGRAPH_CONFIG = {dict(cudagraph_config or {})!r}")
+    buf.writeline("# Per backend, the CUDA graph config load() post-compiles it under.")
+    config = {k: dict(v) for k, v in (cudagraph_config or {}).items()}
+    buf.writeline(f"CUDAGRAPH_CONFIG = {config!r}")
     buf.writeline(f"_DYNAMO_PYTHON_VERSION = {tuple(sys.version_info[:2])!r}")
     buf.writeline(f"TORCH_VERSION = {torch.__version__!r}")
     buf.writeline("# Frame modules: section 0 imports those CUSTOM_OP_MODULES lists,")
@@ -3036,7 +3037,7 @@ def _build_multigraph_artifact(
     custom_op_modules: tuple[str, ...],
     custom_ops: tuple[tuple[str, str], ...],
     custom_op_keys: Mapping[tuple[str, str], tuple[str, ...]],
-    cudagraph_config: Mapping[str, bool] | None = None,
+    cudagraph_config: Mapping[str, Mapping[str, bool]] | None = None,
     inductor_options: Mapping[str, object] | None = None,
 ) -> tuple[str, bytes]:
     """``(python_code, cache)`` for a multi-graph capture.
@@ -4280,8 +4281,11 @@ def load(
 
     CUDA graphs: a :class:`DynamoTracer` artifact's graphs are wrapped in CUDA
     graphs as they compiled (see :func:`capture`): the artifact's
-    ``CUDAGRAPH_CONFIG`` says whether any did, and load applies it whatever
-    the loading process's ``triton.cudagraphs`` says. The settings read while
+    ``CUDAGRAPH_CONFIG`` says of each graph, together with its backward,
+    whether it compiled for them, and load post-compiles each under its own
+    record, whatever the loading process's ``triton.cudagraphs`` says. So a
+    graph that compiled without them is not counted as a skipped CUDA graph
+    because another graph of the artifact runs as one. The settings read while
     the graphs are wrapped and run (``triton.cudagraph_trees``,
     ``cudagraph_policy``, which can decline to wrap a graph,
     ``triton.cudagraph_capture_sizes``, the rerecord limits,
