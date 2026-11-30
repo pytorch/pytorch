@@ -328,8 +328,9 @@ Vectorized<int64_t> Vectorized<int64_t>::blend(
 #else
   uint64x2_t maskArray = {
 #endif
-      (mask & 1LL) ? 0xFFFFFFFFFFFFFFFF : 0,
-      (mask & 2LL) ? 0xFFFFFFFFFFFFFFFF : 0};
+    (mask & 1LL) ? 0xFFFFFFFFFFFFFFFF : 0,
+    (mask & 2LL) ? 0xFFFFFFFFFFFFFFFF : 0
+  };
   // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
   return vbslq_s64(vld1q_u64(maskArray), b.values, a.values);
@@ -349,10 +350,11 @@ Vectorized<int32_t> Vectorized<int32_t>::blend(
 #else
   uint32x4_t maskArray = {
 #endif
-      (mask & 1LL) ? 0xFFFFFFFF : 0,
-      (mask & 2LL) ? 0xFFFFFFFF : 0,
-      (mask & 4LL) ? 0xFFFFFFFF : 0,
-      (mask & 8LL) ? 0xFFFFFFFF : 0};
+    (mask & 1LL) ? 0xFFFFFFFF : 0,
+    (mask & 2LL) ? 0xFFFFFFFF : 0,
+    (mask & 4LL) ? 0xFFFFFFFF : 0,
+    (mask & 8LL) ? 0xFFFFFFFF : 0
+  };
   // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
   return vbslq_s32(vld1q_u32(maskArray), b.values, a.values);
@@ -372,14 +374,15 @@ Vectorized<int16_t> Vectorized<int16_t>::blend(
 #else
   uint16x8_t maskArray = {
 #endif
-      (mask & 1LL) ? 0xFFFF : 0,
-      (mask & 2LL) ? 0xFFFF : 0,
-      (mask & 4LL) ? 0xFFFF : 0,
-      (mask & 8LL) ? 0xFFFF : 0,
-      (mask & 16LL) ? 0xFFFF : 0,
-      (mask & 32LL) ? 0xFFFF : 0,
-      (mask & 64LL) ? 0xFFFF : 0,
-      (mask & 128LL) ? 0xFFFF : 0};
+    (mask & 1LL) ? 0xFFFF : 0,
+    (mask & 2LL) ? 0xFFFF : 0,
+    (mask & 4LL) ? 0xFFFF : 0,
+    (mask & 8LL) ? 0xFFFF : 0,
+    (mask & 16LL) ? 0xFFFF : 0,
+    (mask & 32LL) ? 0xFFFF : 0,
+    (mask & 64LL) ? 0xFFFF : 0,
+    (mask & 128LL) ? 0xFFFF : 0
+  };
   // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
   return vbslq_s16(vld1q_u16(maskArray), b.values, a.values);
@@ -399,22 +402,23 @@ Vectorized<int8_t> Vectorized<int8_t>::blend(
 #else
   uint8x16_t maskArray = {
 #endif
-      (mask & 1LL) ? 0xFF : 0,
-      (mask & 2LL) ? 0xFF : 0,
-      (mask & 4LL) ? 0xFF : 0,
-      (mask & 8LL) ? 0xFF : 0,
-      (mask & 16LL) ? 0xFF : 0,
-      (mask & 32LL) ? 0xFF : 0,
-      (mask & 64LL) ? 0xFF : 0,
-      (mask & 128LL) ? 0xFF : 0,
-      (mask & 256LL) ? 0xFF : 0,
-      (mask & 512LL) ? 0xFF : 0,
-      (mask & 1024LL) ? 0xFF : 0,
-      (mask & 2048LL) ? 0xFF : 0,
-      (mask & 4096LL) ? 0xFF : 0,
-      (mask & 8192LL) ? 0xFF : 0,
-      (mask & 16384LL) ? 0xFF : 0,
-      (mask & 32768LL) ? 0xFF : 0};
+    (mask & 1LL) ? 0xFF : 0,
+    (mask & 2LL) ? 0xFF : 0,
+    (mask & 4LL) ? 0xFF : 0,
+    (mask & 8LL) ? 0xFF : 0,
+    (mask & 16LL) ? 0xFF : 0,
+    (mask & 32LL) ? 0xFF : 0,
+    (mask & 64LL) ? 0xFF : 0,
+    (mask & 128LL) ? 0xFF : 0,
+    (mask & 256LL) ? 0xFF : 0,
+    (mask & 512LL) ? 0xFF : 0,
+    (mask & 1024LL) ? 0xFF : 0,
+    (mask & 2048LL) ? 0xFF : 0,
+    (mask & 4096LL) ? 0xFF : 0,
+    (mask & 8192LL) ? 0xFF : 0,
+    (mask & 16384LL) ? 0xFF : 0,
+    (mask & 32768LL) ? 0xFF : 0
+  };
   // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
   return vbslq_s8(vld1q_u8(maskArray), b.values, a.values);
@@ -465,7 +469,8 @@ Vectorized<int64_t> inline operator*(
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
   return int_elementwise_binary_neon(a, b, [](int64_t x, int64_t y) {
-    return static_cast<int64_t>(static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
+    return static_cast<int64_t>(
+        static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
   });
 #else
   int64x2_t x = a;
@@ -541,7 +546,8 @@ inline Vectorized<int64_t> Vectorized<int64_t>::arange(
 #if defined(_M_ARM64) && !defined(__clang__)
   return Vectorized<int64_t>(
       base,
-      static_cast<int64_t>(static_cast<uint64_t>(base) + static_cast<uint64_t>(step)));
+      static_cast<int64_t>(
+          static_cast<uint64_t>(base) + static_cast<uint64_t>(step)));
 #else
   const Vectorized<int64_t> base_vec(base);
   const Vectorized<int64_t> step_vec(step);
@@ -739,10 +745,11 @@ inline Vectorized<int32_t> Vectorized<int32_t>::set(
 #else
     uint32x4_t maskArray = {
 #endif
-        (count >= 1LL) ? 0xFFFFFFFF : 0,
-        (count >= 2LL) ? 0xFFFFFFFF : 0,
-        (count >= 3LL) ? 0xFFFFFFFF : 0,
-        0};
+      (count >= 1LL) ? 0xFFFFFFFF : 0,
+      (count >= 2LL) ? 0xFFFFFFFF : 0,
+      (count >= 3LL) ? 0xFFFFFFFF : 0,
+      0
+    };
     // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
     return vbslq_s32(vld1q_u32(maskArray), b.values, a.values);
@@ -768,14 +775,15 @@ inline Vectorized<int16_t> Vectorized<int16_t>::set(
 #else
     uint16x8_t maskArray = {
 #endif
-        static_cast<uint16_t>((count >= 1LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 2LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 3LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 4LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 5LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 6LL) ? 0xFFFF : 0),
-        static_cast<uint16_t>((count >= 7LL) ? 0xFFFF : 0),
-        0};
+      static_cast<uint16_t>((count >= 1LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 2LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 3LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 4LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 5LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 6LL) ? 0xFFFF : 0),
+      static_cast<uint16_t>((count >= 7LL) ? 0xFFFF : 0),
+      0
+    };
     // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
     return vbslq_s16(vld1q_u16(maskArray), b.values, a.values);
@@ -801,22 +809,23 @@ inline Vectorized<int8_t> Vectorized<int8_t>::set(
 #else
     uint8x16_t maskArray = {
 #endif
-        static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 4LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 5LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 6LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 7LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 8LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 9LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 10LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 11LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 12LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 13LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 14LL) ? 0xFF : 0),
-        static_cast<uint8_t>((count >= 15LL) ? 0xFF : 0),
-        0};
+      static_cast<uint8_t>((count >= 1LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 2LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 3LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 4LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 5LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 6LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 7LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 8LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 9LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 10LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 11LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 12LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 13LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 14LL) ? 0xFF : 0),
+      static_cast<uint8_t>((count >= 15LL) ? 0xFF : 0),
+      0
+    };
 
     // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)

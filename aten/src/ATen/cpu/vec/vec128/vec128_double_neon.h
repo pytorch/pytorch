@@ -92,8 +92,9 @@ class Vectorized<double> {
 #else
     uint64x2_t maskArray = {
 #endif
-        (mask & 1ULL) ? 0xFFFFFFFFFFFFFFFF : 0,
-        (mask & 2ULL) ? 0xFFFFFFFFFFFFFFFF : 0};
+      (mask & 1ULL) ? 0xFFFFFFFFFFFFFFFF : 0,
+      (mask & 2ULL) ? 0xFFFFFFFFFFFFFFFF : 0
+    };
     // Use BSL to select elements from b where the mask is 1, else from a
 #if defined(_M_ARM64) && !defined(__clang__)
     return vbslq_f64(vld1q_u64(maskArray), b.values, a.values);

@@ -7,7 +7,8 @@
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/util/irange.h>
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    defined(AT_BUILD_ARM_VEC256_WITH_SLEEF)
 #include <sleef.h>
 #endif
 
@@ -130,12 +131,14 @@ class Vectorized<float> {
   Vectorized(float val0, float val1, float val2, float val3)
 #if defined(_M_ARM64) && !defined(__clang__)
   {
-    // MSVC's NEON vector types do not support per-lane aggregate initialization.
+    // MSVC's NEON vector types do not support per-lane aggregate
+    // initialization.
     const float lanes[] = {val0, val1, val2, val3};
     values = vld1q_f32(lanes);
   }
 #else
-      : values{val0, val1, val2, val3} {}
+      : values{val0, val1, val2, val3} {
+  }
 #endif
   Vectorized(float (&arr)[4]) : Vectorized(arr[0], arr[1], arr[2], arr[3]) {}
   operator float32x4_t() const {
@@ -215,7 +218,8 @@ class Vectorized<float> {
       case 3: {
         Vectorized<float> vec;
 #if defined(_M_ARM64) && !defined(__clang__)
-        constexpr uint32_t mask_low[] = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x0};
+        constexpr uint32_t mask_low[] = {
+            0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x0};
         vec.values = vreinterpretq_f32_u32(vld1q_u32(mask_low));
 #else
         static uint32x4_t mask_low = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x0};

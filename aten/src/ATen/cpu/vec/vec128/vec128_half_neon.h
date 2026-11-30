@@ -175,7 +175,8 @@ class Vectorized<c10::Half> : public Vectorized16<
   }
 #else
       : Vectorized16(
-            float16x8_t{val0, val1, val2, val3, val4, val5, val6, val7}) {}
+            float16x8_t{val0, val1, val2, val3, val4, val5, val6, val7}) {
+  }
 #endif
 
   static Vectorized<c10::Half> blendv(
@@ -224,14 +225,13 @@ class Vectorized<c10::Half> : public Vectorized16<
   static Vectorized<c10::Half> loadu(const void* ptr, int64_t count = size()) {
 #if defined(_M_ARM64) && !defined(__clang__)
     if (count == size()) {
-      return vreinterpretq_f16_u16(vld1q_u16(reinterpret_cast<const uint16_t*>(ptr)));
+      return vreinterpretq_f16_u16(
+          vld1q_u16(reinterpret_cast<const uint16_t*>(ptr)));
     }
     // Zero tail past `count`.
     __at_align__ uint16_t tmp_values[size()] = {};
     std::memcpy(
-        tmp_values,
-        ptr,
-        std::min<int64_t>(count, size()) * sizeof(uint16_t));
+        tmp_values, ptr, std::min<int64_t>(count, size()) * sizeof(uint16_t));
     return vreinterpretq_f16_u16(vld1q_u16(tmp_values));
 #else
     if (count == size()) {
@@ -249,15 +249,14 @@ class Vectorized<c10::Half> : public Vectorized16<
   void store(void* ptr, int64_t count = size()) const {
 #if defined(_M_ARM64) && !defined(__clang__)
     if (count == size()) {
-      vst1q_u16(reinterpret_cast<uint16_t*>(ptr), vreinterpretq_u16_f16(values));
+      vst1q_u16(
+          reinterpret_cast<uint16_t*>(ptr), vreinterpretq_u16_f16(values));
       return;
     } else {
       uint16_t tmp_values[size()];
       vst1q_u16(tmp_values, vreinterpretq_u16_f16(values));
       std::memcpy(
-          ptr,
-          tmp_values,
-          std::min<int64_t>(count, size()) * sizeof(uint16_t));
+          ptr, tmp_values, std::min<int64_t>(count, size()) * sizeof(uint16_t));
     }
 #else
     if (count == size()) {

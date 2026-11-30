@@ -290,7 +290,8 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
             c10::bit_cast<at_bfloat16_t>(val4.x),
             c10::bit_cast<at_bfloat16_t>(val5.x),
             c10::bit_cast<at_bfloat16_t>(val6.x),
-            c10::bit_cast<at_bfloat16_t>(val7.x)}) {}
+            c10::bit_cast<at_bfloat16_t>(val7.x)}) {
+  }
 #endif
 
   static Vectorized<c10::BFloat16> blendv(

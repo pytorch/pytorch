@@ -13,7 +13,8 @@
 namespace at::vec {
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
-#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(CPU_CAPABILITY_SVE256)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && \
+    !defined(CPU_CAPABILITY_SVE256)
 
 // vreinterpretq is a register rename, so these replace the stack round trip
 // that CastImpl in vec_base.h otherwise falls back to. Only the types with a
@@ -23,10 +24,10 @@ inline namespace CPU_CAPABILITY {
 #define CAST_TEMPLATE(dst_t, dst_prefix, src_t, src_prefix)                   \
   template <>                                                                 \
   inline Vectorized<dst_t> cast<dst_t, src_t>(const Vectorized<src_t>& src) { \
-    using native_src_t = decltype(vreinterpretq_##src_prefix##_u16(          \
-        vdupq_n_u16(0)));                                                     \
-    return Vectorized<dst_t>(vreinterpretq_##dst_prefix##_##src_prefix(      \
-        static_cast<native_src_t>(src)));                                    \
+    using native_src_t =                                                      \
+        decltype(vreinterpretq_##src_prefix##_u16(vdupq_n_u16(0)));           \
+    return Vectorized<dst_t>(vreinterpretq_##dst_prefix##_##src_prefix(       \
+        static_cast<native_src_t>(src)));                                     \
   }
 #else
 #define CAST_TEMPLATE(dst_t, dst_prefix, src_t, src_prefix)                   \
@@ -79,20 +80,20 @@ CAST_TEMPLATE_BIDIRECTIONAL(c10::Half, f16, double, f64)
 // uint16x8_t otherwise. Routing through u16 lets the existing shim collapse
 // the second hop to nothing on whichever of the two the target provides.
 #if defined(_M_ARM64) && !defined(__clang__)
-#define CAST_BF16_TEMPLATE(other_t, other_prefix)                            \
-  template <>                                                                \
-  inline Vectorized<c10::BFloat16> cast<c10::BFloat16, other_t>(             \
-      const Vectorized<other_t>& src) {                                      \
-    using native_src_t = decltype(vreinterpretq_##other_prefix##_u16(        \
-        vdupq_n_u16(0)));                                                     \
-    return at_vreinterpretq_bf16_u16(vreinterpretq_u16_##other_prefix(       \
-        static_cast<native_src_t>(src)));                                    \
-  }                                                                          \
-  template <>                                                                \
-  inline Vectorized<other_t> cast<other_t, c10::BFloat16>(                   \
-      const Vectorized<c10::BFloat16>& src) {                                \
-    return vreinterpretq_##other_prefix##_u16(                               \
-        at_vreinterpretq_u16_bf16(static_cast<at_bfloat16x8_t>(src)));       \
+#define CAST_BF16_TEMPLATE(other_t, other_prefix)                          \
+  template <>                                                              \
+  inline Vectorized<c10::BFloat16> cast<c10::BFloat16, other_t>(           \
+      const Vectorized<other_t>& src) {                                    \
+    using native_src_t =                                                   \
+        decltype(vreinterpretq_##other_prefix##_u16(vdupq_n_u16(0)));      \
+    return at_vreinterpretq_bf16_u16(                                      \
+        vreinterpretq_u16_##other_prefix(static_cast<native_src_t>(src))); \
+  }                                                                        \
+  template <>                                                              \
+  inline Vectorized<other_t> cast<other_t, c10::BFloat16>(                 \
+      const Vectorized<c10::BFloat16>& src) {                              \
+    return vreinterpretq_##other_prefix##_u16(                             \
+        at_vreinterpretq_u16_bf16(static_cast<at_bfloat16x8_t>(src)));     \
   }
 #else
 #define CAST_BF16_TEMPLATE(other_t, other_prefix)                            \
