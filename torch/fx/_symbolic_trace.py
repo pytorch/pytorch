@@ -1116,7 +1116,7 @@ def _create_wrapped_func(orig_fn: Callable[_P, _T]) -> Callable[_P, _T]:
 
 
 def _create_wrapped_method(cls: type, name: str) -> Callable[..., Any]:
-    orig_fn = getattr(cls, name)
+    orig_fn = _original_if_trampoline(cls, name, getattr(cls, name))
 
     @functools.wraps(orig_fn)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -1134,25 +1134,110 @@ def _create_wrapped_method(cls: type, name: str) -> Callable[..., Any]:
     return wrapped
 
 
+# Marks a slot that held no value before it was patched.
+_MISSING = object()
+
+
+class _SlotState:
+    """Shared state for one patched slot: the original value, the trampoline
+    installed in the slot, and how many patches currently use it."""
+
+    __slots__ = ("original", "trampoline", "users")
+
+    def __init__(
+        self, original: Any, trampoline: Callable[..., Any], users: int
+    ) -> None:
+        self.original = original
+        self.trampoline = trampoline
+        self.users = users
+
+
+# Shared across threads: only the original and a user count (plus the
+# trampoline, so we can restore the slot only if it still holds it).
+_slot_states: dict[tuple[int, str], _SlotState] = {}
+_slot_states_lock = threading.Lock()
+
+# Per-thread stacks of (patch, new_fn), oldest first. The trampoline
+# dispatches to the newest entry for the calling thread, if any.
+_thread_patches_tls = threading.local()
+
+
+def _thread_patches() -> dict[
+    tuple[int, str], list[tuple["_PatchedFn", Callable[..., Any]]]
+]:
+    patches = getattr(_thread_patches_tls, "patches", None)
+    if patches is None:
+        patches = {}
+        _thread_patches_tls.patches = patches
+    return patches
+
+
+def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
+    def trampoline(*args: Any, **kwargs: Any) -> Any:
+        stack = _thread_patches().get(key)
+        fn = stack[-1][1] if stack else None
+        if fn is not None:
+            return fn(*args, **kwargs)
+        if original is _MISSING or original is None:
+            raise TypeError(f"{key[1]} is not callable")
+        return original(*args, **kwargs)
+
+    if original is not _MISSING and original is not None:
+        setattr(trampoline, "__wrapped__", original)
+        prepare = getattr(original, "__prepare_scriptable__", None)
+        if callable(prepare):
+            setattr(trampoline, "__prepare_scriptable__", prepare)
+        else:
+
+            def __prepare_scriptable__() -> Any:
+                return original
+
+            setattr(trampoline, "__prepare_scriptable__", __prepare_scriptable__)
+        for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
+            value = getattr(original, attr, None)
+            if value is not None:
+                try:
+                    setattr(trampoline, attr, value)
+                except (AttributeError, TypeError):
+                    pass
+    return trampoline
+
+
+def _original_if_trampoline(frame_dict: Any, name: str, current: Any) -> Any:
+    """If ``current`` is this slot's trampoline, return the real original.
+
+    Used when deciding what to wrap: another thread may already have
+    installed a trampoline in the shared slot.
+    """
+    state = _slot_states.get((id(frame_dict), name))
+    if state is not None and current is state.trampoline:
+        return state.original
+    return current
+
+
 class _PatchedFn(NamedTuple):
     """
     One replacement of ``frame_dict[fn_name]`` (or ``frame_dict.fn_name``) by
     ``new_fn``.
 
-    Patches can belong to traces running in different threads, so they go through
-    a process-wide registry guarded by ``_active_patches_lock``: ``patch()`` and
-    ``revert()`` must be called in pairs, and reverting a patch that is not applied
-    is a no-op. Subclasses only implement ``_read``/``_write`` (how to access the
-    slot) and must not override ``patch``/``revert``, or they bypass the registry.
-    ``orig_fn`` is informational: the value restored once the last patch on a slot
-    is reverted is the one read from the slot, under the lock, when its first patch
-    was applied.
+    The first patch on a slot installs a trampoline that dispatches to the
+    calling thread's newest patch (or the original if that thread has none).
+    Shared state is only the original value and a count of active users;
+    ``patch()`` and ``revert()`` must be called in pairs, and reverting a
+    patch that is not applied is a no-op. Subclasses only implement
+    ``_read``/``_write`` and must not override ``patch``/``revert``.
+    ``orig_fn`` is informational: the value restored once the user count
+    reaches zero (and the slot still holds the trampoline) is the one read
+    from the slot, under the lock, when its first patch was applied.
     """
 
     frame_dict: Any  # dict[str, Any] for SetItem/Del, type for SetAttr
     fn_name: str
     orig_fn: Callable[..., Any] | None
     new_fn: Callable[..., Any]
+
+    def _key(self) -> tuple[int, str]:
+        return (id(self.frame_dict), self.fn_name)
 
     def _read(self) -> Any:
         """Return the slot's current value, or ``_MISSING`` if it is unset."""
@@ -1163,48 +1248,68 @@ class _PatchedFn(NamedTuple):
         raise NotImplementedError
 
     def patch(self) -> None:
-        key = (id(self.frame_dict), self.fn_name)
-        # Snapshot the original and register the patch in one critical section
-        # (the lock is not reentrant): reading the slot before taking the lock
-        # could pick up another thread's wrapper as the "original".
-        with _active_patches_lock:
-            entry = _active_patches.get(key)
-            if entry is None:
-                entry = _active_patches[key] = (self._read(), [])
-            entry[1].append(self)
-            self._write(self.new_fn)
+        key = self._key()
+        stack = _thread_patches().setdefault(key, [])
+        if any(patch is self for patch, _ in stack):
+            return
+        with _slot_states_lock:
+            state = _slot_states.get(key)
+            if state is None:
+                original = self._read()
+                trampoline = _make_trampoline(original, key)
+                # Write the trampoline before recording the state so a
+                # failed write cannot leave a state with users > 0 whose
+                # slot was never patched.
+                self._write(trampoline)
+                state = _slot_states[key] = _SlotState(original, trampoline, 0)
+            state.users += 1
+        stack.append((self, self.new_fn))
 
     def revert(self) -> None:
-        # Patches of traces running in different threads can be reverted in any
-        # order, so instead of restoring the value this patch replaced (which may be
-        # another trace's wrapper by now), restore the newest patch still active, or
-        # the original value once no patch is left.
-        key = (id(self.frame_dict), self.fn_name)
-        with _active_patches_lock:
-            entry = _active_patches.get(key)
-            if entry is None:
+        # Drop this patch from the calling thread's stack, then decrement
+        # the shared user count. When the count reaches zero, restore the
+        # original only if the slot still holds the trampoline.
+        key = self._key()
+        stack = _thread_patches().get(key)
+        if not stack:
+            return
+        for i, (patch, _) in enumerate(stack):
+            if patch is self:
+                del stack[i]
+                break
+        else:
+            return  # not applied
+        if not stack:
+            del _thread_patches()[key]
+        with _slot_states_lock:
+            state = _slot_states.get(key)
+            if state is None:
                 return
-            original, active = entry
-            for i, patch in enumerate(active):
-                if patch is self:
-                    del active[i]
-                    break
-            else:
-                return  # not applied
-            if active:
-                self._write(active[-1].new_fn)
-            else:
-                del _active_patches[key]
-                self._write(original)
+            state.users -= 1
+            if state.users <= 0:
+                del _slot_states[key]
+                if self._read() is state.trampoline:
+                    self._write(state.original)
 
+    def suspend(self) -> None:
+        """Hide this patch from the calling thread without touching shared state."""
+        key = self._key()
+        stack = _thread_patches().get(key)
+        if not stack:
+            return
+        new_stack = [(patch, fn) for patch, fn in stack if patch is not self]
+        if new_stack:
+            _thread_patches()[key] = new_stack
+        elif key in _thread_patches():
+            del _thread_patches()[key]
 
-# Marks a slot that held no value before it was patched.
-_MISSING = object()
-
-# For each (id(frame_dict), fn_name) currently patched: the value the slot held
-# before its first patch (or _MISSING), and the patches still applied, oldest first.
-_active_patches: dict[tuple[int, str], tuple[Any, list[_PatchedFn]]] = {}
-_active_patches_lock = threading.Lock()
+    def resume(self) -> None:
+        """Re-expose this patch on the calling thread; no shared-state writes."""
+        key = self._key()
+        stack = _thread_patches().setdefault(key, [])
+        if any(patch is self for patch, _ in stack):
+            return
+        stack.append((self, self.new_fn))
 
 
 class _PatchedFnSetItem(_PatchedFn):
@@ -1242,8 +1347,14 @@ class _Patcher:
         self.visited: set[int] = set()
         # The patcher of the trace this one is nested in, if any.
         self.outer = outer
-        # Open _maybe_revert_all_patches windows; only the outermost one reverts.
+        # Open _maybe_revert_all_patches windows; only the outermost one suspends.
         self.revert_depth = 0
+
+    def _already_patched_on_thread(self, key: tuple[int, str]) -> bool:
+        stack = _thread_patches().get(key)
+        return bool(stack) and any(
+            getattr(fn, "_fx_already_patched", False) for _, fn in stack
+        )
 
     def patch(
         self,
@@ -1255,17 +1366,18 @@ class _Patcher:
         """
         Replace frame_dict[name] with new_fn until we exit the context manager.
         """
+        key = (id(frame_dict), name)
         new_fn._fx_already_patched = deduplicate  # type: ignore[attr-defined]
-        if name not in frame_dict and hasattr(builtins, name):
-            self.patches_made.append(_PatchedFnDel(frame_dict, name, None, new_fn))
-            self.patches_made[-1].patch()
-        elif getattr(frame_dict[name], "_fx_already_patched", False):
-            return  # already patched, no need to do it again
+        if deduplicate and self._already_patched_on_thread(key):
+            return  # already patched on this thread
+        current = frame_dict.get(name, _MISSING)
+        if current is _MISSING and hasattr(builtins, name):
+            p = _PatchedFnDel(frame_dict, name, None, new_fn)
         else:
-            self.patches_made.append(
-                _PatchedFnSetItem(frame_dict, name, frame_dict[name], new_fn)
-            )
-            self.patches_made[-1].patch()
+            orig = None if current is _MISSING else current
+            p = _PatchedFnSetItem(frame_dict, name, orig, new_fn)
+        self.patches_made.append(p)
+        p.patch()
 
     def patch_method(
         self, cls: type, name: str, new_fn: Callable[..., Any], deduplicate: bool = True
@@ -1273,12 +1385,14 @@ class _Patcher:
         """
         Replace object_or_dict.name with new_fn until we exit the context manager.
         """
+        key = (id(cls), name)
         new_fn._fx_already_patched = deduplicate  # type: ignore[attr-defined]
-        orig_fn = getattr(cls, name)
-        if getattr(orig_fn, "_fx_already_patched", False):
-            return  # already patched, no need to do it again
-        self.patches_made.append(_PatchedFnSetAttr(cls, name, orig_fn, new_fn))
-        self.patches_made[-1].patch()
+        if deduplicate and self._already_patched_on_thread(key):
+            return  # already patched on this thread
+        orig_fn = getattr(cls, name, None)
+        p = _PatchedFnSetAttr(cls, name, orig_fn, new_fn)
+        self.patches_made.append(p)
+        p.patch()
 
     def visit_once(self, thing: object) -> bool:
         """Return True on the first call to with thing, otherwise false"""
@@ -1290,7 +1404,7 @@ class _Patcher:
 
     def revert_all_patches(self) -> list[_PatchedFn]:
         """
-        Remove all the stored patcheds. It doesn't modify patches_made.
+        Remove all the stored patches. It doesn't modify patches_made.
         """
         for patch in self.patches_made:
             patch.revert()
@@ -1298,10 +1412,22 @@ class _Patcher:
 
     def reapply_all_patches(self) -> list[_PatchedFn]:
         """
-        Patch all the stored patcheds. It doesn't modify patches_made.
+        Patch all the stored patches. It doesn't modify patches_made.
         """
         for patch in self.patches_made:
             patch.patch()
+        return self.patches_made
+
+    def suspend_all_patches(self) -> list[_PatchedFn]:
+        """Hide this patcher's patches from the calling thread only."""
+        for patch in self.patches_made:
+            patch.suspend()
+        return self.patches_made
+
+    def resume_all_patches(self) -> list[_PatchedFn]:
+        """Restore this patcher's patches on the calling thread only."""
+        for patch in self.patches_made:
+            patch.resume()
         return self.patches_made
 
     def __enter__(self) -> "_Patcher":
@@ -1316,8 +1442,9 @@ class _Patcher:
         """
         Undo all the changes made via self.patch() and self.patch_method()
         """
+        # Reverse order so a slot patched more than once by this patcher
+        # unwinds its per-thread stack from the newest patch back.
         while self.patches_made:
-            # unpatch in reverse order to handle duplicates correctly
             self.patches_made.pop().revert()
         self.visited.clear()
 
@@ -1348,7 +1475,7 @@ def _new_patcher() -> Iterator[_Patcher]:
 def _maybe_revert_all_patches(patcher: _Patcher | None = None) -> Iterator[None]:
     current_patcher = _get_current_patcher() if patcher is None else patcher
     # A nested window, e.g. Dynamo compiling from a lazy import FX resolves, finds
-    # the patches already reverted and leaves reapplying them to the outer one.
+    # the patches already suspended and leaves resuming them to the outer one.
     if current_patcher is not None and current_patcher.revert_depth > 0:
         current_patcher.revert_depth += 1
         try:
@@ -1361,12 +1488,14 @@ def _maybe_revert_all_patches(patcher: _Patcher | None = None) -> Iterator[None]
     try:
         if current_patcher is not None:
             current_patcher.revert_depth += 1
-            patches_removed = current_patcher.revert_all_patches()
+            # Thread-local suspend only: the trampoline stays in the slot
+            # and the user count is unchanged, so other threads are unaffected.
+            patches_removed = current_patcher.suspend_all_patches()
         yield
     finally:
         if current_patcher is not None:
             current_patcher.revert_depth -= 1
-            patches_made = current_patcher.reapply_all_patches()
+            patches_made = current_patcher.resume_all_patches()
         if patches_made != patches_removed:
             raise AssertionError(
                 "The current patcher was changed during a revert_all_patches"
@@ -1400,9 +1529,10 @@ def _resolve_lazy_imports(
         return
     with contextlib.ExitStack() as stack:
         stack.enter_context(_is_fx_tracing_context(False))
-        # Innermost first: a nested patcher recorded the outer one's wrappers as the
-        # originals it restores. A patcher whose patches are already reverted (Dynamo
-        # compiling inside the trace) is left as it is.
+        # Innermost first so an inner trace's patches are suspended last and
+        # resumed first, leaving its wrappers as this thread's newest patches
+        # once the window closes. A patcher already suspended (Dynamo compiling
+        # inside the trace) is left as it is.
         current: _Patcher | None = patcher
         while current is not None:
             stack.enter_context(_maybe_revert_all_patches(current))
@@ -1424,10 +1554,11 @@ def _patch_wrapped_functions(patcher: _Patcher) -> None:
             frame_dict = _wrapped_fns_to_patch[key]
             name = key[1]
             _resolve_lazy_imports(patcher, frame_dict, (name,))
-            if name not in frame_dict and hasattr(builtins, name):
+            current = frame_dict.get(name, _MISSING)
+            if current is _MISSING and hasattr(builtins, name):
                 orig_fn = getattr(builtins, name)
             else:
-                orig_fn = frame_dict[name]
+                orig_fn = _original_if_trampoline(frame_dict, name, current)
             patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
 
     for cls, name in _wrapped_methods_to_patch:
@@ -1444,6 +1575,7 @@ def _autowrap_check(
     if patcher.visit_once(frame_dict):
         _resolve_lazy_imports(patcher, frame_dict)
         for name, value in frame_dict.items():
+            value = _original_if_trampoline(frame_dict, name, value)
             if (
                 not name.startswith("_")
                 and callable(value)

@@ -4412,7 +4412,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         getattr_fn = self._check_for_getattr()
         if isinstance(getattr_fn, types.FunctionType):
             if (
-                getattr_fn is unpatched_nn_module_getattr
+                inspect.unwrap(getattr_fn) is unpatched_nn_module_getattr
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
                 and istype(self.value._parameters, dict)  # type: ignore[attr-defined]
                 and istype(self.value._buffers, dict)  # type: ignore[attr-defined]
@@ -4434,7 +4434,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     source=new_source,
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
 
-            if self.source and getattr_fn is torch.nn.Module.__getattr__:
+            if self.source and inspect.unwrap(getattr_fn) is inspect.unwrap(
+                torch.nn.Module.__getattr__
+            ):
                 if isinstance(
                     out,
                     (
