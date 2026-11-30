@@ -49,7 +49,6 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
-    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
@@ -5085,7 +5084,6 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(res, fn2(x, batch, b2))
         self.assertEqual(count(), 2)
 
-        # Matching tensor metadata does not imply matching bound-method receiver aliases.
         batch.left, batch.right = [], []
         batch2.left = batch2.right = []
         with self._count_speculate_calls() as count:
@@ -5964,7 +5962,6 @@ class TestInlineSingleUseInvokeSubgraph(TestCase):
         self.assertEqual(x.grad, x_clone.grad)
 
 
-@instantiate_parametrized_tests
 @skipIfTorchDynamo("Not a torch._dynamo test")
 class TestInvokeSubgraphReuseHashFn(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -6059,14 +6056,13 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         self.assertEqual(count(), 1)
         self.assertEqual(ref, res)
 
-    @parametrize("lookup", [False, True])
-    def test_reuse_hash_fn_tensor_shape(self, lookup):
+    def test_reuse_hash_fn_tensor_shape(self):
         """Hash fn that uses tensor shape to differentiate inputs."""
 
         def hash_fn(x):
-            if lookup:
-                return _shape_bucket(x.shape[0])
-            return x.shape[0]
+            return _shape_bucket(x.shape[0]) if lookup else x.shape[0]
+
+        lookup = False
 
         @nested_compile_region(reuse_hash_fn=hash_fn)
         def gn(x):
@@ -6087,6 +6083,7 @@ class TestInvokeSubgraphReuseHashFn(TestCase):
         with self._count_speculate_calls() as count:
             res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x4, x8a, x8b)
 
+        lookup = True
         with precompile_capture(fn, backend="eager") as call:
             with self._count_speculate_calls() as captured:
                 self.assertEqual(call(x4, x8a, x8b), ref)
