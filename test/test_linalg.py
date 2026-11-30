@@ -28,7 +28,7 @@ from torch.testing._internal.common_device_type import (
 )
 
 from torch.testing._internal.common_utils import \
-    (TestCase, run_tests, TEST_SCIPY, IS_MACOS, IS_WINDOWS, slowTest,
+    (TestCase, run_tests, TEST_SCIPY, IS_ARM64, IS_MACOS, IS_WINDOWS, slowTest,
      TEST_WITH_ROCM, IS_FBCODE, IS_REMOTE_GPU, iter_indices,
      make_fullrank_matrices_with_distinct_singular_values,
      freeze_rng_state, IS_SANDCASTLE, TEST_OPT_EINSUM, isRocmArchAnyOf, parametrize, subtest, skipIfTorchDynamo,
@@ -4268,10 +4268,14 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             for s in a_shape[:ind]:
                 n *= s
             a = make_fullrank(n, n, dtype=dtype, device=device).reshape(a_shape)
-            a_numpy = a.cpu().numpy()
             result = torch.linalg.tensorinv(a, ind=ind)
-            expected = np.linalg.tensorinv(a_numpy, ind=ind)
-            self.assertEqual(result, expected)
+            if IS_WINDOWS and IS_ARM64:
+                # NumPy's inverse can crash on Windows ARM64: numpy/numpy#29442.
+                self.assertEqual(result.shape, a_shape[ind:] + a_shape[:ind])
+                product = a.reshape(n, n) @ result.reshape(n, n)
+                self.assertEqual(product, torch.eye(n, dtype=dtype, device=device))
+            else:
+                self.assertEqual(result, np.linalg.tensorinv(a.cpu().numpy(), ind=ind))
 
             # check the out= variant
             out = torch.empty_like(result)
@@ -4279,7 +4283,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             self.assertEqual(ans, out)
             self.assertEqual(ans, result)
 
-        # compare to NumPy output
         if not torch.version.hip:
             # https://github.com/pytorch/pytorch/issues/174913
             # Skip one config due to regression on ROCm 7.2 for hipSolver.
