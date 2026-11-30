@@ -3548,7 +3548,7 @@ class CudaMemoryLeakCheck:
 
             # Query memory multiple items to ensure leak was not transient
             for _ in range(3):
-                caching_allocator_mem_allocated = self.device_module.memory_allocated(i)
+                caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
                 bytes_free, bytes_total = self.device_module.mem_get_info(i)
                 driver_mem_allocated = bytes_total - bytes_free
 
