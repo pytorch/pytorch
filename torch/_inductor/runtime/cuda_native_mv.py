@@ -186,7 +186,6 @@ def cuda_native_mv(x, v, *, out):
             COMPLEX=complex_dtype,
             num_warps=4,
             enable_fp_fusion=False,
-            enable_precise_libdevice=True,
         )
     gemv[(m,)](
         x,
@@ -198,7 +197,6 @@ def cuda_native_mv(x, v, *, out):
         COMPLEX=complex_dtype,
         num_warps=4,
         enable_fp_fusion=False,
-        enable_precise_libdevice=True,
     )
     return out
 
@@ -266,7 +264,6 @@ def _materialize(value, *, contiguous):
         negative,
         conjugate,
         num_warps=4,
-        enable_precise_libdevice=True,
     )
     return result
 
