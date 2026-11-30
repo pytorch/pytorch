@@ -107,6 +107,9 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::live::_cfg_takes_all, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_impure, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_locks, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::cells::_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::names::_names_deciding, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::parked::_parked_owned, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pass_hook, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque_site, m)?)?;

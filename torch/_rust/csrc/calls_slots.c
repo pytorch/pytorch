@@ -119,6 +119,11 @@ static int ready(void) {
   return 1;
 }
 
+// csrc/exec_ops.c: what the class tp has under `name` (borrowed), looked up
+// only where every key of every namespace asked is a str itself; else NULL
+// and *refused.
+PyObject* tr_names_lookup(PyTypeObject* tp, PyObject* name, int* refused);
+
 static const char* refuse(const char* what, const char* name, PyTypeObject* tp) {
   snprintf(why, sizeof(why), "%s%s%s of the class %.80s", what, name == NULL ? "" : " ", name == NULL ? "" : name, tp->tp_name);
   return why;
@@ -131,8 +136,12 @@ static const char* method(PyTypeObject* tp, const char* name) {
     PyErr_Clear();
     return refuse("no name for", name, tp);
   }
-  PyObject* found = _PyType_Lookup(tp, key);
+  int refused;
+  PyObject* found = tr_names_lookup(tp, key, &refused);
   Py_DECREF(key);
+  if (refused) {
+    return refuse("a namespace with a key that is no str, so no lookup of", name, tp);
+  }
   if (found == NULL) {
     return NULL;
   }
@@ -185,7 +194,8 @@ static const char* attribute(PyTypeObject* tp, PyObject* name) {
   if (tp->tp_getattro != PyObject_GenericGetAttr) {
     return refuse("its own __getattribute__ or __getattr__,", NULL, tp);
   }
-  PyObject* found = _PyType_Lookup(tp, name);
+  int refused;
+  PyObject* found = tr_names_lookup(tp, name, &refused);
   if (found == NULL || Py_TYPE(found) != &PyGetSetDescr_Type || PyUnicode_Compare(PyDescr_NAME(found), name) != 0) {
     PyErr_Clear();
     return refuse("no getset descriptor of that name is what the name is", NULL, tp);

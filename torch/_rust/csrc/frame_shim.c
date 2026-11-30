@@ -375,10 +375,15 @@ PyObject* tr_function_free(PyObject* func, const char* name) {
   return NULL;
 }
 
+// Whether the engine asks dict d by a name (exec_ops.c: every key of d is a
+// str itself; 0 counts a refusal).
+int tr_names_asks(PyObject* d);
+
 // The Python function behind `obj` (borrowed): `obj` itself where it is one
 // by exact type, else what the dict of `obj` has under `__wrapped__` where
 // that is one (what functools.wraps and functools.cache leave there). NULL
-// for everything else. Looks nothing up through a class.
+// for everything else, and where that dict is not asked by a name
+// (tr_names_asks). Looks nothing up through a class.
 PyObject* tr_function_behind(PyObject* obj) {
   if (obj == NULL || PyFunction_Check(obj)) {
     return obj;
@@ -387,7 +392,7 @@ PyObject* tr_function_behind(PyObject* obj) {
   PyObject* dict = at == NULL ? NULL : *at;
   PyObject *k, *v;
   Py_ssize_t pos = 0;
-  while (dict != NULL && PyDict_CheckExact(dict) &&
+  while (dict != NULL && PyDict_CheckExact(dict) && tr_names_asks(dict) &&
          PyDict_Next(dict, &pos, &k, &v)) {
     if (PyUnicode_CheckExact(k) &&
         PyUnicode_CompareWithASCIIString(k, "__wrapped__") == 0) {
@@ -399,13 +404,15 @@ PyObject* tr_function_behind(PyObject* obj) {
 
 // What the globals of `func`, a Python function by exact type, have under
 // the name of its code (borrowed), or NULL: the object its module binds
-// where the function was defined.
+// where the function was defined; nothing, where the globals are not asked
+// by a name (tr_names_asks).
 PyObject* tr_function_home(PyObject* func) {
   PyObject* name = ((PyCodeObject*)PyFunction_GET_CODE(func))->co_name;
   PyObject* globals = PyFunction_GET_GLOBALS(func);
   PyObject *k, *v;
   Py_ssize_t pos = 0;
-  while (PyDict_CheckExact(globals) && PyDict_Next(globals, &pos, &k, &v)) {
+  while (PyDict_CheckExact(globals) && tr_names_asks(globals) &&
+         PyDict_Next(globals, &pos, &k, &v)) {
     if (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, name) == 0) {
       return v;
     }

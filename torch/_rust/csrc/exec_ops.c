@@ -13,6 +13,7 @@
 #undef _PyGC_FINALIZED
 #define Py_BUILD_CORE
 #define Py_BUILD_CORE_MODULE
+#include <internal/pycore_dict.h>
 #include <internal/pycore_frame.h>
 #undef Py_BUILD_CORE
 #undef Py_BUILD_CORE_MODULE
@@ -52,6 +53,134 @@ PyObject* _PyObject_LookupSpecial(PyObject* self, PyObject* attr);
     }                                                  \
     id_;                                               \
   })
+
+// THE ENGINE NEVER COMPARES A KEY OF THE PROGRAM'S. A lookup by name in a
+// dict compares every key there that has the name's hash, by that key's
+// class: for a key of a class of the program's, by its __eq__. So a lookup
+// the engine makes for itself (in the namespaces of a class, an object's
+// __dict__, a module's dict, a frame's globals or builtins) is made through
+// the functions below, which first ask whether every key of the dict is a
+// str itself, and do not look where one is not: the caller gets its
+// "cannot say" answer, and tr_names_refused counts it (a trace under which
+// one was counted is no region, a region's entry a miss: exec/names.rs).
+// CPython keeps that fact per dict: the kind of its keys object
+// (DK_IS_UNICODE: no key that is not exactly a str was ever put into these
+// keys; dictobject.c's insertdict makes them general before it inserts
+// one). Its specializer asks the same before it caches a global or a
+// module's attribute by the dict's keys (specialize.c: dk_kind !=
+// DICT_KEYS_UNICODE fails), and its lookup compares such keys with a str
+// by C code alone. The name must be a str itself too (a str subclass has
+// its own __hash__ and __eq__). A dict that held another key once stays
+// general: not asked.
+// What an instruction of the program looks up (LOAD_GLOBAL, LOAD_ATTR,
+// IMPORT_NAME, ... below) is the program's own lookup, made as CPython's
+// evaluator makes it.
+static uint64_t names_refused;
+
+// How often the engine did not look, for the process.
+uint64_t tr_names_refused(void) {
+  return names_refused;
+}
+
+static int dict_of_names(PyObject* d) {
+  return d != NULL && PyDict_Check(d) && DK_IS_UNICODE(((PyDictObject*)d)->ma_keys);
+}
+
+// Whether every namespace the class tp resolves names in is such a dict.
+static int class_of_names(PyTypeObject* tp) {
+  PyObject* mro = tp->tp_mro;
+  if (mro == NULL || !PyTuple_Check(mro)) {
+    return 0;
+  }
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(mro); i++) {
+    PyObject* base = PyTuple_GET_ITEM(mro, i);
+    PyObject* dict = PyType_Check(base) ? PyType_GetDict((PyTypeObject*)base) : NULL;
+    int ok = dict_of_names(dict);
+    Py_XDECREF(dict);
+    if (!ok) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+// Whether the engine asks dict d by a name: every key of d is a str itself.
+// 0 counts a refusal. Runs no Python code.
+int tr_names_asks(PyObject* d) {
+  if (dict_of_names(d)) {
+    return 1;
+  }
+  names_refused++;
+  return 0;
+}
+
+// The same for a class: every namespace along its MRO.
+int tr_names_asks_class(PyTypeObject* tp) {
+  if (class_of_names(tp)) {
+    return 1;
+  }
+  names_refused++;
+  return 0;
+}
+
+// Whether the engine looks a name up on obj as a load of an attribute
+// does: in the namespaces of its class, in the __dict__ it has (none is
+// made for the question: attributes kept in the object itself are under the
+// class's shared keys, all str), and, of a class, in that class's
+// namespaces.
+int tr_names_asks_object(PyObject* obj) {
+  PyTypeObject* tp = Py_TYPE(obj);
+  PyObject* own = NULL;
+  if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+    // (pycore_object.h of CPython 3.12, _PyObject_DictOrValuesPointer: the
+    // word three before the object is its dict, or, with the low bit set,
+    // its values.)
+    uintptr_t word = (uintptr_t)((PyObject**)obj)[-3];
+    own = (word & 1) ? NULL : (PyObject*)word;
+  } else {
+    PyObject** at = _PyObject_GetDictPtr(obj);
+    own = at == NULL ? NULL : *at;
+  }
+  if (class_of_names(tp) && (own == NULL || dict_of_names(own)) &&
+      (!PyType_Check(obj) || class_of_names((PyTypeObject*)obj))) {
+    return 1;
+  }
+  names_refused++;
+  return 0;
+}
+
+// What dict d has under `name` (borrowed), or NULL: nothing, or the engine
+// does not ask (tr_names_asks, or `name` is no str itself). Runs no Python
+// code and leaves no exception.
+PyObject* tr_names_get(PyObject* d, PyObject* name) {
+  if (name == NULL || !PyUnicode_CheckExact(name) || !dict_of_names(d)) {
+    names_refused++;
+    return NULL;
+  }
+  PyObject* v = PyDict_GetItemWithError(d, name);
+  if (v == NULL) {
+    PyErr_Clear();
+  }
+  return v;
+}
+
+// What the class tp, with the classes it resolves names in, has under
+// `name` (borrowed), or NULL; *refused where the engine does not ask. Runs
+// no Python code.
+static PyObject* class_lookup(PyTypeObject* tp, PyObject* name, int* refused) {
+  if (name == NULL || !PyUnicode_CheckExact(name) || !class_of_names(tp)) {
+    names_refused++;
+    *refused = 1;
+    return NULL;
+  }
+  *refused = 0;
+  return _PyType_Lookup(tp, name);
+}
+
+// The same for C code of the engine in another file (calls_slots.c).
+PyObject* tr_names_lookup(PyTypeObject* tp, PyObject* name, int* refused) {
+  return class_lookup(tp, name, refused);
+}
 
 static PyObject* co_name(_PyInterpreterFrame* f, int i) {
   return PyTuple_GET_ITEM(f->f_code->co_names, i);
@@ -141,8 +270,11 @@ static PyObject* load_global(_PyInterpreterFrame* f, PyObject* name) {
 
 // A LOAD_GLOBAL's last result, valid while both dicts keep their versions
 // (globally unique, changed by every mutation), as in CPython's
-// LOAD_GLOBAL_MODULE/BUILTIN specializations. `value` is borrowed: an
-// unchanged dict still holds it.
+// LOAD_GLOBAL_MODULE/BUILTIN specializations, and like them only for dicts
+// whose keys are all str themselves: a key of another class that has the
+// name's hash is compared by its __eq__ at every load, and what that
+// answers is no change of the dict. `value` is borrowed: an unchanged dict
+// still holds it.
 typedef struct {
   PyObject* globals;
   uint64_t globals_version;
@@ -160,7 +292,8 @@ PyObject* tr_load_global(_PyInterpreterFrame* f, int namei, tr_global_cache* c) 
     return Py_NewRef(c->value);
   }
   PyObject* v = load_global(f, co_name(f, namei));
-  if (v != NULL && PyDict_CheckExact(globals) && PyDict_CheckExact(builtins)) {
+  if (v != NULL && PyDict_CheckExact(globals) && PyDict_CheckExact(builtins) && dict_of_names(globals) &&
+      dict_of_names(builtins)) {
     c->globals = globals;
     c->globals_version = ((PyDictObject*)globals)->ma_version_tag;
     c->builtins = builtins;
@@ -209,8 +342,16 @@ void tr_partial_is(PyObject* type) {
   }
 }
 
+// _functoolsmodule.c's partialobject, as CPython 3.12 lays it out: what it
+// calls is its first field.
+typedef struct {
+  PyObject_HEAD
+  PyObject* fn;
+} tr_partialobject;
+
 // The callable a functools.partial calls (its `func`), if `callable` is
-// exactly one; else NULL. Borrowed: the partial holds it. Runs no Python.
+// exactly one; else NULL. Borrowed: the partial holds it. Read where the
+// object holds it: no name is looked up. Runs no Python.
 PyObject* tr_partial_func(PyObject* callable) {
   if (partial == NULL) {
     return NULL;
@@ -218,13 +359,7 @@ PyObject* tr_partial_func(PyObject* callable) {
   if (!Py_IS_TYPE(callable, partial)) {
     return NULL;
   }
-  PyObject* func = PyObject_GetAttrString(callable, "func");
-  if (func == NULL) {
-    PyErr_Clear();
-    return NULL;
-  }
-  Py_DECREF(func);
-  return func;
+  return ((tr_partialobject*)callable)->fn;
 }
 
 // CALL: in = [method|NULL, self|callable, args...].
@@ -243,6 +378,12 @@ static PyObject* tr_descr_of(
     if (dict == NULL) {
       PyErr_Clear();
       continue;
+    }
+    // (A namespace with a key that is no str is not asked: the callable
+    // is then no descriptor's, to every table that knows descriptors.)
+    if (!tr_names_asks(dict)) {
+      Py_DECREF(dict);
+      return NULL;
     }
     PyObject* d = PyDict_GetItemString(dict, ml->ml_name);
     Py_DECREF(dict);
@@ -299,7 +440,9 @@ typedef struct {
 // property, a classmethod or a staticmethod there holds, or what the class
 // of a value there, one written in Python, has under __get__ or __set__.
 // Never what `tp` has under __del__. The namespaces are read as C
-// containers: runs no Python code.
+// containers, and the three names are looked up only where every key of
+// every namespace asked is a str itself (class_lookup); a class with
+// another key names nothing: runs no Python code.
 static int type_names(PyTypeObject* tp, PyObject* func) {
   static PyObject* names[3];
   if (names[0] == NULL) {
@@ -315,7 +458,8 @@ static int type_names(PyTypeObject* tp, PyObject* func) {
     names[0] = del;
   }
   PyObject* mro = tp->tp_mro;
-  if (mro == NULL || !PyTuple_Check(mro) || _PyType_Lookup(tp, names[0]) == func) {
+  int refused = 0;
+  if (mro == NULL || !PyTuple_Check(mro) || class_lookup(tp, names[0], &refused) == func || refused) {
     return 0;
   }
   for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(mro); i++) {
@@ -337,7 +481,8 @@ static int type_names(PyTypeObject* tp, PyObject* func) {
       } else if (PyObject_TypeCheck(value, &PyClassMethod_Type) || PyObject_TypeCheck(value, &PyStaticMethod_Type)) {
         found = ((tr_methodobject*)value)->cm_callable == func;
       } else if (PyType_HasFeature(Py_TYPE(value), Py_TPFLAGS_HEAPTYPE)) {
-        found = _PyType_Lookup(Py_TYPE(value), names[1]) == func || _PyType_Lookup(Py_TYPE(value), names[2]) == func;
+        // (NULL where the class of the value is not asked: no function.)
+        found = class_lookup(Py_TYPE(value), names[1], &refused) == func || class_lookup(Py_TYPE(value), names[2], &refused) == func;
       }
     }
     Py_DECREF(dict);
@@ -388,7 +533,8 @@ static int holds_function(PyObject* value, PyObject* func, PyObject* code, int n
     PyObject *k, *v;
     Py_ssize_t pos = 0;
     value = NULL;
-    while (dict != NULL && PyDict_CheckExact(dict) && PyDict_Next(dict, &pos, &k, &v)) {
+    // (Asked by a name: only where every key is a str itself, see the head.)
+    while (dict != NULL && PyDict_CheckExact(dict) && tr_names_asks(dict) && PyDict_Next(dict, &pos, &k, &v)) {
       if (PyUnicode_CheckExact(k) && PyUnicode_CompareWithASCIIString(k, "__wrapped__") == 0) {
         value = v;
         break;
@@ -399,10 +545,14 @@ static int holds_function(PyObject* value, PyObject* func, PyObject* code, int n
 }
 
 // What the exact dict `dict` has under the ASCII name `name[0..n)`
-// (borrowed), or NULL. Read as a C container.
+// (borrowed), or NULL: nothing, or a dict the engine does not ask by a name
+// (tr_names_asks: a key of it is no str itself). Read as a C container.
 static PyObject* named(PyObject* dict, const char* name, Py_ssize_t n) {
   PyObject *k, *v;
   Py_ssize_t pos = 0;
+  if (!tr_names_asks(dict)) {
+    return NULL;
+  }
   while (PyDict_Next(dict, &pos, &k, &v)) {
     if (PyUnicode_CheckExact(k) && PyUnicode_IS_ASCII(k) && PyUnicode_GET_LENGTH(k) == n &&
         memcmp(PyUnicode_DATA(k), name, n) == 0) {
@@ -434,7 +584,9 @@ static PyObject* named(PyObject* dict, const char* name, Py_ssize_t n) {
 // Every other shape is not placed: a name that is not ASCII, a module's own
 // code, a lambda bound to a name, a function made by exec. 0: not placed;
 // 1: `func` itself stands there; 2: a function stands there that defines
-// it. The dicts are read as C containers: runs no Python code.
+// it. The dicts are read as C containers: runs no Python code. Each is a
+// namespace asked by a name: one with a key that is no str itself is not
+// asked (tr_names_asks, which counts it), and the function is not placed.
 int tr_function_placed(PyObject* func, PyObject** home) {
   *home = NULL;
   if (func == NULL || !PyFunction_Check(func)) {
@@ -496,7 +648,8 @@ int tr_function_placed(PyObject* func, PyObject** home) {
       PyObject *k, *m;
       Py_ssize_t pos = 0;
       PyObject* modules = PyImport_GetModuleDict();
-      while (module != NULL && PyUnicode_CheckExact(module) && modules != NULL && PyDict_Next(modules, &pos, &k, &m)) {
+      while (module != NULL && PyUnicode_CheckExact(module) && modules != NULL && tr_names_asks(modules) &&
+             PyDict_Next(modules, &pos, &k, &m)) {
         if (PyUnicode_CheckExact(k) && PyUnicode_Compare(k, module) == 0) {
           loaded = PyModule_CheckExact(m) ? PyModule_GetDict(m) : NULL;
           break;
@@ -574,10 +727,21 @@ int tr_instr_names(PyObject* const* operands, Py_ssize_t n, PyObject* func, PyOb
   return 0;
 }
 
+// What `object` itself has under __getattribute__ (borrowed; NULL: not
+// asked), from its own namespace.
+static PyObject* object_getattribute(PyObject* name) {
+  PyObject* dict = PyType_GetDict(&PyBaseObject_Type);
+  PyObject* found = dict == NULL ? NULL : tr_names_get(dict, name);
+  Py_XDECREF(dict);
+  return found;
+}
+
 // The Python function obj's type runs for obj(...) (its __call__) or, with
 // getattr, for an attribute the generic lookup misses (its __getattr__), if
 // obj's type is a class defined in Python and that's a plain function.
-// Borrowed. Runs no Python code.
+// Borrowed; NULL too where the class is not asked (class_lookup): the
+// caller then calls the object, or loads from it, as CPython does. Runs no
+// Python code.
 PyObject* tr_type_function(PyObject* obj, int getattr) {
   static PyObject* names[2];
   if (names[0] == NULL) {
@@ -592,19 +756,39 @@ PyObject* tr_type_function(PyObject* obj, int getattr) {
   if (!PyType_HasFeature(tp, Py_TPFLAGS_HEAPTYPE)) {
     return NULL;
   }
-  PyObject* f = _PyType_Lookup(tp, names[getattr ? 1 : 0]);
+  int refused;
+  PyObject* f = class_lookup(tp, names[getattr ? 1 : 0], &refused);
   return f != NULL && PyFunction_Check(f) ? f : NULL;
 }
 
-// Whether obj's class runs f for `name` (looked up on the class only).
+// Whether obj's class runs f for `name` (looked up on the class only); 0
+// where the class is not asked (class_lookup).
 int tr_type_attr_is(PyObject* obj, PyObject* name, PyObject* f) {
-  return _PyType_Lookup(Py_TYPE(obj), name) == f;
+  int refused;
+  return f != NULL && class_lookup(Py_TYPE(obj), name, &refused) == f;
+}
+
+// Whether dict d has `name`: 1 or 0, and -2 where the engine does not ask
+// (tr_names_asks: d holds a key that is no str itself; or `name` is none).
+// Runs no Python code.
+static int tr_dict_names(PyObject* d, PyObject* name) {
+  if (!PyUnicode_CheckExact(name) || !tr_names_asks(d)) {
+    return -2;
+  }
+  int has = PyDict_Contains(d, name);
+  if (has < 0) {
+    PyErr_Clear();
+    return -2;
+  }
+  return has;
 }
 
 // Whether loading `name` from obj falls back to its class's __getattr__,
 // which is f: the class has object's __getattribute__ and no attribute by
 // that name, and obj's __dict__ (if any) doesn't have it either. Runs no
-// Python code; 0 with no exception set if not (or on error).
+// Python code; 0 with no exception set if not (or on error, or where
+// obj's class or its __dict__ is one the engine does not ask: class_lookup,
+// tr_dict_names).
 int tr_getattr_falls_back(PyObject* obj, PyObject* name, PyObject* f) {
   static PyObject *getattr_name, *getattribute_name, *generic;
   if (generic == NULL) {
@@ -614,11 +798,12 @@ int tr_getattr_falls_back(PyObject* obj, PyObject* name, PyObject* f) {
       PyErr_Clear();
       return 0;
     }
-    generic = _PyType_Lookup(&PyBaseObject_Type, getattribute_name);
+    generic = object_getattribute(getattribute_name);
   }
   PyTypeObject* tp = Py_TYPE(obj);
-  if (_PyType_Lookup(tp, getattr_name) != f || _PyType_Lookup(tp, getattribute_name) != generic ||
-      _PyType_Lookup(tp, name) != NULL) {
+  int refused;
+  if (f == NULL || generic == NULL || class_lookup(tp, getattr_name, &refused) != f ||
+      class_lookup(tp, getattribute_name, &refused) != generic || class_lookup(tp, name, &refused) != NULL) {
     return 0;
   }
   if (tp->tp_dictoffset == 0) {
@@ -629,11 +814,8 @@ int tr_getattr_falls_back(PyObject* obj, PyObject* name, PyObject* f) {
     PyErr_Clear();
     return 0;
   }
-  int has = PyDict_Contains(dict, name);
+  int has = PyDict_Check(dict) ? tr_dict_names(dict, name) : -2;
   Py_DECREF(dict);
-  if (has < 0) {
-    PyErr_Clear();
-  }
   return has == 0;
 }
 
@@ -2343,6 +2525,10 @@ int tr_generic_owned(int opcode, int oparg, PyObject** in, PyObject** out) {
 // runs Python code.
 
 // How a load of `name` from obj is guarded:
+//   -2 it can't be: a namespace of obj's class, or obj's __dict__, holds a
+//      key that is no str itself, and what a lookup of `name` finds there
+//      is for that key's class to say (class_lookup, tr_dict_names); or
+//      `name` is no str itself
 //   -1 it can't be: obj's class resolves attributes its own way (unless
 //      `direct`: the load is object.__getattribute__'s own, whatever the
 //      class does with other loads)
@@ -2363,7 +2549,7 @@ int tr_attr_home(PyObject* obj, PyObject* name, PyObject** dict, int direct) {
       PyErr_Clear();
       return -1;
     }
-    generic = _PyType_Lookup(&PyBaseObject_Type, getattribute_name);
+    generic = object_getattribute(getattribute_name);
   }
   if (PyType_Check(obj)) {
     return 5;
@@ -2374,21 +2560,31 @@ int tr_attr_home(PyObject* obj, PyObject* name, PyObject** dict, int direct) {
       PyErr_Clear();
       return -1;
     }
+    if (!PyUnicode_CheckExact(name) || !tr_names_asks(d)) {
+      return -2;
+    }
     *dict = Py_NewRef(d);
     return 4;
   }
   PyTypeObject* tp = Py_TYPE(obj);
+  int refused;
   if (!direct && tp->tp_getattro != PyObject_GenericGetAttr) {
     // A class with a __getattr__ has a slot of its own that still starts
     // with the generic lookup unless __getattribute__ is overridden too.
-    PyObject* g = _PyType_Lookup(tp, getattribute_name);
+    PyObject* g = class_lookup(tp, getattribute_name, &refused);
+    if (refused) {
+      return -2;
+    }
     if (g != generic &&
         !(g != NULL && Py_IS_TYPE(g, &PyWrapperDescr_Type) &&
           ((PyWrapperDescrObject*)g)->d_wrapped == (void*)PyObject_GenericGetAttr)) {
       return -1;
     }
   }
-  PyObject* descr = _PyType_Lookup(tp, name);
+  PyObject* descr = class_lookup(tp, name, &refused);
+  if (refused) {
+    return -2;
+  }
   if (descr != NULL && Py_TYPE(descr)->tp_descr_set != NULL) {
     return 3;
   }
@@ -2401,11 +2597,10 @@ int tr_attr_home(PyObject* obj, PyObject* name, PyObject** dict, int direct) {
     Py_XDECREF(d);
     return -1;
   }
-  int has = PyDict_Contains(d, name);
+  int has = tr_dict_names(d, name);
   if (has < 0) {
-    PyErr_Clear();
     Py_DECREF(d);
-    return -1;
+    return -2;
   }
   *dict = d;
   return has ? 2 : 1;
@@ -2421,9 +2616,13 @@ int tr_type_version_is(PyTypeObject* tp, unsigned int tag) {
   return PyType_HasFeature(tp, Py_TPFLAGS_VALID_VERSION_TAG) && tp->tp_version_tag == tag;
 }
 
-// What class tp (with its bases) has under `name` (borrowed), or NULL.
+// What class tp (with its bases) has under `name` (borrowed), or NULL:
+// nothing, or the class is not asked (class_lookup; counted: a caller for
+// which "nothing" is the answer that lets more through asks
+// tr_names_asks_class first).
 PyObject* tr_type_lookup(PyTypeObject* tp, PyObject* name) {
-  return _PyType_Lookup(tp, name);
+  int refused;
+  return class_lookup(tp, name, &refused);
 }
 
 int tr_type_heap(PyTypeObject* tp) {
@@ -2567,11 +2766,13 @@ static int tr_is_slot(PyObject* d) {
 // whatever the class defines. 3: the generic store into a slot of the class
 // (`__slots__`). 0: Python code of the class runs (its __setattr__, a
 // property), whose own stores are what happens. 2: C code other than these
-// (and the deletion of a slot). Runs no Python code.
+// (and the deletion of a slot; and a class that is not asked: class_lookup).
+// Runs no Python code.
 int tr_store_attr_kind(PyTypeObject* tp, PyObject* name, int generic, int del_) {
+  int refused = 0;
   if (!generic) {
     PyObject* special = PyUnicode_InternFromString(del_ ? "__delattr__" : "__setattr__");
-    PyObject* f = special == NULL ? NULL : _PyType_Lookup(tp, special);
+    PyObject* f = special == NULL ? NULL : class_lookup(tp, special, &refused);
     Py_XDECREF(special);
     if (f == NULL) {
       PyErr_Clear();
@@ -2584,7 +2785,10 @@ int tr_store_attr_kind(PyTypeObject* tp, PyObject* name, int generic, int del_) 
       return 2;
     }
   }
-  PyObject* d = _PyType_Lookup(tp, name);
+  PyObject* d = class_lookup(tp, name, &refused);
+  if (refused) {
+    return 2;
+  }
   if (d != NULL && tr_is_slot(d)) {
     return del_ ? 2 : 3;
   }
@@ -2597,7 +2801,8 @@ int tr_store_attr_kind(PyTypeObject* tp, PyObject* name, int generic, int del_) 
 // What the slot `name` of obj's class holds for obj (a new reference), or
 // NULL: nothing, or `name` is no slot. Runs no Python code.
 PyObject* tr_slot_get(PyObject* obj, PyObject* name) {
-  PyObject* d = _PyType_Lookup(Py_TYPE(obj), name);
+  int refused;
+  PyObject* d = class_lookup(Py_TYPE(obj), name, &refused);
   if (d == NULL || !tr_is_slot(d)) {
     return NULL;
   }
@@ -2609,11 +2814,16 @@ PyObject* tr_slot_get(PyObject* obj, PyObject* name) {
 }
 
 // Whether subscript stores into (and deletions from) an instance of tp run
-// Python code of the class (its __setitem__ / __delitem__).
+// Python code of the class (its __setitem__ / __delitem__), or may: a
+// class that is not asked (class_lookup) is taken for one that does.
 int tr_python_setitem(PyTypeObject* tp, int del_) {
+  int refused = 0;
   PyObject* special = PyUnicode_InternFromString(del_ ? "__delitem__" : "__setitem__");
-  PyObject* f = special == NULL ? NULL : _PyType_Lookup(tp, special);
+  PyObject* f = special == NULL ? NULL : class_lookup(tp, special, &refused);
   Py_XDECREF(special);
+  if (refused) {
+    return 1;
+  }
   if (f == NULL) {
     PyErr_Clear();
     return 0;

@@ -242,6 +242,8 @@ class TestVmGateCallSites(TestCase):
         "exec/backward.rs",
         "exec/built.rs",
         "exec/calls/run.rs",
+        # (The probe of its tests: it calls what the test hands it.)
+        "exec/cells.rs",
         "exec/compilers.rs",
         "exec/covered.rs",
         "exec/effects.rs",
@@ -250,6 +252,8 @@ class TestVmGateCallSites(TestCase):
         "exec/joint.rs",
         "exec/made.rs",
         "exec/mod.rs",
+        # (The probe of its tests: it calls what the test hands it.)
+        "exec/names.rs",
         "exec/oplog_door.rs",
         "exec/raises.rs",
         "exec/reads.rs",
@@ -44949,6 +44953,952 @@ class TestVmPlacesThatAreOneObject(TestCase):
                 self.assertEqual(got["ran"], {"one": False, "two": False})
                 if use not in ("store", "hand_on") or order == "one_first":
                     self.assertIn(PLACES_ONE_OBJECT_NOT_ASKED, got["refused"][0])
+
+
+# The reason of a trace under which code of the program ran while the engine
+# held one of its own records (exec/cells.rs WHY).
+OWN_CELLS_WHY = "code of the program ran under a record of the engine's own (a key or a name compared by a class of the program's, or a finalizer): what it did is in no record of the trace"
+# What may not be written anywhere in the crate but in exec/cells.rs: a cell
+# that panics when it is borrowed twice, or a borrow of one.
+OWN_CELLS_WORDS = r"\bRefCell\b|\bwith_borrow(?:_mut)?\b|\.borrow(?:_mut)?\(\)|\btry_borrow(?:_mut)?\b"
+OWN_CELLS_HEAD = """
+import torch
+T0 = torch.full((8, 8), 0.5)
+T1 = torch.full((8, 8), 2.0)
+LOG = []
+G = [None]
+DEPTH = [0]
+SAME = [False]
+class Dies:
+    def __del__(self):
+        LOG.append("died")
+class Box:
+    def __init__(self, **kw):
+        self.__dict__["store"] = dict(kw)
+    def __getattr__(self, name):
+        store = self.__dict__["store"]
+        if name in store:
+            return store[name]
+        raise AttributeError(name)
+def again():
+    # The compiled function, called from inside a call of it.
+    if DEPTH[0] == 0:
+        DEPTH[0] += 1
+        try:
+            LOG.append(float(G[0](torch.zeros(8, 8))[0].sum()))
+        finally:
+            DEPTH[0] -= 1
+def PREP(call):
+    if call == 6:
+        D["k"] = T1
+    if call == 8:
+        SAME[0] = True
+    if call == 10:
+        SAME[0] = False; del D["k"]
+    if call == 12:
+        D["k"] = T0
+def use(y, v):
+    return y + v if isinstance(v, torch.Tensor) else y - 1
+def f(x):
+    y = torch.sigmoid(x) * 2 + 1
+    y, r = body(y)
+    return torch.exp(y * 0.01) - y, r
+"""
+OWN_CELLS_CHILD = r"""
+import json, sys
+import torch
+import torch.vm as vm
+
+passes = vm.DEFAULT_PASSES if sys.argv[2] == "default" else (*vm.DEFAULT_PASSES, vm.passes.Effects())
+EARLY = vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1)
+eager, ns = {}, {}
+exec(sys.argv[1], eager)
+exec(sys.argv[1], ns)
+g = torch.vm(ns["f"], passes=EARLY)
+eager["G"][0], ns["G"][0] = eager["f"], g
+
+def ran(f, x):
+    try:
+        y, r = f(x)
+        return [y.tolist(), r]
+    except KeyError as e:
+        return repr(e)
+
+same, logs = [], []
+for call in range(14):
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    for space in (eager, ns):
+        space["PREP"](call)
+        space["LOG"].clear()
+    same.append(ran(eager["f"], x) == ran(g, x))
+    logs.append(eager["LOG"] == ns["LOG"])
+places = [[r["where"], r["state"], str(r.get("why"))] for r in vm.regions(g) if r.get("kind") in ("block", "span")]
+print(json.dumps({"same": same, "logs": logs, "places": places}))
+"""
+# The block asks an object for a name, by hasattr and by getattr. The
+# object's own __dict__ holds, beside its table, a key of a class of the
+# program's that has the name's hash: every lookup of the name in that dict
+# compares the key by its class's __eq__, which does `{eq}` (and its
+# __hash__ `{hash}`).
+OWN_CELLS_KEY = """
+class Weird:
+    def __hash__(self):
+        {hash}
+        return hash("k")
+    def __eq__(self, other):
+        {eq}
+        return SAME[0]
+B = Box(k=T0)
+B.__dict__[Weird()] = T1
+D = B.__dict__["store"]
+def body(y):
+    r = hasattr(B, "k"); v = getattr(B, "k", None) if r else None; y = use(y, v)
+    return y, r
+"""
+# The same key in the namespace of the object's class.
+OWN_CELLS_CLASS_KEY = """
+class Weird:
+    def __hash__(self):
+        return hash("k")
+    def __eq__(self, other):
+        {eq}
+        return SAME[0]
+Box = type("Box", (), {{Weird(): T1, "__getattr__": Box.__getattr__, "__init__": Box.__init__}})
+B = Box(k=T0)
+D = B.__dict__["store"]
+def body(y):
+    r = hasattr(B, "k"); v = getattr(B, "k", None) if r else None; y = use(y, v)
+    return y, r
+"""
+# The block asks `hasattr` of an object whose class has, under the name, a
+# property whose getter is the engine's own probe: C code that calls the
+# object while it holds a record of the engine's, as the engine's own
+# lookups did with a key's __eq__. The object's __call__ does `{call}`.
+OWN_CELLS_PROBE = """
+class Probed:
+    k = property(torch._rust._cells)
+    def __call__(self):
+        {call}
+Q = Probed()
+D = {{"k": T0}}
+def body(y):
+    r = hasattr(Q, "k"); y = y * 3 - 1 if r else y + 1
+    return y, r
+"""
+OWN_CELLS_THIRD_RAISES = (
+    'LOG.append("{0}")\n        if len(LOG) == 2:\n            raise KeyError("no")'
+)
+OWN_CELLS_ASKED = {
+    # (The program that was found.)
+    "eq_appends": OWN_CELLS_KEY.format(hash="pass", eq='LOG.append("eq")'),
+    "eq_only_answers": OWN_CELLS_KEY.format(hash="pass", eq="pass"),
+    "hash_appends": OWN_CELLS_KEY.format(hash='LOG.append("hash")', eq="pass"),
+    "eq_raises": OWN_CELLS_KEY.format(
+        hash="pass", eq=OWN_CELLS_THIRD_RAISES.format("eq")
+    ),
+    "eq_changes_the_dict": OWN_CELLS_KEY.format(
+        hash="pass",
+        eq='LOG.append("eq"); B.__dict__["n" + str(len(LOG) % 3)] = 1; B.__dict__.pop("n" + str((len(LOG) + 1) % 3), None)',
+    ),
+    "eq_calls_the_compiled_function": OWN_CELLS_KEY.format(
+        hash="pass", eq='LOG.append("eq"); again()'
+    ),
+    "eq_lets_an_object_die": OWN_CELLS_KEY.format(
+        hash="pass", eq='LOG.append("eq"); Dies()'
+    ),
+    "eq_runs_an_operator": OWN_CELLS_KEY.format(
+        hash="pass", eq="LOG.append(float(torch.ones(2).sum()))"
+    ),
+    # A key that is an instance of a subclass of str.
+    "key_of_a_str_subclass": OWN_CELLS_KEY.format(
+        hash="pass", eq='LOG.append("eq")'
+    ).replace("class Weird:", "class Weird(str):"),
+    # The name asked is an instance of a subclass of str: its class hashes it.
+    "name_of_a_str_subclass": """
+class Name(str):
+    def __hash__(self):
+        LOG.append("hash")
+        return hash("k")
+    def __eq__(self, other):
+        LOG.append("eq")
+        return str.__eq__(self, other)
+N = Name("k")
+B = Box(k=T0)
+D = B.__dict__["store"]
+def body(y):
+    r = hasattr(B, N); v = getattr(B, N, None) if r else None; y = use(y, v)
+    return y, r
+""",
+}
+OWN_CELLS_CLASS_ASKED = {
+    "eq_appends": OWN_CELLS_CLASS_KEY.format(eq='LOG.append("eq")'),
+    "eq_raises": OWN_CELLS_CLASS_KEY.format(eq=OWN_CELLS_THIRD_RAISES.format("eq")),
+    "eq_calls_the_compiled_function": OWN_CELLS_CLASS_KEY.format(
+        eq='LOG.append("eq"); again()'
+    ),
+    "eq_lets_an_object_die": OWN_CELLS_CLASS_KEY.format(eq='LOG.append("eq"); Dies()'),
+}
+OWN_CELLS_PROBED = {
+    "appends": OWN_CELLS_PROBE.format(call='LOG.append("ran")'),
+    # (From the ninth call on.)
+    "raises": OWN_CELLS_PROBE.format(
+        call='LOG.append("ran")\n        if SAME[0]:\n            raise KeyError("no")'
+    ),
+    "calls_the_compiled_function": OWN_CELLS_PROBE.format(
+        call='LOG.append("ran"); again()'
+    ),
+    "lets_an_object_die": OWN_CELLS_PROBE.format(call='LOG.append("ran"); Dies()'),
+    "runs_an_operator": OWN_CELLS_PROBE.format(
+        call="LOG.append(float(torch.ones(2).sum()))"
+    ),
+    # A borrow under the borrow: refused (False), and no call.
+    "probes_again": OWN_CELLS_PROBE.format(
+        call='LOG.append(torch._rust._cells(lambda: LOG.append("never")))'
+    ),
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmOwnCells(TestCase):
+    """Code of the program that runs while the engine holds one of its own
+    records never ends the process (exec/cells.rs). An object whose own
+    __dict__ holds a key of a class of the program's with the hash of an
+    attribute's name has that key compared, by its class's __eq__, in every
+    lookup of the name there: the engine asks no such dict itself (the
+    read is refused), so the __eq__ runs as often as in eager, whatever it
+    does: append, raise, change the dict, call the compiled function, let
+    an object die, run an operator. The block that asks is no region: the
+    frame of the __eq__ is one that its instruction does not name. Where
+    code of the program does run under a record (the engine's probe: C code
+    that calls an object under one), it runs as written, the trace gives
+    up with a reason that says so, a borrow under the borrow is refused,
+    and every call computes and logs what eager does. A key in the
+    namespace of a CLASS is compared by no lookup of the engine's own
+    (TestVmNamespaceKeys); the program's own lookups of the name compare
+    it where CPython's cache of a class's names has no entry (what the
+    key's __eq__ appends is not compared here), and the process ends with
+    eager's values. No cell
+    that panics on a second borrow is named outside the one module. Each
+    program in a process of its own; its exit code is asserted first."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def cell(self, member, passes):
+        command = [
+            sys.executable,
+            "-c",
+            OWN_CELLS_CHILD,
+            OWN_CELLS_HEAD + member,
+            passes,
+        ]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        return said
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("member", sorted(OWN_CELLS_ASKED))
+    def test_a_key_of_a_program_class_in_the_instance_dict(self, member, passes):
+        said = self.cell(OWN_CELLS_ASKED[member], passes)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+        asking = [place for place in said["places"] if place[0].startswith("body:")]
+        self.assertEqual([p for p in asking if p[1] == "region"], [], msg=str(said))
+        # A trace that came to the question was given up there: for the
+        # frame of the key's class, or for the name that is no str itself.
+        whys = [why for _, state, why in said["places"] if state == "refused"]
+        for why in whys:
+            self.assertRegex(
+                why,
+                r"^a frame that the instruction in flight does not name ran under it \(Weird\.__eq__, line \d+\)|^it looks an attribute up by a name that is a Name, not a str itself",
+            )
+        # (The program that ended the process: its block is traced under
+        # this list, and refused.)
+        if (member, passes) == ("eq_appends", "effects"):
+            self.assertEqual(len(whys), 3, msg=str(said))
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("member", sorted(OWN_CELLS_CLASS_ASKED))
+    def test_a_key_of_a_program_class_in_the_namespace_of_a_class(self, member, passes):
+        self.cell(OWN_CELLS_CLASS_ASKED[member], passes)
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("member", sorted(OWN_CELLS_PROBED))
+    def test_code_under_a_record_runs_as_written_and_the_trace_gives_up(
+        self, member, passes
+    ):
+        said = self.cell(OWN_CELLS_PROBED[member], passes)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+        traced = [p for p in said["places"] if p[1] in ("region", "refused")]
+        self.assertNotEqual(traced, [], msg=str(said))
+        self.assertEqual(
+            {(state, why) for _, state, why in traced},
+            {("refused", OWN_CELLS_WHY)},
+            msg=str(said),
+        )
+
+    def test_no_cell_is_borrowed_outside_the_one_module(self):
+        if not os.path.isdir(CRATE):
+            self.skipTest("the executor's source is not beside the tests")
+        found = {}
+        root = os.path.dirname(CRATE)
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.rs"), recursive=True)):
+            name = os.path.relpath(path, CRATE)
+            if name == "exec/cells.rs" or name.startswith("../target/"):
+                continue
+            with open(path) as f:
+                text = re.sub(r"//[^\n]*", "", f.read())
+            words = re.findall(OWN_CELLS_WORDS, text)
+            if words:
+                found[name] = sorted(set(words))
+        self.assertEqual(found, {})
+        with open(os.path.join(CRATE, "exec", "cells.rs")) as f:
+            self.assertIn(f'pub const WHY: &str = "{OWN_CELLS_WHY}";', f.read())
+
+
+# What the ledger of parked references is asked to traverse, each in a
+# process of its own: an expression, and what it is to own (None: nothing is
+# asked of the answer but that the process ends).
+PARKED_OWNED = {
+    # Classes that are no heap classes: the collector does not traverse
+    # them, and `type`'s own traverse ends the process for one.
+    "none_type": ("type(None)", []),
+    "int": ("int", []),
+    "function_type": ("types.FunctionType", []),
+    "torch_dtype": ("torch.dtype", []),
+    "torch_size": ("torch.Size", []),
+    "tensor_base": ("torch._C.TensorBase", []),
+    # A class a class statement made is traversed as the collector does it.
+    "heap_class": ("Heap", None),
+    "module_class": ("torch.nn.Linear", None),
+    # What holds a static class is traversed, and names it.
+    "tuple_with_none_type": ("(type(None), LIST)", ["class NoneType", "list"]),
+    "typing_alias": ("typing.Optional[int]", None),
+    "list": ("[LIST, None]", ["NoneType", "list"]),
+    # No object of the collector's: nothing.
+    "none": ("None", []),
+    "an_int": ("12345678901234567890", []),
+    "a_str": ("'text'", []),
+    # A tensor is not traversed (its traverse has conditions of its own).
+    "tensor": ("torch.ones(2)", []),
+}
+PARKED_OWNED_CHILD = r"""
+import json, sys, types, typing
+import torch
+
+class Heap:
+    pass
+
+LIST = []
+owned = torch._rust._parked_owned(eval(sys.argv[1]))
+print(json.dumps(sorted("class " + o.__name__ if isinstance(o, type) else type(o).__name__ for o in owned)))
+"""
+# A training step whose optimizer step makes typing aliases over static
+# classes (`Optional[...]` in torch.autograd.profiler.record_function), and
+# the smallest block that makes one, with vm.passes.Effects() in the list.
+PARKED_STEPS_CHILD = r"""
+import copy, json, sys, typing
+import torch
+from torch import vm
+
+MEMBER = sys.argv[1]
+torch.manual_seed(0)
+passes = (*vm.DEFAULT_PASSES, vm.passes.Effects())
+EARLY = vm.configure(passes, regions={"at": 3, "observe": 1})
+KS = [type(f"K{i}", (), {}) for i in range(12)]
+
+def step(model, opt, x, y, k):
+    opt.zero_grad()
+    loss = torch.nn.functional.cross_entropy(model(x), y)
+    loss.backward()
+    opt.step()
+    return loss
+
+def alias(model, opt, x, y, k):
+    made = typing.Optional[k]
+    return (model(x).sigmoid() * 2 + 1).exp().sum() * len(made.__args__)
+
+OPTIMIZERS = {
+    "adam": lambda p: torch.optim.Adam(p, lr=1e-2),
+    "adamw": lambda p: torch.optim.AdamW(p, lr=1e-2),
+    "sgd_momentum": lambda p: torch.optim.SGD(p, lr=1e-2, momentum=0.9),
+    "alias": lambda p: None,
+}
+f = alias if MEMBER == "alias" else step
+model = torch.nn.Sequential(torch.nn.Linear(16, 32), torch.nn.GELU(), torch.nn.LayerNorm(32), torch.nn.Linear(32, 4))
+twin = copy.deepcopy(model)
+opt, twin_opt = OPTIMIZERS[MEMBER](model.parameters()), OPTIMIZERS[MEMBER](twin.parameters())
+g = vm(f, passes=EARLY)
+x, y = torch.randn(8, 16), torch.randint(4, (8,))
+same = [bool(g(model, opt, x, y, KS[i]) == f(twin, twin_opt, x, y, KS[i])) for i in range(12)]
+same.append(all(torch.equal(a, b) for a, b in zip(model.parameters(), twin.parameters())))
+print(json.dumps({"same": same}))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmParkedOwned(TestCase):
+    """The ledger of what a trace parked traverses an object only where
+    CPython's collector would (PyObject_IS_GC: the class's flag AND what the
+    class says of the object): a class that is no heap class owns nothing
+    there, and is never handed to `type`'s traverse, which ends the process
+    for one. A heap class, a tuple or a list that holds a static class, and
+    a typing alias over one are traversed. An optimizer's step (which makes
+    `Optional[...]` aliases on the way) and a block that makes such an alias
+    compute what eager does with `Effects()` in the list. Each in a process
+    of its own, killed if it does not end; its exit code is asserted
+    first."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def child(self, program, member):
+        command = [sys.executable, "-X", "faulthandler", "-c", program, member]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        return json.loads(ran.stdout.strip().splitlines()[-1])
+
+    @parametrize("member", sorted(PARKED_OWNED))
+    def test_the_ledger_traverses_what_the_collector_would(self, member):
+        expression, owns = PARKED_OWNED[member]
+        owned = self.child(PARKED_OWNED_CHILD, expression)
+        if owns is None:
+            self.assertNotEqual(owned, [], msg=expression)
+        else:
+            self.assertEqual(owned, owns, msg=expression)
+
+    @parametrize("member", ["adam", "adamw", "sgd_momentum", "alias"])
+    def test_a_step_that_makes_typing_aliases_under_effects(self, member):
+        said = self.child(PARKED_STEPS_CHILD, member)
+        self.assertEqual(said["same"], [True] * 13, msg=str(said))
+
+
+# One program, its eager twin and the compiled function in one process:
+# `f(x)`, `LOG` (what the keys' __eq__ append), and maybe `PREP(call)` and
+# `STATE()`. Says, call by call, whether values and state are eager's and
+# whether the logs are, which names were logged under torch.vm alone, how
+# often regions had run after each call, and the places at the end.
+NAMESPACE_KEYS_CHILD = r"""
+import gc, json, sys, types
+import torch
+import torch.vm as vm
+
+passes = vm.DEFAULT_PASSES if sys.argv[2] == "default" else (*vm.DEFAULT_PASSES, vm.passes.Effects())
+EARLY = vm.configure(passes, regions={"at": 3, "observe": 1}, pure_calls=1)
+eager, ns = {"__name__": "twin"}, {"__name__": "prog"}
+exec(sys.argv[1], eager)
+exec(sys.argv[1], ns)
+g = torch.vm(ns["f"], passes=EARLY)
+same, logs, runs, seen = [], [], [], [set(), set()]
+for call in range(14):
+    x = torch.randn(8, 8, generator=torch.Generator().manual_seed(call))
+    outs = []
+    for k, (space, f) in enumerate(((eager, eager["f"]), (ns, g))):
+        if "PREP" in space:
+            space["PREP"](call)
+        space["LOG"].clear()
+        out = f(x).tolist()
+        outs.append([out, space["STATE"]() if "STATE" in space else None])
+        seen[k].update(space["LOG"])
+    same.append(outs[0] == outs[1])
+    logs.append(eager["LOG"] == ns["LOG"])
+    runs.append(sum(r.get("runs", 0) for r in vm.regions(g) if r.get("kind") in ("block", "span")))
+places = [[r["where"], r["state"], str(r.get("why"))] for r in vm.regions(g) if r.get("kind") in ("block", "span")]
+calls = [r["where"] for r in vm.regions(g) if r.get("kind") == "call"]
+print(json.dumps({"same": same, "logs": logs, "runs": runs, "only_vm": sorted(seen[1] - seen[0]), "places": places, "calls": calls}))
+"""
+NAMESPACE_KEYS_HEAD = """
+import gc, sys, types
+import torch
+T0 = torch.full((8, 8), 0.5)
+T1 = torch.full((8, 8), 2.0)
+LOG = []
+G = {"n": 0}
+class Weird:
+    same = False
+    def __init__(self, name):
+        self.name = name; self.h = hash(name)
+    def __hash__(self):
+        return self.h
+    def __eq__(self, other):
+        LOG.append(self.name); G["n"] += 1
+        return self.same
+def STATE():
+    return G["n"]
+def f(x):
+    y = torch.sigmoid(x) * 2 + 1
+    y = body(y)
+    return torch.exp(y * 0.01) - y
+"""
+# The names the engine has asked a class for (and some it may): eager looks
+# none of them up by name on a class that does not define it.
+NAMESPACE_KEYS_NAMES = [
+    "__getattribute__", "__getattr__", "__setattr__", "__delattr__", "__call__", "__len__", "__getitem__",
+    "__setitem__", "__delitem__", "__iter__", "__next__", "__bool__", "__eq__", "__hash__", "__contains__",
+    "__get__", "__set__", "__delete__", "__init__", "__new__", "__class__", "__index__", "__torch_function__",
+    "__slots__", "__set_name__", "__instancecheck__", "__subclasscheck__", "__del__", "__repr__", "__enter__",
+    "__exit__", "__add__", "__radd__", "__float__", "__int__", "__class_getitem__", "__reduce_ex__",
+    "__deepcopy__", "__func__", "__self__", "__wrapped__", "__name__", "__qualname__", "__module__", "__doc__",
+    "__code__", "__defaults__", "__globals__", "__mro__", "__bases__", "__match_args__", "__missing__",
+    "__length_hint__", "__array__", "__torch_dispatch__", "_fields", "keys", "func", "args", "keywords",
+]  # fmt: skip
+# A class whose namespace holds, beside what `space` gives it, a key of a
+# class of the program's for each of those names, and a block that uses
+# the class one way.
+NAMESPACE_KEYS_CLASS = (
+    "{space}\nNS.update({{Weird(n): 1 for n in "
+    + repr(NAMESPACE_KEYS_NAMES)
+    + "}})\nBox = type('Box', (), NS)\n{setup}\ndef body(y):\n{body}\n"
+)
+NAMESPACE_KEYS_SHAPES = {
+    "load": ("NS = {}", "B = Box(); B.k = T0", "    return y + B.k"),
+    "store": ("NS = {}", "B = Box(); B.k = T0", "    B.k = y\n    return y + 1"),
+    "store_then_load": ("NS = {}", "B = Box(); B.k = T0", "    B.j = y\n    return y + B.k"),
+    "hasattr": ("NS = {}", "B = Box(); B.k = T0", "    r = hasattr(B, 'k'); v = getattr(B, 'k', None) if r else None\n    return y + v if r else y"),
+    "call": ("def __call__(self, y):\n    return y + T1\nNS = {'__call__': __call__}", "B = Box()", "    return B(y)"),
+    "method": ("def m(self, y):\n    return y + T1\nNS = {'m': m}", "B = Box()", "    return B.m(y)"),
+    "len": ("def __len__(self):\n    return 3\nNS = {'__len__': __len__}", "B = Box()", "    return y + len(B)"),
+    "getitem": ("def __getitem__(self, i):\n    return T1\nNS = {'__getitem__': __getitem__}", "B = Box()", "    return y + B[0]"),
+    "truth": ("NS = {}", "B = Box()", "    return y + 1 if B else y"),
+    "isinstance": ("NS = {}", "B = Box()", "    return y + 1 if isinstance(B, Box) else y"),
+    "class_attribute": ("NS = {'c': T1}", "B = Box()", "    return y + Box.c"),
+    "construct": ("def __init__(self, v):\n    self.v = v\nNS = {'__init__': __init__}", "", "    b = Box(y)\n    return b.v + 1"),
+    "property": ("NS = {'p': property(lambda self: self.k)}", "B = Box(); B.k = T0", "    return y + B.p"),
+    "iter": ("def __iter__(self):\n    return iter((T0, T1))\nNS = {'__iter__': __iter__}", "B = Box()", "    for v in B:\n        y = y + v\n    return y"),
+    "in_a_dict": ("NS = {}", "B = Box(); B.k = T0; D = {'b': B}", "    return y + D['b'].k"),
+    "counted": ("NS = {}", "B = Box(); B.k = T0", "    r = hasattr(B, 'k'); B.j = y\n    return y + G['n'] if r and B else y"),
+}  # fmt: skip
+NAMESPACE_KEYS_ELSEWHERE = {
+    # A frame entered inside an instruction, and a key with the hash of
+    # `__del__`: the frame hook asked the class for that name, which ran
+    # the key's __eq__, whose frame asked again, until the stack ended.
+    "del_and_a_frame_inside_an_instruction": """
+def __call__(self, y):
+    return y + T1
+Box = type("Box", (), {"__call__": __call__, Weird("__del__"): 1, Weird("__get__"): 1, Weird("__set__"): 1})
+B = Box()
+def body(y):
+    return B(y)
+""",
+    # The function's globals hold a key with the hash of a global's name,
+    # in front of the name: every load compares it, and from the seventh
+    # call on the key says it IS the name.
+    "globals_key_that_becomes_the_name": """
+W = Weird("GK")
+globals()[W] = T1
+GK = T0
+def PREP(call):
+    Weird.same = 7 <= call < 10
+def body(y):
+    return y + GK
+""",
+    # The same in the namespace of a module the block loads from.
+    "module_key_that_becomes_the_name": """
+M = types.ModuleType("m")
+M.__dict__[Weird("GK")] = T1
+M.GK = T0
+def PREP(call):
+    Weird.same = 7 <= call < 10
+def body(y):
+    return y + M.GK
+""",
+    # Keys of a subclass of str (no str itself) in a class's namespace.
+    "keys_of_a_str_subclass": """
+class Sub(str):
+    def __new__(cls, name):
+        self = str.__new__(cls, "key of " + name)
+        self.h = hash(name)
+        return self
+    def __hash__(self):
+        return self.h
+    def __eq__(self, other):
+        LOG.append(str(self)); G["n"] += 1
+        return False
+Box = type("Box", (), {Sub(n): 1 for n in ("__getattr__", "__getattribute__", "__setattr__", "__bool__", "__len__", "__del__", "__call__")})
+B = Box(); B.k = T0
+def body(y):
+    r = hasattr(B, "k"); B.j = y
+    return y + G["n"] if r and B else y
+""",
+    # The table of loaded modules holds, in front of each name the engine
+    # has asked it for, a key of a program class with that name's hash (in
+    # the compiled program alone: the table is the process's).
+    "loaded_modules_keys": """
+if __name__ == "prog":
+    for n in ("torch.cuda", "torch.fx._symbolic_trace", "_thread", "gc", "prog"):
+        had = [m for k, m in sys.modules.items() if type(k) is str and k == n]
+        if had:
+            del sys.modules[n]
+        sys.modules[Weird(n)] = None
+        if had:
+            sys.modules[n] = had[0]
+# (An import statement of any library compares them: not counted.)
+def STATE():
+    return None
+def body(y):
+    return y + T0
+""",
+}
+# A key that goes into a namespace AFTER the sixth call (regions exist):
+# of a class (through the dict its mappingproxy shows; the class is then
+# changed the ordinary way, so that what is cached by its version is
+# dropped), of a module and of the function's globals (in front of the
+# name: it is stored again), where the key says it is the name from the
+# ninth call on.
+NAMESPACE_KEYS_LATER = {
+    "class": """
+class Box:
+    def m(self, y):
+        return y + self.k
+B = Box(); B.k = T0
+def PREP(call):
+    if call == 6:
+        space = gc.get_referents(Box.__dict__)[0]
+        for n in ("__getattr__", "__getattribute__", "__setattr__", "__bool__", "__len__", "__del__", "__get__", "__call__"):
+            space[Weird(n)] = 1
+    if call >= 6:
+        Box.touched = call
+def body(y):
+    r = hasattr(B, "k")
+    y = B.m(y) if B else y
+    return y + G["n"] if r else y
+""",
+    "module": """
+M = types.ModuleType("m")
+M.GK = T0
+def PREP(call):
+    if call == 6:
+        M.__dict__[Weird("GK")] = T1
+        keep = M.GK
+        del M.GK
+        M.GK = keep
+    Weird.same = 9 <= call < 12
+def body(y):
+    return y + M.GK
+""",
+    "globals": """
+GK = T0
+def PREP(call):
+    if call == 6:
+        globals()[Weird("GK")] = T1
+        globals()["GK"] = globals().pop("GK")
+    Weird.same = 9 <= call < 12
+def body(y):
+    return y + GK
+""",
+}
+# What an ordinary program reads by name: a method and an attribute of an
+# instance, an attribute of its class, of a module, and a global.
+NAMESPACE_KEYS_ORDINARY = """
+class Box:
+    c = T1
+    def m(self, y):
+        return y + self.k
+B = Box(); B.k = T0
+M = types.ModuleType("m")
+M.GK = T0
+GK = T1
+def body(y):
+    y = B.m(y) + Box.c + M.GK + GK if hasattr(B, "k") and B else y
+    return y.tanh() + 1
+"""
+NAMESPACE_KEYS_WHY = "a namespace with a key that is no str"
+NAMESPACE_KEYS_HOOK_WHY = "code ran while the frame hook decided who runs a frame: what it did is in no record of the trace"
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmNamespaceKeys(TestCase):
+    """The engine never compares a key of the program's (exec/names.rs). A
+    lookup by name compares every key of the dict that has the name's hash,
+    by that key's class: where a namespace (a class's, along its MRO; an
+    object's __dict__; a module's; a frame's globals and builtins; the table
+    of loaded modules) holds a key that is no str itself, the engine does
+    not look a name up there for itself: the read is refused, the trace is
+    no region, a region's entry is a miss, and the program's own
+    instructions look up what they look up in eager. So a key with the
+    hash of a special name, whose __eq__ counts and logs, is compared under
+    torch.vm for no name that eager does not compare it for, whichever way
+    the block uses the class, and the values are eager's; a frame entered
+    inside an instruction of a class with a key under the hash of __del__
+    ends no process; a global is cached by its dict's version only where
+    the dict's keys are str (what eager does); a key added to a class, a
+    module or the globals after regions exist changes nothing but eager's
+    own values; a key of a subclass of str is no str. An ordinary program
+    keeps its regions. Code that runs while the frame hook decides who
+    runs a frame runs on CPython, and the trace gives up. Each program in
+    a process of its own; its exit code is asserted first."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def cell(self, program, passes):
+        command = [
+            sys.executable,
+            "-X",
+            "faulthandler",
+            "-c",
+            NAMESPACE_KEYS_CHILD,
+            NAMESPACE_KEYS_HEAD + program,
+            passes,
+        ]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 14, msg=str(said))
+        # No name was compared under torch.vm that eager did not compare.
+        self.assertEqual(said["only_vm"], [], msg=str(said))
+        return said
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("shape", sorted(NAMESPACE_KEYS_SHAPES))
+    def test_keys_under_special_names_in_the_namespace_of_a_class(self, shape, passes):
+        space, setup, body = NAMESPACE_KEYS_SHAPES[shape]
+        program = NAMESPACE_KEYS_CLASS.format(space=space, setup=setup, body=body)
+        said = self.cell(program, passes)
+        # (Eager compares none of them: nor does the engine.)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+        if (shape, passes) == ("hasattr", "effects"):
+            whys = [why for _, state, why in said["places"] if state == "refused"]
+            self.assertNotEqual(whys, [], msg=str(said))
+            for why in whys:
+                self.assertIn(NAMESPACE_KEYS_WHY, why)
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("member", sorted(NAMESPACE_KEYS_ELSEWHERE))
+    def test_keys_in_other_namespaces(self, member, passes):
+        said = self.cell(NAMESPACE_KEYS_ELSEWHERE[member], passes)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+
+    @parametrize("passes", ["default", "effects"])
+    @parametrize("member", sorted(NAMESPACE_KEYS_LATER))
+    def test_a_key_added_after_regions_were_made(self, member, passes):
+        said = self.cell(NAMESPACE_KEYS_LATER[member], passes)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+        # A region had run before the key came.
+        self.assertGreater(said["runs"][5], 0, msg=str(said))
+
+    @parametrize("passes", ["default", "effects"])
+    def test_an_ordinary_program_keeps_its_regions(self, passes):
+        said = self.cell(NAMESPACE_KEYS_ORDINARY, passes)
+        self.assertGreater(said["runs"][13], said["runs"][5], msg=str(said))
+        self.assertGreater(said["runs"][5], 0, msg=str(said))
+        self.assertEqual(
+            [p for p in said["places"] if NAMESPACE_KEYS_WHY in p[2]], [], msg=str(said)
+        )
+
+    @parametrize("passes", ["default", "effects"])
+    def test_code_that_runs_while_the_hook_decides_runs_on_cpython(self, passes):
+        program = """
+def probe():
+    LOG.append("ran"); G["n"] += 1
+    return helper()
+def helper():
+    return float(torch.ones(2).sum())
+def body(y):
+    torch._rust._names_deciding(probe)
+    return y + G["n"]
+"""
+        said = self.cell(program, passes)
+        self.assertEqual(said["logs"], [True] * 14, msg=str(said))
+        # No frame under the call was the executor's: it has a row for
+        # the block's own function and none for what the probe ran.
+        self.assertTrue(
+            any(c.startswith("body ") for c in said["calls"]), msg=str(said)
+        )
+        ran = [c for c in said["calls"] if c.startswith(("probe ", "helper "))]
+        self.assertEqual(ran, [], msg=str(said))
+        self.assertEqual(
+            [p for p in said["places"] if p[1] == "region"], [], msg=str(said)
+        )
+        with open(os.path.join(CRATE, "exec", "names.rs")) as f:
+            self.assertIn(
+                f'pub const WHY_HOOK: &str = "{NAMESPACE_KEYS_HOOK_WHY}";', f.read()
+            )
+
+    def test_the_cache_of_a_global_asks_the_kind_of_the_keys(self):
+        if not os.path.isdir(CRATE):
+            self.skipTest("the executor's source is not beside the tests")
+        with open(os.path.join(os.path.dirname(CRATE), "csrc", "exec_ops.c")) as f:
+            text = f.read()
+        # The one fact every question rests on, and its two users.
+        self.assertIn("DK_IS_UNICODE(((PyDictObject*)d)->ma_keys)", text)
+        self.assertIn("dict_of_names(globals) &&", text)
+        # No lookup of a class's names but the guarded one.
+        self.assertEqual(
+            len(re.findall(r"\b_PyType_Lookup\(", re.sub(r"//[^\n]*", "", text))), 1
+        )
+        with open(os.path.join(CRATE, "exec", "names.rs")) as f:
+            self.assertIn(f'pub const WHY: &str = "{NAMESPACE_KEYS_WHY}', f.read())
+
+
+# A key that is no str itself in a namespace that the judgment of a kernel
+# PyTorch writes in Python asks by a name (exec/router.rs): what the program
+# does behind the registration, and the program of ROUTED_OWN it is added
+# to. The key has the hash of a name nobody looks up; its __eq__ would count
+# into what is compared with eager.
+KERNEL_NAMES_KEY = "class Key:\n    def __hash__(self):\n        return hash('vmtest_no_such_name')\n    def __eq__(self, other):\n        RAN[0] += 1\n        return False\n"
+KERNEL_NAMES_ASKED = {
+    "the_registrys_module": ("vars(registry)[Key()] = 1\n", "no_match"),
+    "the_table_of_loaded_modules": ("sys.modules[Key()] = None\n", "no_match"),
+    "the_module_of_an_override": ("vars(triton_impl)[Key()] = 1\n", "no_match"),
+    "the_module_of_a_hook": ("vars(torch._jit_internal)[Key()] = 1\n", "hook_declines"),
+    "the_dict_of_a_cached_hook": ("vars(torch.backends.mps.is_available)[Key()] = 1\n", "cached_hook_declines"),
+}  # fmt: skip
+# The same in a namespace of Triton's that the launch is asked through.
+KERNEL_NAMES_LAUNCH = {
+    "the_module_of_the_launcher": "import triton.runtime.jit\nvars(triton.runtime.jit)[Key()] = 1\n",
+    "the_module_of_the_knobs": "import triton\nvars(triton.knobs)[Key()] = 1\n",
+    "the_kernel_objects_own_dict": "from torch._native.ops.bmm_outer_product import triton_kernels\nvars(triton_kernels._bmm_outer_product_kernel.jit_kernel)[Key()] = 1\n",
+}  # fmt: skip
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmKernelNamespaceKeys(TestCase):
+    """The judgment of a kernel that PyTorch writes in Python (exec/router.rs)
+    asks namespaces by a name: the registry's module, the table of loaded
+    modules, the modules of the override's functions, the dict of an object
+    that wraps one. It asks each only where every key is a str itself, as
+    every lookup of the engine's by a name does: where a key is not, the
+    frame is not taken for PyTorch's own, and the operator is in no region.
+    Each cell is one program in a process of its own, compared with eager
+    call by call (the results, and how often the key was compared)."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("namespace", list(KERNEL_NAMES_ASKED))
+    def test_a_namespace_with_a_key_that_is_no_str_is_not_asked(self, namespace):
+        key, program = KERNEL_NAMES_ASKED[namespace]
+        before, first = ROUTED_OWN[program]
+        said = routed_child(before + KERNEL_NAMES_KEY + key, first)
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+        self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+
+    def test_a_key_put_there_between_calls(self):
+        before = ROUTED_OWN["no_match"][0] + KERNEL_NAMES_KEY
+        later = "def BETWEEN(call):\n    if call == 7:\n        vars(triton_impl)[Key()] = 1\n        vars(registry)[Key()] = 1\n"
+        said = routed_child(before + later, None)
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+
+    def test_every_lookup_by_a_name_asks_first(self):
+        if not os.path.isdir(CRATE):
+            self.skipTest("the executor's source is not beside the tests")
+        with open(os.path.join(CRATE, "exec", "router.rs")) as f:
+            text = re.sub(r"//[^\n]*", "", f.read())
+        # The two doors, and nothing beside them.
+        self.assertEqual(len(re.findall(r"\binterp::item\(", text)), 1)
+        self.assertIn("tr_names_asks(d) == 0", text)
+        self.assertEqual(
+            re.findall(r"\binterp::loaded_namespace\(([^)]*)\)", text),
+            ["module, true"],
+        )
+        self.assertEqual(re.findall(r"\binterp::loaded_item\(", text), [])
+        with open(os.path.join(CRATE, "exec", "interp.rs")) as f:
+            self.assertIn("if asks && tr_names_asks(table) == 0 {", f.read())
+        # The walks in C: each loop that compares a key with a name.
+        csrc = os.path.join(os.path.dirname(CRATE), "csrc")
+        for name, functions in {
+            "exec_ops.c": ("holds_function", "named", "tr_function_placed"),
+            "frame_shim.c": ("tr_function_behind", "tr_function_home"),
+        }.items():
+            with open(os.path.join(csrc, name)) as f:
+                text = re.sub(r"//[^\n]*", "", f.read())
+            for function in functions:
+                body = re.search(
+                    r"^[^\n(]*\b" + function + r"\([^)]*\) \{\n(.*?)\n\}\n",
+                    text,
+                    re.MULTILINE | re.DOTALL,
+                )
+                self.assertIsNotNone(body, msg=function)
+                self.assertIn("tr_names_asks(", body[1], msg=function)
+
+
+instantiate_parametrized_tests(TestVmKernelNamespaceKeys)
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmKernelNamespaceKeysLaunch(TestCase):
+    """The same under the launch of a Triton kernel by PyTorch's own
+    implementation on an accelerator (nothing is registered here): a
+    namespace of Triton's with a key that is no str itself is not asked, the
+    launch is not the operator's, and the outer product is in no region."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    @parametrize("namespace", list(KERNEL_NAMES_LAUNCH))
+    def test_a_namespace_of_the_launch_is_not_asked(self, device, namespace):
+        before = ROUTED_OWN["deregistered"][0].replace(
+            "through_the_registry(*ITS_OWN)\n",
+            KERNEL_NAMES_KEY + KERNEL_NAMES_LAUNCH[namespace],
+        )
+        said = routed_child(before, None, device=torch.device(device).type, own=True)
+        if "skip" in said:
+            self.skipTest(said["skip"])
+        self.assertEqual(said["same"], [True] * 12, msg=str(said["places"]))
+        self.assertEqual(said["calls"], 0, msg=str(said["places"]))
+
+
+instantiate_device_type_tests(TestVmKernelNamespaceKeysLaunch, globals())
+
+
+# A launch of PyTorch's own Triton kernel in a process where Triton's
+# allocation module has lost a name the judgment of the launch reads.
+LAUNCH_NAME_GONE = """
+import sys
+import torch
+import torch.vm as vm
+try:
+    import triton.runtime._allocation as allocation
+except ImportError:
+    print("skip")
+    sys.exit(0)
+DEVICE = sys.argv[1]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+INV = torch.linspace(0.1, 1.0, 4, device=DEVICE).reshape(1, 4, 1)
+def f(inv_freq, positions):
+    freqs = torch.bmm(inv_freq, positions).transpose(1, 2)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos() * 2 + emb.sin()
+def said(fn, call):
+    try:
+        fn(INV, torch.arange(6, dtype=torch.float32, device=DEVICE).reshape(1, 1, 6) + call)
+    except Exception as e:
+        return type(e).__name__
+    return "ran"
+for call in range(3):
+    said(f, call)
+del allocation.NAME
+g = vm(f, passes=EARLY)
+print([said(f, call) == said(g, call) for call in range(12)])
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmKernelLaunchNameGone(TestCase):
+    """The judgment of a launch reads names of Triton's allocation module. A
+    name that is not there makes the launch not the operator's own, and the
+    program gets what eager gets (here Triton's own NameError): the judgment
+    took what it found under ``_profile_allocator`` for an object without
+    asking whether anything was found, and the process ended at the first
+    launch under the engine."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @onlyAccelerator
+    @parametrize("name", ["_profile_allocator", "_allocator", "_NULL_ALLOCATOR"])
+    def test_a_missing_name_is_a_refusal(self, device, name):
+        program = LAUNCH_NAME_GONE.replace("NAME", name)
+        command = [sys.executable, "-c", program, torch.device(device).type]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        last = ran.stdout.strip().splitlines()[-1]
+        if last == "skip":
+            self.skipTest("needs Triton")
+        self.assertEqual(last, str([True] * 12))
+
+
+instantiate_device_type_tests(TestVmKernelLaunchNameGone, globals())
 
 
 if __name__ == "__main__":

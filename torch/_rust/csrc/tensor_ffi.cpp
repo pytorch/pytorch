@@ -219,14 +219,29 @@ bool grad_mode_enabled() noexcept {
   return at::GradMode::is_enabled();
 }
 
+// csrc/exec_ops.c: whether the engine looks a name up in dict d (every key
+// of d is a str itself); counts a refusal where it does not.
+extern "C" int tr_names_asks(PyObject* d);
+
 namespace {
 
 // The global `name` of the Python module `module`, borrowed, or nullptr:
-// a module that was never imported has none. No Python code runs.
-PyObject* module_global(const char* module, const char* name) {
+// a module that was never imported has none. `asked` goes false where a
+// dict on the way (the table of loaded modules, the module's namespace)
+// holds a key that is no str itself: the engine does not look a name up
+// there (exec_ops.c tr_names_asks). No Python code runs.
+PyObject* module_global(const char* module, const char* name, bool& asked) {
   PyObject* modules = PyImport_GetModuleDict();
-  PyObject* m = modules ? PyDict_GetItemString(modules, module) : nullptr;
+  if (!modules || !tr_names_asks(modules)) {
+    asked = false;
+    return nullptr;
+  }
+  PyObject* m = PyDict_GetItemString(modules, module);
   PyObject* dict = m && PyModule_Check(m) ? PyModule_GetDict(m) : nullptr;
+  if (dict && !tr_names_asks(dict)) {
+    asked = false;
+    return nullptr;
+  }
   return dict ? PyDict_GetItemString(dict, name) : nullptr;
 }
 
@@ -244,10 +259,16 @@ struct Packer {
 
 // The CUDA device new tensors of `device="cuda"` go to. A thread starts on
 // device 0, and asking the runtime before torch.cuda is initialized would
-// initialize it.
+// initialize it. Where torch.cuda cannot be asked (module_global): a value
+// the word has no room for, so there is no word.
 static_assert(sizeof(c10::DeviceIndex) == 1, "the word has 8 bits for it");
 std::uint64_t current_cuda_device() {
-  if (module_global("torch.cuda", "_initialized") != Py_True) {
+  bool asked = true;
+  PyObject* initialized = module_global("torch.cuda", "_initialized", asked);
+  if (!asked) {
+    return 1 << 8;
+  }
+  if (initialized != Py_True) {
     return 0;
   }
   return static_cast<std::uint8_t>(at::detail::getCUDAHooks().current_device());
@@ -261,12 +282,16 @@ std::uint64_t current_cuda_device() {
 constexpr std::uint8_t kFxOff = 0, kFxOn = 1, kFxUnknown = 2;
 std::uint8_t fx_tracing() {
   PyObject* modules = PyImport_GetModuleDict();
+  if (modules && !tr_names_asks(modules)) {
+    return kFxUnknown;
+  }
   if (modules && !PyDict_GetItemString(modules, "torch.fx._symbolic_trace")) {
     // Never imported: nothing of fx can be tracing.
     return kFxOff;
   }
-  PyObject* tls = module_global("torch.fx._symbolic_trace", "_is_fx_tracing_tls");
-  PyObject* local = module_global("_thread", "_local");
+  bool asked = true;
+  PyObject* tls = module_global("torch.fx._symbolic_trace", "_is_fx_tracing_tls", asked);
+  PyObject* local = module_global("_thread", "_local", asked);
   if (!tls || !local || reinterpret_cast<PyObject*>(Py_TYPE(tls)) != local) {
     return kFxUnknown;
   }

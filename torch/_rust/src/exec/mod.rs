@@ -7,6 +7,7 @@ pub mod ambient;
 mod asked;
 pub mod autograd;
 mod backward;
+pub mod cells;
 pub mod built;
 pub mod calls;
 mod compilers;
@@ -28,12 +29,13 @@ pub mod left;
 pub mod live;
 pub mod locks;
 mod made;
+pub mod names;
 pub mod oplog;
 pub mod oplog_door;
 pub mod order;
 pub mod overlap;
 pub mod own;
-mod parked;
+pub mod parked;
 pub mod pin;
 pub mod program;
 mod raises;
@@ -57,6 +59,7 @@ mod which;
 mod wrote;
 pub mod writes;
 
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::raw::{c_int, c_void};
@@ -126,11 +129,11 @@ fn trace_plain() -> bool {
 
 thread_local! {
     // Why the last elision attempt was refused (see TORCH_RUST_ELIDE_DEBUG).
-    static ELIDE_WHY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static ELIDE_WHY: ThreadCell<Option<String>> = const { ThreadCell::new(None) };
 }
 
 fn why(s: String) {
-    ELIDE_WHY.set(Some(s));
+    ELIDE_WHY.put(Some(s));
 }
 
 // How deep clones nest (a clone's instrs get clones of their own).
@@ -1212,6 +1215,36 @@ unsafe extern "C" fn eval_frame(
 unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwflag: c_int) -> *mut pyo3::ffi::PyObject {
     let prev: EvalFrameFn = std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
     locks::entering_python();
+    // Code of the program entered under a borrow of one of the engine's own
+    // cells (cells.rs): it runs as written, with every frame it enters,
+    // and the trace in flight gives up. Asked before anything here asks a
+    // cell.
+    if cells::under() {
+        if tr_frame_owned_by_generator(frame) != 0 {
+            own::take(frame);
+        }
+        // (Under a kernel that runs as its operator's own it is the frame
+        // that is not PyTorch's own: router.rs.)
+        if router::in_flight() {
+            router::ended();
+        }
+        cells::cross();
+        return outside_executor(|| prev(tstate, frame, throwflag));
+    }
+    // A frame entered while the hook decides who runs another (names.rs):
+    // one of the hook's own questions ran code. It runs as written too, and
+    // the trace in flight gives up, whatever the question was.
+    if names::deciding() {
+        if tr_frame_owned_by_generator(frame) != 0 {
+            own::take(frame);
+        }
+        if router::in_flight() {
+            router::ended();
+        }
+        names::entered();
+        return outside_executor(|| prev(tstate, frame, throwflag));
+    }
+    let deciding = names::Deciding::start();
     calls::witness::frame_entered();
     oplog::frame_entered();
     // A generator's frame, resumed. The executor's mark on it (see own.rs)
@@ -1224,6 +1257,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         foreign::entered(frame);
     }
     if ACTIVE.get() == 0 {
+        drop(deciding);
         return prev(tstate, frame, throwflag);
     }
     // A frame entered while a kernel that PyTorch itself wrote in Python
@@ -1235,6 +1269,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     // who_runs.)
     if router::in_flight() {
         if router::frame_own(frame) {
+            drop(deciding);
             let _under = foreign::InFlight::unjudged();
             return prev(tstate, frame, throwflag);
         }
@@ -1257,6 +1292,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         // the operator's. CPython runs it, it is told to no recorder of
         // the trace, and every frame it enters is asked above.
         if router::of_logged_operator(frame) {
+            drop(deciding);
             let _kernel = router::kernel(true);
             let _under = foreign::InFlight::unjudged();
             return prev(tstate, frame, throwflag);
@@ -1279,6 +1315,7 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
     if matches!(runs, Runs::CPython { .. } | Runs::Hook) {
         floats::unseen();
     }
+    drop(deciding);
     match runs {
         Runs::CPython { deep: false } => {
             // What this frame enters is its own to call (foreign.rs).
@@ -1985,10 +2022,10 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
         Some(b) => vec![b],
         None => plan.prep.cfg.block_ids().collect(),
     };
-    PURE_DEBUG_CODE.with_borrow_mut(|q| *q = format!("{}@{}", c.qualname, c.depth));
+    PURE_DEBUG_CODE.write(|q| *q = format!("{}@{}", c.qualname, c.depth));
     TOP_NARGS.set(arg_slots(&unsafe { Bound::from_borrowed_ptr(py, c.code as *mut pyo3::ffi::PyObject) }));
-    PURE_DEBUG_LINES.with_borrow_mut(|l| l.clone_from(&c.lines));
-    IMPURE_NOW.with_borrow_mut(|m| m.clear());
+    PURE_DEBUG_LINES.write(|l| l.clone_from(&c.lines));
+    IMPURE_NOW.write(|m| m.clear());
     let (mut movable, aten, pinnable, nulls) = observed_ops(py, &plan.prep, c.code, &blocks, Some(&current.prep.clones));
     let mut cfg = (*plan.prep.cfg).clone();
     let (mut objects, mut calls) = (HashMap::new(), HashMap::new());
@@ -2048,7 +2085,7 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
         c.declared.locked(|d| *d = declared);
     }
     // The rows of torch.vm.regions for what this plan leaves not movable.
-    IMPURE_NOW.with_borrow(|refused| rows::planned(c, &plan.prep, &blocks, &movable, refused, block.is_none()));
+    IMPURE_NOW.read(|refused| rows::planned(c, &plan.prep, &blocks, &movable, refused, block.is_none()));
     let obs = crate::cfg::optimize::Observed { movable, aten, calls, nulls };
     let (mut pinned, mut elided) = (vec![], vec![]);
     let renumbered = crate::cfg::optimize::optimize_blocks(&mut cfg, &blocks, &obs, &inlines, &mut pinned, &mut elided, block.is_some())
@@ -2153,7 +2190,7 @@ impl Elisions<'_> {
         let r = self.try_inlinee(prep, consts, v, clone);
         if r.is_none() && std::env::var_os("TORCH_RUST_ELIDE_DEBUG").is_some() {
             let q = clone.code.bind(self.py).getattr("co_qualname").map_or("?".into(), |q| q.to_string());
-            eprintln!("elide: %{} ({q}) refused: {}", v.0, ELIDE_WHY.take().unwrap_or_default());
+            eprintln!("elide: %{} ({q}) refused: {}", v.0, ELIDE_WHY.out().unwrap_or_default());
         }
         r
     }
@@ -2165,7 +2202,7 @@ impl Elisions<'_> {
         let ins = prep.cfg[v].clone();
         let callee = unsafe { &*prep.callees.get() }.get(&v)?;
         let f = callee.get(py)?;
-        let code = f.getattr("__code__").ok()?;
+        let code = asked_attr(&f, "__code__")?;
         if !code.is(clone.code.bind(py)) {
             return None;
         }
@@ -2279,8 +2316,13 @@ impl Elisions<'_> {
         // What a load chain in the callee (a global, then module attributes)
         // gives now, read through f's globals; and the in-graph calls of such
         // a chain that ran nothing observable, which the caller may pin.
-        let fglobals = f.getattr("__globals__").ok()?;
-        let fbuiltins = f.getattr("__builtins__").ok()?;
+        let fglobals = asked_attr(&f, "__globals__")?;
+        let fbuiltins = asked_attr(&f, "__builtins__")?;
+        // (A global is found for the plan as a load finds it, and only
+        // where the engine looks a name up: names.rs.)
+        if unsafe { tr_names_asks(fglobals.as_ptr()) == 0 || tr_names_asks(fbuiltins.as_ptr()) == 0 } {
+            return None;
+        }
         fn resolve<'py>(cfg: &Cfg, x: ValueId, g: &Bound<'py, PyAny>, bi: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
             let ins = &cfg[x];
             match ins.op {
@@ -2291,7 +2333,7 @@ impl Elisions<'_> {
                 Op::LoadAttr(n) | Op::LoadMethod(n) => {
                     let m = resolve(cfg, ins.args[0], g, bi)?;
                     m.is_exact_instance_of::<pyo3::types::PyModule>().then_some(())?;
-                    m.getattr(cfg.names[n as usize].as_str()).ok()
+                    asked_attr(&m, cfg.names[n as usize].as_str())
                 }
                 Op::Project(1) => resolve(cfg, ins.args[0], g, bi),
                 _ => None,
@@ -2351,7 +2393,7 @@ impl Elisions<'_> {
                         let target = resolve(&cfg, a[1], &fglobals, &fbuiltins).filter(|_| a[0] == crate::cfg::ir::NULL || matches!(cfg[a[0]].op, Op::Project(0)));
                         match target {
                             Some(t) if quiet(*x) && is_in_graph(&t) => {
-                                let name = t.getattr("__qualname__").map_or("?".into(), |q| q.to_string());
+                                let name = asked_attr(&t, "__qualname__").map_or("?".into(), |q| q.to_string());
                                 let has_torch_function = is_has_torch_function(&t);
                                 quiet_calls.insert(*x, crate::cfg::optimize::PinnedCall { name, args: None, has_torch_function });
                                 quiet_objects.push((*x, t.unbind()));
@@ -2363,7 +2405,7 @@ impl Elisions<'_> {
                     _ => false,
                 };
                 if !ok {
-                    if ELIDE_WHY.with_borrow(|w| w.is_none()) {
+                    if ELIDE_WHY.read(|w| w.is_none()).unwrap_or_default() {
                         why(format!("{:?} %{} in bb{}", op, x.0, b.0));
                     }
                     return None;
@@ -3091,7 +3133,7 @@ fn cfg_view<'py>(py: Python<'py>, c: &Compiled, prep: &Prepared, movable: &HashS
             i.set_item("line", c.line(ins.origin))?;
             i.set_item("origin", ins.origin)?;
             i.set_item("movable", movable.contains(v))?;
-            i.set_item("why", IMPURE_NOW.with_borrow(|m| m.get(&(prep as *const Prepared as usize, v.0)).cloned()))?;
+            i.set_item("why", IMPURE_NOW.read(|m| m.get(&(prep as *const Prepared as usize, v.0)).cloned()).unwrap_or_default())?;
             let mut seq: Vec<String> = vec![];
             for (visit, _) in effects.get(Site::Instr(*v)) {
                 for e in visit {
@@ -3856,7 +3898,7 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
             }
             None => {
                 let callees = unsafe { &*prep.callees.get() };
-                let code = callees.get(&v).and_then(|c| c.get(py)).and_then(|f| f.getattr("__code__").ok()).or_else(|| effects::code_named(py, &func));
+                let code = callees.get(&v).and_then(|c| c.get(py)).and_then(|f| asked_attr(&f, "__code__")).or_else(|| effects::code_named(py, &func));
                 let code = code.ok_or_else(|| format!("{} entered {func} but has no clone", here()))?;
                 let first = shown::genexpr_over_made(py, prep, v, &func, own);
                 pure_code_as(py, &code, callee_free(py, prep, v, own), first, depth, memo).map_err(|e| format!("{} -> {func} (own): {e}", here()))
@@ -3872,7 +3914,7 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
     if let Some(f) = callees.get(&v).and_then(|c| c.get(py))
         && shown::is_builtin(&f)
     {
-        return shown::builtin(py, prep, v, &f, via_partial, own).map_err(|e| format!("{} called {}: {e}", here(), f.repr().map_or("?".into(), |r| r.to_string())));
+        return shown::builtin(py, prep, v, &f, via_partial, own).map_err(|e| format!("{} called {}: {e}", here(), unsafe { reads::said(f.as_ptr()) }));
     }
     let Some(f) = callees.get(&v).and_then(|c| c.get(py)) else {
         let ran = unsafe { &*prep.types.get() }.get(v.idx()).is_some_and(|t| t.ty.is_some());
@@ -3916,7 +3958,7 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
         // A method changing a container this frame made (CALL's [method, self, ...]).
         Ok(())
     } else {
-        Err(format!("{} called {}", here(), f.repr().map_or("?".into(), |r| r.to_string())))
+        Err(format!("{} called {}", here(), unsafe { reads::said(f.as_ptr()) }))
     }
 }
 
@@ -3928,14 +3970,14 @@ thread_local! {
 
 thread_local! {
     // The code being optimized, for TORCH_RUST_PURE_DEBUG, and its lines.
-    static PURE_DEBUG_CODE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    static PURE_DEBUG_LINES: std::cell::RefCell<Vec<(u32, u32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PURE_DEBUG_CODE: ThreadCell<String> = const { ThreadCell::new(String::new()) };
+    static PURE_DEBUG_LINES: ThreadCell<Vec<(u32, u32, i32)>> = const { ThreadCell::new(Vec::new()) };
 }
 
 thread_local! {
     // Why the sites judged in the optimizing run in progress aren't pure,
     // by (Prepared, instr): what the view of a cfg pass says (see cfg_view).
-    static IMPURE_NOW: std::cell::RefCell<HashMap<(usize, u32), String>> = std::cell::RefCell::new(HashMap::new());
+    static IMPURE_NOW: ThreadCell<HashMap<(usize, u32), String>> = ThreadCell::new(HashMap::new());
 }
 
 const MAX_IMPURE: usize = 4096;
@@ -3996,12 +4038,23 @@ fn is_function_apply(f: &Bound<'_, PyAny>) -> bool {
 // torch.autograd.Function's `apply`, as its C base class has it.
 static FUNCTION_APPLY: Table<usize> = Table::new(|py| Ok(crate::exec::interp::module(py, "torch._C")?.getattr("_FunctionBase")?.getattr("__dict__")?.get_item("apply")?.as_ptr() as usize));
 
+// What a load of `name` from `o`, an object of the program's, gives, where
+// the engine asks for itself (a plan, a judgment before an instruction): only
+// where it looks a name up at all (names.rs: every namespace the load reads
+// holds str keys alone); None also for what the load does not find.
+fn asked_attr<'py>(o: &Bound<'py, PyAny>, name: &str) -> Option<Bound<'py, PyAny>> {
+    if unsafe { !reads::asks(o.as_ptr()) } {
+        return None;
+    }
+    o.getattr(name).ok()
+}
+
 // Whether `f` is a class whose objects object.__new__ makes and object's or
 // a Python function's __init__ initializes.
 fn plain_class(py: Python<'_>, f: &Bound<'_, PyAny>) -> bool {
     let object = py.get_type::<pyo3::types::PyAny>();
-    let same = |name: &str| f.getattr(name).is_ok_and(|m| object.getattr(name).is_ok_and(|n| m.is(&n)));
-    f.is_instance_of::<pyo3::types::PyType>() && same("__new__") && (same("__init__") || f.getattr("__init__").is_ok_and(|i| i.is_instance_of::<pyo3::types::PyFunction>()))
+    let same = |name: &str| asked_attr(f, name).is_some_and(|m| object.getattr(name).is_ok_and(|n| m.is(&n)));
+    f.is_instance_of::<pyo3::types::PyType>() && same("__new__") && (same("__init__") || asked_attr(f, "__init__").is_some_and(|i| i.is_instance_of::<pyo3::types::PyFunction>()))
 }
 
 // The torch ops instr v of `prep` ran on its busiest visit: one per op it
@@ -4078,9 +4131,9 @@ fn pure_site(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: &
         Ok(()) => true,
         Err(why) => {
             if std::env::var_os("TORCH_RUST_PURE_DEBUG").is_some() && !effects_empty(prep, v) {
-                PURE_DEBUG_CODE.with_borrow(|q| eprintln!("impure: {q}: {why}"));
+                PURE_DEBUG_CODE.read(|q| eprintln!("impure: {q}: {why}"));
             }
-            IMPURE_NOW.with_borrow_mut(|m| m.insert((prep as *const Prepared as usize, v.0), why));
+            IMPURE_NOW.write(|m| m.insert((prep as *const Prepared as usize, v.0), why));
             false
         }
     }
@@ -4261,7 +4314,7 @@ fn hand_over(c: &Compiled, unit: u32) -> Option<Vec<u32>> {
 // leaf, which Dynamo's in-graph functions (`F.relu`, `F.layer_norm`) usually
 // are, and a call of it can be treated like a call of a builtin.
 fn is_leaf(f: &Bound<'_, PyAny>) -> bool {
-    let Ok(code) = f.getattr("__code__") else { return false };
+    let Some(code) = asked_attr(f, "__code__") else { return false };
     let Ok(c) = (unsafe { lookup(&code) }) else { return false };
     let first = c.first();
     let writes = first.prep.cfg.instrs.iter().any(|i| match i.op {
@@ -4304,11 +4357,7 @@ fn is_in_graph(f: &Bound<'_, PyAny>) -> bool {
 // The Compiled of `code` (or of a function's `__code__`), which lives as long
 // as the code object.
 unsafe fn lookup<'a>(code: &Bound<'_, PyAny>) -> PyResult<&'a Compiled> {
-    let code = if code.hasattr("__code__")? {
-        code.getattr("__code__")?
-    } else {
-        code.clone()
-    };
+    let code = asked_attr(code, "__code__").unwrap_or_else(|| code.clone());
     let mut p: *mut c_void = std::ptr::null_mut();
     let index = extra_index();
     if index < 0 || PyUnstable_Code_GetExtra(code.as_ptr(), index, &mut p) < 0 {

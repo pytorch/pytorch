@@ -70,6 +70,12 @@ unsafe extern "C" {
     pub static mut _PyMethodWrapper_Type: pyo3::ffi::PyTypeObject;
     pub static mut _PyNamespace_Type: pyo3::ffi::PyTypeObject;
     pub static mut PyODict_Type: pyo3::ffi::PyTypeObject;
+    // The engine's own lookups by name (exec/names.rs).
+    pub fn tr_names_refused() -> u64;
+    pub fn tr_names_asks(d: *mut PyObject) -> c_int;
+    pub fn tr_names_asks_class(tp: *mut pyo3::ffi::PyTypeObject) -> c_int;
+    pub fn tr_names_asks_object(obj: *mut PyObject) -> c_int;
+    pub fn tr_names_get(d: *mut PyObject, name: *mut PyObject) -> *mut PyObject;
     pub fn tr_type_attr_is(obj: *mut PyObject, name: *mut PyObject, f: *mut PyObject) -> c_int;
     pub fn tr_getattr_falls_back(obj: *mut PyObject, name: *mut PyObject, f: *mut PyObject) -> c_int;
     pub fn tr_call(args: *const *mut PyObject, argc: c_int, kwnames: *mut PyObject) -> *mut PyObject;

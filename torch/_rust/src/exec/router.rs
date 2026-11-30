@@ -154,7 +154,14 @@
 //   - THE DEFAULT is refusal: every `false` below (a null, another type, a
 //     missing name, two nodes of one id, a name that is not torch's, a
 //     function that does not stand where its name says) leaves the frame
-//     to the judgment it has without this module.
+//     to the judgment it has without this module;
+//   - NO KEY OF THE PROGRAM'S IS COMPARED, and none is passed over: every
+//     lookup by a name here and in the walks in C (`named`, `loaded`;
+//     tr_function_placed, tr_function_home, tr_function_behind) asks first
+//     whether every key of the namespace is a str itself, as every lookup of
+//     the engine's by a name does (names.rs). Where one is not, the lookup
+//     is not made and is counted, and the answer is the refusal: what such
+//     a namespace has under a name is for that key's class to say.
 // What it does not see, and may not assume
 //   - that an override computes what the kernel it stands for computes.
 //     That is the registry's contract; a pass that lowers a region's graph
@@ -188,16 +195,18 @@
 //     sys.addaudithook;
 //   - a function or a callable that was found PyTorch's own (or of the
 //     launch) is remembered as that for the life of the thread (`KNOWN`,
-//     `CALLABLES`), by the object, which is held. The binder, the operands
+//     `CALLABLES`), by the object, which is held: its namespaces are not
+//     asked again, whatever keys they get later. The binder, the operands
 //     and the doors of the launch are asked every time.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use pyo3::ffi::{self, PyObject};
 
+use super::cells::{Borrows, ThreadCell};
 use super::ffi::*;
 use super::interp;
 use super::oplog;
@@ -246,18 +255,39 @@ thread_local! {
     static FLIGHT: Cell<Flight> = const { Cell::new(Flight::None) };
     // The functions found PyTorch's own or of the launch. Each key is
     // counted, so that no other object takes its address.
-    static KNOWN: RefCell<HashMap<usize, Known>> = RefCell::new(HashMap::new());
+    static KNOWN: ThreadCell<HashMap<usize, Known>> = ThreadCell::new(HashMap::new());
     // The callables found PyTorch's own by rule A, by address, each counted.
-    static CALLABLES: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static CALLABLES: ThreadCell<HashSet<usize>> = ThreadCell::new(HashSet::new());
+}
+
+// What the dict `d` has under `name` (borrowed), and the namespace of the
+// module loaded under `module`: the lookups by a name that this module
+// makes in a namespace (a module's, an object's own dict, the table of
+// loaded modules). Each asks first, as every lookup of the engine's by a
+// name does (names.rs): null where a key of the dict asked is no str
+// itself, which is counted, and the caller has its "no". Walks; runs
+// nothing.
+unsafe fn named(d: *mut PyObject, name: &CStr) -> *mut PyObject {
+    if d.is_null() || tr_names_asks(d) == 0 {
+        return std::ptr::null_mut();
+    }
+    interp::item(d, name)
+}
+
+unsafe fn loaded(module: &CStr) -> *mut PyObject {
+    interp::loaded_namespace(module, true)
 }
 
 // Holds the GIL (the hook that enters frames calls it). Runs no code of the
 // program: two walks of dicts and the fields of a function and of its code.
+// Asked once: where a namespace is not asked then (`named`, `loaded`), no
+// frame is the router's for the life of the process, as where the registry
+// is not loaded.
 unsafe fn ask() {
     ASKED.store(true, Ordering::Relaxed);
     let module = c"torch._native.registry";
-    let namespace = interp::loaded_namespace(module);
-    let maker = interp::loaded_item(module, c"_register_overrides_from_graph");
+    let namespace = loaded(module);
+    let maker = named(namespace, c"_register_overrides_from_graph");
     let code = tr_function_inner_code(maker, c"eager_router".as_ptr());
     let dispatch = tr_function_inner_code(maker, c"_dispatch".as_ptr());
     if code.is_null() || dispatch.is_null() || ffi::PyFunction_GetGlobals(maker) != namespace {
@@ -274,7 +304,7 @@ unsafe fn ask() {
 // The name `globals` give themselves, where they are, by identity, the
 // namespace of the module that is loaded under it. Runs nothing.
 unsafe fn loaded_as<'a>(globals: *mut PyObject) -> Option<&'a [u8]> {
-    let name = interp::item(globals, c"__name__");
+    let name = named(globals, c"__name__");
     if name.is_null() || ffi::PyUnicode_CheckExact(name) == 0 {
         return None;
     }
@@ -284,7 +314,7 @@ unsafe fn loaded_as<'a>(globals: *mut PyObject) -> Option<&'a [u8]> {
         return None;
     }
     let text = CStr::from_ptr(text);
-    (interp::loaded_namespace(text) == globals).then(|| text.to_bytes())
+    (loaded(text) == globals).then(|| text.to_bytes())
 }
 
 // Whether the module name `name` is `package` or of it.
@@ -326,7 +356,7 @@ unsafe fn qualified<'a>(frame: *mut Frame) -> &'a [u8] {
 // Null: an object of another class, a subclass of the program's too.
 unsafe fn kernel_of(frame: *mut Frame) -> *mut PyObject {
     let this = tr_frame_argument(frame, c"self".as_ptr());
-    if this.is_null() || ffi::Py_TYPE(this) as *mut PyObject != interp::item(tr_frame_globals(frame), c"JITFunction") {
+    if this.is_null() || ffi::Py_TYPE(this) as *mut PyObject != named(tr_frame_globals(frame), c"JITFunction") {
         return std::ptr::null_mut();
     }
     this
@@ -349,16 +379,16 @@ unsafe fn framed(o: *mut PyObject, null: *mut PyObject) -> bool {
 unsafe fn launch(frame: *mut Frame) -> bool {
     let globals = tr_frame_globals(frame);
     let this = kernel_of(frame);
-    if this.is_null() || !empty(interp::item(tr_instance_dict(this), c"pre_run_hooks")) {
+    if this.is_null() || !empty(named(tr_instance_dict(this), c"pre_run_hooks")) {
         return false;
     }
-    let knobs = interp::item(globals, c"knobs");
+    let knobs = named(globals, c"knobs");
     if knobs.is_null() || ffi::Py_TYPE(knobs) != &raw mut ffi::PyModule_Type {
         return false;
     }
     let knobs = ffi::PyModule_GetDict(knobs);
-    let runtime = interp::item(knobs, c"runtime");
-    if runtime.is_null() || ffi::Py_TYPE(runtime) as *mut PyObject != interp::item(knobs, c"runtime_knobs") {
+    let runtime = named(knobs, c"runtime");
+    if runtime.is_null() || ffi::Py_TYPE(runtime) as *mut PyObject != named(knobs, c"runtime_knobs") {
         return false;
     }
     let set = tr_instance_dict(runtime);
@@ -368,26 +398,26 @@ unsafe fn launch(frame: *mut Frame) -> bool {
             return false;
         }
     }
-    let driver = interp::item(globals, c"driver");
+    let driver = named(globals, c"driver");
     if driver.is_null() {
         return false;
     }
     let drivers = tr_instance_dict(driver);
-    let active = interp::item(drivers, c"_active");
-    if active.is_null() || active == ffi::Py_None() || active != interp::item(drivers, c"_default") {
+    let active = named(drivers, c"_active");
+    if active.is_null() || active == ffi::Py_None() || active != named(drivers, c"_default") {
         return false;
     }
     let mut scratch = SCRATCH.load(Ordering::Relaxed);
     if scratch.is_null() {
-        scratch = interp::loaded_namespace(c"triton.runtime._allocation");
+        scratch = loaded(c"triton.runtime._allocation");
         if scratch.is_null() {
             return false;
         }
         ffi::Py_INCREF(scratch);
         SCRATCH.store(scratch, Ordering::Relaxed);
     }
-    let null = interp::item(scratch, c"_NULL_ALLOCATOR");
-    let var = interp::item(scratch, c"_allocator");
+    let null = named(scratch, c"_NULL_ALLOCATOR");
+    let var = named(scratch, c"_allocator");
     if null.is_null() || var.is_null() || ffi::PyContextVar_CheckExact(var) == 0 {
         return false;
     }
@@ -400,7 +430,8 @@ unsafe fn launch(frame: *mut Frame) -> bool {
     // (The context, or the variable, holds it too.)
     let own = framed(asked, null);
     ffi::Py_XDECREF(asked);
-    own && framed(interp::item(tr_instance_dict(interp::item(scratch, c"_profile_allocator")), c"_allocator"), null)
+    let profile = named(scratch, c"_profile_allocator");
+    own && !profile.is_null() && framed(named(tr_instance_dict(profile), c"_allocator"), null)
 }
 
 // Whether the chain of hooks whose `__call__` `frame` runs has nothing to
@@ -408,7 +439,7 @@ unsafe fn launch(frame: *mut Frame) -> bool {
 // whose own dict has an empty list by exact type under `calls`.
 unsafe fn chain(frame: *mut Frame) -> bool {
     let this = tr_frame_argument(frame, c"self".as_ptr());
-    !this.is_null() && ffi::Py_TYPE(this) as *mut PyObject == interp::item(tr_frame_globals(frame), c"HookChain") && empty(interp::item(tr_instance_dict(this), c"calls"))
+    !this.is_null() && ffi::Py_TYPE(this) as *mut PyObject == named(tr_frame_globals(frame), c"HookChain") && empty(named(tr_instance_dict(this), c"calls"))
 }
 
 // Whether a frame of a function that is known as `kind` passes: a door of
@@ -437,14 +468,14 @@ unsafe fn binder(func: *mut PyObject) -> bool {
         return false;
     }
     let by = tr_frame_func(caller);
-    if by.is_null() || !KNOWN.with_borrow(|k| k.get(&(by as usize)) == Some(&Known::Run)) || ffi::PyFunction_GetGlobals(by) != tr_frame_globals(caller) {
+    if by.is_null() || !KNOWN.read(|k| k.get(&(by as usize)) == Some(&Known::Run)).unwrap_or(false) || ffi::PyFunction_GetGlobals(by) != tr_frame_globals(caller) {
         return false;
     }
     let this = kernel_of(caller);
     if this.is_null() {
         return false;
     }
-    let caches = interp::item(tr_instance_dict(this), c"device_caches");
+    let caches = named(tr_instance_dict(this), c"device_caches");
     let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
     while !caches.is_null() && ffi::PyDict_Check(caches) != 0 && ffi::PyDict_Next(caches, &mut pos, &mut k, &mut v) != 0 {
         if ffi::PyTuple_CheckExact(v) != 0 && ffi::PyTuple_GET_SIZE(v) == 5 && ffi::PyTuple_GET_ITEM(v, 4) == func {
@@ -459,23 +490,32 @@ unsafe fn binder(func: *mut PyObject) -> bool {
 // and counted: the router's list is read again at every frame, the walks
 // for each of its callables are made once.
 unsafe fn own(o: *mut PyObject) -> bool {
-    if CALLABLES.with_borrow(|known| known.contains(&(o as usize))) {
-        return true;
+    // (A cell that refuses, here and below: not known to be, so no.)
+    match CALLABLES.read(|known| known.contains(&(o as usize))) {
+        Some(true) => return true,
+        Some(false) => {}
+        None => return false,
     }
     let f = tr_function_behind(o);
     if f.is_null() || !torchs(ffi::PyFunction_GetGlobals(f)) || tr_function_home(f) != o {
         return false;
     }
-    ffi::Py_INCREF(o);
-    CALLABLES.with_borrow_mut(|known| known.insert(o as usize));
-    true
+    match CALLABLES.write(|known| known.insert(o as usize)) {
+        Some(newly) => {
+            if newly {
+                ffi::Py_INCREF(o);
+            }
+            true
+        }
+        None => false,
+    }
 }
 
 // The implementation that the registry's `_graphs` holds beside the id
 // `name` (an exact str), or null: none, or more than one node of that id.
 unsafe fn implementation(namespace: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
-    let graphs = interp::item(namespace, c"_graphs");
-    let class = interp::item(namespace, c"_OverrideNode");
+    let graphs = named(namespace, c"_graphs");
+    let class = named(namespace, c"_OverrideNode");
     let mut found: *mut PyObject = std::ptr::null_mut();
     let (mut pos, mut k, mut nodes) = (0, std::ptr::null_mut(), std::ptr::null_mut());
     while !graphs.is_null() && ffi::PyDict_CheckExact(graphs) != 0 && ffi::PyDict_Next(graphs, &mut pos, &mut k, &mut nodes) != 0 {
@@ -488,12 +528,12 @@ unsafe fn implementation(namespace: *mut PyObject, name: *mut PyObject) -> *mut 
                 return std::ptr::null_mut();
             }
             let fields = tr_instance_dict(node);
-            let id = interp::item(fields, c"node_id");
+            let id = named(fields, c"node_id");
             if !id.is_null() && ffi::PyUnicode_CheckExact(id) != 0 && ffi::PyUnicode_Compare(id, name) == 0 {
                 if !found.is_null() {
                     return std::ptr::null_mut();
                 }
-                found = interp::item(fields, c"impl_fn");
+                found = named(fields, c"impl_fn");
                 if found.is_null() {
                     return std::ptr::null_mut();
                 }
@@ -598,7 +638,9 @@ pub unsafe fn frame_own(frame: *mut Frame) -> bool {
     if func.is_null() || ffi::Py_TYPE(func) != &raw mut ffi::PyFunction_Type || ffi::PyFunction_GetGlobals(func) != globals {
         return false;
     }
-    let known = KNOWN.with_borrow(|k| k.get(&(func as usize)).copied().or_else(|| k.get(&(code as usize)).copied().filter(|under| *under == Known::Nested(globals as usize))));
+    let Some(known) = KNOWN.read(|k| k.get(&(func as usize)).copied().or_else(|| k.get(&(code as usize)).copied().filter(|under| *under == Known::Nested(globals as usize)))) else {
+        return false;
+    };
     if let Some(kind) = known {
         return door(kind, frame);
     }
@@ -643,11 +685,13 @@ pub unsafe fn frame_own(frame: *mut Frame) -> bool {
         2 if !listed => (code, Known::Nested(globals as usize)),
         _ => return false,
     };
+    if KNOWN.write(|k| k.insert(key as usize, kind)).is_none() {
+        return false;
+    }
     ffi::Py_INCREF(key);
     if kind == Known::Nested(globals as usize) {
         ffi::Py_INCREF(globals);
     }
-    KNOWN.with_borrow_mut(|k| k.insert(key as usize, kind));
     door(kind, frame)
 }
 

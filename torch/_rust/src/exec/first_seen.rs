@@ -68,7 +68,7 @@
 //! (collections.abc.Sequence.register: the flag is what `match` reads of
 //! a class, and no region holds a `match`: test_vm_gate.py pins that).
 
-use super::ffi::{tr_type_immutable, tr_type_lookup, tr_type_version, tr_type_version_is, GilCell, PyDict_AddWatcher, PyDict_Watch};
+use super::ffi::{tr_names_asks_class, tr_type_immutable, tr_type_lookup, tr_type_version, tr_type_version_is, GilCell, PyDict_AddWatcher, PyDict_Watch};
 use pyo3::ffi::{self, PyObject, PyTypeObject};
 use std::collections::HashSet;
 use std::os::raw::c_int;
@@ -234,7 +234,7 @@ impl Class {
             ffi::PyErr_Clear();
             return true;
         }
-        let found = self.order.iter().skip(1).chain([&self.meta]).any(|c| !tr_type_lookup(*c as *mut PyTypeObject, key).is_null());
+        let found = self.order.iter().skip(1).chain([&self.meta]).any(|c| tr_names_asks_class(*c as *mut PyTypeObject) == 0 || !tr_type_lookup(*c as *mut PyTypeObject, key).is_null());
         ffi::Py_DECREF(key);
         found
     }

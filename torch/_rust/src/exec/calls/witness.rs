@@ -48,7 +48,8 @@
 // entered and left) hides the operators in between. Nothing short of a change
 // to c10 or to those bindings shows it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 
 use pyo3::prelude::*;
 
@@ -191,14 +192,14 @@ struct Open {
 }
 
 thread_local! {
-    static STACK: RefCell<Vec<Open>> = const { RefCell::new(Vec::new()) };
+    static STACK: ThreadCell<Vec<Open>> = const { ThreadCell::new(Vec::new()) };
     // Open witnesses that are not paused.
     static LIVE: Cell<usize> = const { Cell::new(0) };
 }
 
 // Every witness that collects could not see operators or frames at `at`.
 fn blind(at: &str) {
-    STACK.with_borrow_mut(|s| s.iter_mut().filter(|o| !o.paused).for_each(|o| o.seen.refuse(|| format!("could not see at {at}"))));
+    STACK.write(|s| s.iter_mut().filter(|o| !o.paused).for_each(|o| o.seen.refuse(|| format!("could not see at {at}"))));
 }
 
 // Before anything of the witness changes: a program that took the key (or
@@ -212,7 +213,7 @@ fn look(at: &str) {
 
 // Tells the hook whether anybody collects; false if it then cannot see.
 fn sync() -> bool {
-    let (live, open) = STACK.with_borrow(|s| (s.iter().filter(|o| !o.paused).count(), !s.is_empty()));
+    let (live, open) = STACK.read(|s| (s.iter().filter(|o| !o.paused).count(), !s.is_empty())).unwrap_or_default();
     LIVE.set(live);
     let seeing = op_hook_witness(live > 0, open);
     seeing && crate::exec::frames_hooked()
@@ -223,7 +224,7 @@ fn sync() -> bool {
 pub fn begin() {
     look("a begin");
     let open = Open { seen: Witnessed::default(), base: op_hook_depth(), began: op_hook_serial(), paused: false, paused_at: 0 };
-    STACK.with_borrow_mut(|s| s.push(open));
+    STACK.write(|s| s.push(open));
     if !sync() {
         blind("a begin");
     }
@@ -232,7 +233,7 @@ pub fn begin() {
 // Closes the innermost witness. Without one, the result is opaque.
 pub fn end() -> Witnessed {
     look("an end");
-    let open = STACK.with_borrow_mut(|s| s.pop());
+    let open = STACK.write(|s| s.pop()).unwrap_or_default();
     sync();
     let mut seen = open.map(|o| o.seen).unwrap_or_else(|| Witnessed { opaque: true, ..Witnessed::default() });
     seen.why = if seen.opaque && seen.why.is_empty() { "end without begin".into() } else { seen.why };
@@ -244,7 +245,7 @@ pub fn end() -> Witnessed {
 pub fn pause() {
     look("a pause");
     let at = op_hook_serial();
-    STACK.with_borrow_mut(|s| {
+    STACK.write(|s| {
         if let Some(o) = s.last_mut().filter(|o| !o.paused) {
             (o.paused, o.paused_at) = (true, at);
         }
@@ -255,7 +256,7 @@ pub fn pause() {
 pub fn resume() {
     look("a resume");
     let innermost = op_hook_innermost();
-    STACK.with_borrow_mut(|s| {
+    STACK.write(|s| {
         if let Some(o) = s.last_mut().filter(|o| o.paused) {
             o.paused = false;
             // What runs below that operator would be taken for top-level, or
@@ -273,14 +274,14 @@ pub fn resume() {
 // How many top-level operators the innermost open witness has seen, and the
 // last of them.
 pub fn top() -> (usize, Option<String>) {
-    STACK.with_borrow(|s| s.last().map_or((0, None), |o| (o.seen.ops.len(), o.seen.ops.last().cloned())))
+    STACK.read(|s| s.last().map_or((0, None), |o| (o.seen.ops.len(), o.seen.ops.last().cloned()))).unwrap_or_default()
 }
 
 // From exec::eval_frame, for every Python frame entered on this thread.
 pub fn frame_entered() {
     if LIVE.get() != 0 {
         let seeing = op_hook_seeing();
-        STACK.with_borrow_mut(|s| {
+        STACK.write(|s| {
             for o in s.iter_mut().filter(|o| !o.paused) {
                 o.seen.entered_python = true;
                 if !seeing {
@@ -305,7 +306,7 @@ pub fn on_witness_op(name: &str, overload: &str, depth: u32, serial: u64, flags:
     } else {
         None
     };
-    STACK.with_borrow_mut(|s| {
+    STACK.write(|s| {
         for open in s.iter_mut().filter(|o| !o.paused) {
             let (top, began, seen) = (depth <= open.base, open.began, &mut open.seen);
             if top {
@@ -335,7 +336,7 @@ pub fn on_witness_op(name: &str, overload: &str, depth: u32, serial: u64, flags:
 // `storage`, which none of its arguments held; the operators from `since` on,
 // all inside it, that wrote that storage wrote what it made.
 pub fn on_witness_made(storage: usize, since: u64, by: u64) {
-    STACK.with_borrow_mut(|s| {
+    STACK.write(|s| {
         for open in s.iter_mut().filter(|o| !o.paused && by > o.began) {
             let inside = open.seen.wrote.iter_mut().rev().take_while(|w| w.serial >= since);
             inside.filter(|w| w.id.storage == storage).for_each(|w| w.made = true);

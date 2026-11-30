@@ -7,7 +7,8 @@
 // raised into the program, nothing is undone, nothing runs twice.
 // TORCH_RUST_TRACE selects nothing: there is no other way.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 
 use pyo3::prelude::*;
 
@@ -17,7 +18,7 @@ thread_local! {
     // Why the trace of this thread was abandoned, and whether
     // its place is left open for another trace (covered::pending). Kept
     // until the next trace begins.
-    static GONE: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    static GONE: ThreadCell<Option<(String, bool)>> = const { ThreadCell::new(None) };
     static IS_GONE: Cell<bool> = const { Cell::new(false) };
     // A row of the rule table said that a call of the traced
     // run writes an operand or draws (rules/torch/writes.rs hand_over).
@@ -29,7 +30,7 @@ thread_local! {
 
 // A trace begins on this thread.
 pub fn begin() {
-    GONE.set(None);
+    GONE.put(None);
     IS_GONE.set(false);
     WROTE.set(false);
     INTERRUPTED.set(false);
@@ -66,7 +67,7 @@ pub fn has_written() -> bool {
 pub fn abandon(why: &str, later: bool) {
     oplog::abandon(why);
     if !IS_GONE.replace(true) {
-        GONE.set(Some((why.to_string(), later)));
+        GONE.put(Some((why.to_string(), later)));
     }
 }
 
@@ -79,7 +80,8 @@ pub fn gone() -> bool {
 
 // Why, and whether its place is left open.
 pub fn why() -> Option<(String, bool)> {
-    GONE.with_borrow(|g| g.clone())
+    // (Whether it was is IS_GONE's to say: the cell holds the words.)
+    gone().then(|| GONE.read(|g| g.clone()).flatten().unwrap_or_else(|| (super::cells::WHY.to_string(), false)))
 }
 
 /// "log": the one way a region is traced (see the top of

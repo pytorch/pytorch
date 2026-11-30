@@ -67,7 +67,8 @@
 // abandons the window, and so does a window with more than LIMIT records.
 // An abandoned log has no records: nothing can be built from it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -181,7 +182,7 @@ impl Drop for Log {
 }
 
 thread_local! {
-    static OPEN: RefCell<Option<Log>> = const { RefCell::new(None) };
+    static OPEN: ThreadCell<Option<Log>> = const { ThreadCell::new(None) };
     // Whether a window on this thread collects.
     static LIVE: Cell<bool> = const { Cell::new(false) };
     // How many `Paused` live on this thread.
@@ -200,12 +201,12 @@ pub struct Window {
 
 // How many records the thread's open window holds (0: none is open).
 pub fn count() -> usize {
-    OPEN.with_borrow(|o| o.as_ref().map_or(0, |log| log.ops.len()))
+    OPEN.read(|o| o.as_ref().map_or(0, |log| log.ops.len())).unwrap_or_default()
 }
 
 // Opens the thread's window. Needs the GIL (the ambient word is read).
 pub fn open() -> Result<Window, &'static str> {
-    if OPEN.with_borrow(|o| o.is_some()) {
+    if OPEN.read(|o| o.is_some()).unwrap_or(true) {
         return Err("a window is already open on this thread");
     }
     let mut log = Log::new(None);
@@ -221,7 +222,7 @@ pub fn open() -> Result<Window, &'static str> {
     if LIVE.get() && PAUSES.get() != 0 {
         op_hook_log_pause(true);
     }
-    OPEN.with_borrow_mut(|o| *o = Some(log));
+    OPEN.write(|o| *o = Some(log));
     Ok(Window { here: PhantomData })
 }
 
@@ -231,7 +232,7 @@ fn end() -> Option<Log> {
     if LIVE.replace(false) {
         op_hook_log(false);
     }
-    let mut log = OPEN.with_borrow_mut(|o| o.take())?;
+    let mut log = OPEN.write(|o| o.take()).unwrap_or_default()?;
     log.word_closed = oplog_word();
     if !seeing {
         log.forget("the thread's operators could not be seen at the close");
@@ -259,9 +260,9 @@ pub fn abandon(why: &str) {
     }
     // Taken out before it lets go: giving back a count runs no code of the
     // program, but nothing is borrowed while C++ runs.
-    if let Some(mut log) = OPEN.with_borrow_mut(|o| o.take()) {
+    if let Some(mut log) = OPEN.write(|o| o.take()).unwrap_or_default() {
         log.forget(why);
-        OPEN.with_borrow_mut(|o| *o = Some(log));
+        OPEN.write(|o| *o = Some(log));
     }
 }
 
@@ -288,7 +289,7 @@ impl Drop for Paused {
         if PAUSES.get() == 0 && LIVE.get() {
             op_hook_log_pause(false);
             let depth = op_hook_depth();
-            let under = OPEN.with_borrow(|o| o.as_ref().is_some_and(|log| depth > log.base));
+            let under = OPEN.read(|o| o.as_ref().is_some_and(|log| depth > log.base)).unwrap_or_default();
             if !under && !op_hook_seeing() {
                 abandon("the thread's operators could not be seen behind a pause");
             }
@@ -299,7 +300,8 @@ impl Drop for Paused {
 // Whether an operator that the window of this thread logs is in flight: one
 // that began under the window, while it collected, and has not returned.
 pub fn under() -> bool {
-    LIVE.get() && PAUSES.get() == 0 && OPEN.with_borrow(|o| o.as_ref().is_some_and(|log| op_hook_depth() > log.base))
+    // (The cell refused: not known, so no.)
+    LIVE.get() && PAUSES.get() == 0 && OPEN.read(|o| o.as_ref().is_some_and(|log| op_hook_depth() > log.base)).unwrap_or(false)
 }
 
 // Lives while the dispatcher runs a kernel written in Python that is the
@@ -314,7 +316,9 @@ pub struct Kernel {
 // before it runs that frame, with no frame entered in between.
 pub fn kernel() -> Kernel {
     if FLAGGED.take() {
-        OPEN.with_borrow_mut(|o| {
+        // (The cell refused: the flag stays, and the record says a frame
+        // was entered.)
+        OPEN.write(|o| {
             if let Some(log) = o.as_mut() {
                 log.python = false;
             }
@@ -350,7 +354,7 @@ pub fn frame_entered() {
         return;
     }
     let depth = op_hook_depth();
-    let under = OPEN.with_borrow_mut(|o| {
+    let under = OPEN.write(|o| {
         o.as_mut().is_some_and(|log| {
             log.frames += 1;
             let under = depth > log.base;
@@ -358,7 +362,7 @@ pub fn frame_entered() {
             log.python |= under;
             under
         })
-    });
+    }).unwrap_or_default();
     // Under a logged operator the key is out for that operator's sake.
     if !under && !op_hook_seeing() {
         abandon("the thread's operators could not be seen at a Python frame");
@@ -369,8 +373,7 @@ pub fn frame_entered() {
 // level returned (or raised). False: no window took the record, and the
 // counts of its tensors stay the caller's to give back.
 pub fn on_oplog_op(name: &str, overload: &str, head: &LogHead, values: &[LogValue], tensors: &[LogTensor], sizes: &[i64], text: &[u8]) -> bool {
-    let taken = OPEN.try_with(|open| {
-        let Ok(mut open) = open.try_borrow_mut() else { return false };
+    let taken = OPEN.write(|open| {
         let Some(log) = open.as_mut().filter(|log| log.abandoned.is_none()) else { return false };
         if log.ops.len() >= LIMIT {
             log.forget("more operators than a window keeps");

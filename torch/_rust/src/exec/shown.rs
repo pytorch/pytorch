@@ -281,7 +281,9 @@ unsafe fn python_defined(tp: *mut ffi::PyTypeObject, t: &Tables) -> bool {
         if !t.c_members.contains(&(ffi::Py_TYPE(value) as usize)) {
             continue;
         }
-        let of = ffi::PyObject_GetAttrString(value, c"__objclass__".as_ptr());
+        // (A field of the descriptor, read by C code of its class: asked
+        // only of a class whose namespaces hold str keys alone, names.rs.)
+        let of = if super::ffi::tr_names_asks_class(ffi::Py_TYPE(value)) == 0 { std::ptr::null_mut() } else { ffi::PyObject_GetAttrString(value, c"__objclass__".as_ptr()) };
         if of.is_null() {
             ffi::PyErr_Clear();
             return false;

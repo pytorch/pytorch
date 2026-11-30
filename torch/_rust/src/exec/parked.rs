@@ -43,7 +43,7 @@
 //     object has makes every later answer "alive".
 
 use std::any::Any;
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use pyo3::ffi;
@@ -130,8 +130,8 @@ struct Ledger {
 }
 
 thread_local! {
-    static RECORDS: RefCell<VecDeque<Box<dyn Any>>> = const { RefCell::new(VecDeque::new()) };
-    static LEDGER: RefCell<Ledger> = RefCell::new(Ledger::default());
+    static RECORDS: ThreadCell<VecDeque<Box<dyn Any>>> = const { ThreadCell::new(VecDeque::new()) };
+    static LEDGER: ThreadCell<Ledger> = ThreadCell::new(Ledger::default());
 }
 
 unsafe extern "C" fn visit(child: *mut PyObject, arg: *mut std::ffi::c_void) -> std::ffi::c_int {
@@ -141,14 +141,17 @@ unsafe extern "C" fn visit(child: *mut PyObject, arg: *mut std::ffi::c_void) -> 
     0
 }
 
-// The references `o` owns, as its type's tp_traverse names them. None for a
-// type without one, and for a tensor.
+// The references `o` owns, as its type's tp_traverse names them. None for
+// an object the collector itself would not traverse, and for a tensor. What
+// the collector asks is PyObject_IS_GC: the type's flag AND what the type
+// says of the object (tp_is_gc). A class that is no heap class has the flag
+// (its type is `type`) and is none, and `type`'s traverse ends the process
+// when it is handed one. The one place a tp_traverse is called.
 pub(super) unsafe fn owned(o: *mut PyObject, out: &mut Vec<*mut PyObject>) {
-    let tp = ffi::Py_TYPE(o);
-    if ffi::PyType_HasFeature(tp, ffi::Py_TPFLAGS_HAVE_GC) == 0 || super::reads::tensor(o) {
+    if ffi::PyObject_IS_GC(o) == 0 || super::reads::tensor(o) {
         return;
     }
-    if let Some(traverse) = (*tp).tp_traverse {
+    if let Some(traverse) = (*ffi::Py_TYPE(o)).tp_traverse {
         traverse(o, visit, out as *mut Vec<*mut PyObject> as *mut std::ffi::c_void);
     }
 }
@@ -197,24 +200,24 @@ pub fn begin() {
 
 // Keeps `record` until the gate; the references it counts are parked.
 pub fn park<T: Holds + Any>(record: T) {
-    LEDGER.with_borrow_mut(|l| record.each(&mut |o| unsafe { l.release(o) }));
-    RECORDS.with_borrow_mut(|r| r.push_back(Box::new(record)));
+    LEDGER.write(|l| record.each(&mut |o| unsafe { l.release(o) }));
+    RECORDS.write(|r| r.push_back(Box::new(record)));
 }
 
 // Brings the ledger up to the reference counts as they are: asked before a
 // round of judgments.
 pub fn settle() {
-    LEDGER.with_borrow_mut(|l| unsafe { l.settle() });
+    LEDGER.write(|l| unsafe { l.settle() });
 }
 
 // The references to `o` (alive) that are not parked.
 pub unsafe fn refs(o: *mut PyObject) -> isize {
-    LEDGER.with_borrow(|l| if l.broken { isize::MAX } else { ffi::Py_REFCNT(o) - l.parked.get(&(o as usize)).copied().unwrap_or(0) })
+    LEDGER.read(|l| if l.broken { isize::MAX } else { ffi::Py_REFCNT(o) - l.parked.get(&(o as usize)).copied().unwrap_or(0) }).unwrap_or(isize::MAX)
 }
 
 // Whether every reference to `o` (alive) is parked: it dies at the gate.
 pub fn dead(o: *mut PyObject) -> bool {
-    LEDGER.with_borrow(|l| !l.broken && l.freed.contains(&(o as usize)))
+    LEDGER.read(|l| !l.broken && l.freed.contains(&(o as usize))).unwrap_or_default()
 }
 
 // The gate: drops what was parked, in the order parked. Under the caller's
@@ -228,10 +231,20 @@ pub fn dead(o: *mut PyObject) -> bool {
 // have said more than an object has, the trace is no region.
 pub fn drain() -> bool {
     // The ledger first: its addresses are of objects the records keep alive.
-    let ledger = LEDGER.take();
+    let ledger = LEDGER.out();
     let sound = !ledger.broken && ledger.freed.iter().all(|o| unsafe { ffi::Py_REFCNT(*o as *mut PyObject) } == ledger.parked[o]);
-    while let Some(record) = RECORDS.with_borrow_mut(VecDeque::pop_front) {
+    while let Some(record) = RECORDS.write(VecDeque::pop_front).unwrap_or_default() {
         drop(record);
     }
     sound
+}
+
+/// For the tests of the ledger's traversal: the objects ``obj`` owns, as
+/// the ledger parks them with an object all of whose references are parked
+/// (none for an object the collector does not traverse, and for a tensor).
+#[pyfunction]
+pub fn _parked_owned(obj: &Bound<'_, PyAny>) -> Vec<Py<PyAny>> {
+    let mut out = vec![];
+    unsafe { owned(obj.as_ptr(), &mut out) };
+    out.into_iter().map(|o| unsafe { super::reads::own(o) }).collect()
 }

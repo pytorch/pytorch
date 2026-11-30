@@ -1,6 +1,7 @@
 // Interprets one activation of a Compiled CFG on a CPython frame. Locals live
 // in the frame (localsplus); SSA values are owned references in `vals`.
 
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::os::raw::c_int;
 use std::sync::Arc;
 
@@ -163,13 +164,13 @@ struct Bufs {
 }
 
 thread_local! {
-    static POOL: std::cell::RefCell<Vec<Bufs>> = const { std::cell::RefCell::new(Vec::new()) };
+    static POOL: ThreadCell<Vec<Bufs>> = const { ThreadCell::new(Vec::new()) };
 }
 
 impl Bufs {
     // With at least `n` null values.
     fn take(n: usize) -> Bufs {
-        let mut b = POOL.with_borrow_mut(|p| p.pop()).unwrap_or_default();
+        let mut b = POOL.write(|p| p.pop()).flatten().unwrap_or_default();
         if b.vals.len() < n {
             b.vals.resize(n, std::ptr::null_mut());
         }
@@ -178,7 +179,7 @@ impl Bufs {
 
     fn give(self) {
         debug_assert!(self.vals.iter().all(|v| v.is_null()), "an activation ended holding values");
-        POOL.with_borrow_mut(|p| p.push(self));
+        POOL.write(|p| p.push(self));
     }
 }
 
@@ -1692,7 +1693,9 @@ impl Act<'_> {
             let a = match attr {
                 None => xincref(x),
                 Some(CELL) if !x.is_null() => PyCell_Get(x),
-                Some(n) if !x.is_null() && (*n as usize) < self.p.names.0.len() => ffi::PyObject_GetAttr(x, self.name(*n)),
+                // (The load a region's entry makes in place of the code's
+                // own: only where the engine looks a name up, names.rs.)
+                Some(n) if !x.is_null() && (*n as usize) < self.p.names.0.len() && reads::asks(x) => ffi::PyObject_GetAttr(x, self.name(*n)),
                 Some(_) => std::ptr::null_mut(),
             };
             if a.is_null() && attr.is_some() {

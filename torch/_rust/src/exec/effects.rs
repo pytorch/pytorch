@@ -5,7 +5,8 @@
 // does at the callee's own sites. Frames CPython runs for us (trampolines,
 // generator prologues) don't record, so their effects land on the caller.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -449,25 +450,25 @@ unsafe fn func_name(func: *mut PyObject, qualname: *mut PyObject) -> Arc<str> {
     thread_local! {
         // Direct-mapped by qualname address. The objects it holds are never
         // released: a thread's few hundred strs at most.
-        static CACHE: RefCell<Vec<Option<Entry>>> = RefCell::new((0..512).map(|_| None).collect());
+        static CACHE: ThreadCell<Vec<Option<Entry>>> = ThreadCell::new((0..512).map(|_| None).collect());
     }
     let module = if !func.is_null() && ffi::PyFunction_Check(func) != 0 { ffi::PyFunction_GetModule(func) } else { std::ptr::null_mut() };
     let slot = (qualname as usize >> 4) % 512;
-    let hit = CACHE.with_borrow(|c| match &c[slot] {
+    let hit = CACHE.read(|c| match &c[slot] {
         Some(e) if e.module == module && e.qualname == qualname => Some(e.name.clone()),
         _ => None,
-    });
+    }).unwrap_or_default();
     if let Some(name) = hit {
         return name;
     }
     let name: Arc<str> = make_func_name(module, qualname).into();
     // Only strs: a module object of another type could be user data.
     if module.is_null() || ffi::PyUnicode_CheckExact(module) != 0 {
-        let old = CACHE.with_borrow_mut(|c| {
+        let old = CACHE.write(|c| {
             ffi::Py_XINCREF(module);
             ffi::Py_INCREF(qualname);
             c[slot].replace(Entry { module, qualname, name: name.clone() })
-        });
+        }).unwrap_or_default();
         if let Some(old) = old {
             ffi::Py_XDECREF(old.module);
             ffi::Py_DECREF(old.qualname);

@@ -11336,8 +11336,6 @@ class TestVmGraphResults(TestCase):
             x, y = (torch.rand(3, device=device), torch.rand(3, device=device))  # noqa: F841
         self.assertEqual(VM_SAYS_LOG, [])
 
-    # The results, or the calls of a key's `__eq__` between the tensor operations, differ from eager's.
-    @unittest.expectedFailure
     @isolated
     def test_a_key_that_compares_in_python_is_compared_once_per_lookup(self, device):
         def keep(gm, input_types):

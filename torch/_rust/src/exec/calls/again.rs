@@ -65,7 +65,7 @@
 //   - that the block's own outputs are eager's: they are what today's engine
 //     made on that arrival (a region of it, or the block as written).
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 
 use pyo3::ffi::{self, PyObject};
@@ -130,8 +130,8 @@ struct Pending {
 }
 
 thread_local! {
-    static ARMED: RefCell<HashMap<(u64, u32), Armed>> = RefCell::new(HashMap::new());
-    static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+    static ARMED: ThreadCell<HashMap<(u64, u32), Armed>> = ThreadCell::new(HashMap::new());
+    static PENDING: ThreadCell<Vec<Pending>> = const { ThreadCell::new(Vec::new()) };
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
@@ -143,17 +143,17 @@ pub fn arm(key: (u64, u32), armed: Armed) {
     // most one list per block of a function that lives. All are dropped
     // outside the borrow.
     let func = armed.func.as_ptr();
-    let gone: Vec<Armed> = ARMED.with_borrow_mut(|a| {
+    let gone: Vec<Armed> = ARMED.write(|a| {
         let dead: Vec<(u64, u32)> = a.iter().filter(|(k, x)| x.gone() || (k.0 < key.0 && x.func.is(func))).map(|(k, _)| *k).collect();
         let mut gone: Vec<Armed> = dead.into_iter().filter_map(|k| a.remove(&k)).collect();
         gone.extend(a.insert(key, Armed { left: LATER, ..armed }));
         gone
-    });
+    }).unwrap_or_default();
     drop(gone);
 }
 
 pub fn armed(key: (u64, u32)) -> bool {
-    ARMED.with_borrow(|a| a.get(&key).is_some_and(|x| x.left > 0))
+    ARMED.read(|a| a.get(&key).is_some_and(|x| x.left > 0)).unwrap_or_default()
 }
 
 // What a stop of a list on a later arrival is. Ok(the check): a miss, only
@@ -175,10 +175,10 @@ pub struct Again(u64);
 
 impl Drop for Again {
     fn drop(&mut self) {
-        let gone = PENDING.with_borrow_mut(|p| p.iter().position(|x| x.id == self.0).map(|i| p.remove(i)));
+        let gone = PENDING.write(|p| p.iter().position(|x| x.id == self.0).map(|i| p.remove(i))).unwrap_or_default();
         if let Some(pending) = gone {
             // (A list with no arrival left goes with it, outside the borrow.)
-            let spent = ARMED.with_borrow_mut(|a| if a.get(&pending.key).is_some_and(|x| x.left == 0) { a.remove(&pending.key) } else { None });
+            let spent = ARMED.write(|a| if a.get(&pending.key).is_some_and(|x| x.left == 0) { a.remove(&pending.key) } else { None }).unwrap_or_default();
             unsafe { ffi::Py_DECREF(pending.made) };
             drop(spent);
         }
@@ -291,7 +291,7 @@ pub unsafe fn begin(key: (u64, u32), params: &[*mut PyObject], frame: *mut Frame
         let py = Python::assume_attached();
         // The list leaves the table while it is checked and while it runs:
         // nothing that runs meanwhile can find it.
-        let mut armed = ARMED.with_borrow_mut(|a| a.remove(&key))?;
+        let mut armed = ARMED.write(|a| a.remove(&key)).unwrap_or_default()?;
         armed.left -= 1;
         let (inputs, pins, all) = match armed.checks(params, frame) {
             Ok(passed) => passed,
@@ -299,7 +299,7 @@ pub unsafe fn begin(key: (u64, u32), params: &[*mut PyObject], frame: *mut Frame
                 miss(armed.kept, &check);
                 // (Dropped here, where nothing is borrowed.)
                 if !armed.gone() && armed.left > 0 {
-                    ARMED.with_borrow_mut(|a| a.insert(key, armed));
+                    ARMED.write(|a| a.insert(key, armed));
                 }
                 return None;
             }
@@ -313,7 +313,7 @@ pub unsafe fn begin(key: (u64, u32), params: &[*mut PyObject], frame: *mut Frame
                 let mut positions = Vec::new();
                 armed.stated.iter().for_each(|(_, out)| out.inputs(&mut positions));
                 let kept = positions.into_iter().map(|p| (p, Kept::of(all.get(p as usize).copied().unwrap_or(std::ptr::null_mut())))).collect();
-                PENDING.with_borrow_mut(|p| p.push(Pending { id, key, frame: frame as usize, made, operands, kept }));
+                PENDING.write(|p| p.push(Pending { id, key, frame: frame as usize, made, operands, kept }));
                 Some(Again(id))
             }
             Err(stop) => {
@@ -331,7 +331,7 @@ pub unsafe fn begin(key: (u64, u32), params: &[*mut PyObject], frame: *mut Frame
         // (A list that stopped for good, or whose block's outputs are not
         // awaited and that has no arrival left, is dropped here.)
         if armed.left > 0 || found.is_some() {
-            ARMED.with_borrow_mut(|a| a.insert(key, armed));
+            ARMED.write(|a| a.insert(key, armed));
         }
         found
     }
@@ -343,9 +343,9 @@ pub unsafe fn begin(key: (u64, u32), params: &[*mut PyObject], frame: *mut Frame
 // reads count is let go of with it.
 pub unsafe fn outs(key: (u64, u32), frame: *mut Frame, outs: &[*mut PyObject]) {
     unsafe {
-        let found = PENDING.with_borrow_mut(|p| p.iter().rposition(|x| x.key == key && x.frame == frame as usize).map(|i| p.remove(i)));
+        let found = PENDING.write(|p| p.iter().rposition(|x| x.key == key && x.frame == frame as usize).map(|i| p.remove(i))).unwrap_or_default();
         let Some(pending) = found else { return };
-        if let Some(mut armed) = ARMED.with_borrow_mut(|a| a.remove(&key)) {
+        if let Some(mut armed) = ARMED.write(|a| a.remove(&key)).unwrap_or_default() {
             // The block's tensor for each output of the list, found by the
             // statements; a statement that does not hold is the difference.
             let mut wanted = vec![std::ptr::null_mut(); armed.list.outputs.len()];
@@ -374,7 +374,7 @@ pub unsafe fn outs(key: (u64, u32), frame: *mut Frame, outs: &[*mut PyObject]) {
                 shadow::amend(armed.kept, |s| s.again.1 += 1);
             }
             if armed.left > 0 {
-                ARMED.with_borrow_mut(|a| a.insert(key, armed));
+                ARMED.write(|a| a.insert(key, armed));
             }
         }
         ffi::Py_DECREF(pending.made);

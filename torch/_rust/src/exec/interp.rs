@@ -80,7 +80,7 @@ use pyo3::ffi::{self, PyObject, PyTypeObject};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule, PyString, PyTuple};
 
-use super::ffi::{tr_interp_builtins, tr_interp_generic, PyCell_Type, PyODict_Type, _PyMethodWrapper_Type, _PyNamespace_Type};
+use super::ffi::{tr_interp_builtins, tr_interp_generic, tr_names_asks, PyCell_Type, PyODict_Type, _PyMethodWrapper_Type, _PyNamespace_Type};
 
 fn no(what: String) -> PyErr {
     PyRuntimeError::new_err(format!("torch.vm: {what}"))
@@ -142,13 +142,20 @@ pub fn module<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyModule>
 // the program runs (both dicts are walked, see item): for the hook that
 // enters frames, where an import would run the program's finders.
 pub unsafe fn loaded_item(module: &CStr, name: &CStr) -> *mut PyObject {
-    item(loaded_namespace(module), name)
+    item(loaded_namespace(module, false), name)
 }
 
 // The namespace of the module loaded under `module`, a module itself
-// (borrowed), or null: as loaded_item finds it.
-pub unsafe fn loaded_namespace(module: &CStr) -> *mut PyObject {
-    let m = item(ffi::PyImport_GetModuleDict(), module);
+// (borrowed), or null: as loaded_item finds it. With `asks` (the lookup is
+// one the engine makes by a name in the program's stead, names.rs): null
+// too where a key of the table of loaded modules is no str itself, which
+// is counted.
+pub unsafe fn loaded_namespace(module: &CStr, asks: bool) -> *mut PyObject {
+    let table = ffi::PyImport_GetModuleDict();
+    if asks && tr_names_asks(table) == 0 {
+        return std::ptr::null_mut();
+    }
+    let m = item(table, module);
     if m.is_null() || ffi::Py_TYPE(m) != &raw mut ffi::PyModule_Type {
         return std::ptr::null_mut();
     }

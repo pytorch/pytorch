@@ -116,7 +116,8 @@
 // every call gets a region of its own until the place closes. A container
 // read whole after the run changed it is refused.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::{HashMap, HashSet};
 
 use pyo3::ffi;
@@ -547,7 +548,7 @@ enum Stale {
 }
 
 thread_local! {
-    static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    static TRACE: ThreadCell<Option<Trace>> = const { ThreadCell::new(None) };
     // Whether the frames running now are the traced body's.
     static ON: Cell<bool> = const { Cell::new(false) };
     // Frames the eval-frame hook has seen on this thread.
@@ -639,7 +640,7 @@ pub fn begin() {
     super::made::clear();
     asked::init();
     super::built::init();
-    TRACE.set(Some(Trace::default()));
+    TRACE.put(Some(Trace::default()));
     OWNER.set(Owner::Trace);
 }
 
@@ -647,7 +648,7 @@ pub fn end() {
     super::made::clear();
     // (The reads of a trace that came to nothing: parked like every record
     // of a trace, and let go of at its gate.)
-    if let Some(mut t) = TRACE.take() {
+    if let Some(mut t) = TRACE.out() {
         parked::park(std::mem::take(&mut t.entries));
         parked::park(std::mem::take(&mut t.wrote));
     }
@@ -661,7 +662,7 @@ pub struct Recording(bool);
 
 impl Recording {
     pub fn start() -> Recording {
-        let active = TRACE.with_borrow(|t| t.is_some());
+        let active = TRACE.read(|t| t.is_some()).unwrap_or_default();
         Recording(ON.replace(active))
     }
 
@@ -677,21 +678,18 @@ impl Drop for Recording {
 }
 
 fn with(f: impl FnOnce(&mut Trace)) {
-    TRACE.with(|t| match t.try_borrow_mut() {
-        Ok(mut t) => {
-            if let Some(t) = t.as_mut().filter(|t| t.refused.is_none()) {
-                f(t);
-                if t.count > MAX_ENTRIES {
-                    t.refused = Some(format!("it depends on more than {MAX_ENTRIES} reads"));
-                }
-                if let Some(why) = t.refused.as_mut() {
-                    why.push_str(&unsafe { place() });
-                }
+    // (A read made while one is being recorded isn't the body's, and the
+    // trace gives up: cells.rs.)
+    TRACE.write(|t| {
+        if let Some(t) = t.as_mut().filter(|t| t.refused.is_none()) {
+            f(t);
+            if t.count > MAX_ENTRIES {
+                t.refused = Some(format!("it depends on more than {MAX_ENTRIES} reads"));
+            }
+            if let Some(why) = t.refused.as_mut() {
+                why.push_str(&unsafe { place() });
             }
         }
-        // A read made while one is being recorded isn't the body's: the
-        // collector ran a finalizer.
-        Err(_) => {}
     });
 }
 
@@ -897,11 +895,43 @@ unsafe fn shown(o: *mut PyObject) -> String {
     out
 }
 
-// The item of dict d at key k (borrowed), NULL if absent; no Python code runs
-// for a str or int key.
+// What the namespace d (a dict) has under the name k (borrowed), NULL if
+// nothing: asked only where every key of d, and k, is a str itself
+// (names.rs; NULL too where it is not, and counted). No Python code runs.
 pub(super) unsafe fn dict_get(d: *mut PyObject, k: *mut PyObject) -> *mut PyObject {
+    tr_names_get(d, k)
+}
+
+// The dict's own lookup of an ITEM by its key (borrowed; NULL: none), for
+// who has asked first that neither the key nor a key of the dict is
+// compared or hashed by code of the program: `find` and `snapshot` here (a
+// dict whose every key is a str or an int, by such a key) and the recorder
+// of writes behind its `unaskable`. Never for a name in a namespace: that
+// is dict_get.
+pub(super) unsafe fn key_get(d: *mut PyObject, k: *mut PyObject) -> *mut PyObject {
     let x = ffi::PyDict_GetItemWithError(d, k);
     if x.is_null() && !ffi::PyErr_Occurred().is_null() {
+        ffi::PyErr_Clear();
+    }
+    x
+}
+
+// Whether the engine looks a name up on obj as a load of an attribute does
+// (names.rs): in the namespaces of its class, in the __dict__ it has, and,
+// of a class, in the namespaces of that class. Counts a refusal.
+pub(super) unsafe fn asks(obj: *mut PyObject) -> bool {
+    tr_names_asks_object(obj) != 0
+}
+
+// PyObject_GenericGetAttr(obj, name), a new reference, or NULL: nothing
+// there, or the engine does not ask (names.rs: a namespace of obj's class,
+// or the __dict__ obj has, holds a key that is no str itself).
+unsafe fn generic_get(obj: *mut PyObject, name: *mut PyObject) -> *mut PyObject {
+    if !asks(obj) {
+        return std::ptr::null_mut();
+    }
+    let x = ffi::PyObject_GenericGetAttr(obj, name);
+    if x.is_null() {
         ffi::PyErr_Clear();
     }
     x
@@ -936,6 +966,27 @@ unsafe fn plain(d: *mut PyObject) -> bool {
     ok
 }
 
+// What a message of the engine's calls `o`, a callee: its repr where that
+// is C code that looks no name up in a namespace of the program's and runs
+// none of its code (a Python function, a C function or descriptor, a class
+// of the metaclass `type` whose namespaces hold str keys alone: names.rs);
+// else its class.
+pub(super) unsafe fn said(o: *mut PyObject) -> String {
+    let tp = ffi::Py_TYPE(o);
+    let plain = [&raw mut ffi::PyFunction_Type, &raw mut ffi::PyCFunction_Type, &raw mut ffi::PyMethodDescr_Type, &raw mut ffi::PyClassMethodDescr_Type, &raw mut ffi::PyWrapperDescr_Type].contains(&tp);
+    if !plain && !(tp == &raw mut ffi::PyType_Type && tr_names_asks_class(o as *mut ffi::PyTypeObject) != 0) {
+        return format!("a {}", type_name(o));
+    }
+    let r = ffi::PyObject_Repr(o);
+    if r.is_null() {
+        ffi::PyErr_Clear();
+        return "?".into();
+    }
+    let out = text(r);
+    ffi::Py_DECREF(r);
+    out
+}
+
 // The item of dict `d` under `key`, a str or an int itself (borrowed; NULL:
 // none found), and whether that is what a lookup of the program's finds.
 // No code of the program runs here, which a lookup of the dict's own does
@@ -949,7 +1000,7 @@ unsafe fn plain(d: *mut PyObject) -> bool {
 // item of a dict up, when it is recorded and when it is checked.
 unsafe fn find(d: *mut PyObject, key: *mut PyObject) -> (*mut PyObject, bool) {
     if plain(d) {
-        return (dict_get(d, key), true);
+        return (key_get(d, key), true);
     }
     let (mut pos, mut k, mut v) = (0, std::ptr::null_mut(), std::ptr::null_mut());
     while ffi::PyDict_Next(d, &mut pos, &mut k, &mut v) != 0 {
@@ -982,7 +1033,7 @@ unsafe fn snapshot(holder: *mut PyObject, kind: Holder) -> Vec<*mut PyObject> {
                 }
                 // The dict holds the key as well.
                 ffi::Py_DECREF(k);
-                let v = dict_get(holder, k);
+                let v = key_get(holder, k);
                 if v.is_null() {
                     break;
                 }
@@ -1177,9 +1228,12 @@ impl Class {
     // the classes (_region_reads), and before a region is entered (holds).
     unsafe fn differing(&self) -> impl Iterator<Item = (usize, *mut PyObject)> + '_ {
         let tp = self.class.as_ptr() as *mut ffi::PyTypeObject;
+        // (A class the engine does not ask, names.rs, has under no name
+        // what was read there.)
+        let asked = tr_names_asks_class(tp) != 0;
         self.names.iter().enumerate().filter_map(move |(i, (name, had))| {
-            let now = tr_type_lookup(tp, name.as_ptr());
-            (!pin::was(had, now)).then_some((i, now))
+            let now = if asked { tr_type_lookup(tp, name.as_ptr()) } else { std::ptr::null_mut() };
+            (!asked || !pin::was(had, now)).then_some((i, now))
         })
     }
 
@@ -1246,11 +1300,8 @@ impl Read {
         let obj = self.obj.as_ptr();
         let now = match &self.name {
             None => PyCell_Get_borrowed(obj),
-            Some(name) => ffi::PyObject_GenericGetAttr(obj, name.as_ptr()),
+            Some(name) => generic_get(obj, name.as_ptr()),
         };
-        if now.is_null() {
-            ffi::PyErr_Clear();
-        }
         let ok = match &self.left {
             Some(left) => left.is(now),
             None => same(now, self.want, self.value.as_ref()),
@@ -1273,10 +1324,7 @@ impl Read {
             Some(name) => {
                 // The data descriptor's own answer: no __getattribute__ of
                 // the class runs.
-                let now = ffi::PyObject_GenericGetAttr(self.obj.as_ptr(), name.as_ptr());
-                if now.is_null() {
-                    ffi::PyErr_Clear();
-                }
+                let now = generic_get(self.obj.as_ptr(), name.as_ptr());
                 let ok = same(now, self.want, self.value.as_ref());
                 ffi::Py_XDECREF(now);
                 ok
@@ -1913,6 +1961,9 @@ impl Trace {
         }
         if first {
             self.count += 1;
+            if tr_names_asks_class(tp) == 0 {
+                self.refused = Some(format!("it reads a name of the class {}, {}", std::ffi::CStr::from_ptr((*tp).tp_name).to_string_lossy(), super::names::WHY));
+            }
             let found = tr_type_lookup(tp, name);
             self.entries.classes[i].names.push((own(name), (!found.is_null()).then(|| counted(found))));
         }
@@ -2090,7 +2141,7 @@ impl Trace {
             let mut c_code = false;
             for name in [c"func", c"args", c"keywords"] {
                 let n = ffi::PyUnicode_InternFromString(name.as_ptr());
-                let v = if n.is_null() { n } else { ffi::PyObject_GenericGetAttr(obj, n) };
+                let v = if n.is_null() { n } else { generic_get(obj, n) };
                 if v.is_null() {
                     ffi::PyErr_Clear();
                     self.refused = Some("it calls a functools.partial it cannot read".into());
@@ -2179,13 +2230,9 @@ impl Trace {
         if ffi::Py_TYPE(obj) == &raw mut super::ffi::PyMethod_Type {
             let n = text(name);
             if n != "__func__" && n != "__self__" {
-                let func = ffi::PyObject_GetAttrString(obj, c"__func__".as_ptr());
-                if func.is_null() {
-                    ffi::PyErr_Clear();
-                } else {
-                    self.attr(func, name, value, ran, false);
-                    ffi::Py_DECREF(func);
-                }
+                // (What the method object holds: no name is looked up.)
+                let func = own(tr_bound_function(obj));
+                self.attr(func.as_ptr(), name, value, ran, false);
             }
             return;
         }
@@ -2297,6 +2344,9 @@ impl Trace {
                 self.dict_item(dict, name, false);
             }
             5 => self.looked(obj as *mut ffi::PyTypeObject, name),
+            // (Whatever ran: C code looked the name up in that dict, and
+            // the engine does not, see tr_dict_names.)
+            -2 => self.refused = Some(format!("it reads .{} of a {}, {}", text(name), type_name(obj), super::names::WHY)),
             _ => {
                 if ran {
                     self.typed(obj, name);
@@ -2802,7 +2852,7 @@ pub(super) unsafe fn needs_length(list: *mut PyObject) {
 // Drops the entries of the running trace that only its own records keep
 // alive (see sweep).
 pub(super) fn sweep_trace() {
-    TRACE.with_borrow_mut(|t| {
+    TRACE.write(|t| {
         if let Some(t) = t {
             unsafe { sweep(&mut t.entries) };
             t.read_at.clear();
@@ -2815,7 +2865,7 @@ pub(super) fn sweep_trace() {
 
 // Every reference the running trace's entries hold, reported to `hold`.
 pub(super) fn held_by_trace(hold: &mut impl FnMut(&Py<PyAny>)) {
-    TRACE.with_borrow(|t| {
+    TRACE.read(|t| {
         if let Some(t) = t {
             held(&t.entries, hold);
         }
@@ -2823,7 +2873,7 @@ pub(super) fn held_by_trace(hold: &mut impl FnMut(&Py<PyAny>)) {
 }
 
 pub(super) fn owned(container: *mut PyObject) -> bool {
-    TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| t.own.contains(&(container as usize))))
+    TRACE.read(|t| t.as_ref().is_some_and(|t| t.own.contains(&(container as usize)))).unwrap_or_default()
 }
 
 /// These containers are the running trace's own (they live as long as it
@@ -2831,7 +2881,7 @@ pub(super) fn owned(container: *mut PyObject) -> bool {
 /// read nor a write of the body.
 #[pyfunction]
 pub fn _region_own(objs: Vec<Bound<'_, PyAny>>) {
-    TRACE.with_borrow_mut(|t| {
+    TRACE.write(|t| {
         if let Some(t) = t {
             t.own.extend(objs.iter().map(|o| o.as_ptr() as usize));
         }
@@ -2845,8 +2895,8 @@ pub unsafe fn global(globals: *mut PyObject, builtins: *mut PyObject, name: *mut
             t.refused = Some("it loads a global from a namespace that isn't a dict".into());
             return;
         }
-        if !plain(globals) || !plain(builtins) {
-            t.refused = Some("it loads a global from a namespace that has a key which is neither a str nor an int".into());
+        if tr_names_asks(globals) == 0 || tr_names_asks(builtins) == 0 || ffi::PyUnicode_CheckExact(name) == 0 {
+            t.refused = Some(format!("it loads a global from {}", super::names::WHY));
             return;
         }
         if dict_get(globals, name).is_null() {
@@ -3052,7 +3102,7 @@ pub unsafe fn compared(a: *mut PyObject, b: *mut PyObject) {
 // namespaces and the cells (see led). For which.rs, of a container an `is`
 // is about to be asked of.
 pub unsafe fn led_to(o: *mut PyObject) -> bool {
-    TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| led(&t.entries, Start::Before(&[])).contains(&(o as usize))))
+    TRACE.read(|t| t.as_ref().is_some_and(|t| led(&t.entries, Start::Before(&[])).contains(&(o as usize)))).unwrap_or_default()
 }
 
 // An instruction that asks only WHICH object, or of which class, its
@@ -4199,7 +4249,7 @@ pub fn _region_made(obj: &Bound<'_, PyAny>) -> bool {
 #[pyfunction]
 pub fn _region_known(obj: &Bound<'_, PyAny>, given: Vec<Bound<'_, PyAny>>) -> bool {
     let given: Vec<*mut PyObject> = given.iter().map(|g| g.as_ptr()).collect();
-    TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| unsafe { led(&t.entries, Start::Before(&given)).contains(&(obj.as_ptr() as usize)) }))
+    TRACE.read(|t| t.as_ref().is_some_and(|t| unsafe { led(&t.entries, Start::Before(&given)).contains(&(obj.as_ptr() as usize)) })).unwrap_or_default()
 }
 
 /// The body of the trace on this thread is over and its run stands. First
@@ -4257,12 +4307,9 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
     // where the trace is not borrowed (were the descriptor replaced by one
     // of Python, its frame runs here and is seen as any frame under a
     // release), and what it gave is let go of there too.
-    let slots: Vec<(Py<PyAny>, Py<PyAny>)> = TRACE.with_borrow(|t| t.as_ref().map_or(vec![], |t| t.entries.reads.iter().filter_map(|r| r.name.as_ref().map(|n| unsafe { (own(r.obj.as_ptr()), own(n.as_ptr())) })).collect()));
+    let slots: Vec<(Py<PyAny>, Py<PyAny>)> = TRACE.read(|t| t.as_ref().map_or(vec![], |t| t.entries.reads.iter().filter_map(|r| r.name.as_ref().map(|n| unsafe { (own(r.obj.as_ptr()), own(n.as_ptr())) })).collect())).unwrap_or_default();
     let ask = |(obj, name): &(Py<PyAny>, Py<PyAny>)| unsafe {
-        let now = ffi::PyObject_GenericGetAttr(obj.as_ptr(), name.as_ptr());
-        if now.is_null() {
-            ffi::PyErr_Clear();
-        }
+        let now = generic_get(obj.as_ptr(), name.as_ptr());
         (!now.is_null()).then(|| Py::<PyAny>::from_owned_ptr(Python::assume_attached(), now))
     };
     let given: Vec<Option<Py<PyAny>>> = slots.iter().map(&ask).collect();
@@ -4270,7 +4317,7 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
     // The slots that are not as the run left them: the place of each among
     // `slots`, and whether a store of the run was to it since the read.
     let mut unsettled: Vec<(usize, bool)> = vec![];
-    let log = TRACE.with_borrow_mut(|t| {
+    let log = TRACE.write(|t| {
         let t = t.as_mut()?;
         unsafe {
             for a in t.asked_of.iter_mut() {
@@ -4364,7 +4411,7 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
         // gate, which asks every comparison made here again (Reads::parted).
         unsafe { t.entries.leave(&log) };
         Some(log)
-    });
+    }).unwrap_or_default();
     if let Some(log) = log {
         parked::park(log);
     }
@@ -4372,7 +4419,7 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
     // another object on every read is one no check can compare, and is
     // named as that.
     let again: Vec<Option<Py<PyAny>>> = unsettled.iter().map(|(i, _)| ask(&slots[*i])).collect();
-    TRACE.with_borrow_mut(|t| {
+    TRACE.write(|t| {
         let Some(t) = t else { return };
         for ((i, unwritten), again) in unsettled.iter().zip(&again) {
             let (obj, name) = (slots[*i].0.as_ptr(), slots[*i].1.as_ptr());
@@ -4399,7 +4446,7 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
 /// has taken them off again is what a region checks (see _region_reads).
 #[pyfunction]
 pub fn _region_bound(objs: Vec<Bound<'_, PyAny>>) {
-    TRACE.with_borrow_mut(|t| {
+    TRACE.write(|t| {
         if let Some(t) = t {
             t.bound = objs.into_iter().map(Bound::unbind).collect();
         }
@@ -4440,7 +4487,7 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
     // and the rest of the trace's records let go of what they counted: a
     // frame that runs for it is seen (foreign.rs).
     let _releasing = super::foreign::Releasing::start();
-    let Some(mut t) = TRACE.take() else { return Ok((None, None)) };
+    let Some(mut t) = TRACE.out() else { return Ok((None, None)) };
     // This runs inside the tracer (its modes are off, what it set aside of
     // the program's is not back yet): every entry that goes here, however
     // this function is left, is parked and goes at the trace's gate.
@@ -4636,7 +4683,7 @@ pub fn begin_for_recorder() -> bool {
 pub fn end_for_recorder() {
     if OWNER.get() == Owner::Recorder {
         OWNER.set(Owner::Nobody);
-        let held = TRACE.take();
+        let held = TRACE.out();
         end();
         drop(held);
     }
@@ -4648,18 +4695,18 @@ pub fn standing() -> Result<usize, String> {
     if OWNER.get() != Owner::Recorder {
         return Err("a trace began under the recording".into());
     }
-    TRACE.with_borrow(|t| match t.as_ref().map(|t| (&t.refused, t.count)) {
+    TRACE.read(|t| match t.as_ref().map(|t| (&t.refused, t.count)) {
         Some((None, count)) => Ok(count),
         Some((Some(why), _)) => Err(format!("a read of the run that no check covers: {why}")),
         None => Err("the reads of the run are gone".into()),
-    })
+    }).unwrap_or_else(|| Err(super::cells::WHY.into()))
 }
 
 // Whether the reads the recorder's Trace holds lead to `o` from what was there
 // before its run (see led): the namespaces, the cells, and `given`, which the
 // caller holds alive. False for reads that do not stand.
 pub unsafe fn leads_to(o: *mut PyObject, given: &[*mut PyObject]) -> bool {
-    standing().is_ok() && TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| led(&t.entries, Start::Before(given)).contains(&(o as usize))))
+    standing().is_ok() && TRACE.read(|t| t.as_ref().is_some_and(|t| led(&t.entries, Start::Before(given)).contains(&(o as usize)))).unwrap_or_default()
 }
 
 // ---- What a read of the recorder's run FOUND --------------------------------
@@ -4690,7 +4737,7 @@ pub unsafe fn item_found(holder: *mut PyObject, key: *mut PyObject, value: *mut 
     if standing().is_err() || value.is_null() {
         return None;
     }
-    TRACE.with_borrow(|t| t.as_ref().and_then(|t| t.found(holder, key, value)))
+    TRACE.read(|t| t.as_ref().and_then(|t| t.found(holder, key, value))).unwrap_or_default()
 }
 
 // A load of the global `name` in a frame of these namespaces gave `value`:
@@ -4700,7 +4747,7 @@ pub unsafe fn global_found(globals: *mut PyObject, builtins: *mut PyObject, name
     if ffi::PyDict_Check(globals) == 0 || ffi::PyDict_Check(builtins) == 0 || value.is_null() || standing().is_err() {
         return None;
     }
-    TRACE.with_borrow(|t| {
+    TRACE.read(|t| {
         t.as_ref().and_then(|t| {
             if !dict_get(globals, name).is_null() {
                 return t.found(globals, name, value);
@@ -4708,7 +4755,7 @@ pub unsafe fn global_found(globals: *mut PyObject, builtins: *mut PyObject, name
             let absent = |i: &Item| i.key.as_ptr() == name && i.want == Want::Absent;
             t.group_of.get(&(globals as usize)).filter(|g| t.entries.groups[**g].items.iter().any(absent)).and_then(|_| t.found(builtins, name, value))
         })
-    })
+    }).unwrap_or_default()
 }
 
 // Some item that was read is an entry that expects the object `value` by
@@ -4716,7 +4763,7 @@ pub unsafe fn global_found(globals: *mut PyObject, builtins: *mut PyObject, name
 // one of the objects it read (the imports).
 pub unsafe fn pinned(value: *mut PyObject) -> bool {
     let is = |i: &Item| i.want == Want::Is && i.value.as_ref().is_some_and(|v| v.is(value));
-    standing().is_ok() && !value.is_null() && TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| t.entries.groups.iter().any(|g| g.items.iter().any(is))))
+    standing().is_ok() && !value.is_null() && TRACE.read(|t| t.as_ref().is_some_and(|t| t.entries.groups.iter().any(|g| g.items.iter().any(is)))).unwrap_or_default()
 }
 
 // How a load hands over what it found on a class (attr_found).
@@ -4755,7 +4802,7 @@ impl Trace {
     // the name now is what it always has.
     unsafe fn class_holds(&self, tp: *mut ffi::PyTypeObject, name: *mut PyObject, value: *mut PyObject) -> bool {
         if tr_type_immutable(tp) != 0 {
-            return never_changes(tp) && tr_type_lookup(tp, name) == value;
+            return never_changes(tp) && tr_names_asks_class(tp) != 0 && tr_type_lookup(tp, name) == value;
         }
         let Some(class) = self.class_of.get(&(tp as usize)).map(|i| &self.entries.classes[*i]) else { return false };
         class.names.iter().find(|(n, _)| n.as_ptr() == name).is_some_and(|(_, had)| pin::was(had, value))
@@ -4830,7 +4877,7 @@ impl Trace {
         if handed != Handed::AsItIs {
             return Err("an item of a dict is handed over as it is");
         }
-        if !self.no_descriptor(tr_type_lookup(tp, name), false) {
+        if tr_names_asks_class(tp) == 0 || !self.no_descriptor(tr_type_lookup(tp, name), false) {
             return Err("what the class of the receiver has under the name is not surely no data descriptor on a later arrival");
         }
         self.found(dict, name, value).ok_or("no entry expects the receiver's dict to have, under the name, what the load found")
@@ -4910,15 +4957,15 @@ pub unsafe fn attr_found(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
     // instruction called): the question looks the name up in the dict of
     // an object, and the dict's own lookup compares a key of a class of
     // the program's by that class's `__eq__`. Only a dict whose every key
-    // is a str or an int is asked (plain); a module and a class are not
-    // looked up in by the question at all.
+    // is a str itself is asked (names.rs); a class is not looked up in by
+    // the question at all.
     let has = if ffi::PyType_Check(obj) != 0 || ffi::PyModule_Check(obj) != 0 { std::ptr::null_mut() } else { tr_instance_dict(obj) };
-    if !has.is_null() && (ffi::PyDict_Check(has) == 0 || !plain(has)) {
-        return Err("the receiver's dict has a key that is neither a str nor an int: looking the name up in it may run code of the program");
+    if !has.is_null() && tr_names_asks(has) == 0 {
+        return Err("the receiver's dict has a key that is no str: looking the name up in it may run code of the program");
     }
     let mut dict = std::ptr::null_mut();
     let home = if is_tensor && has.is_null() { 1 } else { tr_attr_home(obj, name, &mut dict, is_tensor as std::ffi::c_int) };
-    let found = TRACE.with_borrow(|t| {
+    let found = TRACE.read(|t| {
         let t = t.as_ref().ok_or("the reads of the run are gone")?;
         match home {
             1 if is_tensor => {
@@ -4939,7 +4986,7 @@ pub unsafe fn attr_found(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
                     return Err("the receiver is a class whose metaclass can change, or resolves a name its own way: nothing recorded holds what the metaclass answers");
                 }
                 let by_meta = tr_type_lookup(meta, name);
-                if !by_meta.is_null() && (*ffi::Py_TYPE(by_meta)).tp_descr_set.is_some() {
+                if tr_names_asks_class(meta) == 0 || (!by_meta.is_null() && (*ffi::Py_TYPE(by_meta)).tp_descr_set.is_some()) {
                     return Err("the metaclass of the receiver answers the name itself (a data descriptor)");
                 }
                 if !t.class_holds(obj as *mut ffi::PyTypeObject, name, value) {
@@ -4952,7 +4999,7 @@ pub unsafe fn attr_found(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
             }
             _ => Err("the name is found where no entry asked here holds it (a slot, a property, a field of C, a class that resolves names its own way)"),
         }
-    });
+    }).unwrap_or(Err(super::cells::WHY));
     ffi::Py_XDECREF(dict);
     found
 }
@@ -4969,13 +5016,13 @@ pub unsafe fn length_found(holder: *mut PyObject) -> Option<isize> {
     if standing().is_err() || holder.is_null() || super::made::is(holder) {
         return None;
     }
-    TRACE.with_borrow(|t| {
+    TRACE.read(|t| {
         let t = t.as_ref()?;
         let g = &t.entries.groups[*t.group_of.get(&(holder as usize))?];
         let (was, at) = g.measured().filter(|_| !g.late)?;
         let now = was + t.wrote.grew(holder, at);
         (now == size(holder, g.kind)).then_some(now)
-    })
+    }).unwrap_or_default()
 }
 
 // ---- The recorder's reads as the checks of its list ---------------------------
@@ -4999,7 +5046,7 @@ pub unsafe fn settle_for_recorder(ours: &[*mut PyObject], cells: &[*mut PyObject
         return Err("a trace began under the recording".into());
     }
     let py = Python::assume_attached();
-    let own_cell = TRACE.with_borrow(|t| t.as_ref().is_some_and(|t| t.entries.reads.iter().any(|r| r.name.is_none() && cells.contains(&r.obj.as_ptr()))));
+    let own_cell = TRACE.read(|t| t.as_ref().is_some_and(|t| t.entries.reads.iter().any(|r| r.name.is_none() && cells.contains(&r.obj.as_ptr())))).unwrap_or_default();
     let settled = if own_cell {
         Err("it reads a cell that the body's frame made: every call has its own".to_string())
     } else {

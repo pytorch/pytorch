@@ -96,7 +96,8 @@
 //     same (a callback that is also a method of an operand's class);
 //   - C code run by a death: no frame is entered.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
@@ -107,9 +108,9 @@ thread_local! {
     // How many `Releasing` live on this thread.
     static RELEASING: Cell<u32> = const { Cell::new(0) };
     // The first frame that was not the body's, as the refusal says it.
-    static FOUND: RefCell<Option<String>> = const { RefCell::new(None) };
+    static FOUND: ThreadCell<Option<String>> = const { ThreadCell::new(None) };
     // What the tracer's Python code holds of the program's, until the gate.
-    static KEPT: RefCell<Vec<Py<PyAny>>> = const { RefCell::new(Vec::new()) };
+    static KEPT: ThreadCell<Vec<Py<PyAny>>> = const { ThreadCell::new(Vec::new()) };
     // How many `Closing` live on this thread.
     static CLOSING: Cell<u32> = const { Cell::new(0) };
 }
@@ -150,9 +151,11 @@ pub fn closing() -> bool {
 // A trace begins on this thread.
 pub fn begin() {
     let _releasing = Releasing::start();
-    FOUND.set(None);
+    super::cells::begin();
+    super::names::begin();
+    FOUND.put(None);
     super::parked::begin();
-    drop(KEPT.take());
+    drop(KEPT.out());
 }
 
 // Lives where the trace's own code drops references it counted: every frame
@@ -196,7 +199,7 @@ pub unsafe fn entered(frame: *mut Frame) {
     if tr_frame_owned_by_generator(frame) == 0 && (super::gc_callback(frame) || tr_event_hook(func) != 0) {
         return;
     }
-    FOUND.with_borrow_mut(|found| {
+    FOUND.write(|found| {
         if found.is_none() {
             let when = if RELEASING.get() > 0 { "when the trace let go of what it held" } else { "between two instructions" };
             // Which code it is: its name, the module of its globals, its
@@ -220,7 +223,7 @@ pub unsafe fn entered(frame: *mut Frame) {
     // before the frame runs, so that no operator of code that is not the
     // body's is in the body's log. (The gate's answer stays what it is.)
     if RELEASING.get() == 0 {
-        let why = FOUND.with_borrow(|found| found.clone());
+        let why = FOUND.read(|found| found.clone()).unwrap_or_default();
         super::trace_switch::abandon(why.as_deref().unwrap_or("a frame that is not the body's ran under it"), false);
     }
 }
@@ -293,7 +296,7 @@ pub unsafe fn uncalled(frame: *mut Frame) {
 // Counts `o` (borrowed) until the gate.
 pub unsafe fn keep(o: *mut PyObject) {
     if !o.is_null() {
-        KEPT.with_borrow_mut(|k| k.push(super::reads::own(o)));
+        KEPT.write(|k| k.push(super::reads::own(o)));
     }
 }
 
@@ -315,16 +318,19 @@ pub fn gate() -> Option<String> {
         // object the trace judged dead that something refers to again is
         // one its judgments were wrong about: no region.
         if !super::parked::drain() {
-            FOUND.with_borrow_mut(|found| {
+            FOUND.write(|found| {
                 found.get_or_insert_with(|| "an object its trace took for one nothing else refers to was referred to again before the trace was over".into());
             });
         }
         // One at a time, the borrow given back first: a finalizer may run.
-        while let Some(o) = KEPT.with_borrow_mut(Vec::pop) {
+        while let Some(o) = KEPT.write(Vec::pop).unwrap_or_default() {
             drop(o);
         }
     }
-    FOUND.take()
+    // (And none if code of the program ran under a record of the engine's
+    // own since the trace began: cells.rs; or if the engine did not look a
+    // name up since, where a key of a namespace is no str: names.rs.)
+    FOUND.out().or_else(super::cells::crossed).or_else(super::names::refused)
 }
 
 /// Counts ``obj`` for the trace running on this thread until its region is

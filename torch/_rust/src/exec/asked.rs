@@ -144,7 +144,7 @@ pub(super) unsafe fn members(against: *mut PyObject, out: &mut Vec<*mut PyObject
         for i in 0..ffi::PyTuple_GET_SIZE(against) {
             members(ffi::PyTuple_GET_ITEM(against, i), out);
         }
-    } else if ffi::Py_TYPE(against) as usize == known().union {
+    } else if ffi::Py_TYPE(against) as usize == known().union && tr_names_asks_class(ffi::Py_TYPE(against)) != 0 {
         // A C getset of the union: no Python code runs. The union keeps the
         // tuple, so its members outlive this reference.
         let args = ffi::PyObject_GetAttrString(against, c"__args__".as_ptr());
@@ -172,6 +172,12 @@ pub(super) unsafe fn abstract_(c: *mut PyObject) -> bool {
 // Python code a second time).
 pub(super) unsafe fn answers_class_itself(o: *mut PyObject, tp: *mut ffi::PyTypeObject, class_name: *mut PyObject, getattribute_name: *mut PyObject) -> bool {
     if tr_type_immutable(tp) != 0 {
+        // (A weak proxy answers with its referent's class, by a lookup in
+        // that class: not asked, it is another by what a proxy is. Nor is
+        // a class the engine does not look a name up in: names.rs.)
+        if ffi::PyWeakref_CheckProxy(o) != 0 || tr_names_asks_class(tp) == 0 {
+            return true;
+        }
         let class = ffi::PyObject_GetAttr(o, class_name);
         if class.is_null() {
             ffi::PyErr_Clear();

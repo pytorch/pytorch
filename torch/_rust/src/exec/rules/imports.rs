@@ -44,7 +44,7 @@ use std::ffi::CStr;
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
 
-use super::super::ffi::{tr_attr_home, tr_frame_builtins, tr_type_lookup};
+use super::super::ffi::{tr_attr_home, tr_frame_builtins, tr_names_asks, tr_names_asks_class, tr_type_lookup};
 use super::super::reads;
 use super::{Before, Class, Enters, Family, Group, Read, Res, Row, Says, Scalars, Site, Taken, What, Write};
 use crate::cfg::opcodes::{self, IMPORT_FROM, IMPORT_NAME};
@@ -305,6 +305,9 @@ unsafe fn import_from(_: &Row, what: &What, site: &Site) -> Result<(), String> {
     if dict.is_null() || !tr_type_lookup(&raw mut ffi::PyModule_Type, name).is_null() {
         ffi::PyErr_Clear();
         return Err(format!("the class of modules has an attribute {} of its own", reads::text(name)));
+    }
+    if tr_names_asks(dict) == 0 || tr_names_asks_class(&raw mut ffi::PyModule_Type) == 0 {
+        return Err(format!("it takes {} from {}", reads::text(name), super::super::names::WHY));
     }
     let value = reads::dict_get(dict, name);
     if !value.is_null() {

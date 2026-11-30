@@ -35,7 +35,7 @@
 // What it costs while it is on
 //   - every class it has named stays alive (the table is keyed by address).
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::ffi::CStr;
 
@@ -80,7 +80,7 @@ struct Table {
 }
 
 thread_local! {
-    static TABLE: RefCell<Table> = RefCell::new(Table::default());
+    static TABLE: ThreadCell<Table> = ThreadCell::new(Table::default());
 }
 
 impl Table {
@@ -236,7 +236,7 @@ pub fn kind(op: &Op) -> &'static str {
 // A trace begins on this thread.
 pub fn begin() {
     if on() {
-        TABLE.with_borrow_mut(|t| t.fresh = true);
+        TABLE.write(|t| t.fresh = true);
         static AT_EXIT: super::locks::First = super::locks::First::new();
         AT_EXIT.call_once(|| unsafe {
             ffi::Py_AtExit(Some(dump));
@@ -259,8 +259,7 @@ extern "C" fn dump() {
         }
         out + "\""
     };
-    let _ = TABLE.try_with(|t| {
-        let t = t.borrow();
+    let _ = TABLE.read(|t| {
         let rows: Vec<String> = t
             .rows
             .iter()
@@ -271,7 +270,7 @@ extern "C" fn dump() {
             .collect();
         let text = format!("{{\"traces\": {}, \"rows\": [{}]}}", t.traces, rows.join(", "));
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.json", std::process::id())), text);
-    });
+    }).unwrap_or_default();
 }
 
 // An instruction of a traced body (`under`: of a frame under it) is about
@@ -279,7 +278,7 @@ extern "C" fn dump() {
 // the callable); `callee`: what it calls, if it is a call; `inline`: the
 // executor's inline path runs it.
 pub unsafe fn step(under: bool, op: &Op, operands: &[*mut PyObject], callee: Option<*mut PyObject>, inline: bool) {
-    TABLE.with_borrow_mut(|t| {
+    TABLE.write(|t| {
         if std::mem::take(&mut t.fresh) {
             t.traces += 1;
         }
@@ -323,7 +322,7 @@ pub unsafe fn step(under: bool, op: &Op, operands: &[*mut PyObject], callee: Opt
 /// many of those the executor ran without asking anything.
 #[pyfunction]
 pub fn _gate_report(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    TABLE.with_borrow(|t| {
+    TABLE.read(|t| {
         let rows = PyList::empty(py);
         for (key, row) in &t.rows {
             let classes = PyTuple::new(py, key[2..].iter().map(|id| t.texts[*id as usize].as_str()))?;
@@ -333,5 +332,5 @@ pub fn _gate_report(py: Python<'_>) -> PyResult<Py<PyDict>> {
         out.set_item("traces", t.traces)?;
         out.set_item("rows", rows)?;
         Ok(out.unbind())
-    })
+    }).unwrap_or_else(|| Ok(PyDict::new(py).unbind()))
 }

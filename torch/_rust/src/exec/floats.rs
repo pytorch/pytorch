@@ -77,7 +77,8 @@
 // for a local of a frame above it (sys._getframe: no instruction hands it
 // the float).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 
@@ -162,7 +163,7 @@ struct Table {
 }
 
 thread_local! {
-    static TABLE: RefCell<Option<Table>> = const { RefCell::new(None) };
+    static TABLE: ThreadCell<Option<Table>> = const { ThreadCell::new(None) };
     // How many frames the executor left to CPython on this thread.
     static UNSEEN: Cell<u64> = const { Cell::new(0) };
 }
@@ -319,12 +320,12 @@ pub fn open(args: &[*mut PyObject]) {
             }
         }
     }
-    TABLE.set(Some(table));
+    TABLE.put(Some(table));
 }
 
 // Lets go of the table, if one is open.
 pub fn close() {
-    if let Some(table) = TABLE.take() {
+    if let Some(table) = TABLE.out() {
         for e in table.entries {
             unsafe { ffi::Py_DECREF(e.object) };
         }
@@ -340,12 +341,12 @@ pub fn unseen() {
 // An output of the body: an entry that is one, or is inside one, is touched
 // (what a region hands on of a float is the tracer's, by value).
 pub unsafe fn output(o: *mut PyObject) {
-    TABLE.with_borrow_mut(|t| {
+    TABLE.write(|t| {
         if let Some(table) = t.as_mut() {
             table.touch_results(&[o]);
             table.touch_inside(o);
         }
-    })
+    }).unwrap_or_default()
 }
 
 // `o` came into a frame under the trace, or was looked at there, in no
@@ -362,12 +363,12 @@ pub unsafe fn came(o: *mut PyObject) {
     if o.is_null() {
         return;
     }
-    TABLE.with_borrow_mut(|t| {
+    TABLE.write(|t| {
         if let Some(table) = t.as_mut() {
             table.touch_results(&[o]);
             table.touch_inside(o);
         }
-    })
+    }).unwrap_or_default()
 }
 
 // Whether the callee's own code is Python code the executor runs frame by
@@ -424,7 +425,7 @@ unsafe fn class_asked(f: *mut PyObject, given: usize, skip: usize, held: &[(usiz
 // `operands` as run.rs guarded has them, `kwnames` a call's keyword names
 // or NULL. None: no table is open.
 pub unsafe fn before(ins: &Instr, callee: Option<*mut PyObject>, operands: &[*mut PyObject], kwnames: *mut PyObject) -> Option<Seen> {
-    TABLE.with_borrow_mut(|t| {
+    TABLE.write(|t| {
         let table = t.as_mut()?;
         let unseen = UNSEEN.get();
         if matches!(ins.op, Op::LoadLocal { .. } | Op::LoadLocalChecked { .. } | Op::StoreLocal { .. } | Op::DeleteLocal { .. } | Op::IsNone) {
@@ -506,14 +507,14 @@ pub unsafe fn before(ins: &Instr, callee: Option<*mut PyObject>, operands: &[*mu
             Kind::Other
         });
         Some(Seen { kind, entries, unseen })
-    })
+    }).unwrap_or_default()
 }
 
 // Behind the instruction: `results` what it left (NULL where nothing),
 // `ok` whether it ended without an exception.
 pub unsafe fn after(seen: Option<Seen>, results: &[*mut PyObject], ok: bool) {
     let Some(seen) = seen else { return };
-    TABLE.with_borrow_mut(|t| {
+    TABLE.write(|t| {
         let Some(table) = t.as_mut() else { return };
         // A frame ran under it that showed none of its instructions.
         let blind = UNSEEN.get() != seen.unseen;
@@ -547,7 +548,7 @@ pub unsafe fn after(seen: Option<Seen>, results: &[*mut PyObject], ok: bool) {
             }
             Kind::Other => table.touch_results(results),
         }
-    })
+    }).unwrap_or_default()
 }
 
 fn operand<'py>(py: Python<'py>, x: &Operand) -> PyResult<Bound<'py, PyAny>> {
@@ -573,7 +574,7 @@ fn operand<'py>(py: Python<'py>, x: &Operand) -> PyResult<Bound<'py, PyAny>> {
 // is touched (its value is the trace's on every call the region takes).
 #[allow(clippy::type_complexity)]
 pub fn take(py: Python<'_>) -> PyResult<Option<(Bound<'_, PyList>, Bound<'_, PyList>)>> {
-    let Some(table) = TABLE.take() else { return Ok(None) };
+    let Some(table) = TABLE.out() else { return Ok(None) };
     let made = (|| {
         let entries = PyList::empty(py);
         for e in &table.entries {

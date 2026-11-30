@@ -53,7 +53,7 @@ use pyo3::ffi;
 use pyo3::ffi::PyObject;
 use pyo3::prelude::*;
 
-use super::super::ffi::{tr_type_heap, tr_type_lookup};
+use super::super::ffi::{tr_names_asks_class, tr_type_heap, tr_type_lookup};
 use crate::exec::locks::Table;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -166,9 +166,13 @@ pub fn ready(py: Python<'_>) -> PyResult<()> {
 
 // What the class at `tp` has under `__bool__` and under `__len__`, as
 // slot_nb_bool looks them up (borrowed, NULL: nothing). None unless ready()
-// made its names.
+// made its names, and for a class the engine does not look a name up in
+// (names.rs): such a class is in no group that asks.
 unsafe fn truth_lookups(tp: *mut ffi::PyTypeObject) -> Option<[*mut PyObject; 2]> {
     let made = made()?;
+    if tr_names_asks_class(tp) == 0 {
+        return None;
+    }
     Some([tr_type_lookup(tp, made.truth as *mut PyObject), tr_type_lookup(tp, made.len as *mut PyObject)])
 }
 

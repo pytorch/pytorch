@@ -31,7 +31,7 @@
 //     It answers "not validated" for what it cannot compare; it never
 //     answers "equal" for what it did not compare.
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 
 use pyo3::ffi::{self, PyObject};
 use pyo3::prelude::*;
@@ -100,7 +100,7 @@ pub struct Shadow {
 }
 
 thread_local! {
-    static KEPT: RefCell<Vec<Shadow>> = const { RefCell::new(Vec::new()) };
+    static KEPT: ThreadCell<Vec<Shadow>> = const { ThreadCell::new(Vec::new()) };
     // Traces of today's engine at a place no run was recorded of.
     static MISSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -117,19 +117,19 @@ fn at_exit() {
 // Every recording is kept, a stopped one too. Its index, for amend().
 pub fn keep(shadow: Shadow) -> usize {
     at_exit();
-    KEPT.with_borrow_mut(|kept| {
+    KEPT.write(|kept| {
         kept.push(shadow);
         kept.len() - 1
-    })
+    }).unwrap_or(usize::MAX)
 }
 
 pub fn amend(at: usize, f: impl FnOnce(&mut Shadow)) {
-    KEPT.with_borrow_mut(|kept| kept.get_mut(at).map(f));
+    KEPT.write(|kept| kept.get_mut(at).map(f));
 }
 
 pub fn traced(key: (u64, u32)) {
     at_exit();
-    KEPT.with_borrow_mut(|kept| {
+    KEPT.write(|kept| {
         let mut found = false;
         for s in kept.iter_mut().filter(|s| s.key == key) {
             (s.traced, found) = (true, true);
@@ -186,10 +186,10 @@ impl Shadow {
 // Called when the interpreter is gone: it touches the kept texts only.
 extern "C" fn dump() {
     let Some(dir) = std::env::var_os("TORCH_RUST_CALLS_DIR") else { return };
-    let _ = KEPT.try_with(|kept| {
-        let text = format!("{{\"missed\": {}, \"places\": [{}]}}", MISSED.get(), kept.borrow().iter().map(|s| s.json()).collect::<Vec<_>>().join(",\n"));
+    let _ = KEPT.read(|kept| {
+        let text = format!("{{\"missed\": {}, \"places\": [{}]}}", MISSED.get(), kept.iter().map(|s| s.json()).collect::<Vec<_>>().join(",\n"));
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.json", std::process::id())), text);
-    });
+    }).unwrap_or_default();
 }
 
 /// What the call-list recorder found on this thread
@@ -220,7 +220,7 @@ extern "C" fn dump() {
 /// pending, ran under the recorded run.
 #[pyfunction]
 pub fn _calls_shadow(py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
-    KEPT.with_borrow(|kept| {
+    KEPT.read(|kept| {
         kept.iter()
             .map(|s| {
                 let d = PyDict::new(py);
@@ -254,7 +254,7 @@ pub fn _calls_shadow(py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
                 Ok(d.unbind())
             })
             .collect()
-    })
+    }).unwrap_or_else(|| Ok(Vec::new()))
 }
 
 /// How many traces of today's engine on this thread were of a place that no

@@ -60,7 +60,7 @@
 //     __call__ of its metaclass may hand out one that was there before (one
 //     instance for all, a pool).
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 
@@ -83,12 +83,12 @@ struct Made {
 }
 
 thread_local! {
-    static MADE: RefCell<Made> = RefCell::new(Made::default());
+    static MADE: ThreadCell<Made> = ThreadCell::new(Made::default());
 }
 
 // A trace begins, or is over, on this thread.
 pub fn clear() {
-    MADE.with_borrow_mut(|m| *m = Made::default());
+    MADE.put(Made::default());
 }
 
 unsafe fn container(o: *mut PyObject) -> bool {
@@ -231,19 +231,19 @@ pub unsafe fn result(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) {
     let alone = ffi::Py_REFCNT(o) == 1;
     if container(o) {
         if alone && constructs(op, operands, o) {
-            MADE.with_borrow_mut(|m| m.objects.insert(o as usize));
+            MADE.write(|m| m.objects.insert(o as usize));
         }
     } else if ffi::PyIter_Check(o) != 0 {
         if alone {
             let made = iterators(op, operands, o);
-            MADE.with_borrow_mut(|m| m.objects.extend(made.into_iter().map(|x| x as usize)));
+            MADE.write(|m| m.objects.extend(made.into_iter().map(|x| x as usize)));
         }
     } else if instance(op, operands, o) {
         let weak = ffi::PyWeakref_NewRef(o, std::ptr::null_mut());
         if weak.is_null() {
             ffi::PyErr_Clear();
         }
-        MADE.with_borrow_mut(|m| {
+        MADE.write(|m| {
             m.objects.insert(o as usize);
             if !weak.is_null() {
                 m.instances.insert(o as usize, pyo3::Py::from_owned_ptr(pyo3::Python::assume_attached(), weak));
@@ -254,22 +254,22 @@ pub unsafe fn result(op: &Op, operands: &[*mut PyObject], o: *mut PyObject) {
 
 // An instruction of the traced run made the cell `c`, or stored into it.
 pub fn cell(c: *mut PyObject) {
-    MADE.with_borrow_mut(|m| m.cells.insert(c as usize));
+    MADE.write(|m| m.cells.insert(c as usize));
 }
 
 // Whether the run of the trace on this thread made the container, the
 // iterator or the object `o`.
 pub fn is(o: *mut PyObject) -> bool {
-    MADE.with_borrow(|m| m.objects.contains(&(o as usize)))
+    MADE.read(|m| m.objects.contains(&(o as usize))).unwrap_or_default()
 }
 
 // Whether `o` is an object that a call of its class under the run of the
 // trace on this thread made, and not another one at its address.
 pub unsafe fn new_instance(o: *mut PyObject) -> bool {
-    MADE.with_borrow(|m| m.instances.get(&(o as usize)).is_some_and(|w| ffi::PyWeakref_GetObject(w.as_ptr()) == o))
+    MADE.read(|m| m.instances.get(&(o as usize)).is_some_and(|w| ffi::PyWeakref_GetObject(w.as_ptr()) == o)).unwrap_or_default()
 }
 
 // Whether the run of the trace on this thread made or stored into cell `c`.
 pub fn own_cell(c: *mut PyObject) -> bool {
-    MADE.with_borrow(|m| m.cells.contains(&(c as usize)))
+    MADE.read(|m| m.cells.contains(&(c as usize))).unwrap_or_default()
 }

@@ -108,7 +108,8 @@
 //   - that the reads stand because they began: standing() is asked before
 //     every instruction and at the end.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 
 use pyo3::ffi::{self, PyObject};
@@ -168,20 +169,20 @@ thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(false) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
     // The recordings in flight, innermost last: all but the last stopped.
-    static REC: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
+    static REC: ThreadCell<Vec<Rec>> = const { ThreadCell::new(Vec::new()) };
     // The places (plan, block) a run was recorded of.
-    static TAKEN: RefCell<std::collections::HashSet<(u64, u32)>> = RefCell::new(std::collections::HashSet::new());
+    static TAKEN: ThreadCell<std::collections::HashSet<(u64, u32)>> = ThreadCell::new(std::collections::HashSet::new());
 }
 
 // Whether the run being recorded on this thread records what it reads: an
 // activation of it is to tell reads.rs (Act::reading).
 pub fn reads() -> bool {
-    LIVE.get() && REC.with_borrow(|r| r.last().is_some_and(|r| r.reads))
+    LIVE.get() && REC.read(|r| r.last().is_some_and(|r| r.reads)).unwrap_or_default()
 }
 
 // Whether a run of the place with this key was recorded on this thread.
 pub fn taken(key: (u64, u32)) -> bool {
-    TAKEN.with_borrow(|t| t.contains(&key))
+    TAKEN.read(|t| t.contains(&key)).unwrap_or_default()
 }
 
 // Whether a run is being recorded on this thread and has not stopped.
@@ -619,7 +620,7 @@ impl Rec {
 }
 
 fn with<R: Default>(f: impl FnOnce(&mut Rec) -> R) -> R {
-    let done = REC.with_borrow_mut(|r| r.last_mut().map_or_else(R::default, f));
+    let done = REC.write(|r| r.last_mut().map_or_else(R::default, f)).unwrap_or_default();
     // (What a stop let go of, outside the borrow.)
     reading::release();
     done
@@ -631,7 +632,7 @@ fn with<R: Default>(f: impl FnOnce(&mut Rec) -> R) -> R {
 // recorded on top of it.
 pub unsafe fn begin(place: String, key: (u64, u32), params: &[*mut PyObject], ids: &[u32], frame: *mut Frame) {
     unsafe {
-        TAKEN.with_borrow_mut(|t| t.insert(key));
+        TAKEN.write(|t| t.insert(key));
         let locals = tr_frame_localsplus(frame);
         let known = Known::begin(DEPTH.get() + 1, ids);
         let origins = Origins::begin(params.iter().copied().chain((0..tr_frame_nlocalsplus(frame) as usize).map(|i| *locals.add(i))), known);
@@ -652,14 +653,14 @@ pub unsafe fn begin(place: String, key: (u64, u32), params: &[*mut PyObject], id
             Ok(word) => (rec.reads, rec.word) = (true, Some(word)),
             Err(why) => drop(rec.stop("the start of the body", why)),
         }
-        REC.with_borrow_mut(|r| r.push(rec));
+        REC.write(|r| r.push(rec));
     }
 }
 
 pub unsafe fn end(outs: Option<&[*mut PyObject]>) {
     unsafe {
         LIVE.set(false);
-        let Some(mut rec) = REC.with_borrow_mut(|r| r.pop()) else { return };
+        let Some(mut rec) = REC.write(|r| r.pop()).unwrap_or_default() else { return };
         let outer = rec.outer.take().unwrap_or_else(witness::end);
         // The block's exception, if it left by one, stays as it is.
         let raised = ffi::PyErr_GetRaisedException();
@@ -794,7 +795,7 @@ pub unsafe fn frame(frame: *mut Frame, runs: bool) {
     // frame an instruction entered. What runs under it is told like any.
     if crate::exec::trampoline::is_breaker(unsafe { tr_frame_func(frame) }) {
         if runs {
-            REC.with_borrow_mut(|r| r.last_mut().map(|r| r.shadow.breaks += r.shadow.stop.is_none() as u64));
+            REC.write(|r| r.last_mut().map(|r| r.shadow.breaks += r.shadow.stop.is_none() as u64));
         }
         return;
     }
@@ -804,7 +805,7 @@ pub unsafe fn frame(frame: *mut Frame, runs: bool) {
     }
     // (No release here, where the frame is not running yet: the next thing
     // the recorder is told, or the next recording's begin, lets go.)
-    REC.with_borrow_mut(|r| r.last_mut().map(|r| unsafe {
+    REC.write(|r| r.last_mut().map(|r| unsafe {
         if r.shadow.stop.is_some() {
             return;
         }

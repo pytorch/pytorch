@@ -81,7 +81,7 @@
 //! a container has one too: that errs towards a refusal, and such a call
 //! is a write).
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 
 use pyo3::ffi;
 use pyo3::ffi::PyObject;
@@ -135,10 +135,10 @@ struct Told {
 }
 
 thread_local! {
-    static TOLD: RefCell<Option<Told>> = const { RefCell::new(None) };
+    static TOLD: ThreadCell<Option<Told>> = const { ThreadCell::new(None) };
     // The licensed calls of the trace on this thread: the records of each
     // (from, to) and its numbers.
-    static FILLS: RefCell<Vec<(usize, usize, Py<PyAny>)>> = const { RefCell::new(Vec::new()) };
+    static FILLS: ThreadCell<Vec<(usize, usize, Py<PyAny>)>> = const { ThreadCell::new(Vec::new()) };
 }
 
 // Looks the callables up: where a function goes onto the executor.
@@ -150,8 +150,8 @@ pub fn ready(py: Python<'_>) -> PyResult<()> {
 // body's): they are there by then.
 pub(super) fn init() {
     FILLERS.get_or_make();
-    drop(TOLD.take());
-    drop(FILLS.take());
+    drop(TOLD.out());
+    drop(FILLS.out());
 }
 
 unsafe fn fills(callee: *mut PyObject) -> bool {
@@ -269,7 +269,7 @@ unsafe fn data_of(given: &[*mut PyObject], kwnames: *mut PyObject) -> Option<*mu
 // `torch.tensor` without a licence is Some(why), and its instruction is no
 // call that only computes from now on (`licensed`).
 pub(super) unsafe fn before(c: Option<&Compiled>, refuses: bool, ins: &Instr, callee: Option<*mut PyObject>, operands: &[*mut PyObject], kwnames: *mut PyObject) -> Option<String> {
-    drop(TOLD.take());
+    drop(TOLD.out());
     let callee = callee.filter(|f| tensor_ctor(*f))?;
     // CPython's shape of a call of a function: NULL, the callable, then
     // what it is handed.
@@ -282,7 +282,7 @@ pub(super) unsafe fn before(c: Option<&Compiled>, refuses: bool, ins: &Instr, ca
         // that the body's table has is known by value from here on.
         super::floats::came(data);
         let numbers = Py::from_owned_ptr(Python::assume_attached(), copy);
-        TOLD.set(Some(Told { data: data as usize, first: oplog::count(), frames: super::reads::frames(), numbers }));
+        TOLD.put(Some(Told { data: data as usize, first: oplog::count(), frames: super::reads::frames(), numbers }));
         return None;
     }
     if !refuses {
@@ -315,7 +315,7 @@ pub(super) fn remembered() -> usize {
 // `callee` was handed `handed` and just returned `result` (NULL: it raised)
 // to the traced run.
 pub(super) unsafe fn refusal(callee: *mut PyObject, handed: &[*mut PyObject], result: *mut PyObject) -> Option<String> {
-    let told = TOLD.take();
+    let told = TOLD.out();
     if result.is_null() {
         return None;
     }
@@ -335,7 +335,7 @@ pub(super) unsafe fn refusal(callee: *mut PyObject, handed: &[*mut PyObject], re
         && super::reads::frames() == told.frames
         && oplog::count() == told.first + RECORDS
     {
-        FILLS.with_borrow_mut(|fills| fills.push((told.first, told.first + RECORDS, told.numbers)));
+        FILLS.write(|fills| fills.push((told.first, told.first + RECORDS, told.numbers)));
         return None;
     }
     // A tensor that is the data itself is copied by operators.
@@ -349,5 +349,5 @@ pub(super) unsafe fn refusal(callee: *mut PyObject, handed: &[*mut PyObject], re
 /// data as tuples of the numbers. Asked once: they are let go of.
 #[pyfunction]
 pub fn _built_fills() -> Vec<(usize, usize, Py<PyAny>)> {
-    FILLS.take()
+    FILLS.out()
 }

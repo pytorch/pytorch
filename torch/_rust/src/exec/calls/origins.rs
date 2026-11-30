@@ -62,7 +62,8 @@
 //     (it is no pin either: no read leads to it);
 //   - that a root lives: it is held weakly, and one that died leads nowhere.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 
 use pyo3::ffi::{self, PyObject};
@@ -85,13 +86,13 @@ pub enum Origin {
 
 thread_local! {
     // The weak references whose tensor died, in order, by address.
-    static DEATHS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static DEATHS: ThreadCell<Vec<usize>> = const { ThreadCell::new(Vec::new()) };
     static LOST: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "C" fn died(_module: *mut PyObject, weak: *mut PyObject) -> *mut PyObject {
-    let noted = DEATHS.try_with(|d| d.try_borrow_mut().map(|mut d| d.push(weak as usize)).is_ok());
-    if noted != Ok(true) {
+    let noted = DEATHS.write(|d| d.push(weak as usize));
+    if noted.is_none() {
         LOST.set(true);
     }
     unsafe { ffi::Py_NewRef(ffi::Py_None()) }
@@ -295,7 +296,7 @@ pub unsafe fn class_text(o: *mut PyObject) -> String {
 impl Origins {
     // A run begins on `all`: the block's params, then the frame's locals.
     pub unsafe fn begin(all: impl Iterator<Item = *mut PyObject>, known: super::known::Known) -> Origins {
-        DEATHS.with_borrow_mut(|d| d.clear());
+        DEATHS.write(|d| d.clear());
         LOST.set(false);
         let all: Vec<*mut PyObject> = all.collect();
         let mut origins = Origins { known, start: all.iter().map(|o| *o as usize).collect(), ..Origins::default() };
@@ -363,7 +364,7 @@ impl Origins {
 
     // The slots whose result died since the last call, in order.
     pub fn deaths(&mut self) -> Vec<u32> {
-        let dead = DEATHS.with_borrow_mut(std::mem::take);
+        let dead = DEATHS.write(std::mem::take).unwrap_or_default();
         let gone = dead.into_iter().filter_map(|w| self.weak.remove(&w)).filter_map(|o| self.held.remove(&o));
         // Out of the table first: dropping a weak reference runs nothing.
         gone.filter_map(|(_, origin)| if let Origin::Res(j) = origin { Some(j) } else { None }).collect()

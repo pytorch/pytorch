@@ -42,7 +42,8 @@
 //     next trace that needs the value marks nothing new and is refused as
 //     any other.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pyo3::prelude::*;
@@ -71,7 +72,7 @@ thread_local! {
     // which a float was read as a value of the graph.
     static TRACE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static AT: Cell<u32> = const { Cell::new(0) };
-    static READ: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static READ: ThreadCell<Vec<u32>> = const { ThreadCell::new(Vec::new()) };
 }
 
 // The torch ops that hand a tensor's value to Python.
@@ -124,7 +125,7 @@ pub(super) fn seen(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId) -> 
 // to be traced on this thread.
 pub(super) fn begin(code: usize, compiled: usize) {
     TRACE.set((code, compiled));
-    READ.with_borrow_mut(|r| r.clear());
+    READ.write(|r| r.clear());
 }
 
 // The instruction at code unit `unit` of the traced body itself is about to
@@ -137,7 +138,7 @@ pub(super) fn at(unit: u32) {
 /// the graph, in the instruction of its own that is running.
 #[pyfunction]
 pub fn _region_value_read() {
-    READ.with_borrow_mut(|r| r.push(AT.get()));
+    READ.write(|r| r.push(AT.get()));
 }
 
 /// The run traced on this thread needed in Python a float it read from a
@@ -146,7 +147,7 @@ pub fn _region_value_read() {
 #[pyfunction]
 pub fn _region_value_needed() -> bool {
     let (code, compiled) = TRACE.get();
-    let units = READ.take();
+    let units = READ.out();
     if code == 0 || units.is_empty() {
         return false;
     }

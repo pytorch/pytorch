@@ -43,7 +43,8 @@
 //     raises, one made earlier and raised later) is seen here: those are
 //     judged and traced as before.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use pyo3::ffi;
@@ -60,7 +61,7 @@ thread_local! {
     // The exception a frame that made one ended with (owned), and the
     // frame's function.
     static LEFT: Cell<*mut PyObject> = const { Cell::new(std::ptr::null_mut()) };
-    static BY: RefCell<String> = const { RefCell::new(String::new()) };
+    static BY: ThreadCell<String> = const { ThreadCell::new(String::new()) };
 }
 
 // How many threads hold an exception in LEFT (the frame hook asks at every
@@ -85,7 +86,7 @@ pub unsafe fn class(f: *mut PyObject) -> bool {
         }
         let own = (*k).tp_dict;
         let lacks = |name: &std::ffi::CStr| ffi::PyDict_GetItemString(own, name.as_ptr()).is_null();
-        !own.is_null() && lacks(c"__new__") && lacks(c"__init__")
+        !own.is_null() && super::ffi::tr_names_asks(own) != 0 && lacks(c"__new__") && lacks(c"__init__")
     })
 }
 
@@ -123,7 +124,7 @@ fn drop_left() -> bool {
 pub fn asked(makes: bool) -> Option<String> {
     MAKING.set(makes);
     drop_left().then(|| {
-        let by = BY.with_borrow(|b| b.clone());
+        let by = BY.read(|b| b.clone()).unwrap_or_default();
         format!("an exception that {by} raises is taken by the code's own handler: a region goes through a raise only where C code catches it (hasattr, getattr with a default, a loop's end)")
     })
 }
@@ -143,7 +144,7 @@ pub unsafe fn left(c: &Compiled) {
     ffi::PyErr_SetRaisedException(exc);
     if old.is_null() {
         HELD.fetch_add(1, Ordering::Relaxed);
-        BY.with_borrow_mut(|b| b.clone_from(&c.qualname));
+        BY.write(|b| b.clone_from(&c.qualname));
     } else {
         ffi::Py_DECREF(old);
     }

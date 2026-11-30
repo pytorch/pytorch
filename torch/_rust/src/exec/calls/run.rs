@@ -34,7 +34,7 @@
 // caller, who puts them where the program's own run has them (the frame a
 // traceback holds keeps its locals until the handler is done).
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::os::raw::c_int;
 use std::sync::Arc;
 
@@ -54,14 +54,14 @@ const MAX_DEPTH: usize = 32;
 
 thread_local! {
     // The lists this thread is running, outermost first, by address.
-    static RUNNING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static RUNNING: ThreadCell<Vec<usize>> = const { ThreadCell::new(Vec::new()) };
 }
 
 struct Entered;
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        RUNNING.with_borrow_mut(|r| r.pop());
+        RUNNING.write(|r| r.pop());
     }
 }
 
@@ -397,7 +397,7 @@ impl List {
     // made for. Ok: a new reference to the tuple of the outputs.
     pub unsafe fn run(&self, py: Python<'_>, inputs: &[*mut PyObject], pins: &[*mut PyObject]) -> Result<*mut PyObject, Stop> {
         let me = self as *const List as usize;
-        let refused = RUNNING.with_borrow_mut(|running| {
+        let refused = RUNNING.write(|running| {
             if running.contains(&me) {
                 return Some(PyRuntimeError::new_err("torch.vm: a call list was entered while this thread runs it"));
             }
@@ -406,7 +406,7 @@ impl List {
             }
             running.push(me);
             None
-        });
+        }).unwrap_or_default();
         if let Some(error) = refused {
             error.restore(py);
             return Err(Stop { entry: 0, what: What::Refused, restartable: true, live: Arc::default() });

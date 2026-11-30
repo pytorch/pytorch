@@ -100,7 +100,8 @@
 //     changed in between): then nothing new is observed, and the bound is
 //     what ends it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -302,7 +303,7 @@ thread_local! {
     static TRUSTED: Cell<u32> = const { Cell::new(0) };
     // Whether another tracer keeps a function whole, by its address (those
     // asked about are module-level functions of torch).
-    static WHOLE: RefCell<HashMap<usize, bool>> = RefCell::new(HashMap::new());
+    static WHOLE: ThreadCell<HashMap<usize, bool>> = ThreadCell::new(HashMap::new());
     // Whether the last refusal of step() on this thread leaves its place
     // open (see later).
     static AGAIN: Cell<bool> = const { Cell::new(false) };
@@ -421,7 +422,7 @@ pub fn trusted() -> bool {
 // Whether Dynamo puts calls of the Python function `f` of torch in its
 // graphs. Asking runs Python code: not the body's, and not on the executor.
 unsafe fn whole(py: Python<'_>, f: *mut PyObject) -> bool {
-    if let Some(known) = WHOLE.with_borrow(|m| m.get(&(f as usize)).copied()) {
+    if let Some(known) = WHOLE.read(|m| m.get(&(f as usize)).copied()).unwrap_or_default() {
         return known;
     }
     let f = Bound::from_borrowed_ptr(py, f);
@@ -430,7 +431,7 @@ unsafe fn whole(py: Python<'_>, f: *mut PyObject) -> bool {
         let _paused = super::reads::Recording::pause();
         super::outside_executor(|| super::is_in_graph(&f))
     };
-    WHOLE.with_borrow_mut(|m| m.insert(f.as_ptr() as usize, known));
+    WHOLE.write(|m| m.insert(f.as_ptr() as usize, known));
     known
 }
 
@@ -596,5 +597,5 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
     if (shown::computes(&g) && (partial.is_null() || !taker)) || super::writes::type_question(g.as_ptr()) || effects::lru_cache_wrapper(g.as_ptr()) || super::plain_class(py, &g) {
         return Ok(false);
     }
-    Err(format!("it calls {}, which no call before it called there", g.repr().map_or("?".into(), |r| r.to_string())))
+    Err(format!("it calls {}, which no call before it called there", super::reads::said(g.as_ptr())))
 }

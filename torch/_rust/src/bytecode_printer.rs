@@ -2,7 +2,8 @@
 // evaluated while `call_with_bytecode_printing` is on the stack. Requires
 // CPython 3.12+ (PyUnstable_InterpreterFrame_GetCode).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::HashMap;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +35,7 @@ thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
     // Code objects already printed during the current outermost call. Holding a
     // strong reference keeps the address from being reused by a new code object.
-    static SEEN: RefCell<HashMap<usize, Py<PyAny>>> = RefCell::new(HashMap::new());
+    static SEEN: ThreadCell<HashMap<usize, Py<PyAny>>> = ThreadCell::new(HashMap::new());
 }
 
 unsafe extern "C" fn eval_frame(
@@ -60,10 +61,10 @@ unsafe extern "C" fn eval_frame(
 unsafe fn print_frame_code(frame: *mut InterpreterFrame) {
     Python::attach(|py| {
         let code = Bound::from_owned_ptr(py, PyUnstable_InterpreterFrame_GetCode(frame));
-        let first_time = SEEN.with_borrow_mut(|seen| {
+        let first_time = SEEN.write(|seen| {
             seen.insert(code.as_ptr() as usize, code.clone().unbind())
                 .is_none()
-        });
+        }).unwrap_or_default();
         if first_time {
             if let Err(err) = print_code(py, &code) {
                 err.write_unraisable(py, Some(&code));
@@ -100,7 +101,7 @@ struct PrintingGuard;
 impl PrintingGuard {
     fn new() -> Self {
         if DEPTH.get() == 0 {
-            SEEN.with_borrow_mut(HashMap::clear);
+            drop(SEEN.out());
         }
         DEPTH.set(DEPTH.get() + 1);
         // (The hook is set behind the lock, by the thread that counted
@@ -136,7 +137,7 @@ impl Drop for PrintingGuard {
         }
         DEPTH.set(DEPTH.get() - 1);
         if DEPTH.get() == 0 {
-            SEEN.with_borrow_mut(HashMap::clear);
+            drop(SEEN.out());
         }
     }
 }

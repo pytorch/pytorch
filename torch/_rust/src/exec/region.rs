@@ -52,6 +52,7 @@
 // a frame with other namespaces is passed over by every variant traced
 // elsewhere and gets its own trace.
 
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -249,6 +250,9 @@ impl Variant {
     // `args` (borrowed): the place's args, in a frame with the namespaces
     // `home`. Some(the place's outputs, owned), or Err with an exception set.
     pub unsafe fn enter(&self, args: &[*mut PyObject], home: &[*mut PyObject; 2], check: &dyn Fn(&Check, *mut PyObject) -> bool) -> Result<Option<Vec<*mut PyObject>>, ()> {
+        // (A check that the engine did not make, where a key of a namespace
+        // is no str, has no answer: a miss, behind the last check.)
+        let asked = super::names::count();
         let own = self.facts_hold(args, home)
             && self.checks.iter().all(|c| match c {
                 Own::Is(k, o) => o.is(args[*k as usize]),
@@ -289,6 +293,11 @@ impl Variant {
         }
         if CHECK_READS.load(Ordering::Relaxed) && !spec.reads.get().check() {
             debug(&format!("miss on {}", spec.reads.get().last()));
+            return Ok(None);
+        }
+        if super::names::count() != asked {
+            spec.reads.get().missed("a namespace with a key that is no str");
+            debug("miss on a namespace with a key that is no str");
             return Ok(None);
         }
         run(spec, self.word, args)
@@ -1002,7 +1011,7 @@ fn parse_out(o: &Bound<'_, PyAny>) -> PyResult<RegionOut> {
 
 thread_local! {
     // See _region_entry_door.
-    static DOOR: std::cell::RefCell<Option<Py<PyAny>>> = const { std::cell::RefCell::new(None) };
+    static DOOR: ThreadCell<Option<Py<PyAny>>> = const { ThreadCell::new(None) };
 }
 
 /// For tests of the entry's invariant: `door` (None: no door) is called on
@@ -1012,7 +1021,7 @@ thread_local! {
 #[pyfunction]
 #[pyo3(signature = (door=None))]
 pub fn _region_entry_door(door: Option<Py<PyAny>>) {
-    DOOR.set(door);
+    DOOR.put(door);
 }
 
 // Runs a region's graph on `args` (borrowed: the block's params, then the
@@ -1039,7 +1048,7 @@ unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject]) -> Re
         ffi::PyList_SET_ITEM(list, i as ffi::Py_ssize_t, a);
     }
     // (For tests: what a release behind the checks would run.)
-    if let Some(door) = DOOR.with_borrow(|d| d.as_ref().map(|f| f.clone_ref(py)))
+    if let Some(door) = DOOR.read(|d| d.as_ref().map(|f| f.clone_ref(py))).unwrap_or_default()
         && let Err(e) = super::outside_executor(|| door.call0(py))
     {
         e.restore(py);

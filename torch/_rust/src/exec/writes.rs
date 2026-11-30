@@ -70,7 +70,7 @@
 //     to be its own, as before there were writes to record: neither
 //     recorded nor refused.
 
-use std::cell::RefCell;
+use crate::exec::cells::{Borrows, ThreadCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -393,7 +393,7 @@ impl parked::Holds for Write {
 thread_local! {
     // The writes of the trace on this thread, in order: from begin() until
     // _region_writes takes them.
-    static WRITES: RefCell<Vec<Write>> = const { RefCell::new(Vec::new()) };
+    static WRITES: ThreadCell<Vec<Write>> = const { ThreadCell::new(Vec::new()) };
 }
 
 // A token of a write recorded before it is made: 0 for none.
@@ -403,7 +403,8 @@ pub type Token = usize;
 pub fn begin() {
     // Looked up here, outside the executor: not a read of the body's.
     writers();
-    WRITES.with_borrow_mut(|w| w.clear());
+    // (Behind the borrow: a record may hold the last reference to an object.)
+    drop(WRITES.out());
 }
 
 fn recording() -> bool {
@@ -425,17 +426,18 @@ unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], u
         args: args.iter().map(|a| reads::own(*a)).collect(),
         undo: undo.map(|(f, a)| (f.clone_ref(py), a.into_iter().map(|x| reads::own(x)).collect())),
     };
-    WRITES.with_borrow_mut(|ws| {
+    WRITES.write(|ws| {
         ws.push(w);
         ws.len()
-    })
+    }).unwrap_or_default()
 }
 
 // The write recorded as `token` was made (`ok`), or raised: then it is none.
 pub fn done(token: Token, ok: bool) {
     if token != 0 && !ok {
-        let last = WRITES.with_borrow_mut(|ws| ws.len() == token && ws.pop().is_some());
-        if last {
+        // (The record is let go of behind the borrow.)
+        let last = WRITES.write(|ws| if ws.len() == token { ws.pop() } else { None }).unwrap_or_default();
+        if last.is_some() {
             reads::unwrote(token);
         }
     }
@@ -568,7 +570,7 @@ pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *m
         changes(container);
         let set = called.as_ref().filter(|_| !del).unwrap_or(&w.dict_setitem);
         let delete = called.as_ref().filter(|_| del).unwrap_or(&w.dict_delitem);
-        return store(container, How::Item, container, key, value, reads::dict_get(container, key), (set, &w.dict_setitem), (delete, &w.dict_delitem));
+        return store(container, How::Item, container, key, value, reads::key_get(container, key), (set, &w.dict_setitem), (delete, &w.dict_delitem));
     }
     if ffi::PyList_CheckExact(container) != 0 && ffi::PyLong_CheckExact(key) != 0 {
         let n = ffi::PyList_GET_SIZE(container);
@@ -629,7 +631,7 @@ pub unsafe fn load_item(container: *mut PyObject, key: *mut PyObject) -> Token {
     // (Asked as the reads ask a dict about a key, under any key: a
     // defaultdict keyed by tensors is read inside regions. This records no
     // write and holds no record while it asks.)
-    if !reads::dict_get(container, key).is_null() {
+    if !reads::key_get(container, key).is_null() {
         return 0;
     }
     // The factory as defaultdict's own descriptor gives it (C code that
@@ -757,7 +759,7 @@ pub unsafe fn writes_call(callee: *mut PyObject) -> bool {
 // stores, and dies at the trace's gate (parked.rs), where the finalizer the
 // program may have given it runs as the program's code.
 pub(super) fn let_go() {
-    let replaced: Vec<_> = WRITES.with_borrow_mut(|ws| ws.iter_mut().filter_map(|w| w.undo.take()).collect());
+    let replaced: Vec<_> = WRITES.write(|ws| ws.iter_mut().filter_map(|w| w.undo.take()).collect()).unwrap_or_default();
     if !replaced.is_empty() {
         parked::park(replaced);
     }
@@ -778,7 +780,7 @@ pub fn _region_writes(py: Python<'_>) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>, Py<
     // (Already done where the reads were compared first; the counts below
     // are of the records without what the stores replaced.)
     let_go();
-    let mut ws = WRITES.take();
+    let mut ws = WRITES.out();
     loop {
         // The records of what the run read from its temporaries hold what
         // those held (a call's arguments, in the cells of a closure): they
