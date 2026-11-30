@@ -1013,18 +1013,6 @@ def trace_frame(
         check_inst_exn_tab_entries_valid(instructions)
         instructions[:] = remove_dead_code(instructions)
     except Exception as e:
-        if (
-            isinstance(e, Unsupported)
-            and e.skip_frame
-            and e.preserve_skip_frame_after_inline
-            and not e.apply_to_code
-            and not (one_graph or tracer.error_on_graph_break or export)
-            and package is None
-            and not config.caching_precompile
-        ):
-            # Keep the original bytecode and cache eager execution under the
-            # guards collected before this input-specific whole-frame refusal.
-            return DynamoTracerOutput(tracer)
         e._torch_dynamo_tracer_output = DynamoTracerOutput(tracer, error=True)  # type: ignore[attr-defined]
         raise
     return tracer_output
@@ -2264,6 +2252,23 @@ def _compile(
                 e, compile_id
             )
             error_tracer_output = getattr(e, "_torch_dynamo_tracer_output", None)
+            if (
+                isinstance(e, exc.GuardedFrameFallback)
+                and isinstance(error_tracer_output, DynamoTracerOutput)
+                and not (one_graph or export or config.caching_precompile)
+                and not error_tracer_output.error_on_graph_break
+                and package is None
+                and hooks.guard_filter_fn is None
+            ):
+                output = error_tracer_output.output_graph_for_cleanup
+                if output is not None:
+                    guard = CheckFunctionManager(
+                        code, output, cache_entries, hooks.guard_fail_fn
+                    ).guard_manager
+                    eager_code = code.replace()
+                    CleanupManager.instance[eager_code] = output.cleanups
+                    output.cleanups = []
+                    e.guarded_code = GuardedCode(eager_code, guard, compile_id)  # type: ignore[arg-type]
             tracer_output = tracer_output_for_cleanup or error_tracer_output
             if tracer_output_for_cleanup is not None:
                 tracer_output_for_cleanup._cleanup_output_graph()
@@ -2574,6 +2579,8 @@ class ConvertFrame:
             else:
                 log.warning(error_msg, exc_info=True)
 
+            if isinstance(e, exc.GuardedFrameFallback) and e.guarded_code is not None:
+                return wrap_guarded_code(e.guarded_code)
             # Check if the exception overrides the default frame execution behavior.
             if isinstance(e, exc.TorchDynamoException) and (
                 e.frame_exec_strategy is not None or not e.apply_to_code
