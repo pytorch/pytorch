@@ -37,7 +37,8 @@ import torch
 from torch._tensor_iterator import TensorIterator
 
 from ... import cutedsl_utils as cu
-from ...registry import _OpCondFn, _OpImplFn
+from ...registry import _OpCondFn, _OpImplFn, DeferredInstallation
+from ...utils.installation import deferred_installation
 
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
@@ -479,6 +480,8 @@ def _register_path(
     out_cond: _OpCondFn,
     out_impl: _OpImplFn,
     inplace_impl: _OpImplFn,
+    *,
+    installation: DeferredInstallation,
 ) -> None:
     # scatter_add_ has its own dispatcher entry separate from scatter_add
     # and scatter_add.out; it's structured-delegated to .out below the
@@ -494,10 +497,12 @@ def _register_path(
             dispatch_key,
             cond=cond_fn,
             impl=impl_fn,
+            installation=installation,
             allow_multiple_override=True,
         )
 
 
 def register_to_dispatch() -> None:
+    installation = deferred_installation()
     for path in _PATHS:
-        _register_path("CUDA", *path)
+        _register_path("CUDA", *path, installation=installation)
