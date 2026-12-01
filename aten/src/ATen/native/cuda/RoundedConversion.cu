@@ -1,43 +1,56 @@
 #define TORCH_ASSERT_NO_OPERATORS
-#include <ATen/native/cuda/RoundedConversion.cuh>
+#include <ATen/native/RoundedConversion.h>
 
-#include <ATen/Dispatch_v2.h>
+#include <ATen/native/TensorIterator.h>
+#include <ATen/native/cuda/Loops.cuh>
+#include <c10/core/DynamicCast.h>
 
 namespace at::native {
 namespace {
 
+using torch::headeronly::detail::convert_to_format;
+using torch::headeronly::detail::FloatFormat;
+
+// A single kernel for every pair of dtypes: the destination format is an
+// argument rather than a template parameter, and the kernel reads the source
+// and stores the result with their dtypes at run time.
 void to_dtype_rounded_kernel_cuda(
     TensorIteratorBase& iter,
+    FloatFormat dst,
+    ScalarType bits_dtype,
     c10::RoundingMode mode) {
-  if (iter.dtype() == kFloat8_e8m0fnu) {
-    to_dtype_rounded_kernel_cuda_e8m0(iter, mode);
+  if (iter.numel() == 0) {
     return;
   }
-  if (iter.dtype() == kFloat8_e4m3fn || iter.dtype() == kFloat8_e5m2 ||
-      iter.dtype() == kFloat8_e5m3fnu) {
-    to_dtype_rounded_kernel_cuda_sm107f(iter, mode);
+  if (!iter.can_use_32bit_indexing()) {
+    for (auto& sub_iter : iter.with_32bit_indexing()) {
+      to_dtype_rounded_kernel_cuda(sub_iter, dst, bits_dtype, mode);
+    }
     return;
   }
-  AT_DISPATCH_V2(
-      iter.input_dtype(),
-      "to_dtype_rounded_cuda",
-      AT_WRAP([&] {
-        using src_t = scalar_t;
-        AT_DISPATCH_V2(
-            iter.dtype(),
-            "to_dtype_rounded_cuda",
-            AT_WRAP([&] { to_dtype_rounded_loop<src_t, scalar_t>(iter, mode); }),
-            kFloat,
-            kHalf,
-            kBFloat16,
-            // AT_FLOAT8_TYPES, except the ones dispatched above.
-            kFloat8_e4m3fnuz,
-            kFloat8_e5m2fnuz);
-      }),
-      kDouble,
-      kFloat,
-      kHalf,
-      kBFloat16);
+  const ScalarType src_dtype = iter.input_dtype();
+  const int64_t dst_size = iter.element_size(0);
+  const int64_t src_size = iter.element_size(1);
+  // Contiguous tensors skip the offset calculator's divisions.
+  const bool contiguous = iter.is_contiguous();
+  const auto offsets = make_offset_calculator<2>(iter);
+  char* out = static_cast<char*>(iter.data_ptr(0));
+  const char* in = static_cast<const char*>(iter.data_ptr(1));
+  launch_legacy_kernel<128, 4>(iter.numel(), [=] GPU_LAMBDA(int idx) {
+    int64_t out_offset = idx * dst_size;
+    int64_t in_offset = idx * src_size;
+    if (!contiguous) {
+      const auto offset = offsets.get(idx);
+      out_offset = offset[0];
+      in_offset = offset[1];
+    }
+    const char* x = in + in_offset;
+    // Narrower floating-point dtypes widen to float exactly.
+    const uint32_t bits = src_dtype == kDouble
+        ? convert_to_format(*reinterpret_cast<const double*>(x), dst, mode)
+        : convert_to_format(c10::fetch_and_cast<float>(src_dtype, x), dst, mode);
+    c10::cast_and_store(bits_dtype, out + out_offset, bits);
+  });
 }
 
 } // namespace

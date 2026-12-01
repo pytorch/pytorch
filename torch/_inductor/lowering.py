@@ -3066,7 +3066,7 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
-    if t.dtype == torch.float8_e8m0fnu:
+    if t.dtype in (torch.float8_e8m0fnu, torch.float8_e5m3fnu):
         if not node:
             return True
 
@@ -3084,13 +3084,16 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             # MXFP8 grouped GEMM: the e8m0 scales are consumed by the kernel,
             # never read arithmetically by generated Triton.
             aten._scaled_grouped_mm_v2.default,
-            # Produces the e8m0 bits directly.
+            # Writes the bits directly, and reads them only in C++: plan has no
+            # steps from float8 dtypes, so Triton falls back.
             aten._to_dtype_rounded.default,
         ) or is_view(node.target):
             return False
         if node.target == torch.ops.prims.convert_element_type.default:
             return not (
-                len(node.args) >= 2 and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
+                t.dtype == torch.float8_e8m0fnu
+                and len(node.args) >= 2
+                and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
             )
         return True
 
@@ -10177,22 +10180,11 @@ def _to_dtype_rounded(
     src_dtype = x.get_dtype()
     device = x.get_device()
     if device is not None and is_triton(device):
-        # Only CUDA (and ROCm) has an eager kernel to match. Triton's
-        # conversions to the fnuz dtypes differ from eager's (which give NaN on
-        # overflow), and how ROCm's conversions to the other float8 dtypes
-        # overflow could not be checked.
-        unsupported = (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz)
-        if torch.version.hip is not None:
-            unsupported += (torch.float8_e4m3fn, torch.float8_e5m2)
-        supported = (
-            device.type == "cuda"
-            and is_triton_fp8_dtype_supported(dtype, device)
-            and dtype not in unsupported
-        )
+        from .codegen.triton_utils import rounding_plan
+
+        supported = rounding_plan(src_dtype, dtype, round, device) is not None
     else:
         supported = ir.is_cpu(x) and config.cpu_backend == "cpp"
-    # Inductor does not support float8_e5m3fnu yet.
-    supported = supported and dtype != torch.float8_e5m3fnu
     if not supported:
         return fallback_handler(
             aten._to_dtype_rounded.default, add_to_fallback_set=False

@@ -448,7 +448,7 @@ static Tensor dispatch_to_rounded(const Tensor & self, std::optional<Device> dev
   }
   TORCH_CHECK_NOT_IMPLEMENTED(
       has_kernel(target),
-      "Tensor.to(..., round=...) converts on CPU or CUDA, but got a conversion from ",
+      "Tensor.to(..., round=...) converts on a device with a kernel for it (e.g. CPU or CUDA), but got a conversion from ",
       self.device(), " to ", target);
   // The conversion reads the transferred tensor at once, and the caller cannot
   // synchronize with it: a transfer to the CPU must complete first.

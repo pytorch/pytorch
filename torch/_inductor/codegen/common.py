@@ -1411,12 +1411,11 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
             f"{type(self).__name__}: dot only implemented for Triton backend"
         )
 
-    @staticmethod
     def to_dtype_rounded(
-        x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
     ) -> OpVarT:
         raise NotImplementedError(
-            "to_dtype_rounded is only implemented for the Triton and C++ backends"
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
         )
 
     def inline_asm_elementwise(

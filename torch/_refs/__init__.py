@@ -2303,6 +2303,29 @@ def _canonicalize_to_arguments(a: Tensor, to_kwargs: dict):
                 to_kwargs.pop(kw)
 
 
+def _rounding_narrows(src: torch.dtype, dst: torch.dtype) -> bool:
+    """Whether dst cannot represent all values of src, both floating-point (as
+    check_rounded_conversion in aten/src/ATen/native/RoundedConversion.cpp)."""
+    floating = src.is_floating_point and dst.is_floating_point
+    # finfo also accepts complex dtypes, and rejects the packed float4_e2m1fn_x2.
+    if not floating or torch.float4_e2m1fn_x2 in (src, dst):
+        return False
+
+    def has_infinity(t):
+        # Of the float8 dtypes, only float8_e5m2 has infinities.
+        return t.itemsize > 1 or t == torch.float8_e5m2
+
+    s, d = torch.finfo(src), torch.finfo(dst)
+    return (
+        d.eps > s.eps  # fewer digits
+        or d.max < s.max
+        # The smallest positive value, also without subnormals (as eps is 1).
+        or d.smallest_normal * d.eps > s.smallest_normal * s.eps
+        or s.min < 0 <= d.min
+        or (has_infinity(src) and not has_infinity(dst))
+    )
+
+
 def _check_to_dtype_rounded(a: TensorLikeType, dtype: torch.dtype, rounding: str):
     """The checks of aten._to_dtype_rounded, in the same order as its kernel
     (check_to_dtype_rounded in aten/src/ATen/native/RoundedConversion.cpp)."""
@@ -2311,19 +2334,11 @@ def _check_to_dtype_rounded(a: TensorLikeType, dtype: torch.dtype, rounding: str
         lambda: "rounding is only supported for strided, non-nested tensors, but got "
         + ("a nested tensor" if a.is_nested else str(a.layout)),
     )
-    narrower = {
-        torch.float64: (torch.float32, torch.float16, torch.bfloat16),
-        torch.float32: (torch.float16, torch.bfloat16),
-        torch.float16: (torch.bfloat16,),
-        torch.bfloat16: (torch.float16,),
-    }
     torch._check(
-        a.dtype in narrower
-        and (dtype in narrower[a.dtype] or str(dtype).startswith("torch.float8_")),
-        lambda: "rounding is only supported when converting a float64, float32, "
-        "float16 or bfloat16 tensor to a narrower floating-point dtype (one that "
-        "cannot represent all its values exactly), but got a conversion from "
-        f"{a.dtype} to {dtype}",
+        _rounding_narrows(a.dtype, dtype),
+        lambda: "rounding is only supported when converting a floating-point "
+        "tensor to a dtype that cannot represent every value of the tensor's "
+        f"dtype, but got a conversion from {a.dtype} to {dtype}",
     )
     modes = ("to_nearest_even", "toward_zero", "toward_positive", "toward_negative")
     torch._check_value(
@@ -2374,8 +2389,9 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
             return to(convert(a), **kwargs)
         torch._check_not_implemented(
             has_kernel(device),
-            lambda: "Tensor.to(..., round=...) converts on CPU or CUDA, but got a "
-            f"conversion from {a.device} to {device}",
+            lambda: "Tensor.to(..., round=...) converts on a device with a kernel "
+            f"for it (e.g. CPU or CUDA), but got a conversion from {a.device} to "
+            f"{device}",
         )
         return convert(to(a, **kwargs))
 
