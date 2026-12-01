@@ -2453,6 +2453,26 @@ class outer_fn(torch.nn.Module):
                     "//", line, lambda msg: f"{msg}\nPolluted symbolic shape: {line}"
                 )
 
+    def test_max_min_dynamic_shard_dim(self):
+        # The empty-shard check of max and min must not guard on a dynamic size:
+        # on 4 ranks, sizes 5, 6 and 9 in the marked range [4, 40] leave a rank
+        # empty, so a guarding check would narrow the range and fail to compile.
+        # Non-constant sizes count as non-empty, so the result stays Partial.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+        mesh = DeviceMesh(self.device_type, torch.arange(4))
+        fns = {
+            "max": (torch.max, Partial("max")),
+            "amax": (lambda t: torch.amax(t, 0), Partial("max")),
+        }
+        for name, (fn, placement) in fns.items():
+            torch._dynamo.reset()
+            x = distribute_tensor(torch.rand(17, 4), mesh, [Shard(0)])
+            torch._dynamo.mark_dynamic(x, 0, min=4, max=40)
+            out = torch.compile(fn, backend="eager", fullgraph=True)(x)
+            self.assertEqual(out.placements, (placement,), msg=name)
+            self.assertEqual(out.to_local(), fn(x.to_local()), msg=name)
+
     def test_to_local_symbolic_sizes_uneven_shard(self):
         # Regression test to ensure our narrow changes does not cause any
         # unintentional incorrectness
