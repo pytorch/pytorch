@@ -95,6 +95,37 @@ class RunProcResultsTest(TestCase):
         self.assertLessEqual(fail1.timestamp, fail2.timestamp)
 
 
+class ShutdownTimeoutTest(TestCase):
+    def test_default_shutdown_timeout(self):
+        from torch.distributed.elastic.multiprocessing.api import (
+            _DEFAULT_SHUTDOWN_TIMEOUT,
+            _get_shutdown_timeout,
+        )
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TORCHELASTIC_SHUTDOWN_TIMEOUT", None)
+            self.assertEqual(_get_shutdown_timeout(), _DEFAULT_SHUTDOWN_TIMEOUT)
+
+    def test_shutdown_timeout_from_env(self):
+        from torch.distributed.elastic.multiprocessing.api import _get_shutdown_timeout
+
+        with mock.patch.dict(
+            os.environ, {"TORCHELASTIC_SHUTDOWN_TIMEOUT": "600"}, clear=False
+        ):
+            self.assertEqual(_get_shutdown_timeout(), 600)
+
+    def test_shutdown_timeout_invalid_env(self):
+        from torch.distributed.elastic.multiprocessing.api import (
+            _DEFAULT_SHUTDOWN_TIMEOUT,
+            _get_shutdown_timeout,
+        )
+
+        with mock.patch.dict(
+            os.environ, {"TORCHELASTIC_SHUTDOWN_TIMEOUT": "not-a-number"}, clear=False
+        ):
+            self.assertEqual(_get_shutdown_timeout(), _DEFAULT_SHUTDOWN_TIMEOUT)
+
+
 class StdTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 

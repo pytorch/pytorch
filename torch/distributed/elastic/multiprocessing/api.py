@@ -45,6 +45,35 @@ IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 
 
+# Default time (in seconds) to wait for child processes to terminate gracefully
+# after a death signal (e.g. SIGTERM) before forcefully killing them with SIGKILL.
+# Configurable via the TORCHELASTIC_SHUTDOWN_TIMEOUT environment variable so that
+# long-running graceful shutdowns (e.g. checkpointing on SLURM pre-emption) are
+# not cut short by the historical hardcoded 30s timeout.
+_DEFAULT_SHUTDOWN_TIMEOUT = 30
+
+
+def _get_shutdown_timeout() -> int:
+    """
+    Resolve the default graceful-shutdown timeout (in seconds).
+
+    Reads the ``TORCHELASTIC_SHUTDOWN_TIMEOUT`` environment variable, falling
+    back to 30 seconds (the historical default) when unset or invalid.
+    """
+    val = os.environ.get("TORCHELASTIC_SHUTDOWN_TIMEOUT")
+    if val is None:
+        return _DEFAULT_SHUTDOWN_TIMEOUT
+    try:
+        return int(val)
+    except ValueError:
+        logger.warning(
+            "Invalid TORCHELASTIC_SHUTDOWN_TIMEOUT=%s, falling back to %ss",
+            val,
+            _DEFAULT_SHUTDOWN_TIMEOUT,
+        )
+        return _DEFAULT_SHUTDOWN_TIMEOUT
+
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -651,7 +680,9 @@ class PContext(abc.ABC):
         """
         raise NotImplementedError
 
-    def close(self, death_sig: signal.Signals | None = None, timeout: int = 30) -> None:
+    def close(
+        self, death_sig: signal.Signals | None = None, timeout: int | None = None
+    ) -> None:
         r"""
         Terminates all processes managed by this context and cleans up any
         meta resources (e.g. redirect, error_file files).
@@ -660,9 +691,14 @@ class PContext(abc.ABC):
             death_sig: Death signal to terminate processes.
             timeout: Time to wait for processes to finish, if process is
                 still alive after this time, it will be terminated via SIGKILL.
+                If ``None`` (default), the value of the
+                ``TORCHELASTIC_SHUTDOWN_TIMEOUT`` environment variable is used,
+                falling back to 30 seconds when unset.
         """
         if not death_sig:
             death_sig = _get_default_signal()
+        if timeout is None:
+            timeout = _get_shutdown_timeout()
         self._close(death_sig=death_sig, timeout=timeout)
         for tail_log in self._tail_logs:
             tail_log.stop()
