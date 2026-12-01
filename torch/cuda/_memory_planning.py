@@ -7,16 +7,20 @@ its exact size and plans all of them into one arena (in C++, with a fixed set
 of strategies), so that allocations that may be in use on the GPU at the same
 time never overlap::
 
-    step = torch.cuda.MemoryPlannedGraph(train_step)  # reads static_input
+    g = torch.cuda.MemoryPlannedGraph()
+    with g.plan_memory():  # capture 1: record (no kernel runs)
+        train_step()  # reads static_input
+    with g.capture():  # capture 2: place
+        static_loss = train_step()
     for batch in loader:
         static_input.copy_(batch)
-        loss = step()  # first call: capture; later calls: replay
+        g.replay()  # overwrites static_loss
 
-The first call captures the function twice (:func:`torch.cuda.graph`, with the
-capture's tensor allocations made by this module): once to record the allocations into reserved virtual address space
-(all mapped to the same scratch memory), then, once each of them has an offset,
-again to place each allocation in the arena. The recording graph is
-discarded; the placed one is replayed.
+Both blocks are :func:`torch.cuda.graph` captures whose tensor allocations
+this module makes: the first records the allocations into reserved virtual
+address space (all mapped to the same scratch memory) and, when it exits,
+plans them; the second places each allocation in the arena. The recording
+graph is discarded; the placed one is replayed.
 
 Sharing rule. Allocation ``j`` may reuse the memory of allocation ``i`` if ``i``
 was freed before ``j`` was allocated (on the host) and every node of ``i``'s
@@ -44,7 +48,7 @@ import torch
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 
 __all__ = ["MemoryPlannedGraph"]
@@ -209,7 +213,15 @@ class _Recorder:
         index = {h: i for i, h in enumerate(nodes)}
         self.num_nodes = len(nodes)
         self.edges = [(index[a], index[b]) for a, b in edges]
+        # A free after the last allocation frees memory no later allocation can
+        # reuse, so it is planned as live to the end, which gives the same plan:
+        # the first block may then drop the step's outputs (e.g. ``with
+        # g.plan_memory(): train_step()``) while the second keeps them, and the
+        # second capture does not check those frees.
+        last = self.allocations[-1].alloc_time if self.allocations else -1
         for a in self.allocations:
+            if a.free_time is not None and a.free_time > last:
+                a.free_time, a.free_nodes, a.free_width = None, [], 0
             a.alloc_nodes = [index[h] for h in a.alloc_nodes]
             a.free_nodes = [index[h] for h in a.free_nodes]
 
@@ -286,7 +298,7 @@ class _Placer:
                 raise RuntimeError(
                     f"MemoryPlannedGraph: allocation {k} "
                     f"({self.allocations[k].size} bytes) was freed {where} when "
-                    "recorded, but not when captured again; the captured function "
+                    "recorded, but not when captured again; the captured step "
                     "must free deterministically"
                 )
             self._next_free += 1
@@ -309,7 +321,7 @@ class _Placer:
                 "MemoryPlannedGraph: the second capture made a different allocation "
                 f"than the first (allocation {k}: {size} bytes on stream "
                 f"#{stream_id}, but {recorded}; streams numbered by first use); "
-                "the captured function must allocate deterministically"
+                "the captured step must allocate deterministically"
             )
         if width != self.allocations[k].alloc_width and self._mismatch is None:
             # (raised by finish(), once the capture has ended: raising here
@@ -349,7 +361,7 @@ class _Placer:
         if self._mismatch is not None:
             raise RuntimeError(
                 f"MemoryPlannedGraph: the second capture's dependencies differ from "
-                f"the first's ({self._mismatch}); the captured function must be "
+                f"the first's ({self._mismatch}); the captured step must be "
                 "deterministic, including its stream synchronization"
             )
 
@@ -371,7 +383,7 @@ class _Placer:
             raise RuntimeError(
                 "MemoryPlannedGraph: the second capture made fewer allocations "
                 f"({self.count}) than the first ({len(self.allocations)}); the "
-                "captured function must allocate deterministically"
+                "captured step must allocate deterministically"
             )
         self._check_frees(len(self.allocations))
         self._check_mismatch()
@@ -392,11 +404,11 @@ def _check_recording_dropped(recorder: _Recorder) -> None:
         gc.collect()
     if recorder._live:
         raise RuntimeError(
-            f"MemoryPlannedGraph: {len(recorder._live)} tensors created by "
-            "the first capture (scratch memory) are still referenced after "
-            "the second: fn keeps tensors it creates in Python state (e.g. "
-            "appends them to a list, or creates state on first use: warm up "
-            "fn first)"
+            f"MemoryPlannedGraph: {len(recorder._live)} tensors created in "
+            "the plan_memory() block (scratch memory) are still referenced "
+            "after the capture() block: do not keep them (e.g. in a variable, "
+            "or appended to a list), and create state used across steps in "
+            "the warm-up"
         )
 
 
@@ -428,143 +440,191 @@ def _plan(recorder: _Recorder) -> tuple[list[int], torch.Tensor]:
 
 
 class MemoryPlannedGraph:
-    r"""A CUDA graph of ``fn`` whose memory is planned offline.
+    r"""A CUDA graph whose memory is planned offline.
 
-    The first call captures ``fn()`` twice (record, plan, place), then replays
-    the graph; later calls replay it. The first capture records every tensor
-    allocation and free of ``fn``; a C++ planner gives each allocation an offset
-    in one arena, sharing memory between allocations that cannot be in use at
-    the same time, also across streams ordered by synchronization; the second
-    capture places each allocation at its offset. Every call returns the same
-    outputs, which live in the arena and are overwritten by each replay. As with
-    :func:`torch.cuda.graph`, ``fn`` takes no arguments: its inputs are static
-    tensors it closes over, and anything else it reads is fixed at capture.
+    The step to capture runs twice, once in each block::
 
-    Warm up ``fn`` eagerly before the first call, as for any capture. ``fn`` must
-    be deterministic, including its stream synchronization: the second capture
-    must repeat the first, which is checked in part (allocation sizes, order and
-    streams, frees, frontier widths, and the graph's size). Python state is the
-    caller's: state ``fn`` updates across calls (e.g. ``.grad``) must exist
-    before the first call or be dropped by ``fn`` before it is created again,
-    and ``fn`` must not carry tensors it creates across calls in Python state
-    (update them in place); a tensor of the first capture still referenced
-    after the second raises. After a failed capture, drop state the recording
-    created (e.g. ``.grad``) before running eagerly again. A capture's
-    allocations must be made by one thread at a time (the calling thread, or
-    autograd's while it waits).
+        g = torch.cuda.MemoryPlannedGraph()
+        with g.plan_memory():
+            train_step()
+        with g.capture():
+            static_loss = train_step()
+        g.replay()
+
+    Both blocks must run the same step; the first block may drop the step's
+    outputs.
+
+    :meth:`plan_memory` captures the step and records every tensor allocation
+    and free (the recording graph is discarded); when it exits, a C++ planner
+    gives each allocation an offset in one arena, sharing memory between
+    allocations that cannot be in use at the same time, also across streams
+    ordered by synchronization. :meth:`capture` captures the step again,
+    placing each allocation at its offset; :meth:`replay` replays that graph.
+    As with :func:`torch.cuda.graph`, the step's inputs are static tensors,
+    anything else it reads is fixed at capture, and its outputs (those of the
+    :meth:`capture` block) live in the arena and are overwritten by each
+    :meth:`replay` (they hold no values until the first). No kernel runs in
+    either block.
+
+    Warm the step up eagerly before :meth:`plan_memory`, as for any capture.
+    The step must be deterministic, including its stream synchronization: the
+    second capture must repeat the first, which is checked in part
+    (allocation sizes, order and streams, frees, frontier widths, and the
+    graph's size). A capture's allocations must be made by one thread at a time
+    (the calling thread, or autograd's while it waits).
+
+    State. The step's Python runs in both blocks and never in :meth:`replay`:
+
+    * GPU state updated in place (parameters, optimizer state, gradients with
+      ``zero_grad(set_to_none=False)``) changes only on :meth:`replay`.
+    * Python state the step changes (counters, appends, a learning-rate
+      scheduler step) changes in both blocks, and never on :meth:`replay`: as
+      with :func:`torch.cuda.graph`, keep it outside the blocks. State created
+      on first use (optimizer state, communicators) must be created by the
+      warm-up.
+    * Random numbers (e.g. dropout) are drawn on each :meth:`replay`, as with
+      :func:`torch.cuda.graph`.
+    * Tensors created in the :meth:`plan_memory` block refer to scratch memory
+      and must not be kept: state updated across calls must exist before
+      :meth:`plan_memory` and be updated in place, or be dropped before it is
+      created again (e.g. ``.grad`` with ``zero_grad(set_to_none=True)`` at the
+      start of the step). A tensor of the first block still referenced when
+      :meth:`capture` exits raises; one the second block reads and then drops
+      (e.g. ``state["h"] = state["h"] * 0.5 + x``) is not detected, and the
+      replay faults.
+    * After a failed block, drop state the recording created (e.g. ``.grad``)
+      before running eagerly again.
 
     Limits:
 
     * CUDA only (not ROCm), with the native caching allocator.
-    * One first call at a time. Another CUDA graph capture beginning or ending
-      while the first call runs (e.g. conditional nodes inside ``fn``, or
-      captures on other threads) is not supported yet: the first call raises.
-    * Memory allocated under :func:`~torch.cuda.use_mem_pool` inside ``fn`` stays
-      in that pool and is not planned.
-    * :meth:`~torch.Tensor.record_stream` on the outputs after the first call is
-      ignored: use them on other streams only before :meth:`release`.
+    * Another CUDA graph capture beginning or ending during a block (e.g.
+      conditional nodes, or captures on other threads) is not supported yet:
+      the block raises.
+    * Memory allocated under :func:`~torch.cuda.use_mem_pool` inside a block
+      stays in that pool and is not planned.
+    * :meth:`~torch.Tensor.record_stream` on the outputs is ignored: use them
+      on other streams only before :meth:`release`.
 
     Example::
 
         >>> # xdoctest: +SKIP("requires CUDA")
-        >>> step = torch.cuda.MemoryPlannedGraph(train_step)
+        >>> g = torch.cuda.MemoryPlannedGraph()
+        >>> with g.plan_memory():
+        ...     train_step()  # reads static_input
+        >>> with g.capture():
+        ...     static_loss = train_step()
         >>> for batch in loader:
         ...     static_input.copy_(batch)
-        ...     loss = step()
+        ...     g.replay()  # overwrites static_loss
+        ...     log(static_loss.item())
 
     Args:
-        fn (callable): the function to capture.
         capture_error_mode (str, optional): of both captures, as for
             :func:`torch.cuda.graph`. ``"thread_local"`` lets other threads
-            keep running eager CUDA work while ``fn`` is captured.
+            keep running eager CUDA work during the blocks.
     """
 
-    def __init__(
-        self,
-        fn: Callable[..., Any],
-        *,
-        capture_error_mode: str = "global",
-    ) -> None:
-        self.fn = fn
+    def __init__(self, *, capture_error_mode: str = "global") -> None:
         self.capture_error_mode = capture_error_mode
         self._graph: torch.cuda.CUDAGraph | None = None
-        self._outputs: Any = None
         self._placer: _Placer | None = None
+        # between the blocks: the recording and its plan
+        self._recorder: _Recorder | None = None
+        self._planned: _Placer | None = None
         self._topology = (0, 0)  # numbers of nodes and edges of the recording
         self._replay_stream: torch.cuda.Stream | None = None
 
-    def __call__(self) -> Any:
-        r"""The first call captures ``fn`` (record, plan, place); every call
-        replays the graph and returns ``fn``'s outputs from the capture."""
-        if self._graph is None:
-            self._capture()
-        return self._replay()
-
-    def _capture(self) -> None:
+    @contextlib.contextmanager
+    def plan_memory(self) -> Iterator[None]:
+        r"""A context manager: captures the step in its block and records its
+        tensor allocations and frees (on scratch memory, no kernel runs); plans
+        them when the block exits. Raises if already planned or captured (call
+        :meth:`release` first)."""
+        if self._graph is not None or self._planned is not None:
+            raise RuntimeError(
+                "MemoryPlannedGraph: already "
+                + ("captured" if self._graph is not None else "planned")
+                + "; call release() first"
+            )
         recorder = _Recorder()
         try:
-            # the recording's outputs refer to scratch memory: dropped
-            self._record(recorder)
+            graph = torch.cuda.CUDAGraph(keep_graph=True)
+            allocator = _python_allocator(
+                recorder.alloc, recorder.free, recorder.record_stream
+            )
+            with _routed_capture(graph, allocator, self.capture_error_mode):
+                yield
+            # (tensors live after the capture carry the allocator, which holds
+            # the recorder; the recorder must not hold the allocator in turn)
+            del allocator
+            nodes, edges = torch._C._cuda_graphTopology(graph.raw_cuda_graph())
+            del graph  # the recording graph is discarded
+            recorder.end(nodes, edges)
+            self._topology = (len(nodes), len(edges))
             offsets, memory = _plan(recorder)
             placer = _Placer(recorder.allocations, offsets, memory)
-            del memory
-            self._place(placer)
-            placer.finish()
-            _check_recording_dropped(recorder)
         except BaseException:
-            if self._graph is not None:  # placed, but the checks failed
-                self.release()
+            recorder.release()
             raise
+        self._recorder, self._planned = recorder, placer
+
+    @contextlib.contextmanager
+    def capture(self) -> Iterator[None]:
+        r"""A context manager: captures the step in its block again, placing
+        each allocation at its planned offset (no kernel runs). When the block
+        exits, checks that the capture repeats the recording and that no tensor
+        of the :meth:`plan_memory` block is alive; the graph is kept only if
+        every check passes. Either way the plan is used up: after a failure,
+        start again with :meth:`plan_memory`."""
+        placer, recorder = self._planned, self._recorder
+        if placer is None or recorder is None:
+            raise RuntimeError(
+                "MemoryPlannedGraph: "
+                + (
+                    "already captured; call release() first"
+                    if self._graph is not None
+                    else "not planned (use plan_memory() first)"
+                )
+            )
+        self._planned = self._recorder = None
+        try:
+            allocator = placer.allocator()
+            try:
+                graph = torch.cuda.CUDAGraph(keep_graph=True)
+                with _routed_capture(graph, allocator, self.capture_error_mode):
+                    yield
+                del allocator
+                # (counts only: fetching the placed graph's nodes and edges took
+                # 0.25-0.36 s for an 8B FSDP step, 2 ms for its recording)
+                size = torch._C._cuda_graphSize(graph.raw_cuda_graph())
+                if size != self._topology:
+                    raise RuntimeError(
+                        f"MemoryPlannedGraph: the second capture has {size[0]} "
+                        f"nodes and {size[1]} edges, the first {self._topology[0]} "
+                        f"and {self._topology[1]}; the captured step must be "
+                        "deterministic"
+                    )
+                placer.finish()
+                _check_recording_dropped(recorder)
+                graph.instantiate()
+            except BaseException:
+                placer.release()
+                raise
+            self._graph, self._placer = graph, placer
+            self._replay_stream = None
         finally:
             recorder.release()  # (once no recorded tensor is alive)
 
-    def _record(self, recorder: _Recorder) -> Any:
-        """The first capture: records ``fn`` with ``recorder`` and returns the
-        recording's outputs, which refer to scratch memory."""
-        graph = torch.cuda.CUDAGraph(keep_graph=True)
-        allocator = _python_allocator(
-            recorder.alloc, recorder.free, recorder.record_stream
-        )
-        with _routed_capture(graph, allocator, self.capture_error_mode):
-            outputs = self.fn()
-        nodes, edges = torch._C._cuda_graphTopology(graph.raw_cuda_graph())
-        recorder.end(nodes, edges)
-        self._topology = (len(nodes), len(edges))
-        # (tensors live after the capture carry the allocator, which holds the
-        # recorder; the recorder must not hold the allocator in turn)
-        return outputs
-
-    def _place(self, placer: _Placer) -> None:
-        """The second capture: places ``fn``'s allocations with ``placer``,
-        checks that the capture repeats the recording's topology and
-        instantiates the graph, which holds the placer until :meth:`release`."""
-        allocator = placer.allocator()
-        try:
-            graph = torch.cuda.CUDAGraph(keep_graph=True)
-            with _routed_capture(graph, allocator, self.capture_error_mode):
-                outputs = self.fn()
-            del allocator
-            # (counts only: fetching the placed graph's nodes and edges took
-            # 0.25-0.36 s for an 8B FSDP step, 2 ms for its recording)
-            size = torch._C._cuda_graphSize(graph.raw_cuda_graph())
-            if size != self._topology:
-                raise RuntimeError(
-                    f"MemoryPlannedGraph: the second capture has {size[0]} nodes "
-                    f"and {size[1]} edges, the first {self._topology[0]} and "
-                    f"{self._topology[1]}; the captured function must be "
-                    "deterministic"
-                )
-            graph.instantiate()
-        except BaseException:
-            placer.release()
-            raise
-        self._graph, self._outputs, self._placer = graph, outputs, placer
-        self._replay_stream = None
-
-    def _replay(self) -> Any:
+    def replay(self) -> None:
+        r"""Replays the graph, overwriting the outputs of the :meth:`capture`
+        block."""
         graph, placer = self._graph, self._placer
         if graph is None or placer is None:
-            raise RuntimeError("MemoryPlannedGraph: no graph (the capture failed)")
+            raise RuntimeError(
+                "MemoryPlannedGraph: not captured (use plan_memory() and "
+                "capture() first)"
+            )
         # (CUDAGraph.replay launches on the capture device's current stream)
         stream = torch.cuda.current_stream(placer.device)
         arena = placer._arena  # held by the graph
@@ -574,17 +634,25 @@ class MemoryPlannedGraph:
             arena.record_stream(stream)
             self._replay_stream = stream
         graph.replay()
-        return self._outputs
 
     def release(self) -> None:
-        r"""Destroys the graph. The arena is freed once no tensor placed in it is
-        alive, ordered after the graph's replays (on any stream); the outputs
-        must not be used afterwards. A later call captures ``fn`` again."""
-        self._graph = self._outputs = None
-        placer, self._placer = self._placer, None
-        if placer is not None:
-            placer.release()
+        r"""Destroys the graph (or the plan, if not captured yet). The arena is
+        freed once no tensor placed in it is alive, ordered after the graph's
+        replays (on any stream); the outputs must not be used afterwards.
+        :meth:`plan_memory` may then be used again."""
+        self._graph = None
+        placers = (self._placer, self._planned)
+        recorder = self._recorder
+        self._placer = self._planned = self._recorder = None
+        for placer in placers:
+            if placer is not None:
+                placer.release()
+        if recorder is not None:
+            recorder.release()
 
     def __del__(self) -> None:
-        if getattr(self, "_placer", None) is not None:
+        if (
+            getattr(self, "_placer", None) is not None
+            or getattr(self, "_planned", None) is not None
+        ):
             self.release()

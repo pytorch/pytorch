@@ -1667,8 +1667,10 @@ class CUDAPluggableAllocator(_CUDAAllocator):
 def change_current_allocator(allocator: _CUDAAllocator) -> None:
     r"""Change the currently used memory allocator to be the one provided.
 
-    It can be called at any time, including after memory has been allocated. Memory from a
-    :class:`CUDAPluggableAllocator` is freed through whichever pluggable allocator is current. So:
+    It can be called after memory has been allocated, but not while a CUDA graph capture or a
+    :func:`~torch.cuda.use_mem_pool` scope is open. Memory from a :class:`CUDAPluggableAllocator`
+    is freed through whichever allocator is current when it is freed, which may be the native
+    caching allocator (it cannot free that memory). So:
 
     - A pluggable allocator may receive frees of memory allocated before it became current.
     - Memory it allocates may be freed after it is swapped away. To work around this, return a
