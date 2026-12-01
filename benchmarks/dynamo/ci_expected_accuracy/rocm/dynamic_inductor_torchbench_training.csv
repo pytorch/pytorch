@@ -10,11 +10,11 @@ Background_Matting,pass_due_to_skip,0
 
 
 
-LearningToPaint,pass,6
+LearningToPaint,pass,5
 
 
 
-Super_SloMo,pass,7
+Super_SloMo,pass,5
 
 
 
@@ -22,23 +22,23 @@ alexnet,pass,6
 
 
 
-basic_gnn_edgecnn,pass,20
+basic_gnn_edgecnn,pass,7
 
 
 
-basic_gnn_gcn,pass,13
+basic_gnn_gcn,pass,9
 
 
 
-basic_gnn_gin,pass,7
+basic_gnn_gin,pass,5
 
 
 
-basic_gnn_sage,pass,7
+basic_gnn_sage,pass,5
 
 
 
-dcgan,pass,6
+dcgan,pass,5
 
 
 
@@ -54,27 +54,27 @@ detectron2_maskrcnn_r_50_c4,eager_fail_to_run,0
 
 
 
-dlrm,pass,6
+dlrm,pass,5
 
 
 
-drq,pass,7
+drq,pass,6
 
 
 
-fastNLP_Bert,pass,10
+fastNLP_Bert,pass,7
 
 
 
-functorch_dp_cifar10,pass,7
+functorch_dp_cifar10,pass,5
 
 
 
-functorch_maml_omniglot,pass,7
+functorch_maml_omniglot,pass,5
 
 
 
-lennard_jones,pass,7
+lennard_jones,pass,5
 
 
 
@@ -82,7 +82,7 @@ llava,eager_fail_to_run,0
 
 
 
-maml_omniglot,pass,7
+maml_omniglot,pass,5
 
 
 
@@ -94,7 +94,7 @@ mnasnet1_0,pass,7
 
 
 
-mobilenet_v2,pass,6
+mobilenet_v2,pass,5
 
 
 
@@ -106,15 +106,15 @@ mobilenet_v3_large,pass,7
 
 
 
-moco,pass,13
+moco,pass,17
 
 
 
-nanogpt,pass,7
+nanogpt,pass,5
 
 
 
-nvidia_deeprecommender,pass,7
+nvidia_deeprecommender,pass,5
 
 
 
@@ -122,22 +122,22 @@ opacus_cifar10,eager_fail_to_run,0
 
 
 
-phlippe_densenet,pass,6
+phlippe_densenet,pass,5
 
 
 
-phlippe_resnet,pass,6
+phlippe_resnet,pass,5
 
 
 
 
 
 
-pytorch_stargan,pass,6
+pytorch_stargan,pass,5
 
 
 
-pytorch_unet,pass_due_to_skip,7
+pytorch_unet,pass_due_to_skip,5
 
 
 
@@ -145,7 +145,7 @@ resnet152,eager_two_runs_differ,7
 
 
 
-resnet18,pass,6
+resnet18,pass,5
 
 
 
@@ -157,7 +157,7 @@ resnet50_quantized_qat,eager_fail_to_run,0
 
 
 
-resnext50_32x4d,pass,7
+resnext50_32x4d,pass,5
 
 
 
@@ -165,19 +165,19 @@ sam,eager_fail_to_run,0
 
 
 
-shufflenet_v2_x1_0,pass,6
+shufflenet_v2_x1_0,pass,5
 
 
 
-soft_actor_critic,pass,6
+soft_actor_critic,pass,5
 
 
 
-squeezenet1_1,pass,6
+squeezenet1_1,pass,5
 
 
 
-torch_multimodal_clip,pass,7
+torch_multimodal_clip,pass,5
 
 
 
@@ -185,7 +185,7 @@ torchrec_dlrm,pass,6
 
 
 
-tts_angular,pass,12
+tts_angular,pass,9
 
 
 
@@ -193,7 +193,7 @@ vgg16,pass,6
 
 
 
-vision_maskrcnn,fail_to_run,33
+vision_maskrcnn,fail_to_run,26
 
 
 
