@@ -213,9 +213,10 @@ def sample_inputs_sparse_csr_masked_reduction(
                     kwargs=sample_input.kwargs,
                 )
             new_samples = [new_sample]
-            # sum and prod are excluded because the C++ full reduction still builds
-            # a 0-dim values tensor when nnz == 0.
-            # TODO: remove this filter once #196216 lands.
+            # All-False mask: sum/prod are excluded because the C++ full reduction still
+            # builds a 0-dim values tensor when nnz == 0 (TODO: remove once #196216 lands).
+            # Empty rows: limited to the ops of the Python helper fixed here; the C++
+            # sum/prod paths already return valid CSR for empty rows.
             if op_name in {"amax", "amin", "mean"}:
                 empty_row_mask = mask.clone()
                 empty_row_mask[0] = False
