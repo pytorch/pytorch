@@ -6322,6 +6322,7 @@ class Scheduler:
         # mutation_real_name = {"buf1" : "buf0"}
         # in codegen we only use buf0, never buf1
         self.mutation_real_name: dict[str, str] = {}
+        self.buffer_alias_roots: dict[str, str] = {}
 
         # We handle mutation by renaming modified versions of the same
         # buffer in the dependency graph to prevent cycles.
@@ -6817,6 +6818,12 @@ class Scheduler:
             node for node in self.nodes if node.get_name() not in removed_node_names
         ] + list(fe_nodes)
 
+    def get_buffer_alias_root(self, name: str) -> str:
+        name = self.mutation_real_name.get(name, name)
+        while (root := self.buffer_alias_roots.get(name, name)) != name:
+            name = root
+        return name
+
     def compute_dependencies(self) -> None:
         """
         Create dependency edges between nodes, handling aliasing and
@@ -6893,8 +6900,17 @@ class Scheduler:
                     else:
                         name_to_users[buf1_name] = name_to_users[buf2_name]
 
+        alias_roots: dict[object, str] = {}
+        self.buffer_alias_roots = {
+            name: alias_roots.setdefault(users, name)
+            for name, users in name_to_users.items()
+        }
+
+        # Mutation versions retain the readers of their physical alias group.
+        # pyrefly: ignore [not-a-type]
         mutation_users: dict[str, DedupList[NodeUser]] = {}
 
+        # pyrefly: ignore [not-a-type]
         def get_users(name: str) -> DedupList[NodeUser]:
             root = self.get_buffer_alias_root(name)
             if root in mutation_users:
