@@ -25,6 +25,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     as_list,
     generate_redistribute_costs,
+    infer_broadcast_dims_map,
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
@@ -1862,6 +1863,37 @@ def _linalg_batch_dim_strategies(
     return strategies
 
 
+# Ops that do broadcasting of batch dims.
+# op -> number of trailing non-batch dims per tensor input.
+_LINALG_BROADCAST_TRAILING_NDIMS = {
+    aten.cholesky_solve.default: (2, 2),
+    aten.linalg_solve_triangular.default: (2, 2),
+    aten.linalg_ldl_solve.default: (2, 1, 2),
+    aten.linalg_lu_solve.default: (2, 1, 2),
+    aten.triangular_solve.default: (2, 2),
+}
+
+
+def _linalg_broadcast_batch_dim_strategies(
+    input_metas: list[TensorMeta], trailing: tuple[int, ...], n_outputs: int
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    batch_shapes = [m.shape[: len(m.shape) - n] for m, n in zip(input_metas, trailing)]
+    common_shape = torch.broadcast_shapes(*batch_shapes)
+    dims_maps = [
+        infer_broadcast_dims_map(common_shape, torch.Size(s)) for s in batch_shapes
+    ]
+    strategies: list[list[Placement | _ShardingPlaceholder]] = []
+    for dim in range(len(common_shape)):
+        strategy: list[Placement | _ShardingPlaceholder] = []
+        strategy += [_ShardingPlaceholder(dim)] * n_outputs
+        for dims_map in dims_maps:
+            d = dims_map[dim]
+            # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+            strategy.append(_ShardingPlaceholder(d) if d >= 0 else Replicate())
+        strategies.append(strategy)
+    return strategies
+
+
 def _get_ndim(tensor_meta: Any) -> int:
     if not isinstance(tensor_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(tensor_meta)}")
@@ -1869,20 +1901,21 @@ def _get_ndim(tensor_meta: Any) -> int:
 
 
 @register_single_dim_strategy(
+    list(_LINALG_BROADCAST_TRAILING_NDIMS),
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+)
+@register_single_dim_strategy(
     [
         aten.cholesky_inverse.default,
         aten.linalg_matrix_exp.default,
-        aten.cholesky_solve.default,
         aten.linalg_householder_product.default,
-        aten.linalg_solve_triangular.default,
-        aten.linalg_ldl_solve.default,
-        aten.linalg_lu_solve.default,
         aten.ormqr.default,
         aten.geqrf.default,
         aten.linalg_cholesky_ex.default,
         aten.linalg_eig.default,
         aten.linalg_inv_ex.default,
-        aten.triangular_solve.default,
         aten._linalg_det.default,
         aten.linalg_ldl_factor_ex.default,
         aten.linalg_lu.default,
@@ -1905,18 +1938,20 @@ def linalg_batch_dim_strategy(
         raise AssertionError(f"Expected op in _LINALG_NUM_PLACEMENTS, got {op}")
 
     n_placements = _LINALG_NUM_PLACEMENTS[op]
-    strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
+    if op in _LINALG_BROADCAST_TRAILING_NDIMS:
+        trailing_ndims = _LINALG_BROADCAST_TRAILING_NDIMS[op]
+        strategies = _linalg_broadcast_batch_dim_strategies(
+            [arg for arg in args_schema if isinstance(arg, TensorMeta)],
+            trailing_ndims,
+            n_outputs=n_placements - len(trailing_ndims),
+        )
+    else:
+        strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
 
     if op == aten.linalg_solve_triangular.default:
         # solve_triangular(A, B) -> result: linear in B
         strategies.append([Partial(), Replicate(), Partial()])
         strategies.append([Partial("avg"), Replicate(), Partial("avg")])
-        # A replicated, B sharded on batch dims (B may have more batch dims than A)
-        ndim_b = _get_ndim(args_schema[1])
-        for dim in range(ndim_b - 2):
-            strategies.append(
-                [_ShardingPlaceholder(dim), Replicate(), _ShardingPlaceholder(dim)]
-            )
     elif op == aten.cholesky_solve.default:
         # cholesky_solve(B, A) -> result  (B is arg0)
         strategies.append([Partial(), Partial(), Replicate()])

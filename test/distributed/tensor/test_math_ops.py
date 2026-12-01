@@ -2750,6 +2750,77 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
+    @skip_unless_torch_gpu
+    @parametrize(
+        "op_name",
+        [
+            "solve_triangular",
+            "cholesky_solve",
+            "triangular_solve",
+            "ldl_solve",
+            "lu_solve",
+        ],
+    )
+    @parametrize(
+        "batch_case", ["same", "rhs_unbatched", "factor_unbatched", "size_one"]
+    )
+    def test_linalg_solve_broadcast_batch_dims(self, op_name, batch_case):
+        # Batch dims broadcast, so Shard(0) on all inputs hits matrix dims and size-1 dims.
+        if op_name == "ldl_solve" and batch_case == "size_one":
+            self.skipTest("eager ldl_solve mishandles 2-D batch broadcasting")
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, n, k = self.world_size, 3, 2
+        batch_a, batch_b = {
+            "same": ((ws,), (ws,)),
+            "rhs_unbatched": ((ws,), ()),
+            "factor_unbatched": ((), (ws,)),
+            "size_one": ((ws, 1), (1, ws)),
+        }[batch_case]
+        eye = torch.eye(n, device=self.device_type)
+        a = torch.randn(*batch_a, n, n, device=self.device_type)
+        rhs = torch.randn(*batch_b, n, k, device=self.device_type)
+        if op_name == "solve_triangular":
+            fn = functools.partial(torch.linalg.solve_triangular, upper=True)
+            inputs = (a.triu() + 4 * eye, rhs)
+        elif op_name == "cholesky_solve":
+            spd = a @ a.mT + n * eye
+            fn, inputs = torch.cholesky_solve, (rhs, torch.linalg.cholesky(spd))
+        elif op_name == "triangular_solve":
+            fn, inputs = torch.triangular_solve, (rhs, a.triu() + 4 * eye)
+        elif op_name == "ldl_solve":
+            LD, pivots, _ = torch.linalg.ldl_factor_ex(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.ldl_solve, (LD, pivots, rhs)
+        else:
+            LU, pivots = torch.linalg.lu_factor(a + a.mT + 2 * n * eye)
+            fn, inputs = torch.linalg.lu_solve, (LU, pivots, rhs)
+
+        results = fn(*(distribute_tensor(t, device_mesh, [Shard(0)]) for t in inputs))
+        expected = fn(*inputs)
+        if isinstance(expected, torch.Tensor):
+            results, expected = (results,), (expected,)
+        for result, expect in zip(results, expected):
+            self.assertEqual(result.full_tensor(), expect)
+        if batch_case != "size_one":
+            self.assertEqual(results[0].placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_solve_triangular_replicated_batched_a(self):
+        # Each rank solves its B shard against the matching slice of A, not all of A.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev).triu() + 4 * torch.eye(3, device=dev)
+        B = torch.randn(ws, 3, 2, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Replicate()])
+        dt_B = distribute_tensor(B, device_mesh, [Shard(0)])
+        result = torch.linalg.solve_triangular(dt_A, dt_B, upper=True)
+        expected = torch.linalg.solve_triangular(A, B, upper=True)
+        self.assertEqual(result.full_tensor(), expected)
+        self.assertEqual(result.placements, (Shard(0),))
+
+    @with_comms
     def test_inter_area_uint8_partial(self):
         if self.device_type != "cpu":
             self.skipTest("inter-area is CPU only")
