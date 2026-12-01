@@ -83,6 +83,10 @@ def set_printoptions(
             PRINT_OPTS.threshold = inf
             PRINT_OPTS.edgeitems = 3
             PRINT_OPTS.linewidth = 80
+        else:
+            raise ValueError(
+                f"invalid profile {profile!r}; choose from 'default', 'short', 'full'"
+            )
 
     if precision is not None:
         PRINT_OPTS.precision = precision
