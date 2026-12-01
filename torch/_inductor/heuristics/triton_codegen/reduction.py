@@ -7,6 +7,7 @@ from the base.
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -28,7 +29,7 @@ from torch._inductor.runtime.tiling import (
     get_pointwise_prefixes,
     get_z_prefixes,
 )
-from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.utils import is_gfx1250_arch, prefix_is_reduction
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -188,6 +189,18 @@ def _outer_config_opt(
         num_warps=num_warps,
         register_intensive=register_intensive,
     )
+
+
+def _on_gfx1250(triton_meta: dict[str, Any] | None) -> bool:
+    device = (triton_meta or {}).get("device")
+    return device is not None and is_gfx1250_arch(str(device.cc))
+
+
+def _with_num_warps(config: Config, num_warps: int) -> Config:
+    config = copy.copy(config)
+    config.kwargs = dict(config.kwargs)
+    config.num_warps = num_warps
+    return config
 
 
 # ------------------------------------------------------------------
@@ -409,7 +422,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         return self._finalize_configs(
-            result_configs, make_config, size_hints, inductor_meta
+            result_configs, make_config, size_hints, inductor_meta, triton_meta
         )
 
     def get_persistent_configs(
@@ -597,7 +610,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive,
         )
 
-    def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
+    def _finalize_configs(
+        self, configs, make_config, size_hints, inductor_meta, triton_meta=None
+    ):
         """Post-process non-persistent configs."""
         return configs
 
@@ -784,7 +799,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
 @register_codegen_heuristic("reduction", "hip", register=torch.version.hip is not None)
 class ROCmReductionHeuristic(ReductionHeuristic):
-    """Reduction configs for ROCm/HIP devices."""
+    """Reduction configs for ROCm/HIP devices, with wave32 extras for gfx1250."""
 
     def _max_r0_block(self, device_major: int | None) -> int:
         # gfx major is not an NVIDIA SM version, so keep the default cap.
@@ -802,11 +817,29 @@ class ROCmReductionHeuristic(ReductionHeuristic):
         # HIP uses simple outer config (no outer_config_opt)
         return make_config(64, 8, register_intensive=register_intensive)
 
-    def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
+    def _finalize_configs(
+        self, configs, make_config, size_hints, inductor_meta, triton_meta=None
+    ):
         hip_configs = [
             make_config(1024, 8, num_warps=4, num_stages=1, waves_per_eu=2),
             make_config(512, 8, num_warps=4, num_stages=1, waves_per_eu=1),
         ]
+        if _on_gfx1250(triton_meta):
+            rnumel = math.prod(
+                size_hints[p] for p in size_hints if prefix_is_reduction(p)
+            )
+            if (
+                inductor_meta.get("reduction_hint") == ReductionHint.INNER
+                and "y" not in size_hints
+                and rnumel <= 4096
+            ):
+                # Short rows: one row per program on one or two waves, so few
+                # lanes per row, many elements per lane and no cross-wave
+                # reduction. Longer rows lose to the multi-wave configs.
+                # make_config clamps num_warps to at least 2.
+                for r_block, num_warps in ((2048, 2), (512, 1), (256, 1)):
+                    cfg = make_config(1, min(rnumel, r_block), num_warps=2)
+                    hip_configs.append(_with_num_warps(cfg, num_warps))
         configs.extend(hip_configs)
 
         max_persistent_rblock = inductor_meta.get("max_persistent_rblock", 0)
@@ -820,6 +853,38 @@ class ROCmReductionHeuristic(ReductionHeuristic):
 
     def _persistent_xblock_vals(self) -> list[int]:
         return [1, 4, 8, 16, 32, 64, 128, 256]
+
+    def get_persistent_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        reduction_hint: Any = False,
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+    ) -> list[Config]:
+        configs = super().get_persistent_configs(
+            size_hints=size_hints,
+            reduction_hint=reduction_hint,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+        )
+        if (
+            _on_gfx1250(triton_meta)
+            and _max_autotune_reduction_enabled(inductor_meta or {})
+            and not triton_meta.get("native_matmul")
+        ):
+            # gfx1250 runs persistent row reductions fastest with one or two
+            # waves per work-group; the shared warp heuristic picks up to 8.
+            from torch._inductor.runtime.triton_heuristics import unique_configs
+
+            narrow = [
+                _with_num_warps(c, num_warps)
+                for c in configs
+                for num_warps in (1, 2)
+                if num_warps < c.num_warps
+            ]
+            configs = unique_configs(configs + narrow)
+        return configs
 
     def _persistent_max_autotune_extras(self, configs, tiny_configs):
         for conf in tiny_configs:
