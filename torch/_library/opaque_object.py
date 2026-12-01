@@ -38,14 +38,20 @@ USE_REAL MEMBERS:
 
 Members registered with MemberType.USE_REAL are evaluated with the real
 object at trace time and the result is baked into the graph as a constant.
-These values are also part of the FX graph / AOTAutograd cache key, so two
-objects with equal USE_REAL member values share compiled graphs. Methods
-registered as USE_REAL are called without arguments when computing the key;
-methods that require arguments (e.g. __eq__) are skipped.
+
+For unpicklable opaque objects, torch.compile builds the FX graph /
+AOTAutograd cache key from these values: attributes are read and
+zero-argument methods are called. __eq__/__ne__ are skipped because their
+result also depends on the other operand, which is part of the graph. If a
+member takes parameters, cannot be evaluated, or is not a primitive value
+(str, int, float, bool, bytes or None), graphs using that object bypass the
+FX graph cache rather than risk a stale hit. Picklable opaque objects are
+keyed by their pickled state instead.
 """
 
 import inspect
 import logging
+import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -195,9 +201,10 @@ def register_custom_class(
             (attributes, properties, or methods) to their MemberType, which controls
             how they are handled during torch.compile tracing:
             - MemberType.USE_REAL: Evaluates with the real object at compile time and
-              bakes the result as a constant. The values are also part of the FX
-              graph / AOTAutograd cache key (methods are called without arguments
-              for this; methods requiring arguments are skipped).
+              bakes the result as a constant. For unpicklable opaque objects these
+              values (including zero-argument method results) are also part of the
+              FX graph / AOTAutograd cache key; see Note [Opaque Objects] for the
+              cases that bypass the cache.
             - MemberType.INLINED: Inlines the method call into the trace
     """
     import torch.utils._pytree as pytree
@@ -500,18 +507,19 @@ def get_member_type(cls: Any, member_name: str) -> MemberType | None:
 
 _OPAQUE_KEY_PRIMITIVES = (str, int, float, bool, bytes, type(None))
 
+# __eq__/__ne__ results depend on the other operand, which is itself part of
+# the graph, so they are skipped instead of being evaluated with no arguments.
+_OPAQUE_KEY_SKIPPED_METHODS = frozenset({"__eq__", "__ne__"})
 
-def _can_call_without_args(fn: Callable[..., Any]) -> bool:
+
+def _takes_no_parameters(fn: Callable[..., Any]) -> bool | None:
+    """Whether ``fn`` can be called with no arguments; None if unknown."""
     try:
         signature = inspect.signature(fn)
     except (TypeError, ValueError):
-        # No introspectable signature (e.g. pybind11 methods): try the call.
-        return True
-    try:
-        signature.bind()
-    except TypeError:
-        return False
-    return True
+        # No introspectable signature (e.g. some pybind11 methods): try it.
+        return None
+    return len(signature.parameters) == 0
 
 
 def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
@@ -519,17 +527,16 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
 
     Dynamo evaluates USE_REAL members on the real object at trace time and
     bakes the result into the graph, so the FX graph / AOTAutograd cache key
-    must capture them.  Callable members are called without arguments; members
-    that require arguments (for example ``__eq__``) are skipped because the
-    baked result depends on the arguments, which are themselves part of the
-    graph.
+    must capture them.  Attributes are read and zero-argument methods are
+    called; ``__eq__``/``__ne__`` are skipped because their result also depends
+    on the other operand, which is part of the graph.
 
     Returns ``None`` if ``obj`` is not a registered opaque object, if a member
-    cannot be evaluated, or if a member value is not a primitive that can be
-    serialized deterministically.
+    cannot be evaluated without arguments, or if a member value is not a
+    primitive that can be serialized deterministically.
     """
     info = get_opaque_obj_info(type(obj))
-    if info is None or not info.members:
+    if info is None:
         return None
     members: list[tuple[str, Any]] = []
     for name in sorted(info.members):
@@ -537,12 +544,28 @@ def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
             continue
         try:
             value = getattr(obj, name)
-            if callable(value):
-                if not _can_call_without_args(value):
-                    continue
-                value = value()
         except Exception:
             return None
+        # Mirror Dynamo: only bound methods are evaluated at trace time; other
+        # callables are baked as the attribute value itself.
+        if inspect.ismethod(value) or isinstance(value, types.MethodWrapperType):
+            if name in _OPAQUE_KEY_SKIPPED_METHODS:
+                continue
+            no_parameters = _takes_no_parameters(value)
+            if no_parameters is None:
+                # Unknown signature: try the call and see if it works.
+                try:
+                    value = value()
+                except Exception:
+                    return None
+            elif no_parameters:
+                try:
+                    value = value()
+                except Exception:
+                    return None
+            else:
+                # The result would depend on arguments we do not have.
+                return None
         if not isinstance(value, _OPAQUE_KEY_PRIMITIVES):
             return None
         members.append((name, value))

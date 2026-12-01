@@ -735,17 +735,19 @@ def _get_stable_obj_key(obj: object) -> str | None:
 
     # Dynamo evaluates USE_REAL members on the real object at trace time and
     # bakes the results into the graph as constants, so those values are what
-    # the key must capture.  If they cannot be serialized deterministically,
-    # bypass the cache instead of falling back to the accessor probes below:
-    # for objects like ProcessGroup the ``.name`` probe embeds a bound method's
-    # address, which differs in every process and defeats the cache.
-    if opaque_object.is_custom_class(t):
-        info = opaque_object.get_opaque_obj_info(t)
-        if info is not None and info.members:
-            members = opaque_object.get_opaque_obj_cache_key_members(obj)
-            if members:
-                return f"{type_id}:{repr(members)}"
+    # the key must capture.  Registered opaque objects never fall through to
+    # the accessor probes below: for objects like ProcessGroup the ``.name``
+    # probe embeds a bound method's address, which differs in every process
+    # and defeats the cache.
+    info = opaque_object.get_opaque_obj_info(t)
+    if info is not None:
+        if not info.members:
+            # Nothing about the instance is baked into the graph.
+            return f"{type_id}:[]"
+        members = opaque_object.get_opaque_obj_cache_key_members(obj)
+        if members is None:
             return None
+        return f"{type_id}:{repr(members)}"
 
     parts = []
     for accessor in (
