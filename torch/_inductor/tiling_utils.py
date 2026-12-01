@@ -748,7 +748,8 @@ def _analyze_memory_coalescing(
             log,
             "Coalesce tiling analysis failed, using default tiling: %s: %s",
             type(e).__name__,
-            str(e),
+            # warning_once caches its args; keep the key bounded
+            str(e)[:200],
             exc_info=True,
         )
         torch._logging.trace_structured(
