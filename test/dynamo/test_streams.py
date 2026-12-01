@@ -18,6 +18,7 @@ from torch._dynamo.device_interface import (
 )
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    get_external_object_by_index,
     index_to_external_object_weakref,
     reset_user_object_tracking,
     store_user_object_weakrefs,
@@ -211,6 +212,35 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         # The old getitem_out should have been erased; add_node now uses new_gi
         self.assertNotIn(getitem_out, set(graph.nodes))
         self.assertIn(new_gi, add_node.all_input_nodes)
+
+    def test_control_deps_does_not_keep_dead_nodes_alive(self) -> None:
+        # E.g. the unused forward outputs of a joint backward invoke_subgraph,
+        # which its partitioned backward subgraph no longer returns.
+        from torch._functorch._aot_autograd.streams import (
+            set_stream,
+            wrap_all_sync_nodes_with_control_deps,
+        )
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(1)
+        dead = graph.call_function(torch.ops.aten.mul.Tensor, (inp, 2))
+        dead.meta["val"] = torch.ones(1)
+        live = graph.call_function(torch.ops.aten.add.Tensor, (inp, 1))
+        live.meta["val"] = torch.ones(1)
+        for node in (dead, live):
+            set_stream(node, 1)
+        graph.call_function(torch.ops.streams.record_event.default, (0, 1))
+        graph.output(live)
+        gm = torch.fx.GraphModule({}, graph)
+
+        wrap_all_sync_nodes_with_control_deps(gm)
+
+        (ctrl,) = graph.find_nodes(op="call_function", target=control_deps)
+        self.assertEqual(ctrl.args[0], (live,))
+        self.assertNotIn(dead, set(graph.nodes))
+        graph.lint()
 
     def test_registered_device_stream_event_in_graph_classes(self):
         class TestStream(torch.Stream):
@@ -2561,6 +2591,101 @@ class GraphModule(torch.nn.Module):
             0,
             "Expected control_deps nodes in backward graph for stream synchronization",
         )
+
+    def test_nested_compile_region_backward_cross_stream_grad(self, device) -> None:
+        # Both regions produce a gradient for x and they are summed on the side
+        # stream, so the default-stream gradient needs a sync_dealloc.
+        side = torch.Stream(device=device)
+
+        @torch.compiler.nested_compile_region
+        def region(x, w):
+            return torch.nn.functional.silu(x @ w) + x * 0.25
+
+        def fn(x, w1, w2):
+            a = region(x, w1)
+            e0 = torch.Event(device=device)
+            e0.record()
+            with side:
+                side.wait_event(e0)
+                b = region(x, w2)
+                e1 = torch.Event(device=device)
+                e1.record()
+            torch.accelerator.current_stream(device).wait_event(e1)
+            return a + b
+
+        inps = [
+            torch.randn(8, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+            torch.randn(16, 16, device=device, requires_grad=True),
+        ]
+        ref_inps = [inp.detach().clone().requires_grad_() for inp in inps]
+        fn(*ref_inps).sum().backward()
+        actual, _, _, bw_graphs = extract_graph(fn, *inps)
+        actual.sum().backward()
+        torch.accelerator.synchronize()
+        self.assertEqual([inp.grad for inp in inps], [inp.grad for inp in ref_inps])
+
+        (bw_gm,) = bw_graphs
+        record_op = torch.ops.streams.record_event.default
+        record_event_streams = {
+            node.args[0]: node.args[1]
+            for gm in bw_gm.modules()
+            if isinstance(gm, torch.fx.GraphModule)
+            for node in gm.graph.find_nodes(op="call_function", target=record_op)
+        }
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        (sync_dealloc,) = bw_gm.graph.find_nodes(op="call_function", target=dealloc_op)
+        event, stream, _ = sync_dealloc.args
+        # The allocating (default) stream must wait for the side stream that
+        # recorded the event after the last use.
+        current = torch.accelerator.current_stream(device)
+        recording_stream = record_event_streams[event]
+        self.assertEqual(get_external_object_by_index(stream), current)
+        self.assertEqual(get_external_object_by_index(recording_stream), side)
+
+    def test_sync_dealloc_waits_on_allocating_stream(self, device) -> None:
+        # The default stream's timeline is only built after the a -> b dealloc
+        # inserted its unannotated sync_dealloc, which the walk for c can stop
+        # on. c's wait must still be on c's (default) stream.
+        import itertools
+
+        from torch._functorch._aot_autograd import streams
+
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        inp.meta["val"] = torch.ones(4, device=device)
+        big = graph.placeholder("big")
+        big.meta["val"] = torch.ones(1024, 1024, device=device)
+
+        def bwd_node(target, args, stream, shape):
+            node = graph.call_function(target, args)
+            node.meta["partitioner_tag"] = "is_backward"
+            node.meta["val"] = torch.empty(shape, device=device)
+            if stream is not None:
+                streams.set_stream(node, stream)
+            return node
+
+        a = bwd_node(torch.ops.aten.mul.Tensor, (big, 2), 1, (1024, 1024))
+        c = bwd_node(torch.ops.aten.mul.Tensor, (inp, 2), None, (4,))
+        b = bwd_node(torch.ops.aten.add.Tensor, (a, 1), 2, (1024, 1024))
+        d = bwd_node(torch.ops.aten.mm.default, (big, big), 1, (1024, 1024))
+        e = bwd_node(torch.ops.aten.add.Tensor, (d, c), 1, (1024, 1024))
+        graph.output((b, e))
+        gm = torch.fx.GraphModule({}, graph)
+
+        events = itertools.count(100)
+        with (
+            patch.object(streams, "new_event", side_effect=lambda: next(events)),
+            patch.object(streams, "get_current_stream", return_value=0),
+        ):
+            streams.sync_deallocations(gm)
+
+        dealloc_op = torch.ops.streams.sync_dealloc.default
+        waits = {
+            node.args[2]: node.args[1]
+            for node in graph.find_nodes(op="call_function", target=dealloc_op)
+        }
+        self.assertEqual(waits, {a: 1, c: 0})
 
     def test_record_stream(self, device):
         backend = torch._dynamo.testing.EagerAndRecordGraphs()
