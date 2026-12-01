@@ -18,6 +18,9 @@ inputs:
   DOCKER_ID:
     description: Docker ID for authentication
     required: true
+  HF_TOKEN:
+    description: Hugging Face token to also push the image to cr.hf.co (experimental)
+    required: false
 
 runs:
   using: composite
@@ -87,3 +90,39 @@ runs:
 
         bash .github/scripts/build_with_remote_buildkit.sh \
           ".ci/docker/${DOCKER_BUILD_DIR}/build.sh" "${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}" "${TAGS[@]}"
+
+    # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
+    # layers let it deduplicate what an image shares with its previous builds.
+    - name: Push image to Hugging Face (experimental)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.HF_TOKEN != ''
+      continue-on-error: true
+      env:
+        HF_TOKEN: ${{ inputs.HF_TOKEN }}
+        DOCKER_IMAGE_NAME: ${{ inputs.docker-image-name }}
+        DOCKER_IMAGE_PREFIX: ${{ inputs.custom-tag-prefix }}
+      shell: bash
+      run: |
+        set -eo pipefail
+
+        CI_FOLDER_SHA=$(git rev-parse HEAD:.ci/docker)
+        SRC="docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}"
+        REPO="cr.hf.co/pytorch/${DOCKER_IMAGE_NAME}"
+        DST="${REPO}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}"
+
+        echo "${HF_TOKEN}" | docker login cr.hf.co -u pytorch --password-stdin
+
+        # Pushes don't create the repo, so we create it manually (fails harmlessly).
+        curl -sf -X POST "https://huggingface.co/api/containers/pytorch/${DOCKER_IMAGE_NAME}" \
+          -H "Authorization: Bearer ${HF_TOKEN}" -H "Content-Type: application/json" \
+          -d '{"private": false}' >/dev/null || true
+
+        # Push the image built above (from Docker Hub) with uncompressed layers
+        mkdir -p hf-mirror
+        echo "FROM ${SRC}" > hf-mirror/Dockerfile
+        docker buildx build hf-mirror \
+          --builder remote-buildkit \
+          --provenance=false \
+          --output "type=image,name=${DST},push=true,compression=uncompressed,force-compression=true"
+
+        # Move the floating tag, as on Docker Hub
+        docker buildx imagetools create -t "${REPO}:${DOCKER_IMAGE_PREFIX}" "${DST}"
