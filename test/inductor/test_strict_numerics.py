@@ -804,6 +804,72 @@ def _flipped(x):
     return x.flip(0), x
 
 
+def _special_boundary_inputs(p):
+    if p.op_name == "erfcx":
+        centers = (400.0 / torch.arange(1, 101, dtype=torch.float64) - 4).to(p.dtype)
+        values = torch.cat((neighbors(centers, p.dtype), -centers))
+    else:
+        centers = torch.tensor(
+            [-8.0, -5.0, -0.0, 0.0, 1e-5, 5.0, 8.0, 88.0], dtype=p.dtype
+        ).view(torch.int32)
+        bits = centers[:, None] + torch.arange(-8, 9, dtype=torch.int32)
+        values = bits.flatten().view(p.dtype)
+    return (torch.cat((values.to(p.device), specials(p.dtype, p.device))),)
+
+
+def _narrow_inputs(p):
+    if p.operation != "cast":
+        return (exhaustive_16bit(p.dtype, p.device),)
+    midpoint = 1.0 + 2.0 ** (-(10 if p.dtype == torch.float16 else 7) - 1)
+    values = [midpoint - 2**-40, midpoint, midpoint + 2**-40]
+    return (
+        torch.tensor(
+            values + [-v for v in values], device=p.device, dtype=torch.float64
+        ),
+    )
+
+
+def _narrow_rounding(p, x):
+    aten = torch.ops.aten
+    tiny = torch.finfo(p.dtype).tiny * torch.finfo(p.dtype).eps
+    if p.operation == "cast":
+        results = (x.to(p.dtype),)
+    elif p.operation == "cube":
+        results = (x.pow(3),)
+    elif p.operation == "mse":
+        results = (aten.mse_loss.default(x, x.flip(0), 0),)
+    elif p.operation == "soft_margin":
+        results = (aten.soft_margin_loss.default(x, torch.ones_like(x), 0),)
+    elif p.operation == "binary_cross_entropy_with_logits":
+        target, weight, pos_weight = x.flip(0), x.roll(1), x.roll(2)
+        results = tuple(
+            aten.binary_cross_entropy_with_logits.default(x, target, w, pw, 0)
+            for w, pw in (
+                (None, None),
+                (weight, None),
+                (None, pos_weight),
+                (weight, pos_weight),
+            )
+        )
+        return results, tuple(result.double() for result in results)
+    elif p.operation == "smooth_l1":
+        results = tuple(
+            aten.smooth_l1_loss.default(x, x.flip(0), 0, beta)
+            for beta in (0.7, tiny, 1e100)
+        )
+    elif p.operation == "huber":
+        results = tuple(
+            aten.huber_loss.default(x, x.flip(0), 0, delta)
+            for delta in (0.7, tiny, 1e100)
+        )
+    else:
+        results = tuple(
+            aten.huber_loss_backward.default(x.roll(1), x, x.flip(0), 0, delta)
+            for delta in (0.7, tiny, 1e100)
+        )
+    return tuple(t for result in results for t in (result, result.double()))
+
+
 def _quotient_inputs(p):
     values = specials(p.dtype, p.device)
     other = 0.7 if p.scalar else values.repeat(values.numel())
@@ -836,6 +902,26 @@ STRICT_CASES += [
         ),
         dtypes=(torch.float32, torch.float64, *COMPLEX_DTYPES),
         grid={"numerics": STRICT_MODES},
+    ),
+    Case(
+        "special_function_boundaries",
+        _special_op,
+        _special_boundary_inputs,
+        dtypes=(torch.float32,),
+        grid={
+            "numerics": STRICT_MODES,
+            "op_name": (
+                "erfcx",
+                "i0",
+                "i1",
+                "modified_bessel_i0",
+                "modified_bessel_i1",
+                "bessel_j0",
+                "bessel_j1",
+                "bessel_y0",
+                "bessel_y1",
+            ),
+        },
     ),
     Case(
         "softshrink_backward_threshold",
@@ -900,6 +986,26 @@ STRICT_CASES += [
         lambda p: (torch.linspace(-10, 10, 1024, dtype=p.dtype, device=p.device),),
         dtypes=(torch.float32,),
         grid={"numerics": STRICT_MODES},
+    ),
+    Case(
+        "narrow_intermediate_rounding",
+        _narrow_rounding,
+        _narrow_inputs,
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+            "operation": (
+                "cast",
+                "cube",
+                "mse",
+                "soft_margin",
+                "smooth_l1",
+                "huber",
+                "huber_backward",
+                "binary_cross_entropy_with_logits",
+            ),
+        },
     ),
     Case(
         "quotient_specials",
