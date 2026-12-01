@@ -2365,6 +2365,14 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Race a few configs inside the R0_BLOCK group from
+    # heuristics/triton_codegen/reduction_rules.group_r0 against Inductor's own
+    # at the first call, and keep that group unless one of Inductor's configs
+    # outside it is faster by more than 10%. Not applied under batch_invariant.
+    reduction_rule_group: bool = (
+        os.environ.get("TORCHINDUCTOR_REDUCTION_RULE_GROUP", "0") == "1"
+    )
+
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
