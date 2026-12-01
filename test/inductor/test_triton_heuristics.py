@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -42,6 +43,7 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen.pointwise import ROCmPointwiseHeuristic
 from torch._inductor.heuristics.triton_codegen.reduction import (
     ReductionHeuristic,
     ROCmReductionHeuristic,
@@ -864,6 +866,93 @@ class TestTritonHeuristics(TestCase):
             {c.kwargs["XBLOCK"] for c in added},
             {c.kwargs["XBLOCK"] for c in base_configs},
         )
+
+    @staticmethod
+    def _rocm_codegen_config_cases(device):
+        """Config lists of the ROCm pointwise, reduction and persistent heuristics over a grid of shapes."""
+        pointwise = ROCmPointwiseHeuristic()
+        reduction = ROCmReductionHeuristic()
+        kwargs = {"triton_meta": {"device": device}}
+        config_fn = functools.partial(
+            triton_config, min_elem_per_thread=0, warp_size=device.warp_size
+        )
+        metas = ({}, {"max_autotune": True}, {"autotune_pointwise": False})
+        cases = []
+        for numel, meta in itertools.product((2**p for p in range(6, 29, 2)), metas):
+            bs = max(256, min(numel // 128, 1024))
+            size_hints = {"x": numel}
+            configs = pointwise.get_configs(
+                size_hints, bs, config_fn, [], inductor_meta=meta, **kwargs
+            )
+            cases.append(("pointwise", size_hints, meta, configs))
+        for (y, x), meta in itertools.product(((16, 4096), (4096, 64)), metas):
+            size_hints = {"y": y, "x": x}
+            configs = pointwise.get_configs(
+                size_hints, 1024, config_fn, [], inductor_meta=meta, **kwargs
+            )
+            cases.append(("pointwise", size_hints, meta, configs))
+        xs, rs = (1, 4096, 262144), (64, 256, 1024, 4096, 32768)
+        for x, r, hint, max_autotune in itertools.product(
+            xs, rs, ReductionHint, (False, True)
+        ):
+            size_hints = {"x": x, "r0_": r}
+            meta = {"reduction_hint": hint, "max_autotune": max_autotune}
+            configs = reduction.get_configs(
+                size_hints=size_hints, inductor_meta=meta, **kwargs
+            )
+            cases.append(("reduction", size_hints, meta, configs))
+            if r <= 4096:
+                configs = reduction.get_persistent_configs(
+                    size_hints=size_hints,
+                    reduction_hint=hint,
+                    inductor_meta=meta,
+                    **kwargs,
+                )
+                cases.append(("persistent", size_hints, meta, configs))
+        return [
+            (kind, size_hints, meta, [triton_config_to_hashable(c) for c in configs])
+            for kind, size_hints, meta, configs in cases
+        ]
+
+    @parametrize("cc", ("gfx950", "gfx942", "gfx1100"))
+    def test_rocm_gfx1250_configs_not_used_on_other_archs(self, cc):
+        warp_size = 32 if cc == "gfx1100" else 64
+        device = self._fake_rocm_device_properties()._replace(
+            cc=cc, major=int(cc[3:-2]), warp_size=warp_size
+        )
+        with patch.object(torch.version, "hip", "7.0.0"):
+            cases = self._rocm_codegen_config_cases(device)
+            pointwise_gate = f"{ROCmPointwiseHeuristic.__module__}.is_gfx1250_arch"
+            reduction_gate = f"{ROCmReductionHeuristic.__module__}._on_gfx1250"
+            with (
+                patch(pointwise_gate, return_value=False),
+                patch(reduction_gate, return_value=False),
+            ):
+                expected = self._rocm_codegen_config_cases(device)
+        self.assertEqual(cases, expected)
+
+    def test_rocm_gfx1250_configs_extend_wave32_lists(self):
+        # gfx1100 is another wave32 ROCm arch and does not take the gfx1250 path.
+        wave32 = self._fake_rocm_device_properties()._replace(
+            cc="gfx1100", major=11, warp_size=32
+        )
+        gfx1250 = wave32._replace(cc="gfx1250", major=12)
+        with patch.object(torch.version, "hip", "7.0.0"):
+            base = self._rocm_codegen_config_cases(wave32)
+            cases = self._rocm_codegen_config_cases(gfx1250)
+        self.assertEqual([c[:3] for c in cases], [c[:3] for c in base])
+        extended = 0
+        for case, base_case in zip(cases, base):
+            self.assertLessEqual(set(base_case[3]), set(case[3]), case[:3])
+            extended += len(set(case[3])) > len(set(base_case[3]))
+        self.assertGreater(extended, 0)
+        one_wave = triton_config_to_hashable(
+            triton.Config({"XBLOCK": 256}, num_warps=1, num_stages=1)
+        )
+        pointwise_4m = next(
+            c[3] for c in cases if c[:3] == ("pointwise", {"x": 2**22}, {})
+        )
+        self.assertIn(one_wave, pointwise_4m)
 
     def test_native_matmul_min_xblock_is_power_of_two(self):
         cfgs = _enforce_native_matmul_config_min_xblock(

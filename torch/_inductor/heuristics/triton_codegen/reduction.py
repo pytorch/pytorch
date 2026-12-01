@@ -422,7 +422,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         )
 
         return self._finalize_configs(
-            result_configs, make_config, size_hints, inductor_meta
+            result_configs, make_config, size_hints, inductor_meta, triton_meta
         )
 
     def get_persistent_configs(
@@ -610,7 +610,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive,
         )
 
-    def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
+    def _finalize_configs(
+        self, configs, make_config, size_hints, inductor_meta, triton_meta=None
+    ):
         """Post-process non-persistent configs."""
         return configs
 
@@ -797,7 +799,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
 
 @register_codegen_heuristic("reduction", "hip", register=torch.version.hip is not None)
 class ROCmReductionHeuristic(ReductionHeuristic):
-    """Reduction configs for ROCm/HIP devices."""
+    """Reduction configs for ROCm/HIP devices, with wave32 extras for gfx1250."""
 
     def _max_r0_block(self, device_major: int | None) -> int:
         # gfx major is not an NVIDIA SM version, so keep the default cap.
@@ -815,11 +817,29 @@ class ROCmReductionHeuristic(ReductionHeuristic):
         # HIP uses simple outer config (no outer_config_opt)
         return make_config(64, 8, register_intensive=register_intensive)
 
-    def _finalize_configs(self, configs, make_config, size_hints, inductor_meta):
+    def _finalize_configs(
+        self, configs, make_config, size_hints, inductor_meta, triton_meta=None
+    ):
         hip_configs = [
             make_config(1024, 8, num_warps=4, num_stages=1, waves_per_eu=2),
             make_config(512, 8, num_warps=4, num_stages=1, waves_per_eu=1),
         ]
+        if _on_gfx1250(triton_meta):
+            rnumel = math.prod(
+                size_hints[p] for p in size_hints if prefix_is_reduction(p)
+            )
+            if (
+                inductor_meta.get("reduction_hint") == ReductionHint.INNER
+                and "y" not in size_hints
+                and rnumel <= 4096
+            ):
+                # Short rows: one row per program on one or two waves, so few
+                # lanes per row, many elements per lane and no cross-wave
+                # reduction. Longer rows lose to the multi-wave configs.
+                # make_config clamps num_warps to at least 2.
+                for r_block, num_warps in ((2048, 2), (512, 1), (256, 1)):
+                    cfg = make_config(1, min(rnumel, r_block), num_warps=2)
+                    hip_configs.append(_with_num_warps(cfg, num_warps))
         configs.extend(hip_configs)
 
         max_persistent_rblock = inductor_meta.get("max_persistent_rblock", 0)
