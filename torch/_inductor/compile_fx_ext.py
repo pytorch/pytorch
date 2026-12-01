@@ -411,7 +411,7 @@ class _CapturedLogs:
     handlers: dict[str, logging.Handler] | None
     saved: dict[str, tuple[int, bool]]
     saved_log_state: torch._logging._internal.LogState | None
-    artifact_qnames: set[str]
+    artifact_qnames: OrderedSet[str]
 
     def __init__(self, state: _LoggerState) -> None:
         self.state = state
@@ -427,7 +427,7 @@ class _CapturedLogs:
         self.saved_log_state = None
         # Artifact loggers registered when applied; ones registered later were
         # configured from the parent's state and are reconfigured on remove.
-        self.artifact_qnames = set()
+        self.artifact_qnames = OrderedSet()
 
     def finish(self) -> list[logging.LogRecord]:
         if self.handlers is not None:
@@ -457,7 +457,7 @@ class _CapturedLogs:
         registered = torch._logging._internal.log_registry.get_artifact_log_qnames()
         for name in registered - self.artifact_qnames:
             _reconfigure_artifact_log(logging.getLogger(name))
-        self.artifact_qnames = set()
+        self.artifact_qnames = OrderedSet()
 
     def apply(self) -> None:
         from logging.handlers import QueueHandler
@@ -469,7 +469,7 @@ class _CapturedLogs:
         # are configured from the parent's state too.
         self.saved_log_state = torch._logging._internal._get_log_state()
         torch._logging._internal._set_log_state(self.state.log_state)
-        self.artifact_qnames = (
+        self.artifact_qnames = OrderedSet(
             torch._logging._internal.log_registry.get_artifact_log_qnames()
         )
         for name in _inductor_artifact_log_qnames():
