@@ -4798,14 +4798,11 @@ class SIMDScheduling(BaseScheduling):
             and config.multi_kernel_hints
             and not V.graph.cpp_wrapper
             and not V.graph.fx_wrapper
-            # The compile-time autotune block launches a multi-kernel once, so only the
-            # sub-kernel its example inputs dispatch to would be tuned (precompile sets it).
             and not config.triton.autotune_at_compile_time
             and not config.batch_invariant
             and len(kernels) == 1
         ):
-            # Tensor arguments exist only after codegen, so the first kernel supplies
-            # the shapes the keys are built from. Unwrapped 0-d CPU scalars pass .item().
+            # Unwrapped 0-d CPU scalars pass .item(), so omit them to match runtime keys.
             _, _, signature, _ = kernels[0].args.python_argdefs()
             shapes = [
                 V.graph.get_buffer(arg.buffer).get_size()
@@ -4814,70 +4811,44 @@ class SIMDScheduling(BaseScheduling):
                 and not should_unwrap_unspec_arg(arg.buffer)
             ]
             numels = (kernel_features.numel, kernel_features.reduction_numel)
-            active_numels = [
-                n
-                for prefix, n in kernels[0].numels.items()
-                if not prefix_is_reduction(prefix) or kernels[0].inside_reduction
-            ]
-            # With one dynamic symbol every hint gets its own key, and no numel
-            # like s0 - s1 collapses when its symbols are set to the hint.
             symbols = free_symbols(numels)
-            hint_keys: list[tuple[int, tuple[tuple[int, ...], ...]]] = []
+            hint_keys: dict[tuple[tuple[int, ...], ...], int] = {}
             if len(symbols) == 1 and free_symbols(shapes) == symbols:
-                # Skip a hint that empties a numel like s0 - 1024, or that grows one like
-                # s0**4 (duck sizing) past both int32 and the size this graph was traced at.
+                # Skip hints that empty a numel (s0 - 1024) or overflow int32 (s0**4).
                 limits = [
                     max(2**31 - 1, V.graph.sizevars.optimization_hint(n))
                     for n in numels
                 ]
-                seen_keys: set[tuple[tuple[int, ...], ...]] = set()
-                seen_size_hints: set[tuple[int, ...]] = set()
                 for hint in config.multi_kernel_hints:
-                    if not all(
+                    if all(
                         0 < V.graph.sizevars.optimization_hint_at(n, hint) <= limit
                         for n, limit in zip(numels, limits)
                     ):
-                        continue
-                    active_hints = [
-                        V.graph.sizevars.optimization_hint_at(n, hint)
-                        for n in active_numels
-                    ]
-                    if not all(h > 0 for h in active_hints):
-                        continue
-                    size_hints_key = tuple(next_power_of_2(h) for h in active_hints)
-                    key = tuple(
-                        tuple(
-                            V.graph.sizevars.optimization_hint_at(s, hint)
-                            for s in shape
+                        key = tuple(
+                            tuple(
+                                V.graph.sizevars.optimization_hint_at(s, hint)
+                                for s in shape
+                            )
+                            for shape in shapes
                         )
-                        for shape in shapes
-                    )
-                    if key in seen_keys or size_hints_key in seen_size_hints:
-                        continue
-                    seen_keys.add(key)
-                    seen_size_hints.add(size_hints_key)
-                    hint_keys.append((hint, key))
-                # Fewer than two distinct kernels would only pay dispatch with nothing to choose.
-                if len(hint_keys) < 2:
-                    hint_keys = []
-            kernel_kwargs: dict[str, Any] = {
-                "features": kernel_features,
-                "tiling_scores": kernels[0].tiling_scores,
-            }
-            for i, (hint, key) in enumerate(hint_keys):
-                if i == 0:
-                    kernel = kernels[0]
-                    kernel.hint_override = hint
-                else:
-                    # hint_override only changes size_hints, so this is one kernel.
-                    (kernel,) = self.create_kernel_choices(
-                        kernel_features,
-                        [kernels[0].tiling],
-                        {**kernel_kwargs, "hint_override": hint},
-                    )
-                    self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-                kernels_by_shape[key] = kernel
-            if kernels_by_shape:
+                        hint_keys.setdefault(key, hint)
+            if len(hint_keys) >= 2:
+                kernel_kwargs: dict[str, Any] = {
+                    "features": kernel_features,
+                    "tiling_scores": kernels[0].tiling_scores,
+                }
+                for i, (key, hint) in enumerate(hint_keys.items()):
+                    if i == 0:
+                        kernel = kernels[0]
+                        kernel.hint_override = hint
+                    else:
+                        (kernel,) = self.create_kernel_choices(
+                            kernel_features,
+                            [kernels[0].tiling],
+                            {**kernel_kwargs, "hint_override": hint},
+                        )
+                        self.codegen_node_schedule_with_kernel(node_schedule, kernel)
+                    kernels_by_shape[key] = kernel
                 kernels = list(kernels_by_shape.values())
         self._define_node_schedule_kernels(kernels, node_schedule)
 

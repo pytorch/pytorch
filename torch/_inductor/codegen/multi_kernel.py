@@ -626,35 +626,44 @@ class SizeHintMultiKernelCall(MultiKernelCall):
     with the heuristic being log2 l1 distance between the pre-generated / runtime input & output shapes.
     """
 
-    _MAX_SHAPE_CACHE_SIZE = 1024
-
     def __init__(self, multi_kernel_name, kernels, arg_index):
         super().__init__(multi_kernel_name, list(kernels.values()), arg_index)
         self._kernel_hints = list(kernels.keys())
-
-        # Bounded cache keyed by only the tensor dimensions that vary across hints.
-        self._shape_cache: dict[tuple[int, ...], int] = {}
         non_none = [h for h in self._kernel_hints if h is not None]
-        varying_coords: list[tuple[int, int]] = []
-        if len(non_none) >= 2:
-            for t in range(min(len(h) for h in non_none)):
-                for d in range(min(len(h[t]) for h in non_none)):
-                    v0 = non_none[0][t][d]
-                    if any(h[t][d] != v0 for h in non_none[1:]):
-                        varying_coords.append((t, d))
-        self._varying_coords = tuple(varying_coords)
-        self._hint_log_coords = tuple(
+        self._varying_coords = tuple(
+            (t, d)
+            for t in range(min((len(h) for h in non_none), default=0))
+            for d in range(min((len(h[t]) for h in non_none), default=0))
+            if len(non_none) >= 2
+            and any(h[t][d] != non_none[0][t][d] for h in non_none[1:])
+        )
+        hint_logs = tuple(
             None
             if key is None
             else tuple(
                 math.log2(key[t][d]) if key[t][d] > 0 else -1.0
-                for t, d in varying_coords
+                for t, d in self._varying_coords
             )
             for key in self._kernel_hints
         )
-        self._default_kernel = next(
+        default_kernel = next(
             (i for i, k in enumerate(self._kernel_hints) if k is not None), 0
         )
+
+        # Bounded cache keyed only on dims that vary across hints; closure avoids a self cycle.
+        @functools.lru_cache(maxsize=1024)
+        def pick(key: tuple[int, ...]) -> int:
+            rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
+            return min(
+                (
+                    (sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs)), i)
+                    for i, hlogs in enumerate(hint_logs)
+                    if hlogs is not None
+                ),
+                default=(0.0, default_kernel),
+            )[1]
+
+        self._pick = pick
         self._runs: tuple[Any, ...] | None = None
         self._varying_arg_dims: tuple[tuple[int, int], ...] = ()
         self._identity_args = False
@@ -664,59 +673,27 @@ class SizeHintMultiKernelCall(MultiKernelCall):
         # for kernels loaded from the FX graph cache, whose JITFunction has no hash lock.
         pass
 
-    def _init_dispatch(self, args) -> tuple[Any, ...]:
-        runs = tuple(k.run for k in self.kernels)
-        self._runs = runs
-        tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
-        self._varying_arg_dims = tuple(
-            (tensor_pos[t], d) for t, d in self._varying_coords if t < len(tensor_pos)
-        )
-        n = len(args)
-        self._identity_args = (
-            hasattr(V.graph, "cpp_wrapper") and V.graph.cpp_wrapper
-        ) or all(
-            len(slices) == 1 and slices[0] == slice(0, n)
-            for slices in self.arg_index.values()
-        )
-        return runs
-
-    def _select_kernel_by_key(self, key: tuple[int, ...]) -> int:
-        rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
-        best_dist = float("inf")
-        picked = self._default_kernel
-        for idx, hlogs in enumerate(self._hint_log_coords):
-            if hlogs is None:
-                continue
-            dist = 0.0
-            for lx, ly in zip(rlogs, hlogs):
-                dist += abs(lx - ly)
-            if dist < best_dist:
-                best_dist = dist
-                picked = idx
-        return picked
-
     def run(self, *args, **kwargs):
         runs = self._runs
         if runs is None:
-            runs = self._init_dispatch(args)
+            runs = self._runs = tuple(k.run for k in self.kernels)
+            tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
+            self._varying_arg_dims = tuple(
+                (tensor_pos[t], d)
+                for t, d in self._varying_coords
+                if t < len(tensor_pos)
+            )
+            n = len(args)
+            self._identity_args = (
+                hasattr(V.graph, "cpp_wrapper") and V.graph.cpp_wrapper
+            ) or all(
+                len(slices) == 1 and slices[0] == slice(0, n)
+                for slices in self.arg_index.values()
+            )
 
-        if not self._varying_arg_dims:
-            picked = self._default_kernel
-        else:
-            key = tuple([args[p].shape[d] for p, d in self._varying_arg_dims])
-            picked = self._shape_cache.get(key)
-            if picked is None:
-                picked = self._select_kernel_by_key(key)
-                if len(self._shape_cache) >= self._MAX_SHAPE_CACHE_SIZE:
-                    del self._shape_cache[next(iter(self._shape_cache))]
-                self._shape_cache[key] = picked
-                log.debug(
-                    "selected %dth sub-kernel in %s for shape %s",
-                    picked,
-                    self.multi_kernel_name,
-                    key,
-                )
-
+        picked = self._pick(
+            tuple([args[p].shape[d] for p, d in self._varying_arg_dims])
+        )
         # pyrefly: ignore [bad-assignment]
         self.picked_kernel = picked
         if not self._recorded:
@@ -729,5 +706,4 @@ class SizeHintMultiKernelCall(MultiKernelCall):
         if self._identity_args:
             runs[picked](*args, **kwargs)
         else:
-            filtered_args = self._get_filtered_args(args, picked)
-            runs[picked](*filtered_args, **kwargs)
+            runs[picked](*self._get_filtered_args(args, picked), **kwargs)

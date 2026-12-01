@@ -392,13 +392,14 @@ class MultiKernelTest(TestCase):
         s = torch.tensor(2.0, device="cpu")
         with unittest.mock.patch.object(SizeHintMultiKernelCall, "run", recording_run):
             compiled_fn = torch.compile(f)
-            for n in config.multi_kernel_hints:
+            for idx, n in enumerate(config.multi_kernel_hints):
+                picked.clear()
                 x = torch.randn(1024, n, device=GPU_TYPE)
-                if n == config.multi_kernel_hints[0]:
+                if idx == 0:
                     torch._dynamo.mark_dynamic(x, 1)
                 self.assertEqual(f(s, x), compiled_fn(s, x), atol=1e-3, rtol=1e-4)
-
-        self.assertEqual(picked, [0, 1, 2])
+                self.assertTrue(picked)
+                self.assertEqual(set(picked), {idx})
 
     @requires_triton()
     @config.patch({"triton.multi_kernel": 0, "batch_invariant": True})
