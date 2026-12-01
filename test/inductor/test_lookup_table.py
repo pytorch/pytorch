@@ -250,6 +250,21 @@ class TestLookupTableCuda(BaseLookupTableTest):
                 test_choices.lookup_template_configs(kernel_inputs, "mm", ["triton"])
             self.assertIn("missing required 'template_id' field", str(cm.exception))
 
+    def test_cpu_input_returns_empty(self, device):
+        """Test that CPU tensor input returns empty dict while the table is active"""
+        cuda_inputs = self.create_mock_mm_kernel_inputs(device=device)
+        table_key = self.create_lookup_key("mm", cuda_inputs)
+        self.assertIsNotNone(table_key)
+        self.assertIsNone(LookupTableChoices._get_device_key(torch.device("cpu")))
+
+        cpu_inputs = self.create_mock_mm_kernel_inputs(device=torch.device("cpu"))
+        lookup_table_data = {table_key: [self.create_config("triton")]}
+
+        with patch.object(inductor_config.lookup_table, "table", lookup_table_data):
+            test_choices = LookupTableChoices()
+            result = test_choices.lookup_template_configs(cpu_inputs, "mm", ["triton"])
+            self.assertEqual(result, {})  # CPU inputs have no device key
+
     def test_multiple_calls_work(self, device):
         """Test that calling lookup functions multiple times works correctly"""
         kernel_inputs = self.create_mock_mm_kernel_inputs(device=device)
@@ -599,25 +614,6 @@ class TestLookupTableCuda(BaseLookupTableTest):
                 ),
             )
 
-    def test_make_lookup_key_variants(self, device):
-        """Test the make_lookup_key_variants helper function"""
-        kernel_inputs = self.create_mock_mm_kernel_inputs(device=device)
-
-        test_choices = LookupTableChoices()
-        device_key, device_agnostic_key = test_choices.make_lookup_key_variants(
-            kernel_inputs, "mm"
-        )
-
-        # Both should be strings
-        self.assertIsInstance(device_key, str)
-        self.assertIsInstance(device_agnostic_key, str)
-
-        # Device key should be longer (contains device info)
-        self.assertGreater(len(device_key), len(device_agnostic_key))
-
-        # Device-agnostic key should be contained in device key (as a substring after device part)
-        self.assertIn(device_agnostic_key.split("+mm")[0], device_key)
-
     def test_device_key_priority(self, device):
         """Test that device-specific keys take priority over device-agnostic keys"""
         kernel_inputs = self.create_mock_mm_kernel_inputs(device=device)
@@ -662,20 +658,24 @@ class TestLookupTableCuda(BaseLookupTableTest):
                 "Should use device-specific config when both exist",
             )
 
-    def test_cpu_input_returns_empty(self, device):
-        """Test that CPU tensor input returns empty dict while the table is active"""
-        cuda_inputs = self.create_mock_mm_kernel_inputs(device=device)
-        table_key = self.create_lookup_key("mm", cuda_inputs)
-        self.assertIsNotNone(table_key)
-        self.assertIsNone(LookupTableChoices._get_device_key(torch.device("cpu")))
+    def test_make_lookup_key_variants(self, device):
+        """Test the make_lookup_key_variants helper function"""
+        kernel_inputs = self.create_mock_mm_kernel_inputs(device=device)
 
-        cpu_inputs = self.create_mock_mm_kernel_inputs(device=torch.device("cpu"))
-        lookup_table_data = {table_key: [self.create_config("triton")]}
+        test_choices = LookupTableChoices()
+        device_key, device_agnostic_key = test_choices.make_lookup_key_variants(
+            kernel_inputs, "mm"
+        )
 
-        with patch.object(inductor_config.lookup_table, "table", lookup_table_data):
-            test_choices = LookupTableChoices()
-            result = test_choices.lookup_template_configs(cpu_inputs, "mm", ["triton"])
-            self.assertEqual(result, {})  # CPU inputs have no device key
+        # Both should be strings
+        self.assertIsInstance(device_key, str)
+        self.assertIsInstance(device_agnostic_key, str)
+
+        # Device key should be longer (contains device info)
+        self.assertGreater(len(device_key), len(device_agnostic_key))
+
+        # Device-agnostic key should be contained in device key (as a substring after device part)
+        self.assertIn(device_agnostic_key.split("+mm")[0], device_key)
 
 
 class UnifiedModel(nn.Module):
