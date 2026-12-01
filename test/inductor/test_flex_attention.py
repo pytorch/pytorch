@@ -69,6 +69,7 @@ from torch.testing._internal.common_device_type import (
     e4m3_type,
     flex_attention_supported_platform as supported_platform,
     instantiate_device_type_tests,
+    IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED,
     IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED as TEST_ON_CPU,
     IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED as TEST_ON_XPU,
@@ -5617,113 +5618,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @supported_platform
     @skip_on_cpu
     @skip_on_mps
-    @skip_on_xpu
-    def test_flex_flash_honors_sparse_metadata_with_trivial_mask(self, device):
-        """FLASH should honor BlockMask metadata without relying on mask_mod."""
-        from torch._inductor.kernel.flex.flex_flash_attention import (
-            ensure_flash_available,
-        )
-
-        if not ensure_flash_available():
-            self.skipTest("flash-attn-4 is not available")
-        if torch.cuda.get_device_capability(device)[0] not in (10, 11):
-            self.skipTest("FA4 sparse block path in this test targets SM100+")
-
-        torch.manual_seed(0)
-        batch = 1
-        heads = 1
-        q_blocks = 2
-        kv_blocks = 2
-        q_block_size = 256
-        kv_block_size = 128
-        head_dim = 128
-        top_k = 1
-        q = torch.randn(
-            batch,
-            heads,
-            q_blocks * q_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        k = torch.randn(
-            batch,
-            heads,
-            kv_blocks * kv_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-        v = torch.randn(
-            batch,
-            heads,
-            kv_blocks * kv_block_size,
-            head_dim,
-            device=device,
-            dtype=torch.bfloat16,
-        )
-
-        selected = torch.tensor(
-            [[[[0], [1]]]],
-            device=device,
-            dtype=torch.int32,
-        )
-        num_blocks = torch.full(
-            selected.shape[:-1], top_k, device=device, dtype=torch.int32
-        )
-        zero_num_blocks = torch.zeros_like(num_blocks)
-        zero_indices = torch.zeros(
-            *selected.shape[:-1], kv_blocks, device=device, dtype=torch.int32
-        )
-        sparse_indices = torch.zeros_like(zero_indices)
-        sparse_indices[..., :top_k] = selected
-
-        block_map = torch.zeros(
-            batch, heads, q_blocks, kv_blocks, device=device, dtype=torch.bool
-        )
-        block_map.scatter_(-1, selected.long(), True)
-        dense_mask = block_map.repeat_interleave(q_block_size, -2).repeat_interleave(
-            kv_block_size, -1
-        )
-        ref = (
-            torch.softmax(
-                (q @ k.transpose(-2, -1) / math.sqrt(head_dim)).masked_fill(
-                    ~dense_mask, -float("inf")
-                ),
-                dim=-1,
-            )
-            @ v
-        )
-
-        block_masks = {
-            "full": BlockMask.from_kv_blocks(
-                kv_num_blocks=zero_num_blocks,
-                kv_indices=zero_indices,
-                full_kv_num_blocks=num_blocks,
-                full_kv_indices=sparse_indices,
-                BLOCK_SIZE=(q_block_size, kv_block_size),
-                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
-            ),
-            "partial": BlockMask.from_kv_blocks(
-                kv_num_blocks=num_blocks,
-                kv_indices=sparse_indices,
-                BLOCK_SIZE=(q_block_size, kv_block_size),
-                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
-            ),
-        }
-        flash = torch.compile(
-            functools.partial(flex_attention, kernel_options={"BACKEND": "FLASH"}),
-            dynamic=False,
-        )
-        for name, block_mask in block_masks.items():
-            with self.subTest(name=name):
-                out = flash(q, k, v, block_mask=block_mask)
-                torch.cuda.synchronize()
-                self.assertEqual(out, ref, atol=5e-2, rtol=5e-2)
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps
     def test_backend_auto_matches_triton_large(self, device):
         """BACKEND='AUTO' should follow Triton heuristics on large shapes."""
         make_tensor = functools.partial(
@@ -5804,35 +5698,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
         self.assertEqual(decode_out.shape, (1, 2, 64, 64))
         torch.testing.assert_close(default_out, decode_out, atol=3e-3, rtol=3e-3)
-
-    def test_unbacked_flex_decoding_eligibility_falls_back(self, device):
-        from torch._inductor.kernel.flex.flex_decoding import _use_flex_decoding
-        from torch._inductor.sizevars import SizeVarAllocator
-        from torch._inductor.virtualized import V
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        class FakeBuffer:
-            def __init__(self, size):
-                self.size = size
-
-            def get_size(self):
-                return self.size
-
-        shape_env = ShapeEnv()
-        seq_len = shape_env.create_unbacked_symint().node.expr
-        shape_env.var_to_hint_override[seq_len] = 64
-        graph = mock.Mock(sizevars=SizeVarAllocator(shape_env))
-
-        with V.set_graph_handler(graph):
-            self.assertFalse(
-                _use_flex_decoding(
-                    FakeBuffer([1, 2, seq_len, 64]),
-                    FakeBuffer([1, 1, 1, 1]),
-                    FakeBuffer([1, 2, seq_len, 64]),
-                    {},
-                    False,
-                )
-            )
 
     def test_backward_fake_symbolic_query_key_batch_metadata(self, device):
         from torch._dynamo.source import LocalSource
@@ -7792,24 +7657,6 @@ class GraphModule(torch.nn.Module):
         else:
             FileCheck().check_not("PARTITION_SIZE").run(code[0])
 
-    @supported_platform
-    @skip_on_cuda
-    def test_cpu_error_message_return_lse(self, device):
-        make_tensor = functools.partial(
-            torch.randn,
-            (2, 2, 128, 16),
-            device="cpu",
-            dtype=torch.float32,
-            requires_grad=False,
-        )
-        query, key, value = make_tensor(), make_tensor(), make_tensor()
-        attention = torch.compile(flex_attention)
-        with self.assertRaisesRegex(
-            torch._inductor.exc.InductorError,
-            r"NotImplementedError: torch.compile on CPU only supports inference and `return_lse` is not supported yet.",
-        ):
-            attention(query, key, value, return_lse=True)
-
     @skipIfCppFakeTensor("no nested tensor support")
     @supported_platform
     @skip_on_cpu
@@ -9413,20 +9260,6 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
             expected_shape,
             lambda msg: f"{msg}\nExpected output shape {expected_shape}, but got {result.shape}",
         )
-
-    @supported_platform
-    @skip_on_xpu
-    @skip_on_mps  # uses torch.cuda.CUDAGraph; CUDA-only
-    def test_create_is_cuda_graphable(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        g = torch.cuda.CUDAGraph()
-
-        with torch.cuda.graph(g):
-            create_block_mask(mask_mod, None, None, 256, 256)
-
-        g.replay()
 
     @common_utils.parametrize("compile", [False, True])
     @supported_platform
@@ -11773,6 +11606,31 @@ class TestLearnableBiases(InductorTestCase):
             )
 
 
+class TestFlexAttentionCpu(InductorTestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @supported_platform
+    @unittest.skipUnless(
+        IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED,
+        "requires a CPU flex attention platform",
+    )
+    def test_cpu_error_message_return_lse(self):
+        make_tensor = functools.partial(
+            torch.randn,
+            (2, 2, 128, 16),
+            device="cpu",
+            dtype=torch.float32,
+            requires_grad=False,
+        )
+        query, key, value = make_tensor(), make_tensor(), make_tensor()
+        attention = torch.compile(flex_attention)
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            r"NotImplementedError: torch.compile on CPU only supports inference and `return_lse` is not supported yet.",
+        ):
+            attention(query, key, value, return_lse=True)
+
+
 class TestFlexAttentionCuda(InductorTestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -12113,7 +11971,171 @@ class TestFlexAttentionCuda(InductorTestCase):
             )
 
 
+class TestFlexAttentionFlashCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps
+    @skip_on_xpu
+    def test_flex_flash_honors_sparse_metadata_with_trivial_mask(self, device):
+        """FLASH should honor BlockMask metadata without relying on mask_mod."""
+        from torch._inductor.kernel.flex.flex_flash_attention import (
+            ensure_flash_available,
+        )
+
+        if not ensure_flash_available():
+            self.skipTest("flash-attn-4 is not available")
+        if torch.cuda.get_device_capability(device)[0] not in (10, 11):
+            self.skipTest("FA4 sparse block path in this test targets SM100+")
+
+        torch.manual_seed(0)
+        batch = 1
+        heads = 1
+        q_blocks = 2
+        kv_blocks = 2
+        q_block_size = 256
+        kv_block_size = 128
+        head_dim = 128
+        top_k = 1
+        q = torch.randn(
+            batch,
+            heads,
+            q_blocks * q_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        k = torch.randn(
+            batch,
+            heads,
+            kv_blocks * kv_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        v = torch.randn(
+            batch,
+            heads,
+            kv_blocks * kv_block_size,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+
+        selected = torch.tensor(
+            [[[[0], [1]]]],
+            device=device,
+            dtype=torch.int32,
+        )
+        num_blocks = torch.full(
+            selected.shape[:-1], top_k, device=device, dtype=torch.int32
+        )
+        zero_num_blocks = torch.zeros_like(num_blocks)
+        zero_indices = torch.zeros(
+            *selected.shape[:-1], kv_blocks, device=device, dtype=torch.int32
+        )
+        sparse_indices = torch.zeros_like(zero_indices)
+        sparse_indices[..., :top_k] = selected
+
+        block_map = torch.zeros(
+            batch, heads, q_blocks, kv_blocks, device=device, dtype=torch.bool
+        )
+        block_map.scatter_(-1, selected.long(), True)
+        dense_mask = block_map.repeat_interleave(q_block_size, -2).repeat_interleave(
+            kv_block_size, -1
+        )
+        ref = (
+            torch.softmax(
+                (q @ k.transpose(-2, -1) / math.sqrt(head_dim)).masked_fill(
+                    ~dense_mask, -float("inf")
+                ),
+                dim=-1,
+            )
+            @ v
+        )
+
+        block_masks = {
+            "full": BlockMask.from_kv_blocks(
+                kv_num_blocks=zero_num_blocks,
+                kv_indices=zero_indices,
+                full_kv_num_blocks=num_blocks,
+                full_kv_indices=sparse_indices,
+                BLOCK_SIZE=(q_block_size, kv_block_size),
+                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
+            ),
+            "partial": BlockMask.from_kv_blocks(
+                kv_num_blocks=num_blocks,
+                kv_indices=sparse_indices,
+                BLOCK_SIZE=(q_block_size, kv_block_size),
+                seq_lengths=(q_blocks * q_block_size, kv_blocks * kv_block_size),
+            ),
+        }
+        flash = torch.compile(
+            functools.partial(flex_attention, kernel_options={"BACKEND": "FLASH"}),
+            dynamic=False,
+        )
+        for name, block_mask in block_masks.items():
+            with self.subTest(name=name):
+                out = flash(q, k, v, block_mask=block_mask)
+                torch.cuda.synchronize()
+                self.assertEqual(out, ref, atol=5e-2, rtol=5e-2)
+
+
+class TestBlockMaskCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @supported_platform
+    @skip_on_xpu
+    @skip_on_mps  # uses torch.cuda.CUDAGraph; CUDA-only
+    def test_create_is_cuda_graphable(self, device):
+        def mask_mod(b, h, q, kv):
+            return q >= kv
+
+        g = torch.cuda.CUDAGraph()
+
+        with torch.cuda.graph(g):
+            create_block_mask(mask_mod, None, None, 256, 256)
+
+        g.replay()
+
+
+class TestFlexDecodingEligibility(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_unbacked_flex_decoding_eligibility_falls_back(self):
+        from torch._inductor.kernel.flex.flex_decoding import _use_flex_decoding
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        class FakeBuffer:
+            def __init__(self, size):
+                self.size = size
+
+            def get_size(self):
+                return self.size
+
+        shape_env = ShapeEnv()
+        seq_len = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[seq_len] = 64
+        graph = mock.Mock(sizevars=SizeVarAllocator(shape_env))
+
+        with V.set_graph_handler(graph):
+            self.assertFalse(
+                _use_flex_decoding(
+                    FakeBuffer([1, 2, seq_len, 64]),
+                    FakeBuffer([1, 1, 1, 1]),
+                    FakeBuffer([1, 2, seq_len, 64]),
+                    {},
+                    False,
+                )
+            )
+
+
 instantiate_device_type_tests(TestFlexAttentionCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestFlexAttentionFlashCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestBlockMaskCuda, globals(), only_for="cuda")
 
 instantiate_device_type_tests(
     TestFlexAttention,
