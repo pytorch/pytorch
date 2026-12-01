@@ -65,6 +65,15 @@ class CUDACombinedScheduling(BaseScheduling):
     def get_backend_features(self, device: torch.device) -> OrderedSet[BackendFeature]:
         return self._triton_scheduling.get_backend_features(device)
 
+    def get_region_fusion_plan(self, node1, node2):
+        backend = self.choose_node_backend(node1)
+        if backend is not self.choose_node_backend(node2):
+            return None
+        return backend.get_region_fusion_plan(node1, node2)
+
+    def prepare_codegen_node(self, node):
+        self.choose_node_backend(node).prepare_codegen_node(node)
+
     def has_sub_parent_epilogue(self, nodes: Sequence[BaseSchedulerNode]) -> bool:
         return self._triton_scheduling.has_sub_parent_epilogue(nodes)
 
