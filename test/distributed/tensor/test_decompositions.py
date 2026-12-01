@@ -1,12 +1,24 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+
 import torch
 import torch.distributed as dist
 from torch._decomp import register_decomposition
-from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor
+from torch.distributed.tensor._decompositions import DecompShardingStrategy
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+from torch.distributed.tensor._op_schema import OpSchema
+from torch.distributed.tensor._ops._math_ops import _NormPartial
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
 from torch.distributed.tensor.placement_types import (
+    _MaskPartial,
     _StridedShard,
     Partial,
     Replicate,
@@ -269,6 +281,161 @@ class TestDecompSharding(TestCase):
         out = aten._fft_c2c.default(x, [1], 0, True)
         self.assertEqual(out.placements, (Replicate(),))
 
+    def test_decomp_strategy_independent_of_hash_seed(self):
+        """
+        Partial hashes its reduce_op string, so its hash changes with
+        PYTHONHASHSEED, which torchrun does not fix across ranks. Every case
+        below ties several decomposition-derived strategies, so the candidate
+        order breaks the tie: each process must pick the same strategy, and it
+        must neither raise nor return wrong values (addmv raises if a Partial
+        candidate comes before Replicate). The first two cases have no Partial
+        with a seed-dependent hash (the second has a _NormPartial) and keep the
+        plain set order. The expected lines pin each plan (placements,
+        collectives, values), so they also catch a change to placement hashing
+        that moves these tie-breaks.
+        """
+        script = textwrap.dedent(
+            """
+            import torch
+            import torch.distributed as dist
+            from torch.distributed._local_tensor import LocalTensorMode, rank_map
+            from torch.distributed.device_mesh import init_device_mesh
+            from torch.distributed.tensor import distribute_tensor, DTensor
+            from torch.distributed.tensor.debug import CommDebugMode
+            from torch.distributed.tensor.placement_types import (
+                _StridedShard,
+                Partial,
+                Replicate,
+                Shard,
+            )
+            from torch.testing._internal.distributed.fake_pg import FakeStore
+
+            def check(op, args, expected):
+                try:
+                    with CommDebugMode() as comm_mode:
+                        out = op(*args)
+                    full = out.full_tensor()
+                except RuntimeError as e:
+                    print(e)
+                    return
+                ranks = full._local_tensors.values()
+                ok = all(torch.allclose(t, expected) for t in ranks)
+                print(out.placements, comm_mode.get_total_counts(), ok)
+
+            torch.manual_seed(0)
+            x, y, v = torch.randn(8, 8), torch.randn(5, 8), torch.randn(8)
+            bias, mat, vec = torch.randn(1), torch.randn(5, 10), torch.randn(10)
+            dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+            with LocalTensorMode(4):
+                mesh = init_device_mesh("cpu", (4,))
+                ss = [_StridedShard(0, split_factor=2)]
+                strided = distribute_tensor(x, mesh, ss, src_data_rank=None)
+                strided_bias = distribute_tensor(bias, mesh, ss, src_data_rank=None)
+                sharded = distribute_tensor(x, mesh, [Shard(0)])
+                sharded_vec = distribute_tensor(vec, mesh, [Shard(0)])
+                replicated = distribute_tensor(x, mesh, [Replicate()])
+                check(torch.polar, (strided, sharded), torch.polar(x, x))
+                norm = torch.linalg.vector_norm(sharded, ord=1, dim=0)
+                strided_v = distribute_tensor(v, mesh, ss, src_data_rank=None)
+                dense_norm = torch.linalg.vector_norm(x, ord=1, dim=0)
+                check(torch.vdot, (norm, strided_v), torch.vdot(dense_norm, v))
+                for reduce_op, scale in (("sum", 10), ("avg", 2.5)):
+
+                    def pending(t):
+                        local = rank_map(lambda r: t * (r + 1) / scale)
+                        return DTensor.from_local(
+                            local, mesh, [Partial(reduce_op)], run_check=False
+                        )
+
+                    partial = pending(x)
+                    check(torch.polar, (strided, partial), torch.polar(x, x))
+                    check(torch.polar, (partial, strided), torch.polar(x, x))
+                    check(torch.polar, (replicated, partial), torch.polar(x, x))
+                    args = (strided_bias, pending(mat), sharded_vec)
+                    check(torch.addmv, args, torch.addmv(bias, mat, vec))
+                mesh = init_device_mesh("cpu", (2, 2))
+                placements = [Shard(0), _StridedShard(1, split_factor=2)]
+                dy = distribute_tensor(y, mesh, placements)
+                for reduced, dense in ((dy.amax(0), y.amax(0)), (dy.sum(0), y.sum(0))):
+                    check(torch.polar, (reduced, reduced), torch.polar(dense, dense))
+            """
+        )
+        outputs = []
+        for seed in (0, 1, 8):
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env={**os.environ, "PYTHONHASHSEED": str(seed)},
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            outputs.append(proc.stdout)
+        expected = [
+            "(Shard(dim=0),) 1 True",
+            "(Replicate(),) 2 True",
+            "(_StridedShard(dim=0, sf=2),) 1 True",
+            "(_StridedShard(dim=0, sf=2),) 1 True",
+            "(Replicate(),) 1 True",
+            "(Replicate(),) 3 True",
+            "(_StridedShard(dim=0, sf=2),) 1 True",
+            "(_StridedShard(dim=0, sf=2),) 1 True",
+            "(Replicate(),) 1 True",
+            "(Replicate(),) 3 True",
+            "(_StridedShard(dim=0, sf=2), _StridedShard(dim=0, sf=2)) 4 True",
+            "(_StridedShard(dim=0, sf=2), _StridedShard(dim=0, sf=2)) 4 True",
+        ]
+        for output in outputs:
+            self.assertEqual(output.splitlines(), expected)
+
+    def test_decomp_candidates_try_seed_dependent_partials_last(self):
+        """
+        Partial and _MaskPartial hash differently in every process, so each
+        input tries them after the hash-ordered set, in the order the inputs
+        list them. _NormPartial hashes its norm type, the same in every process,
+        so it stays in the set.
+        """
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size))
+        meta = TensorMeta(torch.Size([8]), (1,), torch.float32)
+        orders = ([Partial("avg"), Partial("sum")], [Partial("sum"), Partial("avg")])
+        for partials in orders:
+            placements = [*partials, _NormPartial(2)]
+            specs = tuple(DTensorSpec(mesh, (p,), tensor_meta=meta) for p in placements)
+            schema = OpSchema(torch.ops.aten.addcmul.default, specs, {})
+            candidates = DecompShardingStrategy._get_candidate_placements(schema)
+            for i in range(len(specs)):
+                options = list(dict.fromkeys(c[i] for c in candidates))
+                self.assertEqual(options[-2:], partials)
+                self.assertIn(_NormPartial(2), options[:-2])
+
+    def test_decomp_strategy_independent_of_mask_partial_identity(self):
+        """
+        _MaskPartial hashes the identity of its mask buffer, and each rank builds
+        its own. Reduce-scattering the (8, 8) output to Shard(0) or Shard(1)
+        costs the same, so the candidate order breaks the tie and must not
+        depend on the mask: every mask is kept alive to get a distinct id.
+        """
+        mesh = DeviceMesh("cpu", torch.arange(self.world_size).reshape(2, 2))
+        meta = TensorMeta(torch.Size([8, 8, 1]), (8, 1, 1), torch.float32)
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        masks = []
+        choices = set()
+        for _ in range(64):
+            masks.append(_MaskPartial(offset_shape=meta.shape, offset_dim=0))
+            spec = DTensorSpec(mesh, (Shard(1), masks[-1]), tensor_meta=meta)
+            schema = OpSchema(torch.ops.aten.squeeze_copy.dim, (spec, 2), {})
+            output_sharding = propagator.propagate_op_sharding_non_cached(schema)
+            redistribute_schema = output_sharding.redistribute_schema
+            self.assertIsNotNone(redistribute_schema)
+            choices.add(
+                (
+                    str(output_sharding.output_spec.placements),
+                    str(redistribute_schema.args_spec[0].placements),
+                )
+            )
+        placements = "(Shard(dim=1), Shard(dim=0))"
+        self.assertEqual(choices, {(placements, placements)})
+
 
 class TestDecompShardingWithComms(DTensorContinuousTestBase):
     world_size = NUM_DEVICES
@@ -321,6 +488,36 @@ class TestDecompShardingWithComms(DTensorContinuousTestBase):
         expected_dim1 = torch.aminmax(t, dim=1)
         self.assertTrue(torch.equal(result_dim1.min.full_tensor(), expected_dim1.min))
         self.assertTrue(torch.equal(result_dim1.max.full_tensor(), expected_dim1.max))
+
+    @unittest.skipIf(NUM_DEVICES != 4, "needs 4 ranks for a 2x2 mesh")
+    @with_comms
+    def test_decomp_strategy_same_on_all_ranks_for_mask_partial(self):
+        """
+        A gather from a dim sharded on the second mesh dim leaves a _MaskPartial
+        that each rank builds itself (a new one after every cache clear, with a
+        new id while the earlier ones stay alive). The squeeze_copy
+        decomposition then ties a reduce-scatter to Shard(0) with one to
+        Shard(1), and every rank must break the tie the same way.
+        """
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        x = torch.arange(256.0, device=self.device_type).reshape(8, 8, 4)
+        index = (torch.arange(64, device=self.device_type) % 4).reshape(8, 8, 1)
+        expected = x.gather(2, index).squeeze(2)
+        dx = distribute_tensor(x, mesh, [Shard(1), Shard(2)])
+        dindex = distribute_tensor(index, mesh, [Shard(1), Replicate()])
+        placements, gathered = set(), []
+        for _ in range(16):
+            _clear_sharding_prop_cache()
+            gathered.append(torch.gather(dx, 2, dindex))
+            with CommDebugMode() as comm_mode:
+                out = torch.ops.aten.squeeze_copy.dim(gathered[-1], 2)
+            self.assertEqual(comm_mode.get_total_counts(), 1)
+            self.assertEqual(out.full_tensor(), expected)
+            placements.add(str(out.placements))
+        all_placements = [None] * self.world_size
+        dist.all_gather_object(all_placements, placements)
+        self.assertEqual(set().union(*all_placements), placements)
+        self.assertEqual(placements, {"(Shard(dim=1), Shard(dim=0))"})
 
 
 if __name__ == "__main__":
