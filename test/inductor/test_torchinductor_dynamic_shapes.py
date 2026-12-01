@@ -227,6 +227,16 @@ class DynamicShapesOpTests:
             assert_dynamic_dims={0: (0, 1, 2, 3)},
         )
 
+    def test_float_pow_symint_exponent(self):
+        # Bias correction as in Adam-like optimizers: FloatPow(0.95, ToFloat(s0))
+        def fn(x):
+            return torch.lerp(x, x * 2, 0.05 / (1.0 - 0.95 ** x.shape[0]))
+
+        cfn = torch.compile(fn, fullgraph=True, dynamic=True)
+        for n in (8, 13):
+            x = torch.randn(n, device=self.device)
+            self.assertEqual(cfn(x), fn(x))
+
 
 if RUN_CPU:
 
@@ -1129,11 +1139,15 @@ class TestInductorDynamic(DynamicShapesTestCase):
             return x.sum(-1), x.argmax(-1), torch.softmax(x, -1)
 
         def make(shape):
-            # A cooperative kernel sums its long rows in a different order than eager;
-            # integer values keep the float sums exact in any order.
-            if cooperative:
-                return torch.randint(-8, 8, shape, device=device).float()
-            return torch.randn(shape, device=device)
+            if not cooperative:
+                return torch.randn(shape, device=device)
+            # A cooperative kernel reduces its long rows in a different order than
+            # eager: integer values keep the float sums exact, and one maximum per row
+            # keeps argmax from depending on which of several ties wins.
+            x = torch.randint(-8, 8, shape, device=device).float()
+            rows = torch.arange(shape[0], device=device)
+            x[rows, torch.randint(0, shape[1], (shape[0],), device=device)] = 8.0
+            return x
 
         counter = CompileCounterWithBackend("inductor")
         compiled = torch.compile(fn, backend=counter, dynamic=True)

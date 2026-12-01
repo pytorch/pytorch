@@ -8890,6 +8890,32 @@ class TestTorch(TestCase):
         b = pickle.loads(serialized)
         self.assertEqual(a, b)
 
+    @skipIfTorchDynamo("relies on wrappers being deallocated at del")
+    def test_generator_python_object_preservation(self):
+        with torch.library._scoped_library("_generator_preservation", "FRAGMENT") as lib:
+            lib.define("identity(Generator g) -> Generator")
+            lib.impl("identity", lambda g: g, "CompositeExplicitAutograd")
+            identity = torch.ops._generator_preservation.identity
+
+            gen = torch.Generator()
+            clone = gen.clone_state()
+            self.assertIsNot(clone, gen)
+            for obj in (gen, torch.default_generator, clone):
+                self.assertIs(identity(obj), obj)
+
+            class MyGenerator(torch.Generator):
+                pass
+
+            sub = MyGenerator()
+            self.assertIs(identity(sub), sub)
+
+            # Without native owners, a Python-only cycle is collectable.
+            sub.cycle = sub
+            ref = weakref.ref(sub)
+            del sub
+            gc.collect()
+            self.assertIsNone(ref())
+
     def test_generator_cpu(self):
         # test default generators are equal
         self.assertEqual(torch.default_generator, torch.default_generator)
@@ -11203,7 +11229,6 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
             # FIXME: fix all the skipped ones below!
             test_namespace(torch.randn(1),  # noqa: F821
                            'as_strided_',
-                           re.compile('^clamp_(min|max)_?$'),
                            'is_distributed',
                            'is_nonzero',
                            'is_same_size',
