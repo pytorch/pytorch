@@ -901,35 +901,44 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
 
 
 @triton.jit
-def eager_unary_nan(x, result):
-    # CUDA abs, neg and frexp canonicalize NaNs except float64, which only quiets them.
-    if result.dtype == tl.float64:
-        bits = x.to(tl.int64, bitcast=True)
-        is_nan = (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        result = tl.where(
-            is_nan, bits | 0x0008000000000000, result.to(tl.int64, bitcast=True)
-        ).to(tl.float64, bitcast=True)
-    elif (
-        result.dtype == tl.float32
-        or result.dtype == tl.float16
-        or result.dtype == tl.bfloat16
-    ):
-        width: tl.constexpr = result.dtype.primitive_bitwidth
-        idtype = tl.core.get_int_dtype(bitwidth=width, signed=True)
-        nan_bits = tl.full((), (1 << (width - 1)) - 1, idtype)
-        result = tl.where(x != x, nan_bits, result.to(idtype, bitcast=True)).to(
-            result.dtype, bitcast=True
-        )
-    return result
+def cuda_mul_full_block(index, numel):
+    # TensorIterator recursively halves iterations whose byte offsets exceed int32.
+    index = index.to(tl.int64)
+    start = index * 0
+    size = start + numel
+    while tl.max(tl.reshape(size, (size.numel,))) > 268435456:
+        active = size > 268435456
+        half = size // 2
+        right = active & (index - start >= half)
+        start = tl.where(right, start + half, start)
+        size = tl.where(active, tl.where(right, size - half, half), size)
+    # CUDA's vectorized FP64 pointwise loop uses 128 threads and 8 elements per thread.
+    # An odd chunk start also misaligns the fresh native output pointer.
+    return (index - start < size // 1024 * 1024) & (start % 2 == 0)
 
 
 @triton.jit
-def eager_neg(x):
-    width: tl.constexpr = x.dtype.primitive_bitwidth
-    idtype = tl.core.get_int_dtype(bitwidth=width, signed=True)
-    sign = tl.full((), -1 << (width - 1), idtype)
-    result = (x.to(idtype, bitcast=True) ^ sign).to(x.dtype, bitcast=True)
-    return eager_unary_nan(x, result)
+def eager_div_rn(x, y):
+    # Triton's div_rn emits div.rn.ftz.f32 even when kernel FTZ is disabled.
+    return tl.inline_asm_elementwise(
+        "div.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[x, y],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def eager_fmod(a, b):
+    if a.dtype == tl.float64:
+        return libdevice.fmod(a, b)
+    else:
+        # Binary32 fmod results are exactly representable in binary64. Avoid
+        # libdevice's float32 implementation, which flushes subnormals.
+        result = libdevice.fmod(a.to(tl.float64), b.to(tl.float64)).to(tl.float32)
+        return result
 
 
 @triton.jit
@@ -1243,6 +1252,6 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
 @triton.jit
 def round_to_odd_float32(x):
     truncated = libdevice.double2float_rz(x)
-    inexact = (truncated.to(tl.float64) != x) & (x == x)
+    inexact = truncated.to(tl.float64) != x
     bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
     return bits.to(tl.float32, bitcast=True)
