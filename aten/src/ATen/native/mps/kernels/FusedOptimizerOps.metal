@@ -73,6 +73,13 @@ inline void adam_math_amsgrad(
     const float eps,
     const uint8_t maximize,
     device const float* grad_scale) {
+  const float casted_state_steps = static_cast<float>(state_steps);
+  const auto bias_correction1 =
+      1 - metal::precise::pow(beta1, casted_state_steps);
+  const auto step_size = lr / bias_correction1;
+  const auto bias_correction2 =
+      1 - metal::precise::pow(beta2, casted_state_steps);
+  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
   T grad_ = grad;
   if (grad_scale) {
     grad_ = T(static_cast<float>(grad_) / *grad_scale);
@@ -96,18 +103,14 @@ inline void adam_math_amsgrad(
   }
 
   exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  exp_avg_sq = T(beta2 * exp_avg_sq + (1 - beta2) * grad * grad);
-  const float casted_state_steps = static_cast<float>(state_steps);
-  const auto bias_correction1 =
-      1 - metal::precise::pow(beta1, casted_state_steps);
-  const auto step_size = lr / bias_correction1;
-  const auto bias_correction2 =
-      1 - metal::precise::pow(beta2, casted_state_steps);
-  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
-  max_exp_avg_sq = c10::metal::max(max_exp_avg_sq, exp_avg_sq);
+  const float exp_avg_sq_ = beta2 * exp_avg_sq + (1 - beta2) * grad * grad;
+  exp_avg_sq = T(exp_avg_sq_);
+  const float max_exp_avg_sq_ =
+      c10::metal::max(static_cast<float>(max_exp_avg_sq), exp_avg_sq_);
+  max_exp_avg_sq = T(max_exp_avg_sq_);
 
   const auto denom =
-      (metal::precise::sqrt(max_exp_avg_sq) / bias_correction2_sqrt) + eps;
+      (metal::precise::sqrt(max_exp_avg_sq_) / bias_correction2_sqrt) + eps;
   param -= T(step_size * exp_avg / denom);
   grad = grad_;
 }
