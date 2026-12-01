@@ -10,6 +10,7 @@ import math
 import os
 import threading
 import warnings
+import weakref
 from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 from types import CodeType, FunctionType, ModuleType, TracebackType
@@ -1142,14 +1143,21 @@ class _SlotState:
     """Shared state for one patched slot: the original value, the trampoline
     installed in the slot, and how many patches currently use it."""
 
-    __slots__ = ("original", "trampoline", "users")
+    __slots__ = ("original", "trampoline", "users", "owner", "name")
 
     def __init__(
-        self, original: Any, trampoline: Callable[..., Any], users: int
+        self,
+        original: Any,
+        trampoline: Callable[..., Any],
+        users: int,
+        owner: Any,
+        name: str,
     ) -> None:
         self.original = original
         self.trampoline = trampoline
         self.users = users
+        self.owner = owner
+        self.name = name
 
 
 # Shared across threads: only the original and a user count (plus the
@@ -1160,6 +1168,10 @@ _slot_states_lock = threading.Lock()
 # Per-thread stacks of (patch, new_fn), oldest first. The trampoline
 # dispatches to the newest entry for the calling thread, if any.
 _thread_patches_tls = threading.local()
+
+# Identity of live trampolines. Tags on the function object can be copied by
+# functools.update_wrapper (it merges __dict__), so unwrap must key off this.
+_known_trampolines: weakref.WeakSet[Callable[..., Any]] = weakref.WeakSet()
 
 
 def _thread_patches() -> dict[
@@ -1172,29 +1184,47 @@ def _thread_patches() -> dict[
     return patches
 
 
+def _callable_fallback(original: Any, name: str) -> Any:
+    """The callable a trampoline should invoke when this thread has no patch."""
+    if original is not _MISSING and original is not None:
+        return original
+    return getattr(builtins, name, None)
+
+
 def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
+    fallback = _callable_fallback(original, key[1])
+
     def trampoline(*args: Any, **kwargs: Any) -> Any:
-        stack = _thread_patches().get(key)
+        # Read TLS directly so an eager thread does not allocate a patch dict.
+        patches = getattr(_thread_patches_tls, "patches", None)
+        stack = patches.get(key) if patches is not None else None
         fn = stack[-1][1] if stack else None
         if fn is not None:
             return fn(*args, **kwargs)
-        if original is _MISSING or original is None:
+        if fallback is None:
             raise TypeError(f"{key[1]} is not callable")
-        return original(*args, **kwargs)
+        return fallback(*args, **kwargs)
 
-    if original is not _MISSING and original is not None:
-        setattr(trampoline, "__wrapped__", original)
-        prepare = getattr(original, "__prepare_scriptable__", None)
+    # Self-describing tags: later unwrap must not consult _slot_states, or a
+    # revert that drops the registry entry can make a peer wrap the trampoline
+    # itself and recurse.
+    trampoline._fx_is_trampoline = True  # type: ignore[attr-defined]
+    trampoline._fx_original = original  # type: ignore[attr-defined]
+    trampoline._fx_patch_key = key  # type: ignore[attr-defined]
+    _known_trampolines.add(trampoline)
+    if fallback is not None:
+        setattr(trampoline, "__wrapped__", fallback)
+        prepare = getattr(fallback, "__prepare_scriptable__", None)
         if callable(prepare):
             setattr(trampoline, "__prepare_scriptable__", prepare)
         else:
 
             def __prepare_scriptable__() -> Any:
-                return original
+                return fallback
 
             setattr(trampoline, "__prepare_scriptable__", __prepare_scriptable__)
         for attr in ("__name__", "__qualname__", "__doc__", "__module__"):
-            value = getattr(original, attr, None)
+            value = getattr(fallback, attr, None)
             if value is not None:
                 try:
                     setattr(trampoline, attr, value)
@@ -1203,16 +1233,79 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
     return trampoline
 
 
-def _original_if_trampoline(frame_dict: Any, name: str, current: Any) -> Any:
-    """If ``current`` is this slot's trampoline, return the real original.
+def _unwrap_fx_trampoline(fn: Any) -> Any:
+    """Return the original callable if ``fn`` is an FX patch trampoline.
 
-    Used when deciding what to wrap: another thread may already have
-    installed a trampoline in the shared slot.
+    Only one trampoline hop is removed. Arbitrary ``__wrapped__`` chains
+    (``torch.no_grad``, ``@functools.wraps``, ``torch.compiler.disable``)
+    are left alone so Dynamo identity checks do not treat them as unpatched.
     """
-    state = _slot_states.get((id(frame_dict), name))
-    if state is not None and current is state.trampoline:
-        return state.original
-    return current
+    raw = getattr(fn, "__func__", fn)
+    # Check identity, not just the copied _fx_is_trampoline tag.
+    # WeakSet membership can TypeError on values that are not weakref-able
+    # (autowrap walks every global, including ModuleSpec).
+    try:
+        is_trampoline = raw in _known_trampolines
+    except TypeError:
+        is_trampoline = False
+    if not is_trampoline:
+        return fn
+    original = getattr(raw, "_fx_original", _MISSING)
+    fallback = _callable_fallback(original, getattr(raw, "__name__", "") or "")
+    return fn if fallback is None else fallback
+
+
+def _original_if_trampoline(frame_dict: Any, name: str, current: Any) -> Any:
+    """If ``current`` is a trampoline, return the original it stands in for.
+
+    Resolution uses the trampoline's own tags, not ``_slot_states``, so it
+    stays correct after the last user has been reverted.
+    """
+    if current is _MISSING:
+        return _callable_fallback(_MISSING, name)
+    unwrapped = _unwrap_fx_trampoline(current)
+    if unwrapped is _MISSING:
+        return _callable_fallback(_MISSING, name)
+    return unwrapped
+
+
+def _thread_has_patch(owner: Any, name: str) -> bool:
+    """Whether the calling thread currently has a patch on this slot."""
+    patches = getattr(_thread_patches_tls, "patches", None)
+    return bool(patches and patches.get((id(owner), name)))
+
+
+def _read_slot(owner: Any, name: str) -> Any:
+    if isinstance(owner, dict):
+        return owner.get(name, _MISSING)
+    return getattr(owner, name, _MISSING)
+
+
+def _write_slot(owner: Any, name: str, value: Any) -> None:
+    if isinstance(owner, dict):
+        if value is _MISSING:
+            owner.pop(name, None)
+        else:
+            owner[name] = value
+        return
+    if value is _MISSING:
+        if name in vars(owner):
+            delattr(owner, name)
+    else:
+        setattr(owner, name, value)
+
+
+def _restore_all_slot_states() -> None:
+    """Restore every slot that still holds its trampoline, then clear state.
+
+    For tests that must not leak a builtin-shadow trampoline into later cases.
+    """
+    with _slot_states_lock:
+        states = list(_slot_states.values())
+        _slot_states.clear()
+    for state in states:
+        if _read_slot(state.owner, state.name) is state.trampoline:
+            _write_slot(state.owner, state.name, state.original)
 
 
 class _PatchedFn(NamedTuple):
@@ -1261,7 +1354,9 @@ class _PatchedFn(NamedTuple):
                 # failed write cannot leave a state with users > 0 whose
                 # slot was never patched.
                 self._write(trampoline)
-                state = _slot_states[key] = _SlotState(original, trampoline, 0)
+                state = _slot_states[key] = _SlotState(
+                    original, trampoline, 0, self.frame_dict, self.fn_name
+                )
             state.users += 1
         stack.append((self, self.new_fn))
 
@@ -1373,9 +1468,10 @@ class _Patcher:
         current = frame_dict.get(name, _MISSING)
         if current is _MISSING and hasattr(builtins, name):
             p = _PatchedFnDel(frame_dict, name, None, new_fn)
+        elif current is _MISSING:
+            raise KeyError(name)
         else:
-            orig = None if current is _MISSING else current
-            p = _PatchedFnSetItem(frame_dict, name, orig, new_fn)
+            p = _PatchedFnSetItem(frame_dict, name, current, new_fn)
         self.patches_made.append(p)
         p.patch()
 
@@ -1389,7 +1485,7 @@ class _Patcher:
         new_fn._fx_already_patched = deduplicate  # type: ignore[attr-defined]
         if deduplicate and self._already_patched_on_thread(key):
             return  # already patched on this thread
-        orig_fn = getattr(cls, name, None)
+        orig_fn = getattr(cls, name)
         p = _PatchedFnSetAttr(cls, name, orig_fn, new_fn)
         self.patches_made.append(p)
         p.patch()
@@ -1509,11 +1605,15 @@ def _resolve_lazy_imports(
     ``frame_dict``) with the patches of ``patcher``, and of every trace it is nested
     in, reverted.
 
-    Reading an unresolved lazy import runs its module body, which must not see the
-    globals FX patches mid-trace or FX's tracing flag. This covers only the scopes FX
-    scans (the traced function's globals, the autowrap modules, the wrapped names and
-    each called submodule's ``forward.__globals__``); a lazy global read by any other
-    code during the trace still resolves under FX's patches.
+    Reading an unresolved lazy import runs its module body with this thread's
+    patches suspended and FX's tracing flag cleared. The shared slot still holds
+    the trampoline (so identity checks and ``from m import f`` see it, and a
+    captured trampoline keeps dispatching to the original once this thread has
+    no patch); a *call* through the trampoline uses the original. This covers
+    only the scopes FX scans (the traced function's globals, the autowrap
+    modules, the wrapped names and each called submodule's
+    ``forward.__globals__``); a lazy global read by any other code during the
+    trace still resolves under FX's patches.
     ``importlib.is_lazy_import`` exists only on PEP 690-style lazy-import runtimes
     (e.g. Cinder).
     """
@@ -1555,10 +1655,12 @@ def _patch_wrapped_functions(patcher: _Patcher) -> None:
             name = key[1]
             _resolve_lazy_imports(patcher, frame_dict, (name,))
             current = frame_dict.get(name, _MISSING)
-            if current is _MISSING and hasattr(builtins, name):
-                orig_fn = getattr(builtins, name)
-            else:
-                orig_fn = _original_if_trampoline(frame_dict, name, current)
+            orig_fn = _original_if_trampoline(frame_dict, name, current)
+            if orig_fn is _MISSING or orig_fn is None:
+                if hasattr(builtins, name):
+                    orig_fn = getattr(builtins, name)
+                else:
+                    raise KeyError(name)
             patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
 
     for cls, name in _wrapped_methods_to_patch:
@@ -1574,7 +1676,7 @@ def _autowrap_check(
     """
     if patcher.visit_once(frame_dict):
         _resolve_lazy_imports(patcher, frame_dict)
-        for name, value in frame_dict.items():
+        for name, value in list(frame_dict.items()):
             value = _original_if_trampoline(frame_dict, name, value)
             if (
                 not name.startswith("_")

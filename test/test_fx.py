@@ -1739,10 +1739,20 @@ class TestFX(JitTestCase):
         )
 
     def _records_unpatched(self, seen):
-        from torch.fx._symbolic_trace import _orig_module_call
+        from torch.fx._symbolic_trace import (
+            _orig_module_call,
+            _thread_has_patch,
+            _unwrap_fx_trampoline,
+        )
 
         def resolve(d):
-            seen.append(torch.nn.Module.__call__ is _orig_module_call)
+            # The trampoline stays in the slot during a suspend window;
+            # this thread has no patch, so calls use the original.
+            seen.append(
+                not _thread_has_patch(torch.nn.Module, "__call__")
+                and _unwrap_fx_trampoline(torch.nn.Module.__call__)
+                is _orig_module_call
+            )
             return math.sqrt
 
         return resolve
@@ -1759,11 +1769,14 @@ class TestFX(JitTestCase):
             seen.append(dict.__getitem__(d, "leaf"))
             return math.sqrt
 
+        from torch.fx._symbolic_trace import _unwrap_fx_trampoline
+
         frame_dict = self._lazy_globals("sqrt", resolve, leaf=leaf)
         with self._patch_is_lazy_import(), _Patcher() as patcher:
             patcher.patch(frame_dict, "leaf", lambda x: x)
             _autowrap_check(patcher, frame_dict, {id(math.sqrt)})
-            self.assertEqual(seen, [leaf])
+            self.assertEqual(len(seen), 1)
+            self.assertIs(_unwrap_fx_trampoline(seen[0]), leaf)
             self.assertIsNot(dict.__getitem__(frame_dict, "leaf"), leaf)
             self.assertIsNot(dict.__getitem__(frame_dict, "sqrt"), math.sqrt)
         self.assertIs(dict.__getitem__(frame_dict, "sqrt"), math.sqrt)
@@ -1782,9 +1795,14 @@ class TestFX(JitTestCase):
         patched = lambda x: x  # noqa: E731
         with self._patch_is_lazy_import(), _Patcher() as patcher:
             patcher.patch(frame_dict, "leaf", patched)
+            from torch.fx._symbolic_trace import _unwrap_fx_trampoline
+
             with self.assertRaisesRegex(ImportError, "module body failed"):
                 _autowrap_check(patcher, frame_dict, set())
-            self.assertIs(dict.__getitem__(frame_dict, "leaf"), patched)
+            slot = dict.__getitem__(frame_dict, "leaf")
+            self.assertIsNot(slot, leaf)
+            self.assertIs(_unwrap_fx_trampoline(slot), leaf)
+            self.assertEqual(slot(1), patched(1))
         self.assertIs(dict.__getitem__(frame_dict, "leaf"), leaf)
 
     def test_wrap_resolves_a_lazily_imported_name_with_patches_reverted(self):
@@ -1807,10 +1825,13 @@ class TestFX(JitTestCase):
         key = (id(frame_dict), "bar")
         _wrapped_fns_to_patch[key] = frame_dict
         try:
+            from torch.fx._symbolic_trace import _unwrap_fx_trampoline
+
             with self._patch_is_lazy_import(), _Patcher() as patcher:
                 patcher.patch(frame_dict, "leaf", lambda x: x)
                 _patch_wrapped_functions(patcher)
-                self.assertEqual(seen, [leaf])
+                self.assertEqual(len(seen), 1)
+                self.assertIs(_unwrap_fx_trampoline(seen[0]), leaf)
                 self.assertIsNot(dict.__getitem__(frame_dict, "bar"), math.sqrt)
             self.assertIs(dict.__getitem__(frame_dict, "bar"), math.sqrt)
         finally:
@@ -2054,9 +2075,15 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
             with _maybe_revert_all_patches():
                 with _new_patcher() as inner:
                     _autowrap_check(inner, scope, set())
-                # Still reverted for the rest of Dynamo's window.
-                self.assertNotIn("len", frame_dict)
+                from torch.fx._symbolic_trace import _thread_has_patch
+
+                # Trampoline stays in the slot; this thread has no patch, so
+                # calls fall back to builtins.len.
+                self.assertIn("len", frame_dict)
+                self.assertFalse(_thread_has_patch(frame_dict, "len"))
+                self.assertEqual(frame_dict["len"]([1, 2, 3]), 3)
             self.assertIn("len", frame_dict)
+            self.assertEqual(frame_dict["len"]([1, 2, 3]), 0)
         self.assertEqual(seen, [True])
 
     def test_lazy_import_body_can_open_its_own_revert_window(self):
@@ -2074,11 +2101,19 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         with _new_patcher() as patcher, _is_fx_tracing_context(True):
             frame_dict = self._builtin_patch(patcher)
 
+            from torch.fx._symbolic_trace import _thread_has_patch
+
             def resolve(d):
                 with _maybe_revert_all_patches():
                     pass
                 # Dynamo's window closing must not reapply FX's patches.
-                seen.append((is_fx_symbolic_tracing(), "len" not in frame_dict))
+                # The trampoline stays in frame_dict; this thread has no patch.
+                seen.append(
+                    (
+                        is_fx_symbolic_tracing(),
+                        not _thread_has_patch(frame_dict, "len"),
+                    )
+                )
                 return math.sqrt
 
             with self._patch_is_lazy_import():
@@ -2202,9 +2237,11 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         from torch.fx.experimental.proxy_tensor import make_fx
 
         def restore_module_methods():
+            from torch.fx._symbolic_trace import _restore_all_slot_states
+
             torch.nn.Module.__call__ = _orig_module_call
             torch.nn.Module.__getattr__ = _orig_module_getattr
-            _slot_states.clear()
+            _restore_all_slot_states()
             proxy_tensor._CURRENT_MAKE_FX_TRACER = None
 
         self.addCleanup(restore_module_methods)
@@ -2293,6 +2330,7 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
             return "orig"
 
         namespace = {"g": orig}
+        a_patched = threading.Event()
         barrier = threading.Barrier(2, timeout=30)
         results = {}
         errors = []
@@ -2304,7 +2342,11 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
                     return tag
 
                 with _Patcher() as patcher:
+                    if tag == "b":
+                        self.assertTrue(a_patched.wait(timeout=30))
                     patcher.patch(namespace, "g", wrapper, deduplicate=True)
+                    if tag == "a":
+                        a_patched.set()
                     barrier.wait()
                     results[tag] = namespace["g"]()
                     barrier.wait()
@@ -2372,9 +2414,11 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         )
 
         def restore_module_methods():
+            from torch.fx._symbolic_trace import _restore_all_slot_states
+
             torch.nn.Module.__call__ = _orig_module_call
             torch.nn.Module.__getattr__ = _orig_module_getattr
-            _slot_states.clear()
+            _restore_all_slot_states()
 
         self.addCleanup(restore_module_methods)
 
@@ -2439,9 +2483,11 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         )
 
         def restore_module_methods():
+            from torch.fx._symbolic_trace import _restore_all_slot_states
+
             torch.nn.Module.__call__ = _orig_module_call
             torch.nn.Module.__getattr__ = _orig_module_getattr
-            _slot_states.clear()
+            _restore_all_slot_states()
 
         self.addCleanup(restore_module_methods)
 
@@ -2483,6 +2529,123 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
         self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
         self.assertEqual(_slot_states, {})
+
+
+    def test_wrap_builtin_falls_back_while_a_trace_is_active(self):
+        # torch.fx.wrap("len") uses a Del patch whose slot original is missing.
+        # The trampoline must still call builtins.len for threads with no patch,
+        # and a second trace must wrap the builtin, not the missing sentinel.
+        from torch.fx._symbolic_trace import (
+            _create_wrapped_func,
+            _original_if_trampoline,
+            _Patcher,
+            _unwrap_fx_trampoline,
+        )
+
+        namespace = {}
+        started = threading.Event()
+        finish = threading.Event()
+        other_results = []
+        errors = []
+
+        def worker():
+            try:
+                started.wait(timeout=30)
+                other_results.append(namespace["len"]([1, 2, 3, 4]))
+            except Exception:
+                errors.append(traceback.format_exc())
+            finally:
+                finish.set()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            with _Patcher() as first:
+                first.patch(namespace, "len", lambda x: 0, deduplicate=False)
+                self.assertEqual(namespace["len"]([1, 2, 3]), 0)
+                self.assertIs(_unwrap_fx_trampoline(namespace["len"]), builtins.len)
+                started.set()
+                self.assertTrue(finish.wait(timeout=30))
+                self.assertEqual(errors, [], "".join(errors))
+                self.assertEqual(other_results, [4])
+                first.suspend_all_patches()
+                self.assertEqual(namespace["len"]("abc"), 3)
+                orig = _original_if_trampoline(namespace, "len", namespace["len"])
+                self.assertIs(orig, builtins.len)
+                wrapped = _create_wrapped_func(orig)
+                with _Patcher() as second:
+                    second.patch(namespace, "len", wrapped, deduplicate=False)
+                    self.assertEqual(namespace["len"]("ab"), 2)
+                first.resume_all_patches()
+                self.assertEqual(namespace["len"]([1]), 0)
+            self.assertNotIn("len", namespace)
+        finally:
+            started.set()
+            thread.join(timeout=30)
+
+    def test_original_if_trampoline_does_not_need_the_registry(self):
+        # After the last user reverts, a stale trampoline object must still
+        # unwrap to the original so a peer cannot wrap the trampoline and recurse.
+        from torch.fx._symbolic_trace import (
+            _create_wrapped_func,
+            _original_if_trampoline,
+            _Patcher,
+            _slot_states,
+            _unwrap_fx_trampoline,
+        )
+
+        def orig(x):
+            return x + 1
+
+        namespace = {"f": orig}
+        stale = None
+        with _Patcher() as patcher:
+            patcher.patch(namespace, "f", lambda x: x * 2, deduplicate=False)
+            stale = namespace["f"]
+            self.assertTrue(getattr(stale, "_fx_is_trampoline", False))
+        self.assertEqual(_slot_states, {})
+        self.assertIs(namespace["f"], orig)
+        self.assertIs(_unwrap_fx_trampoline(stale), orig)
+        self.assertIs(_original_if_trampoline(namespace, "f", stale), orig)
+        resolved = _original_if_trampoline(namespace, "f", stale)
+        wrapped = _create_wrapped_func(resolved)
+        # Wrapping the resolved original, not the stale trampoline, does not recurse.
+        self.assertEqual(wrapped(3), 4)
+        with _Patcher() as patcher:
+            patcher.patch(namespace, "f", wrapped, deduplicate=False)
+            self.assertEqual(namespace["f"](3), 4)
+
+    def test_unwrap_fx_trampoline_ignores_other_wrapped_chains(self):
+        from torch.fx._symbolic_trace import _Patcher, _unwrap_fx_trampoline
+
+        def orig(self):
+            return "orig"
+
+        class Foo:
+            f = orig
+
+        def wrapper(self):
+            return "wrapped"
+
+        # A user wrapper that also sets __wrapped__ must not be unwrapped.
+        @functools.wraps(orig)
+        def user_wrapped(self):
+            return "user"
+
+        self.assertIs(user_wrapped.__wrapped__, orig)
+        self.assertIs(_unwrap_fx_trampoline(user_wrapped), user_wrapped)
+        with _Patcher() as patcher:
+            patcher.patch_method(Foo, "f", wrapper, deduplicate=False)
+            trampoline = Foo.f
+            self.assertTrue(getattr(trampoline, "_fx_is_trampoline", False))
+            self.assertIs(_unwrap_fx_trampoline(trampoline), orig)
+            # A wraps() around the trampoline is still not an FX trampoline.
+            @functools.wraps(trampoline)
+            def wraps_trampoline(self):
+                return "outer"
+
+            self.assertIs(_unwrap_fx_trampoline(wraps_trampoline), wraps_trampoline)
+        self.assertIs(Foo.f, orig)
 
     def test_tuple_no_subscript(self):
         def foo(x: tuple):

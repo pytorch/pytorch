@@ -43,6 +43,7 @@ import torch._dynamo.config
 import torch.nn
 from torch._C._dynamo import PyNumberSlots
 from torch._guards import Source, TracingContext
+from torch.fx._symbolic_trace import _unwrap_fx_trampoline
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 from torch.utils._pytree import GetAttrKey, is_structseq_class
@@ -4412,7 +4413,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         getattr_fn = self._check_for_getattr()
         if isinstance(getattr_fn, types.FunctionType):
             if (
-                inspect.unwrap(getattr_fn) is unpatched_nn_module_getattr
+                _unwrap_fx_trampoline(getattr_fn) is unpatched_nn_module_getattr
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
                 and istype(self.value._parameters, dict)  # type: ignore[attr-defined]
                 and istype(self.value._buffers, dict)  # type: ignore[attr-defined]
@@ -4434,9 +4435,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     source=new_source,
                 ).call_function(tx, [variables.ConstantVariable.create(name)], {})
 
-            if self.source and inspect.unwrap(getattr_fn) is inspect.unwrap(
-                torch.nn.Module.__getattr__
-            ):
+            if self.source and _unwrap_fx_trampoline(
+                getattr_fn
+            ) is _unwrap_fx_trampoline(torch.nn.Module.__getattr__):
                 if isinstance(
                     out,
                     (
