@@ -1,7 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
-import contextlib
 import builtins
+import contextlib
 import importlib.util
 import os
 import sys
@@ -140,10 +140,48 @@ class TestGlobals(torch._dynamo.test_case.TestCase):
                     self.assertIs(globals()[name], x)
                     self.assertEqual(cnts.frame_count, 1)
                     self.assertTrue(same(opt_fn(x), torch.conj(x)))
-                    self.assertEqual(cnts.frame_count, 2)
+                    self.assertEqual(cnts.frame_count, 1)
         finally:
             for name in ("input", "list", "type"):
                 globals().pop(name, None)
+
+    @torch._dynamo.config.patch(replay_record_enabled=True)
+    def test_store_global_new_shadows_builtin_with_replay_recording(self):
+        bias = 0
+
+        def fn_list(x):
+            global list
+            list = x
+            return torch.conj(list) + bias
+
+        self.assertIsNotNone(fn_list.__closure__)
+        self.assertNotIn("list", globals())
+        x = torch.randn(4, 4)
+        try:
+            result = torch.compile(fn_list, backend="eager", fullgraph=True)(x)
+            self.assertTrue(same(result, torch.conj(x)))
+            self.assertIs(globals()["list"], x)
+        finally:
+            globals().pop("list", None)
+
+    @torch._dynamo.config.patch(replay_record_enabled=True)
+    def test_store_global_new_nonbuiltin_with_replay_recording(self):
+        bias = 0
+
+        def fn(x):
+            global stored_global
+            stored_global = x
+            return torch.conj(stored_global) + bias
+
+        self.assertIsNotNone(fn.__closure__)
+        self.assertNotIn("stored_global", globals())
+        x = torch.randn(4, 4)
+        try:
+            result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+            self.assertTrue(same(result, torch.conj(x)))
+            self.assertIs(globals()["stored_global"], x)
+        finally:
+            globals().pop("stored_global", None)
 
     def test_load_builtin_without_global(self):
         def fn_input():
@@ -340,11 +378,16 @@ class TestGlobals(torch._dynamo.test_case.TestCase):
             return mock_module.shadow_list(x)
 
         x = torch.randn(4, 4)
+        root_list = object()
+        self.assertNotIn("list", globals())
+        globals()["list"] = root_list
         try:
             self.assertTrue(same(fn(x), torch.conj(x)))
             self.assertIs(mock_module.list, x)
+            self.assertIs(globals()["list"], root_list)
         finally:
             mock_module.__dict__.pop("list", None)
+            globals().pop("list", None)
 
     def test_store_global_builtin_shadow_same_module_inline(self):
         def helper(x):
@@ -388,12 +431,12 @@ class TestGlobals(torch._dynamo.test_case.TestCase):
         explanation = torch._dynamo.explain(fn)(x)
 
         self.assertEqual(explanation.graph_count, 1)
-        graph_output, = explanation.graphs[0](x)
+        (graph_output,) = explanation.graphs[0](x)
         self.assertTrue(same(graph_output, x + 4))
 
         control = torch._dynamo.explain(fn_with_global)(x)
         self.assertEqual(control.graph_count, 1)
-        control_output, = control.graphs[0](x)
+        (control_output,) = control.graphs[0](x)
         self.assertTrue(same(control_output, x))
         control_module_sources = [
             guard.originating_source

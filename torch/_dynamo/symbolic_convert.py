@@ -2598,9 +2598,6 @@ class InstructionTranslatorBase(
             self.push(self.output.side_effects.load_global(variable, name))
             return
 
-        if name not in self.f_globals:
-            return self.load_builtin(inst)
-
         value = self.f_globals[name]
         self.push(VariableTracker.build(self, value, GlobalSource(name)))
 
@@ -6681,8 +6678,6 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             # If the global scope matches that of the root frame, use handler in
             # root frame instruction translator, to enforce consistency.
             super()._load_global(inst)
-        elif name not in self.f_globals:
-            self.load_builtin(inst)
         else:
             if name not in self.f_globals:
                 registered_module = _registered_module_for_globals(
