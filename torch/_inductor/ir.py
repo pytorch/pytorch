@@ -8425,7 +8425,6 @@ class ExternKernel(InputsKernel):
 
             if expanded_dims and not isinstance(x, TensorBox):
                 x = TensorBox(x)
-
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)
 
@@ -10593,7 +10592,8 @@ class FallbackKernel(ExternKernelAlloc):
         else:
             wrapper.generate_fallback_kernel(self)
 
-        metrics.generated_fallback_kernel_count += 1
+        if not isinstance(self, ComplexView):
+            metrics.generated_fallback_kernel_count += 1
         self.codegen_unbacked_symbol_defs(wrapper)
         # After the unbacked symbol defs, which may read an unused output's size.
         wrapper.codegen_free_unused_outputs(self)
@@ -12197,8 +12197,7 @@ class WhileLoop(ExternKernel):
     # See test_scan_multiple_layers_gradient for a concrete example.
     @staticmethod
     def _clone_aliased_inputs(
-        carried_inputs: Sequence[IRNode],
-        protected_storage_names: OrderedSet[str] | None = None,
+        carried_inputs: Sequence[IRNode], protected_storage_names: OrderedSet[str]
     ) -> Sequence[IRNode]:
         if not _has_aliased_buffers(carried_inputs):
             return carried_inputs

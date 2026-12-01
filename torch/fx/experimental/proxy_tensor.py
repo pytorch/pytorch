@@ -2268,6 +2268,7 @@ def _original_aten_view_mutation_base(node: fx.Node) -> Tensor | None:
         sym_eq,
     )
 
+    canonical_reference = None
     original = node.meta.get("original_aten")
     mutation = node.meta.get("original_aten_mutation")
     if not (
@@ -2293,7 +2294,9 @@ def _original_aten_view_mutation_base(node: fx.Node) -> Tensor | None:
         and mutation[0].untyped_storage() == source_mutation[0].untyped_storage()
     ):
         return None
-    if mutation[1] is None:
+    if canonical_reference is not None:
+        native = canonical_reference
+    elif mutation[1] is None:
         native = _original_mutation_destination(base.meta["val"], node=base)
     else:
         # The completed writeback already captured its canonical base.
@@ -2364,11 +2367,17 @@ def _original_mutation_destination(
     views = []
     while node is not None:
         mutation = node.meta.get("original_aten_mutation")
+        canonical_base = (
+            _original_aten_view_mutation_base(node)
+            if isinstance(mutation, tuple)
+            else None
+        )
         if isinstance(mutation, tuple) and (
-            _is_original_aten_mutation(node)
-            or _original_aten_view_mutation_base(node) is not None
+            _is_original_aten_mutation(node) or canonical_base is not None
         ):
             original, result = mutation[:2]
+            if canonical_base is not None:
+                original = canonical_base
             if isinstance(original, Tensor) and isinstance(result, Tensor):
                 # Replay describes metadata, not graph operations or fresh outputs.
                 with (

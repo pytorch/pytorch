@@ -100,8 +100,6 @@ from .ir import (
     TorchBindObject,
 )
 from .lowering import (
-    _cuda_mul_mutation_destination,
-    _cuda_mul_mutation_storage_nodes,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
     FALLBACK_ALLOW_LIST,
@@ -450,11 +448,6 @@ class GraphLowering(torch.fx.Interpreter):
         self.inputs_to_check = inputs_to_check
         self._defers_input_alignment = False
         self.input_alignment_to_preserve = OrderedSet[str]()
-        self.cuda_mul_mutation_storage_nodes = (
-            _cuda_mul_mutation_storage_nodes(gm.graph)
-            if config.strict_pointwise
-            else OrderedSet()
-        )
 
         self.extra_traceback = False  # we do our own error wrapping
         if shape_env is None:
@@ -472,6 +465,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.sizevars = SizeVarAllocator(shape_env)
         self.graph_input_names: list[str] = []
         self.graph_inputs: dict[str, TensorBox | TorchBindObject | sympy.Expr] = {}
+        self.negative_buffers: OrderedSet[str] = OrderedSet()
+        self.conjugate_buffers: OrderedSet[str] = OrderedSet()
         self.graph_inputs_original: dict[str, InputBuffer] = {}
         # InputBuffer offsets are relative to input.data_ptr(); explicit FX
         # as_strided storage offsets are relative to the input's storage.
@@ -1012,7 +1007,11 @@ class GraphLowering(torch.fx.Interpreter):
             return f"{self.name}_{name}"
         return name
 
-    def preserve_input_alignment(self, storage_names: Iterable[str]) -> None:
+    def preserve_input_alignment(
+        self,
+        storage_names: Iterable[str],
+        reason: str = "strict CUDA kernels require original input pointer alignment",
+    ) -> None:
         storage_names = OrderedSet(storage_names)
         input_names = OrderedSet[str]()
         # Dtype-changing views can be aliasing fallback buffers.
@@ -1036,10 +1035,39 @@ class GraphLowering(torch.fx.Interpreter):
                 self.inputs_to_check = [
                     idx
                     for idx in self.inputs_to_check
-                    if self.graph_input_names[idx] not in input_names
+                    # Later placeholders may not have registered their names yet.
+                    if idx >= len(self.graph_input_names)
+                    or self.graph_input_names[idx] not in input_names
                 ]
-            # CUDA graph input copies can change the native multiplication's NaN priority.
-            self.disable_cudagraphs_reason = "strict FP64 CUDA multiplication requires original input pointer alignment"
+            # CUDA graph input copies would move these inputs to new storage.
+            self.disable_cudagraphs_reason = reason
+
+    def register_lazy_buffer(self, name: str, example: torch.Tensor) -> None:
+        if (
+            example.device.type == "cuda"
+            and torch.version.hip is None
+            and example.is_conj()
+        ):
+            self.conjugate_buffers.add(name)
+            self.never_reuse_but_free_buffers.add(name)
+        if (
+            example.device.type == "cuda"
+            and torch.version.hip is None
+            and example.is_neg()
+        ):
+            self.negative_buffers.add(name)
+            # Reusing this Tensor object retains its flag on an ordinary output.
+            self.never_reuse_but_free_buffers.add(name)
+
+    def is_negative_buffer(self, name: str) -> bool:
+        if self.scheduler is not None:
+            name = self.scheduler.mutation_real_name.get(name, name)
+        return name in self.negative_buffers
+
+    def is_conjugate_buffer(self, name: str) -> bool:
+        if self.scheduler is not None:
+            name = self.scheduler.mutation_real_name.get(name, name)
+        return name in self.conjugate_buffers
 
     def preserve_subgraph_input_alignment(
         self, subgraph: GraphLowering, operands: Sequence[ir.IRNode]
@@ -2170,34 +2198,9 @@ class GraphLowering(torch.fx.Interpreter):
                 debug("fallback_handler")
                 target = n.target
                 fallback_args, fallback_kwargs = self.fetch_args_kwargs_from_env(n)
-                native_destination = None
-                if n in self.cuda_mul_mutation_storage_nodes:
-                    native_destination = _cuda_mul_mutation_destination(n)
-                    if native_destination is not None:
-                        from torch.fx.experimental.proxy_tensor import (
-                            _is_original_aten_mutation,
-                        )
-
-                        if _is_original_aten_mutation(n, allow_destination_cast=False):
-                            target = n.meta["original_aten"]
-                        destination, metadata = native_destination
-                        destination.realize()
-                        self.preserve_input_alignment((destination.get_name(),))
-                        n.meta["val"] = metadata
-                        if torch.Tag.out in target.tags:
-                            from torch._library._out_variant import get_out_arg_names
-
-                            fallback_kwargs = {
-                                **fallback_kwargs,
-                                get_out_arg_names(target)[0]: destination,
-                            }
                 result = fallback_handler(target, add_to_fallback_set=False)(
                     *fallback_args, **fallback_kwargs
                 )
-                if native_destination is not None and target == n.target:
-                    result = fallback_handler(
-                        aten.copy_.default, add_to_fallback_set=False
-                    )(native_destination[0], result)
             elif (
                 n.op == "call_function"
                 and isinstance(
