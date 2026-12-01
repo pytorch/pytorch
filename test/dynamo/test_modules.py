@@ -2470,6 +2470,61 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
                 self.assertTrue(same(layer(x), run(layer, x)))
         self.assertEqual(cnt.frame_count, 1)
 
+    @parametrize(
+        "bind_as, guarded_source",
+        [
+            ("arg", "layer.forward.args[1]"),
+            ("keyword", "layer.forward.keywords['box']"),
+        ],
+        name_fn=lambda bind_as, guarded_source: bind_as,
+    )
+    def test_partial_monkeypatched_forward_bound_object_recompile_hint(
+        self, bind_as, guarded_source
+    ):
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        def new_forward(module, *args, box=None):
+            *bound, x = args
+            box = bound[0] if bound else box
+            return module.lin(x) + box.value
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def patch_forward(layer, box):
+            if bind_as == "arg":
+                layer.forward = partial(new_forward, layer, box)
+            else:
+                layer.forward = partial(new_forward, layer, box=box)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2)
+        # Keep both boxes alive so the replacement cannot reuse the original's id.
+        boxes = [Box(1), Box(1)]
+        patch_forward(layer, boxes[0])
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        patch_forward(layer, boxes[1])
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn(f"___check_obj_id({guarded_source}", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced with a functools.partial, and Dynamo checks that each object bound into it is the same object as during compilation. A new partial that binds a different object, even an equal one, recompiles. Reuse the same bound object to avoid this.)",
+            failures[0],
+        )
+
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
     def test_hooks_outer(self):
         class TestModule(torch.nn.Module):
@@ -2889,6 +2944,49 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         opt_f = torch.compile(f, backend="eager", fullgraph=True)
         x = torch.randn(10)
         self.assertEqual(f(x), opt_f(x))
+
+    def test_specialized_module_partial_staticmethod(self):
+        def get_value(mod, scale):
+            return mod.weight * scale
+
+        class Mod(torch.nn.Module):
+            value = staticmethod(partial(get_value, scale=2))
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(3))
+
+            def forward(self, x):
+                return x + self.value(self)
+
+        mod = Mod()
+        mod.torchdynamo_force_dynamic = False
+        x = torch.randn(3)
+        opt_mod = torch.compile(mod, backend="eager")
+        self.assertEqual(opt_mod(x), mod(x))
+
+        def check_alias(x, original):
+            alias = mod.value
+            y = alias(mod)
+            torch._dynamo.graph_break()
+            return x + y, alias is mod.value, alias is original, alias
+
+        original = mod.value
+        counter = torch._dynamo.testing.CompileCounter()
+        opt_check_alias = torch.compile(check_alias, backend=counter)
+        for _ in range(2):
+            result = opt_check_alias(x, original)
+            self.assertEqual(result[:3], check_alias(x, original)[:3])
+            self.assertIs(result[3], original)
+        self.assertEqual(counter.frame_count, 1)
+
+        Mod.value = staticmethod(partial(get_value, scale=2))
+        for _ in range(2):
+            result = opt_check_alias(x, original)
+            self.assertEqual(result[:3], check_alias(x, original)[:3])
+            self.assertIs(result[3], mod.value)
+            self.assertIsNot(result[3], original)
+        self.assertEqual(counter.frame_count, 1)
 
     def test_module_dict_iter_keys(self):
         class MyModule(torch.nn.Module):
