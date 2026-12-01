@@ -43,6 +43,7 @@ except ImportError:
 
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -825,6 +826,44 @@ class TestTritonHeuristics(TestCase):
         self.assertTrue(max_autotune_configs)
         self.assertEqual(max_autotune_keys, default_keys)
         self.assertTrue(all("YBLOCK" in c.kwargs for c in max_autotune_configs))
+
+    @parametrize("cc", ("gfx1250", "gfx950", "gfx942"))
+    def test_rocm_persistent_gfx1250_adds_narrow_warp_configs(self, cc):
+        device = self._fake_rocm_device_properties()._replace(
+            cc=cc, warp_size=32 if cc == "gfx1250" else 64
+        )
+        heuristic = ROCmReductionHeuristic()
+
+        def configs(get_persistent_configs, inductor_meta):
+            return get_persistent_configs(
+                heuristic,
+                size_hints={"x": 65536, "r0_": 1024},
+                reduction_hint=ReductionHint.INNER,
+                inductor_meta=inductor_meta,
+                triton_meta={"device": device},
+            )
+
+        def keys(cfgs):
+            return [triton_config_to_hashable(c) for c in cfgs]
+
+        rocm = ROCmReductionHeuristic.get_persistent_configs
+        base = ReductionHeuristic.get_persistent_configs
+        self.assertEqual(keys(configs(rocm, {})), keys(configs(base, {})))
+        base_configs = configs(base, {"max_autotune": True})
+        rocm_configs = configs(rocm, {"max_autotune": True})
+        if cc != "gfx1250":
+            self.assertEqual(keys(rocm_configs), keys(base_configs))
+            return
+        n = len(base_configs)
+        self.assertEqual(keys(rocm_configs[:n]), keys(base_configs))
+        added = rocm_configs[n:]
+        self.assertTrue(added)
+        self.assertEqual(len(set(keys(rocm_configs))), len(rocm_configs))
+        self.assertTrue(all(c.num_warps in (1, 2) for c in added))
+        self.assertEqual(
+            {c.kwargs["XBLOCK"] for c in added},
+            {c.kwargs["XBLOCK"] for c in base_configs},
+        )
 
     def test_native_matmul_min_xblock_is_power_of_two(self):
         cfgs = _enforce_native_matmul_config_min_xblock(
