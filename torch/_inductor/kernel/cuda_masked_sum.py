@@ -6,7 +6,7 @@ import torch
 from .. import ir, lowering as L
 from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..virtualized import V
-from .cuda_native_sum import _plans
+from .cuda_native_sum import _generate, _plans
 from .mm_common import load_kernel_template
 
 
@@ -67,9 +67,8 @@ def cuda_masked_sum(x, mask):
                     props.max_threads_per_multi_processor // bw
                 )
                 branches.append((lower, upper, bw, vi, target))
-    max_ctas = _plans(
-        (n,), (1,), (0,), 1, n, 1, itemsize, props, max_threads=max_threads
-    )[0][7]
+    plans = _plans((n,), (1,), 1, n, 1, itemsize, props, max_threads=max_threads)
+    max_ctas = plans[0][7]
     acc_dtype = torch.float64 if x.get_dtype() == torch.float64 else torch.float32
     options = dict(
         N=n,
@@ -83,16 +82,14 @@ def cuda_masked_sum(x, mask):
     )
 
     def generate(phase, inputs, dtype, size, final=False):
-        return cuda_masked_sum_template.generate(
+        return _generate(
+            cuda_masked_sum_template,
             input_nodes=inputs,
             layout=ir.FixedLayout(device, dtype, size),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             PHASE={"counts": 0, "compact": 1, "sum": 2}[phase],
             FINAL=final,
             **options,
-        ).output_node()
+        )
 
     counts = generate("counts", (mask,), torch.int64, [blocks])
     scan_kwargs = L._make_scan_inner(counts, axis=0, dtype=torch.int64)
