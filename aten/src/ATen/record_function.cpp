@@ -422,6 +422,13 @@ LocalCallbackManager::~LocalCallbackManager() {
 }
 
 void LocalCallbackManager::updateCallbackSourceCount() {
+  // A thread_local destroyed after this manager can still get here. The
+  // destructor already uncounted this thread; resetting
+  // counted_as_callback_source_ there instead would be a dead store that the
+  // compiler can drop.
+  if (local_callback_manager_destroyed) {
+    return;
+  }
   const bool has_callbacks = !registered_callbacks_.sorted_tls_callbacks_.empty();
   if (has_callbacks != counted_as_callback_source_) {
     counted_as_callback_source_ = has_callbacks;
@@ -739,9 +746,6 @@ CallbackHandle addThreadLocalCallback(RecordFunctionCallback cb) {
 CallbackHandle addGlobalCallback(RecordFunctionCallback cb) {
   return GlobalCallbackManager::get().addCallback(cb);
 }
-
-// Once this thread's LocalCallbackManager is gone, so are its thread-local
-// callbacks; only global ones are left to act on.
 
 void removeCallback(CallbackHandle handle) {
   if (local_callback_manager_destroyed ||
