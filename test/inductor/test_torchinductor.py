@@ -9140,6 +9140,8 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(fn, (torch.randn(1, 0, 64), torch.randn(128, 64)))
 
+    # CPU lowers cat to ConcatKernel unless forced, and only pointwise_cat builds Identity
+    @config.patch(force_pointwise_cat=True)
     def test_cat_clamped_gather(self):
         # https://github.com/pytorch/pytorch/issues/200379
         def fn(a, b):

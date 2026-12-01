@@ -1270,7 +1270,7 @@ class TestIdentity(TestCase):
 
     def test_cast_identity_int(self):
         num = 1
-        expr = Identity(num)
+        expr = Identity(num, evaluate=False)
         self.assertEqual(num, int(expr))
 
     def test_cast_identity_float(self):

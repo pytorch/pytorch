@@ -1396,7 +1396,8 @@ class ToFloat(sympy.Function):
 
 class Identity(sympy.Function):
     """
-    Prevents expansion and other optimizations
+    Prevents expansion and other optimizations.
+    An integer argument is returned as is, e.g. Identity(5) is Integer(5).
     """
 
     precedence = 10

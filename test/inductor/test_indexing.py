@@ -1847,7 +1847,11 @@ class TestOptimizationHintIdentityExpansion(InductorTestCase):
         # Without expand(identity=True) after _sub_unbacked_exprs,
         # subs({u0: fallback}) leaves -Identity(1) + Identity(0) unexpanded,
         # causing RuntimeError("Failed to realize expression to int").
-        expr = -u0 * (-Identity(sympy.Integer(1)) + Identity(sympy.Integer(0)))
+        # evaluate=False keeps the wrappers, which Identity.eval now drops for integers.
+        expr = -u0 * (
+            -Identity(sympy.Integer(1), evaluate=False)
+            + Identity(sympy.Integer(0), evaluate=False)
+        )
         hint = sizevars.optimization_hint(expr, fallback=42)
         self.assertEqual(hint, 42)
 
