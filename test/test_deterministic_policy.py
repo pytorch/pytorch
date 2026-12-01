@@ -4,6 +4,7 @@
 import threading
 import unittest
 from contextlib import nullcontext
+from unittest.mock import Mock
 
 import torch
 import torch._dynamo
@@ -236,6 +237,32 @@ class TestDeterministicPolicy(_PolicyTestCase):
             self.assertEqual(pool.submit(_state).result(), (True, True))
         self.assertEqual(pool.submit(_state).result(), (False, False))
 
+    @inductor_config.patch(autotune_multi_device=False)
+    def test_tuning_thread_benchmarks_under_scope(self):
+        from torch._inductor.autotune_process import TuningThreadPool
+
+        pool = TuningThreadPool()
+        self.addCleanup(pool.shutdown)
+        choice = Mock()
+        choice.bmreq.benchmark.side_effect = torch.get_deterministic_debug_mode
+        torch.use_deterministic_algorithms(True)
+        with torch.deterministic_policy("default"):
+            self.assertEqual(pool.benchmark([choice])[choice], 0)
+        self.assertEqual(pool.benchmark([choice])[choice], 2)
+
+    @inductor_config.patch(
+        compile_worker_mode="thread", pipeline_max_autotune_gemm=True
+    )
+    def test_pipelined_autotune_thread_inherits_scope(self):
+        from torch._inductor.autotune_process import AutotuneProcessPool
+
+        pool = AutotuneProcessPool()
+        self.addCleanup(pool._shutdown)
+        torch.use_deterministic_algorithms(True)
+        with torch.deterministic_policy("default"):
+            self.assertEqual(pool.submit(_state).result(), (False, False))
+        self.assertEqual(pool.submit(_state).result(), (True, False))
+
     def test_deterministic_guard_does_not_leak_scope(self):
         from torch.testing._internal.common_utils import DeterministicGuard
 
@@ -292,6 +319,7 @@ class TestDeterministicPolicy(_PolicyTestCase):
         torch.use_deterministic_algorithms(False)
         self.assertFalse(_run_in_thread(inductor_config.deterministic_mode_enabled))
 
+    @torch.compiler.disable(recursive=False)
     def test_compiled_backward_outside_forward_scope(self):
         # Backward compiled without determinism rejects a deterministic call.
         fn = torch.compile(lambda x: (x.sin() * 2).sum(), backend="aot_eager")

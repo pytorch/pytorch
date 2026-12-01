@@ -21,7 +21,7 @@ import warnings
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from ctypes import byref, c_size_t, c_void_p, CDLL
-from typing import Any, cast, IO, TYPE_CHECKING
+from typing import Any, cast, IO, ParamSpec, TYPE_CHECKING, TypeVar
 from typing_extensions import override
 
 import torch
@@ -317,6 +317,30 @@ class TuningProcess:
         self.start()
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _AutotuneThreadPoolExecutor(ThreadPoolExecutor):
+    @override
+    def submit(
+        self, fn: Callable[_P, _R], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_R]:
+        # Workers need the submitting thread's config settings (ContextVars) and
+        # deterministic algorithms setting (ATen thread-local state).
+        ctx = contextvars.copy_context()
+        deterministic_algorithms = (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+
+        def run() -> _R:
+            with torch._deterministic_algorithms_override(deterministic_algorithms):
+                return ctx.run(fn, *args, **kwargs)
+
+        return super().submit(run)
+
+
 class TuningPoolBase:
     """
     Base class for pools that benchmark kernels in parallel across devices.
@@ -328,7 +352,9 @@ class TuningPoolBase:
     accordingly.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor
+    ) -> None:
         self.devices = self.get_device_list()
         autotuning_log.debug(
             "%s autotune device list: %s", type(self).__name__, self.devices
@@ -336,7 +362,7 @@ class TuningPoolBase:
 
         # Threads block on an available per-device resource, so match the
         # number of threads to the number of devices.
-        self.executor = ThreadPoolExecutor(max_workers=len(self.devices))
+        self.executor = executor_cls(max_workers=len(self.devices))
 
     @staticmethod
     def get_device_list() -> Sequence[int | None]:
@@ -477,7 +503,7 @@ class TuningThreadPool(TuningPoolBase):
         """
         Initialize the thread pool with per-device locks.
         """
-        super().__init__()
+        super().__init__(_AutotuneThreadPoolExecutor)
 
         # Create locks for thread-safe device access
         self.device_locks = {device: threading.Lock() for device in self.devices}
@@ -1822,8 +1848,10 @@ class AutotuneProcessPool:
         from torch._inductor.utils import should_use_thread_workers
 
         if should_use_thread_workers():
-            pool: ProcessPoolExecutor | ThreadPoolExecutor = ThreadPoolExecutor(
-                max_workers=1,
+            pool: ProcessPoolExecutor | ThreadPoolExecutor = (
+                _AutotuneThreadPoolExecutor(
+                    max_workers=1,
+                )
             )
             autotuning_log.info("AutotuneProcessPool created (thread mode)")
         else:
@@ -1977,7 +2005,7 @@ class PrecompileThreadPool:
     _lock = threading.Lock()
 
     def __init__(self, max_workers: int = 4):
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
+        self._executor = _AutotuneThreadPoolExecutor(max_workers=max_workers)
 
     @classmethod
     def get_instance(cls) -> PrecompileThreadPool:
@@ -1990,19 +2018,7 @@ class PrecompileThreadPool:
         return cls._instance
 
     def submit(self, fn, *args, **kwargs):
-        # Workers need the submitting thread's config settings (ContextVars) and
-        # deterministic algorithms setting (ATen thread-local state).
-        ctx = contextvars.copy_context()
-        deterministic_algorithms = (
-            torch.are_deterministic_algorithms_enabled(),
-            torch.is_deterministic_algorithms_warn_only_enabled(),
-        )
-
-        def run(*args, **kwargs):
-            with torch._deterministic_algorithms_override(deterministic_algorithms):
-                return ctx.run(fn, *args, **kwargs)
-
-        return self._executor.submit(run, *args, **kwargs)
+        return self._executor.submit(fn, *args, **kwargs)
 
     def _shutdown(self, wait: bool = False):
         return self._executor.shutdown(wait=wait)

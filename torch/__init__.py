@@ -1932,9 +1932,11 @@ def use_deterministic_algorithms(
     nondeterministic operations.
 
 
-    When this setting is turned on, the Inductor deterministic mode is also tuned on
-    automatically. In deterministic mode, Inductor would avoid doing on device benchmarking
-    that affect numerics. This includes:
+    When deterministic algorithms are enabled for the current thread, Inductor uses
+    its deterministic mode even if ``torch._inductor.config.deterministic`` is False.
+    This function does not modify that flag: an independent Inductor opt-in remains
+    in effect when deterministic algorithms are disabled. In deterministic mode,
+    Inductor avoids on-device benchmarking that can affect numerics. This includes:
 
       - don't pad matmul input shapes. Without enabling deterministic mode, Inductor would do
         benchmarking to check if padding matmul shape is beneficial.
@@ -2048,7 +2050,10 @@ def deterministic_policy(
     r"""Context manager that overrides the deterministic debug mode for the
     current OS thread until the scope exits. Calls to
     :func:`torch.use_deterministic_algorithms` change the process-wide default
-    without changing an active override.
+    without changing an active override. For temporary changes, use a nested
+    scope rather than saving :func:`torch.are_deterministic_algorithms_enabled` and
+    restoring it with the process-wide setter: the getter returns the effective
+    thread setting, not necessarily the process default.
 
     In eager autograd, a backward op uses the stricter of its forward override
     and the backward caller's effective mode: ``"error"`` takes precedence over

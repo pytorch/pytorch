@@ -5793,22 +5793,23 @@ def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
         )
 
 
-def _topk_deterministic(*args, **kwargs):
-    prior = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.use_deterministic_algorithms(True)
-        return torch.topk(*args, **kwargs)
-    finally:
-        torch.use_deterministic_algorithms(prior)
+def _with_deterministic_algorithms(test):
+    @wraps(test)
+    def wrapper(*args, **kwargs):
+        with torch.deterministic_policy("error"):
+            return test(*args, **kwargs)
+
+    return wrapper
 
 
-def _topk_method_deterministic(self, *args, **kwargs):
-    prior = torch.are_deterministic_algorithms_enabled()
-    try:
-        torch.use_deterministic_algorithms(True)
-        return self.topk(*args, **kwargs)
-    finally:
-        torch.use_deterministic_algorithms(prior)
+def _deterministic_topk_opinfo(variant_test_name, *, decorators, **kwargs):
+    # Scope the test, not the op: fullgraph tests must be able to trace topk.
+    return OpInfo(
+        "topk", op=torch.topk, method_variant=torch.Tensor.topk,
+        variant_test_name=variant_test_name,
+        decorators=[*decorators, _with_deterministic_algorithms],
+        **kwargs,
+    )
 
 
 def _topk_dsl_skips(availability_decorator):
@@ -23357,10 +23358,8 @@ if "cutedsl" in dsl_ops_by_dsl:
             ),
             **{k: v for k, v in _cutedsl_topk_kwargs.items() if k != "skips"},
         ),
-        OpInfo(
-            "topk", op=_topk_deterministic,
-            variant_test_name="cutedsl_optimized_deterministic",
-            method_variant=_topk_method_deterministic,
+        _deterministic_topk_opinfo(
+            "cutedsl_optimized_deterministic",
             **_cutedsl_topk_kwargs,
         ),
     ])
@@ -23521,10 +23520,8 @@ if "flydsl" in dsl_ops_by_dsl:
             variant_test_name="flydsl_optimized",
             **_flydsl_topk_kwargs,
         ),
-        OpInfo(
-            "topk", op=_topk_deterministic,
-            variant_test_name="flydsl_optimized_deterministic",
-            method_variant=_topk_method_deterministic,
+        _deterministic_topk_opinfo(
+            "flydsl_optimized_deterministic",
             **_flydsl_topk_kwargs,
         ),
     ])
