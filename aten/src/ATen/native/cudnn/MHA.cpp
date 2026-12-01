@@ -199,6 +199,9 @@ namespace fe = cudnn_frontend;
 
 constexpr uint8_t MAX_MHA_DIM = 4;
 
+// Largest sequence length whose power-of-two rounding fits in int32.
+constexpr int64_t kMaxRoundableSequenceLength = int64_t{1} << 30;
+
 static void check_cudnn_sdpa_execution(fe::error_t err) {
   if (C10_LIKELY(err.is_good())) {
     return;
@@ -232,41 +235,114 @@ void check_cudnn_sdpa_decode(int64_t s_q) {
       "cuDNN SDPA decode is disabled for cuDNN versions 9.19-9.25.0 (except 9.24.1) on SM 10.x and 11.x.");
 }
 
-// Whether we will use ragged offsets in the dense (non-nested) path
-// to avoid recompilation
-bool use_ragged_in_dense(
+bool is_bshd_contiguous(const Tensor& tensor) {
+  if (tensor.dim() != 4) {
+    return false;
+  }
+  int64_t expected = 1;
+  for (const auto dim : {3, 1, 2, 0}) {
+    if (tensor.size(dim) != 1) {
+      if (tensor.stride(dim) != expected) {
+        return false;
+      }
+      expected *= tensor.size(dim);
+    }
+  }
+  return true;
+}
+
+bool has_cudnn_sdpa_capacity(const Tensor& tensor, int64_t bound) {
+  if (tensor.dim() != 4 || tensor.stride(3) != 1 ||
+      tensor.stride(2) != tensor.size(3) ||
+      tensor.stride(1) < bound * tensor.size(3) ||
+      tensor.stride(0) < tensor.size(1) * tensor.stride(1) ||
+      tensor.stride(0) > INT_MAX / tensor.size(0)) {
+    return false;
+  }
+  const int64_t available = tensor.storage().nbytes() / tensor.element_size() -
+      tensor.storage_offset();
+  return tensor.size(0) * tensor.stride(0) <= available;
+}
+
+int64_t cudnn_sdpa_batch_stride(const Tensor& tensor) {
+  return is_bshd_contiguous(tensor)
+      ? tensor.size(2) * tensor.size(1) * tensor.size(3)
+      : tensor.stride(0);
+}
+
+C10_ALWAYS_INLINE std::array<int64_t, 4> cudnn_sdpa_ragged_strides(
+    const Tensor& tensor) {
+  // Ragged offsets supply batch bases; keep the head/token layout explicit.
+  if (is_bshd_contiguous(tensor)) {
+    return {INT_MAX, tensor.size(3), tensor.size(1) * tensor.size(3), 1};
+  }
+  return {INT_MAX, tensor.stride(1), tensor.stride(2), 1};
+}
+
+Tensor cudnn_sdpa_gradient_buffer(const Tensor& input, const Tensor& output) {
+  if (is_bshd_contiguous(input)) {
+    return output;
+  }
+  return at::empty({input.size(0) * input.stride(0)}, output.options())
+      .as_strided(input.sizes(), input.strides());
+}
+
+bool has_foldable_cudnn_sdpa_layout(
     const Tensor& q,
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
     double dropout_probability) {
-  static bool flag =
-      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
-  if (!flag) {
-    return flag;
-  }
-  TORCH_WARN_ONCE(
-      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
-      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
-  if (dropout_probability != 0.0) {
-    return false;
-  }
-  bool all_bshd = q.dim() == 4 && q.transpose(1, 2).is_contiguous() &&
-      k.dim() == 4 && k.transpose(1, 2).is_contiguous() && v.dim() == 4 &&
-      v.transpose(1, 2).is_contiguous() && o.dim() == 4 &&
-      o.transpose(1, 2).is_contiguous();
-  if (!all_bshd) {
-    TORCH_WARN_ONCE(
-        "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 only works with Q, K, V, and output in BSHD memory layout,"
-        "e.g., Q, K, V must be allocated with torch.randn((B, S, H, D).transpose(1, 2)."
-        "Falling back to regular dense case, which may trigger excessive recompilation.");
-  }
-  // Largest sequence length whose power-of-two rounding fits in int32.
-  constexpr int64_t kMaxRoundableSequenceLength = int64_t{1} << 30;
-  return all_bshd && q.numel() <= INT_MAX && k.numel() <= INT_MAX &&
-      v.numel() <= INT_MAX && o.numel() <= INT_MAX &&
+  return dropout_probability == 0.0 && q.numel() <= INT_MAX &&
+      k.numel() <= INT_MAX && v.numel() <= INT_MAX && o.numel() <= INT_MAX &&
       q.size(2) <= kMaxRoundableSequenceLength &&
-      k.size(2) <= kMaxRoundableSequenceLength;
+      k.size(2) <= kMaxRoundableSequenceLength && q.size(1) > 1 &&
+      q.size(1) == k.size(1) && q.size(1) == v.size(1) && q.is_contiguous() &&
+      k.is_contiguous() && v.is_contiguous() && o.is_contiguous();
+}
+
+bool can_fold_cudnn_sdpa(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& o,
+    double dropout_probability) {
+  static const bool enabled =
+      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
+  // Folding runs before the empty-input early return; leave empty inputs alone.
+  return enabled && q.numel() > 0 &&
+      has_foldable_cudnn_sdpa_layout(q, k, v, o, dropout_probability);
+}
+
+void fold_cudnn_sdpa_views(
+    Tensor& q,
+    Tensor& k,
+    Tensor& v,
+    Tensor& o,
+    int64_t& b,
+    int64_t& h) {
+  q = q.view({b * h, 1, q.size(2), q.size(3)});
+  k = k.view({b * h, 1, k.size(2), k.size(3)});
+  v = v.view({b * h, 1, v.size(2), v.size(3)});
+  o = o.view({b * h, 1, o.size(2), o.size(3)});
+  b *= h;
+  h = 1;
+}
+
+std::optional<Tensor> fold_cudnn_sdpa_bias(
+    const std::optional<Tensor>& bias,
+    int64_t b,
+    int64_t h,
+    int64_t sq,
+    int64_t sk) {
+  if (!bias) {
+    return std::nullopt;
+  }
+  auto source = bias->expand({b, h, sq, sk});
+  if (source.stride(2) == 0) {
+    source = source.narrow(2, 0, 1);
+  }
+  return source.reshape({b * h, 1, source.size(2), sk});
 }
 
 int roundup_power2(int dim) {
@@ -294,6 +370,38 @@ int roundup_query_length(
   return std::max(
       roundup_power2(length),
       training && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
+}
+
+// Whether we will use ragged offsets in the dense (non-nested) path
+// to avoid recompilation
+bool use_ragged_in_dense(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& v,
+    const Tensor& o,
+    double dropout_probability) {
+  static bool flag =
+      c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
+  if (!flag) {
+    return flag;
+  }
+  TORCH_WARN_ONCE(
+      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
+      "Please report any issues to https://github.com/pytorch/pytorch/issues.");
+  if (dropout_probability != 0.0) {
+    return false;
+  }
+  if (q.dim() != 4 || k.dim() != 4 || v.dim() != 4 || o.dim() != 4 ||
+      q.numel() > INT_MAX || k.numel() > INT_MAX || v.numel() > INT_MAX ||
+      o.numel() > INT_MAX || q.size(2) > kMaxRoundableSequenceLength ||
+      k.size(2) > kMaxRoundableSequenceLength) {
+    return false;
+  }
+  const auto qm = roundup_query_length(q.size(2), q, k, true);
+  const auto km = roundup_power2(k.size(2));
+  return (is_bshd_contiguous(q) || has_cudnn_sdpa_capacity(q, qm)) &&
+      (is_bshd_contiguous(k) || has_cudnn_sdpa_capacity(k, km)) &&
+      (is_bshd_contiguous(v) || has_cudnn_sdpa_capacity(v, km));
 }
 
 struct CudnnSDPABiasLayout {
@@ -580,13 +688,9 @@ void setMHAParams(
       softmaxstats, params.softmaxstats_dim, params.softmaxstats_stride);
   params.use_ragged = use_ragged;
   if (use_ragged) {
-    // ignore B - stride in BSHD (THD) avoid-recompile
-    params.q_stride = {
-        INT_MAX, params.q_dim[3], params.q_dim[1] * params.q_dim[3], 1};
-    params.k_stride = {
-        INT_MAX, params.k_dim[3], params.k_dim[1] * params.k_dim[3], 1};
-    params.v_stride = {
-        INT_MAX, params.v_dim[3], params.v_dim[1] * params.v_dim[3], 1};
+    params.q_stride = cudnn_sdpa_ragged_strides(q);
+    params.k_stride = cudnn_sdpa_ragged_strides(k);
+    params.v_stride = cudnn_sdpa_ragged_strides(v);
     params.o_stride = {
         INT_MAX, params.o_dim[3], params.o_dim[1] * params.o_dim[3], 1};
     params.o_dim[2] =
@@ -1712,14 +1816,29 @@ void run_cudnn_SDP_fprop(
     bool return_softmaxstats,
     bool is_causal,
     double dropout_probability,
-    const Tensor& q,
-    const Tensor& k,
-    const Tensor& v,
-    const std::optional<Tensor>& attn_bias_input,
+    const Tensor& q_input,
+    const Tensor& k_input,
+    const Tensor& v_input,
+    const std::optional<Tensor>& attn_bias_original,
     Tensor& softmaxstats,
-    Tensor& o,
+    Tensor& o_out,
     Tensor& dropoutseed,
     Tensor& dropoutoffset) {
+  Tensor q = q_input, k = k_input, v = v_input;
+  auto attn_bias_input = attn_bias_original;
+  const auto original_b = b;
+  const auto original_h = h;
+  if (!o_out.defined()) {
+    alloc_with_matching_layout(q, o_out, {b, h, s_q, d_v});
+  }
+  // Preserve the returned layout if ragged execution needs a BSHD buffer.
+  Tensor o = o_out;
+  const bool folded = can_fold_cudnn_sdpa(q, k, v, o, dropout_probability);
+  if (folded) {
+    attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
+    fold_cudnn_sdpa_views(q, k, v, o, b, h);
+  }
+
   auto attn_bias = attn_bias_input;
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel()) {
@@ -1732,15 +1851,14 @@ void run_cudnn_SDP_fprop(
   checkSDPABiasAlignment(attn_bias);
   Tensor metadata;
 
-  if (!o.defined()) {
-    // q is passed to us in BHSD dim order
-    alloc_with_matching_layout(q, o, {b, h, s_q, d_v});
-  }
   bool use_ragged = use_ragged_in_dense(q, k, v, o, dropout_probability);
   std::optional<CudnnSDPABiasLayout> bias_layout;
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, return_softmaxstats);
     attn_bias = bias_layout->descriptor;
+    if (!is_bshd_contiguous(o)) {
+      o = at::empty({b, s_q, h, d_v}, o.options()).transpose(1, 2);
+    }
   }
   if (return_softmaxstats && !softmaxstats.defined()) {
     // Dense softmaxstats stay BHSD: before cuDNN 9.26, the backward pass read
@@ -1832,6 +1950,9 @@ void run_cudnn_SDP_fprop(
   } catch (const CudnnSDPAUnsupported&) {
     use_ragged = false;
     attn_bias = attn_bias_input;
+    if (attn_bias) {
+      attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
+    }
     if (return_softmaxstats) {
       softmaxstats = at::empty({b, h, s_q, 1}, q.options().dtype(kFloat));
     }
@@ -1844,10 +1965,10 @@ void run_cudnn_SDP_fprop(
         b,
         s_q,
         s_kv,
-        {s_q * q.size(1) * q.size(3),
-         s_kv * k.size(1) * k.size(3),
-         s_kv * v.size(1) * v.size(3),
-         s_q * o.size(1) * o.size(3),
+        {cudnn_sdpa_batch_stride(q),
+         cudnn_sdpa_batch_stride(k),
+         cudnn_sdpa_batch_stride(v),
+         cudnn_sdpa_batch_stride(o),
          s_q * h});
   }
   const fe::graph::Graph& mha_graph = *graph;
@@ -1875,8 +1996,14 @@ void run_cudnn_SDP_fprop(
       c10::cuda::CUDACachingAllocator::get()->allocate(workspace_size);
   auto err = mha_graph.execute(handle, variant_pack, workspace_ptr.get());
   check_cudnn_sdpa_execution(std::move(err));
+  if (o.data_ptr() != o_out.data_ptr()) {
+    o_out.copy_(o);
+  }
   if (return_softmaxstats && use_ragged) {
     softmaxstats = softmaxstats.contiguous().view({b, h, s_q, 1});
+  }
+  if (return_softmaxstats && folded) {
+    softmaxstats = softmaxstats.view({original_b, original_h, s_q, 1});
   }
 }
 
@@ -2105,18 +2232,34 @@ void run_cudnn_SDP_bprop(
     float scaling_factor,
     bool is_causal,
     float dropout_probability,
-    const Tensor& q,
-    const Tensor& k,
-    const Tensor& v,
-    const std::optional<Tensor>& attn_bias_input,
-    const Tensor& o,
-    const Tensor& dO,
-    const Tensor& softmaxstats_input,
-    Tensor& dQ,
-    Tensor& dK,
-    Tensor& dV,
+    const Tensor& q_input,
+    const Tensor& k_input,
+    const Tensor& v_input,
+    const std::optional<Tensor>& attn_bias_original,
+    const Tensor& o_input,
+    const Tensor& dO_input,
+    const Tensor& softmaxstats_original,
+    Tensor& dQ_out,
+    Tensor& dK_out,
+    Tensor& dV_out,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset) {
+  Tensor q = q_input, k = k_input, v = v_input;
+  auto attn_bias_input = attn_bias_original;
+  Tensor o = o_input, dO = dO_input;
+  Tensor dQ = dQ_out, dK = dK_out, dV = dV_out;
+  Tensor softmaxstats_input = softmaxstats_original;
+  const bool folded = can_fold_cudnn_sdpa(q, k, v, o, dropout_probability);
+  if (folded) {
+    attn_bias_input = fold_cudnn_sdpa_bias(attn_bias_input, b, h, s_q, s_kv);
+    fold_cudnn_sdpa_views(q, k, v, o, b, h);
+    dO = dO.contiguous().view({b, 1, s_q, d_v});
+    softmaxstats_input = softmaxstats_input.reshape({b, 1, s_q, 1});
+    dQ = dQ.view({b, 1, s_q, d_qk});
+    dK = dK.view({b, 1, s_kv, d_qk});
+    dV = dV.view({b, 1, s_kv, d_v});
+  }
+
   auto attn_bias = attn_bias_input;
   Tensor softmaxstats = softmaxstats_input;
   // do nothing if we got 0-element tensors
@@ -2146,6 +2289,12 @@ void run_cudnn_SDP_bprop(
   if (use_ragged) {
     bias_layout.emplace(attn_bias_input, q, k, true);
     attn_bias = bias_layout->descriptor;
+    if (!is_bshd_contiguous(o)) {
+      o = o.transpose(1, 2).contiguous().transpose(1, 2);
+    }
+    dQ = cudnn_sdpa_gradient_buffer(q, dQ);
+    dK = cudnn_sdpa_gradient_buffer(k, dK);
+    dV = cudnn_sdpa_gradient_buffer(v, dV);
   }
   Tensor dO_ = dO;
 // cuDNN < 9.5.1 assumes gradOutput has same strides as Output
@@ -2241,6 +2390,9 @@ void run_cudnn_SDP_bprop(
   } catch (const CudnnSDPAUnsupported&) {
     use_ragged = false;
     attn_bias = attn_bias_input;
+    if (attn_bias) {
+      attn_bias = attn_bias->expand({b, attn_bias->size(1), s_q, s_kv});
+    }
     softmaxstats = softmaxstats_input;
     graph = get_graph();
   }
@@ -2253,10 +2405,10 @@ void run_cudnn_SDP_bprop(
         b,
         s_q,
         s_kv,
-        {s_q * q.size(1) * q.size(3),
-         s_kv * k.size(1) * k.size(3),
-         s_kv * v.size(1) * v.size(3),
-         s_q * o.size(1) * o.size(3),
+        {cudnn_sdpa_batch_stride(q),
+         cudnn_sdpa_batch_stride(k),
+         cudnn_sdpa_batch_stride(v),
+         cudnn_sdpa_batch_stride(o),
          s_q * h});
   }
   const fe::graph::Graph& mha_graph = *graph;
@@ -2291,6 +2443,15 @@ void run_cudnn_SDP_bprop(
   TORCH_CHECK(!workspace_size || workspace_ptr.get());
   auto err = mha_graph.execute(handle, variant_pack, workspace_ptr.get());
   check_cudnn_sdpa_execution(std::move(err));
+  if (dQ.data_ptr() != dQ_out.data_ptr()) {
+    dQ_out.copy_(dQ);
+  }
+  if (dK.data_ptr() != dK_out.data_ptr()) {
+    dK_out.copy_(dK);
+  }
+  if (dV.data_ptr() != dV_out.data_ptr()) {
+    dV_out.copy_(dV);
+  }
 }
 
 void run_cudnn_SDP_bprop_nestedtensor(

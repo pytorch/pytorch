@@ -164,9 +164,10 @@ class TestCudnnSDPA(TestCase):
         actual_lse = actual[1].squeeze(-1).cpu()
         self.assertEqual(actual_lse, expected_lse, atol=1e-4, rtol=1e-4)
 
+    @parametrize("layout", ["packed", "capacity"])
     @parametrize("backend", ["aot_eager", "inductor"])
     @force_ragged_in_subprocess
-    def test_compiled_training(self, device, backend):
+    def test_compiled_training(self, device, backend, layout):
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel, SDPBackend
 
@@ -176,12 +177,25 @@ class TestCudnnSDPA(TestCase):
         compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             for sq, sk in ((129, 257), (130, 258)):
-                tensors = [
-                    torch.randn(2, length, 4, 64, device=device, dtype=torch.float16)
-                    .transpose(1, 2)
-                    .requires_grad_()
-                    for length in (sq, sk, sk)
-                ]
+                tensors = []
+                for length, heads, capacity in (
+                    (sq, 4, 256),
+                    (sk, 4, 512),
+                    (sk, 4, 512),
+                ):
+                    if layout == "packed":
+                        t = torch.randn(
+                            2, length, heads, 64, device=device, dtype=torch.float16
+                        ).transpose(1, 2)
+                    elif layout == "bhsd":
+                        t = torch.randn(
+                            2, heads, length, 64, device=device, dtype=torch.float16
+                        )
+                    else:
+                        t = torch.randn(
+                            2, heads, capacity, 64, device=device, dtype=torch.float16
+                        )[:, :, :length, :]
+                    tensors.append(t.requires_grad_())
                 refs = [t.detach().clone().requires_grad_() for t in tensors]
                 actual = compiled(*tensors)
                 expected = fn(*refs)
@@ -249,10 +263,11 @@ class TestCudnnSDPA(TestCase):
             )
             self.assertEqual(actual.float().cpu(), expected, atol=0.005, rtol=0.005)
 
+    @parametrize("layout", ["packed", "bhsd", "capacity"])
     @parametrize("kind", ["bias", "fp32", "boolean", "key_padding", "fully_masked"])
     @parametrize("gqa", [False, True])
     @force_ragged_in_subprocess
-    def test_masked_forward_backward(self, device, kind, gqa):
+    def test_masked_forward_backward(self, device, kind, gqa, layout):
         dtype = torch.float16
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -261,14 +276,26 @@ class TestCudnnSDPA(TestCase):
         backward_tol = 0.01
         for sq, sk in ((129, 257), (130, 258)):
             hk = 2 if gqa else 4
-            tensors = [
-                torch.randn(2, length, heads, 64, device=device, dtype=dtype)
-                .transpose(1, 2)
-                .requires_grad_()
-                for length, heads in ((sq, 4), (sk, hk), (sk, hk))
-            ]
+            tensors = []
+            for length, heads, capacity in ((sq, 4, 256), (sk, hk, 512), (sk, hk, 512)):
+                if layout == "packed":
+                    t = torch.randn(
+                        2, length, heads, 64, device=device, dtype=dtype
+                    ).transpose(1, 2)
+                elif layout == "bhsd":
+                    t = torch.randn(2, heads, length, 64, device=device, dtype=dtype)
+                else:
+                    t = torch.randn(2, heads, capacity, 64, device=device, dtype=dtype)[
+                        :, :, :length, :
+                    ]
+                tensors.append(t.requires_grad_())
             refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
-            shape = (1, 1, 1 if kind == "key_padding" else sq, sk)
+            shape = (
+                2 if kind in ("bias", "key_padding") else 1,
+                4 if kind == "fp32" else 1,
+                1 if kind == "key_padding" else sq,
+                sk,
+            )
             if kind in ("boolean", "fully_masked", "key_padding"):
                 bias = torch.rand(shape, device=device) > 0.25
                 bias[..., 0] = True
@@ -304,6 +331,87 @@ class TestCudnnSDPA(TestCase):
                     atol=backward_tol,
                     rtol=backward_tol,
                 )
+
+    @parametrize("layout", ["bhsd", "capacity", "mixed"])
+    @parametrize("gqa", [False, True])
+    @parametrize("training", [False, True])
+    def test_layout_forward_backward(self, device, layout, gqa, training):
+        dtype = torch.bfloat16
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        forward_tol = 0.025
+        backward_tol = 0.04
+        for sq, sk in ((129, 257), (130, 258)):
+            hk = 2 if gqa else 4
+            tensors = []
+            for index, (length, heads, capacity) in enumerate(
+                ((sq, 4, 256), (sk, hk, 512), (sk, hk, 512))
+            ):
+                if layout == "bhsd":
+                    t = torch.randn(2, heads, length, 64, device=device, dtype=dtype)
+                elif layout == "mixed" and index == 0:
+                    t = torch.randn(
+                        2, length, heads, 64, device=device, dtype=dtype
+                    ).transpose(1, 2)
+                else:
+                    buf = torch.randn(
+                        2, heads, capacity, 64, device=device, dtype=dtype
+                    )
+                    buf[:, :, length:, :] = float("nan")
+                    t = buf[:, :, :length, :]
+                tensors.append(t.requires_grad_(training))
+            refs = [t.detach().float().cpu().requires_grad_(training) for t in tensors]
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                actual = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+            expected = F.scaled_dot_product_attention(*refs, enable_gqa=gqa)
+            self.assertEqual(
+                actual.float().cpu(), expected, atol=forward_tol, rtol=forward_tol
+            )
+            if training:
+                grad = torch.randn_like(actual)
+                actual.backward(grad)
+                expected.backward(grad.float().cpu())
+                for tensor, ref in zip(tensors, refs):
+                    self.assertEqual(
+                        tensor.grad.float().cpu(),
+                        ref.grad,
+                        atol=backward_tol,
+                        rtol=backward_tol,
+                    )
+
+    @parametrize("layout", ["bhsd", "capacity", "mixed"])
+    @parametrize("gqa", [False, True])
+    @force_ragged_in_subprocess(cache_debug=True)
+    def test_layout_cache_reuse(self, device, layout, gqa):
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        hk = 2 if gqa else 4
+        make_tensor = functools.partial(torch.randn, device=device, dtype=torch.float16)
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                for sq, sk in ((129, 257), (130, 258), (131, 259)):
+                    tensors = []
+                    sizes = ((sq, 4, 256), (sk, hk, 512), (sk, hk, 512))
+                    for index, (length, heads, capacity) in enumerate(sizes):
+                        if layout == "bhsd":
+                            t = make_tensor(2, heads, length, 64)
+                        elif layout == "mixed" and index == 0:
+                            t = make_tensor(2, length, heads, 64).transpose(1, 2)
+                        else:
+                            t = make_tensor(2, heads, capacity, 64)[:, :, :length, :]
+                        tensors.append(t.requires_grad_())
+                    out = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+                    out.sum().backward()
+            torch.cuda.synchronize(device)
+        messages = "\n".join(str(w.message) for w in recorded)
+        if layout == "bhsd" and gqa:
+            self.assertIn("size=2 hits=0 misses=3", messages)
+        else:
+            self.assertIn("size=1 hits=2 misses=1", messages)
+            self.assertNotIn("size=2", messages)
 
     @parametrize("kind", ["bias", "key_padding"])
     @force_ragged_in_subprocess(cache_debug=True)
