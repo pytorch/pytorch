@@ -13,7 +13,10 @@ import torch._inductor.config as inductor_config
 import torch.nn.functional as F
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
+    runWithoutCompiledAutograd,
     TEST_CUDA,
     TestCase,
 )
@@ -57,8 +60,11 @@ class _PolicyTestCase(TestCase):
         )
         self.addCleanup(torch._C._set_deterministic_algorithms_override, None)
         torch.use_deterministic_algorithms(False)
-        torch._dynamo.reset()
 
+    @torch.compiler.disable
+    @runWithoutCompiledAutograd(
+        "Exercises the eager engine and its device worker threads"
+    )
     def _check_backward_policy(self, device, *, on_main_thread):
         seen = []
 
@@ -90,11 +96,15 @@ class _PolicyTestCase(TestCase):
                 torch.set_deterministic_debug_mode(process)
                 with _policy_scope(forward):
                     y = Record.apply(x).sum()
-                with _policy_scope(backward):
+                with (
+                    _policy_scope(backward),
+                    torch.autograd.set_multithreading_enabled(True),
+                ):
                     y.backward()
                 self.assertEqual(seen, [(on_main_thread, expected)])
 
 
+@instantiate_parametrized_tests
 class TestDeterministicPolicy(_PolicyTestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -127,6 +137,7 @@ class TestDeterministicPolicy(_PolicyTestCase):
             self.assertEqual(_state(), (False, False))
         self.assertEqual(_state(), (True, True))
 
+    @torch.compiler.disable
     def test_eager_ops_follow_scope(self):
         x = torch.randn(1, 1, 4, 4)
         _max_unpool(x)
@@ -184,6 +195,8 @@ class TestDeterministicPolicy(_PolicyTestCase):
             loss.backward()
         self.assertEqual(seen, [(False, False), (True, True)])
 
+    @torch.compiler.disable
+    @runWithoutCompiledAutograd("Exercises the eager view's regenerated grad_fn")
     def test_regenerated_view_grad_fn_uses_inplace_scope(self):
         base = torch.randn(4, 4, requires_grad=True).clone()
         view = base[0]
@@ -194,6 +207,49 @@ class TestDeterministicPolicy(_PolicyTestCase):
         view.grad_fn.register_prehook(lambda grad: seen.append(_state()))
         view.sum().backward()
         self.assertEqual(seen, [(True, False)])
+
+    @parametrize("replay", [False, True])
+    @parametrize("first,last", [("error", "warn"), ("warn", "error")])
+    @torch.compiler.disable
+    @runWithoutCompiledAutograd("Exercises the eager view's regenerated grad_fn")
+    def test_regenerated_view_preserves_strictest_view_scope(self, replay, first, last):
+        x = torch.ones(4, requires_grad=True)
+        base = x.clone()
+        with torch.autograd._force_original_view_tracking(replay):
+            with torch.deterministic_policy(first):
+                row = base.view(2, 2)
+            with torch.deterministic_policy(last):
+                view = row[1]
+        base.mul_(2)
+        seen = []
+        view.grad_fn.register_prehook(lambda grad: seen.append(_state()))
+        view.sum().backward()
+        self.assertEqual(x.grad, torch.tensor([0.0, 0.0, 2.0, 2.0]))
+        self.assertEqual(seen, [(True, False)])
+
+    @parametrize("inspect_intermediate", [False, True])
+    @torch.compiler.disable
+    @runWithoutCompiledAutograd("Exercises the eager view's regenerated grad_fn")
+    def test_regenerated_view_uses_current_mutation_scope(self, inspect_intermediate):
+        x = torch.ones(2, requires_grad=True)
+        base = x.clone()
+        with torch.deterministic_policy("warn"):
+            view = base[1]
+        with torch.deterministic_policy("error"):
+            base.mul_(2)
+        seen = []
+        if inspect_intermediate:
+            view.grad_fn.register_prehook(lambda grad: seen.append(_state()))
+            (grad,) = torch.autograd.grad(view, x, retain_graph=True)
+            self.assertEqual(grad, torch.tensor([0.0, 2.0]))
+            self.assertEqual(seen, [(True, False)])
+            seen.clear()
+        base.mul_(3)
+        with torch.deterministic_policy("error"):
+            view.grad_fn.register_prehook(lambda grad: seen.append(_state()))
+        view.backward()
+        self.assertEqual(x.grad, torch.tensor([0.0, 6.0]))
+        self.assertEqual(seen, [(True, True)])
 
     def test_dynamo_guards_on_resolved_policy(self):
         cnt = torch._dynamo.testing.CompileCounter()
@@ -338,7 +394,10 @@ class TestDeterministicPolicy(_PolicyTestCase):
             y = fn(x)
         y.backward()
 
+    @torch.compiler.disable(recursive=False)
     def test_lazy_backward_compiles_under_forward_scope(self):
+        from torch._inductor.utils import fresh_cache
+
         seen = []
 
         def record(graph):
@@ -346,7 +405,12 @@ class TestDeterministicPolicy(_PolicyTestCase):
 
         fn = torch.compile(lambda x: (x.sin() * 2).sum())
         x = torch.randn(4, requires_grad=True)
-        with inductor_config.patch(post_grad_custom_post_pass=record):
+        with (
+            fresh_cache(),
+            torch._dynamo.compiled_autograd._disable(),
+            torch._dynamo.config.patch(compiled_autograd=False),
+            inductor_config.patch(post_grad_custom_post_pass=record),
+        ):
             with torch.deterministic_policy("error"):
                 y = fn(x)
             y.backward()  # the backward graph is compiled here, outside the scope

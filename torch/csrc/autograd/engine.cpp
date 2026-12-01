@@ -1112,20 +1112,6 @@ void validate_outputs(
   validate_outputs_impl(input_metadata, grads, format_error);
 }
 
-// The stricter of two deterministic algorithms settings: enabled if either is
-// enabled, and warn-only only if every enabled setting is warn-only.
-static at::DeterministicAlgorithmsSetting stricter_deterministic_setting(
-    at::DeterministicAlgorithmsSetting a,
-    at::DeterministicAlgorithmsSetting b) {
-  if (!a.enabled) {
-    return b;
-  }
-  if (!b.enabled) {
-    return a;
-  }
-  return {true, a.warn_only && b.warn_only};
-}
-
 static variable_list call_function(
     std::shared_ptr<GraphTask>& graph_task,
     Node* func,
@@ -1144,10 +1130,11 @@ static variable_list call_function(
   const auto previous_override = at::getDeterministicAlgorithmsOverride();
   if (node_override) {
     const auto& ctx = at::globalContext();
-    at::setDeterministicAlgorithmsOverride(stricter_deterministic_setting(
-        *node_override,
-        {ctx.deterministicAlgorithms(),
-         ctx.deterministicAlgorithmsWarnOnly()}));
+    at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+        node_override,
+        at::DeterministicAlgorithmsSetting{
+            ctx.deterministicAlgorithms(),
+            ctx.deterministicAlgorithmsWarnOnly()}));
   }
   auto restore_override =
       c10::make_scope_exit([&node_override, &previous_override]() {

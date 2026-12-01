@@ -53,6 +53,7 @@ DifferentiableViewMeta::DifferentiableViewMeta(
       creation_meta_(creation_meta) {
   is_view_ = true;
   if (backward_info_.has_value()) {
+    view_chain_override_ = at::getDeterministicAlgorithmsOverride();
     self_impl->set_version_counter(
         impl::version_counter(backward_info_.value().base_));
     attr_version_ = self_impl->version_counter().current_version();
@@ -755,15 +756,15 @@ const c10::intrusive_ptr<torch::autograd::Node>& VariableHooks::grad_fn(
       // in VariableType_x.cpp
       //       that would provide a way to recreate the grad_fn chain.
       //
-      // Create the node under the deterministic algorithms override of the
-      // base's grad_fn (the in-place op that invalidated this view), not
-      // whatever is active when grad_fn is first read. See
-      // Note [Scoped deterministic algorithms].
+      // The rebuilt node represents the original view chain on the mutated
+      // base. Neither the policy at this read nor a prior rebuild belongs to
+      // it. See Note [Scoped deterministic algorithms].
       const auto& base_grad_fn = view_info.base_.grad_fn();
       const auto previous_override = at::getDeterministicAlgorithmsOverride();
-      at::setDeterministicAlgorithmsOverride(
+      at::setDeterministicAlgorithmsOverride(at::stricterDeterministicOverride(
+          diff_view_meta->view_chain_override(),
           base_grad_fn ? base_grad_fn->deterministic_algorithms_override()
-                       : std::nullopt);
+                       : std::nullopt));
       auto restore_override = c10::make_scope_exit([&previous_override]() {
         at::setDeterministicAlgorithmsOverride(previous_override);
       });

@@ -61,6 +61,24 @@ struct DeterministicAlgorithmsSetting {
   bool warn_only;
 };
 
+// An absent override contributes no constraint; if both are absent, the
+// merged policy must still fall back to the caller's setting.
+inline std::optional<DeterministicAlgorithmsSetting>
+stricterDeterministicOverride(
+    std::optional<DeterministicAlgorithmsSetting> a,
+    std::optional<DeterministicAlgorithmsSetting> b) {
+  if (!b) {
+    return a;
+  }
+  if (!a || !a->enabled) {
+    return b;
+  }
+  if (!b->enabled) {
+    return a;
+  }
+  return DeterministicAlgorithmsSetting{true, a->warn_only && b->warn_only};
+}
+
 TORCH_API std::optional<DeterministicAlgorithmsSetting>
 getDeterministicAlgorithmsOverride();
 TORCH_API void setDeterministicAlgorithmsOverride(
