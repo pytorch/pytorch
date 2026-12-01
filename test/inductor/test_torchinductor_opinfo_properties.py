@@ -748,7 +748,6 @@ XPU_DETERMINISM_XFAILS = {}
 XPU_UNARY_NUMERICAL_XFAILS = {
     "inductor_default": {
         "exp": {fp32},
-        "log1p": {fp32},
         "log2": {fp32},
         "sigmoid": {fp32},
         "tan": {fp32},
@@ -756,7 +755,6 @@ XPU_UNARY_NUMERICAL_XFAILS = {
     },
     "inductor_numerics": {
         "exp": {fp32},
-        "log1p": {fp32},
         "log2": {fp32},
         "sigmoid": {fp32},
         "tan": {fp32},
