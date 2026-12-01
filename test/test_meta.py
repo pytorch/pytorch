@@ -1607,7 +1607,7 @@ class TestMetaCudaRef(_TestMetaBase):
         xfail('view_as_complex'),
         skip('sparse.sampled_addmm'),
         xfail('nn.functional.binary_cross_entropy'),
-        xfail('narrow_copy'),
+        xfail('narrow_copy', device_type='cuda'),
         xfail('view_copy'),
         xfail('view'),
         xfail('view_as'),
