@@ -6,6 +6,7 @@ import torch
 from .. import ir, lowering as L
 from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..virtualized import V
+from .cuda_native_sum import _generate
 from .mm_common import load_kernel_template
 
 
@@ -33,12 +34,11 @@ def cuda_bn_statistics(x):
     n, c, spatial = size[0], size[1], math.prod(size[2:])
     bw = min(512, max(32, 1 << (spatial - 1).bit_length()))
     dtype = torch.float64 if x.get_dtype() == torch.float64 else torch.float32
-    choice = cuda_bn_statistics_template.generate(
+    output = _generate(
+        cuda_bn_statistics_template,
         input_nodes=(x,),
         layout=ir.FixedLayout(device, dtype, [2, c]),
-        num_stages=1,
         num_warps=8,
-        triton_meta={"enable_fp_fusion": False},
         N=n,
         C=c,
         S=spatial,
@@ -46,7 +46,6 @@ def cuda_bn_statistics(x):
         BH=512 // bw,
         ACC_TYPE="tl.float64" if dtype == torch.float64 else "tl.float32",
     )
-    output = choice.output_node()
     return L.clone(L.select(output, 0, 0)), L.clone(L.select(output, 0, 1))
 
 
@@ -63,6 +62,15 @@ cuda_bn_channels_last_template = TritonTemplate(
 )
 
 
+def _channels_last_plan(n, c):
+    # Normalization.cuh flexible_launch_configs; block_x only tiles channels, and
+    # Inductor launches one program per channel.
+    pow2 = lambda value: 1 << max(0, value.bit_length() - 1)  # noqa: E731
+    bh = min(pow2((n + 15) // 16), 512 // min(pow2(c), 32))
+    ctas = min((n + bh * 16 - 1) // (bh * 16), 128)
+    return bh, ctas if ctas >= 8 else 1
+
+
 def cuda_bn_channels_last_statistics(x, value):
     device = x.get_device()
     if device is None:
@@ -72,14 +80,7 @@ def cuda_bn_channels_last_statistics(x, value):
     size = [V.graph.sizevars.guard_int(s) for s in x.get_size()]
     c = size[1]
     n = math.prod(size) // c
-    pow2 = lambda value: 1 << max(0, value.bit_length() - 1)  # noqa: E731
-    bw = min(pow2(c), 32)
-    bh = min(pow2((n + 15) // 16), 512 // bw)
-    if bw * bh != 512:
-        bw = min(pow2(c), 512 // bh)
-    ctas = min((n + bh * 16 - 1) // (bh * 16), 128)
-    if ctas < 8:
-        ctas = 1
+    bh, ctas = _channels_last_plan(n, c)
     dtype = torch.float64 if x.get_dtype() == torch.float64 else torch.float32
     options = dict(
         N=n,
@@ -89,28 +90,23 @@ def cuda_bn_channels_last_statistics(x, value):
         ACC_TYPE="tl.float64" if dtype == torch.float64 else "tl.float32",
     )
     if ctas > 1:
-        first = cuda_bn_channels_last_template.generate(
+        first = _generate(
+            cuda_bn_channels_last_template,
             input_nodes=(x,),
             layout=ir.FixedLayout(device, dtype, [3, c, ctas]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=False,
             **options,
         )
-        inputs = (x, first.output_node())
+        inputs = (x, first)
     else:
         inputs = (x,)
-    final = cuda_bn_channels_last_template.generate(
+    output = _generate(
+        cuda_bn_channels_last_template,
         input_nodes=inputs,
         layout=ir.FixedLayout(device, dtype, [2, c]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
-    output = final.output_node()
     return L.clone(L.select(output, 0, 0)), L.clone(L.select(output, 0, 1))
 
 
@@ -191,14 +187,7 @@ def cuda_bn_backward_fused(
     mean = ir.ExternKernel.require_contiguous(mean)
     if channels_last:
         count = n * spatial
-        pow2 = lambda value: 1 << max(0, value.bit_length() - 1)  # noqa: E731
-        bw = min(pow2(c), 32)
-        bh = min(pow2((count + 15) // 16), 512 // bw)
-        if bw * bh != 512:
-            bw = min(pow2(c), 512 // bh)
-        ctas = min((count + bh * 16 - 1) // (bh * 16), 128)
-        if ctas < 8:
-            ctas = 1
+        bh, ctas = _channels_last_plan(count, c)
         options = dict(
             N=count,
             C=c,
@@ -208,22 +197,18 @@ def cuda_bn_backward_fused(
         )
         inputs = (x, grad, mean)
         if ctas > 1:
-            first = cuda_bn_backward_channels_last_template.generate(
+            first = _generate(
+                cuda_bn_backward_channels_last_template,
                 input_nodes=inputs,
                 layout=ir.FixedLayout(device, dtype, [2, c, ctas]),
-                num_stages=1,
-                num_warps=4,
-                triton_meta={"enable_fp_fusion": False},
                 FINAL=False,
                 **options,
             )
-            inputs += (first.output_node(),)
-        choice = cuda_bn_backward_channels_last_template.generate(
+            inputs += (first,)
+        result = _generate(
+            cuda_bn_backward_channels_last_template,
             input_nodes=inputs,
             layout=ir.FixedLayout(device, dtype, [2, c]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=True,
             **options,
         )
@@ -233,12 +218,11 @@ def cuda_bn_backward_fused(
         if not fused:
             bh = min(1 << (n.bit_length() - 1), 16)
             bw = min(bw, 512 // bh)
-        choice = cuda_bn_backward_fused_template.generate(
+        result = _generate(
+            cuda_bn_backward_fused_template,
             input_nodes=(x, grad, mean),
             layout=ir.FixedLayout(device, dtype, [2, c]),
-            num_stages=1,
             num_warps=8,
-            triton_meta={"enable_fp_fusion": False},
             N=n,
             C=c,
             S=spatial,
@@ -246,7 +230,6 @@ def cuda_bn_backward_fused(
             BH=bh,
             ACC_TYPE="tl.float64" if dtype == torch.float64 else "tl.float32",
         )
-    result = choice.output_node()
     dy, dot = L.select(result, 0, 0), L.select(result, 0, 1)
     weight_dtype = weight.get_dtype() if weight is not None else x.get_dtype()
     if channels_last and weight is None:
