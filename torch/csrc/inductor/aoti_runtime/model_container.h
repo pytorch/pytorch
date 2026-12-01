@@ -305,9 +305,19 @@ class AOTInductorModelContainer {
       AOTIProxyExecutorHandle proxy_executor) {
     AOTI_RUNTIME_CHECK(max_graphs_env_.error.empty(), max_graphs_env_.error);
     AOTI_RUNTIME_CHECK(
-        !static_inputs_,
-        "In the static-inputs CUDA graph I/O mode, the model runs as CUDA "
-        "graphs only on a given instance");
+        io_mode_ == AOTI_CUDA_GRAPH_IO_COPY,
+        "In the static-inputs and update-addresses CUDA graph I/O modes, the "
+        "model runs as CUDA graphs only on a given instance");
+#ifdef AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
+    if (const char* mutated = AOTInductorModel::cuda_graph_mutated_inputs()) {
+      AOTI_RUNTIME_CHECK(
+          false,
+          std::string("The model mutates ") + mutated +
+              ", but copy-mode CUDA graph replays would only mutate their own "
+              "copies; use the static-inputs or update-addresses CUDA graph "
+              "I/O mode");
+    }
+#endif // AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
     // The checkout and its completion event can't be captured.
     AOTI_RUNTIME_CHECK(
         !is_stream_capturing(stream),
@@ -338,12 +348,29 @@ class AOTInductorModelContainer {
   void set_cuda_graph_io_mode(int32_t io_mode) {
     AOTI_RUNTIME_CHECK(
         io_mode == AOTI_CUDA_GRAPH_IO_COPY ||
-            io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS,
+            io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS ||
+            io_mode == AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES,
         "Unknown CUDA graph I/O mode " + std::to_string(io_mode));
     AOTI_RUNTIME_CHECK(
         !captured_cuda_graphs_,
         "The CUDA graph I/O mode can't change once graphs are captured");
-    static_inputs_ = io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS;
+    if (io_mode == AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES) {
+#ifdef AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
+      const char* refusal =
+          AOTInductorModel::cuda_graph_update_addresses_refusal();
+      AOTI_RUNTIME_CHECK(
+          refusal == nullptr,
+          std::string("The model can't use the update-addresses CUDA graph "
+                      "I/O mode: ") +
+              (refusal ? refusal : ""));
+#else
+      AOTI_RUNTIME_CHECK(
+          false,
+          "The update-addresses CUDA graph I/O mode requires compiling the "
+          "model with aot_inductor.cudagraphs_update_addresses=True");
+#endif // AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
+    }
+    io_mode_ = io_mode;
   }
 
   // See AOTInductorModelContainerCaptureCudaGraphsOnInstance.
@@ -360,7 +387,10 @@ class AOTInductorModelContainer {
         proxy_executor,
         [&](const auto& lease) {
           lease->capture_cuda_graphs_with_static_inputs(
-              input_handles, stream, proxy_executor);
+              input_handles,
+              stream,
+              proxy_executor,
+              update_input_addresses(lease.operator->()));
           captured_cuda_graphs_ = true;
         },
         instance);
@@ -384,7 +414,10 @@ class AOTInductorModelContainer {
         proxy_executor,
         [&](const auto& lease) {
           lease->run_with_static_input_cuda_graphs(
-              input_handles, output_handles, stream);
+              input_handles,
+              output_handles,
+              stream,
+              update_input_addresses(lease.operator->()));
         },
         instance);
   }
@@ -1127,15 +1160,31 @@ class AOTInductorModelContainer {
         "graphs");
   }
   std::atomic<bool> captured_cuda_graphs_{false};
-  // AOTI_CUDA_GRAPH_IO_STATIC_INPUTS rather than AOTI_CUDA_GRAPH_IO_COPY.
-  std::atomic<bool> static_inputs_{false};
+  // One of the AOTI_CUDA_GRAPH_IO_* modes.
+  std::atomic<int32_t> io_mode_{AOTI_CUDA_GRAPH_IO_COPY};
 
 #ifdef USE_CUDA
+  // In the update-addresses mode, the model's generated
+  // _update_input_addresses, which the mode needs; empty otherwise.
+  CudaGraphUpdateFn update_input_addresses(AOTInductorModel* model) const {
+#ifdef AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
+    if (io_mode_ == AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES) {
+      return [model](CudaGraphUpdater& updater) {
+        model->_update_input_addresses(updater);
+      };
+    }
+#else
+    (void)model;
+#endif // AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES
+    return nullptr;
+  }
+
   void check_static_inputs_call(size_t instance, DeviceStreamType stream) {
     AOTI_RUNTIME_CHECK(
-        static_inputs_,
-        "CUDA graphs on a given instance require the static-inputs CUDA graph "
-        "I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
+        io_mode_ != AOTI_CUDA_GRAPH_IO_COPY,
+        "CUDA graphs on a given instance require the static-inputs or "
+        "update-addresses CUDA graph I/O mode; see "
+        "AOTInductorModelContainerSetCudaGraphIOMode");
     AOTI_RUNTIME_CHECK(
         instance < pool_.size(),
         "Model instance " + std::to_string(instance) +

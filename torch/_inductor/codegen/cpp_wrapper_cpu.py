@@ -26,6 +26,7 @@ from torch.utils._sympy.functions import CleanDiv, FloorDiv, Mod, ModularIndexin
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from .. import config, ir
+from ..cudagraph_utils import cuda_graph_update_addresses_enabled
 from ..ir import ExternKernel
 from ..utils import (
     _align,
@@ -645,6 +646,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
         if config.aot_inductor.dynamic_linkage:
             if config.aot_inductor.cudagraphs:
                 self.header.splice_aot("#define AOTI_CUDA_GRAPHS")
+            if cuda_graph_update_addresses_enabled():
+                self.header.splice_aot("#define AOTI_CUDA_GRAPHS_UPDATE_ADDRESSES")
             runtime_dir = os.path.join(os.path.dirname(__file__), "aoti_runtime")
             with open(os.path.join(runtime_dir, "interface.cpp")) as f:
                 self.header.splice_aot(f.read())

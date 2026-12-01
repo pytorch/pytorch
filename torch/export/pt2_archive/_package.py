@@ -764,7 +764,9 @@ class AOTICompiledModel:
         tensors, refilled in place. Graphs are only captured here: capture one
         per input layout (dtypes, sizes and strides) you serve, at load,
         largest first, and run other layouts by calling the model.
-        ``AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS`` doesn't apply.
+        ``AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS`` doesn't apply. With
+        ``update_addresses=True``, later calls may pass other tensors of the
+        same layouts instead, and the inputs need not stay allocated.
         """
         capture = self.loader.capture_cuda_graphs_on_instance
         self._run(lambda inputs: capture(instance, inputs), args, kwargs, False)
@@ -780,6 +782,10 @@ class AOTICompiledModel:
         belong to the graph and stay valid only until the instance's next
         call, which may overwrite them; work still reading them must be
         ordered before that call. Each instance takes one caller at a time.
+
+        With ``update_addresses=True``, the inputs may be at other addresses
+        than at capture, as long as each is as 16-byte aligned: AOTI first
+        points the captured kernels at them, with no copies.
         """
         run = self.loader.run_with_cuda_graphs_on_instance
         return self._run(lambda inputs: run(instance, inputs), args, kwargs)
@@ -1097,6 +1103,7 @@ def _load_aoti(
     device_idx: int,
     use_stream_affinity: bool = False,
     static_inputs: bool = False,
+    update_addresses: bool = False,
 ) -> AOTICompiledModel:
     loaded_metadata = torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(  # type: ignore[attr-defined]
         file, model_name
@@ -1111,6 +1118,7 @@ def _load_aoti(
             device_idx,
             use_stream_affinity,
             static_inputs,
+            update_addresses,
         )
     )
 
@@ -1143,6 +1151,7 @@ def load_pt2(
     load_weights_from_disk: bool = False,
     use_stream_affinity: bool = False,
     static_inputs: bool = False,
+    update_addresses: bool = False,
 ) -> PT2ArchiveContents:  # type: ignore[type-arg]
     """
     Loads all the artifacts previously saved with ``package_pt2``.
@@ -1174,6 +1183,10 @@ def load_pt2(
             ``run_with_cuda_graphs_on_instance``; see those methods of the
             returned model for the contract. Requires a CUDA model compiled
             with ``aot_inductor.cudagraphs=True``.
+
+        update_addresses (bool): Like ``static_inputs``, but graphs replay on
+            inputs of the captured layouts at any address; see
+            ``torch._inductor.aoti_load_package``.
 
     Returns:
         A ``PT2ArchiveContents`` object which contains all the objects in the PT2.
@@ -1256,6 +1269,7 @@ def load_pt2(
                         device_index,
                         use_stream_affinity,
                         static_inputs,
+                        update_addresses,
                     )
                     for model_name in aoti_model_names
                 }
@@ -1271,6 +1285,7 @@ def load_pt2(
                 device_index,
                 use_stream_affinity,
                 static_inputs,
+                update_addresses,
             )
             for model_name in aoti_model_names
         }

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import dataclasses
 import operator
+import re
 from collections.abc import Callable
 from enum import Enum
 from typing import Any, Literal, TYPE_CHECKING, TypeVar
+
+import sympy
 
 import torch
 import torch.utils._pytree as pytree
@@ -16,6 +19,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from . import config
 from .utils import get_first_incompatible_cudagraph_node
+from .virtualized import V
 
 
 if TYPE_CHECKING:
@@ -478,6 +482,138 @@ def _with_fx_subgraphs(
         yield from _with_fx_subgraphs(operator.attrgetter(node.target)(module), seen)
 
 
+def cuda_graph_update_addresses_enabled() -> bool:
+    """Whether the AOTI wrapper being generated reports Triton launches to the
+    runtime's CudaGraphUpdater and defines _update_input_addresses."""
+    # The configs first: with them off, codegen helpers run without a graph.
+    return bool(
+        config.aot_inductor.cudagraphs
+        and config.aot_inductor.cudagraphs_update_addresses
+        and V.graph.aot_mode
+    )
+
+
+def _storage_root(graph: GraphLowering, name: str) -> tuple[str, int | None]:
+    """The buffer whose storage `name` is, following views (NonOwningLayout)
+    and mutations, with the view's byte offset into it; None when the offset
+    depends on a symbol."""
+    from . import ir
+
+    offset: int | None = 0
+    name = graph.scheduler.mutation_real_name.get(name, name)
+    seen: OrderedSet[str] = OrderedSet()
+    while name not in seen:
+        seen.add(name)
+        layout = getattr(graph.try_get_buffer(name), "layout", None)
+        if isinstance(layout, ir.NonOwningLayout):
+            view = layout.view
+            elements = sympy.sympify(graph.sizevars.simplify(view.get_layout().offset))
+            if offset is not None and elements.is_number:
+                offset += int(elements) * view.get_dtype().itemsize
+            else:
+                offset = None
+            name = view.get_name()
+        elif isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            name = layout.target.get_name()
+        else:
+            break
+    return name, offset
+
+
+# An inline view of a buffer as the C++ wrapper passes it to a kernel:
+# [wrap_with_raii_handle_if_needed(]reinterpret_tensor_wrapper(name, ndim,
+# sizes, strides, offset)[)].
+_REINTERPRET_ARG = re.compile(
+    r"(?:wrap_with_raii_handle_if_needed\()?"
+    r"reinterpret_tensor_wrapper\((\w+), \d+, \w+, \w+, ((?:[^(),]|\([^()]*\))+)\)\)?"
+)
+
+
+def cuda_graph_update_target(arg: str) -> tuple[int, int | None] | None:
+    """The graph input that a kernel argument (a buffer's name, or an inline
+    view of one, as user-defined Triton kernels get) points into, as (index,
+    byte offset); None for intermediates, outputs and constants, which don't
+    move. The offset is None when it depends on a symbol, e.g. a dynamic batch
+    size: it is fixed within one captured graph, so the runtime takes it from
+    the capture."""
+    from .graph import SubgraphLowering
+
+    if isinstance(V.graph, SubgraphLowering):
+        # Its inputs aren't the model's; capture fails if a launch here reads one.
+        return None
+    offset: int | None = 0
+    if view := _REINTERPRET_ARG.fullmatch(arg):
+        name = view.group(1)
+        literal = view.group(2).strip().removesuffix("L")
+        if re.fullmatch(r"-?\d+", literal):
+            offset = int(literal) * V.graph.get_dtype(name).itemsize
+        else:
+            offset = None
+    elif re.fullmatch(r"\w+", arg):
+        name = arg
+    else:
+        return None
+    name, view_offset = _storage_root(V.graph, name)
+    if name not in V.graph.graph_inputs:
+        return None
+    if offset is not None and view_offset is not None:
+        offset += view_offset
+    else:
+        offset = None
+    return V.graph.graph_input_names.index(name), offset
+
+
+def cuda_graph_update_addresses_refusal(graph: GraphLowering) -> str | None:
+    """Why the model can't use the update-addresses mode: a replay can only
+    repoint Triton kernels, while other device work (library calls, fallback
+    and proxy-executor ops, copies, non-Triton templates) keeps its captured
+    addresses. Names the first such op that reads or writes a graph input."""
+    from . import ir
+
+    updatable = (
+        ir.NopKernel,
+        ir.UserDefinedTritonKernel,
+        ir.TMADescriptor,
+        ir.AssertScalar,
+    )
+
+    def not_updatable(op: object) -> bool:
+        if isinstance(op, ir.TemplateBuffer):
+            return not isinstance(op, ir.TritonTemplateBuffer)
+        return isinstance(op, ir.ExternKernel) and not isinstance(op, updatable)
+
+    inputs = {_storage_root(graph, name)[0]: name for name in graph.graph_inputs}
+    for snode in graph.scheduler.nodes:
+        for node in snode.get_nodes():
+            op = node.node
+            if not not_updatable(op):
+                continue
+            deps = (*node.read_writes.reads, *node.read_writes.writes)
+            names = OrderedSet(dep.name for dep in deps)
+            names.update(buf.get_name() for buf in node.get_outputs())
+            for name in names:
+                root = _storage_root(graph, name)[0]
+                if root in inputs:
+                    kernel = (
+                        getattr(op, "python_kernel_name", None) or type(op).__name__
+                    )
+                    index = graph.graph_input_names.index(root)
+                    return f"{kernel} ({node.get_name()}) uses input {index} ({inputs[root]})"
+    return None
+
+
+def cuda_graph_mutated_inputs(graph: GraphLowering) -> str | None:
+    """The graph inputs the model mutates, for the runtime to refuse copy mode,
+    whose replays would only mutate their own copies."""
+    placeholders = get_placeholder_info(graph.graph)
+    mutated = [
+        f"input {i} ({p.name})"
+        for i, p in enumerate(placeholders)
+        if p.name in graph.mutated_buffers
+    ]
+    return ", ".join(mutated) or None
+
+
 def check_aot_cudagraphs(graph: GraphLowering) -> None:
     """Fails an AOTInductor compile with aot_inductor.cudagraphs=True unless
     the graph and the subgraphs of its higher-order ops can be captured into a
@@ -582,6 +718,12 @@ def check_aot_cudagraphs(graph: GraphLowering) -> None:
             val = out.meta.get("val") if isinstance(out, torch.fx.Node) else None
             if isinstance(val, torch.Tensor) and val.device != device:
                 return f"output {i} is on {val.device}"
+        if config.aot_inductor.cudagraphs_update_addresses:
+            if config.triton.autotune_at_compile_time is False:
+                return "cudagraphs_update_addresses doesn't support lazy Triton compilation yet"
+            # Replays update the kernels that mutate inputs to the caller's
+            # inputs; the runtime refuses copy mode for such models.
+            return None
         placeholders = get_placeholder_info(graph.graph)
         mutated = [
             i for i, p in enumerate(placeholders) if p.name in graph.mutated_buffers

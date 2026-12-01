@@ -501,6 +501,64 @@ def static_inputs_runner(test, num_models=1):
     return model, runner
 
 
+UPDATE_ADDRESSES_OPTIONS = {
+    "aot_inductor.cudagraphs": True,
+    "aot_inductor.cudagraphs_update_addresses": True,
+}
+
+
+class UpdateAddressesModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(16, 32)
+
+    def forward(self, x, y):
+        # Library calls (the GEMM) read only intermediates; the last output is
+        # a view of an input.
+        h = torch.relu(self.linear(x.sin()))
+        return h * y, (h + y).sum(-1), y[:, :4]
+
+
+def update_addresses_runner(test):
+    """Compiles UpdateAddressesModel with a dynamic batch, and returns it with
+    a runner in the update-addresses CUDA graph I/O mode."""
+    model = UpdateAddressesModel().to(test.device)
+    batch = torch.export.Dim("batch", min=1, max=64)
+    so_path = AOTIRunnerUtil.legacy_compile(
+        model,
+        tuple(update_addresses_inputs(test, 4)),
+        options=UPDATE_ADDRESSES_OPTIONS,
+        dynamic_shapes=({0: batch}, {0: batch}),
+    )
+    runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, test.device)
+    runner.set_update_addresses(True)
+    return model, runner
+
+
+def require_update_addresses(test):
+    if test.device != "cuda":
+        raise unittest.SkipTest("requires CUDA")
+    if config.triton.autotune_at_compile_time is False:
+        raise unittest.SkipTest("lazy Triton compilation isn't supported yet")
+
+
+def update_addresses_inputs(test, batch):
+    return [
+        torch.randn(batch, 16, device=test.device),
+        torch.randn(batch, 32, device=test.device),
+    ]
+
+
+def run_updating(fn):
+    """Runs fn under the profiler; returns its result, whether it launched a
+    CUDA graph, and whether it updated a graph's kernel nodes."""
+    with torch.profiler.profile() as prof:
+        result = fn()
+    names = [e.name for e in prof.events()]
+    launched = any("cudaGraphLaunch" in n for n in names)
+    return result, launched, "aoti_cuda_graph_update_addresses" in names
+
+
 class AOTInductorTestsTemplate:
     @common_utils.decorateIf(
         skip_if_device(
@@ -12308,6 +12366,140 @@ class AOTInductorTestsTemplate:
         package_path = torch._inductor.aoti_compile_and_package(ep)
         with self.assertRaisesRegex(RuntimeError, "aot_inductor.cudagraphs=True"):
             torch._inductor.aoti_load_package(package_path, static_inputs=True)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_replay_at_new_addresses(self):
+        require_update_addresses(self)
+        model, runner = update_addresses_runner(self)
+        # Earlier inputs stay alive, unchanged, so each call's are elsewhere and
+        # a stale pointer would read them.
+        captured = update_addresses_inputs(self, 16)
+        runner.capture_cuda_graphs_on_instance(0, captured)
+        calls = [update_addresses_inputs(self, 16) for _ in range(3)]
+        for inputs in calls:
+            outs, launched, updated = run_updating(
+                lambda: runner.run_with_cuda_graphs_on_instance(0, inputs)
+            )
+            self.assertTrue(launched)
+            self.assertTrue(updated)
+            self.assertEqual(outs, list(model(*inputs)))
+            self.assertEqual(outs[2].data_ptr(), inputs[1].data_ptr())
+        # Unchanged addresses update nothing.
+        inputs = calls[-1]
+        for x in inputs:
+            x.copy_(torch.randn_like(x))
+        outs, launched, updated = run_updating(
+            lambda: runner.run_with_cuda_graphs_on_instance(0, inputs)
+        )
+        self.assertTrue(launched)
+        self.assertFalse(updated)
+        self.assertEqual(outs, list(model(*inputs)))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_several_shapes(self):
+        require_update_addresses(self)
+        model, runner = update_addresses_runner(self)
+        sizes = [16, 12, 8, 3]
+        for n in sizes:
+            runner.capture_cuda_graphs_on_instance(0, update_addresses_inputs(self, n))
+        for n in sizes + sizes[::-1]:
+            inputs = update_addresses_inputs(self, n)
+            outs = runner.run_with_cuda_graphs_on_instance(0, inputs)
+            self.assertEqual(outs, list(model(*inputs)))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_reject_changed_layouts(self):
+        require_update_addresses(self)
+        _, runner = update_addresses_runner(self)
+        x, y = update_addresses_inputs(self, 16)
+        runner.capture_cuda_graphs_on_instance(0, [x, y])
+        prefix = r"AOTInductor CUDA graphs \(update addresses\): no graph"
+        changed = r"input 0 has dtype \d+, sizes \[12, 16\] and strides \[16, 1\]"
+        with self.assertRaisesRegex(RuntimeError, prefix + ".*" + changed):
+            runner.run_with_cuda_graphs_on_instance(0, [x[:12], y[:12]])
+        # Compiled kernels may assume the alignment the inputs had at capture.
+        misaligned = torch.randn(16 * 32 + 1, device=self.device)[1:].view(16, 32)
+        with self.assertRaisesRegex(
+            RuntimeError, "input 1 has .*, not 16-byte aligned"
+        ):
+            runner.run_with_cuda_graphs_on_instance(0, [x, misaligned])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_mutated_inputs(self):
+        require_update_addresses(self)
+
+        class Model(torch.nn.Module):
+            def forward(self, x, y):
+                # Triton kernels write x, and a slice of y, in place.
+                x.mul_(2)
+                y[:, :8].add_(x[:, :8])
+                return (x + y).sum(-1)
+
+        def make_inputs():
+            return [torch.randn(16, 32, device=self.device) for _ in range(2)]
+
+        so_path = AOTIRunnerUtil.legacy_compile(
+            Model(), tuple(make_inputs()), options=UPDATE_ADDRESSES_OPTIONS
+        )
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        # Copy mode would only mutate the graph's copies.
+        with self.assertRaisesRegex(RuntimeError, r"mutates input 0 \(\w+\), input 1"):
+            runner.run_with_lazy_cuda_graphs(make_inputs())
+        runner.set_update_addresses(True)
+        runner.capture_cuda_graphs_on_instance(0, make_inputs())
+        for _ in range(3):
+            inputs = make_inputs()
+            expected_inputs = [t.clone() for t in inputs]
+            expected = Model()(*expected_inputs)
+            (out,) = runner.run_with_cuda_graphs_on_instance(0, inputs)
+            self.assertEqual(out, expected)
+            self.assertEqual(inputs, expected_inputs)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_refuses_library_reads(self):
+        require_update_addresses(self)
+        # The GEMM reads input x, and AOTI can't repoint a cuBLAS call.
+        model = torch.nn.Linear(16, 32).to(self.device)
+        x = torch.randn(16, 16, device=self.device)
+        so_path = AOTIRunnerUtil.legacy_compile(
+            model, (x,), options=UPDATE_ADDRESSES_OPTIONS
+        )
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"update-addresses .*: extern_kernels.addmm \(\w+\) uses input 0",
+        ):
+            runner.set_update_addresses(True)
+        # The other modes still work.
+        runner.set_static_inputs(True)
+        runner.capture_cuda_graphs_on_instance(0, [x])
+        self.assertEqual(runner.run_with_cuda_graphs_on_instance(0, [x]), [model(x)])
+        so_path = AOTIRunnerUtil.legacy_compile(
+            model, (x,), options={"aot_inductor.cudagraphs": True}
+        )
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        with self.assertRaisesRegex(RuntimeError, "cudagraphs_update_addresses=True"):
+            runner.set_update_addresses(True)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_update_addresses_from_package(self):
+        require_update_addresses(self)
+        model = UpdateAddressesModel().to(self.device)
+        ep = torch.export.export(model, tuple(update_addresses_inputs(self, 16)))
+        package_path = torch._inductor.aoti_compile_and_package(
+            ep, inductor_configs=dict(UPDATE_ADDRESSES_OPTIONS)
+        )
+        compiled = torch._inductor.aoti_load_package(
+            package_path, update_addresses=True
+        )
+        compiled.capture_cuda_graphs_on_instance(0, *update_addresses_inputs(self, 16))
+        inputs = update_addresses_inputs(self, 16)
+        outs = compiled.run_with_cuda_graphs_on_instance(0, *inputs)
+        self.assertEqual(outs, model(*inputs))
+        with self.assertRaisesRegex(RuntimeError, "exclusive"):
+            torch._inductor.aoti_load_package(
+                package_path, static_inputs=True, update_addresses=True
+            )
 
     @xfailIfROCm
     @unittest.skipIf(
