@@ -473,6 +473,34 @@ def run_profiled(fn):
     return result, launched
 
 
+class StaticInputsModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(16, 32)
+
+    def forward(self, x):
+        y = torch.relu(self.linear(x))
+        return y, y.sum(-1)
+
+
+def static_inputs_runner(test, num_models=1):
+    """Compiles StaticInputsModel for CUDA graphs, with a dynamic batch, and
+    returns it with a runner in the static-inputs CUDA graph I/O mode."""
+    model = StaticInputsModel().to(test.device)
+    batch = torch.export.Dim("batch", min=1, max=64)
+    so_path = AOTIRunnerUtil.legacy_compile(
+        model,
+        (torch.randn(4, 16, device=test.device),),
+        options={"aot_inductor.cudagraphs": True},
+        dynamic_shapes=({0: batch},),
+    )
+    runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+        so_path, num_models, test.device
+    )
+    runner.set_static_inputs(True)
+    return model, runner
+
+
 class AOTInductorTestsTemplate:
     @common_utils.decorateIf(
         skip_if_device(
@@ -12131,6 +12159,155 @@ class AOTInductorTestsTemplate:
             self.assertEqual(out, model(x))
             launches.append(launched)
         self.assertEqual(launches, [False, True, True])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_capture_beyond_max_graphs(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        _, runner = static_inputs_runner(self)
+        # More layouts than AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS (default 8), which
+        # only caps lazy capture, as views of one buffer, largest first.
+        buffer = torch.randn(16, 16, device=self.device)
+        inputs = [buffer[:n] for n in range(16, 5, -1)]
+        expected = buffer.clone()
+        for x in inputs:
+            _, launched = run_profiled(
+                lambda: runner.capture_cuda_graphs_on_instance(0, [x])
+            )
+            self.assertFalse(launched)
+        self.assertEqual(buffer, expected)
+        for x in inputs:
+            with self.assertRaisesRegex(RuntimeError, "already has a graph"):
+                runner.capture_cuda_graphs_on_instance(0, [x])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_capture_rejects_misuse(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model, runner = static_inputs_runner(self, num_models=2)
+        x = torch.randn(16, 16, device=self.device)
+        runner.capture_cuda_graphs_on_instance(0, [x])
+        with self.assertRaisesRegex(RuntimeError, "already has a graph"):
+            runner.capture_cuda_graphs_on_instance(0, [x])
+        with self.assertRaisesRegex(RuntimeError, "only on a given instance"):
+            runner.run_with_lazy_cuda_graphs([x])
+        with self.assertRaisesRegex(RuntimeError, "can't change once graphs are"):
+            runner.set_static_inputs(False)
+        with self.assertRaisesRegex(RuntimeError, "Model instance 2 doesn't exist"):
+            runner.capture_cuda_graphs_on_instance(2, [x])
+        # Each instance has its own graphs.
+        runner.capture_cuda_graphs_on_instance(1, [x])
+        options = {"aot_inductor.cudagraphs": True}
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,), options=options)
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        with self.assertRaisesRegex(RuntimeError, "require the static-inputs"):
+            runner.capture_cuda_graphs_on_instance(0, [x])
+        so_path = AOTIRunnerUtil.legacy_compile(model, (x,))
+        runner = torch._C._aoti.AOTIModelContainerRunnerCuda(so_path, 1, self.device)
+        with self.assertRaisesRegex(RuntimeError, "aot_inductor.cudagraphs=True"):
+            runner.set_static_inputs(True)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_replay_in_place(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model, runner = static_inputs_runner(self)
+        x = torch.randn(16, 16, device=self.device)
+        runner.capture_cuda_graphs_on_instance(0, [x])
+        for _ in range(3):
+            # The caller refills its static input in place.
+            x.copy_(torch.randn_like(x))
+            outs, launched = run_profiled(
+                lambda: runner.run_with_cuda_graphs_on_instance(0, [x])
+            )
+            self.assertTrue(launched)
+            self.assertEqual(outs, list(model(x)))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_outputs_last_until_next_call(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model, runner = static_inputs_runner(self)
+        x = torch.randn(16, 16, device=self.device)
+        runner.capture_cuda_graphs_on_instance(0, [x])
+        first = runner.run_with_cuda_graphs_on_instance(0, [x])
+        self.assertEqual(first, list(model(x)))
+        x.copy_(torch.randn_like(x))
+        second = runner.run_with_cuda_graphs_on_instance(0, [x])
+        expected = list(model(x))
+        self.assertEqual(second, expected)
+        # The outputs belong to the graph, so the second call overwrote the
+        # first call's.
+        self.assertEqual(
+            [out.data_ptr() for out in first], [out.data_ptr() for out in second]
+        )
+        self.assertEqual(first, expected)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_several_shapes_on_one_instance(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model, runner = static_inputs_runner(self)
+        # A buffer that batches are padded into; each batch size runs on a
+        # view of it, and the largest is captured first. There are more sizes
+        # than AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS (default 8).
+        buffer = torch.randn(16, 16, device=self.device)
+        inputs = [buffer[:n] for n in range(16, 5, -1)]
+        for x in inputs:
+            runner.capture_cuda_graphs_on_instance(0, [x])
+        for _ in range(2):
+            for x in inputs:
+                buffer.copy_(torch.randn_like(buffer))
+                outs, launched = run_profiled(
+                    lambda: runner.run_with_cuda_graphs_on_instance(0, [x])
+                )
+                self.assertTrue(launched)
+                self.assertEqual(outs, list(model(x)))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_reject_changed_inputs(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model, runner = static_inputs_runner(self, num_models=2)
+        x = torch.randn(16, 16, device=self.device)
+        runner.capture_cuda_graphs_on_instance(0, [x])
+        prefix = r"AOTInductor CUDA graphs \(static inputs\): "
+        with self.assertRaisesRegex(RuntimeError, prefix + "input 0 is at 0x"):
+            runner.run_with_cuda_graphs_on_instance(0, [x.clone()])
+        changed = r"input 0 has dtype \d+, sizes \[12, 16\] and strides \[16, 1\]"
+        with self.assertRaisesRegex(RuntimeError, prefix + "no graph.*" + changed):
+            runner.run_with_cuda_graphs_on_instance(0, [x[:12]])
+        with self.assertRaisesRegex(RuntimeError, r"strides \[1, 16\], but"):
+            runner.run_with_cuda_graphs_on_instance(0, [x.t()])
+        # Graphs belong to the instance that captured them.
+        with self.assertRaisesRegex(RuntimeError, "capture its graphs first"):
+            runner.run_with_cuda_graphs_on_instance(1, [x])
+        # The instance still replays correctly.
+        x.copy_(torch.randn_like(x))
+        self.assertEqual(
+            runner.run_with_cuda_graphs_on_instance(0, [x]), list(model(x))
+        )
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_static_inputs_from_package(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        model = StaticInputsModel().to(self.device)
+        x = torch.randn(16, 16, device=self.device)
+        ep = torch.export.export(model, (x,))
+        package_path = torch._inductor.aoti_compile_and_package(
+            ep, inductor_configs={"aot_inductor.cudagraphs": True}
+        )
+        compiled = torch._inductor.aoti_load_package(package_path, static_inputs=True)
+        compiled.capture_cuda_graphs_on_instance(0, x)
+        x.copy_(torch.randn_like(x))
+        self.assertEqual(compiled.run_with_cuda_graphs_on_instance(0, x), model(x))
+        compiled = torch._inductor.aoti_load_package(package_path)
+        with self.assertRaisesRegex(RuntimeError, "require the static-inputs"):
+            compiled.run_with_cuda_graphs_on_instance(0, x)
+        package_path = torch._inductor.aoti_compile_and_package(ep)
+        with self.assertRaisesRegex(RuntimeError, "aot_inductor.cudagraphs=True"):
+            torch._inductor.aoti_load_package(package_path, static_inputs=True)
 
     @xfailIfROCm
     @unittest.skipIf(
