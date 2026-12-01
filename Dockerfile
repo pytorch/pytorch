@@ -53,6 +53,17 @@ TORCH_PACKAGES="torch torchvision torchaudio"
 if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${CUDA_PATH}" = "cu132" ]; then
     TORCH_PACKAGES="torch torchvision"
 fi
+# Release 2.16 has no torchvision or torchaudio for CUDA 13.5. torch comes from the
+# cu135 index, and torchvision from the cu134 one, in a second step that keeps torch
+# at the version the first step resolved (see `resolve-torch-deps`). torchaudio is
+# not installed.
+TORCH_EXTRA_PACKAGES=""
+TORCH_EXTRA_INDEX_ARGS=""
+if [ "${TARGETPLATFORM}" != "linux/arm64" ] && [ "${CUDA_PATH}" = "cu135" ]; then
+    TORCH_PACKAGES="torch"
+    TORCH_EXTRA_PACKAGES="torchvision"
+    TORCH_EXTRA_INDEX_ARGS="--extra-index-url https://download.pytorch.org/${INSTALL_CHANNEL}/cu134/"
+fi
 EOF
 
 # Work out exactly which versions `pip install torch torchvision torchaudio`
@@ -91,6 +102,22 @@ pip3 install --upgrade --ignore-installed pip
 echo "Resolving ${TORCH_PACKAGES} with pip $(pip3 --version | cut -d' ' -f2) from ${TORCH_INDEX_ARGS} (${RESOLVE_CACHE_BUST:-})"
 # shellcheck disable=SC2086
 pip3 install --dry-run --ignore-installed --quiet --report /tmp/report.json ${TORCH_INDEX_ARGS} ${TORCH_PACKAGES}
+if [ -n "${TORCH_EXTRA_PACKAGES}" ]; then
+    # Second step: the extra packages from their own index, with torch held at the
+    # exact version the first step resolved. Without the pin, pip would swap torch
+    # for the older release that an older torchvision pins with `==`.
+    python3 - <<'PY'
+import json
+
+for item in json.load(open("/tmp/report.json"))["install"]:
+    if item["metadata"]["name"].lower() == "torch":
+        open("/tmp/torch.pin", "w").write(f"torch=={item['metadata']['version']}")
+PY
+    TORCH_PIN=$(cat /tmp/torch.pin)
+    echo "Resolving ${TORCH_EXTRA_PACKAGES} with ${TORCH_PIN} from ${TORCH_INDEX_ARGS} ${TORCH_EXTRA_INDEX_ARGS}"
+    # shellcheck disable=SC2086
+    pip3 install --dry-run --ignore-installed --quiet --report /tmp/report.json ${TORCH_INDEX_ARGS} ${TORCH_EXTRA_INDEX_ARGS} "${TORCH_PIN}" ${TORCH_EXTRA_PACKAGES}
+fi
 python3 - <<'PY'
 import json
 import re
@@ -211,20 +238,20 @@ RUN --mount=type=bind,source=requirements.txt,target=/tmp/req/requirements.txt \
 RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torch_pip_args.sh \
     --mount=type=bind,from=resolve-torch-deps,source=/deps-pinned.lock,target=/tmp/deps-pinned.lock \
     . /torch_pip_args.sh && \
-    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} -r /tmp/deps-pinned.lock
+    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} ${TORCH_EXTRA_INDEX_ARGS} -r /tmp/deps-pinned.lock
 # 3. The small packages with open version ranges (setuptools, fsspec, sympy,
 #    numpy, pillow, ...). Changes whenever one of them has a new release; after
 #    layer 2 so that it does not invalidate it.
 RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torch_pip_args.sh \
     --mount=type=bind,from=resolve-torch-deps,source=/deps-floating.lock,target=/tmp/deps-floating.lock \
     . /torch_pip_args.sh && \
-    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} -r /tmp/deps-floating.lock
+    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} ${TORCH_EXTRA_INDEX_ARGS} -r /tmp/deps-floating.lock
 # 4. torch, torchvision and torchaudio, at the exact versions that were resolved
 #    together with the dependencies above. This is the nightly layer.
 RUN --mount=type=bind,from=torch-pip-args,source=/torch_pip_args.sh,target=/torch_pip_args.sh \
     --mount=type=bind,from=resolve-torch-deps,source=/torch.lock,target=/tmp/torch.lock \
     . /torch_pip_args.sh && \
-    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} -r /tmp/torch.lock
+    pip3 install --break-system-packages --no-cache-dir --no-deps ${TORCH_INDEX_ARGS} ${TORCH_EXTRA_INDEX_ARGS} -r /tmp/torch.lock
 RUN pip3 install --break-system-packages --no-cache-dir torchelastic
 RUN IS_CUDA=$(python3 -c 'import torch ; print(torch.cuda._is_compiled())'); \
     echo "Is torch compiled with cuda: ${IS_CUDA}"; \
