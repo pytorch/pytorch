@@ -1048,7 +1048,7 @@ if has_triton(include_cpu=True):
         )
         tl.store(out_ptr + offsets, cos_pow, mask=offsets < numel)
 
-    # Intel GPU vISA. The SIMD width (32) must match the Triton threads_per_warp.
+    # Intel GPU vISA. The subgroup size (32) must match the Triton threads_per_warp.
     @triton.jit
     def kernel_inline_asm_xpu_double_quotes(
         in_ptr, out_ptr, numel, BLOCK_SIZE: tl.constexpr

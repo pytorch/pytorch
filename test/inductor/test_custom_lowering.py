@@ -32,7 +32,7 @@ from torch.utils._ordered_set import OrderedSet
 
 
 # Intel GPU Triton takes vISA inline asm. vISA has no tanh, so use
-# tanh(x) = 1 - 2 / (2^(2 * log2(e) * x) + 1). The SIMD width (32) must match
+# tanh(x) = 1 - 2 / (2^(2 * log2(e) * x) + 1). The subgroup size (32) must match
 # the Triton threads_per_warp.
 if GPU_TYPE == "xpu":
     TANH_APPROX_ASM = (
