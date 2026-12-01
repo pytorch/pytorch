@@ -2,6 +2,7 @@
 
 
 import enum
+import inspect
 import itertools
 import operator
 import sys
@@ -164,7 +165,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(actual), tuple(expected))
         self.assertEqual(tuple(dict.items(actual)), tuple(dict.items(expected)))
 
-    def test_dict_repr_custom_new_input_falls_back(self):
+    def test_dict_repr_custom_new_input(self):
         class Mapping(dict):
             def __new__(cls, *args, **kwargs):
                 return super().__new__(cls)
@@ -173,7 +174,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return x + 1, dict.__repr__(mapping)
 
         mapping, x = Mapping(a=1), torch.ones(1)
-        self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), fn(x, mapping))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, mapping), fn(x, mapping))
 
     def test_dict_repr_uses_ordered_dict_storage(self):
         def fn(x, mapping):
@@ -1332,6 +1334,37 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertIs(actual.default_factory, list)
         self.assertEqual(actual, expected)
         self.assertEqual(vars(actual), vars(expected))
+
+    def test_unbound_dict_getitem_calls_missing(self):
+        # dict_subscript calls type(self).__missing__ for a dict subclass.
+        class Missing(dict):
+            def __missing__(self, key):
+                return key * 2
+
+        def fn():
+            dd = defaultdict(int)
+            return dict.__getitem__(dd, "a"), dict(dd), dict.__getitem__(Missing(), 3)
+
+        self.assertEqual(fn(), torch.compile(fn, backend="eager", fullgraph=True)())
+
+    def test_missing_raises_keyerror_called_once(self):
+        calls = []
+
+        class M(dict):
+            def __missing__(self, k):
+                calls.append(k)
+                raise KeyError(k)
+
+        def fn(d):
+            try:
+                d["x"]
+            except KeyError:
+                pass
+            return len(calls)
+
+        self.assertEqual(fn(M()), 1)
+        calls.clear()
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(M()), 1)
 
     def test_defaultdict_subclass_construct_custom_init_missing(self):
         class CountingDefaultDict(defaultdict):
@@ -2497,6 +2530,40 @@ class DictTests(torch._dynamo.test_case.TestCase):
         res = opt_fn(x)
         self.assertEqual(ref, res)
         self.assertEqual(d.keys(), mp.keys())
+
+    def test_mapping_proxy_existing_unrelated_mutation(self):
+        d = {"a": 2, "b": 3, "c": 5}
+        mp = types.MappingProxyType(d)
+        other = {}
+
+        def fn(x):
+            # Mutating a different pre-existing dict must not affect reads of mp
+            other["d"] = 4
+            return torch.sin(x * mp["c"]) + len(mp)
+
+        x = torch.randn(4)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, torch.sin(x * 5) + 3)
+        self.assertEqual(other, {"d": 4})
+
+    def test_signature_bind_after_unrelated_dict_mutation(self):
+        # Signature.parameters is a pre-existing mappingproxy
+        def inner(x, flag=None):
+            return x + 1
+
+        sig = inspect.signature(inner)
+        registry = {}
+
+        def fn(x):
+            registry["k"] = 1
+            bound = sig.bind(x, flag=None)
+            bound.apply_defaults()
+            return inner(*bound.args, **bound.kwargs)
+
+        x = torch.randn(4)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(res, x + 1)
+        self.assertEqual(registry, {"k": 1})
 
     @parametrize(
         "mapping_type",
@@ -4153,20 +4220,32 @@ class DictTests(torch._dynamo.test_case.TestCase):
         node.meta["example_value"] = torch.empty(0)
         self.assertEqual(_is_safe_to_reorder(node), safe)
 
-    @parametrize("form", ["default", "keyword_train", "positional_train"])
-    def test_canonical_graph_functional_rrelu(self, form):
+    @parametrize("target", [torch.nn.functional.rrelu, torch._C._nn.rrelu_with_noise])
+    @parametrize(
+        "form",
+        [
+            "default",
+            "keyword_train",
+            "positional_train",
+            "keyword_eval",
+            "positional_eval",
+        ],
+    )
+    def test_canonical_graph_functional_rrelu(self, target, form):
         from torch.fx.passes.canonicalize import _is_safe_to_reorder
 
         graph = fx.Graph()
         x = graph.placeholder("x")
         args, kwargs = (x,), {}
-        if form == "keyword_train":
-            kwargs["training"] = True
-        elif form == "positional_train":
-            args += (0.125, 1.0 / 3, True)
-        node = graph.call_function(torch.nn.functional.rrelu, args, kwargs)
+        if target is torch._C._nn.rrelu_with_noise:
+            args += (graph.placeholder("noise"),)
+        if form.startswith("keyword"):
+            kwargs["training"] = form == "keyword_train"
+        elif form.startswith("positional"):
+            args += (0.125, 1.0 / 3, form == "positional_train")
+        node = graph.call_function(target, args, kwargs)
         node.meta["example_value"] = torch.empty(0)
-        self.assertEqual(_is_safe_to_reorder(node), form == "default")
+        self.assertEqual(_is_safe_to_reorder(node), "train" not in form)
 
     @parametrize(
         "name",
@@ -4754,8 +4833,64 @@ class DictTests(torch._dynamo.test_case.TestCase):
 instantiate_parametrized_tests(DictTests)
 
 
+class CanonicalGraphEffectsCPUTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    def test_canonical_graph_rrelu_with_noise_noncontiguous(self, device):
+        def fn(x, noise):
+            out = torch._C._nn.rrelu_with_noise(x, noise, 0.1, 0.3, True)
+            return out, x * noise
+
+        x = torch.randn(4, 16, device=device)
+        noise = torch.randn(4, 32, device=device)[:, ::2]
+        out, product = torch.compile(fn, backend="eager", fullgraph=True)(x, noise)
+        self.assertEqual(out, product)
+        self.assertEqual(out, x * noise)
+
+
+instantiate_device_type_tests(
+    CanonicalGraphEffectsCPUTests, globals(), only_for=("cpu",)
+)
+
+
 class CanonicalGraphEffectsTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
+    def test_canonical_graph_rrelu_with_noise_alias_read(self, device):
+        def fn(x, noise):
+            out = torch._C._nn.rrelu_with_noise(
+                input=x, noise=noise, lower=0.1, upper=0.3, training=True
+            )
+            return out, x * noise, noise.clone()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        values = torch.tensor([-4.0, 4.0], dtype=torch.float64, device=device)
+        noise = torch.full_like(values, -7.0)
+        rng = torch if self.device_type == "cpu" else torch.get_device_module(device)
+        for offset, seed in ((0, 1927), (1, 2731)):
+            x = (values + offset).requires_grad_()
+            eager_x = x.detach().clone().requires_grad_()
+            eager_noise = noise.clone()
+            torch.manual_seed(seed)
+            expected = fn(eager_x, eager_noise)
+            state = rng.get_rng_state()
+            torch.manual_seed(seed)
+            out, product, read_noise = compiled(x, noise)
+            self.assertEqual((out, product, read_noise), expected)
+            self.assertEqual(out, x * noise)
+            self.assertEqual(read_noise, noise)
+            reference = x.detach().double() * noise.double()
+            self.assertEqual(out, reference)
+            self.assertEqual(expected[0], reference)
+            out.sum().backward()
+            expected[0].sum().backward()
+            self.assertEqual(x.grad, noise)
+            self.assertEqual(x.grad, eager_x.grad)
+            self.assertEqual(rng.get_rng_state(), state)
+            self.assertEqual(counter.frame_count, 1)
 
     @parametrize("kind", ["functional", "methods"])
     @torch._dynamo.config.patch(canonicalize_output_graph_node_order=True)
@@ -4973,6 +5108,74 @@ class DictGuardTests(LoggingTestCase):
             f"(HINT: Dictionary d must {requirement} key 'scale'; "
             f"Dynamo specialized the compiled code on this key being {expectation}.",
             failures[0],
+        )
+
+    @parametrize("operation", ["getitem", "get", "get_default", "pop", "pop_default"])
+    def test_missing_key_recompilation_hint(self, operation):
+        failures = []
+
+        def fn(x, d):
+            try:
+                if operation == "getitem":
+                    value = d["scale"]
+                elif operation == "get":
+                    value = d.get("scale")
+                elif operation == "get_default":
+                    value = d.get("scale", 2)
+                elif operation == "pop":
+                    value = d.pop("scale")
+                else:
+                    value = d.pop("scale", 2)
+            except KeyError:
+                value = 1
+            return x + (value if value is not None else 0)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        for mapping in ({"kept": 1}, {"kept": 1, "scale": 3}):
+            expected_mapping = mapping.copy()
+            expected = fn(x, expected_mapping)
+            self.assertEqual(compiled_fn(x, mapping), expected)
+            self.assertEqual(mapping, expected_mapping)
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not ___dict_contains('scale', d)", failures[0])
+        if operation == "getitem":
+            self.assertIn("[key]` traced KeyError for an absent key", failures[0])
+        elif operation == "get":
+            self.assertIn(".get(key)` traced None for an absent key", failures[0])
+        elif operation == "get_default":
+            self.assertIn(
+                ".get(key, default)` traced the default for an absent key", failures[0]
+            )
+        elif operation == "pop":
+            self.assertIn(
+                ".pop(key)` traced KeyError without removing an entry", failures[0]
+            )
+        else:
+            self.assertIn(
+                ".pop(key, default)` traced the default without removing an entry",
+                failures[0],
+            )
+
+    def test_missing_object_key_recompilation_hint(self):
+        failures = []
+        key = object()
+
+        def fn(x, d):
+            return x + d.get(key, 2)
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        x = torch.ones(1)
+        self.assertEqual(compiled_fn(x, {"kept": 1}), x + 2)
+        self.assertEqual(compiled_fn(x, {"kept": 1, key: 3}), x + 3)
+        self.assertEqual(len(failures), 1)
+        self.assertIn(
+            ".get(key, default)` traced the default for an absent key", failures[0]
         )
 
     @make_logging_test(recompiles=True)
@@ -5579,6 +5782,16 @@ class DictMethodsTests(torch._dynamo.test_case.TestCase):
         if not bool(q):
             self.fail("non-empty mapping must compare to True")
 
+    @make_dynamo_test
+    def test_unbound_getitem_contains(self):
+        # dict.__getitem__/__contains__ are METH_COEXIST methods, so the unbound
+        # forms are method descriptors rather than slot wrappers.
+        d = self.thetype({"a": 1})
+        self.assertEqual(dict.__getitem__(d, "a"), 1)
+        self.assertEqual(dict.__contains__(d, "a"), True)
+        self.assertEqual(dict.__contains__(d, "b"), False)
+        self.assertRaises(KeyError, dict.__getitem__, d, "b")
+
 
 class DictSubclassMethodsTests(DictMethodsTests):
     hw_classification = HardwareClassification.GENERIC
@@ -5613,10 +5826,32 @@ class OrderedDictMethodsTests(DictMethodsTests):
         # Test KeyError
         self.assertRaises(KeyError, d.move_to_end, "f")
 
+    @make_dynamo_test
     def test_cmp_eq_order(self):
         a = self.thetype.fromkeys("abc")
         b = self.thetype.fromkeys("bca")
         self.assertFalse(a == b)
+        self.assertTrue(a != b)
+        self.assertTrue(a == self.thetype.fromkeys("abc"))
+        # Only odict_richcompare looks at order; dict_richcompare does not.
+        self.assertTrue(dict.__eq__(a, b))
+        self.assertFalse(dict.__ne__(a, b))
+        self.assertTrue(a == dict.fromkeys("bca"))
+        self.assertTrue(dict.fromkeys("bca") == a)
+
+    def test_cmp_eq_order_guard(self):
+        def fn(x, y):
+            return x == y
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        a = self.thetype.fromkeys("abc")
+        b = self.thetype.fromkeys("abc")
+        self.assertEqual(opt_fn(a, b), fn(a, b))
+        b.move_to_end("a")
+        self.assertEqual(opt_fn(a, b), fn(a, b))
+        b.move_to_end("b")
+        b.move_to_end("c")
+        self.assertEqual(opt_fn(a, b), fn(a, b))
 
     @make_dynamo_test
     def test_binop_or_return_type(self):
