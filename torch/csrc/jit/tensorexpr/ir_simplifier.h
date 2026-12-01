@@ -517,6 +517,8 @@ class TORCH_API TermExpander : public PolynomialBase {
   // Expand RoundOff to its component: Mul(Div(lhs, rhs), rhs).
   ExprPtr mutate(const RoundOffPtr& v) override;
 
+  ExprPtr mutate(const IfThenElsePtr& v) override;
+
   // Eliminate zero length allocations.
   StmtPtr mutate(const AllocatePtr& v) override;
   StmtPtr mutate(const FreePtr& v) override;
