@@ -134,11 +134,18 @@ def _is_multigpu(gpu: str) -> bool:
 
 HAS_MULTIGPU = any(_is_multigpu(gpu) for gpu in GPU_TYPES)
 
+
+def _test_base_device_type(test_base: type) -> str:
+    # PrivateUse1TestBase.device_type only becomes the backend name in
+    # setUpClass, which runs after this module is imported.
+    resolve = getattr(test_base, "_resolved_device_type", None)
+    return resolve() if resolve else getattr(test_base, "device_type", "")
+
+
 _desired_test_bases = get_desired_device_type_test_bases(allow_xpu=True)
 RUN_GPU = any(
-    is_gpu(getattr(x, "device_type", ""))
-    and has_triton_for_device(getattr(x, "device_type", ""))
-    for x in _desired_test_bases
+    is_gpu(device_type) and has_triton_for_device(device_type)
+    for device_type in map(_test_base_device_type, _desired_test_bases)
 )
 
 # PYTORCH_TEST_INDUCTOR_RUN_CPU=1 runs the CPU tests even when
