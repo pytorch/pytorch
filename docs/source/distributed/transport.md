@@ -205,7 +205,7 @@ Storage descriptors are accepted only by the registering transport and become
 invalid after unregistering. They grant access to the storage: do not send them
 to peers or pass descriptors received from peers to `read` or `write`. Storage
 transfers cannot carry notifications or use `read_stream`/`write_stream`.
-Release storage with `unregister_memory`.
+Release storage with `unregister_storage`.
 
 | Backend | Memory types |
 | --- | --- |
@@ -227,6 +227,6 @@ with NIXLTransport("cuda", plugin="GDS") as transport:
     file = storage.to_remote_buffer()
     transport.write(memory.to_view(), file)  # tensor -> file offset 0
     transport.read(memory.to_mutable_view(), file)  # file offset 0 -> tensor
-    transport.unregister_memory(storage)
+    transport.unregister_storage(storage)
 os.close(fd)
 ```

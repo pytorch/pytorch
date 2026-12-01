@@ -300,7 +300,7 @@ class TestNIXLNative(TestCase):
                 transport.write(source_view, remote, notification=b"done")
             with self.assertRaisesRegex(ValueError, "already registered"):
                 transport.register_storage("FILE", file.fileno(), size)
-            transport.unregister_memory(storage)
+            transport.unregister_storage(storage)
             with self.assertRaisesRegex(ValueError, "not registered"):
                 transport.read(destination_view, remote)
             with self.assertRaisesRegex(RuntimeError, "unregistered"):
