@@ -221,13 +221,12 @@ def pow_integer(base, exponent):
 
 
 @triton.jit
-def _aten_bessel_poly(t, coefficients: tl.constexpr):
-    # Cephes seeds each Horner chain with 0 and folds coefficients[0] in with an
-    # extra fma; that first step is exact for the finite t of the branch it belongs
-    # to, so start from the constant instead.
-    result = tl.full(t.shape, coefficients[0], tl.float32)
-    for i in tl.static_range(1, len(coefficients)):
-        result = tl.fma(result, t, coefficients[i])
+def _aten_bessel_poly(t, coefficients: tl.constexpr, monic: tl.constexpr = False):
+    # Native numerators start at zero; monic denominators start at one.
+    # Fold the first numerator coefficient into the initial value.
+    result = tl.full(t.shape, 1.0 if monic else coefficients[0], t.dtype)
+    for i in tl.static_range(0 if monic else 1, len(coefficients)):
+        result = tl.fma(result, t, tl.full(t.shape, coefficients[i], t.dtype))
     return result
 
 
@@ -294,25 +293,30 @@ def aten_bessel_j0(x):
     ax = tl.where(x < 0.0, -x, x)
     xx = ax * ax
 
-    small = tl.div_rn(
-        (xx - 5.78318596294678452118)
-        * (xx - 3.04712623436620863991e01)
+    small = libdevice.div_rn(
+        (xx - tl.full(x.shape, 5.78318596294678452118, x.dtype))
+        * (xx - tl.full(x.shape, 3.04712623436620863991e01, x.dtype))
         * _aten_bessel_poly(xx, rp),
-        _aten_bessel_poly(xx, rq),
+        _aten_bessel_poly(xx, rq, True),
     )
-    small = tl.where(ax < 0.00001, tl.fma(xx, -0.25, 1.0), small)
+    small = tl.where(
+        ax < tl.full(x.shape, 0.00001, x.dtype), tl.fma(xx, -0.25, 1.0), small
+    )
 
-    t = tl.div_rn(tl.full(x.shape, 25.0, tl.float32), xx)
-    w = ax - 0.785398163397448309615660845819875721
-    a = tl.div_rn(_aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)) * libdevice.cos(w)
-    b = tl.div_rn(tl.full(x.shape, 5.0, tl.float32), ax) * tl.div_rn(
-        _aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq)
+    t = libdevice.div_rn(tl.full(x.shape, 25.0, x.dtype), xx)
+    w = ax - tl.full(x.shape, 0.785398163397448309615660845819875721, x.dtype)
+    a = libdevice.div_rn(
+        _aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)
+    ) * libdevice.cos(w)
+    b = libdevice.div_rn(tl.full(x.shape, 5.0, x.dtype), ax) * libdevice.div_rn(
+        _aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq, True)
     )
     # ptxas contracts eager's `a - b * sin(w)` into a single FFMA; strict numerics
     # compiles Triton with enable_fp_fusion=False, so spell the fma out.
-    large = tl.div_rn(
-        tl.fma(-b, libdevice.sin(w), a) * 0.797884560802865355879892119868763737,
-        tl.sqrt_rn(ax),
+    large = libdevice.div_rn(
+        tl.fma(-b, libdevice.sin(w), a)
+        * tl.full(x.shape, 0.797884560802865355879892119868763737, x.dtype),
+        libdevice.sqrt_rn(ax),
     )
     return tl.where(ax <= 5.0, small, large)
 
@@ -381,36 +385,28 @@ def aten_bessel_j1(x):
     xx = ax * ax
 
     small = (
-        tl.div_rn(_aten_bessel_poly(xx, rp), _aten_bessel_poly(xx, rq))
+        libdevice.div_rn(_aten_bessel_poly(xx, rp), _aten_bessel_poly(xx, rq, True))
         * ax
-        * (xx - 1.46819706421238932572e01)
-        * (xx - 4.92184563216946036703e01)
+        * (xx - tl.full(x.shape, 1.46819706421238932572e01, x.dtype))
+        * (xx - tl.full(x.shape, 4.92184563216946036703e01, x.dtype))
     )
 
     # j1 reduces in 5/x, j0 in 25/(x*x); the two round differently, so keep both.
-    u = tl.div_rn(tl.full(x.shape, 5.0, tl.float32), ax)
+    u = libdevice.div_rn(tl.full(x.shape, 5.0, x.dtype), ax)
     t = u * u
-    w = ax - 2.356194490192344928846982537459627163
-    a = tl.div_rn(_aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)) * libdevice.cos(w)
-    b = u * tl.div_rn(_aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq))
-    large = tl.div_rn(
-        tl.fma(-b, libdevice.sin(w), a) * 0.797884560802865355879892119868763737,
-        tl.sqrt_rn(ax),
+    w = ax - tl.full(x.shape, 2.356194490192344928846982537459627163, x.dtype)
+    a = libdevice.div_rn(
+        _aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)
+    ) * libdevice.cos(w)
+    b = u * libdevice.div_rn(_aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq, True))
+    large = libdevice.div_rn(
+        tl.fma(-b, libdevice.sin(w), a)
+        * tl.full(x.shape, 0.797884560802865355879892119868763737, x.dtype),
+        libdevice.sqrt_rn(ax),
     )
 
     result = tl.where(ax <= 5.0, small, large)
-    # Eager reflects odd-symmetrically with PTX neg.f32, which flips the sign bit and
-    # canonicalizes NaN. Triton's unary minus lowers to `0 - v`, leaving +0.0 positive,
-    # so flip the bit directly and keep the subtraction only for the NaN case.
-    negated = tl.where(
-        result == result,
-        (
-            result.to(tl.uint32, bitcast=True)
-            ^ tl.full(result.shape, 0x80000000, tl.uint32)
-        ).to(tl.float32, bitcast=True),
-        0.0 - result,
-    )
-    return tl.where(x < 0.0, negated, result)
+    return tl.where(x < 0.0, -result, result)
 
 
 @triton.jit
@@ -483,21 +479,25 @@ def aten_bessel_y0(x):
     # eager means reproducing that, not the intent. NVVM (not ptxas) contracts
     # the trailing `+ (2/pi * log(x)) * J0(x)`, so spell the fma out.
     small = tl.fma(
-        libdevice.log(x) * 0.636619772367581343075535053490057448,
+        libdevice.log(x)
+        * tl.full(x.shape, 0.636619772367581343075535053490057448, x.dtype),
         aten_bessel_j0(x),
-        tl.div_rn(_aten_bessel_poly(xx, yp), _aten_bessel_poly(xx, yq)),
+        libdevice.div_rn(_aten_bessel_poly(xx, yp), _aten_bessel_poly(xx, yq, True)),
     )
     small = tl.where(x == 0.0, float("-inf"), small)
 
-    t = tl.div_rn(tl.full(x.shape, 25.0, tl.float32), xx)
-    w = x - 0.785398163397448309615660845819875721
-    a = tl.div_rn(_aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)) * libdevice.sin(w)
-    b = tl.div_rn(tl.full(x.shape, 5.0, tl.float32), x) * tl.div_rn(
-        _aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq)
+    t = libdevice.div_rn(tl.full(x.shape, 25.0, x.dtype), xx)
+    w = x - tl.full(x.shape, 0.785398163397448309615660845819875721, x.dtype)
+    a = libdevice.div_rn(
+        _aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)
+    ) * libdevice.sin(w)
+    b = libdevice.div_rn(tl.full(x.shape, 5.0, x.dtype), x) * libdevice.div_rn(
+        _aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq, True)
     )
-    large = tl.div_rn(
-        tl.fma(b, libdevice.cos(w), a) * 0.797884560802865355879892119868763737,
-        tl.sqrt_rn(x),
+    large = libdevice.div_rn(
+        tl.fma(b, libdevice.cos(w), a)
+        * tl.full(x.shape, 0.797884560802865355879892119868763737, x.dtype),
+        libdevice.sqrt_rn(x),
     )
     return tl.where(x <= 5.0, small, large)
 
@@ -566,28 +566,29 @@ def aten_bessel_y1(x):
     )
     xx = x * x
 
-    # Math.cuh:1871 does `return NAN;` for x < 0, unlike y0's dropped return, but
-    # log(x) already yields that same canonical NaN here, so no select is needed.
     small = tl.fma(
         x,
-        tl.div_rn(_aten_bessel_poly(xx, yp), _aten_bessel_poly(xx, yq)),
+        libdevice.div_rn(_aten_bessel_poly(xx, yp), _aten_bessel_poly(xx, yq, True)),
         tl.fma(
             libdevice.log(x),
             aten_bessel_j1(x),
-            tl.div_rn(tl.full(x.shape, -1.0, tl.float32), x),
+            libdevice.div_rn(tl.full(x.shape, -1.0, x.dtype), x),
         )
-        * 0.636619772367581343075535053490057448,
+        * tl.full(x.shape, 0.636619772367581343075535053490057448, x.dtype),
     )
     small = tl.where(x == 0.0, float("-inf"), small)
 
-    u = tl.div_rn(tl.full(x.shape, 5.0, tl.float32), x)
+    u = libdevice.div_rn(tl.full(x.shape, 5.0, x.dtype), x)
     t = u * u
-    w = x - 2.356194490192344928846982537459627163
-    a = tl.div_rn(_aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)) * libdevice.sin(w)
-    b = u * tl.div_rn(_aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq))
-    large = tl.div_rn(
-        tl.fma(b, libdevice.cos(w), a) * 0.797884560802865355879892119868763737,
-        tl.sqrt_rn(x),
+    w = x - tl.full(x.shape, 2.356194490192344928846982537459627163, x.dtype)
+    a = libdevice.div_rn(
+        _aten_bessel_poly(t, pp), _aten_bessel_poly(t, pq)
+    ) * libdevice.sin(w)
+    b = u * libdevice.div_rn(_aten_bessel_poly(t, qp), _aten_bessel_poly(t, qq, True))
+    large = libdevice.div_rn(
+        tl.fma(b, libdevice.cos(w), a)
+        * tl.full(x.shape, 0.797884560802865355879892119868763737, x.dtype),
+        libdevice.sqrt_rn(x),
     )
     return tl.where(x <= 5.0, small, large)
 
@@ -624,21 +625,19 @@ def aten_hypot(x, y):
 
     result = tl.where(lo_bits == 0, hi, result)
     inf_bits = tl.full([], 0x7F800000, tl.uint32)
-    nan = abs_mask.to(tl.float32, bitcast=True)
-    result = tl.where(hi_bits > inf_bits, nan, result)
     is_inf = (x_bits == inf_bits) | (y_bits == inf_bits)
     return tl.where(is_inf, inf_bits.to(tl.float32, bitcast=True), result)
 
 
 @triton.jit
 def aten_log_ndtr(x):
-    t = x * 0.707106781186547524400844362104849039
-    log_term = libdevice.log(libdevice.erfcx(-t) * 0.5)
+    sqrt_half = tl.full(x.shape, 0.707106781186547524400844362104849039, x.dtype)
+    half = tl.full(x.shape, 0.5, x.dtype)
+    t = x * sqrt_half
+    log_term = libdevice.log(libdevice.erfcx(-t) * half)
     left = tl.fma(-t, t, log_term)
-    right = libdevice.log1p(-libdevice.erfc(t) * 0.5)
-    result = tl.where(x < -1.0, left, right)
-    negative = tl.full(x.shape, -1.0, x.dtype)
-    return tl.where(libdevice.isnan(x), result, libdevice.copysign(result, negative))
+    right = libdevice.log1p(-libdevice.erfc(t) * half)
+    return tl.where(x < -1.0, left, right)
 
 
 @triton.jit
@@ -1563,7 +1562,7 @@ def _aten_erfcx_y100(y100):
         c5 = tl.where(match, tl.full(y100.shape, coefficients[i][5], tl.float64), c5)
         c6 = tl.where(match, tl.full(y100.shape, coefficients[i][6], tl.float64), c6)
 
-    offset = (2 * segment + 1).to(tl.float32)
+    offset = (2 * segment + 1).to(y100.dtype)
     t = tl.fma(y100, 2.0, -offset).to(tl.float64)
     result = tl.fma(c6, t, c5)
     result = tl.fma(result, t, c4)
@@ -1571,20 +1570,22 @@ def _aten_erfcx_y100(y100):
     result = tl.fma(result, t, c2)
     result = tl.fma(result, t, c1)
     result = tl.fma(result, t, c0)
-    return tl.where(y100 == 100.0, 1.0, result.to(tl.float32))
+    return tl.where(y100 == 100.0, 1.0, result.to(y100.dtype))
 
 
 @triton.jit
 def aten_erfcx(x):
-    zero = tl.full(x.shape, 0.0, tl.float32)
-    four = tl.full(x.shape, 4.0, tl.float32)
-    four_hundred = tl.full(x.shape, 400.0, tl.float32)
+    zero = tl.full(x.shape, 0.0, x.dtype)
+    four = tl.full(x.shape, 4.0, x.dtype)
+    four_hundred = tl.full(x.shape, 400.0, x.dtype)
+    negative_cutoff = tl.full(x.shape, -6.1, x.dtype)
+    overflow_cutoff = tl.full(x.shape, -26.7, x.dtype)
     positive_polynomial = (x >= 0.0) & (x <= 50.0)
-    negative_polynomial = (x < 0.0) & (x >= -6.1)
+    negative_polynomial = (x < 0.0) & (x >= negative_cutoff)
     positive_x = tl.where(positive_polynomial, x, zero)
     negative_x = tl.where(negative_polynomial, x, zero)
-    positive_y100 = tl.div_rn(four_hundred, four + positive_x)
-    negative_y100 = tl.div_rn(four_hundred, four - negative_x)
+    positive_y100 = libdevice.div_rn(four_hundred, four + positive_x)
+    negative_y100 = libdevice.div_rn(four_hundred, four - negative_x)
     # Only one side is ever kept, and the two differ solely in their argument, so
     # select the argument rather than the result: one pass over the 100-segment
     # table instead of two.
@@ -1593,20 +1594,19 @@ def aten_erfcx(x):
     x2 = x * x
     numerator_inner = tl.fma(x2, x2 + 4.5, 2.0)
     denominator_inner = tl.fma(x2, x2 + 5.0, 3.75)
-    ispi = tl.full(x.shape, 0.56418958354775628694807945156, tl.float32)
-    continued_fraction = tl.div_rn(ispi * numerator_inner, x * denominator_inner)
-    positive_large = tl.where(x > 5e7, tl.div_rn(ispi, x), continued_fraction)
+    ispi = tl.full(x.shape, 0.56418958354775628694807945156, x.dtype)
+    continued_fraction = libdevice.div_rn(ispi * numerator_inner, x * denominator_inner)
+    positive_large = tl.where(x > 5e7, libdevice.div_rn(ispi, x), continued_fraction)
     positive = tl.where(x > 50.0, positive_large, poly)
 
     exp_x2 = libdevice.exp(x2)
     doubled_exp = exp_x2 + exp_x2
     negative = tl.where(
-        x < -26.7,
+        x < overflow_cutoff,
         float("inf"),
-        tl.where(x < -6.1, doubled_exp, doubled_exp - poly),
+        tl.where(x < negative_cutoff, doubled_exp, doubled_exp - poly),
     )
-    result = tl.where(x >= 0.0, positive, negative)
-    return tl.where(x != x, x, result)
+    return tl.where(x >= 0.0, positive, negative)
 
 
 @triton.jit
@@ -2290,35 +2290,20 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
 
 
 @triton.jit
-def eager_unary_nan(x, result):
-    # CUDA abs, neg and frexp canonicalize NaNs except float64, which only quiets them.
-    if result.dtype == tl.float64:
-        bits = x.to(tl.int64, bitcast=True)
-        is_nan = (bits & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
-        result = tl.where(
-            is_nan, bits | 0x0008000000000000, result.to(tl.int64, bitcast=True)
-        ).to(tl.float64, bitcast=True)
-    elif (
-        result.dtype == tl.float32
-        or result.dtype == tl.float16
-        or result.dtype == tl.bfloat16
-    ):
-        width: tl.constexpr = result.dtype.primitive_bitwidth
-        idtype = tl.core.get_int_dtype(bitwidth=width, signed=True)
-        nan_bits = tl.full((), (1 << (width - 1)) - 1, idtype)
-        result = tl.where(x != x, nan_bits, result.to(idtype, bitcast=True)).to(
-            result.dtype, bitcast=True
-        )
-    return result
-
-
-@triton.jit
-def eager_neg(x):
-    width: tl.constexpr = x.dtype.primitive_bitwidth
-    idtype = tl.core.get_int_dtype(bitwidth=width, signed=True)
-    sign = tl.full((), -1 << (width - 1), idtype)
-    result = (x.to(idtype, bitcast=True) ^ sign).to(x.dtype, bitcast=True)
-    return eager_unary_nan(x, result)
+def cuda_mul_full_block(index, numel):
+    # TensorIterator recursively halves iterations whose byte offsets exceed int32.
+    index = index.to(tl.int64)
+    start = index * 0
+    size = start + numel
+    while tl.max(tl.reshape(size, (size.numel,))) > 268435456:
+        active = size > 268435456
+        half = size // 2
+        right = active & (index - start >= half)
+        start = tl.where(right, start + half, start)
+        size = tl.where(active, tl.where(right, size - half, half), size)
+    # CUDA's vectorized FP64 pointwise loop uses 128 threads and 8 elements per thread.
+    # An odd chunk start also misaligns the fresh native output pointer.
+    return (index - start < size // 1024 * 1024) & (start % 2 == 0)
 
 
 @triton.jit
@@ -2342,7 +2327,7 @@ def eager_fmod(a, b):
         # Binary32 fmod results are exactly representable in binary64. Avoid
         # libdevice's float32 implementation, which flushes subnormals.
         result = libdevice.fmod(a.to(tl.float64), b.to(tl.float64)).to(tl.float32)
-        return eager_unary_nan(result, result)
+        return result
 
 
 @triton.jit
@@ -2656,6 +2641,6 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
 @triton.jit
 def round_to_odd_float32(x):
     truncated = libdevice.double2float_rz(x)
-    inexact = (truncated.to(tl.float64) != x) & (x == x)
+    inexact = truncated.to(tl.float64) != x
     bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
     return bits.to(tl.float32, bitcast=True)
