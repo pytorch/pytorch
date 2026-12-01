@@ -1262,15 +1262,11 @@ class OpDecompositions:
         result = ops.where(ops.le(abs_x, ops.constant(8.0, dtype)), small, large)
         return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
-    @staticmethod
-    def _strict_i1(x: OpVarT, dtype: torch.dtype = torch.float32) -> OpsValue:
-        return OpDecompositions._strict_i1_impl(x, modified_bessel=False, dtype=dtype)
-
     # The CUDA jiterator uses these coefficients for float32 and float64.
-    # Its i1 variants differ in factor ordering and the NaN sign at -inf.
+    # Its i1 variants differ in factor ordering.
     @staticmethod
     def _strict_i1_impl(
-        x: OpVarT, modified_bessel: bool, dtype: torch.dtype = torch.float32
+        x: OpVarT, modified_bessel: bool = False, dtype: torch.dtype = torch.float32
     ) -> OpsValue:
         a = (
             2.77791411276104639959e-18,
@@ -1340,7 +1336,15 @@ class OpDecompositions:
             small = ops.mul(ops.mul(ops.exp(abs_x), abs_x), chbevl)
         large_z = ops.sub(ops.truediv(ops.constant(32.0, dtype), abs_x), two)
         large = ops.truediv(
-            ops.mul(ops.exp(abs_x), OpDecompositions._chbevl(large_z, b, dtype)),
+            ops.mul(
+                ops.exp(abs_x),
+                OpDecompositions._chbevl(
+                    large_z,
+                    b,
+                    dtype,
+                    fuse_final=not (modified_bessel and dtype == torch.float64),
+                ),
+            ),
             ops.sqrt(abs_x),
         )
         magnitude = ops.where(ops.le(abs_x, ops.constant(8.0, dtype)), small, large)
@@ -1352,9 +1356,7 @@ class OpDecompositions:
         if dtype == torch.float64:
             # ATen's double Cephes expression also supplies its infinity NaNs.
             return result
-        nan = ops.sub(x, x)
-        infinity = nan if modified_bessel else ops.copysign(nan, x)
-        return ops.where(ops.isinf(abs_x), infinity, result)
+        return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
     @staticmethod
     def expm1(x: OpVarT) -> OpVarT:
@@ -1384,14 +1386,6 @@ class OpDecompositions:
     @staticmethod
     def relu(x: OpVarT) -> OpVarT:
         return ops.maximum(x, ops.constant(0, torch.int32))
-
-    @staticmethod
-    def fmin(a: OpVarT, b: OpVarT) -> OpVarT:
-        return ops.where(ops.or_(ops.isnan(b), ops.gt(b, a)), a, b)
-
-    @staticmethod
-    def fmax(a: OpVarT, b: OpVarT) -> OpVarT:
-        return ops.where(ops.or_(ops.isnan(b), ops.lt(b, a)), a, b)
 
     @staticmethod
     def fma(x: OpVarT, y: OpVarT, z: OpVarT) -> OpVarT:

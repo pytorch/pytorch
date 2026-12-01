@@ -2,7 +2,6 @@
 import functools
 import itertools
 import logging
-import math
 import operator
 import typing
 from collections import Counter
@@ -21,12 +20,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import (
-    _device_is_available,
-    get_gpu_type,
-    GPU_TYPES,
-    is_strict_cuda_triton,
-)
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -123,13 +117,6 @@ def remove_no_ops(
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
-        from ..lowering import _cuda_mul_mutation_storage_nodes
-
-        native_mutation_storage = (
-            _cuda_mul_mutation_storage_nodes(graph)
-            if config.strict_pointwise
-            else OrderedSet()
-        )
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -163,15 +150,12 @@ def remove_no_ops(
 
         def replace_no_op(node, replace_input_index):
             value = node.meta["val"]
-            if node in native_mutation_storage:
-                # A native write owns storage observed by a later FP64 dtype view.
-                return
             if (
                 config.strict_pointwise
                 and isinstance(value, torch.Tensor)
-                and (value.is_floating_point() or value.is_complex())
+                and value.is_complex()
             ):
-                # Floating identities can change signed zeros or quiet NaNs.
+                # Complex x * 1 turns an infinite component's partner into NaN.
                 return
             replacement = node.args[replace_input_index]
 
@@ -692,14 +676,6 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
             if not fake_tensor.is_contiguous(memory_format=torch.contiguous_format):
                 continue
 
-            # Preserve NaN bit patterns; codegen canonicalizes floating NaN constants.
-            if (
-                is_strict_cuda_triton(fake_tensor.device)
-                and isinstance(value, float)
-                and math.isnan(value)
-            ):
-                continue
-
             # TODO - not sure about lossy uint->python value->uint conversions
             if fake_tensor.dtype in (
                 torch.uint8,
@@ -929,52 +905,6 @@ def joint_graph_passes(
         graph.graph.lint()
         graph.recompile()
 
-    if config.strict_pointwise:
-        from torch.fx.experimental.proxy_tensor import _original_mutation_destination
-        from torch.utils.checkpoint import CheckpointPolicy
-
-        from ..fx_utils import get_node_storage, get_storage
-        from ..lowering import _cuda_mul_mutation_storage_nodes
-
-        input_storages = OrderedSet(
-            [
-                get_node_storage(node)
-                for node in graph.graph.nodes
-                if node.op == "placeholder"
-            ]
-        )
-
-        # Recomputing a functionalized native mutation would lose the destination
-        # storage, which strict FP64 multiplication also observes in backward.
-        native_storages = OrderedSet()
-        native_mutation_storage = _cuda_mul_mutation_storage_nodes(graph.graph)
-        for node in graph.graph.nodes:
-            if node in native_mutation_storage:
-                node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
-                native_storages.add(get_storage(node.meta["original_aten_mutation"][1]))
-
-        # Saved aliases must retain caller ownership even when a view was
-        # taken outside the original native mutation's tracing context.
-        for node in graph.graph.nodes:
-            mutation = node.meta.get("original_aten_mutation")
-            if get_node_storage(node) in native_storages and not isinstance(
-                mutation, tuple
-            ):
-                native = _original_mutation_destination(node.meta["val"], node=node)
-                if native is not None:
-                    mutation = (native, node.meta["val"])
-            if (
-                isinstance(mutation, tuple)
-                and (
-                    get_storage(mutation[1]) in native_storages
-                    or node.meta.get("original_aten") == aten.mul_.Tensor
-                )
-                and get_node_storage(node) == get_storage(mutation[1])
-            ):
-                node.meta["original_aten_mutation"] = (
-                    *mutation[:2],
-                    get_storage(mutation[0]) in input_storages,
-                )
     return graph
 
 
