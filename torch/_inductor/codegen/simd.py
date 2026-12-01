@@ -6247,24 +6247,47 @@ class SIMDScheduling(BaseScheduling):
             lambda: f"{red_ranges}, {reduction_numel}, {node_schedule}",
         )
 
+        # A reduction's default tiling merges all pointwise vars into x. An access
+        # coalesced along a pointwise var that doesn't continue across the next outer
+        # var is then contiguous only along `x % range(var)`. When the kernel's memory
+        # is also substantially coalesced along r (e.g. a transpose fused into a
+        # reduction), the untiled reduction configs size XBLOCK for those accesses and
+        # leave the x-coalesced runs short. Giving the var its own dim scores the same
+        # coalesced memory, and the tiled reduction configs balance XBLOCK against
+        # R0_BLOCK by tiling score, so splits that keep such a var merged rank lower.
+        # Both orientations need >= 10% of the memory, so small side accesses (e.g.
+        # the output store of a row reduction) don't change the tiling.
+        from torch._inductor.tiling_utils import find_unmergeable_vars
+
+        iter_vars = list(all_iter_vars)
+        coalesced_by_var = coalesce_analysis.coalesced_by_var
+        uncoalesced = coalesce_analysis.uncoalesced_addrs.values()
+        min_share = (sum(coalesced_by_var.values()) + sum(uncoalesced)) / 10
+        red_coalesced = sum(coalesced_by_var.get(v, 0) for v in all_red_vars)
+        pw_coalesced = OrderedSet(
+            v for v in iter_vars[1:] if coalesced_by_var.get(v, 0) >= min_share
+        )
+        split_run_vars: OrderedSet[sympy.Symbol] = OrderedSet()
+        if reduction_numel != 1 and red_coalesced >= min_share and pw_coalesced:
+            nrw = coalesce_analysis.norm_read_writes
+            split_run_vars = pw_coalesced & find_unmergeable_vars(nrw)
+
         # A symbolic inner range that is merged with the outer vars into one tiled dim
         # has to be recovered with a runtime (64-bit) div/mod, which also defeats
         # Triton's divisibility specialization, so pointwise kernels prefer to split it.
-        from torch._inductor.tiling_utils import find_unmergeable_vars
+        symbolic_unmergeable_vars: OrderedSet[sympy.Symbol] = OrderedSet()
+        if reduction_numel == 1 and sympy_product(pw_ranges).free_symbols:
+            nrw = coalesce_analysis.norm_read_writes
+            symbolic_unmergeable_vars = find_unmergeable_vars(nrw)
 
-        var_ranges = coalesce_analysis.norm_read_writes.var_ranges
-        unmergeable_vars = (
-            find_unmergeable_vars(coalesce_analysis.norm_read_writes)
-            if reduction_numel == 1
-            else OrderedSet()
-        )
+        def needs_symbolic_divmod(group: list[sympy.Symbol], i: int) -> bool:
+            return group[i] in symbolic_unmergeable_vars and bool(
+                sympy_product(ranges[u] for u in group[i:]).free_symbols
+            )
 
-        def needs_symbolic_divmod(group: list[sympy.Symbol]) -> bool:
-            return any(
-                v in unmergeable_vars
-                and sympy_product(var_ranges[u] for u in group[i:]).free_symbols
-                for i, v in enumerate(group)
-                if i > 0
+        def is_costly_merge(group: list[sympy.Symbol]) -> bool:
+            return (len(group) > 1 and group[-1] in split_run_vars) or any(
+                needs_symbolic_divmod(group, i) for i in range(1, len(group))
             )
 
         # score of a pointwise or reduction split
@@ -6301,7 +6324,7 @@ class SIMDScheduling(BaseScheduling):
             prod = 1
             prev_var_coalesced_score = 0
             group: list[sympy.Symbol] = []
-            symbolic_divmod = False
+            costly_merge = False
 
             # iterate from non-dense to dense
             for v, v_range in zip(splitting_vars, ranges):
@@ -6329,7 +6352,7 @@ class SIMDScheduling(BaseScheduling):
 
                     prod = 1
                     prev_var_coalesced_score = 0
-                    symbolic_divmod |= needs_symbolic_divmod(group)
+                    costly_merge |= is_costly_merge(group)
                     group = []
 
                     continue
@@ -6338,13 +6361,13 @@ class SIMDScheduling(BaseScheduling):
                 splits.append(prod)
                 split_scores.append(coalesce_analysis.coalesced_by_var.get(v, 0))
                 prod = 1
-                symbolic_divmod |= needs_symbolic_divmod(group)
+                costly_merge |= is_costly_merge(group)
                 group = []
 
             if prod != 1 or (is_pointwise and len(splits) == 0):
                 splits.append(prod)
                 split_scores.append(prev_var_coalesced_score)
-            symbolic_divmod |= needs_symbolic_divmod(group)
+            costly_merge |= is_costly_merge(group)
 
             coalesced_memory = sum(split_scores)
 
@@ -6357,9 +6380,7 @@ class SIMDScheduling(BaseScheduling):
                 s = min(s, 8)
                 split_scores[i] = int(split_scores[i] * s / 8)
 
-            sub_split = _SubSplit(
-                splits, split_scores, coalesced_memory, symbolic_divmod
-            )
+            sub_split = _SubSplit(splits, split_scores, coalesced_memory, costly_merge)
             scored_sub_split[key] = sub_split
             return sub_split
 
@@ -6386,13 +6407,11 @@ class SIMDScheduling(BaseScheduling):
         overlapping_iter_vars = (
             all_iter_vars & coalesce_analysis.coalesced_by_var.keys()
         )
-        # splitting after `outer` keeps a symbolic inner range in its own dim
-        iter_vars = list(all_iter_vars)
+        # splitting after `outer` gives the inner var its own dim
         overlapping_iter_vars |= OrderedSet(
             iter_vars[i - 1]
             for i in range(1, len(iter_vars))
-            if iter_vars[i] in unmergeable_vars
-            and sympy_product(pw_ranges[i:]).free_symbols
+            if iter_vars[i] in split_run_vars or needs_symbolic_divmod(iter_vars, i)
         )
         for v in overlapping_iter_vars:
             score_split.append(
@@ -6431,9 +6450,7 @@ class SIMDScheduling(BaseScheduling):
             )
             tiling_score = cls.create_tiling(pw.split_scores, red.split_scores)
             coalesced_memory = pw.coalesced_memory + red.coalesced_memory
-            tilings.append(
-                (candidate, tiling_score, coalesced_memory, pw.symbolic_divmod)
-            )
+            tilings.append((candidate, tiling_score, coalesced_memory, pw.costly_merge))
 
         default_tiling = cls.create_tiling([pointwise_numel], [reduction_numel])
 
@@ -6442,7 +6459,7 @@ class SIMDScheduling(BaseScheduling):
         bad_size_additional_tiling_penalty = 1.025
         good_size_tiling_penalty = 1.005
         # outweighs the size penalties of the extra tile, not small-block scaling
-        symbolic_divmod_penalty = 1.1
+        costly_merge_penalty = 1.1
 
         total_uncoalesced = sum(coalesce_analysis.uncoalesced_addrs.values())
         # Every access is either coalesced or not under a given tiling, and the
@@ -6459,7 +6476,7 @@ class SIMDScheduling(BaseScheduling):
                 else:
                     score_factor = score_factor / good_size_tiling_penalty
             if t[3]:
-                score_factor = score_factor / symbolic_divmod_penalty
+                score_factor = score_factor / costly_merge_penalty
 
             # Add uncoalesced memory score to prevent small coalesced benefits
             # from dominating large amounts of uncoalesced memory
@@ -6874,8 +6891,8 @@ class _SubSplit:
     split_scores: list[int]
     # Absolute coalesced memory, comparable across kernels.
     coalesced_memory: int
-    # Merges a symbolic range into an outer var, see compute_tiling_strategy.
-    symbolic_divmod: bool = False
+    # Merges a var into its outer neighbour where that hurts, see compute_tiling_strategy.
+    costly_merge: bool = False
 
 
 # Use a fixed 16x heuristic for uncoalesced memory traffic.
