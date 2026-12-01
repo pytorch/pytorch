@@ -271,6 +271,8 @@ def _materialize(value, *, contiguous):
 def _native_options(plan, dtype, m, k, s0, s1, vs):
     r"""Translate the native GEMV launch plan into Triton reduction metadata."""
     name, grid, block, _, partition = next(p for p in plan if "reduce" not in p[0])
+    if "gemvNSP_kernel" in name:
+        partition = (4, 1, 0)
     ctas, threads, kind = 1, 1, 0
     tile_k = 1
     if "dot_kernel" in name:
@@ -285,17 +287,17 @@ def _native_options(plan, dtype, m, k, s0, s1, vs):
         if any("splitKreduce" in p[0] for p in plan):
             kind = 5
             ctas = grid[0] * grid[1] * grid[2] // ((m + tile_m - 1) // tile_m)
-    elif any("splitKreduce" in p[0] for p in plan):
-        kind, ctas, threads = 3, grid[2], block[1]
     elif "gemvx" in name:
         flags = [int(v) for v in re.findall(r"Lb([01])E", name)]
         threads = block[0] if flags[2] else block[1]
-
+        if any("splitKreduce" in p[0] for p in plan):
+            kind, ctas = 3, grid[2]
+    elif any("splitKreduce" in p[0] for p in plan):
+        kind, ctas, threads = 3, grid[2], block[1]
     elif "gemv2N_kernel" in name:
         threads = 1
     elif "gemvNSP_kernel" in name:
         threads = block[1]
-        partition = (4, 1, 0)
     elif k == 1:
         threads = 1
     else:

@@ -1409,8 +1409,6 @@ def eager_digamma_sum_check(match: Match) -> bool:
     producer is what identifies the sum; everything else here is the regime in which
     ATen's fold order is the simple one.
     """
-    if not config.strict_pointwise:
-        return False
     node = match.output_node()
     if get_arg_value(node, 2, "keepdim") or get_arg_value(node, 3, "dtype") is not None:
         return False
