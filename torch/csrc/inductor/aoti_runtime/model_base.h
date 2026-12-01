@@ -1818,31 +1818,8 @@ class AOTInductorModelBase {
     for (const auto& input : inputs) {
       borrowed_inputs.push_back(input.get());
     }
-    auto* model = static_cast<Model*>(this);
-    // run_impl steals the inputs the manager only lends, so it gets new
-    // handles; it nulls each one it steals, so the rest are freed on error.
-    auto region = [&](AtenTensorHandle* region_inputs,
-                      AtenTensorHandle* region_outputs,
-                      cudaStream_t region_stream) {
-      std::vector<AtenTensorHandle> raw_inputs(borrowed_inputs.size(), nullptr);
-      try {
-        for (size_t i = 0; i < raw_inputs.size(); ++i) {
-          AOTI_TORCH_ERROR_CODE_CHECK(
-              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
-        }
-        model->run_impl(
-            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
-      } catch (...) {
-        for (auto handle : raw_inputs) {
-          if (handle != nullptr) {
-            aoti_torch_delete_tensor_object(handle);
-          }
-        }
-        throw;
-      }
-    };
     cudagraph_manager_->run(
-        region,
+        cuda_graph_region(proxy_executor),
         borrowed_inputs.data(),
         borrowed_inputs.size(),
         output_handles,
@@ -1853,6 +1830,29 @@ class AOTInductorModelBase {
 
   bool has_cuda_graphs() {
     return cudagraph_manager_ && cudagraph_manager_->num_graphs() > 0;
+  }
+
+  // Captures this instance's CUDA graphs again with the constants it points
+  // at now, without changing the graphs that replay; see
+  // CudaGraphManager::prepare_rerecord().
+  void prepare_cuda_graph_rerecord(AOTIProxyExecutorHandle proxy_executor) {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->prepare_rerecord(
+          cuda_graph_region(proxy_executor), num_outputs());
+    }
+  }
+
+  // See CudaGraphManager::apply_rerecord().
+  void apply_cuda_graph_rerecord() {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->apply_rerecord();
+    }
+  }
+
+  void discard_cuda_graph_rerecord() {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->discard_rerecord();
+    }
   }
 
 #endif // USE_CUDA
@@ -2558,6 +2558,33 @@ class AOTInductorModelBase {
   using CudaGraphManagerPtr =
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
   CudaGraphManagerPtr cudagraph_manager_{nullptr, nullptr};
+
+  // The capturable part of a call: run_impl steals the inputs the manager only
+  // lends, so it gets new handles; it nulls each one it steals, so the rest
+  // are freed on error.
+  auto cuda_graph_region(AOTIProxyExecutorHandle proxy_executor) {
+    return [this, proxy_executor](
+               AtenTensorHandle* region_inputs,
+               AtenTensorHandle* region_outputs,
+               cudaStream_t region_stream) {
+      std::vector<AtenTensorHandle> raw_inputs(num_inputs(), nullptr);
+      try {
+        for (size_t i = 0; i < raw_inputs.size(); ++i) {
+          AOTI_TORCH_ERROR_CODE_CHECK(
+              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
+        }
+        static_cast<Model*>(this)->run_impl(
+            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
+      } catch (...) {
+        for (auto handle : raw_inputs) {
+          if (handle != nullptr) {
+            aoti_torch_delete_tensor_object(handle);
+          }
+        }
+        throw;
+      }
+    };
+  }
 #endif // USE_CUDA
 };
 
