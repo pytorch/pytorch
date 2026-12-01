@@ -1860,25 +1860,10 @@ class DynamoStore(abc.ABC):
         """
         Saves a cache entry under key. Grabs its backends from PrecompileContext.
         """
-        from torch._dynamo.precompile_context import (
-            BackendCacheArtifact,
-            PrecompileContext,
-        )
+        from torch._dynamo.precompile_context import PrecompileContext
 
-        backend_content: dict[_BackendId, Any] = {}
-        for backend_id in cache_entry.backend_ids:
-            serialized_backend = PrecompileContext.serialize_artifact_by_key(backend_id)
-            if serialized_backend is None:
-                raise RuntimeError(
-                    f"Backend {backend_id} is not found in the given backends"
-                )
-            if not isinstance(serialized_backend, BackendCacheArtifact):
-                raise AssertionError(
-                    f"Expected BackendCacheArtifact, got {type(serialized_backend)}"
-                )
-            backend_content[backend_id] = serialized_backend
-
-        self.write(PrecompileCacheEntry(cache_entry, backend_content), key)
+        backends = PrecompileContext.backend_artifacts_for(cache_entry)
+        self.write(PrecompileCacheEntry(cache_entry, backends), key)
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
@@ -1900,19 +1885,14 @@ class DynamoStore(abc.ABC):
         ...
 
     def load_cache_entry(self, key: str) -> PrecompileCacheEntry:
-        from torch._dynamo.precompile_context import (
-            BackendCacheArtifact,
-            PrecompileContext,
-        )
+        """
+        Reads the cache entry under key and records its backend artifacts to
+        PrecompileContext.
+        """
+        from torch._dynamo.precompile_context import PrecompileContext
 
         precompile_entry = self.read(key)
-        for backend in precompile_entry.backends.values():
-            if not isinstance(backend, BackendCacheArtifact):
-                raise AssertionError(
-                    f"Expected BackendCacheArtifact, got {type(backend)}"
-                )
-            PrecompileContext.record_artifact(backend)
-
+        PrecompileContext.record_artifacts(precompile_entry.backends.values())
         return precompile_entry
 
     def load_package(
