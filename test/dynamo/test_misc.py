@@ -102,7 +102,6 @@ from torch.testing._internal.common_utils import (
     IS_S390X,
     parametrize,
     recover_orig_fp32_precision,
-    scoped_load_inline,
     set_default_dtype,
     skipIfCppFakeTensor,
     skipIfHpu,
@@ -114,10 +113,6 @@ from torch.testing._internal.common_utils import (
     wrapDeterministicFlagAPITest,
 )
 from torch.utils._sympy.numbers import int_oo
-
-
-if IS_FBCODE:
-    from caffe2.test.dynamo import _pybind11_enum_test
 
 
 pytree_modules = {
@@ -230,23 +225,6 @@ class UserDefineSetAttr:
             return None
 
 
-@functools.cache
-@scoped_load_inline
-def _load_pybind11_enum_mod(*, load_inline):
-    cpp_source = """
-    #include <torch/extension.h>
-
-    enum class E { A = 0, B = 1 };
-
-    PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-        py::enum_<E>(m, "E")
-            .value("A", E::A)
-            .value("B", E::B);
-    }
-    """
-    return load_inline(name="pybind11_enum_test", cpp_sources=cpp_source)
-
-
 class MiscTests(torch._inductor.test_case.TestCase):
     def test_storage_offset_scalar_output(self):
         def fn(x):
@@ -302,13 +280,8 @@ class MiscTests(torch._inductor.test_case.TestCase):
         self.assertEqual(len(entries), 0)
 
     def test_pybind11_enum_conversion(self):
-        if IS_FBCODE:
-            # fbcode's Python runtime lacks the shared libs load_inline needs, so
-            # we use the Buck-prebuilt fixture instead of the load_inline argument.
-            mod = _pybind11_enum_test
-        else:
-            mod = _load_pybind11_enum_mod()
-        e = mod.E.A
+        ProfilerActivity = torch._C._profiler.ProfilerActivity
+        e = ProfilerActivity.CPU
         self.assertEqual(
             torch.compile(lambda x: int(x), backend="eager", fullgraph=True)(e), 0
         )
@@ -317,7 +290,7 @@ class MiscTests(torch._inductor.test_case.TestCase):
         )
         self.assertEqual(
             torch.compile(lambda x: [10, 20][x], backend="eager", fullgraph=True)(
-                mod.E.B
+                ProfilerActivity.XPU
             ),
             20,
         )
@@ -3040,6 +3013,89 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(out[0], 1200)
         self.assertEqual(cnts.op_count, 3)
 
+    def test_setattr_readonly_function_closure(self):
+        def make_f():
+            a = 12
+
+            def f():
+                return a
+
+            return f
+
+        def try_readonly(f):
+            results = []
+            try:
+                f.__closure__ = f.__closure__
+            except AttributeError:
+                results.append("set")
+            try:
+                del f.__closure__
+            except AttributeError:
+                results.append("del")
+            try:
+                f.__globals__ = {}
+            except AttributeError:
+                results.append("globals")
+            try:
+                f.__builtins__ = {}
+            except AttributeError:
+                results.append("builtins")
+            return results
+
+        def nested(x):
+            return x + 1, try_readonly(make_f())
+
+        def sourced(x, f):
+            return x + 1, try_readonly(f)
+
+        x = torch.ones(1)
+        for fn, args in ((nested, (x,)), (sourced, (x, make_f()))):
+            ref = fn(*args)
+            res = torch.compile(fn, backend="eager", fullgraph=True)(*args)
+            self.assertEqual(ref, res)
+            self.assertEqual(res[1], ["set", "del", "globals", "builtins"])
+
+    def test_setattr_writable_function_attributes(self):
+        def make_g():
+            def g():
+                pass
+
+            return g
+
+        def fn(x, g):
+            g.foo = 1
+            g.__annotations__ = {"x": int}
+            return x + g.foo
+
+        x = torch.ones(1)
+        g_ref, g_res = make_g(), make_g()
+        ref = fn(x, g_ref)
+        res = torch.compile(fn, backend="eager", fullgraph=True)(x, g_res)
+        self.assertEqual(ref, res)
+        self.assertEqual(g_res.foo, 1)
+        self.assertEqual(g_res.__annotations__, {"x": int})
+
+    def test_setattr_readonly_names_on_lru_cache_wrapper(self):
+        @functools.lru_cache
+        def g():
+            return 1
+
+        def fn(x):
+            try:
+                g.__closure__ = None
+                ok = True
+            except AttributeError:
+                ok = False
+            return x + 1, ok
+
+        # The lru_cache wrapper is not a FunctionType, so eager allows the write.
+        # Replaying it onto the wrapper's __dict__ is tracked in #202350.
+        x = torch.ones(1)
+        ref = fn(x)
+        res = torch.compile(fn, backend="eager")(x)
+        self.assertEqual(ref, res)
+        self.assertTrue(res[1])
+
     # Asserting on the graph break counters rather than on the compiled result:
     # with PYTORCH_TEST_WITH_DYNAMO=1 the harness compiles the whole test method
     # and turns a failure to trace the comparison into a silent fall back to
@@ -3795,7 +3851,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch.compile(fn, backend="eager", fullgraph=True)()
         self.assertIsNone(torch.compile(fn, backend="eager")().strerror)
 
-    @unittest.expectedFailure
     def test_property_without_name_no_setter(self):
         class C:
             pass
@@ -6233,6 +6288,106 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.randn(4)
         self.assertEqual(fn(x), opt_fn(x))
 
+    # Reads of an instance __dict__ after an attribute write: these exercise the
+    # mapping view, not the setattr protocol (see test_tp_setattro.py for that).
+
+    def test_dict_getitem_after_attr_write(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x):
+            obj = Foo(x)
+            obj.y = 5
+            return obj.__dict__["y"]
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_dict_len_and_keys_after_attr_write(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x):
+            obj = Foo(x)
+            obj.y = 5
+            return len(obj.__dict__), sorted(obj.__dict__)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_dict_contains_after_attr_write(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x):
+            obj = Foo(x)
+            obj.y = 5
+            return "y" in obj.__dict__, "x" in obj.__dict__
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_attr_read_after_dict_write(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x):
+            obj = Foo(x)
+            obj.__dict__["y"] = 5
+            return obj.y
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_simple_namespace_repr_after_write(self):
+        # SimpleNamespace is backed by its __dict__, so repr() reads it too.
+        def fn(x):
+            ns = types.SimpleNamespace()
+            ns.a = 1
+            return repr(ns), sorted(ns.__dict__)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_copy_copy_reads_instance_dict(self):
+        # copy.copy does dst.__dict__.update(src.__dict__), so it only sees x if
+        # the write from __init__ is visible in the mapping view.
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x):
+            return copy.copy(Foo(x)).x
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_dict_view_on_graph_input_object(self):
+        # Same view, on an object that enters as an input rather than being built
+        # in the region. Each call gets its own object so the eager run does not
+        # pre-populate the one the compiled run sees.
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        def fn(x, obj):
+            obj.y = 5
+            return sorted(obj.__dict__)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x, Foo(x)), opt_fn(x, Foo(x)))
+
     def test_class_object_dunder_dict(self):
         # A class object's __dict__ is a read-only mappingproxy, not an instance
         # dict; both membership (which installs a dict guard) and item read must
@@ -6699,6 +6854,21 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         expected = fn()
         actual = opt_fn()
         self.assertTrue(same(expected, actual))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_captured_arg_closure_after_graph_break(self):
+        # x is an argument and a cell; in the resume function it is a freevar.
+        def fn(x, pe):
+            y = x + 1
+            torch._dynamo.graph_break()
+            pe = (p[:, -x.shape[1] :] * y.sum() for p in pe)
+            return [p + 1 for p in pe]
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts)
+        x = torch.randn(2, 3)
+        pe = (torch.randn(2, 5), torch.randn(2, 5))
+        self.assertEqual(opt_fn(x, pe), fn(x, pe))
         self.assertEqual(cnts.frame_count, 2)
 
     def test_closure_out_of_scope_cell_with_cond(self):
@@ -10117,7 +10287,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return torch.sin(a + b)
 
         x = torch.tensor(2.0)
-        with self.assertRaisesRegex(AssertionError, "Can't unpack scalar tensors"):
+        with self.assertRaisesRegex(TypeError, "iteration over a 0-d tensor"):
             f1(x)
 
         x = torch.tensor([2.0])
@@ -10132,11 +10302,102 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             return torch.sin(a + 1)
 
         x = torch.tensor(2.0)
-        with self.assertRaisesRegex(AssertionError, "Can't unpack scalar tensors"):
+        with self.assertRaisesRegex(TypeError, "iteration over a 0-d tensor"):
             f2(x)
 
         x = torch.tensor([2.0])
         self.assertTrue(same(f2(x), torch.sin(x[0] + 1)))
+
+    def test_unpack_0d_tensor_caught_type_error(self):
+        def unpack(x):
+            try:
+                a, b = x
+            except TypeError:
+                return x * 2
+            return a + b
+
+        def to_tuple(x):
+            try:
+                return tuple(x)
+            except TypeError:
+                return x * 3
+
+        def to_list(x):
+            try:
+                return list(x)
+            except TypeError:
+                return x * 4
+
+        def to_dict(x):
+            try:
+                return dict(x)
+            except TypeError:
+                return x * 5
+
+        def for_loop(x):
+            try:
+                for v in x:
+                    return v
+            except TypeError:
+                return x * 6
+
+        def to_iter(x):
+            try:
+                return next(iter(x))
+            except TypeError:
+                return x * 7
+
+        def to_zip(x):
+            try:
+                return list(zip(x, x))
+            except TypeError:
+                return x * 8
+
+        for fn, x in (
+            (unpack, torch.tensor(3.0)),
+            (to_tuple, torch.tensor(3.0)),
+            (to_list, torch.tensor(3.0)),
+            (to_dict, torch.tensor([1.0, 2.0])),
+            (for_loop, torch.tensor(3.0)),
+            (to_iter, torch.tensor(3.0)),
+            (to_zip, torch.tensor(3.0)),
+        ):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt_fn(x), fn(x))
+
+    def test_list_tensor_recompiles_on_length_change(self):
+        def fn(x):
+            try:
+                return list(x)
+            except TypeError:
+                return [x * 4]
+
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for x in (
+            torch.tensor(3.0),
+            torch.tensor([1.0, 2.0]),
+            torch.tensor([1.0, 2.0, 3.0]),
+            torch.tensor(4.0),
+        ):
+            self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(cnt.frame_count, 3)
+
+    def test_list_static_address_tensor_recompiles_on_resize(self):
+        x = torch.zeros(2)
+        torch._dynamo.mark_static_address(x, guard=True)
+
+        def fn():
+            return list(x)
+
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        self.assertEqual(len(opt_fn()), 2)
+        x.resize_(3)
+        self.assertEqual(len(opt_fn()), 3)
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_if_cond_user_defined_object3(self):
         # obj.__bool__ is not existed, but obj.__len__ exists
@@ -14038,6 +14299,59 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 raise AssertionError(f"Expected frame_count 1, got {cnt.frame_count}")
         finally:
             torch.use_deterministic_algorithms(prior, warn_only=prior_warn_only)
+
+    def _restore_deterministic_state(self):
+        # torch.use_deterministic_algorithms would also overwrite Inductor's
+        # flag, so restore the two separately.
+        prior = torch.are_deterministic_algorithms_enabled()
+        prior_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        prior_inductor = torch._inductor.config.deterministic
+
+        def restore():
+            torch._C._set_deterministic_algorithms(prior, warn_only=prior_warn_only)
+            torch._inductor.config.deterministic = prior_inductor
+
+        self.addCleanup(restore)
+
+    def test_inductor_deterministic_survives_compile(self):
+        # Deterministic mode set through Inductor alone stays on after frames
+        # compile, and does not turn on deterministic algorithms.
+        self._restore_deterministic_state()
+        torch.use_deterministic_algorithms(False)
+        with torch._inductor.config.patch(deterministic=True):
+            for fn in (lambda x: x + 1, lambda x: x * 2):
+                torch.compile(fn, backend="eager")(torch.randn(4))
+            self.assertTrue(torch._inductor.config.deterministic)
+            self.assertFalse(torch.are_deterministic_algorithms_enabled())
+
+    def test_inductor_deterministic_in_backward_compile(self):
+        # The backward is compiled lazily, after the frame's compile finished;
+        # it must still be compiled in deterministic mode.
+        self._restore_deterministic_state()
+        torch.use_deterministic_algorithms(False)
+        seen = []
+
+        def record(graph):
+            seen.append(torch._inductor.config.deterministic)
+
+        with torch._inductor.config.patch(
+            deterministic=True, post_grad_custom_post_pass=record
+        ):
+            x = torch.randn(4, requires_grad=True)
+            torch.compile(lambda x: (x.sin() * 2).sum(), backend="inductor")(
+                x
+            ).backward()
+        self.assertGreaterEqual(len(seen), 2)  # forward and backward
+        self.assertTrue(all(seen), seen)
+
+    def test_set_deterministic_debug_mode_sets_inductor_flag(self):
+        # An alternative interface to torch.use_deterministic_algorithms, which
+        # also sets Inductor's flag.
+        self._restore_deterministic_state()
+        torch.set_deterministic_debug_mode("warn")
+        self.assertTrue(torch._inductor.config.deterministic)
+        torch.set_deterministic_debug_mode("default")
+        self.assertFalse(torch._inductor.config.deterministic)
 
     def test_deterministic_algorithms_warn_only_compile_time_value(self):
         prior = torch.are_deterministic_algorithms_enabled()
@@ -17955,11 +18269,66 @@ A.last
         res = opt_fn(t)
         self.assertEqual(ref, res)
 
+    def _make_sourceless_cls_getter(self, cls):
+        # The tests below cover a method whose closure Dynamo reaches with no
+        # source. A plain A().method(x) no longer does that: an instance built
+        # inside the compiled function is sourced through its class, which has
+        # a source (_compile_local_instance_call covers that path). The getter
+        # returned here reaches cls.method with no source instead. If Dynamo
+        # learns to source a class dict behind a metaclass like _Meta (see
+        # gh-202448), these tests stop reaching the sourceless path: the
+        # *_graph_breaks tests then fail on their gb_type assertions, while
+        # test_sourceless_bound_method_in_closure, which makes none, would keep
+        # passing.
+        #
+        # _Meta shadows __dict__ with a property, so Dynamo cannot source the
+        # class dict of _Holder.
+        class _Meta(type):
+            __dict__ = property(lambda c: type.__dict__["__dict__"].__get__(c))
+
+        # _Holder keeps cls.method in that unsourceable class dict.
+        class _Holder(metaclass=_Meta):
+            target = cls.method
+
+        # type's own __dict__ descriptor reads _Holder's dict past the property
+        # and returns the raw function, with no source.
+        _get_dunder_dict = type.__dict__["__dict__"].__get__
+
+        # _Proxy keeps the get_A()().method(x) call shape and passes a fresh
+        # cls() as self, as A().method(x) does.
+        class _Proxy:
+            def method(self, x):
+                return _get_dunder_dict(_Holder)["target"](cls(), x)
+
+        return lambda: _Proxy
+
+    def _compile_local_instance_call(self, cls, x, fullgraph=True):
+        # The call _make_sourceless_cls_getter stands in for: cls().method(x) on
+        # an instance built inside the compiled function. cls has a source, so
+        # the method is sourced through its MRO and its closure cells are
+        # tracked, which avoids the graph break the sourceless path takes.
+        def fn(x):
+            return cls().method(x)
+
+        torch._dynamo.reset()
+        return torch.compile(fn, backend="eager", fullgraph=fullgraph)(x)
+
+    @parametrize("local_instance", [False, True])
     @parametrize(
         "grad_mode_decorator",
         ["no_grad", "enable_grad", "dual_level"],
     )
-    def test_sourceless_bound_method_in_closure(self, grad_mode_decorator):
+    def test_sourceless_bound_method_in_closure(
+        self, grad_mode_decorator, local_instance
+    ):
+        # local_instance=True calls A().method(x) on an instance built inside the
+        # compiled function, which is sourced through A; False reaches A.method
+        # with no source (see _make_sourceless_cls_getter).
+        def getter(cls):
+            if local_instance:
+                return lambda: cls
+            return self._make_sourceless_cls_getter(cls)
+
         # Each case makes the decorator's state change observable.
         if grad_mode_decorator == "no_grad":
 
@@ -17968,8 +18337,10 @@ A.last
                 def method(self, x):
                     return x + 1
 
+            get_A = getter(A)
+
             def fn(x):
-                return A().method(x)
+                return get_A()().method(x)
 
         elif grad_mode_decorator == "enable_grad":
 
@@ -17978,9 +18349,11 @@ A.last
                 def method(self, x):
                     return x + 1
 
+            get_A = getter(A)
+
             def fn(x):
                 with torch.no_grad():
-                    return A().method(x)
+                    return get_A()().method(x)
 
         else:
 
@@ -17989,8 +18362,10 @@ A.last
                 def method(self, x):
                     return x + torch.autograd.forward_ad._current_level
 
+            get_A = getter(A)
+
             def fn(x):
-                return A().method(x)
+                return get_A()().method(x)
 
         x = torch.tensor(1.0, requires_grad=True)
         ref = fn(x)
@@ -18008,8 +18383,10 @@ A.last
             def method(self, x):
                 return x + 1
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0, requires_grad=True)
         ref = fn(x)
@@ -18026,6 +18403,17 @@ A.last
             "Sourceless _DecoratorContextManager method reconstruction unsupported",
         )
 
+        res = self._compile_local_instance_call(A, x, fullgraph=False)
+        self.assertEqual(ref, res)
+        self.assertEqual(ref.requires_grad, res.requires_grad)
+        # Sourced, the decorator's ctx_factory still calls set_grad_enabled.clone,
+        # which lives in a module Dynamo skips.
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as ctx:
+            self._compile_local_instance_call(A, x)
+        self.assertEqual(
+            ctx.exception.gb_type, "Attempted to call function marked as skipped"
+        )
+
     @parametrize("mode", [True, False])
     def test_sourceless_bound_method_in_closure_inference_mode_graph_breaks(self, mode):
         # inference_mode.clone() needs a source to guard self.mode.
@@ -18034,8 +18422,10 @@ A.last
             def method(self, x):
                 return x + 1
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0, requires_grad=True)
         ref = fn(x)
@@ -18052,6 +18442,10 @@ A.last
             ctx.exception.gb_type,
             "Sourceless _DecoratorContextManager method reconstruction unsupported",
         )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual(ref, res)
+        self.assertEqual(torch.is_inference(ref), torch.is_inference(res))
 
     def test_sourced_inference_mode_clone_guards_on_mode(self):
         im = torch.inference_mode(True)
@@ -18097,8 +18491,10 @@ A.last
         class A:
             method = make_method(MyCM())
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0)
         ref = fn(x)
@@ -18117,6 +18513,10 @@ A.last
             ctx.exception.gb_type,
             "Sourceless context manager without mutation support",
         )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual(ref, res)
+        self.assertEqual((cm.entered, cm.exited), (3, 3))
 
     def test_sourceless_generic_ctx_manager_method_call_graph_breaks(self):
         class Counter:
@@ -18144,8 +18544,10 @@ A.last
         class A:
             method = make_method(Counter())
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0)
         ref = fn(x)
@@ -18163,6 +18565,9 @@ A.last
             ctx.exception.gb_type,
             "Sourceless context manager without mutation support",
         )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), counter.log), (4.0, [1, 1, 1]))
 
     def test_sourceless_decorator_ctx_manager_other_method_graph_breaks(self):
         class MyCM(torch.utils._contextlib._DecoratorContextManager):
@@ -18190,8 +18595,10 @@ A.last
         class A:
             method = make_method(MyCM().rec)
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         cm = A.method.__closure__[0].cell_contents.__self__
         x = torch.tensor(1.0)
@@ -18209,6 +18616,9 @@ A.last
             ctx.exception.gb_type,
             "Sourceless _DecoratorContextManager method reconstruction unsupported",
         )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), cm.log), (4.0, [1, 1, 1]))
 
     def test_sourceless_decorator_ctx_manager_inherited_clone_graph_breaks(self):
         class MyCM(torch.utils._contextlib._DecoratorContextManager):
@@ -18230,8 +18640,10 @@ A.last
         class A:
             method = make_method(MyCM().clone)
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0)
         ref = fn(x)
@@ -18246,6 +18658,8 @@ A.last
             ctx.exception.gb_type,
             "Sourceless _DecoratorContextManager method reconstruction unsupported",
         )
+
+        self.assertEqual(self._compile_local_instance_call(A, x), ref)
 
     def test_sourceless_decorator_ctx_manager_mutating_method_graph_breaks(self):
         class MyCM(torch.utils._contextlib._DecoratorContextManager):
@@ -18273,8 +18687,10 @@ A.last
         class A:
             method = make_method(MyCM().bump)
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         cm = A.method.__closure__[0].cell_contents.__self__
         x = torch.tensor(1.0)
@@ -18292,6 +18708,9 @@ A.last
             ctx.exception.gb_type,
             "Sourceless _DecoratorContextManager method reconstruction unsupported",
         )
+
+        res = self._compile_local_instance_call(A, x)
+        self.assertEqual((res.item(), cm.n), (4.0, 3))
 
     @parametrize("delete", [False, True])
     def test_sourceless_bound_clone_self_mutation_graph_breaks(self, delete):
@@ -18312,8 +18731,10 @@ A.last
         class A:
             method = make_method(ctx_manager.clone)
 
+        get_A = self._make_sourceless_cls_getter(A)
+
         def fn(x):
-            return A().method(x)
+            return get_A()().method(x)
 
         x = torch.tensor(1.0)
         ref = fn(x)
@@ -18338,6 +18759,14 @@ A.last
             ctx.exception.gb_type,
             "Attribute mutation on an untracked user-defined object",
         )
+
+        if not delete:
+            del ctx_manager.foo
+        self.assertEqual(self._compile_local_instance_call(A, x), ref)
+        if delete:
+            self.assertFalse(hasattr(ctx_manager, "foo"))
+        else:
+            self.assertEqual(ctx_manager.foo, 1)
 
     def test_sourced_untracked_mutation_reports_dynamo_bug(self):
         @dataclasses.dataclass
@@ -20091,6 +20520,32 @@ A.last
         res = opt_f(x)
         self.assertEqual(ref, res)
 
+    @parametrize(
+        "fn",
+        [
+            subtest(
+                lambda x: F.scaled_dot_product_attention(
+                    x, x, x, is_causal=x.shape[0] > 2
+                ),
+                name="sdpa",
+            ),
+            subtest(
+                lambda x: torch.sum(x, 0, keepdim=x.shape[0] > 2), name="torch_sum"
+            ),
+            subtest(lambda x: x.sum(0, keepdim=x.shape[0] > 2), name="tensor_sum"),
+            subtest(
+                lambda x: F.dropout(x, 1.0, training=x.shape[0] > 2), name="dropout"
+            ),
+        ],
+    )
+    def test_symbool_as_bool_arg(self, fn):
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True, dynamic=True)
+        for size in (2, 3):
+            x = torch.randn(size, 4, 16, 8)
+            self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(cnt.frame_count, 2)
+
     def test_builtin_complex(self):
         def f(x):
             c = (
@@ -20152,7 +20607,6 @@ A.last
         self.assertEqual(res[9], float.fromhex("0x1.ffffp10"))
         self.assertEqual(res[10], "0x1.8000000000000p+0")
 
-    @unittest.expectedFailure
     def test_builtin_numeric_unbound_method_constant_fold(self):
         def fn():
             out = [
@@ -20179,6 +20633,16 @@ A.last
             return out
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_type_subclasscheck_non_class_raises_type_error(self):
+        def fn(x):
+            try:
+                return x + 1, type.__subclasscheck__(int, True)
+            except TypeError as exc:
+                return x + 1, str(exc)
+
+        x = torch.tensor(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_builtin_constant_fold_str_conversions(self):
         @torch.compile(backend="eager", fullgraph=True)
