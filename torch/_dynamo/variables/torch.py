@@ -4988,7 +4988,12 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             )
 
         # add the newly constructed nn.Parameter as a graph input
-        source = SyntheticLocalSource(varname)
+        backing_source = (
+            data.source.backing_source
+            if isinstance(data.source, SyntheticLocalSource)
+            else data.source
+        )
+        source = SyntheticLocalSource(varname, backing_source=backing_source)
         example_value = torch.nn.Parameter(
             tx.output.example_value_from_input_node(data.as_proxy().node),
             requires_grad=requires_grad,

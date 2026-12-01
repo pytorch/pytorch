@@ -2037,6 +2037,105 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         names = {source.name for source in partition_guard.input_sources}
         self.assertEqual(names, {"L['x']", "L['y']"})
 
+    def test_input_mutation_storage_overlap_nn_parameter_recompiles(self):
+        def f(x, y):
+            p = torch.nn.Parameter(y, requires_grad=False)
+            x.add_(1)
+            return p.clone()
+
+        counter = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=counter, dynamic=False)
+        opt_f(torch.zeros(4), torch.zeros(2))
+
+        base = torch.zeros(4)
+        base_ref = base.clone()
+        out = opt_f(base, base[:2])
+        out_ref = f(base_ref, base_ref[:2])
+        self.assertEqual(out, out_ref)
+        self.assertEqual(base, base_ref)
+        self.assertEqual(counter.frame_count, 2)
+
+        torch._dynamo.reset()
+        compiler = _AOTGuardCapture()
+        torch.compile(f, backend=compiler, dynamic=True)(torch.zeros(6), torch.zeros(3))
+        (partition_guard,) = compiler.partition_guards()
+        self.assertEqual(
+            {s.name for s in partition_guard.input_sources}, {"L['x']", "L['y']"}
+        )
+
+    def test_input_mutation_storage_overlap_nn_parameter_mutated_and_chained(self):
+        def f_mutated(x, y):
+            p = torch.nn.Parameter(y, requires_grad=False)
+            p.add_(1)
+            return x.clone(), y.clone()
+
+        compiler = _AOTGuardCapture()
+        torch.compile(f_mutated, backend=compiler)(torch.zeros(4), torch.zeros(4))
+        (partition_guard,) = compiler.partition_guards()
+        self.assertEqual(
+            {s.name for s in partition_guard.input_sources}, {"L['x']", "L['y']"}
+        )
+
+        def f_chained(x, y):
+            p = torch.nn.Parameter(
+                torch.nn.Parameter(y, requires_grad=False), requires_grad=False
+            )
+            x.add_(1)
+            return p.clone()
+
+        for fn in (f_mutated, f_chained):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("aot_eager")
+            opt_fn = torch.compile(fn, backend=counter, dynamic=False)
+            opt_fn(torch.zeros(3), torch.zeros(3))
+
+            base = torch.zeros(4)
+            base_ref = base.clone()
+            self.assertEqual(
+                opt_fn(base[:3].detach(), base[1:].detach()),
+                fn(base_ref[:3].detach(), base_ref[1:].detach()),
+            )
+            self.assertEqual(base, base_ref)
+            self.assertEqual(counter.frame_count, 2)
+
+    def test_guardable_source_synthetic_local_source(self):
+        from torch._dynamo.source import (
+            AttrSource,
+            ConstantSource,
+            GlobalSource,
+            LocalSource,
+            SyntheticLocalSource,
+        )
+        from torch._functorch._aot_autograd.input_output_analysis import (
+            _guardable_source,
+        )
+
+        self.assertEqual(
+            _guardable_source(SyntheticLocalSource("tmp")),
+            SyntheticLocalSource("tmp"),
+        )
+        self.assertEqual(
+            _guardable_source(
+                SyntheticLocalSource("tmp", backing_source=LocalSource("y"))
+            ),
+            LocalSource("y"),
+        )
+        self.assertEqual(
+            _guardable_source(
+                SyntheticLocalSource("tmp", backing_source=ConstantSource("c"))
+            ),
+            GlobalSource("c"),
+        )
+        self.assertEqual(
+            _guardable_source(
+                AttrSource(
+                    SyntheticLocalSource("tmp", backing_source=LocalSource("y")),
+                    "data",
+                )
+            ),
+            AttrSource(LocalSource("y"), "data"),
+        )
+
     def test_input_mutation_storage_overlap_guards_assume_constant_result_alias(self):
         const = torch.zeros(4)
 

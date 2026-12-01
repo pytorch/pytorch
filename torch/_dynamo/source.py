@@ -213,6 +213,7 @@ class TempLocalSource(Source):
 @dataclass_with_cached_hash(frozen=True)
 class SyntheticLocalSource(Source):
     local_name: str
+    backing_source: Source | None = None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(codegen.create_load(self.local_name))
@@ -224,6 +225,16 @@ class SyntheticLocalSource(Source):
     @functools.cached_property
     def _name_template(self) -> str:
         return f"SYNTHETIC_LOCAL[{_esc_str(self.local_name, apply_repr=True)}]"
+
+    def clone(self, transform_fn: Callable[[Source], Source] | None = None) -> Source:
+        result: Source = self
+        if self.backing_source is not None:
+            result = dataclasses.replace(
+                self, backing_source=self.backing_source.clone(transform_fn)
+            )
+        if transform_fn is not None:
+            result = transform_fn(result)
+        return result
 
 
 @dataclass_with_cached_hash(frozen=True)
