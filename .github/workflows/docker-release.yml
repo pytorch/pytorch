@@ -31,7 +31,6 @@ env:
   DOCKER_REGISTRY: ghcr.io
   NO_BUILD_SUFFIX: true
   USE_BUILDX: 1
-  WITH_PUSH: ${{ github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || startsWith(github.event.ref, 'refs/tags/v')) }}
 
 permissions: read-all
 
@@ -47,18 +46,28 @@ jobs:
     outputs:
       matrix: ${{ steps.generate-matrix.outputs.matrix }}
       channel: ${{ steps.release-channel.outputs.channel }}
+      publish: ${{ steps.release-channel.outputs.publish }}
     steps:
-      - name: Select Docker release channel
+      - name: Select Docker release channel and publish mode
         id: release-channel
         env:
           EVENT_REF: ${{ github.event.ref }}
+        shell: bash
         run: |
-          case "${GITHUB_EVENT_NAME}:${EVENT_REF}" in
-            pull_request:*|*:refs/heads/nightly|*:refs/tags/ciflow/nightly/*) channel=nightly ;;
-            *:refs/tags/v*-rc*) channel=test ;;
-            *) channel=release ;;
-          esac
-          echo "channel=${channel}" >> "${GITHUB_OUTPUT}"
+          channel=release
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request || "${EVENT_REF}" == refs/heads/nightly || "${EVENT_REF}" == refs/tags/ciflow/nightly/* ]]; then
+            channel=nightly
+          elif [[ "${EVENT_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$ ]]; then
+            channel=test
+          fi
+          publish=false
+          if [[ "${GITHUB_EVENT_NAME}" == push && ( "${EVENT_REF}" == refs/heads/nightly || "${EVENT_REF}" == refs/tags/v* ) ]]; then
+            publish=true
+          fi
+          {
+            echo "channel=${channel}"
+            echo "publish=${publish}"
+          } >> "${GITHUB_OUTPUT}"
       - name: Checkout PyTorch
         uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
         with:
@@ -89,7 +98,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container:
       image: ghcr.io/actions/actions-runner:latest
-    environment: ${{ (github.ref == 'refs/heads/nightly' || startsWith(github.event.ref, 'refs/tags/v')) && 'docker-build' || '' }}
+    environment: ${{ needs.generate-matrix.outputs.publish == 'true' && 'docker-build' || '' }}
     timeout-minutes: 240
     # The actions-runner container defaults `run:` to sh; force bash for the
     # build/tag scripts (set -o pipefail, [[ ]]).
@@ -101,6 +110,7 @@ jobs:
       fail-fast: false
     env:
       DOCKER_CHANNEL: ${{ needs.generate-matrix.outputs.channel }}
+      WITH_PUSH: ${{ needs.generate-matrix.outputs.publish }}
       HF_REGISTRY: cr.hf.co
       BUILD_IMAGE_TYPE: ${{ matrix.image_type }}
       BUILD_PLATFORMS: ${{ matrix.platform }}
@@ -161,7 +171,7 @@ jobs:
         # Daemon-less: ARC has no docker daemon. Read git_version out of the
         # pushed image via a one-file BuildKit stage, then create the alias
         # tags registry-side with imagetools.
-        if: ${{ github.event.ref == 'refs/heads/nightly' && matrix.image_type == 'runtime' && matrix.platform == 'linux/amd64' }}
+        if: ${{ env.WITH_PUSH == 'true' && env.DOCKER_CHANNEL == 'nightly' && matrix.image_type == 'runtime' && matrix.platform == 'linux/amd64' }}
         run: |
           set -eo pipefail
           PREFIX="${IMAGE_REF%:*}"
@@ -192,7 +202,7 @@ jobs:
               "${PREFIX}:${PYTORCH_NIGHTLY_COMMIT}${CUDA_SUFFIX}"
           fi
       - name: Login to Hugging Face Container Registry
-        if: ${{ github.event.ref == 'refs/heads/nightly' }}
+        if: ${{ env.WITH_PUSH == 'true' && env.DOCKER_CHANNEL == 'nightly' }}
         continue-on-error: true
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
@@ -202,7 +212,7 @@ jobs:
           password: ${{ secrets.HF_TOKEN }}
       - name: Mirror nightly image to Hugging Face (experimental)
         # Registry-side copy, no docker daemon needed.
-        if: ${{ github.event.ref == 'refs/heads/nightly' }}
+        if: ${{ env.WITH_PUSH == 'true' && env.DOCKER_CHANNEL == 'nightly' }}
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -219,7 +229,7 @@ jobs:
 
   validate:
     needs: [generate-matrix, build]
-    if: ${{ github.event_name == 'push' && (github.event.ref == 'refs/heads/nightly' || startsWith(github.event.ref, 'refs/tags/v')) }}
+    if: ${{ needs.generate-matrix.outputs.publish == 'true' }}
     uses: pytorch/test-infra/.github/workflows/validate-docker-images.yml@main
     with:
       channel: ${{ needs.generate-matrix.outputs.channel }}
