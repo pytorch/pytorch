@@ -931,22 +931,22 @@ def call_aten_dw(
         w_shape, dtype=out.dtype, device=x_t.device, memory_format=memory_fmt
     )
 
-    torch.ops.aten.convolution_backward.out(
-        out1=None,
-        out2=out,
-        out3=None,
-        grad_output=go_t,
-        input=x_t,
-        weight=dummy_weight,
-        bias_sizes=None,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        transposed=transposed,
-        output_padding=output_padding,
-        groups=groups,
-        output_mask=(False, True, False),
+    # convolution_backward.out copies every return value. Masked-off gradients
+    # are undefined, and that copy rejects them, so write only grad_weight.
+    _, grad_weight, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        x_t,
+        dummy_weight,
+        None,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        (False, True, False),
     )
+    out.copy_(grad_weight)
     return out
 
 
@@ -975,22 +975,22 @@ def call_aten_dx(
         x_shape, dtype=out.dtype, device=go_t.device, memory_format=memory_fmt
     )
 
-    torch.ops.aten.convolution_backward.out(
-        out1=out,
-        out2=None,
-        out3=None,
-        grad_output=go_t,
-        input=dummy_input,
-        weight=w_t,
-        bias_sizes=None,
-        stride=stride,
-        padding=padding,
-        dilation=dilation,
-        transposed=transposed,
-        output_padding=output_padding,
-        groups=groups,
-        output_mask=(True, False, False),
+    # Same constraint as call_aten_dw: the out overload cannot accept the
+    # undefined gradients left unset by output_mask.
+    grad_input, _, _ = torch.ops.aten.convolution_backward(
+        go_t,
+        dummy_input,
+        w_t,
+        None,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        (True, False, False),
     )
+    out.copy_(grad_input)
     return out
 
 

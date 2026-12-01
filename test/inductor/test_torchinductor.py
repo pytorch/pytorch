@@ -25436,6 +25436,119 @@ def _run_and_get_stripped_kernels(
     return result, [_strip_tmp_path(code) for code in codes]
 
 
+class ConvBackwardATenWrapperTest(TorchTestCase):
+    def test_aten_autotune_wrappers_match_convolution_backward(self, device):
+        # call_aten_dw / call_aten_dx are the ATen choices in conv backward
+        # autotune. They must write the requested gradient into the provided
+        # out tensor and match convolution_backward for that mask.
+        from torch._inductor.kernel.conv import call_aten_dw, call_aten_dx
+
+        cases = (
+            dict(groups=1, stride=(1, 1), padding=(0, 0), channels_last=False),
+            dict(groups=1, stride=(1, 1), padding=(1, 1), channels_last=True),
+            dict(groups=2, stride=(2, 2), padding=(0, 0), channels_last=False),
+            dict(groups=2, stride=(1, 1), padding=(1, 1), channels_last=True),
+        )
+        for case in cases:
+            groups = case["groups"]
+            stride = case["stride"]
+            padding = case["padding"]
+            channels_last = case["channels_last"]
+            with self.subTest(
+                groups=groups,
+                stride=stride,
+                padding=padding,
+                channels_last=channels_last,
+            ):
+                in_channels = 4
+                out_channels = 6
+                kernel = 3
+                input_size = 8
+                out_h = (input_size + 2 * padding[0] - kernel) // stride[0] + 1
+                out_w = (input_size + 2 * padding[1] - kernel) // stride[1] + 1
+                x = torch.randn(2, in_channels, input_size, input_size, device=device)
+                weight = torch.randn(
+                    out_channels,
+                    in_channels // groups,
+                    kernel,
+                    kernel,
+                    device=device,
+                )
+                grad_output = torch.randn(2, out_channels, out_h, out_w, device=device)
+                if channels_last:
+                    x = x.contiguous(memory_format=torch.channels_last)
+                    weight = weight.contiguous(memory_format=torch.channels_last)
+                    grad_output = grad_output.contiguous(
+                        memory_format=torch.channels_last
+                    )
+
+                common = dict(
+                    stride=stride,
+                    padding=padding,
+                    dilation=(1, 1),
+                    transposed=False,
+                    output_padding=(0, 0),
+                    groups=groups,
+                )
+                grad_input_ref, grad_weight_ref, grad_bias_ref = (
+                    torch.ops.aten.convolution_backward(
+                        grad_output,
+                        x,
+                        weight,
+                        None,
+                        stride,
+                        padding,
+                        (1, 1),
+                        False,
+                        (0, 0),
+                        groups,
+                        (True, True, False),
+                    )
+                )
+                self.assertIsNone(grad_bias_ref)
+
+                grad_weight = torch.empty_like(weight)
+                got_weight = call_aten_dw(
+                    x,
+                    grad_output,
+                    w_shape=tuple(weight.shape),
+                    out=grad_weight,
+                    **common,
+                )
+                self.assertIs(got_weight, grad_weight)
+                self.assertEqual(got_weight, grad_weight_ref)
+                if channels_last:
+                    self.assertTrue(
+                        got_weight.is_contiguous(memory_format=torch.channels_last)
+                    )
+
+                grad_input = torch.empty_like(x)
+                got_input = call_aten_dx(
+                    grad_output,
+                    weight,
+                    x_shape=tuple(x.shape),
+                    out=grad_input,
+                    **common,
+                )
+                self.assertIs(got_input, grad_input)
+                self.assertEqual(got_input, grad_input_ref)
+                if channels_last:
+                    self.assertTrue(
+                        got_input.is_contiguous(memory_format=torch.channels_last)
+                    )
+
+
+_conv_bwd_aten_devices = (("cpu",) if RUN_CPU else ()) + (
+    (GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ()
+)
+if _conv_bwd_aten_devices:
+    instantiate_device_type_tests(
+        ConvBackwardATenWrapperTest,
+        globals(),
+        only_for=_conv_bwd_aten_devices,
+    )
+
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
