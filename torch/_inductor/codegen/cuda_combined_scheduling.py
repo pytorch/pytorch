@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from torch.utils._ordered_set import OrderedSet
 
     from .common import BackendFeature, Kernel
-    from .multi_kernel import MultiKernelBase
+    from .multi_kernel import MultiKernel
 
     _IntLike: TypeAlias = int | Expr
 
@@ -261,7 +261,7 @@ class CUDACombinedScheduling(BaseScheduling):
 
     def codegen_node(
         self, node: FusedSchedulerNode | SchedulerNode
-    ) -> Kernel[Any] | MultiKernelBase | None:
+    ) -> Kernel[Any] | MultiKernel | None:
         return self._triton_scheduling.codegen_node(node)
 
     def codegen_sync(self) -> None:

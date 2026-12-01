@@ -8,7 +8,6 @@
 #include <ATen/NumericUtils.h>
 #include <ATen/native/DispatchStub.h>
 #include <ATen/native/TensorIterator.h>
-#include <c10/util/TypeSafeSignMath.h>
 
 namespace at::native {
 
@@ -18,7 +17,7 @@ __host__ __device__ static inline scalar_t angle_wrapper(scalar_t v) {
   if (at::_isnan(v)){
     return v;
   }
-  return c10::_signbit(v) ? M_PI : 0;
+  return signbit(static_cast<at::opmath_type<scalar_t>>(v)) ? M_PI : 0;
 }
 
 template<typename T>

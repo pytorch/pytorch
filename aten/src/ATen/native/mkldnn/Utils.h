@@ -14,8 +14,6 @@
 #if AT_MKLDNN_ENABLED()
 #include <dnnl.hpp>
 #include <ideep/tensor.hpp>
-#include <ATen/native/mkldnn/detail/Attr.h>
-#include <ATen/native/mkldnn/detail/IdeepUtils.h>
 #endif // AT_MKLDNN_ENABLED()
 
 namespace at { namespace native {
@@ -76,7 +74,7 @@ inline Tensor may_convert_to_default_contiguous_strides(const Tensor& input) {
 
 #if AT_MKLDNN_ENABLED()
 
-using AttrFunction = std::function<mkldnn::Attr(
+using AttrFunction = std::function<ideep::attr_t(
     torch::List<std::optional<at::Scalar>>,
     std::optional<std::string_view>)>;
 
@@ -134,7 +132,7 @@ constexpr bool mkldnn_lacks_aarch64_kernels() {
 inline bool mkldnn_bf16_device_check() {
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
   // Use ideep to check bf16 on X64 as cpuinfo has no avx_ne_convert check.
-  return at::native::mkldnn::has_bf16_type_support();
+  return ideep::has_bf16_type_support();
 #else
   return mkldnn_bf16_device_check_arm();
 #endif
@@ -142,7 +140,7 @@ inline bool mkldnn_bf16_device_check() {
 
 inline bool mkldnn_fp16_device_check() {
 #if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
-  return at::native::mkldnn::has_fp16_type_support();
+  return ideep::has_fp16_type_support();
 #else
   return mkldnn_fp16_device_check_arm();
 #endif
@@ -172,3 +170,20 @@ inline void mkldnn_check_low_precision(ScalarType input_t, std::string name) {
 }
 
 }
+
+#if AT_MKLDNN_ENABLED()
+namespace at::native::mkldnn {
+
+template <typename T, typename... Items>
+constexpr bool one_of(T val, Items... items) {
+  return ((val == items) || ...);
+}
+
+inline bool is_avx2_vnni_2() {
+  static const bool result =
+      dnnl::get_effective_cpu_isa() == dnnl::cpu_isa::avx2_vnni_2;
+  return result;
+}
+
+} // namespace at::native::mkldnn
+#endif // AT_MKLDNN_ENABLED()

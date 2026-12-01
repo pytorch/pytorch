@@ -101,14 +101,6 @@ def enable_guard_collectives():
         set_enable_guard_collectives(old)
 
 
-def compile_count():
-    # get_compilation_metrics() also returns is_runtime rows, appended when a
-    # compiled graph's first call spends time in Triton autotuning.  Whether a
-    # rank autotunes at all depends on its own graph and on cache state, so
-    # those rows must not be counted where ranks compare compilation counts.
-    return sum(not m.is_runtime for m in torch._dynamo.utils.get_compilation_metrics())
-
-
 class ToyModel(nn.Module):
     def __init__(self, in_feat=10, hidden_feat=5000, out_feat=5, ctx_manager=None):
         super().__init__()
@@ -1447,9 +1439,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 loss.backward()
                 optimizer.step()
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1476,9 +1469,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             for data in dataloader:
                 f(torch.randn(5, device=self.rank), data)
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1507,9 +1501,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1540,9 +1535,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1571,8 +1567,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                     torch.randn(data, device=self.rank),
                 )
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1594,8 +1591,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1617,8 +1615,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             f(self.rank, xs)
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1654,8 +1653,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
 
             # Ranks take different code paths (tensor vs int), so compilation counts
             # can differ. Check that every rank triggered compilation at least once.
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res:
                 self.assertGreaterEqual(r, 1, "each rank should compile at least once")
 
@@ -1680,8 +1680,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 x = torch.randn(12, device=self.rank)  # recompile on one rank
             f(x)
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1715,8 +1716,9 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
@@ -1760,15 +1762,16 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 log.exception("Caught exception running f")
                 raise
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 
             print(f"Result from {self.rank} is {f(a, b, c)}")
 
             # Store the initial compilation count
-            initial_compile_count = compile_count()
+            initial_compile_count = len(metrics)
 
             # # Test with different sizes to ensure dynamic shapes work without recompilation
             a2 = torch.randn(512, 512, device=self.rank, dtype=torch.bfloat16)
@@ -1783,7 +1786,8 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
                 raise
 
             # Verify no recompilation occurred
-            final_compile_count = compile_count()
+            metrics_after = torch._dynamo.utils.get_compilation_metrics()
+            final_compile_count = len(metrics_after)
             self.assertEqual(
                 initial_compile_count,
                 final_compile_count,
@@ -1866,9 +1870,10 @@ class TestMultiProc(DynamoDistributedMultiProcTestCase):
             torch.accelerator.synchronize(device)
             dist.set_timeout(dist.constants.default_pg_nccl_timeout, pg)
 
+            metrics = torch._dynamo.utils.get_compilation_metrics()
             # Number of compiles same on all nodes
             res = [None] * self.world_size
-            torch.distributed.all_gather_object(res, compile_count())
+            torch.distributed.all_gather_object(res, len(metrics))
             for r in res[1:]:
                 self.assertEqual(res[0], r)
 

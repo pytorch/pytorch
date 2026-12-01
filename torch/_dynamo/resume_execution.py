@@ -273,6 +273,7 @@ class ReenterWith:
 class ResumeFunctionMetadata:
     code: types.CodeType
     instructions: list[Instruction] = dataclasses.field(default_factory=list)
+    nested_resume_call_offset: int | None = None
     # Python 3.11+ fields
     # NOTE: Python 3.11 removed blocks, but for our purposes, a "block" consists
     # of instructions of all exception table entries that have the same target.
@@ -387,24 +388,17 @@ class ContinueExecutionCache:
             )
 
         meta = ResumeFunctionMetadata(code)
+        nested_resume_call: Instruction | None = None
 
         def update(
             instructions: list[Instruction], code_options: dict[str, Any]
         ) -> None:
+            nonlocal nested_resume_call
             meta.instructions = _deepcopy_instructions(instructions)
 
             args = ["__nested_resume_fns", "__nested_frame_values"]
             args += [f"___stack{i}" for i in range(nstack)]
             args.extend(v for v in argnames if v not in args)
-            # A cellvar that is also a fast local (e.g. an argument captured by a
-            # closure) shares one slot in CPython. It becomes a freevar below, so
-            # on 3.13+ (where fix_vars maps LOAD_FAST etc. of a free name to its
-            # free slot) drop the fast local, or the name gets a second slot.
-            cell_locals = (
-                set(code_options["co_cellvars"])
-                if sys.version_info >= (3, 13)
-                else set()
-            )
             freevars = tuple(code_options["co_cellvars"] or []) + tuple(
                 code_options["co_freevars"] or []
             )
@@ -430,11 +424,10 @@ class ContinueExecutionCache:
             code_options["co_argcount"] = len(args)
             code_options["co_posonlyargcount"] = 0
             code_options["co_kwonlyargcount"] = 0
-            varnames = code_options["co_varnames"]
             code_options["co_varnames"] = tuple(
                 args
                 + [v for v in argnames_null if v not in args]
-                + [v for v in varnames if v not in args and v not in cell_locals]
+                + [v for v in code_options["co_varnames"] if v not in args]
                 + [IS_TRACING_RESUME_PROLOGUE_VARNAME]
             )
             code_options["co_flags"] = code_options["co_flags"] & ~(
@@ -532,6 +525,8 @@ class ContinueExecutionCache:
 
             # Call nested resume function
             if nested_code_objs:
+                call = create_call_function_ex(False, False)
+                nested_resume_call = call[-1]
                 prefix.extend(
                     [
                         # set up __nested_resume_fns[-1] call
@@ -578,7 +573,7 @@ class ContinueExecutionCache:
                             "STORE_FAST", argval=IS_TRACING_RESUME_PROLOGUE_VARNAME
                         ),
                         # finish the call
-                        *create_call_function_ex(False, False),
+                        *call,
                     ]
                 )
                 if pop_nested_resume_result:
@@ -625,6 +620,8 @@ class ContinueExecutionCache:
             instructions[:] = prefix + instructions
 
         new_code, _ = transform_code_object(code, update)
+        if nested_resume_call is not None:
+            meta.nested_resume_call_offset = nested_resume_call.offset
         ContinueExecutionCache.generated_code_metadata[new_code] = meta
         return new_code
 

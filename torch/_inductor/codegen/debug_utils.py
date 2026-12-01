@@ -12,7 +12,7 @@ from torch import dtype as torch_dtype
 
 from .. import config
 from ..virtualized import V
-from .multi_kernel import MultiKernelBase
+from .multi_kernel import MultiKernel
 
 
 if TYPE_CHECKING:
@@ -151,11 +151,10 @@ class DebugPrinterManager:
         kernel,
         kernel_type=None,
     ):
-        # Note: multi-kernel debug printing is not supported for now
-        if isinstance(kernel, MultiKernelBase):
+        # Note: MultiKernel debug printing is not supported for now
+        if isinstance(kernel, MultiKernel):
             log.info(
-                "%s is not supported in AOTI debug printer tool yet.",
-                type(kernel).__name__,
+                "MultiKernel type is not supported in AOTI debug printer tool yet."
             )
             self.debug_printer_level = IntermediateValueDebuggingLevel.OFF
 

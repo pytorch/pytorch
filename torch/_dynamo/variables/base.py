@@ -412,13 +412,6 @@ class Method:
 
     handler: Callable[..., VariableTracker | None]
 
-    @classmethod
-    def from_slot(cls, slot_impl: Callable[..., VariableTracker | None]) -> Method:
-        """Expose a `(self, tx, *args)` slot impl as a METH_COEXIST method.
-        The impl is bound when the table is built, so a subclass override of
-        the slot is not used, like CPython calling e.g. dict_subscript directly."""
-        return cls(lambda self, tx, args, kwargs: slot_impl(self, tx, *args))
-
     def __call__(
         self,
         vt: VariableTracker,
@@ -1003,11 +996,11 @@ def _wrap_descr_get(
     if kwargs:
         raise_type_error(tx, "this method takes no keyword arguments")
     check_positional(tx, "", len(args), 1, 2)
-    # wrap_descr_get maps a None obj to NULL and rejects the call when both
-    # arguments are None.
-    obj = None if args[0].is_constant_none() else args[0]
+    obj = args[0]
     owner = args[1] if len(args) > 1 else ConstantVariable.create(None)
-    if obj is None and owner.is_constant_none():
+    # wrap_descr_get treats None as absent for both arguments and rejects the
+    # call when both are absent.
+    if obj.is_constant_none() and owner.is_constant_none():
         raise_type_error(tx, "__get__(None, None) is invalid")
     return func(self, tx, obj, owner)
 
@@ -2244,11 +2237,10 @@ class VariableTracker(metaclass=VariableTrackerMeta):
     def tp_descr_get_impl(
         self,
         tx: InstructionTranslatorBase,
-        obj: VariableTracker | None,
+        obj: VariableTracker,
         owner: VariableTracker,
     ) -> VariableTracker:
-        """Mirrors CPython's tp_descr_get slot. obj is None for C NULL
-        (access through the owner), not for the None instance.
+        """Mirrors CPython's tp_descr_get slot.
 
         Called when type_implements_tp_descr_get returns True for this type.
         Subclasses override to provide the actual descriptor read.
@@ -2395,6 +2387,34 @@ class VariableTracker(metaclass=VariableTrackerMeta):
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
+
+    def can_reconstruct(
+        self,
+        codegen: PyCodegen,
+        *,
+        allow_cache: bool = True,
+        visiting: set[int],
+    ) -> bool | None:
+        """Return True/False only when proven; None is unknown. Never realize or emit."""
+        if self.source is not None and allow_cache:
+            if codegen.value_from_source or isinstance(
+                self.mutation_type, ValueMutationExisting
+            ):
+                return codegen.can_reconstruct(self.source, visiting=visiting)
+        return self.can_reconstruct_value(codegen, visiting=visiting)
+
+    def can_reconstruct_value(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> bool | None:
+        # Keep positive proofs aligned with reconstruct and PyCodegen's special routes.
+        if isinstance(self.mutation_type, AttributeMutationNew):
+            return None
+        if (
+            type(self).reconstruct is VariableTracker.reconstruct
+            and type(self).as_python_constant is VariableTracker.as_python_constant
+        ):
+            return False
+        return None
 
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         raise NotImplementedError(f"reconstruct_pycode not implemented for {self}")

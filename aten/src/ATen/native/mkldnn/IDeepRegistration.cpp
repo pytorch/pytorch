@@ -7,7 +7,6 @@
 // needs to be included only once in library.
 #include <ideep_pin_singletons.hpp>
 #include <ATen/native/mkldnn/IDeepRegistration.h>
-#include <ATen/native/mkldnn/detail/PrimitiveCache.h>
 
 using namespace ideep;
 
@@ -25,10 +24,7 @@ namespace at::native::mkldnn{
 void clear_computation_cache() {
   // Reset computation_cache for forward convolutions
   // As it also caches max number of OpenMP workers
-#ifndef __aarch64__
-  utils::computation_cache<dnnl::convolution_forward::primitive_desc>::t_store()
-      .clear();
-#endif
+  ideep::convolution_forward::t_store().clear();
 }
 
 } // namespace  at::native::mkldnn
