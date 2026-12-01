@@ -32,6 +32,7 @@ from torch.utils._triton import (
     has_triton,
     has_triton_block_ptr,
     has_triton_cpu_backend,
+    has_triton_for_device,
     has_triton_stable_tma_api,
 )
 from torch.utils._config_module import ConfigModule
@@ -134,8 +135,10 @@ def _is_multigpu(gpu: str) -> bool:
 HAS_MULTIGPU = any(_is_multigpu(gpu) for gpu in GPU_TYPES)
 
 _desired_test_bases = get_desired_device_type_test_bases(allow_xpu=True)
-RUN_GPU = HAS_GPU and any(
-    is_gpu(getattr(x, "device_type", "")) for x in _desired_test_bases
+RUN_GPU = any(
+    is_gpu(getattr(x, "device_type", ""))
+    and has_triton_for_device(getattr(x, "device_type", ""))
+    for x in _desired_test_bases
 )
 
 # PYTORCH_TEST_INDUCTOR_RUN_CPU=1 runs the CPU tests even when
