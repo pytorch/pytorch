@@ -17,8 +17,8 @@ constexpr int kStreamsPerPool = 1 << kStreamsPerPoolBits;
 constexpr int kStreamTypeBits = 3;
 constexpr int kStreamDefaultIndex = kStreamsPerPool - 1;
 
-// Each queue is lazily initialized on first requested. Streams are selected in
-// round-robin order, see Note [Stream Management].
+// Each queue is lazily initialized when first requested. Streams are selected
+// in round-robin order, see Note [Stream Management].
 std::deque<std::array<
     std::array<c10::once_flag, kStreamsPerPool>,
     max_compile_time_stream_priorities>>
@@ -359,17 +359,13 @@ std::ostream& operator<<(std::ostream& stream, const XPUStream& s) {
  *     is excluded because earlier runtimes could crash (release an invalid
  *     queue) when a device-wide wait interleaves with XPUGraph capture; see
  *     https://github.com/pytorch/pytorch/issues/187277.
- *     The fast path is limited to:
- *     On Windows, it additionally requires BMG and newer. See
+ *     On Windows, it additionally requires BMG or newer; see
  *     https://github.com/pytorch/pytorch/issues/197520.
- *     On Linux, it is unrestricted.
- *  2. Legacy path (otherwise): walk every reserved queue in each priority
- *     pool and `wait()` on it. This only drains queues we own; SYCL queues
- *     outside our pools are unaffected.
+ *  2. Legacy path (otherwise): call `wait_and_throw()` on every queue already
+ *     created in each priority pool. Queues not yet created have no pending
+ *     work and are skipped. SYCL queues outside our pools are unaffected.
  */
 
-// Note: The stream pools are lazily initialized on the legacy path; the fast
-// path bypasses our pools entirely.
 void syncStreamsOnDevice(DeviceIndex device) {
   if (device == -1) {
     device = c10::xpu::current_device();
