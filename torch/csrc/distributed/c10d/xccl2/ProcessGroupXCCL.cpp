@@ -106,6 +106,23 @@ std::pair<T, ::c10d::ReduceOp> getMaybeScaledInputsAndNewOp(
   return {input, op};
 }
 
+// In-place variant of getMaybeScaledInputsAndNewOp, for buffers the collective
+// is allowed to overwrite (the caller's in-place buffer or a private staging
+// copy), which avoids the clone.
+::c10d::ReduceOp maybeScaleInPlaceAndGetNewOp(
+    at::Tensor& tensor,
+    const ::c10d::ReduceOp& op,
+    c10::xpu::XPUStream stream) {
+  if (op == ::c10d::ReduceOp::PREMUL_SUM) {
+    c10::StreamGuard guard(stream);
+    applyPreMulFactor(tensor, op);
+    return ::c10d::ReduceOp(::c10d::ReduceOp::SUM);
+  } else if (op == ::c10d::ReduceOp::AVG) {
+    return ::c10d::ReduceOp(::c10d::ReduceOp::SUM);
+  }
+  return op;
+}
+
 // Divisor applied after a SUM to emulate AVG. Integer tensors truncate so the
 // result stays integral and rounds toward zero for negative values.
 std::optional<std::string_view> avgRoundingMode(const at::Tensor& tensor) {
@@ -115,35 +132,31 @@ std::optional<std::string_view> avgRoundingMode(const at::Tensor& tensor) {
   return std::nullopt;
 }
 
-// Allocate a [tensors.size(), *tensors[0].sizes()] staging buffer, optionally
-// filled with the contents of `tensors`. torchcomms drove the copies through
-// XpuApi::memcpyAsync; XpuApi is a driver-mock layer that was not ported, so
-// the stream-ordered ATen copy is used instead.
+// Allocate a [tensors.size(), numel] staging buffer, optionally filled with the
+// contents of `tensors`. Only numel has to match: the collective path is chosen
+// on numel so all ranks agree, and shapes are local to each rank. torchcomms
+// drove the copies through XpuApi::memcpyAsync; XpuApi is a driver-mock layer
+// that was not ported, so the stream-ordered ATen copy is used instead.
 at::Tensor createFlattenedTensor(
     const std::vector<at::Tensor>& tensors,
     c10::xpu::XPUStream stream,
     bool copy_data = false) {
   TORCH_CHECK(!tensors.empty(), "tensors list is empty");
   const auto numel = tensors[0].numel();
-  const auto sizes = tensors[0].sizes();
   for (const auto& tensor : tensors) {
     TORCH_CHECK(
         tensor.numel() == numel,
         "All tensors must have the same number of elements");
-    TORCH_CHECK(
-        tensor.sizes() == sizes, "All tensors must have the same shape");
   }
 
   c10::StreamGuard guard(stream);
 
-  auto shape = tensors[0].sizes().vec();
-  shape.insert(shape.begin(), static_cast<int64_t>(tensors.size()));
-  at::Tensor flattened_tensor = at::empty(shape, tensors[0].options());
+  const auto n = static_cast<int64_t>(tensors.size());
+  at::Tensor flattened_tensor = at::empty({n, numel}, tensors[0].options());
 
   if (copy_data) {
-    for (size_t i = 0; i < tensors.size(); ++i) {
-      flattened_tensor[static_cast<int64_t>(i)].copy_(
-          tensors[i], /*non_blocking=*/true);
+    for (int64_t i = 0; i < n; ++i) {
+      flattened_tensor[i].copy_(tensors[i].view(-1), /*non_blocking=*/true);
     }
   }
 
@@ -168,7 +181,8 @@ void copyFlattenedTensorToTensors(
   c10::StreamGuard guard(stream);
   for (size_t i = 0; i < tensors.size(); ++i) {
     tensors[i].copy_(
-        flattened_tensor[static_cast<int64_t>(i)], /*non_blocking=*/true);
+        flattened_tensor[static_cast<int64_t>(i)].view_as(tensors[i]),
+        /*non_blocking=*/true);
   }
 }
 
@@ -841,21 +855,11 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_reduce(
   work->recordStart("all_reduce");
 
   // all_reduce is in place, so PREMUL_SUM scales the caller's buffer directly
-  // rather than a clone. See getMaybeScaledInputsAndNewOp for the oneCCL
-  // limitation this works around.
+  // rather than a clone.
   // TODO: oneCCL recent release added the PREMUL_SUM and AVG native support.
   // Both of these native implementations are planned to be evaluated after
   // XCCL2 landing, for both performance and functionality.
-  const auto maybe_new_op = [&]() -> ::c10d::ReduceOp {
-    if (op == ::c10d::ReduceOp::PREMUL_SUM) {
-      c10::StreamGuard guard(stream);
-      applyPreMulFactor(tensor, op);
-      return ::c10d::ReduceOp(::c10d::ReduceOp::SUM);
-    } else if (op == ::c10d::ReduceOp::AVG) {
-      return ::c10d::ReduceOp(::c10d::ReduceOp::SUM);
-    }
-    return op;
-  }();
+  const auto maybe_new_op = maybeScaleInPlaceAndGetNewOp(tensor, op, stream);
 
   const auto dataType = getXcclDataType(tensor);
   XCCL_CHECK(
@@ -1155,10 +1159,10 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
     return work;
   }
 
-  const auto [maybe_scaled_input_list, maybe_new_op] =
-      getMaybeScaledInputsAndNewOp(input_list, op, stream);
-
   if (uneven) {
+    const auto [maybe_scaled_input_list, maybe_new_op] =
+        getMaybeScaledInputsAndNewOp(input_list, op, stream);
+
     // oneCCL has no reduce_scatterv, so an uneven scatter is issued as one
     // grouped reduce per rank.
     XCCL_CHECK(
@@ -1191,9 +1195,9 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
               xccl_api_,
               xccl_api_->groupEnd(),
               "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
+          throw XCCLException(
+              *xccl_api_, "XCCL reduce failed in reduce_scatter", result);
         }
-        throw XCCLException(
-            *xccl_api_, "XCCL reduce failed in reduce_scatter", result);
       }
     } catch (...) {
       XCCL_CHECK_IGNORE(
@@ -1208,8 +1212,12 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
         xccl_api_->groupEnd(),
         "XCCL groupEnd failed in reduce_scatter");
   } else {
-    at::Tensor input_flattened = createFlattenedTensor(
-        maybe_scaled_input_list, stream, /*copy_data=*/true);
+    // The flattened buffer is a private copy, so PREMUL_SUM scales it in
+    // place instead of cloning each input first.
+    at::Tensor input_flattened =
+        createFlattenedTensor(input_list, stream, /*copy_data=*/true);
+    const auto maybe_new_op =
+        maybeScaleInPlaceAndGetNewOp(input_flattened, op, stream);
 
     const auto dataType = getXcclDataType(output);
 
