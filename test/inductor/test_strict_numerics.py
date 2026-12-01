@@ -570,6 +570,16 @@ def _compile_without_decompositions(gm, inputs):
 
 class StrictNumericsFallbackTest(StrictNumericsTestCase):
     @dtypes(torch.float32, torch.float64)
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_log_ndtr_without_decompositions(self, device, dtype, numerics):
+        self.check_strict(
+            torch.special.log_ndtr,
+            (specials(dtype, device),),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+    @dtypes(torch.float32, torch.float64)
     @parametrize("numerics", ("default", "strict_reduction"))
     @parametrize("decimals", (-3, 3))
     def test_round_decimals_without_decompositions(
@@ -2364,8 +2374,6 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
-        ("hypot", "float16"),
-        ("hypot", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -2376,7 +2384,6 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_erfcx", "float32"),
-        ("special_log_ndtr", "float32"),
     }
 )
 
@@ -2386,13 +2393,10 @@ BACKWARD_XFAIL = frozenset(
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
         ("float_power", "float32"),
-        ("hypot", "float16"),
-        ("hypot", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_erfcx", "float32"),
-        ("special_log_ndtr", "float32"),
     }
 )
 
