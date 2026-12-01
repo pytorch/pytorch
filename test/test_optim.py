@@ -1028,6 +1028,29 @@ class TestOptimRenewed(TestCase):
                     actual = new_p_state[k]
                     self.assertEqual(og_p_state[k], actual, rtol=rtol, atol=atol)
 
+    def test_adafactor_default_eps1_uses_each_params_dtype(self):
+        # https://github.com/pytorch/pytorch/issues/207158
+        # With the default eps, eps1 should be torch.finfo(param.dtype).eps
+        # for each param, not the first param's eps reused for the whole group.
+        def step(dtypes, foreach):
+            params = [
+                torch.full((4, 4), 1e-3, dtype=dtype, requires_grad=True)
+                for dtype in dtypes
+            ]
+            optimizer = torch.optim.Adafactor(params, lr=1e-2, foreach=foreach)
+            for param in params:
+                param.grad = torch.full_like(param, 1e-4)
+            optimizer.step()
+            return params[dtypes.index(torch.float32)].detach()
+
+        for foreach in (False, True):
+            expected = step([torch.float32], foreach)
+            for dtypes in (
+                [torch.bfloat16, torch.float32],
+                [torch.float32, torch.bfloat16],
+            ):
+                self.assertEqual(step(dtypes, foreach), expected, rtol=0.0, atol=1e-8)
+
     @skipMPS  # MPS does not support float64
     @onlyAccelerator
     @optims(
