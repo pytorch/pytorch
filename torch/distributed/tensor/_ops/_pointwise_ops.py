@@ -307,9 +307,6 @@ non_decreasing_unary_ops = [
     aten.hardshrink.default,
     # I1(x) is monotonically non-decreasing for all real x.
     aten.special_modified_bessel_i1.default,
-    # threshold(x, t, v): x if x > t else v. Non-decreasing for v <= t (the
-    # common case, including the default v=0, t=0).
-    aten.threshold.default,
     # foreach variants
     aten._foreach_exp.default,
     aten._foreach_exp_.default,
@@ -324,6 +321,51 @@ _NON_DECREASING_RULES: list[list[Placement]] = [
 
 for op in non_decreasing_unary_ops:
     _register_single_dim_pointwise(op, _NON_DECREASING_RULES)
+
+
+def _register_threshold() -> None:
+    # threshold(x, t, v): x if x > t else v. Non-decreasing only when v <= t.
+    # When v > t, the operation is not monotone, so Partial(max) and Partial(min)
+    # must not be propagated.
+    _specially_registered_ops.add(aten.threshold.default)
+    inner_default = _common_pointwise_single_dim_strategy(partial_extra_rules=None)
+    inner_non_dec = _common_pointwise_single_dim_strategy(
+        partial_extra_rules=_NON_DECREASING_RULES
+    )
+
+    def threshold_strategy_fn(
+        op: OpOverload,
+        args: ArgsType,
+        kwargs: KwargsType,
+    ) -> list[list[Placement | _ShardingPlaceholder]]:
+        from torch.fx.experimental.symbolic_shapes import guard_or_false
+
+        threshold = args[1]
+        value = args[2]
+        dtype = args[0].dtype
+        # Unsigned dtypes wrap negative scalars in C++ kernels (e.g. -1 -> 255 for uint8),
+        # which can invert value <= threshold; fall back to non-monotone when negative.
+        if (
+            not dtype.is_floating_point
+            and not dtype.is_signed
+            and (guard_or_false(value < 0) or guard_or_false(threshold < 0))
+        ):
+            is_non_decreasing = False
+        else:
+            is_non_decreasing = guard_or_false(value <= threshold)
+
+        fn = inner_non_dec if is_non_decreasing else inner_default
+        return fn(op, args, kwargs)
+
+    register_single_dim_strategy(
+        aten.threshold.default,
+        schema_info=RuntimeSchemaInfo(static_argnum=1),
+        allow_uneven_sharding=True,
+        allow_unbacked_sharding=True,
+    )(threshold_strategy_fn)
+
+
+_register_threshold()
 
 # Non-increasing unary ops: f(max(a,b)) = min(f(a),f(b)).
 # Note: acos excluded due to domain constraints [-1,1] causing validation failures
