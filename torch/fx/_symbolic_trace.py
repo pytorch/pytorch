@@ -13,7 +13,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
-from types import CodeType, FunctionType, ModuleType, TracebackType
+from types import CodeType, FunctionType, MethodType, ModuleType, TracebackType
 from typing import Any, get_args, NamedTuple, overload, ParamSpec, TypeAlias, TypeVar
 
 import torch
@@ -1096,7 +1096,6 @@ def _find_proxy(*objects_to_search: object) -> Proxy | None:
 
 
 def _create_wrapped_func(orig_fn: Callable[_P, _T]) -> Callable[_P, _T]:
-    @functools.wraps(orig_fn)
     def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> Any:
         """
         Given a closed-over ``orig_function`` to invoke, search the args and kwargs for
@@ -1113,11 +1112,18 @@ def _create_wrapped_func(orig_fn: Callable[_P, _T]) -> Callable[_P, _T]:
             return return_proxy
         return orig_fn(*args, **kwargs)
 
+    # orig_fn may be None (e.g. a wrapped optional import). wraps(None)
+    # raises on some Python versions, so only copy attributes when safe.
+    if orig_fn is not None:
+        try:
+            wrapped = functools.wraps(orig_fn)(wrapped)
+        except (AttributeError, TypeError):
+            pass
     return wrapped
 
 
 def _create_wrapped_method(cls: type, name: str) -> Callable[..., Any]:
-    orig_fn = _original_if_trampoline(cls, name, getattr(cls, name))
+    orig_fn = _original_if_trampoline(getattr(cls, name))
 
     @functools.wraps(orig_fn)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
@@ -1185,10 +1191,15 @@ def _thread_patches() -> dict[
 
 
 def _callable_fallback(original: Any, name: str) -> Any:
-    """The callable a trampoline should invoke when this thread has no patch."""
-    if original is not _MISSING and original is not None:
+    """The value a trampoline should use when this thread has no patch.
+
+    Only ``_MISSING`` means the slot was unset (e.g. ``torch.fx.wrap("len")``).
+    A stored ``None`` is a real global value and must not be replaced by a
+    builtin of the same name.
+    """
+    if original is not _MISSING:
         return original
-    return getattr(builtins, name, None)
+    return getattr(builtins, name, _MISSING)
 
 
 def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
@@ -1201,7 +1212,7 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
         fn = stack[-1][1] if stack else None
         if fn is not None:
             return fn(*args, **kwargs)
-        if fallback is None:
+        if fallback is _MISSING or not callable(fallback):
             raise TypeError(f"{key[1]} is not callable")
         return fallback(*args, **kwargs)
 
@@ -1212,7 +1223,7 @@ def _make_trampoline(original: Any, key: tuple[int, str]) -> Callable[..., Any]:
     trampoline._fx_original = original  # type: ignore[attr-defined]
     trampoline._fx_patch_key = key  # type: ignore[attr-defined]
     _known_trampolines.add(trampoline)
-    if fallback is not None:
+    if fallback is not _MISSING and fallback is not None:
         setattr(trampoline, "__wrapped__", fallback)
         prepare = getattr(fallback, "__prepare_scriptable__", None)
         if callable(prepare):
@@ -1240,10 +1251,14 @@ def _unwrap_fx_trampoline(fn: Any) -> Any:
     (``torch.no_grad``, ``@functools.wraps``, ``torch.compiler.disable``)
     are left alone so Dynamo identity checks do not treat them as unpatched.
     """
-    raw = getattr(fn, "__func__", fn)
+    # Only bound methods have a safe ``__func__``. getattr(fn, "__func__")
+    # on an arbitrary global can run custom ``__getattr__`` (for example
+    # ``torch.ops`` permanently creating ``torch.ops.__func__``).
+    raw = fn.__func__ if isinstance(fn, MethodType) else fn
     # Check identity, not just the copied _fx_is_trampoline tag.
-    # WeakSet membership can TypeError on values that are not weakref-able
-    # (autowrap walks every global, including ModuleSpec).
+    # WeakSet.__contains__ returns False for values that cannot be
+    # weakly referenced. TypeError comes from unhashable (but
+    # weakref-able) values such as ModuleSpec.
     try:
         is_trampoline = raw in _known_trampolines
     except TypeError:
@@ -1251,22 +1266,23 @@ def _unwrap_fx_trampoline(fn: Any) -> Any:
     if not is_trampoline:
         return fn
     original = getattr(raw, "_fx_original", _MISSING)
-    fallback = _callable_fallback(original, getattr(raw, "__name__", "") or "")
-    return fn if fallback is None else fallback
+    # Use the slot name stored on the trampoline, not the copied
+    # ``__name__`` (builtins such as ``exit`` have no ``__name__``).
+    key = getattr(raw, "_fx_patch_key", None)
+    name = key[1] if isinstance(key, tuple) and len(key) > 1 else ""
+    return _callable_fallback(original, name)
 
 
-def _original_if_trampoline(frame_dict: Any, name: str, current: Any) -> Any:
+def _original_if_trampoline(current: Any, name: str = "") -> Any:
     """If ``current`` is a trampoline, return the original it stands in for.
 
     Resolution uses the trampoline's own tags, not ``_slot_states``, so it
-    stays correct after the last user has been reverted.
+    stays correct after the last user has been reverted. ``name`` is only
+    used when ``current`` is ``_MISSING`` (the slot has no value yet).
     """
     if current is _MISSING:
         return _callable_fallback(_MISSING, name)
-    unwrapped = _unwrap_fx_trampoline(current)
-    if unwrapped is _MISSING:
-        return _callable_fallback(_MISSING, name)
-    return unwrapped
+    return _unwrap_fx_trampoline(current)
 
 
 def _thread_has_patch(owner: Any, name: str) -> bool:
@@ -1275,37 +1291,38 @@ def _thread_has_patch(owner: Any, name: str) -> bool:
     return bool(patches and patches.get((id(owner), name)))
 
 
-def _read_slot(owner: Any, name: str) -> Any:
-    if isinstance(owner, dict):
-        return owner.get(name, _MISSING)
-    return getattr(owner, name, _MISSING)
-
-
-def _write_slot(owner: Any, name: str, value: Any) -> None:
-    if isinstance(owner, dict):
-        if value is _MISSING:
-            owner.pop(name, None)
-        else:
-            owner[name] = value
-        return
-    if value is _MISSING:
-        if name in vars(owner):
-            delattr(owner, name)
-    else:
-        setattr(owner, name, value)
-
-
 def _restore_all_slot_states() -> None:
     """Restore every slot that still holds its trampoline, then clear state.
 
-    For tests that must not leak a builtin-shadow trampoline into later cases.
+    Test cleanup: a failed case must not leak a trampoline into later tests.
     """
     with _slot_states_lock:
         states = list(_slot_states.values())
         _slot_states.clear()
     for state in states:
-        if _read_slot(state.owner, state.name) is state.trampoline:
-            _write_slot(state.owner, state.name, state.original)
+        owner, name, original, trampoline = (
+            state.owner,
+            state.name,
+            state.original,
+            state.trampoline,
+        )
+        current = (
+            owner.get(name, _MISSING)
+            if isinstance(owner, dict)
+            else getattr(owner, name, _MISSING)
+        )
+        if current is not trampoline:
+            continue
+        if isinstance(owner, dict):
+            if original is _MISSING:
+                owner.pop(name, None)
+            else:
+                owner[name] = original
+        elif original is _MISSING:
+            if name in vars(owner):
+                delattr(owner, name)
+        else:
+            setattr(owner, name, original)
 
 
 class _PatchedFn(NamedTuple):
@@ -1506,14 +1523,6 @@ class _Patcher:
             patch.revert()
         return self.patches_made
 
-    def reapply_all_patches(self) -> list[_PatchedFn]:
-        """
-        Patch all the stored patches. It doesn't modify patches_made.
-        """
-        for patch in self.patches_made:
-            patch.patch()
-        return self.patches_made
-
     def suspend_all_patches(self) -> list[_PatchedFn]:
         """Hide this patcher's patches from the calling thread only."""
         for patch in self.patches_made:
@@ -1655,12 +1664,9 @@ def _patch_wrapped_functions(patcher: _Patcher) -> None:
             name = key[1]
             _resolve_lazy_imports(patcher, frame_dict, (name,))
             current = frame_dict.get(name, _MISSING)
-            orig_fn = _original_if_trampoline(frame_dict, name, current)
-            if orig_fn is _MISSING or orig_fn is None:
-                if hasattr(builtins, name):
-                    orig_fn = getattr(builtins, name)
-                else:
-                    raise KeyError(name)
+            orig_fn = _original_if_trampoline(current, name)
+            if orig_fn is _MISSING:
+                raise KeyError(name)
             patcher.patch(frame_dict, name, _create_wrapped_func(orig_fn))
 
     for cls, name in _wrapped_methods_to_patch:
@@ -1677,12 +1683,12 @@ def _autowrap_check(
     if patcher.visit_once(frame_dict):
         _resolve_lazy_imports(patcher, frame_dict)
         for name, value in list(frame_dict.items()):
-            value = _original_if_trampoline(frame_dict, name, value)
-            if (
-                not name.startswith("_")
-                and callable(value)
-                and id(value) in function_ids
-            ):
+            if name.startswith("_") or not callable(value):
+                continue
+            # Unwrap after the filters so arbitrary globals (e.g. torch.ops)
+            # are never probed for a ``__func__`` attribute.
+            value = _unwrap_fx_trampoline(value)
+            if id(value) in function_ids:
                 patcher.patch(frame_dict, name, _create_wrapped_func(value))
 
 
