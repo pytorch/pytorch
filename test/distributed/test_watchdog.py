@@ -203,19 +203,83 @@ class TestWatchdog(TestCase):
 
     @patch("torch.distributed._watchdog.torch.cuda.Event")
     def test_stream_query_error_fires_callback(self, MockEvent: MagicMock) -> None:
+        err = RuntimeError("CUDA error")
         bad_event = MagicMock()
-        bad_event.query.side_effect = RuntimeError("CUDA error")
+        bad_event.query.side_effect = err
         MockEvent.return_value = bad_event
 
         completed = threading.Event()
+        errored = threading.Event()
+        seen: list[BaseException] = []
         fired = threading.Event()
+
+        def on_error(exc: BaseException) -> None:
+            seen.append(exc)
+            errored.set()
+
+        def bad_on_error(exc: BaseException) -> None:
+            raise ValueError("callback bug")
+
         wd = _Watchdog(poll_interval=0.01)
         try:
             wd.stream_complete(completed.set, event=bad_event)
+            wd.stream_complete(completed.set, event=bad_event, on_error=bad_on_error)
+            wd.stream_complete(completed.set, event=bad_event, on_error=on_error)
             wd.stream_timeout(60.0, fired.set)
+            self.assertTrue(errored.wait(timeout=5.0), "on_error did not fire")
             self.assertTrue(fired.wait(timeout=5.0), "callback did not fire on error")
+            self.assertEqual(seen, [err])
             self.assertEqual(_on_loop(wd, lambda: len(wd._stream_monitors)), 0)
             self.assertFalse(completed.is_set())
+        finally:
+            wd.shutdown()
+
+    def test_stream_complete_prerecorded_event_not_skipped_during_capture(self) -> None:
+        ev = MagicMock()
+        ev.query.return_value = True
+        completed = threading.Event()
+        wd = _Watchdog(poll_interval=0.01)
+        wd._del_queue.put(object())
+        try:
+            with (
+                patch(
+                    "torch.distributed._watchdog.torch.backends.cuda.is_built",
+                    return_value=True,
+                ),
+                patch(
+                    "torch.distributed._watchdog.torch.cuda.is_current_stream_capturing",
+                    return_value=True,
+                ),
+            ):
+                handle = wd.stream_complete(completed.set, event=ev)
+            self.assertFalse(handle.is_cancelled)
+            # Retired events must not be destroyed on a capturing thread.
+            self.assertFalse(wd._del_queue.empty())
+            self.assertTrue(completed.wait(timeout=5.0), "completion did not fire")
+        finally:
+            wd.shutdown()
+
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    def test_stream_complete_prerecorded_event_during_capture_cuda(self) -> None:
+        wd = _Watchdog(poll_interval=0.01)
+        side = torch.cuda.Stream()
+        with torch.cuda.stream(side):
+            torch.cuda._sleep(1_000_000)
+            event = torch.cuda.Event()
+            event.record()
+        completed = threading.Event()
+        try:
+            x = torch.zeros(1, device="cuda")
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                x.add_(1)
+                handle = wd.stream_complete(completed.set, event=event)
+            self.assertFalse(handle.is_cancelled)
+            self.assertTrue(completed.wait(timeout=5.0), "completion did not fire")
+
+            g.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(x, torch.ones(1, device="cuda"))
         finally:
             wd.shutdown()
 

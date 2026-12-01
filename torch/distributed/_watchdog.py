@@ -102,6 +102,7 @@ class _StreamMonitor:
     deadline: float
     callback: Callable[[], None]
     on_complete: Callable[[], None] | None = None
+    on_error: Callable[[BaseException], None] | None = None
     cancelled: bool = False
     monitor_id: int = field(default=0, init=False)
 
@@ -239,20 +240,29 @@ class _Watchdog:
         return handle
 
     def stream_complete(
-        self, callback: Callable[[], None], event: object | None = None
+        self,
+        callback: Callable[[], None],
+        event: object | None = None,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> _CancelHandle:
-        if torch.backends.cuda.is_built() and torch.cuda.is_current_stream_capturing():
-            return self._skip_captured()
-        self._drain_del_queue()
-        handle = _CancelHandle()
+        capturing = (
+            torch.backends.cuda.is_built() and torch.cuda.is_current_stream_capturing()
+        )
         if event is None:
+            if capturing:
+                return self._skip_captured()
+            self._drain_del_queue()
             event = torch.cuda.Event(enable_timing=False)
             event.record()
+        elif not capturing:
+            self._drain_del_queue()
+        handle = _CancelHandle()
         monitor = _StreamMonitor(
             event=event,
             deadline=float("inf"),
             callback=lambda: None,
             on_complete=callback,
+            on_error=on_error,
         )
         self._loop.call_soon_threadsafe(self._add_monitor, monitor, handle)
         return handle
@@ -308,9 +318,17 @@ class _Watchdog:
 
             try:
                 completed = monitor.event.query()  # type: ignore[union-attr]
-            except RuntimeError:
+            except RuntimeError as exc:
                 logger.exception("CUDA error querying watchdog event (id=%d)", mid)
-                self._fire_callback(monitor.callback, "stream", mid)
+                if monitor.on_error is not None:
+                    try:
+                        monitor.on_error(exc)
+                    except Exception:
+                        logger.exception(
+                            "Exception in stream error callback (id=%d)", mid
+                        )
+                elif monitor.on_complete is None:
+                    self._fire_callback(monitor.callback, "stream", mid, reason="error")
                 to_remove.append(mid)
                 continue
 
@@ -358,12 +376,14 @@ class _Watchdog:
         timer_handle = self._loop.call_later(timeout, fire)
         handle._set_timer_handle(timer_handle)
 
-    def _fire_callback(self, callback: Callable[[], None], kind: str, mid: int) -> None:
-        logger.warning("Watchdog %s timeout fired (id=%d)", kind, mid)
+    def _fire_callback(
+        self, callback: Callable[[], None], kind: str, mid: int, reason: str = "timeout"
+    ) -> None:
+        logger.warning("Watchdog %s %s fired (id=%d)", kind, reason, mid)
         try:
             callback()
         except Exception:
-            logger.exception("Exception in %s timeout callback (id=%d)", kind, mid)
+            logger.exception("Exception in %s %s callback (id=%d)", kind, reason, mid)
 
         if callback is _default_timeout_callback:
             logger.error("Default timeout callback fired, calling os.abort()")
@@ -512,7 +532,9 @@ def init(
 
 
 def stream_complete(
-    callback: Callable[[], None], event: object | None = None
+    callback: Callable[[], None],
+    event: object | None = None,
+    on_error: Callable[[BaseException], None] | None = None,
 ) -> _CancelHandle:
     """Poll a CUDA event and fire callback when the stream work completes.
 
@@ -520,6 +542,8 @@ def stream_complete(
         callback: Called when the CUDA event completes.
         event: An already-recorded ``torch.cuda.Event``. If ``None``, a new
             event is recorded on the current stream.
+        on_error: Optional callback called with the exception if querying the
+            CUDA event fails.
 
     Example::
 
@@ -528,7 +552,7 @@ def stream_complete(
         # callback fires once the kernel finishes (detected by polling)
         # handle.cancel() to suppress the callback
     """
-    return _get_watchdog().stream_complete(callback, event)
+    return _get_watchdog().stream_complete(callback, event, on_error=on_error)
 
 
 def stream_timeout(
