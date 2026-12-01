@@ -1680,6 +1680,44 @@ def _frame_key(code: Any) -> tuple[str, str, int]:
     return (code.co_name, code.co_filename, code.co_firstlineno)
 
 
+@dataclasses.dataclass
+class _CompileGraphBreakOps:
+    """The graph-break ops one compile of ``code`` ran eagerly, with the device
+    type of each of their inputs. _CapturePackage keeps them only if the
+    compile records a guarded code or falls back to eager, so a bypassed
+    compile's ops are dropped like its backend graphs."""
+
+    code: types.CodeType | None = None
+    names: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    devices: set[tuple[tuple[str, str], str]] = dataclasses.field(default_factory=set)
+
+    def record(
+        self, op: object, failed_op: object, device_types: frozenset[str]
+    ) -> None:
+        """Record the ops a graph break on ``op`` runs eagerly on ``device_types``
+        (see CompilePackage.add_graph_break_op)."""
+        from torch._precompile import _overload_names
+
+        names = _overload_names(op)
+        has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
+        backend_keys = [torch._C._dispatch_key_for_device(t) for t in device_types]
+
+        def runs_own_kernel(qualname: str) -> bool:
+            if has_kernel(qualname, "CompositeExplicitAutograd"):
+                return True
+            return bool(backend_keys) and all(
+                has_kernel(qualname, k) for k in backend_keys
+            )
+
+        # Eagerly, op calls failed_op only if it decomposes into it; otherwise
+        # only op's fake impl does.
+        qualnames = [f"{n}.{o}" if o else n for n, o in names]
+        if not qualnames or not all(map(runs_own_kernel, qualnames)):
+            names |= _overload_names(failed_op)
+        self.names |= names
+        self.devices |= set(itertools.product(names, device_types))
+
+
 class _CapturePackage(CompilePackage):
     """A CompilePackage that remembers which frames compiled any compute.
 
@@ -1707,15 +1745,9 @@ class _CapturePackage(CompilePackage):
         # The device types each backend graph runs on, by backend id.
         self.device_types: dict[str, frozenset[str]] = {}
         self.graph_break_op_names: set[tuple[str, str]] = set()
-        # The current compile's graph-break ops, kept only if it records a guarded
-        # code or falls back to eager, so a bypassed compile's ops are dropped like
-        # its backend graphs.
-        self._compile_graph_break_op_names: set[tuple[str, str]] = set()
-        # Each graph-break op's name with the device type of each of its inputs,
-        # kept like the names.
+        # Each graph-break op's name with the device type of each of its inputs.
         self.graph_break_op_devices: set[tuple[tuple[str, str], str]] = set()
-        self._compile_graph_break_op_devices: set[tuple[tuple[str, str], str]] = set()
-        self._compile_graph_break_code: types.CodeType | None = None
+        self._compile_ops = _CompileGraphBreakOps()
 
     def note_compute(self) -> None:
         if self._current_entry is not None:
@@ -1739,36 +1771,17 @@ class _CapturePackage(CompilePackage):
         failed_op: object = None,
         device_types: frozenset[str] = frozenset(),
     ) -> None:
-        from torch._precompile import _overload_names
+        self._compile_ops.record(op, failed_op, device_types)
 
-        names = _overload_names(op)
-        has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
-        backend_keys = [torch._C._dispatch_key_for_device(t) for t in device_types]
-
-        def runs_own_kernel(qualname: str) -> bool:
-            if has_kernel(qualname, "CompositeExplicitAutograd"):
-                return True
-            return bool(backend_keys) and all(
-                has_kernel(qualname, k) for k in backend_keys
-            )
-
-        # Eagerly, op calls failed_op only if it decomposes into it; otherwise
-        # only op's fake impl does.
-        qualnames = [f"{n}.{o}" if o else n for n, o in names]
-        if not qualnames or not all(map(runs_own_kernel, qualnames)):
-            names |= _overload_names(failed_op)
-        self._compile_graph_break_op_names |= names
-        self._compile_graph_break_op_devices |= set(
-            itertools.product(names, device_types)
-        )
+    def _keep_compile_ops(self) -> None:
+        self.graph_break_op_names |= self._compile_ops.names
+        self.graph_break_op_devices |= self._compile_ops.devices
 
     @contextlib.contextmanager
     def code_context(
         self, code: types.CodeType, global_scope: dict[str, object] | None = None
     ) -> Iterator[None]:
-        self._compile_graph_break_op_names = set()
-        self._compile_graph_break_op_devices = set()
-        self._compile_graph_break_code = code
+        self._compile_ops = _CompileGraphBreakOps(code)
         with super().code_context(code, global_scope):
             yield
 
@@ -1776,19 +1789,15 @@ class _CapturePackage(CompilePackage):
         self, guards_state: bytes, dynamo_code: types.CodeType
     ) -> None:
         super().add_guarded_code(guards_state, dynamo_code)
-        self.graph_break_op_names |= self._compile_graph_break_op_names
-        self.graph_break_op_devices |= self._compile_graph_break_op_devices
+        self._keep_compile_ops()
 
     def record_eager_fallback(self, code: types.CodeType) -> None:
         super().record_eager_fallback(code)
         # Only the ops of the compile that gave up on this frame, not those a
         # bypassed compile of another frame left behind.
-        if code is self._compile_graph_break_code:
-            self.graph_break_op_names |= self._compile_graph_break_op_names
-            self.graph_break_op_devices |= self._compile_graph_break_op_devices
-        self._compile_graph_break_op_names = set()
-        self._compile_graph_break_op_devices = set()
-        self._compile_graph_break_code = None
+        if code is self._compile_ops.code:
+            self._keep_compile_ops()
+        self._compile_ops = _CompileGraphBreakOps()
 
     def add_resume_function(
         self,
