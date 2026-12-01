@@ -1735,14 +1735,16 @@ class CachingAutotuner(KernelInterface):
         device_interface = self.get_device_interface()
 
         cpu_copies = self.copy_args_to_cpu_if_needed(*args, **kwargs)
+        # Clone (or CPU-snapshot) the mutated args once, outside the timed call.
+        # Doing it per call timed the copies too, and for an in-place kernel the
+        # copies can dwarf the kernel, making the config ranking noise. Repeated
+        # launches on one clone time the same; snapshots are restored once, below.
+        cloned_args, cloned_kwargs = self.maybe_clone_args(cpu_copies, *args, **kwargs)
 
         def kernel_call():
             # Resolve the raw stream at call time rather than at closure-creation
             # time so that CUDA graph capture on a different stream works correctly.
             stream = device_interface.get_raw_stream(device_interface.current_device())
-            cloned_args, cloned_kwargs = self.maybe_clone_args(
-                cpu_copies, *args, **kwargs
-            )
             kernel_name = self.inductor_meta.get("kernel_name", "triton kernel")
             # reset to zero before evaluating any config
             self.reset_to_zero_args(*args, **kwargs)
@@ -1791,24 +1793,26 @@ class CachingAutotuner(KernelInterface):
                         launcher.config.kwargs,
                     )
                     raise
+
+        try:
+            # only use profiler when not already in a profiler instance
+            if with_profiler and not autograd_profiler._is_profiler_enabled:
+                from torch._inductor.utils import do_bench_using_profiling
+
+                return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
+
+            benchmark_kwargs = (
+                {}
+                if self.device_props.type == "cpu"
+                else {"rep": 40, "is_vetted_benchmarking": True}
+            )
+            result = benchmarker.benchmark(
+                fn=kernel_call,
+                device=self.device_props.type,
+                **benchmark_kwargs,  # type: ignore[arg-type]
+            )
+        finally:
             self.restore_args_from_cpu(cpu_copies)
-
-        # only use profiler when not already in a profiler instance
-        if with_profiler and not autograd_profiler._is_profiler_enabled:
-            from torch._inductor.utils import do_bench_using_profiling
-
-            return do_bench_using_profiling(kernel_call, warmup=10, rep=40)
-
-        benchmark_kwargs = (
-            {}
-            if self.device_props.type == "cpu"
-            else {"rep": 40, "is_vetted_benchmarking": True}
-        )
-        result = benchmarker.benchmark(
-            fn=kernel_call,
-            device=self.device_props.type,
-            **benchmark_kwargs,  # type: ignore[arg-type]
-        )
         # benchmarker.benchmark() only returns float("inf") when catching an
         # "invalid configuration" exception - all other exceptions are re-raised.
         # Therefore, if result is inf here, it must be due to invalid config.
