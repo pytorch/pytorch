@@ -182,8 +182,11 @@ void philox_distribution_kernel(
 
   // The kernels read each (seed, offset) pair from adjacent elements, and the
   // single-key kernel loads it with ld_vec<16>, which needs 16-byte alignment.
+  // A key read in place must not share memory with output, and
+  // assert_no_overlap can't detect overlap with a non-dense key.
   auto key_in = key.stride(-1) == 1 && canUse32BitIndexMath(key) ? key : key.contiguous();
-  if (key.dim() == 1 && reinterpret_cast<uintptr_t>(key_in.const_data_ptr()) % 16 != 0) {
+  bool misaligned = key.dim() == 1 && reinterpret_cast<uintptr_t>(key_in.const_data_ptr()) % 16 != 0;
+  if (misaligned || key_in.is_alias_of(output)) {
     key_in = key_in.clone();
   }
 
