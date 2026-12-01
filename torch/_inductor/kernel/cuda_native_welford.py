@@ -8,7 +8,7 @@ from torch._tensor_iterator import reduce_op
 from .. import ir, lowering as L
 from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..virtualized import V
-from .cuda_native_sum import _coalesce_dimensions, _plans
+from .cuda_native_sum import _coalesce_dimensions, _generate, _plans
 from .mm_common import load_kernel_template
 
 
@@ -53,7 +53,6 @@ def cuda_native_bn_welford(x, value):
     plans = _plans(
         shape,
         ins,
-        outs,
         rdims,
         n,
         m,
@@ -65,7 +64,6 @@ def cuda_native_bn_welford(x, value):
     options = dict(
         SHAPE=shape,
         INS=ins,
-        OUTS=outs,
         RDIMS=rdims,
         N=n,
         M=m,
@@ -74,23 +72,18 @@ def cuda_native_bn_welford(x, value):
         ITEMSIZE=source.element_size(),
         ACC_TYPE="tl.float64" if dtype == torch.float64 else "tl.float32",
     )
-    first = cuda_native_welford_template.generate(
+    first = _generate(
+        cuda_native_welford_template,
         input_nodes=(x,),
         layout=ir.FixedLayout(x.get_device(), dtype, [3, m, max_ctas]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=False,
         **options,
     )
-    final = cuda_native_welford_template.generate(
-        input_nodes=(x, first.output_node()),
+    output = _generate(
+        cuda_native_welford_template,
+        input_nodes=(x, first),
         layout=ir.FixedLayout(x.get_device(), dtype, [2, m]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
-    output = final.output_node()
     return L.clone(L.select(output, 0, 0)), L.clone(L.select(output, 0, 1))
