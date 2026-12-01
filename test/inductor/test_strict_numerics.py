@@ -1062,6 +1062,15 @@ STRICT_CASES += [
         grid={"numerics": STRICT_MODES},
         check={"code": ("div_rn",)},
     ),
+    Case(
+        "empty_reshape_preserves_dtype_view_strides",
+        lambda p, x: (x + 1)
+        .reshape(0, 10, 6)
+        .view(torch.complex64 if p.dtype == torch.float32 else torch.complex128),
+        lambda p: (torch.empty(0, 10, 3, 2, dtype=p.dtype, device=p.device),),
+        dtypes=(torch.float32, torch.float64),
+        check=lambda p: {"numerics": config.numerics, "strides": True},
+    ),
 ]
 
 
