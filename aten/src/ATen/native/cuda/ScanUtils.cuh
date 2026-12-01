@@ -1290,13 +1290,25 @@ constexpr int64_t kLargeRowBytesPerSM = 512;
 constexpr int64_t kLargeRowMinRows = 128;
 constexpr int64_t kHugeRowBytesPerSM = 4096;
 constexpr int64_t kHugeRowMinRows = 256;
+// Of 1- and 8-byte elements, and of rows copied an element at a time (below), it is also faster
+// from kMidRowBytesPerSM on columns shorter than kMidRowMinRows; so it is of 4-byte elements from
+// kMaxRowBytesPerSM8 to twice that. It is faster on columns of any length of 8-byte elements from
+// kMaxRowBytesPerSM8, and of 4-byte elements copied an element at a time from kMaxRowBytesPerSM4.
+constexpr int64_t kMidRowBytesPerSM = 2048;
+constexpr int64_t kMidRowMinRows = 384;
+constexpr int64_t kMaxRowBytesPerSM8 = 8192;
+constexpr int64_t kMaxRowBytesPerSM4 = 32768;
 // Also without it, rows that are not a whole number of vectors, or not vector-aligned, are copied
-// an element at a time. That loses on 1-byte columns shorter than kScalarCopyMinRows1, and on
-// columns shorter than kWideScalarCopyMinRows in rows at least a block wide.
+// an element at a time. That loses on 1-byte columns shorter than kScalarCopyMinRows1; from twice
+// kLargeRowBytesPerSM to kMidRowBytesPerSM, on 1-byte columns shorter than kLargeScalarCopyMinRows1;
+// and on columns shorter than kWideScalarCopyMinRows in rows more than half a block wide.
 constexpr int64_t kScalarCopyMinRows1 = 64;
+constexpr int64_t kLargeScalarCopyMinRows1 = 768;
 constexpr int64_t kWideScalarCopyMinRows = 192;
 // With the Tensor Data Mover, 1-byte columns shorter than kFewColumnsMinRows1Tdm lose if there are
-// fewer than kFewColumns of them and the rows are not a whole number of vectors.
+// fewer than kFewColumns of them and the rows are not a whole number of vectors. 2-byte rows that
+// start mid-dword (an odd number of columns, or a tensor that is not 4-byte aligned) are moved
+// slowly: from kMidRowBytesPerSM the one-thread-per-column kernel is faster on them at any length.
 constexpr int64_t kFewColumns = 64;
 constexpr int64_t kFewColumnsMinRows1Tdm = 32;
 
@@ -1859,16 +1871,21 @@ bool should_use(const T* tgt, const T* src, int64_t num_orows, int64_t row_size,
   if (num_orows <= 0 || num_irows <= 0 || row_size < (has_tdm() ? kMinRowsTdm : kMinRows)) {
     return false;
   }
+  const int64_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  const int64_t row_bytes_per_sm = num_orows * num_irows * static_cast<int64_t>(sizeof(T)) / num_sms;
   const bool odd_columns = num_irows % Traits<T>::kVec != 0;
   if (has_tdm()) {
+    if (sizeof(T) == 2 && (num_irows % 2 != 0 || !aligned(tgt, src)) && row_bytes_per_sm >= kMidRowBytesPerSM) {
+      return false;
+    }
     return !(sizeof(T) == 1 && odd_columns && num_orows * num_irows < kFewColumns &&
              row_size < kFewColumnsMinRows1Tdm);
   }
   const bool scalar_copy = odd_columns || !aligned(tgt, src);
-  // A row at least a block wide gives each thread a column of kRows-row tiles to scan alone, as
-  // the one-thread-per-column kernel does. Of 8-byte elements, that is slower until the columns
-  // hold kMinTilesToChunk tiles and get split into chunks.
-  if (num_irows >= kBlock &&
+  // A row more than half a block wide gets a block-wide tile, which gives each thread a column of
+  // kRows-row tiles to scan alone, as the one-thread-per-column kernel does. Of 8-byte elements,
+  // that is slower until the columns hold kMinTilesToChunk tiles and get split into chunks.
+  if (num_irows > kBlock / 2 &&
       (sizeof(T) == 8 ? ceil_div(row_size, int64_t{Traits<T>::kRows}) < kMinTilesToChunk
                       : scalar_copy && row_size < kWideScalarCopyMinRows)) {
     return false;
@@ -1876,10 +1893,24 @@ bool should_use(const T* tgt, const T* src, int64_t num_orows, int64_t row_size,
   if (sizeof(T) == 1 && scalar_copy && row_size < kScalarCopyMinRows1) {
     return false;
   }
-  const int64_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  const int64_t row_bytes = num_orows * num_irows * static_cast<int64_t>(sizeof(T));
-  return row_bytes < num_sms * kLargeRowBytesPerSM ||
-         row_size >= (row_bytes < num_sms * kHugeRowBytesPerSM ? kLargeRowMinRows : kHugeRowMinRows);
+  if (row_bytes_per_sm < kLargeRowBytesPerSM) {
+    return true;
+  }
+  if ((sizeof(T) == 8 && row_bytes_per_sm >= kMaxRowBytesPerSM8) ||
+      (sizeof(T) == 4 && scalar_copy && row_bytes_per_sm >= kMaxRowBytesPerSM4)) {
+    return false;
+  }
+  int64_t min_rows = kLargeRowMinRows;
+  if (row_bytes_per_sm >= kHugeRowBytesPerSM) {
+    const bool mid4 = sizeof(T) == 4 && row_bytes_per_sm >= kMaxRowBytesPerSM8 &&
+                      row_bytes_per_sm < 2 * kMaxRowBytesPerSM8;
+    min_rows = mid4 ? kMidRowMinRows : kHugeRowMinRows;
+  } else if (row_bytes_per_sm >= kMidRowBytesPerSM && (sizeof(T) == 1 || sizeof(T) == 8 || scalar_copy)) {
+    min_rows = kMidRowMinRows;
+  } else if (sizeof(T) == 1 && scalar_copy && row_bytes_per_sm >= 2 * kLargeRowBytesPerSM) {
+    min_rows = kLargeScalarCopyMinRows1;
+  }
+  return row_size >= min_rows;
 }
 
 template <typename T>
