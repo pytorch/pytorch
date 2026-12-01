@@ -610,66 +610,74 @@ def _register_default_localizable_ops() -> None:
 def localize(module: nn.Module) -> nn.Module:
     r"""Localize every localizable layer in ``module``'s tree (recursive, in place).
 
-    A layer is localizable when its type was registered as some op's
-    ``module_type`` via :func:`_register_localizable_op`; out of the box that
-    is :class:`torch.nn.Linear`, via ``F.linear``.  For each such layer
-    reached from ``module``, the parameters named by the op's
-    ``localized_args`` (``.weight`` and ``.bias`` for a linear) are replaced
-    with a tensor subclass that splits along ``dim 0`` across the device's
-    locality domains.  Forward calls on the layer then run the op as
-    parallel branches on green-context-backed streams that occupy disjoint
-    SM partitions, with the split parameters pre-placed into matching
-    locality-domain mempools.  Each localized parameter's ``dim 0`` must be
-    divisible by the device's locality-domain count (see
-    :func:`torch.cuda.green_contexts.get_num_locality_domains`); currently
-    only two domains are supported.
+    Description:
 
-    Parameters are swapped in place with :func:`torch.utils.swap_tensors`,
-    so references taken before the call (``w = model.fc.weight``) and tied
-    parameters (``head.weight = embed.weight``) see the localized parameter.
-
-    Unlocalizable holders of a tied weight (such as ``nn.Embedding``) will
-    reify the full tensor on each forward via the slow concat path, but
-    produce correct results.
-
-    Localized parameters are read-only: in-place updates (``copy_``,
-    ``load_state_dict``, ``nn.init``, optimizer steps, ``out=``) raise an
-    error instead of silently doing nothing.  Load or modify weights before
-    calling :func:`localize`.  Views and slices of a localized parameter
-    (``w[:5]``, ``w.t()``) are copies, so writing through them does not
-    change the parameter.  Converting a localized module with ``.half()`` or
-    ``.to()`` is likewise unsupported.  A localized module or its
-    ``state_dict()`` cannot be saved with :func:`torch.save` or copied with
-    :func:`copy.deepcopy`; save or copy the model before localizing it.
-
-    Unregistered module types, and registered ones that are already
-    localized, are left alone.  A subclass that overrides the stock ``forward``
-    is skipped with a warning, once per subclass.  The same ``module`` object
-    is returned for chaining.
-
-    Localization and subsequent forward calls must run inside
-    :func:`torch.inference_mode`. Calling :func:`localize` outside inference
-    mode raises a :class:`RuntimeError`. Any live ``.grad`` on a swapped
-    parameter is cleared, and the fork/join is not set up to backprop
-    through the split, so localized modules should not be trained.
+    * A layer is localizable if its type is registered as the ``module_type`` of
+      a localizable op (see :func:`_register_localizable_op`). By default only
+      :class:`torch.nn.Linear` is registered, through ``F.linear``.
+    * For each such layer reached from ``module``, the parameters named by the
+      op's ``localized_args`` (``.weight`` and ``.bias`` for a linear) are
+      replaced with a tensor subclass that splits along ``dim 0`` across the
+      device's locality domains.
+    * Forward calls on the layer then run the op as parallel branches on
+      green-context-backed streams that occupy disjoint SM partitions, with the
+      split parameters pre-placed into matching locality-domain mempools.
+    * Each localized parameter's ``dim 0`` must be divisible by the device's
+      locality-domain count (see
+      :func:`torch.cuda.green_contexts.get_num_locality_domains`); currently
+      only two domains are supported.
+    * Parameters are swapped in place with :func:`torch.utils.swap_tensors`,
+      which exchanges the contents of the old and new parameter objects while
+      keeping the old object's identity. The original ``nn.Parameter`` object
+      therefore becomes the localized parameter, so references taken before
+      the call (``w = model.fc.weight``) and tied parameters
+      (``head.weight = embed.weight``) need no update.
+    * Unlocalizable holders of a tied weight (such as ``nn.Embedding``) will
+      reify the full tensor on each forward via the slow concat path, but
+      produce correct results.
+    * Unregistered module types, and registered ones that are already
+      localized, are left alone.  A subclass that overrides the stock
+      ``forward`` is skipped with a warning, once per subclass.
+    * If a parameter's device does not support green-context localization
+      (hardware without locality domains, or a driver older than CUDA 13.4),
+      the parameter is left untouched and a warning is emitted once per
+      process; the module keeps working unlocalized.
+    * The same ``module`` object is returned for chaining.
 
     .. note::
-        cuBLAS workspace caching is unsupported. Set
-        ``TORCH_CUBLAS_WORKSPACE_CACHE=0`` before starting the process.
-        Changing this environment variable while the process is running is
-        unsupported.
-        Custom localizable ops must not retain temporary allocations made
-        inside their per-branch execution pools after the call returns.
+        Restrictions and caveats:
+
+        * **Inference only.** Localization and subsequent forward calls must
+          run inside :func:`torch.inference_mode`. Calling :func:`localize`
+          outside inference mode raises a :class:`RuntimeError`. Any live
+          ``.grad`` on a swapped parameter is cleared, and the fork/join is
+          not set up to backprop through the split, so localized modules
+          should not be trained.
+        * **Read-only parameters.** Finish all weight changes (loading
+          checkpoints, initialization, dtype/device conversion) and all saving
+          or copying *before* calling :func:`localize`. After localization:
+
+          * Writing to the parameter itself (``copy_``, ``load_state_dict``,
+            ``nn.init``, optimizer steps, ``out=``) raises an error.
+          * Writing through a view or slice (``w[:5].zero_()``,
+            ``w.t().add_(1)``) does NOT raise, but has no effect. Unlike a
+            normal tensor, a view of a localized parameter is not a view: it
+            is a temporary copy, so the write lands on the copy and is
+            discarded.
+          * ``.to()``, ``.half()``, :func:`torch.save`, :func:`copy.deepcopy`,
+            and saving ``state_dict()`` are not supported.
+
+        * **cuBLAS workspace caching is unsupported.** Set
+          ``TORCH_CUBLAS_WORKSPACE_CACHE=0``(by default) before starting the process.
+          Changing this environment variable while the process is running is
+          unsupported.
+        * **Custom localizable ops** must not retain temporary allocations
+          made inside their per-branch execution pools after the call returns.
 
     Args:
         module: the module (or model) to walk. Mutated in place.
             :class:`torch.fx.GraphModule` instances, including nested
             GraphModules, are not supported.
-
-    If a parameter's device does not support green-context localization
-    (hardware without locality domains, or a driver older than CUDA
-    13.4), the parameter is left untouched and a warning is emitted
-    once per process; the module keeps working unlocalized.
 
     Example::
 
