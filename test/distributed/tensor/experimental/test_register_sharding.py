@@ -5,6 +5,10 @@ import itertools
 import torch
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor.debug import (
+    _clear_fast_path_sharding_prop_cache,
+    _clear_python_sharding_prop_cache,
+)
 from torch.distributed.tensor.experimental import register_sharding
 from torch.testing._internal.common_utils import run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -32,13 +36,6 @@ class TestRegisterSharding(DTensorTestBase):
 
     @with_comms
     def test_softmax_fwd(self):
-        # After registering the custom softmax sharding strategy,
-        # the original entry would have been replaced.
-        # The following line is for showcasing purpose only.
-        DTensor._op_dispatcher.sharding_propagator.op_strategy_funcs.pop(
-            aten._softmax.default, None
-        )
-
         @register_sharding(aten._softmax.default)
         def custom_softmax_sharding(
             x: DTensorSpec,
@@ -128,6 +125,45 @@ class TestRegisterSharding(DTensorTestBase):
 
         self.assertTrue(dist_y.placements[0].is_shard(dim=0))
         self.assertEqual(dist_y.full_tensor(), local_y)
+
+    @with_comms
+    def test_override_single_dim_strategy(self):
+        # neg has a built-in single-dim strategy that keeps Shard(0); the
+        # user rule only allows Replicate, so it must win.
+        propagator = DTensor._op_dispatcher.sharding_propagator
+        op = aten.neg.default
+        self.assertIn(op, propagator.op_single_dim_strategy_funcs)
+
+        device_mesh = self.build_device_mesh()
+        x = torch.arange(16, device=self.device_type).view(8, 2).float()
+        dist_x = distribute_tensor(x, device_mesh, [Shard(0)])
+        self.assertEqual(torch.neg(dist_x).placements, (Shard(0),))
+
+        @register_sharding(op)
+        def replicate_only(x):
+            return [([Replicate()], [Replicate()])]
+
+        try:
+            self.assertIn(op, propagator.op_custom_strategy_funcs)
+            self.assertNotIn(op, propagator.op_strategy_funcs)
+            dist_y = torch.neg(dist_x)
+            self.assertEqual(dist_y.placements, (Replicate(),))
+            self.assertEqual(dist_y.to_local(), -x)
+
+            # Re-registering keeps the same cache key, so the cached
+            # Replicate result must be dropped.
+            @register_sharding(op)
+            def shard0_only(x):
+                return [([Shard(0)], [Shard(0)])]
+
+            dist_y = torch.neg(dist_x)
+            self.assertEqual(dist_y.placements, (Shard(0),))
+            self.assertEqual(dist_y.full_tensor(), -x)
+        finally:
+            propagator.op_custom_strategy_funcs.pop(op)
+            propagator.op_to_schema_info.pop(op)
+            _clear_python_sharding_prop_cache()
+            _clear_fast_path_sharding_prop_cache()
 
     @with_comms
     def test_register_sharding_for_tensor_kwargs(self):
