@@ -3812,7 +3812,10 @@ class ByteArrayBuiltinVariable(TypeVariable):
             raise_observed_exception(type(exc), tx, args=list(exc.args))
         return VariableTracker.build(tx, table)
 
-    tp_methods = {"maketrans": Method(maketrans)}
+    tp_methods = {
+        "maketrans": Method(maketrans),
+        "fromhex": _constant_fold_classmethod("fromhex"),
+    }
 
     def call_function(
         self,
