@@ -731,6 +731,36 @@ def _get_stable_obj_key(obj: object) -> str | None:
     """
     t = type(obj)
     type_id = f"{t.__module__}.{t.__qualname__}"
+
+    # Opaque objects registered via
+    # torch._library.opaque_object.register_custom_class are handled first.
+    # Dynamo bakes the values of members registered as MemberType.USE_REAL into
+    # the graph as constants (see CustomClassObjectVariable), so those values
+    # are exactly what the cache key must capture.  Callable members are
+    # skipped: Dynamo traces those as runtime calls rather than constants, and
+    # their str() contains the object's address (e.g. ProcessGroup.name), which
+    # differs in every process and made the cache key unstable for graphs that
+    # take a ProcessGroup as an input.
+    info = opaque_object.get_opaque_obj_info(t)
+    if info is not None and info.members:
+        members: list[tuple[str, object]] | None = []
+        for name in sorted(info.members):
+            if info.members[name] is not opaque_object.MemberType.USE_REAL:
+                continue
+            try:
+                value = getattr(obj, name)
+            except Exception:
+                continue
+            if callable(value):
+                continue
+            if not isinstance(value, (str, int, float, bool, bytes, type(None))):
+                # Not safely serializable: fall back to the accessor probes.
+                members = None
+                break
+            members.append((name, value))
+        if members:
+            return f"{type_id}:{repr(members)}"
+
     parts = []
     for accessor in (
         lambda o: o.type.name,  # pybind11 enum pattern

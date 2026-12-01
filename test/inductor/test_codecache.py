@@ -43,6 +43,7 @@ from torch._inductor.cache_key import (
     SYSTEM_CACHE_KEY_STRATEGY,
 )
 from torch._inductor.codecache import (
+    _get_stable_obj_key,
     _relocatable_command_line,
     BypassFxGraphCache,
     CacheabilityValidator,
@@ -583,6 +584,42 @@ if not torch._library.opaque_object.is_custom_class(_CyclicOpaque):
     torch._library.opaque_object.register_custom_class(_CyclicOpaque, typ="symbolic")
 
 
+class _OpaqueWithMembers(torch._custom_class_base.CustomClassBase):
+    """Test helper: opaque type modelling an object like ProcessGroup.
+
+    ``tag`` and ``ident`` are baked into the graph as constants (USE_REAL,
+    non-callable), while ``describe`` is traced as a runtime call whose
+    repr contains the instance address.
+    """
+
+    def __init__(self, tag: str, ident: int):
+        self.tag = tag
+        self.ident = ident
+
+    def name(self) -> str:
+        # Like ProcessGroup.name, a bound method: the old ``.name`` probe put
+        # its repr (including the address) into the cache key.
+        return f"{self.tag}-{id(self)}"
+
+    def describe(self) -> str:
+        return f"{self.tag}-{id(self)}"
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithMembers):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithMembers,
+        typ="symbolic",
+        members={
+            "tag": torch._library.opaque_object.MemberType.USE_REAL,
+            "ident": torch._library.opaque_object.MemberType.USE_REAL,
+            "describe": torch._library.opaque_object.MemberType.USE_REAL,
+        },
+    )
+
+
 def _custom_empty(*args: object, **kwargs: object) -> None:
     return None
 
@@ -814,6 +851,86 @@ class TestFxGraphCache(TestCase):
         self.assertIsNone(graph)
         self.assertEqual(cache_info, {})
         self.assertIs(find_entry.call_args.args[3], evaluate_guards)
+
+    @unittest.skipIf(
+        not torch.distributed.is_available()
+        or not torch.distributed.is_gloo_available(),
+        "requires torch.distributed with gloo",
+    )
+    def test_process_group_cache_key_is_stable_across_processes(self):
+        # https://github.com/pytorch/pytorch/issues/189541
+        script = textwrap.dedent(
+            """
+            import torch
+            import torch.distributed as dist
+            from torch._dynamo.utils import counters
+            from torch._inductor import config
+            from torch._inductor.codecache import _get_stable_obj_key
+
+            config.fx_graph_cache = True
+            config.fx_graph_remote_cache = False
+            torch._dynamo.reset()
+
+            dist.init_process_group(
+                backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+            )
+
+            @torch.library.custom_op("mylib::op_with_pg", mutates_args={})
+            def op_with_pg(x: torch.Tensor, pg: dist.ProcessGroup) -> torch.Tensor:
+                return x.sin()
+
+            @op_with_pg.register_fake
+            def op_with_pg_fake(x, pg):
+                return torch.empty_like(x)
+
+            @torch.compile(backend="inductor")
+            def f(x):
+                return op_with_pg(x, dist.group.WORLD)
+
+            f(torch.randn(4))
+            subgroup = dist.new_group(ranks=[0])
+            print(f"WORLD_KEY {_get_stable_obj_key(dist.group.WORLD)}")
+            print(f"SUBGROUP_KEY {_get_stable_obj_key(subgroup)}")
+            print(
+                "HITS "
+                f"{counters['inductor']['fxgraph_cache_hit']} "
+                f"{counters['aot_autograd']['autograd_cache_hit']}"
+            )
+            dist.destroy_process_group()
+            """
+        )
+
+        def run(env):
+            out = subprocess.check_output([sys.executable, "-c", script], env=env)
+            parsed = {}
+            for line in out.decode().splitlines():
+                tag, _, rest = line.partition(" ")
+                if tag in ("WORLD_KEY", "SUBGROUP_KEY", "HITS"):
+                    parsed[tag] = rest
+            self.assertEqual(
+                set(parsed),
+                {"WORLD_KEY", "SUBGROUP_KEY", "HITS"},
+                out.decode(),
+            )
+            return parsed
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = os.environ.copy()
+            env["TORCHINDUCTOR_CACHE_DIR"] = tmpdir
+            first = run(env)
+            second = run(env)
+
+        # The key must not contain the ProcessGroup's address...
+        self.assertNotIn("0x", first["WORLD_KEY"])
+        self.assertNotIn("0x", first["SUBGROUP_KEY"])
+        # ...and must be identical in a fresh process with a fresh object.
+        self.assertEqual(first["WORLD_KEY"], second["WORLD_KEY"])
+        self.assertEqual(first["SUBGROUP_KEY"], second["SUBGROUP_KEY"])
+        # Distinct groups must not collide.
+        self.assertNotEqual(first["WORLD_KEY"], first["SUBGROUP_KEY"])
+        # With a stable key, the second process hits both compile caches.
+        self.assertEqual(first["HITS"], "0 0")
+        self.assertEqual(second["HITS"], "1 1")
 
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
@@ -5238,6 +5355,39 @@ class TestFxGraphCacheHashing(TestCase):
 
         with self.assertRaises(BypassFxGraphCache):
             pickler.dumps(TotallyOpaque())
+
+
+class TestOpaqueObjectCacheKey(TestCase):
+    def _type_id(self):
+        cls = _OpaqueWithMembers
+        return f"{cls.__module__}.{cls.__qualname__}"
+
+    def test_key_uses_non_callable_use_real_members(self):
+        key = _get_stable_obj_key(_OpaqueWithMembers("a", 1))
+        self.assertEqual(key, f"{self._type_id()}:{repr([('ident', 1), ('tag', 'a')])}")
+        # ``describe`` is callable, so Dynamo traces it as a runtime call
+        # instead of baking it as a constant; its repr embeds the address and
+        # must not leak into the key.
+        self.assertNotIn("describe", key)
+        self.assertNotIn("0x", key)
+
+    def test_key_distinguishes_member_values(self):
+        key = _get_stable_obj_key(_OpaqueWithMembers("a", 1))
+        self.assertEqual(key, _get_stable_obj_key(_OpaqueWithMembers("a", 1)))
+        self.assertNotEqual(key, _get_stable_obj_key(_OpaqueWithMembers("b", 1)))
+        self.assertNotEqual(key, _get_stable_obj_key(_OpaqueWithMembers("a", 2)))
+
+    def test_fx_graph_cache_pickler_keys_opaque_members(self):
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        self.assertEqual(
+            pickler.dumps(_OpaqueWithMembers("a", 1)),
+            pickler.dumps(_OpaqueWithMembers("a", 1)),
+        )
+        self.assertNotEqual(
+            pickler.dumps(_OpaqueWithMembers("a", 1)),
+            pickler.dumps(_OpaqueWithMembers("b", 1)),
+        )
 
 
 class TestCudaCompileCommand(TestCase):
