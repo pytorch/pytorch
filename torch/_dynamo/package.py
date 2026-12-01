@@ -617,9 +617,8 @@ class SourceInfo:
 @dataclasses.dataclass
 class _DynamoCodeCacheEntry:
     """
-    Contains the serializable information associated with a single code object
-    in dynamo, which is what it takes to restore the execution of its compiled
-    code.
+    Serializable information for a single code object in dynamo: everything
+    needed to restore the execution of its compiled code.
     """
 
     # The "original" code object, which serves as the entry point for eager
@@ -633,7 +632,8 @@ class _DynamoCodeCacheEntry:
     function_names: list[_FunctionId]
     # The guarded code that eval frame dispatches to.
     guarded_codes: list[_GuardedCodeCacheEntry]
-    # The imported module objects unioned from all compiled branches.
+    # The module aliases the compiled code reads, mapped to the names of the
+    # modules they stand for, unioned from all compiled branches.
     import_sources: dict[str, str]
     # The "backends" (compiled fx graph) unioned from all compiled branches.
     backend_ids: list[_BackendId]
