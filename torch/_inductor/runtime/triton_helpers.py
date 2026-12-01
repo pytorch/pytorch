@@ -406,19 +406,7 @@ def aten_bessel_j1(x):
     )
 
     result = tl.where(ax <= 5.0, small, large)
-    # Eager reflects odd-symmetrically with PTX neg. Triton's unary minus lowers
-    # to `0 - v`, leaving +0.0 positive, so flip the bit directly and keep the
-    # subtraction only for the NaN case.
-    bits: tl.constexpr = tl.uint64 if x.dtype == tl.float64 else tl.uint32
-    sign: tl.constexpr = 0x8000000000000000 if x.dtype == tl.float64 else 0x80000000
-    negated = tl.where(
-        result == result,
-        (result.to(bits, bitcast=True) ^ tl.full(result.shape, sign, bits)).to(
-            x.dtype, bitcast=True
-        ),
-        0.0 - result,
-    )
-    return tl.where(x < 0.0, negated, result)
+    return tl.where(x < 0.0, -result, result)
 
 
 @triton.jit
@@ -578,8 +566,6 @@ def aten_bessel_y1(x):
     )
     xx = x * x
 
-    # Unlike y0, Math.cuh returns NAN for x < 0. FP32 log already yields that
-    # encoding; FP64 needs the explicit conversion of the float NAN macro.
     small = tl.fma(
         x,
         libdevice.div_rn(_aten_bessel_poly(xx, yp), _aten_bessel_poly(xx, yq, True)),
@@ -590,9 +576,6 @@ def aten_bessel_y1(x):
         )
         * tl.full(x.shape, 0.636619772367581343075535053490057448, x.dtype),
     )
-    if x.dtype == tl.float64:
-        nan = tl.full(x.shape, 0x7FFFFFFF, tl.uint32).to(tl.float32, bitcast=True)
-        small = tl.where(x < 0.0, nan.to(x.dtype), small)
     small = tl.where(x == 0.0, float("-inf"), small)
 
     u = libdevice.div_rn(tl.full(x.shape, 5.0, x.dtype), x)
@@ -642,8 +625,6 @@ def aten_hypot(x, y):
 
     result = tl.where(lo_bits == 0, hi, result)
     inf_bits = tl.full([], 0x7F800000, tl.uint32)
-    nan = abs_mask.to(tl.float32, bitcast=True)
-    result = tl.where(hi_bits > inf_bits, nan, result)
     is_inf = (x_bits == inf_bits) | (y_bits == inf_bits)
     return tl.where(is_inf, inf_bits.to(tl.float32, bitcast=True), result)
 
@@ -656,9 +637,7 @@ def aten_log_ndtr(x):
     log_term = libdevice.log(libdevice.erfcx(-t) * half)
     left = tl.fma(-t, t, log_term)
     right = libdevice.log1p(-libdevice.erfc(t) * half)
-    result = tl.where(x < -1.0, left, right)
-    negative = tl.full(x.shape, -1.0, x.dtype)
-    return tl.where(libdevice.isnan(x), result, libdevice.copysign(result, negative))
+    return tl.where(x < -1.0, left, right)
 
 
 @triton.jit
@@ -1627,8 +1606,7 @@ def aten_erfcx(x):
         float("inf"),
         tl.where(x < negative_cutoff, doubled_exp, doubled_exp - poly),
     )
-    result = tl.where(x >= 0.0, positive, negative)
-    return tl.where(x != x, x, result)
+    return tl.where(x >= 0.0, positive, negative)
 
 
 @triton.jit
@@ -2329,15 +2307,6 @@ def cuda_mul_full_block(index, numel):
 
 
 @triton.jit
-def eager_neg(x):
-    width: tl.constexpr = x.dtype.primitive_bitwidth
-    idtype = tl.core.get_int_dtype(bitwidth=width, signed=True)
-    sign = tl.full((), -1 << (width - 1), idtype)
-    result = (x.to(idtype, bitcast=True) ^ sign).to(x.dtype, bitcast=True)
-    return result
-
-
-@triton.jit
 def eager_div_rn(x, y):
     # Triton's div_rn emits div.rn.ftz.f32 even when kernel FTZ is disabled.
     return tl.inline_asm_elementwise(
@@ -2678,7 +2647,7 @@ def cuda_masked_sum_combine(a, b):
 def cuda_native_sum_runtime_metadata(
     SHAPE, STRIDES, ORDER: tl.constexpr, RDIMS: tl.constexpr
 ):
-    r"""Sort reduction dimensions and select CUDA vectorization from runtime metadata."""
+    r"""Sort reduction dimensions by runtime stride."""
     RANK: tl.constexpr = len(SHAPE)
     WIDTH: tl.constexpr = triton.next_power_of_2(RANK)
     lane = tl.arange(0, WIDTH)
@@ -2708,72 +2677,7 @@ def cuda_native_sum_runtime_metadata(
             )
             right_position = tl.where(swap, j, right_position)
             active = active & ~(comparable & (a < b))
-    first_red_stride = tl.full((), 0, tl.int64)
-    expected = tl.full((), 0, tl.int64)
-    started = tl.full((), False, tl.int1)
-    dense = tl.full((), True, tl.int1)
-    aligned2 = tl.full((), True, tl.int1)
-    aligned4 = tl.full((), True, tl.int1)
-    for d in tl.static_range(RDIMS):
-        dim = tl.gather(permutation, tl.full((1,), d, tl.int32), 0).reshape(())
-        size = tl.gather(shape, dim[None], 0).reshape(())
-        step = tl.gather(stride, dim[None], 0).reshape(())
-        significant = size > 1
-        dense = dense & (~significant | ~started | (step == expected))
-        first_red_stride = tl.where(significant & ~started, step, first_red_stride)
-        expected = tl.where(
-            significant, tl.where(started, expected, step) * size, expected
-        )
-        started = started | significant
-        aligned2 = aligned2 & (~significant | (step % 2 == 0))
-        aligned4 = aligned4 & (~significant | (step % 4 == 0))
-    first_out_stride = tl.full((), 0, tl.int64)
-    group_size = tl.full((), 1, tl.int64)
-    expected = tl.full((), 0, tl.int64)
-    started = tl.full((), False, tl.int1)
-    group_open = tl.full((), True, tl.int1)
-    for d in tl.static_range(RDIMS, RANK):
-        dim = tl.gather(permutation, tl.full((1,), d, tl.int32), 0).reshape(())
-        size = tl.gather(shape, dim[None], 0).reshape(())
-        step = tl.gather(stride, dim[None], 0).reshape(())
-        significant = size > 1
-        first = significant & ~started
-        member = first | (significant & started & group_open & (step == expected))
-        first_out_stride = tl.where(first, step, first_out_stride)
-        group_size = tl.where(member, group_size * size, group_size)
-        expected = tl.where(member, step * size, expected)
-        group_open = group_open & (~significant | member)
-        started = started | significant
-        aligned2 = aligned2 & (~significant | member | (step % 2 == 0))
-        aligned4 = aligned4 & (~significant | member | (step % 4 == 0))
-    fast = ~started | (first_red_stride < first_out_stride)
-    vi = fast & dense & (first_red_stride == 1)
-    ov2 = (first_out_stride == 1) & aligned2 & (group_size % 2 == 0)
-    ov4 = (first_out_stride == 1) & aligned4 & (group_size % 4 == 0)
-    return permutation, fast, vi, ov2, ov4
-
-
-@triton.jit
-def cuda_native_sum_runtime_offset(
-    index, SHAPE, STRIDES, PERMUTATION, BEGIN: tl.constexpr, END: tl.constexpr
-):
-    RANK: tl.constexpr = len(SHAPE)
-    WIDTH: tl.constexpr = triton.next_power_of_2(RANK)
-    lane = tl.arange(0, WIDTH)
-    shape = tl.full((WIDTH,), 1, tl.int64)
-    stride = tl.full((WIDTH,), 0, tl.int64)
-    for d in tl.static_range(RANK):
-        shape = tl.where(lane == d, SHAPE[d], shape)
-        stride = tl.where(lane == d, STRIDES[d], stride)
-    result = index.to(tl.int64) * 0
-    remainder = index.to(tl.int64)
-    for d in tl.static_range(BEGIN, END):
-        dim = tl.gather(PERMUTATION, tl.full((1,), d, tl.int32), 0).reshape(())
-        size = tl.gather(shape, dim[None], 0).reshape(())
-        step = tl.gather(stride, dim[None], 0).reshape(())
-        result += remainder % size * step
-        remainder //= size
-    return result
+    return permutation
 
 
 @triton.jit
@@ -2786,9 +2690,7 @@ def cuda_native_sum_vector_get(values, index):
 def cuda_native_sum_coalesced_metadata(
     SHAPE, ISTRIDES, ORDER: tl.constexpr, RDIMS: tl.constexpr
 ):
-    permutation, _, _, _, _ = cuda_native_sum_runtime_metadata(
-        SHAPE, ISTRIDES, ORDER, RDIMS
-    )
+    permutation = cuda_native_sum_runtime_metadata(SHAPE, ISTRIDES, ORDER, RDIMS)
     slots = tl.arange(0, permutation.shape[0])
     source_shape = tl.full((permutation.shape[0],), 1, tl.int64)
     source_input = tl.full((permutation.shape[0],), 0, tl.int64)
@@ -2919,7 +2821,6 @@ def cuda_native_sum_offset(
     STRIDES,
     BEGIN,
     END,
-    PERMUTATION=None,
     PACKED: tl.constexpr = False,
 ):
     if PACKED:
@@ -2933,10 +2834,6 @@ def cuda_native_sum_offset(
                 remainder //= size
         return result
     else:
-        if PERMUTATION is not None:
-            return cuda_native_sum_runtime_offset(
-                index, SHAPE, STRIDES, PERMUTATION, BEGIN, END
-            )
         if END - BEGIN == 1:
             return index.to(tl.int64) * STRIDES[BEGIN]
         result = index.to(tl.int64) * 0
@@ -3374,10 +3271,8 @@ def cuda_native_sum(
     cta,
     SHAPE,
     ISTRIDES,
-    OSTRIDES: tl.constexpr,
     RDIMS,
     N,
-    M: tl.constexpr,
     BW: tl.constexpr,
     BH: tl.constexpr,
     VI: tl.constexpr,
@@ -3387,10 +3282,8 @@ def cuda_native_sum(
     CTAS,
     PARTIAL_STRIDE,
     FINAL: tl.constexpr,
-    DESCENDING: tl.constexpr,
     LANES: tl.constexpr,
     ALIGNMENT: tl.constexpr = -1,
-    PERMUTATION=None,
     PACKED: tl.constexpr = False,
 ):
     r"""Reduce a CUDA TensorIterator tile in native accumulation order."""
@@ -3402,9 +3295,7 @@ def cuda_native_sum(
         RANK: tl.constexpr = SHAPE.shape[0]
     else:
         RANK: tl.constexpr = len(SHAPE)
-    row = cuda_native_sum_offset(
-        output, SHAPE, ISTRIDES, RDIMS, RANK, PERMUTATION, PACKED
-    )
+    row = cuda_native_sum_offset(output, SHAPE, ISTRIDES, RDIMS, RANK, PACKED)
     if FINAL:
         # CUDA's final pass accumulates one partial per thread per iteration.
         value = tl.full((LANES,), 0, DTYPE)
@@ -3416,7 +3307,7 @@ def cuda_native_sum(
         if SY:
             value = cuda_native_sum_y_reduce(value, lane, BW, BH, FAST, LANES)
         if FAST:
-            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, DESCENDING)
+            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, True)
     else:
         VT: tl.constexpr = IV if VI else 4
         slot = tl.arange(0, VT)[:, None]
@@ -3440,9 +3331,7 @@ def cuda_native_sum(
             head_value = tl.load(
                 X
                 + row
-                + cuda_native_sum_offset(
-                    head_index, SHAPE, ISTRIDES, 0, RDIMS, PERMUTATION, PACKED
-                ),
+                + cuda_native_sum_offset(head_index, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
                 head,
                 0,
             ).to(DTYPE)
@@ -3454,9 +3343,7 @@ def cuda_native_sum(
                 incoming = tl.load(
                     X
                     + row
-                    + cuda_native_sum_offset(
-                        ridx, SHAPE, ISTRIDES, 0, RDIMS, PERMUTATION, PACKED
-                    ),
+                    + cuda_native_sum_offset(ridx, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
                     valid,
                     0,
                 ).to(DTYPE)
@@ -3467,9 +3354,7 @@ def cuda_native_sum(
             tail_value = tl.load(
                 X
                 + row
-                + cuda_native_sum_offset(
-                    tail_index, SHAPE, ISTRIDES, 0, RDIMS, PERMUTATION, PACKED
-                ),
+                + cuda_native_sum_offset(tail_index, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
                 tail,
                 0,
             ).to(DTYPE)
@@ -3485,9 +3370,7 @@ def cuda_native_sum(
                 incoming = tl.load(
                     X
                     + row
-                    + cuda_native_sum_offset(
-                        ridx, SHAPE, ISTRIDES, 0, RDIMS, PERMUTATION, PACKED
-                    ),
+                    + cuda_native_sum_offset(ridx, SHAPE, ISTRIDES, 0, RDIMS, PACKED),
                     valid,
                     0,
                 ).to(DTYPE)
@@ -3501,7 +3384,7 @@ def cuda_native_sum(
             )
             value = value + other
         if FAST:
-            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, DESCENDING)
+            value = cuda_native_sum_x_reduce(value, lane, BW, LANES, True)
         if SY:
             value = cuda_native_sum_y_reduce(value, lane, BW, BH, FAST, LANES)
     value = tl.gather(value, tl.full((1,), 0, tl.int32), 0).reshape(())
@@ -3641,7 +3524,6 @@ def cuda_native_welford(
     cta,
     SHAPE: tl.constexpr,
     INS: tl.constexpr,
-    OUTS: tl.constexpr,
     RDIMS: tl.constexpr,
     N: tl.constexpr,
     M: tl.constexpr,
@@ -3865,16 +3747,6 @@ def cuda_bn_channels_last_statistics(
 
 
 @triton.jit
-def cuda_bn_backward_warp(value, lane, LANES: tl.constexpr, INPUT: tl.constexpr):
-    for power in tl.static_range(0, 5):
-        shift = 16 >> power
-        other = (lane + shift) % LANES
-        partner = tl.gather(value, other, 0)
-        value = tl.where(lane % 32 + shift < 32, value + partner, value)
-    return value
-
-
-@triton.jit
 def cuda_bn_backward_fused_statistics(
     X,
     G,
@@ -3885,14 +3757,12 @@ def cuda_bn_backward_fused_statistics(
     S: tl.constexpr,
     BW: tl.constexpr,
     BH: tl.constexpr,
-    FUSED: tl.constexpr,
 ):
     THREADS: tl.constexpr = BW * BH
     lane = tl.arange(0, THREADS)
     tx = lane % BW
     ty = lane // BW
     dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
-    input: tl.constexpr = X.dtype.element_ty
     mean = tl.load(MEAN + channel)
     dy = tl.full((THREADS,), 0, dtype)
     dot = tl.full((THREADS,), 0, dtype)
@@ -3905,37 +3775,19 @@ def cuda_bn_backward_fused_statistics(
             x = tl.load(X + index, valid, 0).to(dtype)
             g = tl.load(G + index, valid, 0).to(dtype)
             dy = tl.where(valid, dy + g, dy)
-            delta = x - mean
-            if FUSED:
-                dot = tl.where(valid, tl.fma(g, delta, dot), dot)
-            else:
-                product = g * delta
-                dot = tl.where(valid, dot + product, dot)
-    dy = cuda_bn_backward_warp(dy, lane, THREADS, input)
-    dot = cuda_bn_backward_warp(dot, lane, THREADS, input)
+            dot = tl.where(valid, tl.fma(g, x - mean, dot), dot)
+    dy = cuda_native_sum_x_reduce(dy, lane, 32, THREADS, True)
+    dot = cuda_native_sum_x_reduce(dot, lane, 32, THREADS, True)
     leaders = tl.arange(0, 32)
     dy = tl.gather(dy, (leaders * 32) % THREADS, 0)
     dot = tl.gather(dot, (leaders * 32) % THREADS, 0)
     dy = tl.where(leaders < THREADS // 32, dy, 0)
     dot = tl.where(leaders < THREADS // 32, dot, 0)
-    dy = cuda_bn_backward_warp(dy, leaders, 32, input)
-    dot = cuda_bn_backward_warp(dot, leaders, 32, input)
+    dy = cuda_native_sum_x_reduce(dy, leaders, 32, 32, True)
+    dot = cuda_native_sum_x_reduce(dot, leaders, 32, 32, True)
     zero = tl.full((1,), 0, tl.int32)
     dy = tl.gather(dy, zero, 0).reshape(())
     dot = tl.gather(dot, zero, 0).reshape(())
-    return dy, dot
-
-
-@triton.jit
-def cuda_bn_backward_channels_last_vertical(dy, dot, lane, BH: tl.constexpr):
-    for power in tl.static_range(0, 9):
-        shift = BH >> (power + 1)
-        if shift > 0:
-            other = (lane + shift) % BH
-            bd = tl.gather(dy, other, 0)
-            bp = tl.gather(dot, other, 0)
-            dy = tl.where(lane < shift, dy + bd, dy)
-            dot = tl.where(lane < shift, dot + bp, dot)
     return dy, dot
 
 
@@ -3984,11 +3836,35 @@ def cuda_bn_backward_channels_last_statistics(
             index = tl.full((1, BH), slot, tl.int32)
             dy += tl.gather(dy_list, index, 0).reshape((BH,))
             dot += tl.gather(dot_list, index, 0).reshape((BH,))
-    dy, dot = cuda_bn_backward_channels_last_vertical(dy, dot, lane, BH)
+    dy = cuda_native_sum_x_reduce(dy, lane, BH, BH, True)
+    dot = cuda_native_sum_x_reduce(dot, lane, BH, BH, True)
     zero = tl.full((1,), 0, tl.int32)
     dy = tl.gather(dy, zero, 0).reshape(())
     dot = tl.gather(dot, zero, 0).reshape(())
     return dy, dot
+
+
+@triton.jit
+def cuda_native_mv_final(
+    PARTIAL, STRIDE, CTAS, THREADS: tl.constexpr, ACC_TYPE: tl.constexpr
+):
+    r"""Fold one row of GEMV partials in CUDA's final-pass reduction order."""
+    lane = tl.arange(0, THREADS)
+    total = tl.full((THREADS,), 0, ACC_TYPE)
+    for chunk in range(tl.cdiv(CTAS, THREADS)):
+        index = lane + chunk * THREADS
+        total += tl.load(PARTIAL + STRIDE * index, index < CTAS, 0)
+    for shift in tl.static_range(THREADS // 2, 16, -32):
+        partner = tl.gather(total, (lane + shift) % THREADS, 0)
+        total = tl.where(lane < shift, total + partner, total)
+    group = tl.arange(0, 4)
+    sums = tl.full((4,), 0, ACC_TYPE)
+    for index in tl.static_range(8):
+        sums += tl.gather(total, group + index * 4, 0)
+    value = tl.full((1,), 0, ACC_TYPE)
+    for index in tl.static_range(4):
+        value += tl.gather(sums, tl.full((1,), index, tl.int32), 0)
+    return value
 
 
 @triton.jit
@@ -4021,21 +3897,9 @@ def cuda_native_mv_value(
             for index in range(CTAS):
                 value += tl.load(PARTIAL + row * PARTIAL_CTAS + index)
         elif FINAL and KIND == 2:
-            lane = tl.arange(0, THREADS)
-            total = tl.full((THREADS,), 0, ACC_TYPE)
-            for chunk in range(tl.cdiv(CTAS, THREADS)):
-                index = lane + chunk * THREADS
-                total += tl.load(PARTIAL + row * PARTIAL_CTAS + index, index < CTAS, 0)
-            for shift in tl.static_range(THREADS // 2, 16, -32):
-                partner = tl.gather(total, (lane + shift) % THREADS, 0)
-                total = tl.where(lane < shift, total + partner, total)
-            group = tl.arange(0, 4)
-            sums = tl.full((4,), 0, ACC_TYPE)
-            for index in tl.static_range(8):
-                sums += tl.gather(total, group + index * 4, 0)
-            value = tl.full((1,), 0, ACC_TYPE)
-            for index in tl.static_range(4):
-                value += tl.gather(sums, tl.full((1,), index, tl.int32), 0)
+            value = cuda_native_mv_final(
+                PARTIAL + row * PARTIAL_CTAS, 1, CTAS, THREADS, ACC_TYPE
+            )
         else:
             lane = tl.arange(0, THREADS)
             total = tl.full((THREADS,), 0, ACC_TYPE)
@@ -4061,40 +3925,33 @@ def cuda_native_mv_value(
                         second = tl.where(valid, tl.fma(x, vector, second), second)
                 if pair:
                     total = (tl.full((THREADS,), 0, ACC_TYPE) + total) + second
-            elif KIND == 3:
-                CHUNK = tl.cdiv(K, CTAS)
-                for step in range(tl.cdiv(CHUNK, THREADS)):
-                    index = cta * CHUNK + lane + step * THREADS
-                    valid = (index < K) & (lane + step * THREADS < CHUNK)
-                    x = tl.load(X + row * S0 + index * S1, valid, 0).to(ACC_TYPE)
-                    vector = tl.load(VECTOR + index * VS, valid, 0).to(ACC_TYPE)
-                    total = tl.where(valid, tl.fma(x, vector, total), total)
             else:
+                # Split-K (KIND 3) CTAs each reduce one CHUNK; unsplit plans have CTAS == 1.
+                CHUNK = tl.cdiv(K, CTAS)
                 STEP = INNER_CHUNK * (
                     tl.where(INNER_STRIDE == 1, ACTIVE_THREADS, INNER_STRIDE)
                 )
-                for chunk in range(tl.cdiv(K, STEP)):
+                for chunk in range(tl.cdiv(CHUNK, STEP)):
                     for step in range(INNER_CHUNK):
-                        index = (
+                        offset = (
                             lane * (tl.where(INNER_STRIDE == 1, INNER_CHUNK, 1))
                             + chunk * STEP
                             + step * INNER_STRIDE
                         )
-                        valid = (index < K) & (lane < ACTIVE_THREADS)
+                        index = cta * CHUNK + offset
+                        valid = (index < K) & (offset < CHUNK) & (lane < ACTIVE_THREADS)
                         x = tl.load(X + row * S0 + index * S1, valid, 0).to(ACC_TYPE)
                         vector = tl.load(VECTOR + index * VS, valid, 0).to(ACC_TYPE)
                         total = tl.where(valid, tl.fma(x, vector, total), total)
             total = cuda_native_sum_x_reduce(total, lane, THREADS, THREADS, True)
             value = tl.gather(total, tl.full((1,), 0, tl.int32), 0)
-    if FINAL:
-        value = tl.fma(value, 1.0, 0.0)
     return value
 
 
 @triton.jit
 def round_to_odd_float32(x):
     truncated = libdevice.double2float_rz(x)
-    inexact = (truncated.to(tl.float64) != x) & (x == x)
+    inexact = truncated.to(tl.float64) != x
     bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
     return bits.to(tl.float32, bitcast=True)
 
@@ -4135,47 +3992,9 @@ def cuda_native_complex_mv_value(
                 real += tl.load(PARTIAL + 2 * (row * PARTIAL_CTAS + index))
                 imag += tl.load(PARTIAL + 2 * (row * PARTIAL_CTAS + index) + 1)
         elif FINAL and KIND == 2:
-            lane = tl.arange(0, THREADS)
-            total_real = tl.full((THREADS,), 0, ACC_TYPE)
-            for chunk_real in range(tl.cdiv(CTAS, THREADS)):
-                index_real = lane + chunk_real * THREADS
-                total_real += tl.load(
-                    PARTIAL + 2 * (row * PARTIAL_CTAS + index_real) + 0,
-                    index_real < CTAS,
-                    0,
-                )
-            for shift_real in tl.static_range(THREADS // 2, 16, -32):
-                partner_real = tl.gather(total_real, (lane + shift_real) % THREADS, 0)
-                total_real = tl.where(
-                    lane < shift_real, total_real + partner_real, total_real
-                )
-            group = tl.arange(0, 4)
-            sums_real = tl.full((4,), 0, ACC_TYPE)
-            for index_real in tl.static_range(8):
-                sums_real += tl.gather(total_real, group + index_real * 4, 0)
-            real = tl.full((1,), 0, ACC_TYPE)
-            for index_real in tl.static_range(4):
-                real += tl.gather(sums_real, tl.full((1,), index_real, tl.int32), 0)
-            total_imag = tl.full((THREADS,), 0, ACC_TYPE)
-            for chunk_imag in range(tl.cdiv(CTAS, THREADS)):
-                index_imag = lane + chunk_imag * THREADS
-                total_imag += tl.load(
-                    PARTIAL + 2 * (row * PARTIAL_CTAS + index_imag) + 1,
-                    index_imag < CTAS,
-                    0,
-                )
-            for shift_imag in tl.static_range(THREADS // 2, 16, -32):
-                partner_imag = tl.gather(total_imag, (lane + shift_imag) % THREADS, 0)
-                total_imag = tl.where(
-                    lane < shift_imag, total_imag + partner_imag, total_imag
-                )
-            group = tl.arange(0, 4)
-            sums_imag = tl.full((4,), 0, ACC_TYPE)
-            for index_imag in tl.static_range(8):
-                sums_imag += tl.gather(total_imag, group + index_imag * 4, 0)
-            imag = tl.full((1,), 0, ACC_TYPE)
-            for index_imag in tl.static_range(4):
-                imag += tl.gather(sums_imag, tl.full((1,), index_imag, tl.int32), 0)
+            base = PARTIAL + 2 * row * PARTIAL_CTAS
+            real = cuda_native_mv_final(base, 2, CTAS, THREADS, ACC_TYPE)
+            imag = cuda_native_mv_final(base + 1, 2, CTAS, THREADS, ACC_TYPE)
         else:
             lane = tl.arange(0, THREADS)
             total_real = tl.full((THREADS,), 0, ACC_TYPE)
