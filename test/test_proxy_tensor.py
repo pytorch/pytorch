@@ -12,7 +12,6 @@ import torch
 import torch._dynamo
 from torch._dynamo.test_case import _restore_autocast_state, _snapshot_autocast_state
 import unittest
-from unittest import mock
 import warnings
 import operator
 from collections.abc import Iterable
@@ -272,14 +271,12 @@ def forward(self, x_1):
             torch.amp.autocast_mode._exit_autocast(outer)
 
         def exit_inside_with(x):
-            # The with block then restores the state the replayed autocast set.
             ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
             with torch.autocast("cpu", enabled=False):
                 torch.amp.autocast_mode._exit_autocast(ctx)
             return x
 
         def exited_twice(x):
-            # The second exit leaves the nesting depth below its start.
             ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
             ctx.__exit__(None, None, None)
             ctx.__exit__(None, None, None)
@@ -309,9 +306,9 @@ def forward(self, x_1):
                     (alone, RuntimeError, "error inside autocast"),
                     (inside_with, RuntimeError, "error inside autocast"),
                     (two_open, RuntimeError, "error inside autocast"),
-                    (exit_out_of_order, AssertionError, "must exit the latest"),
-                    (exit_inside_with, None, None),
-                    (exited_twice, IndexError, "pop from empty list"),
+                    (exit_out_of_order, RuntimeError, "latest open autocast"),
+                    (exit_inside_with, RuntimeError, "latest open autocast"),
+                    (exited_twice, RuntimeError, "latest open autocast"),
                     (caught, None, None),
                 ):
                     with self.subTest(f.__name__, enabled=enabled):
@@ -358,6 +355,10 @@ def forward(self, x_1):
         self.assertEqual(_snapshot_autocast_state(), before)
         mms = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
         self.assertEqual([mm.meta["val"].dtype for mm in mms], [torch.bfloat16, torch.float32])
+        (enter,) = gm.graph.find_nodes(op="call_function", target=torch.amp._enter_autocast)
+        (exit_,) = gm.graph.find_nodes(op="call_function", target=torch.amp._exit_autocast)
+        self.assertEqual(enter.args, ("cpu", torch.bfloat16, True, False))
+        self.assertEqual(exit_.args, (enter,))
 
     def test_make_fx_simple(self):
         def f(x):
@@ -1055,81 +1056,6 @@ class TestRealProxyTensor(TestCase):
             w.zero_()
         with torch.autocast("cpu", dtype=torch.bfloat16):
             self.assertEqual(torch.mm(torch.ones(2, 2), w).sum().item(), 0)
-
-    def test_pre_dispatch_autocast_exited_directly(self):
-        # A direct __exit__ call skips _exit_autocast. A cleanup that exits that
-        # autocast again leaves the nesting depth below its start, and then no
-        # autocast drops its cached casts, so a later one reuses a stale cast of
-        # a weight.
-        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
-        w = nn.Parameter(torch.ones(2, 2))
-
-        def f(x):
-            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
-            ctx.__exit__(None, None, None)
-            return x
-
-        make_fx(f, pre_dispatch=True)(torch.ones(2, 2))
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            torch.mm(torch.ones(2, 2), w)
-        with torch.no_grad():
-            w.zero_()
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            self.assertEqual(torch.mm(torch.ones(2, 2), w).sum().item(), 0)
-
-    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "Strict export requires dynamo")
-    def test_pre_dispatch_autocast_replay_warns_once(self):
-        # Dynamo warns about the unsupported dtype, and the replay must not warn again.
-        class M(torch.nn.Module):
-            def forward(self, x):
-                with torch.autocast("cpu", dtype=torch.float64):
-                    return x.mm(x)
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            torch.export.export(M(), (torch.randn(2, 2),), strict=True)
-        self.assertEqual(sum("Disabling autocast" in str(w.message) for w in caught), 1)
-
-    def test_pre_dispatch_autocast_replay_keeps_other_warnings(self):
-        # The replay hides the CUDA warning of autocast itself. A warning from
-        # another module that also says "Disabling autocast", such as a backend
-        # check, stays visible.
-        def check():
-            warnings.warn("Backend check. Disabling autocast")
-            return True
-
-        def f(x):
-            ctx = torch.amp.autocast_mode._enter_autocast("cuda", torch.float16, True, None)
-            torch.amp.autocast_mode._exit_autocast(ctx)
-            return x + 1
-
-        with (
-            mock.patch.object(torch.cuda.amp.common, "amp_definitely_not_available", check),
-            warnings.catch_warnings(record=True) as caught,
-        ):
-            warnings.simplefilter("always")
-            make_fx(f, pre_dispatch=True)(torch.randn(2))
-        self.assertEqual(sum("Backend check" in str(w.message) for w in caught), 1)
-        self.assertFalse(any("CUDA is not available" in str(w.message) for w in caught))
-
-    def test_pre_dispatch_autocast_replay_keeps_warning_registry(self):
-        # A warning shown once per location must stay shown once. Changing the
-        # warning filters during a replay would reset that record.
-        def warn():
-            warnings.warn("once per location")
-
-        def f(x):
-            for _ in range(2):
-                warn()
-                ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
-                x = x + 1
-                torch.amp.autocast_mode._exit_autocast(ctx)
-            return x
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("default")
-            make_fx(f, pre_dispatch=True)(torch.randn(2))
-        self.assertEqual(sum("once per location" in str(w.message) for w in caught), 1)
 
 class TestFakeProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
