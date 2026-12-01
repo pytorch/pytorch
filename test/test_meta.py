@@ -3009,6 +3009,7 @@ class TestMetaKernelRegistrations(TestCase):
         self.assertEqual(diff_b1.shape, expected_bias_shape)
         self.assertEqual(diff_b2.shape, expected_bias_shape)
 
+    @skipIfTorchDynamo("tests raw meta kernel, not dynamo")
     def test_bucketize_scalar_out(self):
         # aten.bucketize.Scalar_out used to fail under FakeTensorMode: the
         # meta kernel did not accept the ``out`` kwarg (see #206167).
@@ -3021,6 +3022,36 @@ class TestMetaKernelRegistrations(TestCase):
             self.assertIs(result, out)
             self.assertEqual(result.shape, torch.Size([]))
             self.assertEqual(result.dtype, torch.int64)
+
+            # out_int32=True produces an int32 result, so an int32 out is the
+            # only dtype eager accepts for it.
+            out32 = torch.empty((), dtype=torch.int32)
+            result32 = torch.ops.aten.bucketize.Scalar_out(
+                0.5, boundaries, out=out32, out_int32=True
+            )
+            self.assertIs(result32, out32)
+            self.assertEqual(result32.dtype, torch.int32)
+
+            # Eager validates the out dtype exactly, so the meta kernel must
+            # reject a mismatched buffer instead of casting into it.
+            for dtype, out_int32 in ((torch.int32, False), (torch.int64, True)):
+                bad_out = torch.empty((), dtype=dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError, "Expected out tensor to have dtype"
+                ):
+                    torch.ops.aten.bucketize.Scalar_out(
+                        0.5, boundaries, out=bad_out, out_int32=out_int32
+                    )
+
+            # The Tensor overload follows the same contract.
+            values = torch.tensor([0.25, 0.75])
+            bad_tensor_out = torch.empty(2, dtype=torch.float64)
+            with self.assertRaisesRegex(
+                RuntimeError, "Expected out tensor to have dtype"
+            ):
+                torch.ops.aten.bucketize.Tensor_out(
+                    values, boundaries, out=bad_tensor_out
+                )
 
 
 instantiate_device_type_tests(TestMeta, globals())
