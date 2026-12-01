@@ -468,7 +468,7 @@ class NIXLTransport(Transport):
             raise ValueError("remote buffer metadata names a different agent")
 
     def _prepare(
-        self, agent: Any, operation: str, pairs: list[_Pair], timeout: float
+        self, agent: Any, operation: str, pairs: list[_Pair], timeout: float | None
     ) -> _NIXLWork:
         """Create one request; all pairs share a remote agent and memory types."""
         local_entries, remote_entries = [], []
@@ -582,18 +582,13 @@ class NIXLTransport(Transport):
         deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
         with self._locked(_remaining(deadline)):
-            # Lock wait counts against the deadline, so children get what is left.
-            timeout = _remaining(deadline)
-            if timeout == 0:
-                raise TimeoutError("transport batch timed out before dispatch")
-            timeout = self._timeout if timeout is None else timeout
-            return self._submit_requests(operation, transfers, timeout)
+            return self._submit_requests(operation, transfers, deadline)
 
     def _submit_requests(
         self,
         operation: Literal["WRITE", "READ"],
         transfers: list[tuple[MemoryView, RemoteBuffer]],
-        timeout: float,
+        deadline: float | None,
     ) -> tuple[list[Work], Exception | None]:
         agent = self._ensure_open()
         mutable = operation == "READ"
@@ -609,6 +604,8 @@ class NIXLTransport(Transport):
                 continue
             # Each remote registration carries its own partial metadata.
             if (remote.agent_name, remote.metadata) not in loaded:
+                if _remaining(deadline) == 0:
+                    raise TimeoutError("transport batch timed out before dispatch")
                 self._load_remote_agent(agent, remote)
                 loaded.add((remote.agent_name, remote.metadata))
             local_type = view._memory._registration.memory_type
@@ -620,7 +617,10 @@ class NIXLTransport(Transport):
         works: list[Work] = []
         for pairs in groups.values():
             try:
-                work = self._prepare(agent, operation, pairs, timeout)
+                remaining = _remaining(deadline)
+                if remaining == 0:
+                    raise TimeoutError("transport batch timed out before dispatch")
+                work = self._prepare(agent, operation, pairs, remaining)
             except Exception as error:
                 if not works:
                     raise

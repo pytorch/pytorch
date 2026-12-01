@@ -108,7 +108,7 @@ class _NIXLWork(_PollingWork):
         self,
         transport: NIXLTransport,
         views: list[NIXLMemoryView],
-        timeout: float,
+        timeout: float | None,
     ) -> None:
         super().__init__(timeout)
         self._transport = transport

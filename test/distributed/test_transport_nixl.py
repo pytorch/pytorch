@@ -1067,6 +1067,72 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(targets[0].count_nonzero(), 0)
         self.assertEqual((first._transfers, first._pending), ({}, {}))
 
+    def test_batch_deadline_checked_before_each_group(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        clock = SimpleNamespace(now=0.0)
+        clock.monotonic = lambda: clock.now
+        agent = first._agent
+        initialize = agent.initialize_xfer
+
+        def expire_after_first(*args, **kwargs):
+            handle = initialize(*args, **kwargs)
+            clock.now = 1.0
+            return handle
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "initialize_xfer", side_effect=expire_after_first
+            ) as starts,
+            patch.object(agent, "transfer_state", "PROC"),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=0.5)
+            self.assertEqual(starts.call_count, 1)
+            self.assertFalse(work.is_completed())
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+        # Each group gets the remaining time rather than the initial timeout.
+        clock.now = 0.0
+
+        def advance_per_group(*args, **kwargs):
+            clock.now += 0.3
+            return initialize(*args, **kwargs)
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(agent, "initialize_xfer", side_effect=advance_per_group),
+        ):
+            work = first.write_batch(pairs, async_op=True, timeout=1.0)
+        self.assertAlmostEqual(work._works[0]._timeout, 1.0)
+        self.assertAlmostEqual(work._works[1]._timeout, 0.7)
+        work.wait()
+
+        # Expiring during remote metadata loading stops before starting anything.
+        clock.now = 0.0
+        add_remote = agent.add_remote_agent
+
+        def expire_on_load(*args, **kwargs):
+            result = add_remote(*args, **kwargs)
+            clock.now = 1.0
+            return result
+
+        with (
+            patch.object(_api, "time", clock),
+            patch.object(
+                agent, "add_remote_agent", side_effect=expire_on_load
+            ) as loads,
+            patch.object(agent, "initialize_xfer", wraps=initialize) as starts,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+                first.write_batch(pairs, timeout=0.5)
+        self.assertEqual(loads.call_count, 1)
+        self.assertEqual(starts.call_count, 0)
+
     def test_batch_checks_metadata_before_dispatch(self):
         first, source, targets, remotes = self.connect_peers()
         view = source.to_view()
