@@ -754,8 +754,14 @@ class ShardingPropagator:
 
         out_tensor_meta = self._propagate_tensor_meta_non_cached(op_schema)
 
-        single_dim_strategy_info = self.op_single_dim_strategy_funcs.get(op_schema.op)
+        # register_sharding() installs user overrides in op_strategy_funcs, so
+        # it takes precedence over a built-in single-dim strategy.
         op_strategy_func = self.op_strategy_funcs.get(op_schema.op)
+        single_dim_strategy_info = (
+            None
+            if op_strategy_func is not None
+            else self.op_single_dim_strategy_funcs.get(op_schema.op)
+        )
         decomp_exception = None
         if single_dim_strategy_info is not None or op_strategy_func is not None:
             # Validate that tensor_meta count matches expected outputs from op schema.
