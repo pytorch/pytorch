@@ -189,15 +189,21 @@ class CUDAAllocator : public DeviceAllocator {
         CaptureStatus::None;
   }
   virtual void releasePool(c10::DeviceIndex device, MempoolId_t mempool_id) = 0;
-  // The private pool that the open beginAllocateToPool scopes of `device`
-  // would place an allocation on `stream` from the calling thread in, or
-  // {0, 0}. For an allocator layered over this one (e.g. the capture routing
-  // allocator in torch/csrc/cuda/CUDAPluggableAllocator.cpp); not called on
-  // the allocation path.
-  virtual MempoolId_t getAllocationPool(
+  // Whether the open beginAllocateToPool scopes of `device` would place an
+  // allocation on `stream` from the calling thread in the private pool
+  // `mempool_id` (the same newest-first match as allocation). For an
+  // allocator layered over this one (e.g. the capture routing allocator in
+  // torch/csrc/cuda/CUDAPluggableAllocator.cpp); not called on the
+  // allocation path.
+  virtual bool wouldAllocateToPool(
       c10::DeviceIndex /*device*/,
-      cudaStream_t /*stream*/) {
-    return {0, 0};
+      cudaStream_t /*stream*/,
+      MempoolId_t /*mempool_id*/) {
+    TORCH_CHECK(
+        false,
+        name(),
+        " does not yet support wouldAllocateToPool. "
+        "If you need it, please file an issue describing your use case.");
   }
   virtual int getPoolUseCount(
       c10::DeviceIndex /*device*/,
