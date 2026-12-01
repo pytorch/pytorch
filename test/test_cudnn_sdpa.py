@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import unittest
+import warnings
 
 import torch
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_CUDNN_ATTENTION
@@ -21,7 +22,10 @@ from torch.testing._internal.common_utils import (
 )
 
 
-def force_ragged_in_subprocess(fn):
+def force_ragged_in_subprocess(fn=None, *, cache_debug=False):
+    if fn is None:
+        return functools.partial(force_ragged_in_subprocess, cache_debug=cache_debug)
+
     @functools.wraps(fn)
     def wrapped(self, *args, **kwargs):
         if os.environ.get("PYTORCH_CUDNN_SDPA_TEST_CHILD") == "1":
@@ -31,6 +35,8 @@ def force_ragged_in_subprocess(fn):
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="1",
             PYTORCH_CUDNN_SDPA_TEST_CHILD="1",
         )
+        if cache_debug:
+            env["TORCH_CUDNN_SDPA_CACHE_DEBUG"] = "1"
         result = subprocess.run(
             [
                 sys.executable,
@@ -77,12 +83,17 @@ class TestCudnnSDPA(TestCase):
         forward_tol = 0.025 if dtype == torch.bfloat16 else 0.005
         backward_tol = 0.04 if dtype == torch.bfloat16 else 0.01
         hk = 2 if gqa else 4
-        for sk in (257, 258):
+        if gqa and sq == 1:
+            # Older cuDNN releases share the minimum GQA query bound of 2.
+            lengths = ((1, 257), (2, 258))
+        else:
+            lengths = ((sq, 257), (sq, 258))
+        for actual_sq, sk in lengths:
             tensors = [
                 torch.randn(2, s, h, d, device=device, dtype=dtype)
                 .transpose(1, 2)
                 .requires_grad_()
-                for s, h, d in ((sq, 4, 64), (sk, hk, 64), (sk, hk, 128))
+                for s, h, d in ((actual_sq, 4, 64), (sk, hk, 64), (sk, hk, 128))
             ]
             refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
             with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
@@ -180,6 +191,42 @@ class TestCudnnSDPA(TestCase):
                 expected.backward(grad)
                 for tensor, ref in zip(tensors, refs):
                     self.assertEqual(tensor.grad, ref.grad, atol=0.005, rtol=0.005)
+
+    @parametrize("gqa", [False, True])
+    @parametrize("training", [False, True])
+    @force_ragged_in_subprocess(cache_debug=True)
+    def test_bucket_cache_reuse(self, device, training, gqa):
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        if gqa:
+            self.check_decode_support(device)
+        lengths = (
+            ((1, 257), (2, 258), (1, 259))
+            if gqa
+            else ((129, 257), (130, 258), (131, 259))
+        )
+        hk = 2 if gqa else 4
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                for sq, sk in lengths:
+                    tensors = [
+                        torch.randn(2, s, h, 64, device=device, dtype=torch.float16)
+                        .transpose(1, 2)
+                        .requires_grad_(training)
+                        for s, h in ((sq, 4), (sk, hk), (sk, hk))
+                    ]
+                    out = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
+                    if training:
+                        out.sum().backward()
+            torch.cuda.synchronize(device)
+        messages = "\n".join(str(w.message) for w in recorded)
+        if gqa and (not training or torch.backends.cudnn.version() >= 92700):
+            self.assertIn("size=2 hits=1 misses=2", messages)
+        else:
+            self.assertIn("size=1 hits=2 misses=1", messages)
+            self.assertNotIn("size=2", messages)
 
     @parametrize("value_dim", [64, 128])
     @force_ragged_in_subprocess
