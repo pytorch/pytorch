@@ -104,6 +104,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .token_linear import TOKEN_LINEAR_PASS
 
 
 if TYPE_CHECKING:
@@ -453,6 +454,10 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             functools.partial(group_batch_fusion_passes, pre_grad=False)
         )
         GraphTransformObserver(gm, "remove_noop_ops").apply_graph_pass(remove_noop_ops)
+        if config.token_linear_bmm_rewrite and is_inference:
+            GraphTransformObserver(gm, "token_linear_bmm_rewrite").apply_graph_pass(
+                TOKEN_LINEAR_PASS.apply
+            )
         GraphTransformObserver(gm, "remove_assert_ops").apply_graph_pass(
             remove_assert_ops
         )

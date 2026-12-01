@@ -343,6 +343,12 @@ pattern_matcher = True
 # set to True to enable the back-to-back GEMM pass
 b2b_gemm_pass = False
 
+# Inference: rewrite token-axis linears, mm(reshape(clone(permute(x, [0, 2, 1]))), w) whose result is
+# transposed back, into a bmm with a broadcast weight that reads x in place, and drop the copies this
+# makes redundant. See fx_passes/token_linear.py. It only fires on CUDA devices. Off by default on ROCm
+# (on MI350X one of three models regresses, for an unexplained reason) and in builds without CUDA.
+token_linear_bmm_rewrite = torch.version.cuda is not None
+
 # fuse shared var/std reduction computations in the post-grad pattern matcher.
 # opt-in until scheduler-level dedup is implemented.
 var_std_reduction_dedup = False
