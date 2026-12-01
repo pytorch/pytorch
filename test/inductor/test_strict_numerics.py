@@ -502,6 +502,27 @@ instantiate_device_type_tests(
 )
 
 
+def _tanh_backward_scalar_cast_inputs(p):
+    scalar = torch.tensor(
+        1 + torch.finfo(p.dtype).eps / 2 + 2**-45, device=p.device, dtype=torch.float64
+    )
+    fill = 0 if p.scalar_grad else 1
+    vector = torch.full((17,), fill, device=p.device, dtype=p.dtype)
+    return (scalar, vector) if p.scalar_grad else (vector, scalar)
+
+
+def _activation_backward_mixed_dtype(p, grad, x):
+    kwargs = {"approximate": "tanh"} if p.opname == "gelu" else {}
+    return getattr(torch.ops.aten, f"{p.opname}_backward").default(grad, x, **kwargs)
+
+
+def _activation_backward_mixed_dtype_inputs(p):
+    values = [-3.703125, -3.671875, -1.5390625, 0.0, 0.5, 1.5]
+    x = torch.tensor(values, device=p.device, dtype=p.dtype)
+    grad = torch.tensor(-2.7281209403305, device=p.device, dtype=torch.float64)
+    return (grad.expand_as(x).clone() if p.opname == "mish" else grad), x
+
+
 def _clamp_mixed_tensor_dtypes(p, x, lo, hi):
     if p.op == "clamp":
         return torch.clamp(x, lo, hi)
@@ -596,6 +617,22 @@ def _eager_division_inputs(p):
 
 
 STRICT_CASES += [
+    Case(
+        "tanh_backward_scalar_cast",
+        lambda p, grad, output: torch.ops.aten.tanh_backward.default(grad, output),
+        _tanh_backward_scalar_cast_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "scalar_grad": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "activation_backward_mixed_dtype",
+        _activation_backward_mixed_dtype,
+        _activation_backward_mixed_dtype_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "opname": ("gelu", "hardswish", "mish", "silu")},
+        check={"numerics": "strict_pointwise"},
+    ),
     Case(
         "clamp_mixed_tensor_dtypes",
         _clamp_mixed_tensor_dtypes,
@@ -841,6 +878,70 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             code=("libdevice.exp", "libdevice.rcp_rn"),
             not_code=("tl.sigmoid",),
         )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name
+            in (
+                "nn.functional.gelu",
+                "nn.functional.glu",
+                "nn.functional.hardswish",
+                "nn.functional.mish",
+                "nn.functional.silu",
+                "nn.functional.softplus",
+                "nn.functional.tanhshrink",
+                "sigmoid",
+                "tanh",
+            )
+            and not op.variant_test_name
+        ],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_activation_backward(self, device, dtype, op, numerics, upcast):
+        bounds = (-3.0, -0.5, -0.0, 0.0, 0.2, 0.5, 3.0, 20.0, 104.0)
+        x = torch.cat(
+            (
+                neighbors(bounds, dtype).to(device),
+                torch.linspace(-20, 20, 257, device=device, dtype=dtype),
+            )
+        ).requires_grad_()
+        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
+        grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+        if op.name == "nn.functional.glu":
+            grad = grad[: x.numel() // 2]
+        kwargs = {}
+        if op.name == "nn.functional.gelu":
+            kwargs = {"approximate": "tanh"}
+        elif op.name == "nn.functional.softplus":
+            kwargs = {"beta": 3, "threshold": 0.2}
+
+        def fn(x):
+            # Share opmath without unused-output tangents changing signed zeros.
+            result = (op.op(x, **kwargs), (x.float() * x.float()).detach())
+            if op.name == "nn.functional.softplus":
+                return (*result, op.op(x, beta=-1).detach())
+            return result
+
+        expected = fn(x)
+        expected_grad = torch.autograd.grad(expected[0], x, grad)
+        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
+        result, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True, options=options), x
+        )
+        self.assertIn("@triton.jit", "\n".join(codes))
+        result_grad, codes = run_and_get_code(torch.autograd.grad, result[0], x, grad)
+        self.assertIn("@triton.jit", "\n".join(codes))
+        assert_strict_equal((result, result_grad), (expected, expected_grad))
+        if dtype == torch.float64 and op.name == "nn.functional.gelu":
+            values = specials(dtype, device)
+            x = values.repeat((1536 + values.numel() - 1) // values.numel())[:1536]
+            self.check_strict(
+                op.op, (x.reshape(2, 768).t(),), numerics=numerics, upcast=upcast
+            )
 
     @ops(
         [
@@ -1779,8 +1880,6 @@ POINTWISE_XFAIL = frozenset(
         ("neg", "bfloat16"),
         ("neg", "float16"),
         ("neg", "float32"),
-        ("nn_functional_gelu", "float32"),
-        ("nn_functional_softplus", "float32"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),
         ("remainder", "float32"),
@@ -1872,25 +1971,8 @@ BACKWARD_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("nn_functional_gelu", "bfloat16"),
-        ("nn_functional_gelu", "float16"),
-        ("nn_functional_gelu", "float32"),
-        ("nn_functional_hardswish", "bfloat16"),
-        ("nn_functional_hardswish", "float16"),
-        ("nn_functional_hardswish", "float32"),
-        ("nn_functional_mish", "bfloat16"),
-        ("nn_functional_mish", "float16"),
-        ("nn_functional_mish", "float32"),
-        ("nn_functional_silu", "float16"),
-        ("nn_functional_silu", "float32"),
-        ("nn_functional_tanhshrink", "bfloat16"),
-        ("nn_functional_tanhshrink", "float16"),
-        ("nn_functional_tanhshrink", "float32"),
         ("rsqrt", "bfloat16"),
         ("rsqrt", "float16"),
-        ("sigmoid", "bfloat16"),
-        ("sigmoid", "float16"),
-        ("sigmoid", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -1904,9 +1986,6 @@ BACKWARD_XFAIL = frozenset(
         ("special_modified_bessel_i1", "float32"),
         ("special_xlog1py", "bfloat16"),
         ("special_xlog1py", "float16"),
-        ("tanh", "bfloat16"),
-        ("tanh", "float16"),
-        ("tanh", "float32"),
         ("xlogy", "bfloat16"),
         ("xlogy", "float16"),
     }
