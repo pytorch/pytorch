@@ -227,6 +227,12 @@ if [[ -d "${HF_CACHE}" ]]; then
 fi
 
 if [[ "$TEST_CONFIG" == 'default' ]]; then
+  if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
+    # Default shards include CUTLASS tests, but test jobs skip submodule checkout.
+    git submodule update --init --depth 1 third_party/cutlass
+    export TORCHINDUCTOR_CUTLASS_DIR
+    TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/cutlass")
+  fi
   if [[ "$BUILD_ENVIRONMENT" == *rocm* ]]; then
     export HIP_VISIBLE_DEVICES=0
   else
