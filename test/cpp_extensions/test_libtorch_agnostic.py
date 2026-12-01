@@ -1309,6 +1309,19 @@ class TestLibtorchAgnostic(TestCase):
         self.assertEqual(stream_id, expected_stream_id)
 
     @skipIfTorchVersionLessThan(2, 16)
+    @onlyCUDA
+    @parametrize("high_priority", [False, True])
+    def test_get_cuda_stream_from_pool(self, device, high_priority):
+        device_index = torch.device(device).index
+        previous = torch.cuda.current_stream(device_index)
+        handle = torch.ops.libtorch_agn_2_16.get_cuda_stream_from_pool(
+            high_priority, device_index
+        )
+        self.assertNotEqual(handle, 0)
+        self.assertEqual(torch.cuda.ExternalStream(handle, device).cuda_stream, handle)
+        self.assertEqual(torch.cuda.current_stream(device_index), previous)
+
+    @skipIfTorchVersionLessThan(2, 16)
     @onlyXPU
     @parametrize("high_priority", [False, True])
     def test_get_xpu_stream_from_pool(self, device, high_priority):
@@ -3628,11 +3641,15 @@ class TestLibtorchAgnosticMetal(TestCase):
     def test_get_mps_stream_from_pool(self, device):
         get_stream = torch.ops.libtorch_agn_2_16.get_mps_stream_from_pool
         previous = torch.mps.current_stream()
-        first = get_stream()
-        second = get_stream()
+        first = get_stream(False)
+        second = get_stream(False)
         self.assertNotEqual(first, 0)
         self.assertNotEqual(second, 0)
         self.assertNotEqual(first, second)
+        with self.assertRaisesRegex(
+            RuntimeError, "Backend doesn't support getting stream native handle"
+        ):
+            get_stream(True)
         self.assertEqual(torch.mps.current_stream(), previous)
 
     @parametrize("scale,negate", [(0.5, False), (2.0, True)])

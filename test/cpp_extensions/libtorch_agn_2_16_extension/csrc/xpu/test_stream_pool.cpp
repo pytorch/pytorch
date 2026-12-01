@@ -4,7 +4,8 @@
 namespace {
 void* get_xpu_stream_from_pool(bool is_high_priority, int32_t device_index) {
   return torch::stable::accelerator::getStreamFromPool<
-      torch::headeronly::DeviceType::XPU>(is_high_priority, device_index);
+      torch::headeronly::DeviceType::XPU>(is_high_priority, device_index)
+      .nativeHandle();
 }
 } // namespace
 

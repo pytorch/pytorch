@@ -114,50 +114,48 @@ inline Stream getCurrentStream(DeviceIndex device_index) {
   return Stream(stream);
 }
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-// Returns a borrowed native stream handle for the selected device type.
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+// Acquires a pooled stream for the selected device type.
 template <torch::headeronly::DeviceType device_type>
-void* getStreamFromPool(bool is_high_priority, DeviceIndex device_index) =
+Stream getStreamFromPool(bool is_high_priority, DeviceIndex device_index) =
     delete;
 
 #ifdef USE_CUDA
 template <>
-inline void* getStreamFromPool<torch::headeronly::DeviceType::CUDA>(
+inline Stream getStreamFromPool<torch::headeronly::DeviceType::CUDA>(
     bool is_high_priority,
     DeviceIndex device_index) {
-  void* stream = nullptr;
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_get_cuda_stream_from_pool(is_high_priority, device_index, &stream));
-  return stream;
+  StreamHandle stream = nullptr;
+  STABLE_TORCH_ERROR_CODE_CHECK(torch_get_cuda_stream_handle_from_pool(
+      is_high_priority, device_index, &stream));
+  return Stream(stream);
 }
 #endif // USE_CUDA
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 #ifdef USE_XPU
 template <>
-inline void* getStreamFromPool<torch::headeronly::DeviceType::XPU>(
+inline Stream getStreamFromPool<torch::headeronly::DeviceType::XPU>(
     bool is_high_priority,
     DeviceIndex device_index) {
-  void* stream = nullptr;
+  StreamHandle stream = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(
       torch_get_xpu_stream_from_pool(is_high_priority, device_index, &stream));
-  return stream;
+  return Stream(stream);
 }
 #endif
 
 #ifdef USE_MPS
 template <torch::headeronly::DeviceType device_type>
-void* getStreamFromPool() = delete;
+Stream getStreamFromPool() = delete;
 
 template <>
-inline void* getStreamFromPool<torch::headeronly::DeviceType::MPS>() {
-  void* stream = nullptr;
+inline Stream getStreamFromPool<torch::headeronly::DeviceType::MPS>() {
+  StreamHandle stream = nullptr;
   STABLE_TORCH_ERROR_CODE_CHECK(torch_get_mps_stream_from_pool(&stream));
-  return stream;
+  return Stream(stream);
 }
 #endif // USE_MPS
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
 
 /**
  * @brief Gets the current device index.

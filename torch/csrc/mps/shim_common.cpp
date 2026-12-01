@@ -1,3 +1,4 @@
+#ifdef USE_MPS
 #include <ATen/mps/MPSStream.h>
 #include <ATen/native/mps/MetalShaderLibrary.h>
 #include <c10/util/Exception.h>
@@ -21,7 +22,10 @@ AOTITorchError torch_mps_set_arg_bytes(
   });
 }
 
-AOTITorchError torch_get_mps_stream_from_pool(void** ret_stream) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE(
-      { *ret_stream = at::mps::getStreamFromPool()->commandQueue(); });
+AOTITorchError torch_get_mps_stream_from_pool(StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    *ret_stream = reinterpret_cast<StreamHandle>(
+        new c10::Stream(at::mps::getStreamFromPool()->unwrap()));
+  });
 }
+#endif // USE_MPS

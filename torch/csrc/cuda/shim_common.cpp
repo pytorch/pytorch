@@ -58,6 +58,16 @@ AOTITorchError torch_get_cuda_stream_from_pool(
   });
 }
 
+AOTITorchError torch_get_cuda_stream_handle_from_pool(
+    bool is_high_priority,
+    int32_t device_index,
+    StreamHandle* ret_stream) {
+  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
+    *ret_stream = reinterpret_cast<StreamHandle>(new c10::Stream(
+        c10::cuda::getStreamFromPool(is_high_priority, device_index).unwrap()));
+  });
+}
+
 AOTITorchError torch_cuda_stream_synchronize(
     void* stream,
     int32_t device_index) {
