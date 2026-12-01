@@ -883,8 +883,8 @@ class TestMatmulCuda(InductorTestCase):
         # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
         # which still produces the right values, so also require that it did not warn.
         self.assertEqual([str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], [])
-        self.assertEqual(out, expected)
-        self.assertEqual(out_alpha0, bias.expand(m, n))
+        self.assertEqual(out, expected, atol=0, rtol=0)
+        self.assertEqual(out_alpha0, bias.expand(m, n), atol=0, rtol=0)
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
