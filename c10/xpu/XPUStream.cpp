@@ -17,13 +17,12 @@ constexpr int kStreamsPerPool = 1 << kStreamsPerPoolBits;
 constexpr int kStreamTypeBits = 3;
 constexpr int kStreamDefaultIndex = kStreamsPerPool - 1;
 
-// Each queue is lazily initialized on first use. Streams are selected in
+// Each queue is lazily initialized on first requested. Streams are selected in
 // round-robin order, see Note [Stream Management].
 std::deque<std::array<
     std::array<c10::once_flag, kStreamsPerPool>,
     max_compile_time_stream_priorities>>
     stream_flags;
-
 std::vector<std::array<
     std::array<std::unique_ptr<sycl::queue>, kStreamsPerPool>,
     max_compile_time_stream_priorities>>
