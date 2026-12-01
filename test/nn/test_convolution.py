@@ -3379,6 +3379,18 @@ class TestConvolutionNNDevice(NNTestCase):
         grad2 = grad2 * scale
         self.assertEqual(grad1, grad2, atol=5e-2, rtol=5e-3)
 
+    @skipCUDAIfNoCudnn
+    @parametrize_test("kh,kw", [(64, 1), (63, 1), (31, 31)])
+    @parametrize_test("channels", [3, 8])
+    @parametrize_test("layout", [torch.contiguous_format, torch.channels_last])
+    def test_conv2d_depthwise_large_filter(self, device, kh, kw, channels, layout):
+        x = torch.randint(-2, 3, (32, channels, kh + 3, kw + 31), device=device)
+        x = x.float().contiguous(memory_format=layout)
+        w = torch.randint(-2, 3, (channels, 1, kh, kw), device=device).float()
+        out = F.conv2d(x, w, groups=channels)
+        self.assertEqual(out, F.conv2d(x.cpu(), w.cpu(), groups=channels))
+        self.assertTrue(out.is_contiguous(memory_format=layout))
+
     @onlyAccelerator
     @largeTensorTest("20GB", "cpu")
     @largeTensorTest("60GB", "cuda")
@@ -3927,7 +3939,11 @@ class TestConvolutionNNDevice(NNTestCase):
         x = x.contiguous(memory_format=torch.contiguous_format)
         out_c = conv(x, weight)
         self.assertTrue(out_c.is_contiguous(memory_format=torch.contiguous_format))
-        self.assertEqual(out_c, out_nhwc)
+        # On ROCm the two layouts can run different MIOpen algorithms (e.g.
+        # Winograd for one and implicit GEMM for the other), so their fp32
+        # results differ by more than the default tolerance.
+        atol, rtol = (5e-5, 1e-5) if TEST_WITH_ROCM else (None, None)
+        self.assertEqual(out_c, out_nhwc, atol=atol, rtol=rtol)
         self.assertEqual(weight.stride(), weight_stride)
 
     @skipCUDAIfNoCudnn
