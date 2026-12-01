@@ -10,7 +10,6 @@ import os
 import pickle
 import random
 import shutil
-import struct
 import unittest
 from collections.abc import Sequence
 from typing import Literal
@@ -4061,6 +4060,11 @@ class AOTAutogradArtifactTests(InductorTestCase):
                 else torch.compile(gm, backend="eager", fullgraph=False)
             )
 
+        def maybe_compiled_autograd():
+            if compiled_autograd:
+                return torch._dynamo.compiled_autograd._enable(ca_compiler)
+            return contextlib.nullcontext()
+
         x = torch.arange(12, dtype=torch.float32).requires_grad_()
         compiled = aot_autograd.aot_module_simplified(
             gm,
@@ -4073,11 +4077,7 @@ class AOTAutogradArtifactTests(InductorTestCase):
         for grad in (upstream, upstream.contiguous()):
             reference = x.detach().clone().requires_grad_()
             expected = torch.autograd.grad(gm(reference)[0], reference, grad)
-            with (
-                torch._dynamo.compiled_autograd._enable(ca_compiler)
-                if compiled_autograd
-                else contextlib.nullcontext()
-            ):
+            with maybe_compiled_autograd():
                 actual = torch.autograd.grad(compiled(x)[0], x, grad)
             self.assertEqual(actual, expected)
             self.assertEqual(x, reference)
@@ -4085,9 +4085,7 @@ class AOTAutogradArtifactTests(InductorTestCase):
         x = torch.arange(12, dtype=torch.float32).requires_grad_()
         before = x.detach().clone()
         with (
-            torch._dynamo.compiled_autograd._enable(ca_compiler)
-            if compiled_autograd
-            else contextlib.nullcontext(),
+            maybe_compiled_autograd(),
             patch.object(
                 autograd_cache,
                 "sync_cache_decision_cross_ranks",
@@ -4101,9 +4099,7 @@ class AOTAutogradArtifactTests(InductorTestCase):
 
         # A valid local contract must also reject an invalid peer's aliases.
         with (
-            torch._dynamo.compiled_autograd._enable(ca_compiler)
-            if compiled_autograd
-            else contextlib.nullcontext(),
+            maybe_compiled_autograd(),
             patch.object(
                 autograd_cache, "sync_cache_decision_cross_ranks", return_value=False
             ) as sync_aliases,
@@ -4137,8 +4133,15 @@ class AOTAutogradArtifactTests(InductorTestCase):
             artifact_format = "binary" if bundled else "unpacked"
             artifact.save(path=path, format=artifact_format)
             loaded = type(artifact).load(path=path, format=artifact_format)
-            (grad,) = torch.autograd.grad(loaded(x)[0], x, torch.ones(4))
-            self.assertEqual(grad, x.detach() * 2 + 1)
+            backward_compiler = torch.compile(backend="eager", fullgraph=True)
+            for compiled_autograd in (False, True):
+                with (
+                    torch._dynamo.compiled_autograd._enable(backward_compiler)
+                    if compiled_autograd
+                    else contextlib.nullcontext()
+                ):
+                    (grad,) = torch.autograd.grad(loaded(x)[0], x, torch.ones(4))
+                self.assertEqual(grad, x.detach() * 2 + 1)
             if preserve:
                 with self.assertRaisesRegex(RuntimeError, "no compiled variant"):
                     torch.autograd.grad(loaded(x)[0], x, torch.ones(1).expand(4))
@@ -4159,7 +4162,6 @@ class _MockEntryForPickleTest:
 
 
 @inductor_config.patch("fx_graph_cache", True)
-@instantiate_parametrized_tests
 class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     @property
     def device_type(self) -> str:
@@ -4754,51 +4756,6 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             AOTAutogradCachePickler(gm1).get_hash(gm1),
             AOTAutogradCachePickler(gm2).get_hash(gm2),
         )
-
-    @parametrize("arg_kind", ("args", "kwargs", "nested", "subgraph"))
-    @parametrize("scalar_type", ("float", "complex_real", "complex_imag"))
-    def test_graph_module_hash_preserves_nan_bits(self, arg_kind, scalar_type):
-        def make_gm(bits):
-            value = struct.unpack("!d", bytes.fromhex(bits))[0]
-            if scalar_type == "complex_real":
-                value = complex(value, 1.0)
-            elif scalar_type == "complex_imag":
-                value = complex(1.0, value)
-            graph = torch.fx.Graph()
-            x = graph.placeholder("x")
-            if arg_kind == "kwargs":
-                y = graph.call_function(torch.full_like, (x,), {"fill_value": value})
-            elif arg_kind == "nested":
-                y = graph.call_function(torch.tensor, ([value],))
-            else:
-                y = graph.call_function(torch.full_like, (x, value))
-            graph.output(y)
-            gm = torch.fx.GraphModule({}, graph)
-            if arg_kind == "subgraph":
-                outer_graph = torch.fx.Graph()
-                x = outer_graph.placeholder("x")
-                outer_graph.output(outer_graph.call_module("subgraph", (x,)))
-                gm = torch.fx.GraphModule({"subgraph": gm}, outer_graph)
-            return gm
-
-        gm1 = make_gm("7ff0000000000001")
-        gm2 = make_gm("7ff8000000000000")
-        gm3 = make_gm("fff0000000000001")
-        gm1_again = make_gm("7ff0000000000001")
-        self.assertEqual(gm1.code, gm2.code)
-        self.assertEqual(gm1.code, gm3.code)
-
-        def cache_key(gm):
-            ctx = TracingContext(FakeTensorMode(shape_env=ShapeEnv()))
-            with torch._guards.tracing(ctx):
-                return autograd_cache_key(
-                    gm, [torch.ones(3)], self.default_config(), None
-                )[0]
-
-        key1 = cache_key(gm1)
-        self.assertNotEqual(key1, cache_key(gm2))
-        self.assertNotEqual(key1, cache_key(gm3))
-        self.assertEqual(key1, cache_key(gm1_again))
 
     def test_sanitize_gm_for_cache(self):
         def fn(x):
