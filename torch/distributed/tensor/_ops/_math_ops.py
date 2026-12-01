@@ -1184,6 +1184,12 @@ AVG_POOL_OPS = [
     aten.avg_pool1d.default,
     aten.avg_pool2d.default,
     aten.avg_pool3d.default,
+]
+
+# adaptive_avg_pool only requires non-empty spatial dims, which are never
+# sharded, so unlike the other pooling ops it runs on empty channel shards and
+# is registered without _pool_full_mesh_strategy_filter.
+ADAPTIVE_AVG_POOL_OPS = [
     aten.adaptive_avg_pool1d.default,
     aten._adaptive_avg_pool2d.default,
     aten._adaptive_avg_pool3d.default,
@@ -1200,11 +1206,60 @@ MAX_POOL_OPS = [
     aten.max_pool3d_with_indices.default,
 ]
 
+# Ops whose kernels also reject an empty first dim of an unbatched input, its
+# channel dim (pool2d_shape_check and pool3d_shape_check). The other pooling
+# ops only check the dims after the first one.
+_POOL_OPS_CHECKING_UNBATCHED_CHANNELS = {
+    aten.avg_pool1d.default,
+    aten.avg_pool2d.default,
+    aten.avg_pool3d.default,
+    aten.max_pool1d_with_indices.default,
+    aten.max_pool2d_with_indices.default,
+    aten.max_pool3d_with_indices.default,
+    aten.avg_pool2d_backward.default,
+    aten.avg_pool3d_backward.default,
+    aten.max_pool2d_with_indices_backward.default,
+    aten.max_pool3d_with_indices_backward.default,
+}
 
+
+def _pool_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject strategies that leave some rank an empty shard of a dim the kernel checks.
+
+    Pooling, max_unpool and upsampling forward kernels reject empty channel and
+    spatial dims (10 of the 21 pooling ops through check_non_empty_dims in
+    ATen's PoolingChecks.h, the others through their own checks), and channel
+    shards can be empty: 4 channels on 3 ranks are split 2, 2, 0. The batch dim
+    is not checked, as the kernels accept an empty batch, except CUDA's
+    antialiased bilinear and bicubic upsampling, whose empty batch shards still
+    fail. The first dim of an unbatched input, its channel dim, is checked only
+    for _POOL_OPS_CHECKING_UNBATCHED_CHANNELS; the other ops accept it empty.
+    """
+    op = op_schema.op
+    input_spec = input_specs[0]
+    check_first_dim = (
+        op in _POOL_OPS_CHECKING_UNBATCHED_CHANNELS
+        and input_spec.ndim == POOL_SPATIAL_RANK[op] + 1
+    )
+    first_dim = 0 if check_first_dim else 1
+    return not has_empty_shard(input_spec, range(first_dim, input_spec.ndim))
+
+
+@register_single_dim_strategy(
+    ADAPTIVE_AVG_POOL_OPS,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+)
 @register_single_dim_strategy(
     AVG_POOL_OPS + MAX_POOL_OPS,
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def pooling_single_dim_strategy(
     op: torch._ops.OpOverload,
@@ -1226,7 +1281,7 @@ def pooling_single_dim_strategy(
     strategies.append([_ShardingPlaceholder(0)] * n)
 
     # avg_pool is linear: Partial(sum) and Partial(avg) pass through unchanged.
-    if op in AVG_POOL_OPS:
+    if op in AVG_POOL_OPS or op in ADAPTIVE_AVG_POOL_OPS:
         strategies.append([Partial("sum")] * n)
         strategies.append([Partial("avg")] * n)
 
@@ -2146,6 +2201,12 @@ def linalg_cross_strategy(
         aten.upsample_bilinear2d.default,
         aten.upsample_linear1d.default,
         aten.upsample_trilinear3d.default,
+    ],
+    schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
+)
+@register_single_dim_strategy(
+    [
         # Backward ops
         aten.upsample_nearest1d_backward.default,
         aten.upsample_nearest2d_backward.default,
@@ -2193,6 +2254,7 @@ def interp_upsample_1out_1in_strategy(
         aten.avg_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def interp_pool_1out_2in_strategy(
     op: torch._ops.OpOverload,
@@ -2227,6 +2289,7 @@ def interp_pool_1out_2in_strategy(
         aten.adaptive_max_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def pool_backward_strategy(
     op: torch._ops.OpOverload,
