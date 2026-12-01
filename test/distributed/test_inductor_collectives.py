@@ -2680,13 +2680,18 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
         ):
             compiled = torch.compile(func)
             code = run_and_get_triton_code(compiled, *inputs, **self.get_world_trs())
-        # Bucketed merge should produce 1 copy kernel (fused copy_(cat(...))),
-        # not 3 separate kernels from _foreach_copy_.
+        # Bucketing fills one buffer with a fused copy_(cat(...)) and returns views
+        # of it. The eager outputs don't alias each other, so two of them are copied
+        # into their own buffers:
+        #     triton_poi_fused_0.run(arg0_1, arg1_1, arg2_1, buf1, 192)
+        #     triton_poi_fused_1.run(buf1, buf7, 64)
+        #     triton_poi_fused_2.run(buf1, buf8, 64)
+        #     return (reinterpret_tensor(buf1, (64, ), (1, ), 0), buf7, buf8, )
         num_triton_kernels = code.count("def triton_")
         self.assertEqual(
             num_triton_kernels,
-            1,
-            lambda msg: f"{msg}\nExpected 1 Triton kernel for fused copy_(cat(...)), got {num_triton_kernels}",
+            3,
+            lambda msg: f"{msg}\nExpected 3 Triton kernels (fused copy_(cat(...)) and 2 output copies), got {num_triton_kernels}",
         )
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
