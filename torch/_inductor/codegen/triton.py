@@ -4893,7 +4893,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 block_descriptor = self.prologue_cache[var]
             else:
                 block_ptr_line = indexing.format(var, roffset=False)
-                block_var = self.cse.try_get(block_ptr_line)
+                # Key by `name` too: the definition below is deferred on it, and
+                # in-place aliases share `var`.
+                cache_key = f"{name}:{block_ptr_line}"
+                block_var = self.cse.try_get(cache_key)
 
                 # Early return if block descriptor already exists
                 if block_var:
@@ -4907,7 +4910,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 named_var = self.cse.namedvar(
                     block_descriptor, dtype=torch.uint64, shape=[]
                 )
-                self.cse.put(block_ptr_line, named_var)
+                self.cse.put(cache_key, named_var)
 
                 line_body = DeferredLine(name, f"{block_descriptor} = {block_ptr_line}")
                 if indexing.can_lift:
@@ -9863,6 +9866,15 @@ class TritonScheduling(SIMDScheduling):
             V.graph.removed_buffers = removed_buffers_orig
             V.graph.inplaced_to_remove = inplaced_to_remove_orig
         return total_ms, total_clone_ms, file_list
+
+
+class MTIATritonScheduling(TritonScheduling):
+    """Triton scheduling for MTIA, whose memory addressing wants load/store
+    indices affine in the loop variables."""
+
+    backend_features = OrderedSet(
+        [*TritonScheduling.backend_features, BackendFeature.PREFER_AFFINE_INDEXING]
+    )
 
 
 def debug_triton_code(node: BaseSchedulerNode) -> list[str]:
