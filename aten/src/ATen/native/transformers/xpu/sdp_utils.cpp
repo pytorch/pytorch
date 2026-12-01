@@ -192,6 +192,15 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
     }
   }
 
+  // The nested branch below only covers strided nested tensors; the dense
+  // checks below only cover dense tensors. Anything else - a jagged nested
+  // tensor, for instance - stays on the math backend, as it did before the
+  // nested registrations existed. CUDA routes jagged inputs to its varlen
+  // flash kernel; the XPU nested fallback has no varlen support.
+  if (!has_only_dense_inputs(params) && !has_for_nested_inputs(params)) {
+    return false;
+  }
+
   if (has_for_nested_inputs(params)) {
     // The XPU nested flash fallback materializes the operands and runs the
     // dense kernel per constituent, forward-only: it supports neither nested
