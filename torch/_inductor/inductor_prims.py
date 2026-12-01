@@ -43,6 +43,27 @@ def _blackwell_decompose_k_partial_impl(
     return torch.stack(partials).view(k_split * m_pad, n)
 
 
+def _cudnn_batch_norm_statistics_impl(input, running_mean, running_var, momentum, eps):
+    dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+    shape = (input.shape[1],)
+    mean = (
+        torch.zeros(shape, dtype=dtype, device=input.device)
+        if running_mean is None
+        else running_mean.clone()
+    )
+    var = (
+        torch.ones(shape, dtype=dtype, device=input.device)
+        if running_var is None
+        else running_var.clone()
+    )
+    weight, bias = torch.ones_like(mean), torch.zeros_like(mean)
+    with torch._C._AutoDispatchBelowAutograd():
+        _, save_mean, save_invstd, _ = torch.ops.aten.cudnn_batch_norm.default(
+            input, weight, bias, mean, var, True, momentum, eps
+        )
+    return save_mean, save_invstd, mean, var
+
+
 def make_prim(
     schema: str,
     impl_aten,
@@ -70,6 +91,14 @@ def make_prim(
         doc=doc,
         tags=tags,
     )
+
+
+cudnn_batch_norm_statistics = make_prim(
+    "cudnn_batch_norm_statistics(Tensor input, Tensor? running_mean, Tensor? running_var, float momentum, float eps) -> (Tensor, Tensor, Tensor, Tensor)",
+    _cudnn_batch_norm_statistics_impl,
+    return_type=(_prims.RETURN_TYPE.NEW,) * 4,
+    doc="Compute cuDNN training statistics and updated running statistics without mutating inputs.",
+)
 
 
 def _cuda_pointwise_iteration_layout(inputs):

@@ -79,6 +79,7 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from . import config, inductor_prims
 from .utils import (
+    cudnn_batch_norm_use_single_read,
     is_bf16x9_matmul,
     is_gpu,
     is_strict_cuda_triton,
@@ -1953,6 +1954,268 @@ def _foreach_lerp_scalarlist(
         aten._foreach_mul.ScalarList(
             aten._foreach_sub.List(end_tensors, start_tensors), scalars
         ),
+    )
+
+
+# Batch norm shares native statistics and reduction dispatch with its backward.
+NATIVE_BATCH_NORM_OPS = tuple(
+    get_decompositions(
+        [
+            aten.native_batch_norm,
+            aten.native_batch_norm_backward,
+            aten._native_batch_norm_legit,
+            aten._native_batch_norm_legit_functional,
+            aten._native_batch_norm_legit_no_training,
+            aten._batch_norm_with_update,
+            aten._batch_norm_with_update_functional,
+            aten._batch_norm_no_update,
+            aten.batch_norm_backward,
+        ]
+    )
+)
+
+
+def _strict_native_batch_norm(decomp_fn, op, *, force_cudnn=False):
+    @functools.wraps(decomp_fn)
+    def decomposition(*args, **kwargs):
+        if config.strict_reduction and any(
+            isinstance(arg, torch.Tensor) and is_strict_cuda_triton(arg.device)
+            for arg in (*args, *kwargs.values())
+        ):
+            values = dict(zip((arg.name for arg in op._schema.arguments), args))
+            values.update(kwargs)
+            input = values["input"]
+            training = values.get(
+                "training",
+                op._schema.name
+                not in (
+                    "aten::_native_batch_norm_legit_no_training",
+                    "aten::_batch_norm_no_update",
+                ),
+            )
+            if "grad_out" in values:
+                return NotImplemented
+            if input.is_neg():
+                input = input.clone()
+            cudnn = force_cudnn
+            if not force_cudnn and op._schema.name in (
+                "aten::_batch_norm_with_update",
+                "aten::_batch_norm_with_update_functional",
+                "aten::_batch_norm_no_update",
+            ):
+                backend = torch._C._select_batch_norm_backend(
+                    input,
+                    values.get("weight"),
+                    values.get("bias"),
+                    values.get("running_mean"),
+                    values.get("running_var"),
+                    training,
+                    values["eps"],
+                )
+                cudnn = backend == torch._C._BatchNormBackend.Cudnn
+            dtype = utils.get_computation_dtype(input.dtype)
+            shape = [1, input.shape[1], *([1] * (input.ndim - 2))]
+            new_running_mean = new_running_var = None
+            save_mean = saved_invstd = var = None
+            if training:
+                if cudnn:
+                    save_mean, saved_invstd, new_running_mean, new_running_var = (
+                        inductor_prims.cudnn_batch_norm_statistics(
+                            input,
+                            values.get("running_mean"),
+                            values.get("running_var"),
+                            values["momentum"],
+                            values["eps"],
+                        )
+                    )
+                    variance = None
+                elif input.numel() == 0:
+                    save_mean = torch.zeros(
+                        input.shape[1], dtype=dtype, device=input.device
+                    )
+                    variance = torch.full_like(save_mean, math.nan)
+                else:
+                    save_mean, variance = aten.batch_norm_update_stats.default(
+                        input, None, None, 0.0
+                    )
+                if save_mean is None:
+                    raise AssertionError(f"Expected non-None values, got {save_mean=}")
+                mean = save_mean.reshape(shape)
+                if not cudnn:
+                    if variance is None:
+                        raise AssertionError(
+                            f"Expected non-None values, got {variance=}"
+                        )
+                    var = variance.reshape(shape)
+                running_mean, running_var = (
+                    values.get("running_mean"),
+                    values.get("running_var"),
+                )
+                if running_mean is not None and not cudnn:
+                    if running_var is None or variance is None:
+                        raise AssertionError(
+                            f"Expected non-None values, got {running_var=}, {variance=}"
+                        )
+                    momentum = torch.scalar_tensor(
+                        values["momentum"], dtype=dtype, device=input.device
+                    )
+                    factor = 1 - momentum
+                    n = input.numel() / input.shape[1]
+                    correction = torch.scalar_tensor(
+                        math.inf if n == 1 else n / (n - 1),
+                        dtype=dtype,
+                        device=input.device,
+                    )
+                    new_running_mean = inductor_prims.fma(
+                        save_mean, momentum, factor * running_mean.to(dtype)
+                    ).to(running_mean.dtype)
+                    new_running_var = inductor_prims.fma(
+                        variance * correction, momentum, factor * running_var.to(dtype)
+                    ).to(running_var.dtype)
+                    if "functional" not in op._schema.name:
+                        running_mean.copy_(new_running_mean)
+                        running_var.copy_(new_running_var)
+            else:
+                running_mean, running_var = (
+                    values["running_mean"],
+                    values["running_var"],
+                )
+                if running_mean is None or running_var is None:
+                    raise AssertionError(
+                        f"Expected non-None values, got {running_mean=}, {running_var=}"
+                    )
+                mean = running_mean.to(dtype).reshape(shape)
+                var = running_var.to(dtype).reshape(shape)
+            if training and cudnn:
+                if saved_invstd is None:
+                    raise AssertionError(
+                        f"Expected non-None values, got {saved_invstd=}"
+                    )
+                invstd = saved_invstd.reshape(shape)
+                if (
+                    "functional" not in op._schema.name
+                    and values.get("running_mean") is not None
+                ):
+                    values["running_mean"].copy_(new_running_mean)
+                    values["running_var"].copy_(new_running_var)
+            else:
+                if var is None:
+                    raise AssertionError(f"Expected non-None values, got {var=}")
+                invstd = torch.rsqrt(var + values["eps"])
+            weight = values.get("weight")
+            bias = values.get("bias")
+            weight = (
+                torch.ones_like(mean)
+                if weight is None
+                else weight.to(dtype).reshape(shape)
+            )
+            bias = (
+                torch.zeros_like(mean)
+                if bias is None
+                else bias.to(dtype).reshape(shape)
+            )
+            from torch._prims_common import suggest_memory_format
+
+            channels_last = (
+                input.dtype != torch.float64 or not training
+            ) and suggest_memory_format(input) in (
+                torch.channels_last,
+                torch.channels_last_3d,
+            )
+            if cudnn and channels_last:
+                factor = invstd * weight
+                offset = (
+                    bias
+                    if training
+                    else inductor_prims.fma(-(weight * mean), invstd, bias)
+                )
+                centered = input.to(dtype) - mean if training else input.to(dtype)
+                output = inductor_prims.fma(centered, factor, offset).to(input.dtype)
+            elif (
+                cudnn
+                and training
+                and cudnn_batch_norm_use_single_read(
+                    input.dtype,
+                    input.shape[0],
+                    math.prod(input.shape[2:]),
+                    input.device,
+                )
+            ):
+                factor = invstd * weight
+                output = inductor_prims.fma(
+                    input.to(dtype), factor, bias - mean * factor
+                ).to(input.dtype)
+            else:
+                scaled = (input.to(dtype) - mean) * weight
+                output = inductor_prims.fma(scaled, invstd, bias).to(input.dtype)
+            if training:
+                if save_mean is None:
+                    raise AssertionError(f"Expected non-None values, got {save_mean=}")
+                result = (output, save_mean, invstd.reshape(-1))
+                if op._schema.name in (
+                    "aten::_batch_norm_with_update",
+                    "aten::_batch_norm_with_update_functional",
+                ):
+                    from torch._decomp.decompositions import (
+                        _get_batch_norm_reserve_tensor,
+                    )
+
+                    result += (
+                        _get_batch_norm_reserve_tensor(
+                            input,
+                            values.get("weight"),
+                            values.get("bias"),
+                            values["running_mean"],
+                            values["running_var"],
+                            values["eps"],
+                            True,
+                        ),
+                    )
+                if "functional" in op._schema.name:
+                    result += (new_running_mean, new_running_var)
+            elif cudnn:
+                from torch._decomp.decompositions import _get_batch_norm_reserve_tensor
+
+                empty_stats = torch.empty(0, dtype=dtype, device=input.device)
+                result = (
+                    output,
+                    empty_stats,
+                    empty_stats.clone(),
+                    _get_batch_norm_reserve_tensor(
+                        input,
+                        values.get("weight"),
+                        values.get("bias"),
+                        values["running_mean"],
+                        values["running_var"],
+                        values["eps"],
+                        False,
+                    ),
+                )
+            else:
+                original = decomp_fn(*args, **kwargs)
+                result = (output, *original[1:])
+            result = list(result)
+            for index, key in enumerate(("out", "save_mean", "save_invstd")):
+                destination = values.get(key)
+                if destination is not None:
+                    result[index] = destination.copy_(result[index])
+            if "functional" in op._schema.name:
+                for index, key in (
+                    (len(result) - 2, "running_mean_out"),
+                    (len(result) - 1, "running_var_out"),
+                ):
+                    destination = values.get(key)
+                    if destination is not None:
+                        result[index] = destination.copy_(result[index])
+            return tuple(result)
+        return decomp_fn(*args, **kwargs)
+
+    return decomposition
+
+
+for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
+    decompositions[_batch_norm_op] = _strict_native_batch_norm(
+        decompositions[_batch_norm_op], _batch_norm_op
     )
 
 
