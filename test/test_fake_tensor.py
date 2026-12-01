@@ -3803,6 +3803,21 @@ class TestFakeTensorConverter(TestCase):
         self.assertEqual(x_conv._version, version + 1)
         self.assertEqual(y_conv._version, x_conv._version)
 
+    @parametrize("cpp_fakes", [False, True])
+    @parametrize("view_fn", [torch.view_as_real, torch.real, torch.imag])
+    def test_convert_dense_view_of_subclass_inside_op(self, cpp_fakes, view_fn):
+        from torch._subclasses.complex_tensor import ComplexTensor
+
+        view = view_fn(ComplexTensor(torch.randn(5, 3), torch.randn(5, 3)))
+        mode_cls = CppFakeTensorMode if cpp_fakes else FakeTensorMode
+
+        with mode_cls(allow_non_fake_inputs=True) as mode:
+            out = torch.empty(view.shape) + view
+
+        self.assertIs(maybe_get_fake_mode(out), mode)
+        self.assertEqual(out.shape, view.shape)
+        self.assertEqual(out.dtype, view.dtype)
+
     @xfailIfTorchDynamo
     def test_separate_tensor_storages_non_view(self):
         x = torch.rand(2, 2, 2)
@@ -5983,7 +5998,6 @@ class TestFakeTensorPreferDeviceType(TestCase):
     ):
         # Synthetic accelerator indices must not initialize GPU contexts.
         with (
-            patch("torch._subclasses.fake_tensor.init_gpu_context", lambda _: None),
             patch(
                 "torch._subclasses.fake_tensor._avoid_device_init", return_value=True
             ),
