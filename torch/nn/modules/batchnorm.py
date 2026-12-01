@@ -344,7 +344,13 @@ class BatchNorm1d(_BatchNorm):
     on `(N, L)` slices, it's common terminology to call this Temporal Batch Normalization.
 
     Args:
-        num_features: number of features or channels :math:`C` of the input
+        num_features: number of features or channels :math:`C` of the input.
+            The input's channel count is checked against this value only
+            through the sizes of :attr:`weight`, :attr:`bias`,
+            :attr:`running_mean` and :attr:`running_var`. When
+            ``affine=False`` and ``track_running_stats=False``, none of these
+            exist, so an input with a different number of channels is not
+            rejected.
         eps: a value added to the denominator for numerical stability.
             Default: 1e-5
         momentum: the value used for the running_mean and running_var
@@ -460,7 +466,13 @@ class BatchNorm2d(_BatchNorm):
 
     Args:
         num_features: :math:`C` from an expected input of size
-            :math:`(N, C, H, W)`
+            :math:`(N, C, H, W)`.
+            The input's channel count is checked against this value only
+            through the sizes of :attr:`weight`, :attr:`bias`,
+            :attr:`running_mean` and :attr:`running_var`. When
+            ``affine=False`` and ``track_running_stats=False``, none of these
+            exist, so an input with a different number of channels is not
+            rejected.
         eps: a value added to the denominator for numerical stability.
             Default: 1e-5
         momentum: the value used for the running_mean and running_var
@@ -575,7 +587,13 @@ class BatchNorm3d(_BatchNorm):
 
     Args:
         num_features: :math:`C` from an expected input of size
-            :math:`(N, C, D, H, W)`
+            :math:`(N, C, D, H, W)`.
+            The input's channel count is checked against this value only
+            through the sizes of :attr:`weight`, :attr:`bias`,
+            :attr:`running_mean` and :attr:`running_var`. When
+            ``affine=False`` and ``track_running_stats=False``, none of these
+            exist, so an input with a different number of channels is not
+            rejected.
         eps: a value added to the denominator for numerical stability.
             Default: 1e-5
         momentum: the value used for the running_mean and running_var
@@ -695,7 +713,13 @@ class SyncBatchNorm(_BatchNorm):
 
     Args:
         num_features: :math:`C` from an expected input of size
-            :math:`(N, C, +)`
+            :math:`(N, C, +)`.
+            The input's channel count is checked against this value only
+            through the sizes of :attr:`weight`, :attr:`bias`,
+            :attr:`running_mean` and :attr:`running_var`. When
+            ``affine=False`` and ``track_running_stats=False``, none of these
+            exist, so an input with a different number of channels is not
+            rejected.
         eps: a value added to the denominator for numerical stability.
             Default: ``1e-5``
         momentum: the value used for the running_mean and running_var
