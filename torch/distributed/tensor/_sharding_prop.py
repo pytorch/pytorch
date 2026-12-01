@@ -376,6 +376,12 @@ class ShardingPropagator:
             OpOverload,
             _SingleDimStrategyInfo,
         ] = {}
+        # User rules from register_sharding(); these take precedence over
+        # every built-in strategy for the op.
+        self.op_custom_strategy_funcs: dict[
+            OpOverload,
+            Callable[[OpSchema], StrategyType],
+        ] = {}
         # op map to save static argnum to decide to reuse sharding prop cache or
         # re-run sharding prop
         self.op_to_schema_info: dict[OpOverload, RuntimeSchemaInfo] = {}
@@ -516,6 +522,26 @@ class ShardingPropagator:
         self.op_strategy_funcs[op_overload] = strategy_func
         if schema_info is not None:
             self.op_to_schema_info[op_overload] = schema_info
+
+    def register_custom_op_strategy(
+        self,
+        op_overload: OpOverload,
+        strategy_func: Callable[[OpSchema], StrategyType],
+        schema_info: RuntimeSchemaInfo,
+    ):
+        """
+        Register a user-provided :class:`OpStrategy` generator for an operator,
+        overriding any built-in strategy. Used by ``register_sharding``.
+
+        The schema info goes in ``op_to_schema_info``, which both the Python
+        and C++ dispatch paths consult before the single-dim schema info, so
+        the cache key matches the custom rule. Cached propagation results are
+        cleared so an op that already ran picks up the new rule.
+        """
+        self.op_custom_strategy_funcs[op_overload] = strategy_func
+        self.op_to_schema_info[op_overload] = schema_info
+        self.propagate_op_sharding.cache_clear()
+        torch._C._clear_DTensor_sharding_propagator_cache()
 
     def _propagate_tensor_meta_non_cached(
         self, op_schema: OpSchema
@@ -754,14 +780,14 @@ class ShardingPropagator:
 
         out_tensor_meta = self._propagate_tensor_meta_non_cached(op_schema)
 
-        # register_sharding() installs user overrides in op_strategy_funcs, so
-        # it takes precedence over a built-in single-dim strategy.
-        op_strategy_func = self.op_strategy_funcs.get(op_schema.op)
-        single_dim_strategy_info = (
-            None
-            if op_strategy_func is not None
-            else self.op_single_dim_strategy_funcs.get(op_schema.op)
-        )
+        op_strategy_func = self.op_custom_strategy_funcs.get(op_schema.op)
+        if op_strategy_func is not None:
+            single_dim_strategy_info = None
+        else:
+            single_dim_strategy_info = self.op_single_dim_strategy_funcs.get(
+                op_schema.op
+            )
+            op_strategy_func = self.op_strategy_funcs.get(op_schema.op)
         decomp_exception = None
         if single_dim_strategy_info is not None or op_strategy_func is not None:
             # Validate that tensor_meta count matches expected outputs from op schema.

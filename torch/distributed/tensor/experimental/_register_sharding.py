@@ -125,7 +125,7 @@ def register_sharding(op: OpOverload | list[OpOverload]):
 
         overloads = op if isinstance(op, list) else [op]
         for overload in overloads:
-            DTensor._op_dispatcher.sharding_propagator.register_op_strategy(
+            DTensor._op_dispatcher.sharding_propagator.register_custom_op_strategy(
                 overload,
                 partial(custom_strategy, custom_sharding_fn),
                 derive_schema_info(overload),

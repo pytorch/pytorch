@@ -36,13 +36,6 @@ class TestRegisterSharding(DTensorTestBase):
 
     @with_comms
     def test_softmax_fwd(self):
-        # After registering the custom softmax sharding strategy,
-        # the original entry would have been replaced.
-        # The following line is for showcasing purpose only.
-        DTensor._op_dispatcher.sharding_propagator.op_strategy_funcs.pop(
-            aten._softmax.default, None
-        )
-
         @register_sharding(aten._softmax.default)
         def custom_softmax_sharding(
             x: DTensorSpec,
@@ -140,7 +133,6 @@ class TestRegisterSharding(DTensorTestBase):
         propagator = DTensor._op_dispatcher.sharding_propagator
         op = aten.neg.default
         self.assertIn(op, propagator.op_single_dim_strategy_funcs)
-        self.assertNotIn(op, propagator.op_strategy_funcs)
 
         device_mesh = self.build_device_mesh()
         x = torch.arange(16, device=self.device_type).view(8, 2).float()
@@ -152,13 +144,23 @@ class TestRegisterSharding(DTensorTestBase):
             return [([Replicate()], [Replicate()])]
 
         try:
-            _clear_python_sharding_prop_cache()
-            _clear_fast_path_sharding_prop_cache()
+            self.assertIn(op, propagator.op_custom_strategy_funcs)
+            self.assertNotIn(op, propagator.op_strategy_funcs)
             dist_y = torch.neg(dist_x)
             self.assertEqual(dist_y.placements, (Replicate(),))
             self.assertEqual(dist_y.to_local(), -x)
+
+            # Re-registering keeps the same cache key, so the cached
+            # Replicate result must be dropped.
+            @register_sharding(op)
+            def shard0_only(x):
+                return [([Shard(0)], [Shard(0)])]
+
+            dist_y = torch.neg(dist_x)
+            self.assertEqual(dist_y.placements, (Shard(0),))
+            self.assertEqual(dist_y.full_tensor(), -x)
         finally:
-            propagator.op_strategy_funcs.pop(op)
+            propagator.op_custom_strategy_funcs.pop(op)
             propagator.op_to_schema_info.pop(op)
             _clear_python_sharding_prop_cache()
             _clear_fast_path_sharding_prop_cache()
