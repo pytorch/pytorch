@@ -291,6 +291,26 @@ class TestUnbackedSymints(InductorTestCase):
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
     @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipCPUIf(True, "kernel count is specific to the triton backend")
+    def test_fusion_through_unbacked_sized_buffers(self, device):
+        # The only buffers shared between the nodes have unbacked sizes: a
+        # reduction and its pointwise consumer, and two pointwise outputs reading
+        # the same input. Both pairs must fuse.
+        def fn(x, y):
+            a = y // 10
+            return x / x.sum(-1, keepdim=True), a % 7, a // 7 % 5
+
+        x = torch.rand(64, 128, device=device)
+        y = torch.randint(0, 1000, (64,), device=device)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        torch._dynamo.decorators.mark_unbacked(y, 0)
+
+        torch._inductor.metrics.reset()
+        actual = torch.compile(fn, fullgraph=True)(x, y)
+        self.assertEqual(actual, fn(x, y))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+
+    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
     @parametrize(
         "torch_fn", [torch.mm, torch.bmm, torch.addmm], name_fn=lambda fn: fn.__name__

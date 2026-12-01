@@ -114,10 +114,11 @@ class MemoryDep(Dep):
             )
 
         # ignore broadcast for now since broadcast causes extra 0 strides
-        # which makes it hard to decide the correct loop orders.
-        if self.num_vars != len(self.index.free_symbols):
+        # which makes it hard to decide the correct loop orders. Check the loop vars
+        # rather than counting free symbols: size symbols can appear in the index.
+        if not OrderedSet(self.var_names).issubset(self.index.free_symbols):
             return None
-        if other.num_vars != len(other.index.free_symbols):
+        if not OrderedSet(other.var_names).issubset(other.index.free_symbols):
             return None
 
         # bail out if any size is 0 or 1
@@ -315,15 +316,14 @@ class MemoryDep(Dep):
 
     def numbytes_hint(self) -> int:
         try:
-            return V.graph.sizevars.optimization_hint(
-                self.get_numel(), fallback=0
-            ) * get_dtype_size(V.graph.get_dtype(self.name))
+            numel = V.graph.sizevars.optimization_hint(self.get_numel())
+            return numel * get_dtype_size(V.graph.get_dtype(self.name))
         except NotImplementedError:  # NoneLayout
             return 0
 
     def numel_hint(self) -> int:
         try:
-            return V.graph.sizevars.optimization_hint(self.get_numel(), fallback=0)
+            return V.graph.sizevars.optimization_hint(self.get_numel())
         except NotImplementedError:  # NoneLayout
             return 0
 
@@ -427,15 +427,14 @@ class StarDep(Dep):
 
     def numbytes_hint(self) -> int:
         try:
-            return V.graph.sizevars.optimization_hint(
-                self.get_numel(), fallback=0
-            ) * get_dtype_size(V.graph.get_dtype(self.name))
+            numel = V.graph.sizevars.optimization_hint(self.get_numel())
+            return numel * get_dtype_size(V.graph.get_dtype(self.name))
         except NotImplementedError:
             return 0  # NoneLayout, MultiOutputLayout, etc
 
     def numel_hint(self) -> int:
         try:
-            return V.graph.sizevars.optimization_hint(self.get_numel(), fallback=0)
+            return V.graph.sizevars.optimization_hint(self.get_numel())
         except NotImplementedError:
             return 0  # NoneLayout, MultiOutputLayout, etc
 
