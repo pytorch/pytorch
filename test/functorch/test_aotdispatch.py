@@ -7833,6 +7833,15 @@ class <lambda>(torch.nn.Module):
         targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
         self.assertEqual(targets, [torch.ops.aten.mm.default])
 
+    def assertFwMetadataArtifact(self, records, name):
+        payloads = [
+            record.payload
+            for record in records
+            if record.metadata.get("artifact", {}).get("name") == name
+        ]
+        self.assertEqual(len(payloads), 1)
+        self.assertIn("ViewAndMutationMeta", payloads[0])
+
     def test_aot_export_metadata_mutation_banned(self):
         def fn(p, x):
             x.t_()
@@ -7845,13 +7854,21 @@ class <lambda>(torch.nn.Module):
             lambda: aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True),
             lambda: aot_export_module(mod, [inp], trace_joint=False),
         )
+        name = "aot_export_metadata_mutation_fw_metadata"
         for export_call in export_calls:
-            with self.assertRaisesRegex(
-                RuntimeError,
-                r"(?s)Found an input that received a metadata mutation.*by flat input index\): \[1\]",
-            ) as cm:
+            with (
+                self.assertLogs(trace_log, level=logging.DEBUG) as logs,
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    r"(?s)Found an input that received a metadata mutation.*by flat input index\): \[1\]",
+                ) as cm,
+            ):
                 export_call()
             self.assertNotIn("ViewAndMutationMeta", str(cm.exception))
+            self.assertIn(
+                f"is logged to the structured trace as `{name}`", str(cm.exception)
+            )
+            self.assertFwMetadataArtifact(logs.records, name)
 
     def test_aot_export_forward_mutation_no_buffer_mut(self):
         class M(torch.nn.Module):
@@ -7943,32 +7960,27 @@ graph():
             "aot_export_joint_simple does not support input mutations. ViewAndMutationMeta",
         ):
             aot_export_joint_simple(fn, [mod.p, inp], trace_joint=False)
-        with patch("torch._functorch.aot_autograd.trace_structured") as trace_mock:
-            with self.assertRaisesRegex(
+        with (
+            patch.object(trace_log, "handlers", []),
+            self.assertRaisesRegex(
                 RuntimeError,
                 r"(?s)Found a graph input that requires gradients, and received a mutation"
                 r".*by flat input index\): \[0\]",
-            ) as cm:
-                aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
+            ) as cm,
+        ):
+            aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
         self.assertNotIn("ViewAndMutationMeta", str(cm.exception))
         self.assertIn("rerun with TORCH_TRACE", str(cm.exception))
-        (call,) = trace_mock.call_args_list
-        self.assertEqual(call.args, ("artifact",))
-        self.assertEqual(
-            call.kwargs["metadata_fn"]()["name"],
-            "aot_export_requires_grad_mutation_fw_metadata",
-        )
-        self.assertIn("ViewAndMutationMeta", call.kwargs["payload_fn"]())
-
+        name = "aot_export_requires_grad_mutation_fw_metadata"
         with (
-            patch("torch._functorch.aot_autograd.trace_structured"),
-            patch.object(trace_log, "handlers", [logging.NullHandler()]),
+            self.assertLogs(trace_log, level=logging.DEBUG) as logs,
             self.assertRaisesRegex(
-                RuntimeError, "is logged to the structured trace"
+                RuntimeError, f"is logged to the structured trace as `{name}`"
             ) as cm,
         ):
             aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
         self.assertNotIn("rerun with TORCH_TRACE", str(cm.exception))
+        self.assertFwMetadataArtifact(logs.records, name)
 
         gm, _ = aot_export_module(mod, [inp], trace_joint=False)
         self.assertExpectedInline(
