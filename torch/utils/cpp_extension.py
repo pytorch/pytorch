@@ -1756,7 +1756,7 @@ def CUDAExtension(name, sources, *args, **kwargs):
                 hip_path = hipified_s_abs
             hipified_sources.add(hip_path)
 
-        sources = list(hipified_sources)
+        sources = sorted(hipified_sources)
 
     include_dirs += include_paths(device_type="cuda")
     kwargs['include_dirs'] = include_dirs
@@ -2585,7 +2585,7 @@ def _jit_compile(name,
                                     "as-is, which typically fails under ROCm.", source)
                             hipified_s_abs = s_abs
                         hipified_sources.add(hipified_s_abs)
-                    sources = list(hipified_sources)
+                    sources = sorted(hipified_sources)
 
                 _write_ninja_file_and_build_library(
                     name=name,
@@ -2989,7 +2989,7 @@ def _get_rocm_arch_flags(cflags: list[str] | None = None) -> list[str]:
                 device_arch = (device_properties.gcnArchName).split(":", 1)[0]
                 arch_set.add(device_arch)
 
-        archs = ";".join(arch_set)
+        archs = ";".join(sorted(arch_set))
 
         logger.warning(
             "The environment variable `PYTORCH_ROCM_ARCH` is not set, all archs for visible cards are included for compilation (%s).\n"
