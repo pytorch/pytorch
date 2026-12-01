@@ -193,6 +193,73 @@ class CPUReproTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "to be True"):
             compiled(torch.rand(10))
 
+    def test_exact_input_self_copy_skips_kernel(self):
+        # x.copy_(x) functionalizes to copy(x, x) then copy_(x, tmp). The
+        # compiled wrapper must not call a kernel, and the version still bumps.
+        def f(x):
+            x.copy_(x)
+
+        x = torch.arange(32.0)
+        expected = x.clone()
+        version = x._version
+        compiled = torch.compile(f, fullgraph=True)
+        _, code = run_and_get_cpp_code(compiled, x)
+        self.assertEqual(x, expected)
+        self.assertEqual(x._version, version + 1)
+        self.assertNotIn("cpp_fused_copy", code)
+
+        transposed = torch.arange(32.0).reshape(4, 8).t()
+        transposed_expected = transposed.clone()
+        transposed_version = transposed._version
+        _, transposed_code = run_and_get_cpp_code(
+            torch.compile(f, fullgraph=True), transposed
+        )
+        self.assertEqual(transposed, transposed_expected)
+        self.assertEqual(transposed._version, transposed_version + 1)
+        self.assertNotIn("cpp_fused_copy", transposed_code)
+
+        def copy_other(dst, src):
+            dst.copy_(src)
+
+        dst = torch.zeros(4)
+        src = torch.arange(4.0)
+        dst_version = dst._version
+        _, other_code = run_and_get_cpp_code(
+            torch.compile(copy_other, fullgraph=True), dst, src
+        )
+        self.assertEqual(dst, src)
+        self.assertEqual(dst._version, dst_version + 1)
+        self.assertIn("cpp_fused_copy", other_code)
+
+        def snapshot(x):
+            y = x.clone()
+            x.add_(1)
+            return y
+
+        base = torch.arange(4.0)
+        original = base.clone()
+        base_version = base._version
+        y = torch.compile(snapshot, fullgraph=True)(base)
+        self.assertEqual(y, original)
+        self.assertEqual(base, original + 1)
+        self.assertEqual(base._version, base_version + 1)
+
+        def self_then_add(x):
+            x.copy_(x)
+            x.add_(1)
+
+        z = torch.arange(4.0)
+        torch.compile(self_then_add, fullgraph=True)(z)
+        self.assertEqual(z, torch.arange(4.0) + 1)
+
+        def add_then_self(x):
+            x.add_(1)
+            x.copy_(x)
+
+        w = torch.arange(4.0)
+        torch.compile(add_then_self, fullgraph=True)(w)
+        self.assertEqual(w, torch.arange(4.0) + 1)
+
     def _check_interpolate_mutated_input_backward(
         self, fn, activation_memory_budget=1.0
     ):
