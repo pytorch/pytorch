@@ -174,6 +174,52 @@ POOL_BACKWARD_PARTIAL_FNS = {
 }
 
 
+# name -> (input shape with the channel dim set by the test, fn of the input).
+CHANNEL_SHARDED_FNS = {
+    "avg_pool1d": ((2, 0, 8), lambda t: F.avg_pool1d(t, 2)),
+    "max_pool1d": ((2, 0, 8), lambda t: F.max_pool1d(t, 2, return_indices=True)),
+    "adaptive_max_pool1d": ((2, 0, 8), lambda t: F.adaptive_max_pool1d(t, 3)),
+    "fractional_max_pool2d": (
+        (2, 0, 8, 8),
+        lambda t: F.fractional_max_pool2d(
+            t, 2, output_size=4, _random_samples=torch.full_like(t[:, :, 0, :2], 0.5)
+        ),
+    ),
+    "interpolate_nearest": ((2, 0, 4, 4), lambda t: F.interpolate(t, scale_factor=2)),
+    "interpolate_linear": (
+        (2, 0, 4),
+        lambda t: F.interpolate(t, scale_factor=2, mode="linear"),
+    ),
+    "interpolate_bilinear": (
+        (2, 0, 4, 4),
+        lambda t: F.interpolate(t, scale_factor=2, mode="bilinear"),
+    ),
+    "interpolate_trilinear": (
+        (2, 0, 3, 3, 3),
+        lambda t: F.interpolate(t, scale_factor=2, mode="trilinear"),
+    ),
+    "upsample_nearest2d_backward": (
+        (2, 0, 8, 8),
+        lambda g: aten.upsample_nearest2d_backward(g, [8, 8], [2, g.shape[1], 4, 4]),
+    ),
+    "upsample_linear1d_backward": (
+        (2, 0, 8),
+        lambda g: aten.upsample_linear1d_backward(g, [8], [2, g.shape[1], 4], False),
+    ),
+}
+
+
+def _channels_for(layout: str, world_size: int) -> int:
+    """A channel count that torch.chunk splits with an empty or an uneven last shard.
+
+    "empty" leaves the last rank no channels (6 on 4 ranks are split 2, 2, 2,
+    0; on 2 ranks only a single channel does), "uneven" gives it one channel.
+    """
+    if layout == "empty":
+        return 2 * world_size - 2 if world_size > 2 else 1
+    return 2 * world_size - 1
+
+
 BOOL_REDUCTION_OPINFOS = [op for op in op_db if op.name in ("any", "all")]
 
 
@@ -2560,6 +2606,7 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         inp_4d = torch.randn(8, 3, 16, 16, device=self.device_type)
         dt_4d = distribute_tensor(inp_4d, device_mesh, [Shard(0)])
 
+        dt_partial = dt_4d.redistribute(device_mesh, [Partial()])
         for op, args in [
             (torch.nn.functional.avg_pool2d, (3,)),
             (torch.nn.functional.adaptive_avg_pool2d, ((4, 4),)),
@@ -2568,6 +2615,14 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             result = op(dt_4d, *args)
             self.assertEqual(result.full_tensor(), expected)
             self.assertTrue(result.placements[0].is_shard(0))
+            # Average pooling is linear, so a Partial input stays Partial and
+            # every rank pools its own share without communication. This holds
+            # for adaptive_avg_pool too, although it has its own registration.
+            with CommDebugMode() as comm_mode:
+                result = op(dt_partial, *args)
+            self.assertEqual(result.full_tensor(), expected)
+            self.assertEqual(result.placements, (Partial(),))
+            self.assertEqual(comm_mode.get_total_counts(), 0)
 
         # Dual-output pooling (values + indices)
         for op, args, kwargs in [
@@ -2653,6 +2708,126 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(comm_mode.get_total_counts(), 1)
             self.assertFalse(dt_out.placements[0].is_partial())
         self.assertEqual(dt_out.full_tensor(), fn(g, x, idx))
+
+    @with_comms
+    @parametrize("name", list(POOL_BACKWARD_FNS))
+    @parametrize("batched", [True, False])
+    @parametrize("channels", ["empty", "uneven"])
+    def test_pooling_empty_channel_shard(self, name, batched, channels):
+        # Most pooling kernels reject an empty channel dim, and torch.chunk can
+        # leave the last rank no channels, so those ops gather such shards, while
+        # uneven non-empty ones stay sharded without communication. The forward
+        # of adaptive_avg_pool and both directions of adaptive pooling on
+        # unbatched inputs check only later dims, so they keep empty shards.
+        spatial_rank, fn = POOL_BACKWARD_FNS[name]
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (2,) * batched + (num_channels,) + (9,) * spatial_rank
+        channel_dim = 1 if batched else 0
+        x = torch.randn(*shape, device=self.device_type, requires_grad=True)
+        dt_x = distribute_tensor(x.detach(), device_mesh, [Shard(channel_dim)])
+        dt_x.requires_grad_()
+
+        out = fn(x)
+        out[0].sum().backward()
+        with CommDebugMode() as forward_comm_mode:
+            dt_out = fn(dt_x)
+        with CommDebugMode() as backward_comm_mode:
+            dt_out[0].sum().backward()
+
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        self.assertEqual(dt_x.grad.full_tensor(), x.grad)
+        adaptive_unbatched = name.startswith("adaptive") and not batched
+        keeps_shard = channels == "uneven" or adaptive_unbatched
+        if keeps_shard or name.startswith("adaptive_avg"):
+            self.assertEqual(forward_comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out[0].placements, (Shard(channel_dim),))
+        else:
+            one_gather = {funcol.all_gather_into_tensor: 1}
+            self.assertEqual(forward_comm_mode.get_comm_counts(), one_gather)
+            self.assertEqual(dt_out[0].placements, (Replicate(),))
+        # The backward strategies shard channels only if there are at least as
+        # many as ranks, so on 2 ranks the single channel of the "empty" layout
+        # is gathered even where the kernel would accept an empty shard.
+        if keeps_shard and num_channels >= self.world_size:
+            self.assertEqual(backward_comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_x.grad.placements, (Shard(channel_dim),))
+        else:
+            self.assertEqual(dt_x.grad.placements, (Replicate(),))
+
+        if batched and channels == "empty":
+            # Every pooling kernel accepts an empty batch dim, so a batch shard
+            # that leaves the last rank no rows is kept and the forward runs
+            # locally, unlike an empty channel shard.
+            xb = torch.randn(num_channels, 2, *shape[2:], device=self.device_type)
+            dt_xb = distribute_tensor(xb, device_mesh, [Shard(0)])
+            with CommDebugMode() as batch_comm_mode:
+                dt_outb = fn(dt_xb)
+            self.assertEqual(dt_outb[0].full_tensor(), fn(xb)[0])
+            self.assertEqual(dt_outb[0].placements, (Shard(0),))
+            self.assertEqual(batch_comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    @parametrize("name", list(CHANNEL_SHARDED_FNS))
+    @parametrize("channels", ["empty", "uneven"])
+    def test_spatial_ops_empty_channel_shard(self, name, channels):
+        # Like 2d and 3d pooling, 1d and fractional max pooling and the
+        # upsampling forward ops reject an empty channel dim, so channel shards
+        # that leave the last rank empty are gathered, while uneven non-empty
+        # ones stay sharded without communication. The upsampling backward ops
+        # accept an empty channel dim and keep such shards, as long as there
+        # are at least as many channels as ranks.
+        shape, fn = CHANNEL_SHARDED_FNS[name]
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (shape[0], num_channels, *shape[2:])
+        x = torch.randn(*shape, device=self.device_type)
+        dt_x = distribute_tensor(x, device_mesh, [Shard(1)])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = fn(dt_x)
+        out = fn(x)
+        if isinstance(out, torch.Tensor):
+            out, dt_out = [out], [dt_out]
+        for o, dt_o in zip(out, dt_out, strict=True):
+            self.assertEqual(dt_o.full_tensor(), o)
+        keeps_empty = name.endswith("_backward") and num_channels >= self.world_size
+        if channels == "uneven" or keeps_empty:
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out[0].placements, (Shard(1),))
+        else:
+            collectives = set(comm_mode.get_comm_counts())
+            self.assertEqual(collectives, {funcol.all_gather_into_tensor})
+            self.assertEqual(dt_out[0].placements, (Replicate(),))
+
+    @with_comms
+    @parametrize("spatial_rank", [2, 3])
+    @parametrize("channels", ["empty", "uneven"])
+    def test_max_unpool_empty_channel_shard(self, spatial_rank, channels):
+        # max_unpool rejects an empty channel dim like pooling does. The pooled
+        # values and indices are computed densely and sharded on the channel dim
+        # here, so that max_unpool itself, not max_pool, sees an empty shard.
+        device_mesh = self.build_device_mesh()
+        num_channels = _channels_for(channels, self.world_size)
+        shape = (2, num_channels) + (4,) * spatial_rank
+        x = torch.randn(*shape, device=self.device_type)
+        pool = getattr(F, f"max_pool{spatial_rank}d")
+        unpool = getattr(F, f"max_unpool{spatial_rank}d")
+        values, indices = pool(x, 2, return_indices=True)
+        dt_values = distribute_tensor(values, device_mesh, [Shard(1)])
+        dt_indices = distribute_tensor(indices, device_mesh, [Shard(1)])
+
+        with CommDebugMode() as comm_mode:
+            dt_out = unpool(dt_values, dt_indices, 2)
+        self.assertEqual(dt_out.full_tensor(), unpool(values, indices, 2))
+        if channels == "uneven":
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(dt_out.placements, (Shard(1),))
+        else:
+            two_gathers = {funcol.all_gather_into_tensor: 2}
+            self.assertEqual(comm_mode.get_comm_counts(), two_gathers)
+            self.assertEqual(dt_out.placements, (Replicate(),))
 
     @with_comms
     @skip_unless_torch_gpu
