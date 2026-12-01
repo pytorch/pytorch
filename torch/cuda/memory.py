@@ -1694,75 +1694,38 @@ def _route_capture_allocations(
 ):
     r"""Make a CUDA graph capture's tensor allocations from ``allocator`` (private).
 
-    Open it before the capture begins, with the pool the capture uses, and end it after the
-    capture ends::
+    Open it before a capture into ``pool`` begins and end it after the capture ends::
 
         pool = torch.cuda.graph_pool_handle()
         with torch.cuda.memory._route_capture_allocations(allocator, pool):
             with torch.cuda.graph(g, pool=pool):
                 fn()
 
-    While it is open, the tensor allocations made through the CUDA caching allocator that it
-    would place into ``pool`` for the capture into ``pool`` on the current device (including
-    ``resize_`` of storages, from any thread) are made by ``allocator`` at their exact size, one
-    call per allocation. Everything else keeps using the caching allocator: raw allocations
-    (:func:`~torch.cuda.caching_allocator_alloc`), eager code, other devices,
-    :func:`~torch.cuda.use_mem_pool` scopes opened inside the capture (:class:`~torch.cuda.MemPool`
-    pools, NCCL and symmetric memory), and the few internal paths that allocate through
-    ``c10::GetAllocator(kCUDA)``.
-
-    The allocator gets ``alloc_fn(size, device, stream)``, which must return a 256-byte aligned
-    address (not checked; ``None`` raises :class:`torch.OutOfMemoryError`), runs in relaxed capture mode and
-    must not allocate CUDA memory through PyTorch, and ``free_fn(ptr, size, device, stream)`` as
-    soon as the allocation dies, in order, during the capture or after it. The graph keeps using
-    memory freed during the capture, so the allocator must not hand it out outside the graph
-    until the graph is destroyed. :meth:`~torch.Tensor.record_stream` on its memory while it is
-    open goes to the allocator; afterwards it is ignored. Its memory is not counted in
-    the memory statistics or snapshots. ``_lazy_clone`` of its tensors is not supported.
-
-    While it is open, a routing allocator is made current with :func:`change_current_allocator` (and the
-    previous one again after it). Besides the capture's allocations, it forwards the calls the
-    capture and the code inside it make (the capture's bookkeeping and pool scopes, raw
-    allocations, MemPools and their options, cross-device copies and peer access, statistics) to
-    the caching allocator. Others do nothing (e.g. :func:`~torch.cuda.empty_cache`, which
-    :class:`torch.cuda.graph` calls before the capture: call it before opening this instead), or
-    are not supported and raise, e.g. memory snapshots or history,
-    :func:`~torch.cuda.reset_peak_memory_stats`, ``cacheInfo`` (cuDNN benchmark mode) and the
-    snapshot and trace tracker of NCCL memory-pool registration. Warming up the captured code
-    before the capture, as for any capture, makes those calls before routing opens.
-
-    One at a time, and it requires the native caching allocator. When it ends without an
-    exception in flight, it raises if no capture into ``pool`` began on the current device while
-    it was open, or if another CUDA graph capture began or ended meanwhile (e.g. a conditional
-    node, or a capture on another thread), which is not supported yet. The capture itself ends
-    normally either way.
+    While it is open, a router is the current allocator. Tensor allocations that the caching
+    allocator would place into ``pool`` go to ``allocator`` at their exact size; everything else
+    (eager code, other streams and devices, raw allocations, :func:`~torch.cuda.use_mem_pool`
+    scopes inside the capture) stays with the caching allocator. ``alloc_fn(size, device, stream)``
+    must return a 256-byte aligned address (``None`` raises :class:`torch.OutOfMemoryError`) and
+    must not call ``cudaMalloc`` or synchronize; ``free_fn`` is called as soon as an allocation
+    dies, and the graph keeps using memory freed during the capture until it is destroyed.
+    :meth:`~torch.Tensor.record_stream` on its memory while routing goes to ``allocator``;
+    afterwards it is ignored. Calls the router does not forward, such as
+    :func:`~torch.cuda.empty_cache` and memory snapshots, do nothing or raise.
+    Requires the native caching allocator; conditional nodes inside the capture are not
+    supported yet and raise when it ends.
     """
     if isinstance(allocator, _CUDAAllocator):
         allocator = allocator.allocator()
-    previous = _get_current_allocator()
-    routing = torch._C._cuda_armCaptureRouting(allocator, pool)
+    torch._C._cuda_beginCaptureRouting(allocator, pool)
     try:
-        change_current_allocator(_CUDAAllocator(routing))
-        try:
-            yield
-        finally:
-            change_current_allocator(previous)
+        yield
     finally:
-        routed_capture, other_capture = torch._C._cuda_disarmCaptureRouting()
+        conditional = torch._C._cuda_endCaptureRouting()
     # (reached only without an exception in flight)
-    if not routed_capture:
+    if conditional:
         raise RuntimeError(
-            "no CUDA graph capture into the routed pool began on the routing "
-            "device while its allocations were routed "
-            "(torch.cuda.memory._route_capture_allocations): open it around "
-            "torch.cuda.graph(g, pool=pool), with the same pool, on the same device"
-        )
-    if other_capture:
-        raise RuntimeError(
-            "another CUDA graph capture (e.g. a conditional node, or a capture on "
-            "another thread) began or ended while a capture's allocations were "
-            "routed (torch.cuda.memory._route_capture_allocations), which is not "
-            "supported yet"
+            "conditional nodes (nested captures) inside a capture whose allocations are "
+            "routed (torch.cuda.memory._route_capture_allocations) are not supported yet"
         )
 
 

@@ -804,16 +804,10 @@ torch.cuda.memory.change_current_allocator(new_alloc)
 ```
 
 ```{note}
-When swapping the allocator after memory has been allocated, memory from a
-pluggable allocator is freed through whichever allocator is current when it is
-freed, which may be the native caching allocator (it cannot free that memory).
-Do not swap while a CUDA graph capture or a `use_mem_pool` scope is open. So:
-
-- A pluggable allocator may receive frees of memory allocated before it became current.
-- Memory it allocates may be freed after it is swapped away. To work around this,
-  return a deleter that frees to itself instead of the current allocator.
-- An allocator should not be deleted while storages it made are alive; they keep
-  a pointer to it.
+After swapping, memory from a pluggable allocator is freed through whichever
+allocator is current when it is freed, possibly the native caching allocator.
+Do not swap while a CUDA graph capture or a `use_mem_pool` scope is open. See
+{func}`~torch.cuda.memory.change_current_allocator`.
 ```
 
 <!-- cublas-workspaces -->

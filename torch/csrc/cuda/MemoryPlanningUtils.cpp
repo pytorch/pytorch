@@ -89,44 +89,39 @@ void vmmRelease(Handle handle) {
   C10_CUDA_DRIVER_CHECK_WARN(driver().cuMemRelease_(handle), "cuMemRelease");
 }
 
-// The graph `stream` is capturing into and the nodes that work issued next on
-// it would depend on; (0, []) if it is not being captured.
-std::pair<uintptr_t, std::vector<uintptr_t>> streamCaptureInfo(
-    uintptr_t stream) {
+#if CUDA_VERSION >= 13000
+#define STREAM_GET_CAPTURE_INFO cudaStreamGetCaptureInfo
+#else
+#define STREAM_GET_CAPTURE_INFO cudaStreamGetCaptureInfo_v3
+#endif
+
+// Edge data is requested from the graph queries below only so that they do not
+// fail as lossy on edges that carry it; it is not used: every edge counts as
+// ordering.
+
+// The nodes that work issued next on `stream` would depend on; [] if it is not
+// being captured.
+std::vector<uintptr_t> streamCaptureInfo(uintptr_t stream) {
   cudaStreamCaptureStatus status{};
-  cudaGraph_t graph = nullptr;
   const cudaGraphNode_t* deps = nullptr;
-  // Edge data is requested only so that the query does not fail as lossy on
-  // edges that carry it; it is not used: every edge counts as ordering.
   const cudaGraphEdgeData* edge_data = nullptr;
   size_t num_deps = 0;
-#if CUDA_VERSION >= 13000
-  C10_CUDA_CHECK(cudaStreamGetCaptureInfo(
+  C10_CUDA_CHECK(STREAM_GET_CAPTURE_INFO(
       reinterpret_cast<cudaStream_t>(stream),
       &status,
       nullptr,
-      &graph,
-      &deps,
-      &edge_data,
-      &num_deps));
-#else
-  C10_CUDA_CHECK(cudaStreamGetCaptureInfo_v3(
-      reinterpret_cast<cudaStream_t>(stream),
-      &status,
       nullptr,
-      &graph,
       &deps,
       &edge_data,
       &num_deps));
-#endif
   if (status != cudaStreamCaptureStatusActive) {
-    return {0, {}};
+    return {};
   }
   std::vector<uintptr_t> nodes(num_deps);
   for (size_t i = 0; i < num_deps; ++i) {
     nodes[i] = reinterpret_cast<uintptr_t>(deps[i]);
   }
-  return {reinterpret_cast<uintptr_t>(graph), std::move(nodes)};
+  return nodes;
 }
 
 size_t graphEdges(
@@ -163,8 +158,6 @@ graphTopology(uintptr_t graph) {
   }
   size_t num_edges = graphEdges(g, nullptr, nullptr, nullptr, 0);
   std::vector<cudaGraphNode_t> from(num_edges), to(num_edges);
-  // (requested only so that the query does not fail on edges that carry data;
-  // not used: every edge counts as ordering)
   std::vector<cudaGraphEdgeData> edge_data(num_edges);
   if (num_edges != 0) {
     num_edges =
@@ -190,31 +183,17 @@ graphTopology(uintptr_t graph) {
 void initMemoryPlanningUtilsBindings(PyObject* module) {
 #if !defined(USE_ROCM)
   auto m = py::handle(module).cast<py::module>();
-  m.def("_cuda_vmmGranularity", &vmmGranularity, py::arg("device"));
-  m.def("_cuda_vmmCreate", &vmmCreate, py::arg("nbytes"), py::arg("device"));
-  m.def("_cuda_vmmAddressReserve", &vmmAddressReserve, py::arg("nbytes"));
-  m.def(
-      "_cuda_vmmMap",
-      &vmmMap,
-      py::arg("ptr"),
-      py::arg("nbytes"),
-      py::arg("handle"));
-  m.def(
-      "_cuda_vmmSetAccess",
-      &vmmSetAccess,
-      py::arg("ptr"),
-      py::arg("nbytes"),
-      py::arg("device"));
-  m.def("_cuda_vmmUnmap", &vmmUnmap, py::arg("ptr"), py::arg("nbytes"));
-  m.def(
-      "_cuda_vmmAddressFree",
-      &vmmAddressFree,
-      py::arg("ptr"),
-      py::arg("nbytes"));
-  m.def("_cuda_vmmRelease", &vmmRelease, py::arg("handle"));
-  m.def("_cuda_streamCaptureInfo", &streamCaptureInfo, py::arg("stream"));
-  m.def("_cuda_graphSize", &graphSize, py::arg("graph"));
-  m.def("_cuda_graphTopology", &graphTopology, py::arg("graph"));
+  m.def("_cuda_vmmGranularity", &vmmGranularity);
+  m.def("_cuda_vmmCreate", &vmmCreate);
+  m.def("_cuda_vmmAddressReserve", &vmmAddressReserve);
+  m.def("_cuda_vmmMap", &vmmMap);
+  m.def("_cuda_vmmSetAccess", &vmmSetAccess);
+  m.def("_cuda_vmmUnmap", &vmmUnmap);
+  m.def("_cuda_vmmAddressFree", &vmmAddressFree);
+  m.def("_cuda_vmmRelease", &vmmRelease);
+  m.def("_cuda_streamCaptureInfo", &streamCaptureInfo);
+  m.def("_cuda_graphSize", &graphSize);
+  m.def("_cuda_graphTopology", &graphTopology);
 #endif
 }
 
