@@ -48,7 +48,16 @@ def _common_supported(
     return True
 
 
-def _fused_rms_norm_fwd_perf_wins(rows_m: int, n: int) -> bool:
+def _fused_rms_norm_fwd_perf_wins(rows_m: int, n: int, itemsize: int) -> bool:
+    if n < 4096:
+        # Tuned on gfx950 (MI355X) for eager calls. A FlyDSL launch occupies
+        # the host for about 14 us, twice an ATen one, so short calls stay on
+        # ATen. These bounds admit shapes that gain 1.15x or more.
+        if n <= 512:
+            return rows_m >= 24576
+        # float32 is left to ATen: for n a multiple of 4 it gains at most
+        # 1.45x here and 1.1x in a training step.
+        return itemsize == 2 and rows_m >= (8192 if n >= 2048 else 16384)
     # Tuned on gfx950 (MI355) at rows_m=2048. 114688 is the last N where all
     # three dtypes still beat aten (1.15x-1.19x)
     return (
@@ -73,7 +82,7 @@ def _fused_rms_norm_cond(
     # fail the perf gate. Guard n > 0 above so numel() // n never raises;
     # the eager router does not swallow cond exceptions.
     rows_m = input.numel() // n
-    if not _fused_rms_norm_fwd_perf_wins(rows_m, n):
+    if not _fused_rms_norm_fwd_perf_wins(rows_m, n, input.element_size()):
         return False
     if not _common_supported(input, n, weight):
         return False

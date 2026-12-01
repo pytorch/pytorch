@@ -1,6 +1,6 @@
-"""FlyDSL plain RMSNorm forward kernel and its PyTorch wrapper.
+"""FlyDSL plain RMSNorm forward kernels and their PyTorch wrapper.
 
-The kernel builder below is specialized per (N, dtype, arch) and compiled on
+The kernel builders below are specialized per (N, dtype, arch) and compiled on
 first dispatch; flydsl_rmsnorm_impl.py owns the dispatcher predicate that
 decides when it is worth using over ATen.
 """
@@ -27,6 +27,11 @@ FLYDSL_DTYPE_CONFIGS = {
     "f16": (fx.Float16, 16),
     "bf16": (fx.BFloat16, 16),
 }
+
+# Rows of up to this many bytes use the small-N kernel, which puts several
+# rows in a block. Wider rows get a block each. On gfx950 the two kernels
+# cross between 3600 and 3900 bytes in all three dtypes.
+SMALL_N_MAX_ROW_BYTES = 3840
 
 
 def _get_warp_size(arch: str) -> int:
@@ -255,6 +260,160 @@ def _build_rmsnorm_module(
     return launch_rmsnorm
 
 
+def _uses_small_n_kernel(n: int, dtype_str: str) -> bool:
+    return n * (_dtype_config(dtype_str)[1] // 8) <= SMALL_N_MAX_ROW_BYTES
+
+
+def _small_n_geometry(n: int, warp_size: int) -> tuple[int, int]:
+    """Rows per block and threads per row of the small-N kernel.
+
+    A block holds 32 rows of up to 512 elements or 16 wider rows. A row gets
+    as many threads as fit in a 1024-thread block, up to one wave, so that its
+    sum never leaves the wave.
+    """
+    rows_per_block = 32 if n <= 512 else 16
+    threads_per_row = min(warp_size, 1024 // rows_per_block)
+    return rows_per_block, threads_per_row
+
+
+def _build_rmsnorm_small_n_module(
+    N: int,
+    dtype_str: str,
+    arch: str,
+):
+    """Forward with several rows per block and one wave or less per row.
+
+    Same two passes as the one-row-per-block kernel above. A row's threads all
+    sit in one wave, so they reduce with wave shuffles alone and the kernel has
+    no shared memory and no barrier.
+    """
+    WARP_SIZE = _get_warp_size(arch)
+    rows_per_block, threads_per_row = _small_n_geometry(N, WARP_SIZE)
+    block_threads = rows_per_block * threads_per_row
+
+    _, elem_bits = _dtype_config(dtype_str)
+    vec_width = 128 // elem_bits
+    full_vecs = N // vec_width
+    vec_steps = (full_vecs + threads_per_row - 1) // threads_per_row
+    scalar_tail_start = full_vecs * vec_width
+    # Fewer than vec_width elements, so one thread each is enough.
+    scalar_tail_elems = N - scalar_tail_start
+
+    @flyc.kernel(known_block_size=[block_threads, 1, 1])
+    def rmsnorm_small_n_kernel(
+        Input: fx.Tensor,
+        Gamma: fx.Tensor,
+        Output: fx.Tensor,
+        Rstd: fx.Tensor,
+        MIn: fx.Int32,
+        Eps: fx.Float32,
+    ):
+        bid = fx.block_idx.x
+        tid = fx.thread_idx.x
+        lane = tid % threads_per_row
+        row = bid * rows_per_block + tid // threads_per_row
+
+        # The last block may hold fewer rows than rows_per_block.
+        if row < MIn:
+            elem_dtype = _dtype_config(dtype_str)[0]
+            n_float = float(N)
+            c_zero_f = fx.Float32(0.0)
+
+            Input_buf = fx.rocdl.make_buffer_tensor(Input)
+            Output_buf = fx.rocdl.make_buffer_tensor(Output)
+            Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
+
+            row_in = Input_buf[row, None]
+            row_out = Output_buf[row, None]
+
+            copy_atom_v = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), elem_bits)
+            vec_layout = fx.make_layout(vec_width, 1)
+            in_div = fx.logical_divide(row_in, vec_layout)
+            out_vec_div = fx.logical_divide(row_out, vec_layout)
+            gamma_vec_div = fx.logical_divide(Gamma_buf, vec_layout)
+
+            def row_reduce_add(x):
+                w = x
+                for _sh_exp in range_constexpr(int(math.log2(threads_per_row))):
+                    off = threads_per_row // (2 << _sh_exp)
+                    w += gpu.shuffle_xor(w, off, threads_per_row)
+                return w
+
+            thread_sumsq = c_zero_f
+            in_local = []
+            tail_x = c_zero_f
+
+            for step in range_constexpr(vec_steps):
+                vec_idx = lane + step * threads_per_row
+                is_valid = vec_idx < full_vecs
+                vec_idx_safe = is_valid.select(vec_idx, 0)
+                vec = _load_vec(
+                    copy_atom_v, vec_width, elem_dtype, in_div, vec_idx_safe
+                )
+                in_local.append(vec)
+                x = vec.to(fx.Float32)
+                for elem_i in range_constexpr(vec_width):
+                    x_elem = x[elem_i]
+                    x_sumsq = is_valid.select(x_elem * x_elem, c_zero_f)
+                    thread_sumsq = thread_sumsq + x_sumsq
+
+            if const_expr(scalar_tail_elems > 0):
+                tail_valid = lane < scalar_tail_elems
+                tail_idx = scalar_tail_start + lane
+                tail_x_e = row_in[tail_valid.select(tail_idx, 0)]
+                tail_x = _to_f32(dtype_str, tail_x_e)
+                thread_sumsq = thread_sumsq + tail_valid.select(
+                    tail_x * tail_x, c_zero_f
+                )
+
+            sum_sq = row_reduce_add(thread_sumsq)
+            rrms = fmath.rsqrt(sum_sq / n_float + Eps, fastmath="fast")
+
+            # The fused ATen contract returns this value for backward.
+            if lane == 0:
+                Rstd[row] = rrms
+
+            for step in range_constexpr(vec_steps):
+                vec_idx = lane + step * threads_per_row
+                if vec_idx < full_vecs:
+                    g = _load_vec(
+                        copy_atom_v, vec_width, elem_dtype, gamma_vec_div, vec_idx
+                    ).to(fx.Float32)
+                    x = in_local[step].to(fx.Float32)
+                    y = (x * rrms) * g
+                    out_e = _to_elem(dtype_str, elem_dtype, y)
+                    _store_vec(
+                        copy_atom_v, vec_width, elem_dtype, out_e, out_vec_div, vec_idx
+                    )
+
+            if const_expr(scalar_tail_elems > 0):
+                tail_valid = lane < scalar_tail_elems
+                tail_idx = scalar_tail_start + lane
+                if tail_valid:
+                    g = _to_f32(dtype_str, Gamma_buf[tail_idx])
+                    y = (tail_x * rrms) * g
+                    row_out[tail_idx] = _to_elem(dtype_str, elem_dtype, y)
+
+    @flyc.jit
+    def launch_rmsnorm_small_n(
+        Input: fx.Tensor,
+        Gamma: fx.Tensor,
+        Output: fx.Tensor,
+        Rstd: fx.Tensor,
+        m_in: fx.Int32,
+        eps: fx.Float32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        launcher = rmsnorm_small_n_kernel(Input, Gamma, Output, Rstd, m_in, eps)
+        launcher.launch(
+            grid=((m_in + rows_per_block - 1) // rows_per_block, 1, 1),
+            block=(block_threads, 1, 1),
+            stream=stream,
+        )
+
+    return launch_rmsnorm_small_n
+
+
 @instrumented_flydsl_cache(
     "aten::_fused_rms_norm",
     key_fn=lambda n, dtype, arch, backend, device_index, *a, **k: (
@@ -276,7 +435,11 @@ def _compile_rmsnorm_fwd(
     # module/function handles and must be cached per device.
     del backend, device_index
     input_2d, weight, output_2d, rstd, rows_m, eps, stream = compile_args
-    launch = _build_rmsnorm_module(n, dtype, arch)
+    # The choice depends on (n, dtype) alone, which the cache key already holds.
+    if _uses_small_n_kernel(n, dtype):
+        launch = _build_rmsnorm_small_n_module(n, dtype, arch)
+    else:
+        launch = _build_rmsnorm_module(n, dtype, arch)
     return flyc.compile(
         launch,
         make_compile_arg(input_2d, read_only=True),
