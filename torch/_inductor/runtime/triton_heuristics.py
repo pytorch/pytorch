@@ -2053,7 +2053,11 @@ class CachingAutotuner(KernelInterface):
 
         autotuning_inputs_log.debug("=" * 60)
 
-    def benchmark_all_configs(self, *args, **kwargs):
+    def benchmark_all_configs(self, *args, keep_launchers=False, **kwargs):
+        """Time every launcher and return the timings. Losing static launchers
+        are closed during the race unless ``keep_launchers`` is set; with
+        ``reduction_rule_group``, the best launcher in the rule's R0_BLOCK group
+        stays loaded too."""
         with (
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
@@ -2074,18 +2078,38 @@ class CachingAutotuner(KernelInterface):
             timings = {}
             best_launcher = None
             best_timing = float("inf")
+            # With reduction_rule_group, the best launcher in the rule's R0
+            # group stays loaded too: _pick_best_launcher may keep it.
+            group_r0 = self._rule_group_r0()
+            best_in_group = None
+            close = (
+                (lambda launcher: None)
+                if keep_launchers
+                else self._close_static_launcher
+            )
             for launcher in self.launchers:
                 timing = self.bench(launcher, *args, **kwargs)
                 timings[launcher] = timing
                 # Close losing static launchers eagerly so exhaustive autotuning
                 # keeps only the current winner and candidate modules loaded.
+                keep = False
                 if best_launcher is None or timing < best_timing:
-                    if best_launcher is not None:
-                        self._close_static_launcher(best_launcher)
+                    if best_launcher is not None and best_launcher is not best_in_group:
+                        close(best_launcher)
                     best_launcher = launcher
                     best_timing = timing
-                else:
-                    self._close_static_launcher(launcher)
+                    keep = True
+                if (
+                    group_r0 is not None
+                    and launcher.config.kwargs.get("R0_BLOCK") == group_r0
+                    and (best_in_group is None or timing < timings[best_in_group])
+                ):
+                    if best_in_group is not None and best_in_group is not best_launcher:
+                        close(best_in_group)
+                    best_in_group = launcher
+                    keep = True
+                if not keep:
+                    close(launcher)
 
             for k, v in timings.items():
                 self.coordesc_tuner.cache_benchmark_result(k.config, v)
@@ -2168,7 +2192,7 @@ class CachingAutotuner(KernelInterface):
                     best_time,
                 )
 
-        best_launcher = builtins.min(timings, key=timings.get)
+        best_launcher = self._pick_best_launcher(timings)
         self._keep_launcher(best_launcher)
         self.autotune_time_taken_ns = (
             self.precompile_time_taken_ns + benchmark_time_taken_ns
@@ -2197,6 +2221,34 @@ class CachingAutotuner(KernelInterface):
                 ),
                 triton_cache_hash=launcher.cache_hash,
             )
+
+    def _rule_group_r0(self) -> int | None:
+        """R0_BLOCK of the ``reduction_rule_group`` group of a looped reduction,
+        recorded by ``_add_reduction_group_starts`` when it added the group's
+        starts; None for every other kernel."""
+        if self.heuristic_type != HeuristicType.REDUCTION:
+            return None
+        return self.inductor_meta.get("reduction_rule_group_r0")
+
+    def _pick_best_launcher(self, timings):
+        """The fastest launcher. With ``reduction_rule_group``, the fastest one in
+        the rule's R0_BLOCK group, unless a launcher outside the group is faster
+        by more than 10%."""
+        best = builtins.min(timings, key=timings.get)
+        r0 = self._rule_group_r0()
+        if r0 is None:
+            return best
+        group = [
+            launcher
+            for launcher, t in timings.items()
+            if launcher.config.kwargs.get("R0_BLOCK") == r0 and t != float("inf")
+        ]
+        if not group:
+            return best
+        in_group = builtins.min(group, key=timings.get)
+        if timings[in_group] > timings[best] * (1 + _RULE_GROUP_MARGIN):
+            return best
+        return in_group
 
     def _combo_sequential_autotune(self, launcher, *args, **kwargs):
         """
@@ -5463,6 +5515,9 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+# A launcher outside the rule's R0_BLOCK group replaces the best one inside it
+# only when it is faster by more than this fraction.
+_RULE_GROUP_MARGIN = 0.1
 # The group's 1-warp start is raced only for rows of at most this many elements
 # (size hint).
 _RULE_GROUP_ONE_WARP_MAX_R = 64
@@ -5494,7 +5549,8 @@ def _add_reduction_group_starts(
     persistent: bool,
 ) -> list[Config]:
     """With ``reduction_rule_group``, add configs inside the rule's R0_BLOCK
-    group to ``configs`` so the first call races them against Inductor's own.
+    group to ``configs`` so the first call races them against Inductor's own
+    (``CachingAutotuner._pick_best_launcher`` prefers that group).
     Batch-invariant kernels keep their candidates: the starts depend on the
     row count, which their candidates must not."""
     if (
@@ -5523,6 +5579,8 @@ def _add_reduction_group_starts(
     strict_rblock = inductor_meta.get("strict_reduction_rblock")
     if strict_rblock is not None and starts[0].R0_BLOCK not in (None, strict_rblock):
         return configs
+    if not persistent:
+        inductor_meta["reduction_rule_group_r0"] = starts[0].R0_BLOCK
     return unique_configs(
         [*configs, *(_ranked_to_config(configs[0], s) for s in starts)]
     )
