@@ -687,6 +687,95 @@ class TestMaxAutotune(TestCase):
             c_actual, torch.addmm(bias, a, b), atol=1e-2, rtol=1e-2
         )
 
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    def test_max_autotune_xpu_bmm_templates(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        B, M, N, K = 8, 128, 256, 128
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+
+        with (
+            fresh_cache(),
+            mock.patch(
+                "torch.xpu._utils.get_xpu_arch",
+                return_value=XPUArch.Xe2,
+            ),
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "triton.native_matmul": False,
+                    "test_configs.autotune_choice_name_regex": template,
+                }
+            ),
+        ):
+            c_actual, code = run_and_get_code(
+                torch.compile(lambda x, y: torch.bmm(x, y)), a, b
+            )
+
+        # The rank-3 descriptor and the persistent loop are what these templates add;
+        # a plain pointer fallback would still be numerically correct.
+        FileCheck().check("triton_tem_fused_bmm").check(
+            "tl.make_tensor_descriptor"
+        ).check("tl.load_tensor_descriptor").run(code[0])
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU mm templates")
+    @unittest.skipIf(not has_triton_stable_tma_api(), "Need tensor descriptors")
+    @parametrize("template", ("bmm_xpu_persistent", "bmm_xpu_non_persistent"))
+    def test_max_autotune_xpu_bmm_templates_block_k_fits_k(self, template: str):
+        from torch.xpu._utils import XPUArch
+
+        # Both pools hold BLOCK_K entries wider than this K. A block wider than K
+        # makes every descriptor load step (BLOCK_K - K) * dtype_size bytes past the
+        # end of each row - 96 bytes per row at K=80 with BLOCK_K=128 - which reset
+        # the GPU (DEVICE_LOST) while these templates were being brought up. Such
+        # blocks must never be offered.
+        B, M, N, K = 8, 128, 256, 80
+        a = torch.randn((B, M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((B, K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        descriptions: list[str] = []
+
+        def record_choices(choices):
+            for choice in choices:
+                if choice.name.startswith("triton_bmm_"):
+                    descriptions.append(choice.description)
+            return choices
+
+        add_preprocessing_fn(record_choices)
+        try:
+            torch._dynamo.reset()
+            with (
+                fresh_cache(),
+                mock.patch(
+                    "torch.xpu._utils.get_xpu_arch",
+                    return_value=XPUArch.Xe2,
+                ),
+                config.patch(
+                    {
+                        "max_autotune": True,
+                        "triton.native_matmul": False,
+                        "test_configs.autotune_choice_name_regex": template,
+                    }
+                ),
+            ):
+                c_actual = torch.compile(lambda x, y: torch.bmm(x, y))(a, b)
+        finally:
+            clear_preprocessing_fns(clear_defaults=False)
+
+        self.assertTrue(descriptions)
+        block_ks = [
+            int(m) for d in descriptions for m in re.findall(r"BLOCK_K=(\d+)", d)
+        ]
+        self.assertTrue(block_ks)
+        self.assertFalse(
+            [bk for bk in block_ks if bk > K],
+            f"offered BLOCK_K wider than K={K}: {sorted(set(block_ks))}",
+        )
+        torch.testing.assert_close(c_actual, torch.bmm(a, b), atol=1e-2, rtol=1e-2)
+
     def test_use_triton_tma_template_rejects_descriptor_shapes_exceeding_int32(self):
         from torch._inductor.utils import use_triton_tma_template
 
