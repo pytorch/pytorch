@@ -3405,6 +3405,21 @@ class CppVecKernel(CppKernel):
                 for i in range(self.reduction_depth + 1, len(self.itervars)):
                     index = index * self.ranges[i] + self.itervars[i]
                 index_horizontal_reduction = horizontal_reduction
+                if argmax_or_argmin and horizontal_reduction:
+                    index_stride = sympy_product(self.ranges[self.tiling_idx + 1 :])
+                    if not V.graph.sizevars.statically_known_equals(index_stride, 1):
+                        adjusted_index = self._adjust_argreduce_index(index)
+                        base_idx = self.cse.generate(
+                            self.compute,
+                            cexpr_index(adjusted_index),
+                            dtype=torch.int64,
+                        )
+                        if not isinstance(base_idx, CppCSEVariable):
+                            raise AssertionError(
+                                "expected isinstance(base_idx, CppCSEVariable)"
+                            )
+                        index = self.arange(base_idx, index_stride)
+                        index_horizontal_reduction = False
             kwargs = {
                 "next_value": value,
                 "index": index,
@@ -3573,14 +3588,19 @@ class CppVecKernel(CppKernel):
         vec_var.is_vec = True
         return vec_var
 
-    def arange(self, index: CppCSEVariable, stride: sympy.Symbol) -> CppCSEVariable:
+    def arange(self, index: CppCSEVariable, stride: int | sympy.Expr) -> CppCSEVariable:
         if index.is_vec:
             raise AssertionError("expected not index.is_vec")
         if index.dtype is None:
             raise AssertionError("expected index.dtype is not None")
+        stride_str = (
+            f"{stride}"
+            if isinstance(stride, (int, sympy.Integer))
+            else cexpr_index(self.rename_indexing(stride))
+        )
         csevar = self.cse.generate(
             self.compute,
-            f"{self._get_vec_type(index.dtype)}::arange({index}, {stride})",
+            f"{self._get_vec_type(index.dtype)}::arange({index}, {stride_str})",
         )
         if not isinstance(csevar, CppCSEVariable):
             raise AssertionError("expected isinstance(csevar, CppCSEVariable)")
