@@ -477,9 +477,16 @@ def contiguous_last_dim(x):
         base = x.data.unwrap_view()
         if isinstance(base, StorageBox) and not isinstance(base.data, Buffer):
             base.realize()
-        if isinstance(base, StorageBox) and isinstance(base.data, ComputedBuffer):
-            # settle the base as decide_layout would; the view's strides are then final
-            base.data.decide_layout()
+        hint = x.maybe_get_stride_hint()
+        if (
+            isinstance(base, StorageBox)
+            and isinstance(base.data, ComputedBuffer)
+            and hint
+            and hint[-1] == 1
+        ):
+            # freeze in the provisional order, as realizing the view for the
+            # template would; otherwise the tail below may still reorder the base
+            base.data.freeze_layout()
             strides = x.maybe_get_stride()
             if strides and strides[-1] == 1:
                 return x
@@ -487,14 +494,9 @@ def contiguous_last_dim(x):
     if strides and strides[-1] == 1:
         if isinstance(x.maybe_get_layout(), (FixedLayout, NonOwningLayout)):
             return x
-    else:
-        sizes = x.get_size()
-        strides = (
-            infer_dense_strides(sizes, strides)
-            if strides
-            else FlexibleLayout.contiguous_strides(sizes)
-        )
-    return ExternKernel.require_exact_strides(x, strides, allow_padding=True)
+        return ExternKernel.require_exact_strides(x, strides, allow_padding=True)
+    contiguous_stride_order = list(reversed(range(len(x.get_size()))))
+    return ExternKernel.require_stride_order(x, contiguous_stride_order)
 
 
 def set_head_dim_values(
