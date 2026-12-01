@@ -1717,6 +1717,22 @@ class TestInductorDynamic(DynamicShapesTestCase):
         if not torch.allclose(result, expected, atol=1e-3, rtol=1e-3):
             raise AssertionError
 
+    @parametrize("sizes", ((100000, 3000, 8192), (1000, 100000, 4096)))
+    def test_reduction_no_recompile_across_size_thresholds(self, device, sizes):
+        # Whether to split a reduction (GPU) or use the cascade-sum helper (CPU,
+        # past 4096 elements) is decided from the size hint; it must not guard.
+        # Integer-valued inputs keep the sums exact whichever way they are taken.
+        def fn(x, y):
+            return x.relu().sum(-1), x.mean(0), y.sum()
+
+        cnt = CompileCounterWithBackend("inductor")
+        opt_fn = torch.compile(fn, backend=cnt, dynamic=True)
+        for n in sizes:
+            x = torch.randint(-8, 8, (4, n), device=device).float()
+            y = torch.randint(-8, 8, (n,), device=device).float()
+            self.assertEqual(opt_fn(x, y), fn(x, y))
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_unspecialized_float_dynamic(self, device):
         def fn(x, y):
             return x * y
