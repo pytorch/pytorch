@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 
 namespace torch {
@@ -65,26 +66,12 @@ struct SymNodeCacheData {
   std::optional<int64_t> int_value;
 };
 
-struct SymNodeCacheKey {
-  // ShapeEnv state is covered by invalidation. Only int/bool operands are
-  // eligible, so rhs type cannot promote the result. Constant markers and valid
-  // summation flags do not change arithmetic semantics.
-  std::string_view op;
-  PyObject* lhs;
-  PyObject* rhs;
-  PyObject* lhs_type;
-  int64_t lhs_hint;
-  int64_t rhs_hint;
-
-  bool operator==(const SymNodeCacheKey& other) const = default;
-};
-
-struct SymNodeCacheHash {
-  size_t operator()(const SymNodeCacheKey& key) const {
-    return c10::get_hash(
-        key.op, key.lhs, key.rhs, key.lhs_type, key.lhs_hint, key.rhs_hint);
-  }
-};
+// ShapeEnv state is covered by invalidation. Only int/bool operands are
+// eligible, so rhs type cannot promote the result. Constant markers and valid
+// summation flags do not change arithmetic semantics.
+// Fields: op, lhs, rhs, lhs_type, lhs_hint, rhs_hint.
+using SymNodeCacheKey = std::
+    tuple<std::string_view, PyObject*, PyObject*, PyObject*, int64_t, int64_t>;
 
 struct SymNodeCacheEntry {
   // Retaining the operand expressions prevents address reuse in keys.
@@ -94,7 +81,10 @@ struct SymNodeCacheEntry {
 struct SymNodeCache {
   std::mutex mutex;
   std::atomic<uint64_t> epoch{0};
-  std::unordered_map<SymNodeCacheKey, SymNodeCacheEntry, SymNodeCacheHash>
+  std::unordered_map<
+      SymNodeCacheKey,
+      SymNodeCacheEntry,
+      c10::hash<SymNodeCacheKey>>
       entries;
   std::unordered_map<int64_t, std::shared_ptr<SymNodeCacheData>> integers;
 
