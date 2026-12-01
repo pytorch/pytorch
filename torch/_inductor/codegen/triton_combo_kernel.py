@@ -56,7 +56,7 @@ from .common import (
 )
 from .simd import NodeInfo, prefix_is_reduction, SIMDScheduling
 from .simd_kernel_features import SIMDKernelFeatures
-from .triton import TritonKernel
+from .triton import reduction_order_module_default, TritonKernel
 from .triton_utils import (
     config_of,
     equal_1_arg_indices,
@@ -1714,6 +1714,7 @@ class ComboKernel(Kernel):
         code = IndentedBuffer()
 
         code.splice(self.triton_kernel_cls.gen_common_triton_imports())
+        reduction_order_module_default(code)
         if config.benchmark_combo_kernel:
             code.splice(self.imports_for_benchmark_kernel())
 
