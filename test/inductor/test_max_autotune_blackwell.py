@@ -38,6 +38,7 @@ from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
@@ -122,6 +123,8 @@ def _check_tma_descriptors(
 
 @instantiate_parametrized_tests
 class TestMaxAutotuneBlackwell(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
@@ -947,6 +950,8 @@ class TestMaxAutotuneBlackwell(TestCase):
 class TestBlackwellTMAStoreFusion(TestCase):
     """Tests for TMA store with fused pointwise epilogues on Blackwell."""
 
+    hw_classification = HardwareClassification.CUDA
+
     @staticmethod
     def _make_tma_store_test_config(epilogue_subtile: int) -> BlackwellGPUGemmConfig:
         """FLATTEN=False test config for TMA store pointwise epilogue fusion.
@@ -1092,6 +1097,8 @@ class TestBlackwellTMAStoreFusion(TestCase):
 @instantiate_parametrized_tests
 class TestBlackwellTMALoadFusion(TestCase):
     """Tests for TMA load with fused pointwise epilogues on Blackwell."""
+
+    hw_classification = HardwareClassification.CUDA
 
     @staticmethod
     def _make_tma_load_test_config(epilogue_subtile: int) -> BlackwellGPUGemmConfig:
@@ -1287,6 +1294,8 @@ class TestBlackwellTMALoadFusion(TestCase):
 class TestBlackwellExhaustiveConfigs(TestCase):
     """Tests for exhaustive config generation for Blackwell templates."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     # Expected valid values for each parameter based on _generate_exhaustive_configs
     VALID_BLOCK_SIZES = {32, 64, 128, 256}
     VALID_GROUP_M = {8}
@@ -1395,6 +1404,8 @@ class TestBlackwellExhaustiveConfigs(TestCase):
 
 
 class TestBlackwellAutoWSConstraints(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_two_ctas_allows_all_pipeline_depths(self):
         kwargs = {
             "BLOCK_M": 128,
@@ -1511,6 +1522,8 @@ class TestBlackwellAutoWSConstraints(TestCase):
 class TestBlackwellAutoWSConfigs(TestCase):
     """autoWS config selection for the Blackwell persistent-TMA template."""
 
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "op_name,heuristic_cls",
         (
@@ -1620,6 +1633,8 @@ class TestBlackwellAutoWSConfigs(TestCase):
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def _compile_blackwell_bmm(
         self,
         fn,
