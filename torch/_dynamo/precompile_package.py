@@ -1916,6 +1916,70 @@ def _summarize(
     )
 
 
+def _check_no_risky_drops(summary: PrecompileSummary) -> None:
+    """The ``require_no_risky_drops`` gate of a session's snapshot."""
+    if summary.risky_dropped_guards:
+        raise PackageError(
+            f"Precompilation dropped guard(s) that can affect dispatch on "
+            f"{[n for _, n in summary.risky_dropped_guards]}. Each of those names "
+            f"a slot whose value differed between captured variants, a "
+            f"configuration-dependent identity slot, or a guard discarded by a "
+            f"custom filter. Nothing checks it at load time, so a different value "
+            f"can silently select the wrong graph instead of recompiling. Make the "
+            f"value reachable through a serializable guard, pin both machines to "
+            f"the same value, or pass require_no_risky_drops=False to accept the "
+            f"risk explicitly."
+        )
+
+
+def _check_complete(summary: PrecompileSummary) -> None:
+    """The ``require_complete`` gate of a session's snapshot: raise naming
+    the first reason ``summary`` is incomplete."""
+    if summary.capture_errors:
+        raise PackageError(
+            "Precompilation is incomplete because a captured call raised: "
+            f"{list(summary.capture_errors)}. Re-run every example "
+            "successfully, or pass require_complete=False to save the partial "
+            "artifact."
+        )
+    if summary.guarded_codes == 0:
+        raise PackageError(
+            "Precompilation captured no compiled code. Capture happens by "
+            "execution, so the callable must actually be run inside the "
+            "capture block."
+        )
+    if summary.backend_graphs == 0:
+        raise PackageError(
+            "Precompilation compiled no graph: every captured frame was "
+            "empty, so the artifact carries no compiled compute. Pass "
+            "require_complete=False to write the guards-only artifact anyway."
+        )
+    if summary.uncovered_frames:
+        raise PackageError(
+            f"Precompilation exercised frame(s) that produced NO guarded code "
+            f"at all: {list(summary.uncovered_frames)}. Those paths are absent "
+            f"from the artifact. This is expected for a frame that only "
+            f"dispatches to covered submodules; it also looks exactly like a "
+            f"frame whose compile error was suppressed (suppress_errors=True; "
+            f"Dynamo logs that error as a warning). Pass require_complete=False "
+            f"once you have confirmed which."
+        )
+    if summary.bypassed:
+        raise PackageError(
+            f"Precompilation is incomplete: {len(summary.bypassed)} frame(s) "
+            f"were bypassed and will serve nothing: {list(summary.bypassed)}. "
+            f"This usually means their guards could not be serialized. Pass "
+            f"require_complete=False to accept a partial artifact."
+        )
+    # Backstop: the branches above only add detail, and any reason they
+    # do not name (a truncated frame) still refuses.
+    if not summary.complete:
+        raise PackageError(
+            f"Precompilation is incomplete: {summary}. Pass "
+            "require_complete=False to save the partial artifact."
+        )
+
+
 class _GuardLedger:
     """What a capture's guard filter kept and dropped, per compilation, for the
     PrecompileSummary.
@@ -2272,62 +2336,10 @@ class PrecompileSession(Generic[_P, _R]):
                 f"{_variantless_entry_fallback_message(name)} The artifact build "
                 f"refuses this whatever require_complete says."
             )
-        if require_no_risky_drops and summary.risky_dropped_guards:
-            raise PackageError(
-                f"Precompilation dropped guard(s) that can affect dispatch on "
-                f"{[n for _, n in summary.risky_dropped_guards]}. Each of those names "
-                f"a slot whose value differed between captured variants, a "
-                f"configuration-dependent identity slot, or a guard discarded by a "
-                f"custom filter. Nothing checks it at load time, so a different value "
-                f"can silently select the wrong graph instead of recompiling. Make the "
-                f"value reachable through a serializable guard, pin both machines to "
-                f"the same value, or pass require_no_risky_drops=False to accept the "
-                f"risk explicitly."
-            )
+        if require_no_risky_drops:
+            _check_no_risky_drops(summary)
         if require_complete:
-            if summary.capture_errors:
-                raise PackageError(
-                    "Precompilation is incomplete because a captured call raised: "
-                    f"{list(summary.capture_errors)}. Re-run every example "
-                    "successfully, or pass require_complete=False to save the partial "
-                    "artifact."
-                )
-            if summary.guarded_codes == 0:
-                raise PackageError(
-                    "Precompilation captured no compiled code. Capture happens by "
-                    "execution, so the callable must actually be run inside the "
-                    "capture block."
-                )
-            if summary.backend_graphs == 0:
-                raise PackageError(
-                    "Precompilation compiled no graph: every captured frame was "
-                    "empty, so the artifact carries no compiled compute. Pass "
-                    "require_complete=False to write the guards-only artifact anyway."
-                )
-            if summary.uncovered_frames:
-                raise PackageError(
-                    f"Precompilation exercised frame(s) that produced NO guarded code "
-                    f"at all: {list(summary.uncovered_frames)}. Those paths are absent "
-                    f"from the artifact. This is expected for a frame that only "
-                    f"dispatches to covered submodules; it also looks exactly like a "
-                    f"frame whose compile error was suppressed (suppress_errors=True; "
-                    f"Dynamo logs that error as a warning). Pass require_complete=False "
-                    f"once you have confirmed which."
-                )
-            if summary.bypassed:
-                raise PackageError(
-                    f"Precompilation is incomplete: {len(summary.bypassed)} frame(s) "
-                    f"were bypassed and will serve nothing: {list(summary.bypassed)}. "
-                    f"This usually means their guards could not be serialized. Pass "
-                    f"require_complete=False to accept a partial artifact."
-                )
-            # Backstop: the branches above only add detail, and any reason they
-            # do not name (a truncated frame) still refuses.
-            if not summary.complete:
-                raise PackageError(
-                    f"Precompilation is incomplete: {summary}. Pass "
-                    "require_complete=False to save the partial artifact."
-                )
+            _check_complete(summary)
         return summary
 
     def snapshot_artifact(
