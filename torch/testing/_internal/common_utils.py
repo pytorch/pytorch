@@ -3495,7 +3495,7 @@ class CudaMemoryLeakCheck:
             #   because the driver will always have some bytes in use (context size?)
             if caching_allocator_mem_allocated > 0:
                 gc.collect()
-                self._clear_cublas_workspaces()
+                self._clear_workspaces()
                 torch.accelerator.empty_cache()
                 break
 
@@ -3513,7 +3513,7 @@ class CudaMemoryLeakCheck:
 
         self.testcase.before_cuda_memory_leak_check()
         gc.collect()
-        self._clear_cublas_workspaces()
+        self._clear_workspaces()
         torch.accelerator.empty_cache()
 
         # Compares caching allocator before/after statistics
@@ -3523,7 +3523,7 @@ class CudaMemoryLeakCheck:
         num_devices = torch.accelerator.device_count()
         for i in range(num_devices):
             # avoid counting cublasWorkspace allocations
-            self._clear_cublas_workspaces()
+            self._clear_workspaces()
             caching_allocator_mem_allocated = torch.accelerator.memory_allocated(i)
 
             if caching_allocator_mem_allocated > self.caching_allocator_befores[i]:
