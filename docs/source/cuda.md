@@ -628,13 +628,16 @@ x = torch.randn(8, 256, device="cuda")
 
 with torch.inference_mode():
     mod = torch.cuda.localize(mod)
-    out = mod(x)
+    compiled_mod = torch.compile(mod, mode="reduce-overhead")
+    out = compiled_mod(x)
 ```
 
 Localization and subsequent forward calls must run inside
 `torch.inference_mode()`, and `TORCH_CUBLAS_WORKSPACE_CACHE` must not be set to
 `1`. See {func}`torch.cuda.localize` for the full list of restrictions, including
 that localized parameters are read-only.
+Compiling the localized module with `mode="reduce-overhead"`, as shown above, is
+strongly recommended.
 
 #### How it works
 
@@ -656,7 +659,8 @@ parameters when it walks a model, the same way it handles `torch.nn.Linear`.
 
 #### Limitations
 
-**Per-op overhead.** For every localizable op, localization does additional work:
+**CUDA graphs are necessary to reduce overhead.** For every localizable op,
+localization does additional work:
 
 * An event is enqueued in the caller stream.
 * Two green streams each wait on that caller event.
@@ -670,6 +674,11 @@ parameters when it walks a model, the same way it handles `torch.nn.Linear`.
 This adds latency per localizable op and can dominate performance for small ops.
 `torch.cuda.localize` itself is also slower than a plain weight copy, because it
 reallocates weights through the localized allocator.
+
+CUDA graphs reduce CPU launch overhead by replaying the captured work.
+Inductor can capture localized modules when CUDA Graph Trees are enabled,
+for example with `torch.compile(..., mode="reduce-overhead")`. With
+`backend="cudagraphs"`, localized modules run without CUDA graphs.
 
 **No cost model.** Localization can speed up some layers and slow down others.
 Use `filter_fn` to select layers by module or fully qualified name. For example,
