@@ -157,8 +157,6 @@ class BoundVars:
 
 
 class ValueRangeAnalysis(SymPyValueRangeAnalysis, DefaultHandler):
-    """Infer value ranges for the Inductor ops interface."""
-
     def __init__(self) -> None:
         self.name = "ValueRangeAnalysis"
         boolean_operators = (
