@@ -40,6 +40,8 @@ PyTorch's solver (LU with pivoting) always keeps the backward error tiny, so how
 
 ## What we did
 
+**Test Matrices**: bench_solve.py builds each matrix as A = U * diag(s) * $V^T$
+
 ## How to run it
 
 ## Result
