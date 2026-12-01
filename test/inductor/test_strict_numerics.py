@@ -570,6 +570,17 @@ def _compile_without_decompositions(gm, inputs):
 
 
 class StrictNumericsFallbackTest(StrictNumericsTestCase):
+    @dtypes(torch.float64)
+    @parametrize("numerics", STRICT_MODES)
+    def test_foreach_inplace_tensor_list(self, device, dtype, numerics):
+        def inputs():
+            a = torch.arange(4, device=device, dtype=dtype)
+            return a, torch.ones_like(a)
+
+        self.check_strict(
+            lambda a, b: torch._foreach_add_([a, b], 1), inputs, numerics=numerics
+        )
+
     @ops(
         [op for op in op_db if op.name == "logit"],
         allowed_dtypes=(torch.bool, torch.int64),
@@ -847,6 +858,25 @@ STRICT_CASES += [
 ]
 
 
+def _mul_prior_reader(p, a, b, dst):
+    if p.producer == "out":
+        old = dst + 1
+        torch.add(a, 1, out=dst)
+        return old * dst * b
+    old = a + 1
+    a.add_(1)
+    return old * a * b
+
+
+def _mul_prior_reader_inputs(p):
+    def make():
+        a = torch.ones(1025, device=p.device, dtype=p.dtype)
+        b = torch.ones_like(a, requires_grad=p.requires_grad)
+        return a, b, torch.ones_like(a)
+
+    return make
+
+
 def _mul_cpu_scalar(p, x, scalar):
     if p.foreach:
         if p.scalar_left:
@@ -1022,6 +1052,37 @@ def _arange_by_8(t):
 
 
 STRICT_CASES += [
+    # A read of an operand before its in-place or out= update keeps the old value.
+    Case(
+        "mul_prior_reader_mutation",
+        _mul_prior_reader,
+        _mul_prior_reader_inputs,
+        dtypes=(torch.float64,),
+        grid={
+            "numerics": STRICT_MODES,
+            "producer": ("inplace", "out"),
+            "requires_grad": (False, True),
+        },
+        check=lambda p: {
+            "options": {"triton.cudagraphs": False},
+            "grad_outputs": torch.ones_like if p.requires_grad else None,
+        },
+        extra=lambda test, results, p: test.assertEqual(
+            results[0][0], torch.full_like(results[0][0], 4)
+        ),
+    ),
+    Case(
+        "mul_arange",
+        lambda p, x: torch.arange(x.numel(), device=x.device, dtype=p.dtype)
+        * torch.arange(x.numel(), device=x.device, dtype=p.dtype),
+        lambda p: (torch.empty(1025, device=p.device),),
+        dtypes=(torch.float64,),
+        grid={"numerics": STRICT_MODES, "index_propagation": (False, True)},
+        check=lambda p: {
+            "options": {"constant_and_index_propagation": p.index_propagation},
+            "code": ("@triton.jit",),
+        },
+    ),
     Case(
         "mul_cpu_scalar_specials",
         _mul_cpu_scalar,
@@ -1488,6 +1549,103 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         )
         with self.assertRaisesRegex(Exception, "overflow"):
             compiled(x)
+
+    @dtypes(torch.float64)
+    @parametrize("numerics", STRICT_MODES)
+    def test_mul_fresh_and_mutated(self, device, dtype, numerics):
+        def fn(a, b, c):
+            fresh = a + 0
+            a.add_(0)
+            result = a * b
+            a.add_(1)
+            return fresh * b, result, c.sin()
+
+        bases = []
+
+        def inputs(offset):
+            def make():
+                bases.append(torch.ones(1025 + offset, device=device, dtype=dtype))
+                b = torch.full((1025,), -1.0, device=device, dtype=dtype)
+                c = torch.tensor(
+                    [0.25, -0.5, 0.75], device=device, dtype=dtype, requires_grad=True
+                )
+                return bases[-1][offset:], b, c
+
+            return make
+
+        self.check_strict(
+            fn,
+            *map(inputs, (0, 1, 0, 1)),
+            numerics=numerics,
+            options={"triton.cudagraphs": False},
+            grad_outputs=torch.ones_like,
+            frames=1,
+        )
+        # Factories run eager first, so bases alternate eager, compiled.
+        for eager_base, base in zip(bases[::2], bases[1::2], strict=True):
+            assert_strict_equal(base, eager_base)
+
+    @dtypes(torch.float64)
+    @parametrize("option", ("strict_pointwise", "numerics"))
+    @parametrize("mutation_first", (False, True))
+    def test_mul_mutation_fx_graph_cache(self, device, dtype, option, mutation_first):
+        def copied_fresh(a, b):
+            result = a + 0
+            a.copy_(result)
+            return result * b
+
+        def mutate(a, b):
+            a.add_(0)
+            return a * b
+
+        def local(a, b):
+            z = a + 0
+            z.add_(0)
+            return z * b, a
+
+        def caller(a, b):
+            z = a + 0
+            a.add_(0)
+            return a * b, z
+
+        fx_counters = counters["inductor"]
+        functions = (mutate, copied_fresh) if mutation_first else (copied_fresh, mutate)
+        options = {
+            option: True if option == "strict_pointwise" else "strict_pointwise",
+            "triton.cudagraphs": False,
+        }
+        with config.patch(
+            force_disable_caches=False, fx_graph_cache=True, fx_graph_remote_cache=False
+        ):
+            for index, fn in enumerate((*functions, functions[0])):
+                torch._dynamo.reset()
+                a, eager_a = (
+                    torch.arange(1026, device=device, dtype=dtype)[1:] for _ in range(2)
+                )
+                b = torch.full((1025,), -1.5, device=device, dtype=dtype)
+                expected = fn(eager_a, b)
+                hits = fx_counters["fxgraph_cache_hit"]
+                misses = fx_counters["fxgraph_cache_miss"]
+                actual = torch.compile(fn, fullgraph=True, options=options)(a, b)
+                assert_strict_equal((actual, a), (expected, eager_a))
+                miss, hit = index < 2, index == 2
+                self.assertEqual(fx_counters["fxgraph_cache_miss"], misses + miss)
+                self.assertEqual(fx_counters["fxgraph_cache_hit"], hits + hit)
+            for fn in (caller, local) if mutation_first else (local, caller):
+                torch._dynamo.reset()
+                a = torch.arange(1, 1026, device=device, dtype=dtype)
+                b = torch.full_like(a, 2).requires_grad_()
+                eager_a, eager_b = a.clone(), b.detach().clone().requires_grad_()
+                expected = fn(eager_a, eager_b)
+                misses = fx_counters["fxgraph_cache_miss"]
+                actual = torch.compile(fn, fullgraph=True, options=options)(a, b)
+                grad = torch.full_like(a, 3)
+                expected_grad = torch.autograd.grad(expected[0], eager_b, grad)
+                assert_strict_equal(
+                    (actual, torch.autograd.grad(actual[0], b, grad), a),
+                    (expected, expected_grad, eager_a),
+                )
+                self.assertEqual(fx_counters["fxgraph_cache_miss"], misses + 2)
 
     @dtypes(torch.float64)
     @parametrize("numerics", STRICT_MODES)
