@@ -405,6 +405,7 @@ class InductorMeta(typing.TypedDict, total=False):
     warp_size: int | None
     max_threads_per_block: int | None
     reduction_hint: typing.Any
+    reduction_rule_group_r0: int
     combo_grid_meta: dict[str, typing.Any]
     combo_tuning_groups: typing.Any
     combo_coordesc_field_order: list[str]

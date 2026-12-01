@@ -1797,6 +1797,76 @@ class TestTritonHeuristics(TestCase):
             keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
         self.assertIn((16, 128, 1), keys)
 
+    def test_pick_best_launcher_prefers_rule_group(self):
+        from torch._inductor.runtime.triton_compat import Config
+
+        inductor_meta, signature = self._reduction_rule_meta(reduction_rule_group=True)
+
+        class Launcher:
+            def __init__(self, r0, warps=4):
+                self.config = Config({"XBLOCK": 16, "R0_BLOCK": r0}, num_warps=warps)
+
+        outside, inside = Launcher(64), Launcher(128)
+        tuner = types.SimpleNamespace(
+            inductor_meta={**inductor_meta, "reduction_rule_group_r0": 128},
+            heuristic_type=HeuristicType.REDUCTION,
+        )
+        tuner._rule_group_r0 = lambda: CachingAutotuner._rule_group_r0(tuner)
+
+        def pick(t_outside, t_inside):
+            timings = {outside: t_outside, inside: t_inside}
+            return CachingAutotuner._pick_best_launcher(tuner, timings)
+
+        self.assertIs(pick(1.0, 1.05), inside)
+        self.assertIs(pick(1.0, 1.2), outside)
+        tuner.inductor_meta = inductor_meta
+        self.assertIs(pick(1.0, 1.05), outside)
+
+    def test_rule_group_r0_is_recorded_with_the_starts(self):
+        from torch._inductor.runtime.triton_heuristics import (
+            _add_reduction_group_starts,
+        )
+
+        hints = {"x": 4096, "r0_": 128}
+        inductor_meta, signature = self._reduction_rule_meta(reduction_rule_group=True)
+        triton_meta = {"device": self._cuda_device(), "signature": signature}
+        reduction(
+            dict(hints),
+            ReductionHint.OUTER,
+            triton_meta=triton_meta,
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+        self.assertEqual(inductor_meta["reduction_rule_group_r0"], 128)
+        tuner = types.SimpleNamespace(
+            inductor_meta=inductor_meta, heuristic_type=HeuristicType.REDUCTION
+        )
+        self.assertEqual(CachingAutotuner._rule_group_r0(tuner), 128)
+        # Kernels that get no starts have no group, so the first-call pick and
+        # IA's ref ignore it: native matmul, persistent reductions, and combo
+        # kernels with per-subkernel blocks (no size hints).
+        configs = self._group_configs(hints)
+        for meta, extra, persistent in (
+            ({}, {"native_matmul": True}, False),
+            ({}, {}, True),
+        ):
+            meta = {**inductor_meta, **meta}
+            del meta["reduction_rule_group_r0"]
+            _add_reduction_group_starts(
+                configs,
+                size_hints=hints,
+                inductor_meta=meta,
+                triton_meta={**triton_meta, **extra},
+                persistent=persistent,
+            )
+            self.assertNotIn("reduction_rule_group_r0", meta)
+        tuner.inductor_meta = {}
+        self.assertIsNone(CachingAutotuner._rule_group_r0(tuner))
+        tuner.inductor_meta = inductor_meta
+        tuner.heuristic_type = HeuristicType.PERSISTENT_REDUCTION
+        self.assertIsNone(CachingAutotuner._rule_group_r0(tuner))
+        self.assertFalse(reduction_rules.supported(None, signature, 100))
+
     def test_reduction_rule_group_keeps_batch_invariant_candidates(self):
         # Codegen sets deterministic along with batch_invariant.
         invariant = {"batch_invariant": True, "deterministic": True}
