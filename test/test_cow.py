@@ -302,7 +302,10 @@ class TestCOWDevice(TestCase):
     @parametrize("read_before_clone", [False, True])
     @parametrize(
         "complete",
-        [subtest(False, decorators=[expectedFailureXPU]), True],  # https://github.com/intel/torch-xpu-ops/issues/6411
+        [
+            subtest(False, decorators=[expectedFailureXPU]),
+            True,
+        ],  # https://github.com/intel/torch-xpu-ops/issues/6411
     )
     def test_pointer_materialization_preserves_older_reads(
         self, device, captured, read_before_clone, complete
@@ -625,11 +628,11 @@ class TestCOWFallbackCudaOnly(TestCase):
 
 
 instantiate_device_type_tests(
-    TestCOWDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestCOWDevice, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(TestCOWCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(
-    TestCOWFallbackDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestCOWFallbackDevice, globals(), except_for="cpu", allow_xpu=True
 )
 instantiate_device_type_tests(TestCOWFallbackCudaOnly, globals(), only_for="cuda")
 
