@@ -1,10 +1,13 @@
+# Owner(s): ["module: inductor"]
+"""Comparison and fallback-observation helpers shared by Inductor strict-numerics tests."""
+
 import contextlib
 from collections.abc import Iterator
 from typing import Any
 from unittest import mock
 
 import torch
-from torch.utils._pytree import tree_map_only
+from torch.utils._pytree import tree_leaves, tree_map_only
 
 
 def _comparable(t: torch.Tensor) -> torch.Tensor:
@@ -28,6 +31,36 @@ def assert_strict_equal(
         equal_nan=True,
         check_device=check_device,
     )
+
+
+def strict_equal(actual: Any, expected: Any) -> bool:
+    """`assert_strict_equal` as a predicate that also requires matching devices."""
+    try:
+        assert_strict_equal(actual, expected, check_device=True)
+    # assert_close raises TypeError for mismatched leaf types such as a tensor and an int.
+    except (AssertionError, TypeError):
+        return False
+    return True
+
+
+def diff_kind(actual: Any, expected: Any) -> str:
+    """Classify a strict mismatch: "value" if any leaf differs in value, else "shape"
+    (structure, None placement, dtype or shape)."""
+    actual_leaves = tree_leaves(actual, is_leaf=lambda x: x is None)
+    expected_leaves = tree_leaves(expected, is_leaf=lambda x: x is None)
+    if len(actual_leaves) != len(expected_leaves):
+        return "shape"
+    kinds = set()
+    for a, b in zip(actual_leaves, expected_leaves, strict=True):
+        if (a is None) != (b is None) or isinstance(a, torch.Tensor) != isinstance(
+            b, torch.Tensor
+        ):
+            kinds.add("shape")
+        elif isinstance(a, torch.Tensor) and (a.dtype != b.dtype or a.shape != b.shape):
+            kinds.add("shape")
+        elif not strict_equal(a, b):
+            kinds.add("value")
+    return "value" if "value" in kinds or not kinds else "shape"
 
 
 @contextlib.contextmanager
