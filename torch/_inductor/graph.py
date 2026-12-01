@@ -1013,7 +1013,7 @@ class GraphLowering(torch.fx.Interpreter):
     def preserve_input_alignment(
         self,
         storage_names: Iterable[str],
-        reason: str = "strict FP64 CUDA multiplication requires original input pointer alignment",
+        reason: str = "strict CUDA kernels require original input pointer alignment",
     ) -> None:
         storage_names = OrderedSet(storage_names)
         input_names = OrderedSet[str]()
@@ -1052,7 +1052,7 @@ class GraphLowering(torch.fx.Interpreter):
                     if idx >= len(self.graph_input_names)
                     or self.graph_input_names[idx] not in input_names
                 ]
-            # CUDA graph input copies can change the native multiplication's NaN priority.
+            # CUDA graph input copies would move these inputs to new storage.
             self.disable_cudagraphs_reason = reason
 
     def register_lazy_buffer(self, name: str, example: torch.Tensor) -> None:

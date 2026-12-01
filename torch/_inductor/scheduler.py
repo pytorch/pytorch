@@ -6893,6 +6893,14 @@ class Scheduler:
                     else:
                         name_to_users[buf1_name] = name_to_users[buf2_name]
 
+        mutation_users: dict[str, DedupList[NodeUser]] = {}
+
+        def get_users(name: str) -> DedupList[NodeUser]:
+            root = self.get_buffer_alias_root(name)
+            if root in mutation_users:
+                return mutation_users[root]
+            return name_to_users[name]
+
         # pyrefly: ignore [not-a-type]
         def rename(n: str) -> str:
             if n in self.mutation_renames:
@@ -7033,7 +7041,7 @@ class Scheduler:
             # add normal non-mutation dependencies
             for read in node.read_writes.reads:
                 if not isinstance(read, WeakDep):
-                    writer = last_alias_mutation.get(name_to_users[read.name])
+                    writer = last_alias_mutation.get(get_users(read.name))
                     if writer is not None and writer != node.get_name():
                         node.add_fake_dep(StarDep(writer))
                     add_user(read.name, node, node.can_inplace(read))
@@ -7044,7 +7052,14 @@ class Scheduler:
             for buf in node.get_outputs():
                 for alt_name in buf.get_mutations():
                     if not buf.is_ordering_only():
-                        last_alias_mutation[name_to_users[alt_name]] = buf.get_name()
+                        users = get_users(rename(alt_name))
+                        root = self.buffer_alias_roots.get(
+                            buf.get_name(), buf.get_name()
+                        )
+                        physical_root = self.get_buffer_alias_root(alt_name)
+                        self.buffer_alias_roots[root] = physical_root
+                        mutation_users[physical_root] = users
+                        last_alias_mutation[users] = buf.get_name()
                     self.mutation_renames[rename(alt_name)] = buf.get_name()
                     self.mutation_renames[alt_name] = buf.get_name()
                     self.mutation_real_name[buf.get_name()] = (
