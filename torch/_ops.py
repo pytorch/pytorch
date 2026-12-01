@@ -996,6 +996,8 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
             and torch._C._peek_should_skip_torch_function()
         ):
             return self._cpp_dispatch_handle(*args, **kwargs)
+        if not kwargs:
+            return self._op(*args)
         return self._op(*args, **kwargs)
 
     # Use positional-only argument to avoid naming collision with aten ops arguments
