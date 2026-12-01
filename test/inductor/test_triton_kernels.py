@@ -1637,7 +1637,7 @@ def forward(self, x_1, output_1):
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_dict_expanded_before_sync(self):
         # A sync between any DSL's functional HOP and its getitem gets a control_deps
-        # passing through a getitem inserted before the sync instead of the dict.
+        # passing through the getitem, moved before the sync, instead of the dict.
         from torch._functorch._aot_autograd.streams import (
             wrap_all_sync_nodes_with_control_deps,
         )
