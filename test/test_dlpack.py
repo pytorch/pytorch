@@ -904,7 +904,6 @@ class TestTorchDlPackDevice(TestCase):
 
         from torch.utils import cpp_extension
 
-        # No with_sycl, as in test_dlpack_exchange_api.
         module = cpp_extension.load_inline(
             name="test_sliced_dltensor",
             cpp_sources=[source],
