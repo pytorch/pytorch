@@ -306,6 +306,21 @@ class TestFakePG(TestCase):
         group.allreduce(tensor).wait()
         self.assertEqual(tensor, torch.ones(2))
 
+    def test_c10d_ops_on_accelerator(self):
+        # A ProcessGroup reaches its backends through the c10d ops, which
+        # Ops.cpp registers per dispatch key.
+        acc = torch.accelerator.current_accelerator()
+        if acc is None or acc.type not in ("cuda", "mps"):
+            self.skipTest("Ops.cpp registers the c10d ops for CUDA and MPS")
+        group = dist.ProcessGroup(FakeStore(), 0, 2)
+        backend = FakeProcessGroup._create_internal(0, 2)
+        group._register_backend(acc, dist.ProcessGroup.BackendType.CUSTOM, backend)
+        group._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        tensor = torch.ones(2, device=acc)
+        group.allreduce(tensor).wait()
+        group.broadcast(tensor, 0).wait()
+        self.assertEqual(tensor, torch.ones(2, device=acc))
+
     def test_split_group_options(self):
         dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
         parent = dist.distributed_c10d._get_default_group()
