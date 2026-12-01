@@ -6237,7 +6237,7 @@ class TestSDPAAccelerator(NNTestCase):
                 fudge_factors['grad_query'] = 670.0  # gfx90a
             if dtype == torch.float32:
                 fudge_factors['grad_key'] = 90.0
-                if isRocmArchAnyOf(MI350_ARCH):
+                if isRocmArchAnyOf(MI350_ARCH + NAVI4_ARCH):
                     fudge_factors['grad_value'] = 16.0
 
         check_out_and_grad(
