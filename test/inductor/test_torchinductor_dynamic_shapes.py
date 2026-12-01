@@ -1672,6 +1672,20 @@ class TestInductorDynamic(DynamicShapesTestCase):
 
     @onlyAccelerator
     @skipPRIVATEUSE1
+    def test_reduction_xmask_folded_for_xblock_1(self, device):
+        # With a dynamic xnumel the xmask is a runtime compare; it must fold away
+        # when XBLOCK == 1 (the grid is then exactly xnumel programs).
+        def fn(x):
+            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True))
+
+        x = torch.randn(64, 4096, device=device)
+        torch._dynamo.mark_dynamic(x, 0)
+        actual, (code, *_) = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(fn(x), actual)
+        FileCheck().check("xmask = (xindex < xnumel) | (XBLOCK == 1)").run(code)
+
+    @onlyAccelerator
+    @skipPRIVATEUSE1
     def test_non_persistent_dynamic_rblock(self, device):
         def reduce_bounded(x, y):
             """Reduce over a dimension with bounded size."""
