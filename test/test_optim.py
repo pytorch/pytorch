@@ -1028,28 +1028,48 @@ class TestOptimRenewed(TestCase):
                     actual = new_p_state[k]
                     self.assertEqual(og_p_state[k], actual, rtol=rtol, atol=atol)
 
-    def test_adafactor_default_eps1_uses_each_params_dtype(self):
+    @parametrize("foreach", [False, True])
+    @optims(
+        [optim for optim in optim_db if optim.optim_cls.__name__ == "Adafactor"],
+        dtypes=[torch.float32],
+    )
+    def test_adafactor_default_eps1_uses_each_params_dtype(
+        self, device, dtype, optim_info, foreach
+    ):
         # https://github.com/pytorch/pytorch/issues/207158
         # With the default eps, eps1 should be torch.finfo(param.dtype).eps
         # for each param, not the first param's eps reused for the whole group.
-        def step(dtypes, foreach):
+        def step(specs):
             params = [
-                torch.full((4, 4), 1e-3, dtype=dtype, requires_grad=True)
-                for dtype in dtypes
+                torch.full(
+                    shape,
+                    1e-3,
+                    dtype=param_dtype,
+                    device=device,
+                    requires_grad=True,
+                )
+                for shape, param_dtype in specs
             ]
-            optimizer = torch.optim.Adafactor(params, lr=1e-2, foreach=foreach)
+            optimizer = optim_info.optim_cls(params, lr=1e-2, foreach=foreach)
             for param in params:
                 param.grad = torch.full_like(param, 1e-4)
             optimizer.step()
-            return params[dtypes.index(torch.float32)].detach()
+            return [param.detach() for param in params]
 
-        for foreach in (False, True):
-            expected = step([torch.float32], foreach)
-            for dtypes in (
-                [torch.bfloat16, torch.float32],
-                [torch.float32, torch.bfloat16],
-            ):
-                self.assertEqual(step(dtypes, foreach), expected, rtol=0.0, atol=1e-8)
+        # A 2-D bf16 param, a 2-D param in the test dtype, and a 1-D param in
+        # the test dtype (the 1-D param covers the unfactored variance branch).
+        specs = [
+            ((4, 4), torch.bfloat16),
+            ((4, 4), dtype),
+            ((4,), dtype),
+        ]
+        expected = [step([spec])[0] for spec in specs]
+        for order in ([0, 1, 2], [1, 0, 2]):
+            actual = step([specs[i] for i in order])
+            for position, spec_index in enumerate(order):
+                self.assertEqual(
+                    actual[position], expected[spec_index], rtol=0, atol=0
+                )
 
     @skipMPS  # MPS does not support float64
     @onlyAccelerator
