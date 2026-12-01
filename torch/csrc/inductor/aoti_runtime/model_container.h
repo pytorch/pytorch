@@ -322,6 +322,7 @@ class AOTInductorModelContainer {
     AOTI_RUNTIME_CHECK(
         !is_stream_capturing(stream),
         "run_with_lazy_cuda_graphs can't run inside a CUDA graph capture");
+    follow_swaps_with_cuda_graphs(proxy_executor);
     run_on_available_model(stream, proxy_executor, [&](const auto& lease) {
       // Set even if the call fails, as long as a graph was captured.
       auto mark_captured = [&] {
@@ -382,6 +383,7 @@ class AOTInductorModelContainer {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
     check_static_inputs_call(instance, stream);
+    follow_swaps_with_cuda_graphs(proxy_executor);
     run_on_available_model(
         stream,
         proxy_executor,
@@ -582,41 +584,7 @@ class AOTInductorModelContainer {
       lease.mark_in_flight();
     } else {
       std::shared_lock model_lk(model_exec_mutex_);
-      [[maybe_unused]] auto stream_lock = pool_.acquire_stream_lock(stream);
-      auto lease = pool_.checkout(stream);
-
-      // We swap the constant mapping to the inactive buffer in the model to run
-      // const run.
-      auto inactive_map = inactive().map;
-      auto inactive_array = inactive().array;
-
-      auto use_active_constants = [&] {
-        auto active_map = active().map;
-        auto active_array = active().array;
-        lease->update_constants_map(
-            active_map, /* remap_constants_array= */ false);
-        lease->update_constants_array(active_array);
-      };
-      try {
-        lease->update_constants_map(
-            inactive_map, /* remap_constants_array= */ false);
-        lease->update_constants_array(inactive_array);
-
-        auto folded_const_map = lease->run_const_fold(stream, proxy_executor);
-        update_constant_buffer(
-            std::move(folded_const_map),
-            /* use_inactive = */ true,
-            /* validate_full_update = */ false);
-
-        use_active_constants();
-        const_folded = ConstantState::FOLDED;
-      } catch (...) {
-        // Otherwise the model would keep running with the inactive constants.
-        use_active_constants();
-        throw;
-      }
-
-      lease.mark_in_flight();
+      fold_inactive(stream, proxy_executor);
     }
   }
 
@@ -1050,16 +1018,15 @@ class AOTInductorModelContainer {
   }
 
   void swap_constant_buffer() {
+#ifdef USE_CUDA
+    if (auto swap = swap_with_cuda_graphs_.load()) {
+      swap(*this);
+      return;
+    }
+#endif // USE_CUDA
     std::lock_guard unique_lk(model_exec_mutex_);
     check_no_cuda_graphs();
-
-    active_idx_ = 1 - active_idx_;
-
-    pool_.for_each_model([this](AOTInductorModel& model) {
-      model.update_constants_map(
-          active().map, /* remap_constants_array = */ false);
-      model.update_constants_array(active().array);
-    });
+    flip_constant_buffer();
   }
 
   void free_inactive_constant_buffer() {
@@ -1196,6 +1163,153 @@ class AOTInductorModelContainer {
         "CUDA graphs on a given instance can't be captured or run inside a "
         "CUDA graph capture");
   }
+#endif // USE_CUDA
+
+  void flip_constant_buffer() {
+    active_idx_ = 1 - active_idx_;
+    pool_.for_each_model(
+        [this](AOTInductorModel& model) { use_constants(&model, active()); });
+  }
+
+  // Points a model instance, or a lease of one, at the set's constants.
+  template <typename ModelPtr>
+  static void use_constants(
+      const ModelPtr& model,
+      const ConstantBufferSet& set) {
+    auto map = set.map;
+    auto array = set.array;
+    model->update_constants_map(map, /* remap_constants_array = */ false);
+    model->update_constants_array(array);
+  }
+
+  // Folds the inactive constants on a model instance checked out of the pool.
+  // The caller holds model_exec_mutex_. As in run_const_fold(), initialization
+  // means the fold wasn't asked for.
+  void fold_inactive(
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor,
+      bool initialization = false) {
+    [[maybe_unused]] auto stream_lock = pool_.acquire_stream_lock(stream);
+    auto lease = pool_.checkout(stream);
+    // The model folds the constants it points at.
+    use_constants(lease, inactive());
+    try {
+      auto folded_const_map =
+          lease->run_const_fold(stream, proxy_executor, initialization);
+      update_constant_buffer(
+          std::move(folded_const_map),
+          /* use_inactive = */ true,
+          /* validate_full_update = */ false);
+    } catch (...) {
+      // Otherwise the model would keep running with the inactive constants.
+      use_constants(lease, active());
+      throw;
+    }
+    use_constants(lease, active());
+    inactive().fold_state = ConstantState::FOLDED;
+    lease.mark_in_flight();
+  }
+
+#ifdef USE_CUDA
+  // Makes swap_constant_buffer() move the CUDA graphs to the swapped-in
+  // constants. Called by the entry points that capture graphs, before they
+  // capture, so that models compiled without aot_inductor.cudagraphs don't
+  // reference the CUDA graph shim functions.
+  void follow_swaps_with_cuda_graphs(AOTIProxyExecutorHandle proxy_executor) {
+    cuda_graph_proxy_executor_ = proxy_executor;
+    swap_with_cuda_graphs_ = [](AOTInductorModelContainer& container) {
+      container.swap_with_cuda_graphs();
+    };
+  }
+
+  // swap_constant_buffer() of a model whose instances may have captured CUDA
+  // graphs, which read the constants they were captured with. First, outside
+  // serving, each instance in turn is checked out, pointed at the inactive
+  // constants, folded first if they need it, and its graphs are captured
+  // again (see CudaGraphManager::prepare_rerecord()), while the other
+  // instances keep serving. Then, under the exclusive lock, which no call
+  // holds, every graph's executable is updated in place with its new capture
+  // and the buffers flip. If a capture fails, the swap throws, and the old
+  // constants and graphs keep serving. Waits for each instance's last call.
+  void swap_with_cuda_graphs() {
+    std::lock_guard swap_lk(cuda_graph_swap_mutex_);
+    auto discard = [this] {
+      pool_.for_each_model(
+          [](AOTInductorModel& model) { model.discard_cuda_graph_rerecord(); });
+    };
+    try {
+      std::shared_lock model_lk(model_exec_mutex_);
+      if (inactive().fold_state == ConstantState::INITIALIZED) {
+        int32_t device_idx = pool_.primary_model().get_device_idx();
+        void* stream = nullptr;
+        AOTI_TORCH_ERROR_CODE_CHECK(
+            aoti_torch_get_current_cuda_stream(device_idx, &stream));
+        fold_inactive(
+            static_cast<DeviceStreamType>(stream),
+            cuda_graph_proxy_executor_,
+            /* initialization = */ true);
+        // Replays on any stream read the folded constants after the swap.
+        AOTI_RUNTIME_CUDA_CHECK(
+            cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+      }
+      for (size_t i = 0; i < pool_.size(); ++i) {
+        auto lease = pool_.checkout_model(i);
+        if (lease->has_cuda_graphs()) {
+          rerecord_cuda_graphs(lease);
+          lease.mark_in_flight();
+        }
+      }
+    } catch (...) {
+      std::lock_guard unique_lk(model_exec_mutex_);
+      discard();
+      throw;
+    }
+    // Freed after the lock is released; see
+    // CudaGraphManager::apply_rerecord().
+    std::vector<RAIIAtenTensorHandle> old_outputs;
+    std::lock_guard unique_lk(model_exec_mutex_);
+    try {
+      // Graphs that calls captured meanwhile.
+      pool_.for_each_model(
+          [this](AOTInductorModel& model) { rerecord_cuda_graphs(&model); });
+    } catch (...) {
+      discard();
+      throw;
+    }
+    pool_.for_each_model([&](AOTInductorModel& model) {
+      model.apply_cuda_graph_rerecord(old_outputs);
+    });
+    flip_constant_buffer();
+  }
+
+  // Captures the CUDA graphs of a model instance, or a lease of one, again
+  // with the inactive constants, which it points at meanwhile. No call may use
+  // the instance meanwhile.
+  template <typename ModelPtr>
+  void rerecord_cuda_graphs(const ModelPtr& model) {
+    if (!model->has_cuda_graphs()) {
+      return;
+    }
+    AOTI_RUNTIME_CHECK(
+        inactive().fold_state == ConstantState::FOLDED,
+        "Can't swap in constants that aren't set: " +
+            toStringConstantState(inactive().fold_state));
+    use_constants(model, inactive());
+    try {
+      model->prepare_cuda_graph_rerecord(cuda_graph_proxy_executor_);
+    } catch (...) {
+      use_constants(model, active());
+      throw;
+    }
+    use_constants(model, active());
+  }
+
+  // Set by follow_swaps_with_cuda_graphs(): the proxy executor that the
+  // graphs' calls pass, and the swap that moves the graphs.
+  std::atomic<AOTIProxyExecutorHandle> cuda_graph_proxy_executor_{nullptr};
+  std::atomic<void (*)(AOTInductorModelContainer&)> swap_with_cuda_graphs_{
+      nullptr};
+  std::mutex cuda_graph_swap_mutex_;
 #endif // USE_CUDA
 
   // Folds the active constants if their state is INITIALIZED (after the .so
