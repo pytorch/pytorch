@@ -5438,6 +5438,171 @@ class GraphModule(torch.nn.Module):
         # second call should reuse the first trace.
         self.assertEqual(count(), 1)
 
+    @staticmethod
+    def _nested_region_layer_fns():
+        """A Layer whose flag picks inner's branch, and two nested regions:
+        inner reads the flag, outer only calls inner."""
+
+        class Layer(torch.nn.Module):
+            def __init__(self, flag: bool):
+                super().__init__()
+                self.flag = flag
+                self.w = torch.nn.Parameter(torch.ones(4, 4))
+
+        @nested_compile_region
+        def inner(layer, x):
+            if layer.flag:
+                return x @ layer.w
+            return x + 1.0
+
+        @nested_compile_region
+        def outer(layer, x):
+            return inner(layer, x)
+
+        return Layer, inner, outer
+
+    def test_subgraph_reuse_nested_region_guards(self):
+        """Outer nested_compile_region must inherit guards from inner nested_compile_region."""
+        Layer, _, outer = self._nested_region_layer_fns()
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Layer(True), Layer(False)])
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = outer(layer, x)
+                return x
+
+        m = M()
+        # requires_grad=True gives both outer calls the same input metadata
+        # (x @ layer.w requires grad). With a requires_grad mismatch, the input
+        # check alone would reject reuse, whatever the guards say.
+        x = torch.randn(4, 4, requires_grad=True)
+        ref = m(x)
+
+        with self._count_speculate_calls() as count:
+            res = torch.compile(m, backend="aot_eager", fullgraph=True)(x)
+
+        self.assertEqual(ref, res)
+        # layer[0] (flag=True) and layer[1] (flag=False) must both trace
+        # both outer and inner (2 * 2 = 4 speculate calls).
+        self.assertEqual(count(), 4)
+
+    def test_subgraph_reuse_nested_region_stamped_out_inner_guards(self):
+        """Outer nested_compile_region must inherit guards even when inner hits reuse cache."""
+        Layer, inner, outer = self._nested_region_layer_fns()
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.pre_layer = Layer(True)
+                self.layers = torch.nn.ModuleList([Layer(True), Layer(False)])
+
+            def forward(self, x):
+                # Warm up inner's reuse cache before outer is ever traced.
+                x = inner(self.pre_layer, x)
+                for layer in self.layers:
+                    x = outer(layer, x)
+                return x
+
+        m = M()
+        x = torch.randn(4, 4, requires_grad=True)
+        ref = m(x)
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(m, backend=counter, fullgraph=True)
+        with self._count_speculate_calls() as count:
+            res = compiled(x)
+
+        self.assertEqual(ref, res)
+        # 1 trace for inner(pre_layer), 1 trace for outer(layers[0]) (which stamps out inner),
+        # and 2 traces for outer(layers[1]) + inner(layers[1]) = 4 total traces.
+        self.assertEqual(count(), 4)
+
+        # The guards copied onto layers[0] when inner was stamped out are frame
+        # guards: an unchanged call reuses the compiled frame, and flipping the
+        # flag that only the stamped-out inner region read recompiles.
+        self.assertEqual(compiled(x), m(x))
+        self.assertEqual(counter.frame_count, 1)
+        m.layers[0].flag = False
+        self.assertEqual(compiled(x), m(x))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_subgraph_reuse_nested_region_guards_through_cond(self):
+        """Outer nested_compile_region must see sources read inside a cond branch."""
+
+        class Layer(torch.nn.Module):
+            def __init__(self, flag: bool):
+                super().__init__()
+                self.flag = flag
+
+        @nested_compile_region
+        def outer(layer, x):
+            def true_fn(x):
+                return x * 2 if layer.flag else x - 1
+
+            def false_fn(x):
+                return x + 1
+
+            return torch.cond(x.sum() > 0, true_fn, false_fn, (x,))
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Layer(True), Layer(False)])
+
+            def forward(self, x):
+                for layer in self.layers:
+                    x = outer(layer, x)
+                return x
+
+        m = M()
+        x = torch.ones(4, 4)
+        ref = m(x)
+
+        with self._count_speculate_calls() as count:
+            res = torch.compile(m, backend="aot_eager", fullgraph=True)(x)
+
+        # layers[1].flag is read only inside cond's branch, which is traced by
+        # its own subtracer. Reusing outer's subgraph for layers[1] would
+        # compute x * 2 again.
+        self.assertEqual(ref, res)
+        self.assertEqual(count(), 2)
+
+    def test_subgraph_reuse_nested_region_stamped_out_inner_arg_guards(self):
+        """Guards inner's trace put on its own arg must reach the outer region."""
+
+        class Obj:
+            def __init__(self, boost: bool):
+                if boost:
+                    self.boost = True
+
+        @nested_compile_region
+        def inner(obj, x):
+            if hasattr(obj, "boost"):
+                return x * 2
+            return x + 1
+
+        @nested_compile_region
+        def outer(obj, x):
+            return inner(obj, x)
+
+        def fn(x, pre, a, b):
+            # Warm up inner's reuse cache, so that outer(a) stamps inner out
+            # instead of tracing it.
+            x = inner(pre, x)
+            x = outer(a, x)
+            return outer(b, x)
+
+        args = (torch.ones(2), Obj(True), Obj(True), Obj(False))
+        ref = fn(*args)
+        res = torch.compile(fn, backend="aot_eager", fullgraph=True)(*args)
+        # Only the HASATTR guard that inner's trace put on its arg tells b
+        # apart from a. Reusing outer's subgraph for b would compute x * 2.
+        self.assertEqual(ref, res)
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @parameterized_class(
