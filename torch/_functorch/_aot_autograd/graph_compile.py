@@ -193,16 +193,6 @@ aten = torch.ops.aten
 DispatchReturn = tuple[Callable[..., Any], ViewAndMutationMeta]
 
 
-def _create_wrappers_for_dispatch(needs_autograd: bool) -> list[CompilerWrapper]:
-    """
-    Wrappers that run on every dispatch function
-    """
-    return [
-        AOTDedupeWrapper(trace_joint=needs_autograd),
-        AOTSyntheticBaseWrapper(trace_joint=needs_autograd),
-    ]
-
-
 def aot_stage1_graph_capture(
     aot_state: AOTState,
     orig_flat_fn: FlatFn,
@@ -225,8 +215,8 @@ def aot_stage1_graph_capture(
 
     aot_config = aot_state.aot_config
 
-    wrappers = _create_wrappers_for_dispatch(aot_state.needs_autograd)
-    dedupe, synthetic = wrappers
+    dedupe = AOTDedupeWrapper(trace_joint=aot_state.needs_autograd)
+    synthetic = AOTSyntheticBaseWrapper(trace_joint=aot_state.needs_autograd)
     flat_fn, aot_state.flat_args, aot_state.flat_args_descs, aot_state.fw_metadata = (
         pre_compile(
             [dedupe],
@@ -237,10 +227,6 @@ def aot_stage1_graph_capture(
             fw_metadata=aot_state.fw_metadata,
         )
     )
-    if not isinstance(dedupe, AOTDedupeWrapper) or not isinstance(
-        synthetic, AOTSyntheticBaseWrapper
-    ):
-        raise AssertionError("expected dedupe and synthetic-base dispatch wrappers")
     sources = aot_config.aot_autograd_arg_pos_to_source or []
     source_to_deduped_arg = {
         source.name: dedupe.add_dupe_map[idx] if dedupe.add_dupe_map else idx
@@ -311,7 +297,7 @@ def aot_stage1_graph_capture(
         )
 
     return AOTGraphCapture(
-        wrappers=wrappers,
+        wrappers=[dedupe, synthetic],
         graph_module=graph,
         updated_flat_args=updated_flat_args,
         updated_flat_args_descs=updated_flat_args_descs,
