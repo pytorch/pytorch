@@ -8188,6 +8188,20 @@ def pow_recursive(x, y, dtype):
     return result
 
 
+def _cuda_pow_from_square(value, dtype, exponent):
+    # PowKernel rounds the square in scalar_t before cubing or inverting it in double.
+    square = ops.to_dtype(ops.mul(value, value), dtype, use_compute_types=False)
+    square = ops.to_dtype(square, get_computation_dtype(dtype))
+    if exponent == 2:
+        return square
+    if exponent == 3:
+        return ops.mul(square, value)
+    f64 = torch.float64
+    inverse = ops.div_rn(ops.constant(1.0, f64), ops.to_dtype(square, f64))
+    inverse = ops.to_dtype(inverse, dtype, use_compute_types=False, src_dtype=f64)
+    return ops.to_dtype(inverse, get_computation_dtype(dtype))
+
+
 @make_pointwise
 def pow_native(a, b):
     return ops.pow(a, b)
@@ -8204,6 +8218,39 @@ fallback_pow_tensor_scalar = fallback_handler(
 
 @register_lowering(aten.pow, broadcast=True)
 def pow(a, b):
+    r"""pow(a, b) -> TensorBox
+
+    Lower powers, preserving CUDA scalar exponent specializations in strict mode.
+    """
+    if (
+        isinstance(a, TensorBox)
+        and isinstance(b, TensorBox)
+        and is_strict_cuda_triton(a.get_device())
+        and b.get_device() == torch.device("cpu")
+        and a.get_dtype()
+        in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    ):
+        dtype = a.get_dtype()
+        opmath = get_computation_dtype(dtype)
+
+        def scalar_power(value, exponent):
+            value = ops.to_dtype(value, opmath)
+            exponent = ops.to_dtype(exponent, opmath)
+            result = ops.pow(value, exponent)
+            for power, specialized in (
+                (2.0, _cuda_pow_from_square(value, dtype, 2)),
+                (3.0, _cuda_pow_from_square(value, dtype, 3)),
+                (-2.0, _cuda_pow_from_square(value, dtype, -2)),
+                (-1.0, ops.div_rn(ops.constant(1.0, opmath), value)),
+                (0.5, ops.sqrt(value)),
+                (-0.5, ops.rsqrt(value)),
+            ):
+                result = ops.where(
+                    ops.eq(exponent, ops.constant(power, opmath)), specialized, result
+                )
+            return result
+
+        return make_pointwise(scalar_power, force_output_cast=True)(a, b)
     if isinstance(b, float) and b.is_integer():
         return pow(a, int(b))
     elif isinstance(b, float) and b == 0.5:
@@ -8219,11 +8266,27 @@ def pow(a, b):
     embed_exponent = isinstance(b, int) and (
         -32 < b < 32 or (is_integer_pow and b >= 0)
     )
+    if (
+        embed_exponent
+        and is_float_dtype(dtype)
+        and is_strict_cuda_triton(a.get_device())
+    ):
+        embed_exponent = b in (0, 2, 3, -1, -2)
     if embed_exponent:
         loader = a.make_loader()
+        narrow = dtype in (torch.float16, torch.bfloat16)
+        from_square = (
+            (b == -2 or (b == 3 and narrow))
+            and is_float_dtype(dtype)
+            and is_strict_cuda_triton(a.get_device())
+        )
 
         def fn(idx):
-            return pow_recursive(loader(idx), b, a.get_dtype())
+            if from_square:
+                result = _cuda_pow_from_square(loader(idx), dtype, b)
+                rounded = ops.to_dtype(result, dtype, use_compute_types=False)
+                return ops.to_dtype(rounded, dtype)
+            return pow_recursive(loader(idx), b, dtype)
 
         return Pointwise.create(
             device=a.get_device(),
