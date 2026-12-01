@@ -736,7 +736,8 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
     const size_t num_runners,
     const c10::DeviceIndex device_index,
     const bool use_stream_affinity,
-    const bool static_inputs)
+    const bool static_inputs,
+    const bool update_addresses)
     : runner_(nullptr), metadata_{} {
   validate_stream_affinity_configuration(
       run_single_threaded, use_stream_affinity);
@@ -963,8 +964,14 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
   if (use_stream_affinity) {
     runner_->set_use_stream_affinity(true);
   }
+  TORCH_CHECK(
+      !(static_inputs && update_addresses),
+      "static_inputs and update_addresses are exclusive");
   if (static_inputs) {
     runner_->set_static_inputs(true);
+  }
+  if (update_addresses) {
+    runner_->set_update_addresses(true);
   }
 }
 

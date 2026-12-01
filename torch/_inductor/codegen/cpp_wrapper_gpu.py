@@ -18,6 +18,12 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config
 from ..codecache import CudaKernelParamCache
+from ..cudagraph_utils import (
+    cuda_graph_mutated_inputs,
+    cuda_graph_update_addresses_enabled,
+    cuda_graph_update_addresses_refusal,
+    cuda_graph_update_target,
+)
 from ..ir import (
     GraphPartitionSignature,
     TensorBox,
@@ -294,6 +300,26 @@ def _unpack_tma_descriptor_args(var_name: str, sig_type: str) -> list[str]:
     for i in range(ndim):
         result.append(f"&{var_name}.strides[{i}]")
     return result
+
+
+def _kernel_arg_indices(params: dict[str, Any]) -> dict[str, int | None]:
+    """Each launched argument's index in the kernel_args_ array that
+    DeferredTritonCallWrapper.generate_launch_kernel launches the kernel with;
+    None for host-side TMA descriptors, which are passed by value."""
+    triton_meta = params["triton_meta"]
+    indices: dict[str, int | None] = {}
+    index = 0
+    for name in params["call_args"]:
+        if name in triton_meta["constants"]:
+            continue
+        sig = triton_meta["signature"][name]
+        if isinstance(sig, str) and sig.startswith("tensordesc<"):
+            indices[name] = None
+            index += 1 + 2 * _tma_signature_rank(sig)
+            continue
+        indices[name] = None if signature_is_tma_desc(sig) else index
+        index += 1
+    return indices
 
 
 def _tma_dtype_device_to_host(elem_type: int) -> int:
@@ -624,10 +650,15 @@ class DeferredTritonCallWrapper:
                 writer(f"{p},")
             writer(params[-1])
 
+        # Each call site passes its own id, which the update-addresses CUDA
+        # graph mode keys the kernel node it captured by.
+        aot_params = [*shared_params, kernels_param, cubin_dir_param]
+        if cuda_graph_update_addresses_enabled():
+            aot_params.append("int32_t launch_site_ = -1")
         prefix.writeline(f"static __attribute__((noinline)) void {self.wrapper_name}(")
         with prefix.indent():
             emit(prefix.writeline_jit, [*shared_params, cubin_dir_param])
-            emit(prefix.writeline_aot, [*shared_params, kernels_param, cubin_dir_param])
+            emit(prefix.writeline_aot, aot_params)
         prefix.writeline("){")
 
     def generate(self, wrapper: CppWrapperGpu):
@@ -1230,6 +1261,20 @@ class DeferredTritonCallWrapper:
         prefix.writeline(f"void* kernel_args_[] = {{{call_args_str}}};")
         num_warps = str(params["num_warps"])
         shared_mem = str(params["shared_mem"])
+        if cuda_graph_update_addresses_enabled():
+            # Reports the launch to the CudaGraphUpdater of a capture in
+            # progress. Each kernel arg is "&<lvalue>".
+            args = [arg.strip() for arg in call_args_str.split(",") if arg.strip()]
+            if not all(arg.startswith("&") for arg in args):
+                raise AssertionError(f"unexpected kernel args {call_args_str}")
+            if args:
+                sizes = ", ".join(f"sizeof({arg[1:]})" for arg in args)
+                prefix.writeline_aot(f"const size_t kernel_arg_sizes_[] = {{{sizes}}};")
+            prefix.writeline_aot(
+                "torch::aot_inductor::cuda_graph_record_launch(launch_site_, "
+                f"{kernel_var_name}, grid_0, grid_1, grid_2, {num_warps}, {shared_mem}, "
+                f"kernel_args_, {'kernel_arg_sizes_' if args else 'nullptr'}, {len(args)});"
+            )
         launch_kernel_args = [
             kernel_var_name,
             "grid_0",
@@ -1432,6 +1477,13 @@ class CppWrapperGpu(CppWrapperCpu):
         self._aoti_current_stream_guard_declared = False
         self._aoti_stream_helpers_emitted = False
         self._tma_descriptor_helpers_written = False
+        self.cuda_graph_launch_site_ids = count()
+        # Per launch site whose arguments point into graph inputs: its id, call
+        # wrapper, and (argument position, input index, byte offset or None to
+        # take it from capture) for each such argument.
+        self.cuda_graph_update_sites: list[
+            tuple[int, str, list[tuple[int, int, int | None]]]
+        ] = []
 
     def generate_debug_sync(self, buffer):
         if self.device == "cuda":
@@ -1862,6 +1914,10 @@ class CppWrapperGpu(CppWrapperCpu):
                 self.prefix.writeline("\n")
                 kernel.generate(self)
 
+            if cuda_graph_update_addresses_enabled() and not V.graph.is_const_graph:
+                self.prefix.writeline("\n")
+                self.generate_cuda_graph_update_addresses()
+
             # Generate parallel kernel compilation initialization function.
             # JIT-only since AOTI has no Python dependency.
             if self._lazy_kernel_names:
@@ -2227,6 +2283,14 @@ static inline void ensure_triton_kernel_compiles_started() {{
             jit_device_idx = str(device.index)
             jit_call_args = [*call_args, jit_device_idx, stream]
             aot_call_args = [*call_args, aoti_device_idx, "stream"]
+            aot_trailing_args = ["kernels", "this->cubin_dir_"]
+            if cuda_graph_update_addresses_enabled():
+                site_id = next(self.cuda_graph_launch_site_ids)
+                aot_trailing_args.append(str(site_id))
+                if not V.graph.is_const_graph:
+                    self.record_cuda_graph_update_site(
+                        site_id, wrapper_name, call_args, arg_types
+                    )
             debug_printer_manager = V.graph.wrapper_code.debug_printer
             debug_printer_manager.set_printer_args(
                 jit_call_args[: len(arg_types)], kernel_name, arg_types, None
@@ -2242,8 +2306,7 @@ static inline void ensure_triton_kernel_compiles_started() {{
                         f"{wrapper_name}({', '.join(jit_call_args)});"
                     )
                     self.wrapper_call.writeline_aot(
-                        f"{wrapper_name}({', '.join(aot_call_args)}, "
-                        f"kernels, this->cubin_dir_);"
+                        f"{wrapper_name}({', '.join([*aot_call_args, *aot_trailing_args])});"
                     )
         else:
             casted = []
@@ -2272,6 +2335,80 @@ static inline void ensure_triton_kernel_compiles_started() {{
             self.writeline(f"{kernel_prefix}{kernel_name}({call_args_str}, {stream});")
             if enable_kernel_profile:
                 self.writeline(ExitKernelProfileScopeLine(self))
+
+    def record_cuda_graph_update_site(
+        self,
+        site_id: int,
+        wrapper_name: str,
+        call_args: list[Any],
+        arg_types: list[Any],
+    ) -> None:
+        """Notes which of a launch site's tensor arguments point into a graph
+        input."""
+        targets = []
+        for position, (arg, arg_type) in enumerate(zip(call_args, arg_types)):
+            if not isinstance(arg_type, torch_dtype) or not isinstance(arg, str):
+                continue
+            if target := cuda_graph_update_target(arg):
+                targets.append((position, *target))
+        if targets:
+            self.cuda_graph_update_sites.append((site_id, wrapper_name, targets))
+
+    def generate_cuda_graph_update_addresses(self) -> None:
+        """Defines _update_input_addresses, which CudaGraphUpdater runs before a
+        replay whose inputs moved: for each moved input, it writes the new
+        address of every kernel argument pointing into it into that launch
+        site's record. Also defines why the model can't use the mode, if so,
+        and which inputs it mutates, so the runtime refuses copy mode."""
+        writes: dict[int, list[str]] = {}
+        for site_id, wrapper_name, targets in self.cuda_graph_update_sites:
+            kernel_name = self._triton_call_wrappers[wrapper_name].kernel_name
+            params = CudaKernelParamCache.get(kernel_name)
+            if not params:
+                raise AssertionError(
+                    f"CudaKernelParamCache not populated for {kernel_name}"
+                )
+            kernel_args = _kernel_arg_indices(params)
+            for position, index, offset in targets:
+                name = params["def_args"][position]
+                if name not in kernel_args:
+                    continue
+                kernel_arg = kernel_args[name]
+                if kernel_arg is None:
+                    raise RuntimeError(
+                        "aot_inductor.cudagraphs_update_addresses can't update a "
+                        f"host-side TMA descriptor over input {index} ({kernel_name})"
+                    )
+                target = f"{index}, {site_id}, {kernel_arg}"
+                if offset is None:
+                    write = f"updater.set_input_arg_at_captured_offset({target});"
+                else:
+                    write = f"updater.set_input_arg({target}, {offset});"
+                writes.setdefault(index, []).append(write)
+        model = self.aoti_model_class_name
+        self.prefix.writeline_aot(
+            f"void {model}::_update_input_addresses("
+            "torch::aot_inductor::CudaGraphUpdater& updater) {"
+        )
+        with self.prefix.indent():
+            for index, lines in sorted(writes.items()):
+                self.prefix.writeline_aot(f"if (updater.input_moved({index})) {{")
+                with self.prefix.indent():
+                    for line in lines:
+                        self.prefix.writeline_aot(line)
+                self.prefix.writeline_aot("}")
+        self.prefix.writeline_aot("}")
+        for function, message in (
+            (
+                "cuda_graph_update_addresses_refusal",
+                cuda_graph_update_addresses_refusal(V.graph),
+            ),
+            ("cuda_graph_mutated_inputs", cuda_graph_mutated_inputs(V.graph)),
+        ):
+            value = "nullptr" if message is None else cpp_string_literal(message)
+            self.prefix.writeline_aot(
+                f"const char* {model}::{function}() {{ return {value}; }}"
+            )
 
     def prepare_triton_wrapper_args(
         self, call_args: list[Any], arg_types: list[Any]

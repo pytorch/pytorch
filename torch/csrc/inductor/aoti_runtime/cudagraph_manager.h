@@ -6,6 +6,7 @@
 // in model.so, and should not refer to any aten/c10 headers except the stable
 // C ABI defined in torch/csrc/inductor/aoti_torch/c/shim.h. The same rule
 // applies to other files under torch/csrc/inductor/aoti_runtime/.
+#include <torch/csrc/inductor/aoti_runtime/cudagraph_update.h>
 #include <torch/csrc/inductor/aoti_runtime/device_utils.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
 #include <torch/csrc/inductor/aoti_runtime/utils_cuda.h>
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -28,6 +30,8 @@
 #include <vector>
 
 namespace torch::aot_inductor {
+
+using CudaGraphUpdateFn = std::function<void(CudaGraphUpdater&)>;
 
 struct CudaGraphOptions {
   // Eager calls per new key before capturing it, so lazy initialization,
@@ -43,6 +47,13 @@ struct CudaGraphOptions {
   // cap, and replayed with replay_static(), in place, returning the graphs'
   // own outputs.
   bool static_inputs = false;
+  // With static_inputs, the update-addresses I/O mode
+  // (AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES): replay_static() also takes inputs
+  // at other addresses than at capture, and first runs update_input_addresses
+  // to point the graph's kernels at them (see cudagraph_update.h). Graphs are
+  // keyed on 16-byte alignment too, as compiled kernels may assume it.
+  bool update_addresses = false;
+  CudaGraphUpdateFn update_input_addresses;
 };
 
 // Runs a capturable part of a model instance eagerly or as CUDA graphs, one
@@ -135,7 +146,7 @@ class CudaGraphManager {
     std::fill(outputs, outputs + num_outputs, nullptr);
     AOTI_RUNTIME_CHECK(
         !options_.static_inputs,
-        std::string(kStaticInputsError) + "run() isn't available");
+        std::string(io_mode_error()) + "run() isn't available");
     // A null stream means the legacy default stream of the current device.
     AOTICudaGuard device_guard(device_index_);
     check_not_capturing(stream);
@@ -207,7 +218,7 @@ class CudaGraphManager {
     std::lock_guard<std::mutex> lock(mutex_);
     AOTI_RUNTIME_CHECK(
         graphs_.count(key) == 0,
-        std::string(kStaticInputsError) +
+        std::string(io_mode_error()) +
             "this model instance already has a graph for these input layouts");
     // Loads kernels and sets up libraries such as cuBLAS for this thread
     // outside the capture.
@@ -222,7 +233,8 @@ class CudaGraphManager {
   // and writes them in place, and writes into `outputs` new handles to the
   // graph's outputs, valid until the manager's next replay. Throws, naming
   // the input, if no graph was captured with the inputs' dtypes, sizes and
-  // strides, or if an input isn't where its graph was captured with it.
+  // strides, or if an input isn't where its graph was captured with it. In
+  // the update-addresses mode, inputs may be elsewhere, if as aligned.
   void replay_static(
       AtenTensorHandle* inputs,
       size_t num_inputs,
@@ -242,13 +254,17 @@ class CudaGraphManager {
       throw_no_static_graph(inputs, num_inputs);
     }
     auto& graph = *it->second;
-    for (size_t i = 0; i < num_inputs; ++i) {
-      auto address = data_address(inputs[i]);
-      AOTI_RUNTIME_CHECK(
-          address == graph.input_addresses[i],
-          std::string(kStaticInputsError) + "input " + std::to_string(i) +
-              " is at " + hex(address) + ", but its graph was captured " +
-              "with it at " + hex(graph.input_addresses[i]));
+    if (options_.update_addresses) {
+      update_addresses(graph, inputs, num_inputs);
+    } else {
+      for (size_t i = 0; i < num_inputs; ++i) {
+        auto address = data_address(inputs[i]);
+        AOTI_RUNTIME_CHECK(
+            address == graph.input_addresses[i],
+            std::string(kStaticInputsError) + "input " + std::to_string(i) +
+                " is at " + hex(address) + ", but its graph was captured " +
+                "with it at " + hex(graph.input_addresses[i]));
+      }
     }
     replay(graph, inputs, outputs, num_outputs, stream);
   }
@@ -275,6 +291,10 @@ class CudaGraphManager {
     return options_.static_inputs;
   }
 
+  bool update_addresses() const {
+    return options_.update_addresses;
+  }
+
   // Caps the keys remembered for warm-up, and the threads remembered per key.
   // A full table is mostly one-off shapes or exited threads, so it is cleared
   // rather than frozen: live keys just warm up again, while a frozen table
@@ -286,8 +306,16 @@ class CudaGraphManager {
 
  private:
   static constexpr size_t kNoOutput = std::numeric_limits<size_t>::max();
+  static constexpr uintptr_t kAlignment = 16;
   static constexpr const char* kStaticInputsError =
       "AOTInductor CUDA graphs (static inputs): ";
+  static constexpr const char* kUpdateAddressesError =
+      "AOTInductor CUDA graphs (update addresses): ";
+
+  const char* io_mode_error() const {
+    return options_.update_addresses ? kUpdateAddressesError
+                                     : kStaticInputsError;
+  }
 
   void check_not_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -313,6 +341,11 @@ class CudaGraphManager {
     AOTI_RUNTIME_CHECK(
         options.warmup_calls >= 0 && options.max_graphs >= 0,
         "CudaGraphManager: warmup_calls and max_graphs must be non-negative");
+    AOTI_RUNTIME_CHECK(
+        !options.update_addresses ||
+            (options.static_inputs && options.update_input_addresses),
+        "CudaGraphManager: update_addresses needs static_inputs and "
+        "update_input_addresses");
     CudaGraphOptions result = options;
 #ifdef USE_ROCM
     // Capturing isn't supported on ROCm yet, so never try it.
@@ -340,6 +373,10 @@ class CudaGraphManager {
   };
 
   struct Graph {
+    // The update-addresses mode keeps the captured graph, whose nodes the
+    // updater updates.
+    explicit Graph(bool keep_graph) : graph(keep_graph) {}
+
     AOTICudaGraph graph;
     // Buffers covering each input's storage extent, and the views over them
     // that fn was captured with.
@@ -360,9 +397,15 @@ class CudaGraphManager {
     std::vector<size_t> separate_outputs;
     // Each output's layout, read once; static outputs are never restrided.
     std::vector<TensorLayout> output_layouts;
-    // Static-inputs mode: each input's address and layout key at capture.
+    // Static-inputs mode: each input's address and layout key at capture,
+    // or, in the update-addresses mode, at the last replay.
     std::vector<uintptr_t> input_addresses;
     std::vector<std::vector<int64_t>> input_layout_keys;
+    // Update-addresses mode. For each output that views an input, the input
+    // and the element offset into it, so a replay returns a view of where the
+    // input is now.
+    CudaGraphUpdater updater;
+    std::vector<std::optional<std::pair<size_t, int64_t>>> output_aliases;
   };
 
   static TensorLayout layout_of(AtenTensorHandle tensor) {
@@ -582,12 +625,16 @@ class CudaGraphManager {
     }
   }
 
-  // An input's dtype, dim, sizes and strides.
-  static std::vector<int64_t> layout_key(AtenTensorHandle input) {
+  // An input's dtype, dim, sizes and strides, and in the update-addresses
+  // mode whether it is 16-byte aligned.
+  std::vector<int64_t> layout_key(AtenTensorHandle input) const {
     auto layout = layout_of(input);
     std::vector<int64_t> key{layout.dtype, layout.dim};
     key.insert(key.end(), layout.sizes, layout.sizes + layout.dim);
     key.insert(key.end(), layout.strides, layout.strides + layout.dim);
+    if (options_.update_addresses) {
+      key.push_back(data_address(input) % kAlignment == 0);
+    }
     return key;
   }
 
@@ -625,8 +672,12 @@ class CudaGraphManager {
       }
       return s + "]";
     };
+    std::string aligned;
+    if (key.size() > 2 + 2 * dim) {
+      aligned = key.back() ? ", 16-byte aligned" : ", not 16-byte aligned";
+    }
     return "dtype " + std::to_string(key[0]) + ", sizes " + list(2) +
-        " and strides " + list(2 + dim);
+        " and strides " + list(2 + dim) + aligned;
   }
 
   // Names the first input whose layout differs from the graph that shares the
@@ -634,9 +685,10 @@ class CudaGraphManager {
   [[noreturn]] void throw_no_static_graph(
       AtenTensorHandle* inputs,
       size_t num_inputs) {
-    std::string msg = std::string(kStaticInputsError) +
-        "no graph of this model instance was captured with these inputs' "
-        "dtypes, sizes and strides";
+    std::string msg = std::string(io_mode_error()) +
+        "no graph of this model instance was captured with these inputs' " +
+        (options_.update_addresses ? "dtypes, sizes, strides and alignment"
+                                   : "dtypes, sizes and strides");
     const Graph* closest = nullptr;
     size_t closest_matches = 0;
     std::vector<std::vector<int64_t>> keys;
@@ -780,7 +832,7 @@ class CudaGraphManager {
     if (graphs_.empty()) {
       pool_.emplace(device_index_);
     }
-    auto graph = std::make_unique<Graph>();
+    auto graph = std::make_unique<Graph>(options_.update_addresses);
 
     std::vector<AtenTensorHandle> raw_outputs(num_outputs, nullptr);
     // The capture ends before fn's outputs are deleted.
@@ -829,9 +881,19 @@ class CudaGraphManager {
 
       // The region's allocations come from the pool.
       AOTICudaStreamGuard capture_guard(capture_stream_.get(), device_index_);
+      ActiveCudaGraphUpdater active_updater(
+          options_.update_addresses ? &graph->updater : nullptr);
       graph->graph.capture_begin(*pool_, cudaStreamCaptureModeThreadLocal);
       fn(input_handles.data(), raw_outputs.data(), capture_stream_.get());
       graph->graph.capture_end();
+    }
+    if (options_.update_addresses) {
+      find_input_aliases(*graph, inputs, num_inputs, raw_outputs);
+      graph->updater.init(
+          options_.update_input_addresses,
+          graph->graph.raw_graph(),
+          graph->graph.instantiate(),
+          input_ranges(inputs, num_inputs));
     }
     steal_outputs(raw_outputs, *graph);
     cleanup.dismiss();
@@ -854,6 +916,88 @@ class CudaGraphManager {
       group_output_copies(*graph);
     }
     return graph;
+  }
+
+  static std::vector<CudaGraphAddressRange> input_ranges(
+      AtenTensorHandle* inputs,
+      size_t num_inputs) {
+    std::vector<CudaGraphAddressRange> ranges;
+    for (size_t i = 0; i < num_inputs; ++i) {
+      auto layout = layout_of(inputs[i]);
+      auto begin = data_address(inputs[i]);
+      auto bytes = storage_extent(layout) *
+          static_cast<int64_t>(aoti_torch_dtype_element_size(layout.dtype));
+      ranges.push_back({begin, begin + static_cast<uintptr_t>(bytes)});
+    }
+    return ranges;
+  }
+
+  // Update-addresses mode, after a capture: notes the outputs that are views
+  // of an input, e.g. an input the model returns or a slice of one.
+  static void find_input_aliases(
+      Graph& graph,
+      AtenTensorHandle* inputs,
+      size_t num_inputs,
+      const std::vector<AtenTensorHandle>& raw_outputs) {
+    auto ranges = input_ranges(inputs, num_inputs);
+    for (size_t k = 0; k < raw_outputs.size(); ++k) {
+      if (raw_outputs[k] == nullptr) {
+        continue;
+      }
+      auto address = data_address(raw_outputs[k]);
+      for (size_t i = 0; i < num_inputs; ++i) {
+        if (!ranges[i].contains(address)) {
+          continue;
+        }
+        int32_t dtype = layout_of(raw_outputs[k]).dtype;
+        auto element_size = aoti_torch_dtype_element_size(dtype);
+        AOTI_RUNTIME_CHECK(
+            dtype == layout_of(inputs[i]).dtype &&
+                (address - ranges[i].begin) % element_size == 0,
+            std::string(kUpdateAddressesError) + "output " + std::to_string(k) +
+                " views input " + std::to_string(i) +
+                " with another dtype, which a replay can't follow");
+        graph.output_aliases.resize(raw_outputs.size());
+        graph.output_aliases[k].emplace(
+            i, (address - ranges[i].begin) / element_size);
+        break;
+      }
+    }
+  }
+
+  // Update-addresses mode, before a replay: points the graph's kernels at
+  // the inputs' addresses, and its outputs that view an input at that input.
+  void update_addresses(
+      Graph& graph,
+      AtenTensorHandle* inputs,
+      size_t num_inputs) {
+    std::vector<uintptr_t> addresses;
+    addresses.reserve(num_inputs);
+    for (size_t i = 0; i < num_inputs; ++i) {
+      addresses.push_back(data_address(inputs[i]));
+    }
+    graph.updater.update(options_.update_input_addresses, addresses);
+    graph.input_addresses = addresses;
+    for (size_t k = 0; k < graph.output_aliases.size(); ++k) {
+      if (!graph.output_aliases[k]) {
+        continue;
+      }
+      auto [input, offset] = *graph.output_aliases[k];
+      size_t slot = graph.output_slots[k];
+      auto layout = layout_of(graph.static_outputs[slot]);
+      int64_t storage_offset = 0;
+      AOTI_TORCH_ERROR_CODE_CHECK(
+          aoti_torch_get_storage_offset(inputs[input], &storage_offset));
+      AtenTensorHandle view = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch__reinterpret_tensor(
+          inputs[input],
+          layout.dim,
+          layout.sizes,
+          layout.strides,
+          storage_offset + offset,
+          &view));
+      graph.static_outputs[slot] = RAIIAtenTensorHandle(view);
+    }
   }
 
   // Static-inputs mode, after a capture: swaps each output for a view at the

@@ -116,6 +116,10 @@ void initAOTIRunnerBindings(PyObject* module) {
           &AOTIModelContainerRunnerCuda::set_static_inputs,
           py::arg("static_inputs"))
       .def(
+          "set_update_addresses",
+          &AOTIModelContainerRunnerCuda::set_update_addresses,
+          py::arg("update_addresses"))
+      .def(
           "capture_cuda_graphs_on_instance",
           &AOTIModelContainerRunnerCuda::capture_cuda_graphs_on_instance,
           py::arg("instance"),

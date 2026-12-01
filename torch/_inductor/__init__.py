@@ -262,6 +262,7 @@ def aoti_load_package(
     num_runners: int = 1,
     use_stream_affinity: bool = False,
     static_inputs: bool = False,
+    update_addresses: bool = False,
 ) -> AOTICompiledModel:
     """
     Loads a model from a PT2 package or an extracted PT2 package directory.
@@ -296,6 +297,12 @@ def aoti_load_package(
             ``run_with_cuda_graphs_on_instance``; see those methods of the
             returned model for the contract. Requires a CUDA model compiled
             with ``aot_inductor.cudagraphs=True``.
+        update_addresses (bool): Like ``static_inputs``, but only the inputs'
+            layouts are static: graphs replay on inputs at other addresses,
+            after AOTI points the captured kernels at them. Requires
+            ``aot_inductor.cudagraphs_update_addresses=True`` too, and a model
+            in which no library call reads or writes an input. Exclusive with
+            ``static_inputs``.
     """
     from torch._inductor.package import load_package
 
@@ -306,6 +313,7 @@ def aoti_load_package(
         device_index=device_index,
         use_stream_affinity=use_stream_affinity,
         static_inputs=static_inputs,
+        update_addresses=update_addresses,
     )
 
 
