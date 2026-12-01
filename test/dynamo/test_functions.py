@@ -50,6 +50,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    subtest,
     xfailIfNoAcceleratorTriton,
 )
 
@@ -654,7 +655,6 @@ partial_fn = functools.partial(fn, scale=2)
         for actual, expected in opt_fn():
             self.assertEqual(actual, expected)
 
-    @unittest.expectedFailure
     def test_itertools_islice_intlike(self):
         # CPython issue #30537: islice can accept integer-like objects as arguments.
         class IntLike:
@@ -665,22 +665,136 @@ partial_fn = functools.partial(fn, scale=2)
                 return self.val
 
         def fn():
-            self.assertEqual(
-                list(itertools.islice(range(100), IntLike(10))), list(range(10))
-            )
-            self.assertEqual(
+            return (
+                list(itertools.islice(range(100), IntLike(10))),
                 list(itertools.islice(range(100), IntLike(10), IntLike(50))),
-                list(range(10, 50)),
-            )
-            self.assertEqual(
                 list(
                     itertools.islice(range(100), IntLike(10), IntLike(50), IntLike(5))
                 ),
-                list(range(10, 50, 5)),
             )
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        opt_fn()
+        self.assertEqual(
+            opt_fn(), (list(range(10)), list(range(10, 50)), list(range(10, 50, 5)))
+        )
+
+    @parametrize(
+        "name, args",
+        (
+            subtest(("islice", (1, 2)), name="islice_not_iterable"),
+            subtest(("islice", ([1], -1)), name="islice_negative_stop"),
+            subtest(("islice", ([1], 1.5)), name="islice_float_stop"),
+            subtest(("islice", ([1], -1, 2)), name="islice_negative_start"),
+            subtest(("islice", ([1], 0, 2, 0)), name="islice_zero_step"),
+            subtest(("islice", ([1],)), name="islice_too_few_args"),
+            subtest(("islice", ([1], 0, 1, 2, 3)), name="islice_too_many_args"),
+            subtest(("islice", ([1], 2**100)), name="islice_huge_stop"),
+            subtest(("islice", ([1], 2**100, 5)), name="islice_huge_start"),
+            subtest(("dropwhile", (bool, 1)), name="dropwhile_not_iterable"),
+            subtest(("takewhile", (bool, 1)), name="takewhile_not_iterable"),
+            subtest(("starmap", (bool, 1)), name="starmap_not_iterable"),
+            subtest(("permutations", ([1, 2], 1.5)), name="permutations_float_r"),
+            subtest(("permutations", (1, 1.5)), name="permutations_not_iterable"),
+            subtest(("combinations", ([1, 2], 1.5)), name="combinations_float_r"),
+            subtest(("combinations", (1, 1.5)), name="combinations_float_r_first"),
+            subtest(("combinations", ([1, 2], -1)), name="combinations_negative_r"),
+            subtest(("combinations", (1, -1)), name="combinations_iterable_first"),
+            subtest(
+                ("combinations_with_replacement", ([1, 2], 1.5)), name="cwr_float_r"
+            ),
+            subtest(
+                ("combinations_with_replacement", (1, 1.5)), name="cwr_float_r_first"
+            ),
+            subtest(
+                ("combinations_with_replacement", ([1, 2], -1)), name="cwr_negative_r"
+            ),
+            subtest(
+                ("combinations_with_replacement", (1, -1)), name="cwr_iterable_first"
+            ),
+            subtest(("tee", ([1], -1)), name="tee_negative_n"),
+            subtest(("tee", (1, -1)), name="tee_n_first"),
+            subtest(("tee", ([1], 1.5)), name="tee_float_n"),
+        ),
+    )
+    def test_itertools_invalid_args_raise_at_call(self, name, args):
+        itertools_fn = getattr(itertools, name)
+
+        def fn(x):
+            try:
+                itertools_fn(*args)
+            except (TypeError, ValueError) as exc:
+                return x + 1, type(exc), str(exc)
+            return x, None, None
+
+        expected = fn(torch.zeros(1))
+        self.assertIsNotNone(expected[1])
+        actual = torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(1))
+        self.assertEqual(actual, expected)
+
+    @parametrize(
+        "bounds",
+        (
+            subtest((0, 2**64), name="huge_stop"),
+            subtest((2**64,), name="huge_start"),
+            subtest((-2,), name="negative_start"),
+            subtest((0, -1), name="negative_stop"),
+            subtest((-(2**64),), name="huge_negative_start"),
+            subtest((-1,), name="negative_start_past_item"),
+            subtest((0, -2), name="negative_stop_before_item"),
+            subtest((0.0,), name="float_zero_start"),
+            subtest((0, 1.5), name="float_stop"),
+        ),
+    )
+    def test_list_index_bounds_like_cpython(self, bounds):
+        a, b, c = object(), object(), object()
+
+        def fn(x):
+            try:
+                return x + [a, b, c].index(b, *bounds), None
+            except (TypeError, ValueError) as exc:
+                return x - 1, str(exc)
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("bounds", ((1,), (0, 10), (-1,)))
+    def test_list_index_sees_items_appended_during_search(self, bounds):
+        class AppendOnEq:
+            def __init__(self, lst, item):
+                self.lst = lst
+                self.item = item
+
+            def __eq__(self, other):
+                self.lst.append(self.item)
+                return False
+
+        def fn(x):
+            t = object()
+            lst = []
+            lst.append(AppendOnEq(lst, t))
+            lst.append(AppendOnEq(lst, t))
+            try:
+                return x + lst.index(t, *bounds)
+            except ValueError:
+                return x - 1
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("bounds", ((None,), (0, None), (None, 3), (None, None), (2,)))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_bytearray_index_none_bounds(self, bounds):
+        def fn(x):
+            return bytearray(b"abcabc").index(x.item(), *bounds)
+
+        x = torch.tensor(98)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_itertools_tee_zero_does_not_iterate(self):
+        def fn():
+            return itertools.tee(1, 0)
+
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
     def test_bin_oct_hex_index(self):
         # bin/oct/hex dispatch through __index__ (CPython PyNumber_ToBase).
@@ -4999,6 +5113,36 @@ class GraphModule(torch.nn.Module):
         # Should not have recompiled
         self.assertEqual(cnts.frame_count, 1)
 
+    @parametrize("use_hasattr", [False, True])
+    @torch._dynamo.config.patch(allow_empty_graphs=True)
+    def test_skipped_function_missing_attribute_recompile_hint(self, use_hasattr):
+        @torch._dynamo.disable
+        def helper():
+            return 1
+
+        def fn():
+            if use_hasattr:
+                return hasattr(helper, "setting")
+            try:
+                return helper.setting
+            except AttributeError:
+                return False
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(fn)
+        self.assertEqual(compiled(), False)
+        helper.setting = True
+        self.assertEqual(compiled(), True)
+
+        self.assertEqual(len(failures), 1)
+        self.assertIn("not hasattr(", failures[0])
+        self.assertIn(
+            f"attribute 'setting' on function {helper.__qualname__!r}", failures[0]
+        )
+        self.assertIn("assumes this attribute remains absent", failures[0])
+
     def test_complex_closure(self):
         @torch.compile(backend="eager")
         def forward(y):
@@ -5784,6 +5928,20 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(
             fn(arr, np.s_[..., 1], np.array([3, 3])), np.array([[1, 3], [2, 3]])
         )
+
+    def test_round_symint_negative_ndigits(self):
+        # https://github.com/pytorch/pytorch/issues/198064
+        def fn(x):
+            n = x.shape[0]
+            return x.new_full((round(n, -1),), round(n * 5, -1)), round(n, -2)
+
+        cnt = CompileCounterWithBackend("inductor")
+        opt_fn = torch.compile(fn, backend=cnt, dynamic=True, fullgraph=True)
+        for n in (14, 15, 16, 25, 35, 105):
+            x = torch.ones(n)
+            self.assertEqual(opt_fn(x), fn(x))
+        # The rounding is traced symbolically: no recompilation across sizes.
+        self.assertEqual(cnt.frame_count, 1)
 
     def test_round(self):
         def fn(t):
