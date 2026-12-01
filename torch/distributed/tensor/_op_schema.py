@@ -728,7 +728,11 @@ def _mesh_free_schema_key(
         lambda spec: (spec._hash_key_no_mesh, slot(spec.mesh)),
         schema._comparison_key,
     )
-    return (stripped, tuple(m._cache_key for m in meshes)), meshes
+    return (
+        stripped,
+        len(schema.args_schema),
+        tuple(m._cache_key for m in meshes),
+    ), meshes
 
 
 def _rebuild_schema_from_cache(

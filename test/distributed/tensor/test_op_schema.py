@@ -3,9 +3,12 @@
 
 import random
 
+import torch
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import Shard
-from torch.distributed.tensor._dtensor_spec import DTensorSpec
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
+    _mesh_free_schema_key,
     _rebuild_schema_from_cache,
     _split_schema_for_cache,
     OpSchema,
@@ -228,6 +231,35 @@ class TestOpSchema(TestCase):
         # and its OpStrategy children surface as leaves.
         tup = TupleStrategy([OpStrategy([OpSpec(output_specs=spec)])])
         self.assertIsNone(_split_schema_for_cache(OpSchema(None, (tup,), {})))
+
+    def test_schema_cache_key_collision(self):
+        # SDPA declares static_argnum=5, so dropout_p and is_causal are dropped
+        # from _comparison_key. Only the arg count tells these two calls apart.
+        mesh = DeviceMesh("cpu", [0, 1], _init_backend=False, _rank=0)
+        q = k = v = DTensorSpec(
+            mesh=mesh,
+            placements=(Shard(0),),
+            tensor_meta=TensorMeta(
+                shape=torch.Size([8, 8]), stride=(8, 1), dtype=torch.float32
+            ),
+        )
+
+        non_causal = OpSchema(
+            op=torch.ops.aten._scaled_dot_product_flash_attention.default,
+            args_schema=(q, k, v),
+            kwargs_schema={},
+            schema_info=RuntimeSchemaInfo(5),
+        )
+        causal = OpSchema(
+            op=torch.ops.aten._scaled_dot_product_flash_attention.default,
+            args_schema=(q, k, v, 0.0, True),
+            kwargs_schema={},
+            schema_info=RuntimeSchemaInfo(5),
+        )
+        self.assertNotEqual(non_causal, causal)
+        self.assertNotEqual(
+            _mesh_free_schema_key(non_causal)[0], _mesh_free_schema_key(causal)[0]
+        )
 
 
 if __name__ == "__main__":
