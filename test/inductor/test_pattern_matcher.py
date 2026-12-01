@@ -4323,6 +4323,10 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
             self.assertEqual(accumulated_count, count1 + count2)
 
+
+@inductor_config.patch(fx_graph_cache=False)
+class TestPatternMatcherLoggingGeneric(LoggingTestCase):
+
     def test_list_tensor_pattern_replacement(self):
         with torch.library._scoped_library("_test_pm_list", "FRAGMENT") as lib:
             lib.define("list_op(Tensor[] xs) -> Tensor[]")
