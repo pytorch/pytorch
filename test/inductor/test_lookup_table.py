@@ -159,7 +159,9 @@ class BaseLookupTableTest(TestCase):
         return config
 
 
-class TestLookupTableCuda(BaseLookupTableTest):
+class TestLookupTable(BaseLookupTableTest):
+    """Consolidated tests for lookup table functionality"""
+
     hw_classification = HardwareClassification.CUDA
 
     def test_lookup_mismatch(self, device):
@@ -251,19 +253,20 @@ class TestLookupTableCuda(BaseLookupTableTest):
             self.assertIn("missing required 'template_id' field", str(cm.exception))
 
     def test_cpu_input_returns_empty(self, device):
-        """Test that CPU tensor input returns empty dict while the table is active"""
+        """Test that CPU tensor input returns empty dict"""
         cuda_inputs = self.create_mock_mm_kernel_inputs(device=device)
         table_key = self.create_lookup_key("mm", cuda_inputs)
         self.assertIsNotNone(table_key)
         self.assertIsNone(LookupTableChoices._get_device_key(torch.device("cpu")))
 
+        # Create kernel inputs with CPU tensors
         cpu_inputs = self.create_mock_mm_kernel_inputs(device=torch.device("cpu"))
         lookup_table_data = {table_key: [self.create_config("triton")]}
 
         with patch.object(inductor_config.lookup_table, "table", lookup_table_data):
             test_choices = LookupTableChoices()
             result = test_choices.lookup_template_configs(cpu_inputs, "mm", ["triton"])
-            self.assertEqual(result, {})  # CPU inputs have no device key
+            self.assertEqual(result, {})  # Should return empty dict for CPU
 
     def test_multiple_calls_work(self, device):
         """Test that calling lookup functions multiple times works correctly"""
@@ -514,9 +517,7 @@ class TestLookupTableCuda(BaseLookupTableTest):
             self.assertNotIn(
                 "template_hash",
                 result["triton"][0],
-                lambda msg: (
-                    f"{msg}\ntemplate_hash should be removed from result for {description}"
-                ),
+                lambda msg: f"{msg}\ntemplate_hash should be removed from result for {description}",
             )
             # Other config fields should be preserved
             self.assertEqual(
@@ -609,9 +610,7 @@ class TestLookupTableCuda(BaseLookupTableTest):
             self.assertEqual(
                 result,
                 {},
-                lambda msg: (
-                    f"{msg}\nShould return empty dict when expected_found={expected_found}"
-                ),
+                lambda msg: f"{msg}\nShould return empty dict when expected_found={expected_found}",
             )
 
     def test_device_key_priority(self, device):
@@ -719,6 +718,7 @@ class BaseE2ELookupTableTest(BaseLookupTableTest):
         clear_preprocessing_fns()
         self.device = torch.device(self.device_type)
         self.original_lookup_table = inductor_config.lookup_table.table
+        # Set the lookup table choices handler
         V.set_choices_handler(LookupTableChoices())
 
     def tearDown(self):
@@ -845,6 +845,8 @@ class BaseE2ELookupTableTest(BaseLookupTableTest):
 
 @requires_triton()
 class TestLookupTableE2E(BaseE2ELookupTableTest):
+    """E2E tests for lookup table functionality"""
+
     hw_classification = HardwareClassification.CUDA
 
     @parametrize("max_autotune", [True, False])
@@ -894,7 +896,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
 
     @parametrize("operation", ["mm", "addmm", "bmm", "mm_plus_mm"])
     @fresh_cache()
-    def test_valid_lookup_table_entry(self, device, operation):
+    def test_valid_lookup_table_entry(self, operation):
         """Test when there's a valid entry for the operation"""
         k = 256 if operation == "mm_plus_mm" else 64
         tensors = self.create_tensors(operation, k=k)
@@ -926,7 +928,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
     @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
     @parametrize("operation", ["mm", "addmm"])
     @fresh_cache()
-    def test_tma_lookup_table_entry(self, device, operation):
+    def test_tma_lookup_table_entry(self, operation):
         """Test TMA template entry"""
         tensors = self.create_tensors(operation)
         config = self.create_basic_config(
@@ -955,7 +957,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
         )
 
     @fresh_cache()
-    def test_decompose_k_lookup_table_entry(self, device):
+    def test_decompose_k_lookup_table_entry(self):
         """Test decompose_k template entry"""
         tensors = self.create_tensors("mm", m=32, n=32, k=32 * 32)
         config = self.create_basic_config(
@@ -1011,7 +1013,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
 
     @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
     @fresh_cache()
-    def test_multiple_configs_same_template(self, device):
+    def test_multiple_configs_same_template(self):
         """Test multiple configurations for same template"""
         tensors = self.create_tensors("mm")
 
@@ -1037,7 +1039,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
 
     @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
     @fresh_cache()
-    def test_mixed_template_configs(self, device):
+    def test_mixed_template_configs(self):
         """Test mixing different template types"""
         tensors = self.create_tensors("mm")
 
@@ -1058,7 +1060,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
         self.run_model("mm", tensors, {"triton.enable_persistent_tma_matmul": True})
 
     @fresh_cache()
-    def test_template_hash_filtering_e2e(self, device):
+    def test_template_hash_filtering_e2e(self):
         """Test end-to-end template hash filtering in real MM operation"""
         tensors = self.create_tensors("mm")
 
@@ -1095,7 +1097,7 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             self.run_model("mm", tensors)
 
 
-instantiate_device_type_tests(TestLookupTableCuda, globals(), only_for="cuda")
+instantiate_device_type_tests(TestLookupTable, globals(), only_for="cuda")
 instantiate_device_type_tests(TestLookupTableE2E, globals(), only_for="cuda")
 
 
