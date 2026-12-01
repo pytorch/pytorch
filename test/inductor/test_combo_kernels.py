@@ -89,6 +89,9 @@ class _PartitionLoggingNode:
     def __init__(self, rnumel=1):
         self.group = [(None, rnumel)]
 
+    def get_device(self):
+        return torch.device("cpu")
+
 
 def _optimization_hint(expr, fallback=None):
     return expr
@@ -280,6 +283,36 @@ class ComboKernelBenchmarkCompileErrorTests(TestCase):
                     Scheduler.compile_kernel(scheduler, []), (future, module)
                 )
                 submit.assert_called_once()
+
+
+class ComboKernelPartitionGfx1250Tests(TestCase):
+    def _partition(self, on_gfx1250):
+        nodes = [_PartitionLoggingNode(rnumel=r) for r in (1024, 32, 64, 512)]
+        node_info_map = {
+            n: _make_node_info(1024, rnumel=n.group[-1][-1], is_reduction=True)
+            for n in nodes
+        }
+        graph = SimpleNamespace(
+            sizevars=SimpleNamespace(optimization_hint=_optimization_hint)
+        )
+        with (
+            V.set_graph_handler(graph),
+            patch(
+                "torch._inductor.codegen.triton_combo_kernel._on_gfx1250",
+                return_value=on_gfx1250,
+            ),
+        ):
+            return nodes, _default_custom_combo_kernel_horizontal_partition(
+                nodes, None, node_info_map
+            )
+
+    def test_short_reductions_share_partition_off_gfx1250(self):
+        nodes, partitions = self._partition(on_gfx1250=False)
+        self.assertEqual(partitions, [nodes])
+
+    def test_gfx1250_separates_wide_short_reductions(self):
+        nodes, partitions = self._partition(on_gfx1250=True)
+        self.assertEqual(partitions, [[nodes[1], nodes[2]], [nodes[0], nodes[3]]])
 
 
 class ComboKernelPartitionLoggingTests(TestCase):
