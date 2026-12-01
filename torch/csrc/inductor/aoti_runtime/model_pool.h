@@ -165,6 +165,42 @@ class ModelPool {
     return ModelLease(*this, get_available_model(stream));
   }
 
+  // Waits until model instance `index` is free and checks it out, for callers
+  // whose CUDA graphs are captured on one instance's inputs.
+  [[nodiscard]] ModelLease checkout_model(size_t index) {
+    std::unique_lock lk(models_mutex_);
+    Model* model = models_.at(index).get();
+    while (true) {
+      auto available =
+          std::find(available_models_.begin(), available_models_.end(), model);
+      if (available != available_models_.end()) {
+        available_models_.erase(available);
+        if (use_stream_affinity_) {
+          checked_out_models_.insert(model);
+        }
+        return ModelLease(*this, model);
+      }
+      auto in_flight =
+          std::find(in_flight_models_.begin(), in_flight_models_.end(), model);
+      if (in_flight != in_flight_models_.end()) {
+        in_flight_models_.erase(in_flight);
+        if (use_stream_affinity_) {
+          checked_out_models_.insert(model);
+        }
+        lk.unlock();
+        try {
+          model->wait_for_completion();
+        } catch (...) {
+          return_model_to_available(model);
+          throw;
+        }
+        return ModelLease(*this, model);
+      }
+      // Another caller has it checked out.
+      model_state_changed_.wait(lk);
+    }
+  }
+
   StreamLock acquire_stream_lock(Stream stream) {
 #if defined(USE_CUDA) || defined(USE_XPU)
     std::shared_ptr<std::mutex> stream_mutex;
