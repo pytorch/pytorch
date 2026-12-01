@@ -741,7 +741,7 @@ class CppOverrides(OpOverrides):
     @staticmethod
     def to_dtype_rounded(x, dtype, src_dtype, rounding):
         mode = "".join(word.capitalize() for word in rounding.split("_"))
-        # convert_with_rounding takes float or double; Half and BFloat16 widen to
+        # convert_with_rounding takes float or double; narrower sources widen to
         # float exactly.
         wide = "double" if src_dtype == torch.float64 else "float"
         return (
