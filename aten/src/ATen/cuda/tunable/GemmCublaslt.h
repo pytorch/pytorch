@@ -836,6 +836,26 @@ bool CublasltValidateAlgo(
       check_result.workspaceSize <= problem.workspace_size();
 }
 
+// With fp16/bf16 Split-K algorithms, the bias epilogue adds the bias to A @ B
+// already rounded to the output dtype. gemm_and_bias passes the bias as a C
+// operand for them instead (see CUDABlas.cpp). These candidates always use the
+// epilogue, so they reject such algorithms, which Default still reaches.
+template <typename ParamsT, typename ProblemT>
+bool CublasltIsSplitKBiasEpilogue(
+    const ParamsT* params,
+    const ProblemT& problem,
+    const CublasltAlgoConfig& config) {
+#if CUDA_VERSION < 13040
+  if constexpr (
+      std::is_same_v<ParamsT, GemmAndBiasParams<at::Half>> ||
+      std::is_same_v<ParamsT, GemmAndBiasParams<at::BFloat16>>) {
+    return params->bias != nullptr && config.splitk > 1 &&
+        problem.compute_type() != CUBLAS_COMPUTE_16F;
+  }
+#endif
+  return false;
+}
+
 template <typename T>
 struct CublasltStandardGemmProblemFactory {
   template <typename ParamsT>
@@ -866,7 +886,8 @@ class CublasltMatmulOp : public Callable<ParamsT> {
       return FAIL;
     }
     cublasLtMatmulAlgo_t algo = {};
-    if (!InitializeAlgo(problem, &algo)) {
+    if (!InitializeAlgo(problem, &algo) ||
+        CublasltIsSplitKBiasEpilogue(params, problem, *config_)) {
       return FAIL;
     }
     auto status = cublasLtMatmul(

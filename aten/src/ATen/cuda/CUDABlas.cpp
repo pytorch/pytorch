@@ -1761,8 +1761,8 @@ bool gemm_and_bias(
   // with a single rounding at the end.
   // cuBLAS fixed this in 13.6.0.2 (CTK 13.3.1); we gate on CUDA < 13.4 to be safe.
   // Explicit FP16 accumulation keeps its requested semantics and is excluded.
-  // TODO: the TunableOp cuBLASLt path (tunable/GemmCublaslt.h) can still select
-  // SplitK algorithms with the bias epilogue and is not covered by this workaround.
+  // The TunableOp cuBLASLt candidates (tunable/GemmCublaslt.h) always use the
+  // bias epilogue, so they reject such algorithms instead.
   if constexpr (
       std::is_same_v<Dtype, C_Dtype> &&
       (std::is_same_v<Dtype, at::Half> || std::is_same_v<Dtype, at::BFloat16>)) {

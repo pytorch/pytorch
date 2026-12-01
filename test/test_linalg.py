@@ -10381,6 +10381,29 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             # There must be a new tuning result
             self.assertEqual((total_num_results - ref_num_results), 2)
 
+    @skipIfRocm
+    @unittest.skipIf(_get_torch_cuda_version() >= (13, 4), "cuBLASLt adds the bias before rounding A @ B")
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_gemm_bias_splitk_rounding_tunableop(self, device, dtype):
+        # Split-K cuBLASLt candidates with the bias epilogue round A @ B to the output dtype
+        # before adding the bias, so they must be rejected. The data and the shapes, where
+        # such candidates show up on sm90, follow test_cublaslt_bias_splitk_intermediate_rounding
+        # in test_matmul_cuda.py.
+        w0, w1, bias_val, expected = (
+            (40960.0, 40960.0, -65504.0, 16416.0) if dtype == torch.float16 else (16384.0, 16512.0, -32768.0, 128.0)
+        )
+        with self._tunableop_ctx():
+            torch.cuda.tunable.set_max_tuning_iterations(1)
+            for m, n, k in ((1, 5, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15)):
+                x = torch.ones(m, k, device=device, dtype=dtype)
+                w = torch.zeros(n, k, device=device, dtype=dtype)
+                w[:, 0], w[:, -1] = w0, w1
+                bias = torch.full((n,), bias_val, device=device, dtype=dtype)
+                self.assertEqual(torch.nn.functional.linear(x, w, bias), torch.full((m, n), expected, device=device, dtype=dtype))
+            winners = [r[2] for r in torch.cuda.tunable.get_results() if r[0].startswith("GemmAndBiasTunableOp")]
+        self.assertEqual(len(winners), 3)
+        self.assertEqual([w for w in winners if (s := re.search(r"_splitk_(\d+)_", w)) and int(s[1]) > 1], [])
+
     @dtypes(torch.bfloat16)
     def test_gemm_bias_offline_tunableop(self, device, dtype):
         import os
