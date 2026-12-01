@@ -4598,6 +4598,9 @@ class TestVmapOperatorsOpInfoDevice(TestCase):
         xfail("nn.functional.one_hot"),
         # RuntimeError: aten::_flash_attention_forward hit the vmap fallback which is currently disabled
         xfail("torch.ops.aten._flash_attention_forward"),
+        # No batching rule, and the fallback does not support Tensor[] returns.
+        xfail("nn.functional.quantize_tensor", "cutedsl", device_type="cuda"),
+        xfail("nn.functional.quantize_tensor_dual", "cutedsl", device_type="cuda"),
     }
 
     @with_tf32_off  # https://github.com/pytorch/pytorch/issues/86798
