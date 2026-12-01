@@ -203,9 +203,9 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
 
   if (has_for_nested_inputs(params)) {
     // The XPU nested flash fallback materializes the operands and runs the
-    // dense kernel per constituent, forward-only: it supports neither nested
-    // inputs that require grad nor causal masking over ragged sequence
-    // lengths.
+    // dense kernel per constituent, forward-only: it supports neither
+    // dropout, grad-requiring nested inputs, nor causal masking over ragged
+    // sequence lengths.
     constexpr auto nested_constraints =
         std::array<bool (*)(sdp_params const&, bool), 3>{
             check_requires_grad_and_nested,
@@ -220,6 +220,13 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
       if (debug) {
         TORCH_WARN(
             "Flash attention XPU nested fallback does not support the is_causal flag.");
+      }
+      return false;
+    }
+    if (params.dropout != 0.0) {
+      if (debug) {
+        TORCH_WARN(
+            "Flash attention XPU nested fallback does not support dropout.");
       }
       return false;
     }

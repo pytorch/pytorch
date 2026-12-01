@@ -200,6 +200,24 @@ bool can_use_mem_efficient_attention(
         return false;
       }
     }
+    // The XPU nested mem-efficient fallback broadcasts the operands and runs
+    // the math kernel per constituent, forward-only. Keep causal and dropout
+    // inputs on the paths they used before the nested registration existed;
+    // the flash nested branch rejects them as well.
+    if (params.is_causal) {
+      if (debug) {
+        TORCH_WARN(
+            "Mem efficient attention XPU nested fallback does not support the is_causal flag.");
+      }
+      return false;
+    }
+    if (params.dropout != 0.0) {
+      if (debug) {
+        TORCH_WARN(
+            "Mem efficient attention XPU nested fallback does not support dropout.");
+      }
+      return false;
+    }
   }
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints =
