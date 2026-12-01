@@ -33,6 +33,7 @@ class TestLayoutFreezing(TestCase):
         )
         return ir.Buffer(name="buf_test", layout=layout)
 
+    @inductor_config.patch(strict_flexible_layout_strides=True)
     def test_reinterpret_view_requires_frozen_base(self):
         buf = self._flexible_buffer()
         view_layout = ir.FixedLayout(

@@ -5847,7 +5847,8 @@ class FlexibleLayout(Layout):
         self.initial_free_symbols = self.get_initial_free_symbol_uses()
 
 
-def allow_layout_analysis() -> contextlib.ExitStack:
+@contextlib.contextmanager
+def allow_layout_analysis() -> Iterator[None]:
     """
     Context for analysis extents (op counting, dep extraction, constant
     evaluation) that trace loop bodies without persisting anything: permits
@@ -5856,10 +5857,11 @@ def allow_layout_analysis() -> contextlib.ExitStack:
     allow_stride_reads with a patched _stride to evaluate a body against
     hypothetical strides.
     """
-    stack = contextlib.ExitStack()
-    stack.enter_context(patch.object(FlexibleLayout, "allow_indexing", True))
-    stack.enter_context(patch.object(FlexibleLayout, "allow_stride_reads", True))
-    return stack
+    with (
+        patch.object(FlexibleLayout, "allow_indexing", True),
+        patch.object(FlexibleLayout, "allow_stride_reads", True),
+    ):
+        yield
 
 
 class NonOwningLayout(Layout):
