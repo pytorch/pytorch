@@ -1161,8 +1161,9 @@ def pooling_single_dim_strategy(
     # S(0) for batch dim — always valid
     strategies.append([_ShardingPlaceholder(0)] * n)
 
-    # avg_pool is linear: Partial(sum) and Partial(avg) pass through unchanged.
-    if op in AVG_POOL_OPS:
+    # avg_pool is linear for floating inputs: Partial(sum) and Partial(avg)
+    # pass through unchanged. Integer avg_pool truncates, so it is not.
+    if op in AVG_POOL_OPS and input_meta.dtype.is_floating_point:
         strategies.append([Partial("sum")] * n)
         strategies.append([Partial("avg")] * n)
 
@@ -1872,10 +1873,12 @@ def interp_upsample_1out_1in_strategy(
         [_ShardingPlaceholder(0)] * 2,
         [_ShardingPlaceholder(1)] * 2,
     ]
-    # uint8 inter-area rounds, so partial inputs must be reduced before resize.
+    # Nearest modes only copy elements, so they are linear for every dtype.
+    # The interpolating modes round integer (uint8) results, so partial inputs
+    # must be reduced before resizing them.
     if (
-        op == aten._upsample_inter_area2d.default
-        and cast(TensorMeta, args_schema[0]).dtype == torch.uint8
+        "nearest" not in op._schema.name
+        and not cast(TensorMeta, args_schema[0]).dtype.is_floating_point
     ):
         return strategies
     strategies.extend([[Partial("sum")] * 2, [Partial("avg")] * 2])
