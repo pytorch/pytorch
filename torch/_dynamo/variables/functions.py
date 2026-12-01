@@ -724,16 +724,20 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
-
+        trace_rules = torch._dynamo.trace_rules
         filename = self.get_filename()
-        if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        ):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if trace_rules.is_ngb_suppressed_module(filename):
             return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -1381,6 +1385,15 @@ class LocalGeneratorObjectVariable(VariableTracker):
         return f"{self.__class__.__name__}({self.get_name()})"
 
     __repr__ = __str__
+
+    def can_reconstruct(
+        self,
+        codegen: "PyCodegen",
+        *,
+        allow_cache: bool = True,
+        visiting: set[int],
+    ) -> bool | None:
+        return None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         from torch._dynamo.side_effects import disallow_side_effects_in_generator
