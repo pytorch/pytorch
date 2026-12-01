@@ -2539,6 +2539,35 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
     @with_comms
+    def test_integer_avg_pool_and_upsample_partial(self):
+        # Integer avg_pool truncates and uint8 interpolation rounds, so
+        # pooling/resizing each rank's piece and then summing is wrong.
+        mesh = self.build_device_mesh()
+        local = torch.tensor([0, 1], device=self.device_type).reshape(1, 1, 1, 2)
+        local = local.repeat(1, 3, 1, 1)
+        cases = [
+            (local, lambda t: F.avg_pool2d(t, (1, 2)), False),
+            (local.float(), lambda t: F.avg_pool2d(t, (1, 2)), True),
+            (
+                local.to(torch.uint8),
+                lambda t: F.interpolate(
+                    t, size=(1, 1), mode="bilinear", antialias=True
+                ),
+                False,
+            ),
+            (
+                local.to(torch.uint8),
+                lambda t: F.interpolate(t, size=(2, 4), mode="nearest"),
+                True,
+            ),
+        ]
+        for x, fn, keeps_partial in cases:
+            partial = DTensor.from_local(x, mesh, [Partial("sum")])
+            result = fn(partial)
+            self.assertEqual(result.placements[0].is_partial(), keeps_partial)
+            self.assertEqual(result.full_tensor(), fn(partial.full_tensor()))
+
+    @with_comms
     def test_interpolation_upsample_ops(self):
         """Test forward and backward for F.interpolate with DTensor.
 
