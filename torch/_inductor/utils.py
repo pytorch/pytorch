@@ -1825,10 +1825,18 @@ def is_affine_indexing(index: sympy.Expr) -> bool:
         return False
 
 
-# The constructs InductorChoices.use_modular_indexing decides about.
+# The view kinds differ in what avoiding them costs: nothing for view_linear,
+# a copy for view_copy, a kernel and a pass of its own for view_pass, and an
+# intermediate that a kernel upstream stores or several users share for view.
 ModularIndexingUse = Literal[
-    "view",  # dim-merging view whose inlined loads need it
-    "reduction",  # flat split of a multi-dim reduction
+    "view",  # dim-merging view of unrealized compute whose inlined loads need it
+    "view_pass",  # the same, where realizing the compute adds a pass over it
+    "view_linear",  # dim-merging view whose inlined loads are affine anyway
+    "view_copy",  # dim-merging view of a realized buffer or a load/cast of one
+    "reduction",  # flat split of a multi-dim reduction whose loads need it
+    # flat split over dims that are row-major contiguous, or of a reduction
+    # over the same ranges and a common buffer as an earlier one that kept it
+    "reduction_linear",
     "repeat",
     "roll",
     "slice_scatter",  # strided slice_scatter
@@ -2273,6 +2281,9 @@ def is_big_gpu(index_or_device: int | torch.device = 0) -> bool:
         device = index_or_device
     else:
         device = torch.device(get_gpu_type(), index_or_device)
+
+    if device.type == torch._C._get_privateuse1_backend_name():
+        return True
 
     # Resolve the threshold outside of the cache so that changing
     # config.max_autotune_gemm_min_sms after the first call takes effect.
@@ -2756,8 +2767,8 @@ def _descriptor_shape_fits_in_int32(
 
 
 def is_gfx1250_arch(arch: str) -> bool:
-    """Return True only for gfx1250, including feature-suffixed GCN names."""
-    return arch.split(":", 1)[0] == "gfx1250"
+    """Return True for gfx1250 peer targets, including feature suffixes."""
+    return arch.split(":", 1)[0] in ("gfx1250", "gfx1250-strict")
 
 
 # The torch.version attributes are process-constant, so the parse happens once.
@@ -6191,8 +6202,7 @@ def _gfx1250_scale_swizzle_cached(rocm_version: str) -> tuple[bool, bool]:
         version = tuple(int(x) for x in rocm_version.split("-")[0].split("."))
     except ValueError:
         return False, False
-    arch = _rocm_native_device_arch_name("cuda").split(":", 1)[0]
-    if not arch.startswith("gfx1250"):
+    if not is_gfx1250_arch(_rocm_native_device_arch_name("cuda")):
         return False, False
     return version >= (7, 14), version >= (10, 0)
 
