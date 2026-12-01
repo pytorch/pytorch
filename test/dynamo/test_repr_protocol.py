@@ -765,10 +765,7 @@ class TpReprTests(TestCase):
         self.assertEqual(compiled(x)[1], fn(x)[1])
 
     def test_getset_descriptor_repr_guard_reason(self):
-        class Owner:
-            pass
-
-        descriptor = Owner.__dict__["__dict__"]
+        descriptor = torch.ThroughputBenchmark.__dict__["__dict__"]
 
         def fn(x):
             return x + len(repr(descriptor))
@@ -780,11 +777,19 @@ class TpReprTests(TestCase):
         x = torch.tensor(1)
         compiled(x)
 
-        Owner.__name__ = "RenamedOwner"
-        self.assertEqual(compiled(x), fn(x))
-        self.assertEqual(len(reasons), 1)
-        self.assertIn(".__objclass__.__name__ == 'Owner'", reasons[0])
-        self.assertIn("(HINT: Dynamo computed this descriptor's repr()", reasons[0])
+        old_name = torch.ThroughputBenchmark.__name__
+        try:
+            torch.ThroughputBenchmark.__name__ = "RenamedThroughputBenchmark"
+            self.assertEqual(compiled(x), fn(x))
+            self.assertEqual(len(reasons), 1)
+            self.assertIn(
+                ".__objclass__.__name__ == 'ThroughputBenchmark'", reasons[0]
+            )
+            self.assertIn(
+                "(HINT: Dynamo computed this descriptor's repr()", reasons[0]
+            )
+        finally:
+            torch.ThroughputBenchmark.__name__ = old_name
 
 
 if __name__ == "__main__":
