@@ -204,7 +204,7 @@ C10_XPU_API void setCurrentXPUStream(XPUStream stream);
 C10_XPU_API std::ostream& operator<<(std::ostream& stream, const XPUStream& s);
 
 /**
- * Block all reserved SYCL queues in the stream pools on the device, and wait
+ * Block all created SYCL queues in the stream pools on the device, and wait
  * for their synchronizations.
  */
 C10_XPU_API void syncStreamsOnDevice(DeviceIndex device = -1);

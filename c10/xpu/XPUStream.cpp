@@ -133,7 +133,7 @@ void initGlobalStreamState() {
   priority_counters.resize(num_gpus);
 }
 
-void initSingleStream(
+void initSingleStreamOnce(
     DeviceIndex device_index,
     StreamIdType st,
     StreamIdIndex si) {
@@ -233,7 +233,7 @@ sycl::queue& XPUStream::queue() const {
     case StreamIdType::HIGH: {
       const auto& queue_ptr =
           streams[device_index][static_cast<uint8_t>(st)][si];
-      TORCH_CHECK(queue_ptr, "XPU stream ", stream_, " has not been created.");
+      TORCH_CHECK(queue_ptr, stream_, " has not been created.");
       return *queue_ptr;
     }
     // See Note [External XPU Stream]
@@ -265,7 +265,7 @@ XPUStream getStreamFromPool(const int priority, DeviceIndex device) {
       std::clamp(-priority + 1, 0, max_compile_time_stream_priorities - 1);
   const auto idx = get_idx(priority_counters[device][priority_idx]);
   auto id_type = static_cast<StreamIdType>(priority_idx);
-  initSingleStream(device, id_type, idx);
+  initSingleStreamOnce(device, id_type, idx);
   return XPUStreamForId(device, makeStreamId(id_type, idx));
 }
 
@@ -335,7 +335,7 @@ XPUStream getCurrentXPUStream(DeviceIndex device) {
   check_device_index(device);
   // Initially, it points to the queue at index 31 (the last queue) of the
   // "normal" priority pool, see Note [Stream Management].
-  initSingleStream(device, StreamIdType::NORMAL, kStreamDefaultIndex);
+  initSingleStreamOnce(device, StreamIdType::NORMAL, kStreamDefaultIndex);
   return XPUStreamForId(device, current_streams[device]);
 }
 
