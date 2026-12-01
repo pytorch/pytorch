@@ -33,7 +33,7 @@ provides a uniform tensor sharding layout (DTensor Layout) through specifying th
 and {class}`Placement`:
 
 - {class}`DeviceMesh` represents the device topology and the communicators of the cluster using
-  an n-dimensional array.
+  a n-dimensional array.
 - {class}`Placement` describes the sharding layout of the logical tensor on the {class}`DeviceMesh`.
   DTensor supports three types of placements: {class}`Shard`, {class}`Replicate` and {class}`Partial`.
 
