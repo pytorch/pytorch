@@ -3,6 +3,7 @@ import math
 import unittest
 from collections import namedtuple
 from contextlib import contextmanager, nullcontext
+from itertools import accumulate, pairwise
 from unittest.mock import patch
 
 import torch
@@ -316,6 +317,153 @@ def pack_sequences(seqs, device):
     max_len = seq_lens.max().item()
 
     return x_packed, cu_seq, max_len
+
+
+def make_cu_seq(lengths: list[int], device) -> torch.Tensor:
+    """int32 offsets ``[0, l0, l0 + l1, ...]`` of sequences with the given lengths."""
+    return torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
+
+
+def decode_attention_reference(q, k, v, q_lens, kv_lens, dtype):
+    """Output ``(T_q, H, D)`` and LSE ``(H, T_q)`` of attention for sequences of at most
+    one query token over contiguous varlen KV, per sequence with the math SDPA backend
+    in ``dtype``. A one-token query is the last position, so causal masking would
+    mask nothing."""
+    group = q.size(1) // k.size(1)
+    outs, lses = [], []
+    for q_seq, k_seq, v_seq in zip(q.split(q_lens), k.split(kv_lens), v.split(kv_lens)):
+        if q_seq.numel() == 0:
+            continue
+        q_seq, k_seq, v_seq = (
+            x.to(dtype).transpose(0, 1) for x in (q_seq, k_seq, v_seq)
+        )
+        with sdpa_kernel(SDPBackend.MATH):
+            out = F.scaled_dot_product_attention(q_seq, k_seq, v_seq, enable_gqa=True)
+        outs.append(out.transpose(0, 1))
+        scores = q_seq @ k_seq.repeat_interleave(group, dim=0).transpose(1, 2)
+        lses.append((scores * q.size(-1) ** -0.5).logsumexp(-1))
+    return torch.cat(outs), torch.cat(lses, dim=1)
+
+
+def decode_golden(q, k, v, q_lens, kv_lens, dtype):
+    """fp64 golden output and LSE from decode_attention_reference, and the error bound
+    for a ``dtype`` kernel: 5x the math backend's error in ``dtype``, as _check_equal
+    in test_transformers.py does."""
+    golden_out, golden_lse = decode_attention_reference(
+        q, k, v, q_lens, kv_lens, torch.float64
+    )
+    reference_out, _ = decode_attention_reference(q, k, v, q_lens, kv_lens, dtype)
+    threshold = max(1e-5, 5 * (reference_out - golden_out).abs().max().item())
+    return golden_out, golden_lse, threshold
+
+
+DecodeKV = namedtuple(
+    "DecodeKV",
+    ["k", "v", "cu_seq_k", "max_k", "kwargs", "k_contiguous", "v_contiguous"],
+)
+
+
+def make_decode_kv(
+    kv_lens, num_kv_heads, head_dim, *, paged, device, dtype, page_size=256
+):
+    """Random KV for sequences of the given lengths: contiguous, or a page pool with one
+    randomly placed row of pages per sequence. ``kwargs`` holds ``seqused_k`` and
+    ``block_table`` for paged KV; ``k_contiguous`` and ``v_contiguous`` hold each
+    sequence's KV in order, for references."""
+    batch_size = len(kv_lens)
+    if not paged:
+        k = torch.randn(
+            sum(kv_lens), num_kv_heads, head_dim, device=device, dtype=dtype
+        )
+        v = torch.randn_like(k)
+        return DecodeKV(k, v, make_cu_seq(kv_lens, device), max(kv_lens), {}, k, v)
+    pages_per_seq = (max(kv_lens) + page_size - 1) // page_size
+    max_k = pages_per_seq * page_size
+    k = torch.randn(
+        batch_size * pages_per_seq,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        device=device,
+        dtype=dtype,
+    )
+    v = torch.randn_like(k)
+    block_table = torch.randperm(
+        batch_size * pages_per_seq, device=device, dtype=torch.int32
+    ).view(batch_size, pages_per_seq)
+    # FA2 needs cu_seq_k for paged KV: each sequence spans its whole page row.
+    cu_seq_k = torch.arange(
+        0, (batch_size + 1) * max_k, max_k, device=device, dtype=torch.int32
+    )
+    kwargs = {
+        "seqused_k": torch.tensor(kv_lens, device=device, dtype=torch.int32),
+        "block_table": block_table,
+    }
+    k_contiguous, v_contiguous = (
+        torch.cat(
+            [
+                pages[:length]
+                for pages, length in zip(
+                    gather_paged_cache(cache, block_table), kv_lens
+                )
+            ]
+        )
+        for cache in (k, v)
+    )
+    return DecodeKV(k, v, cu_seq_k, max_k, kwargs, k_contiguous, v_contiguous)
+
+
+def _make_packed_attention_inputs(
+    device, dtype, seq_lens, num_heads_q, num_heads_kv, head_dim=64
+):
+    q = torch.randn(sum(seq_lens), num_heads_q, head_dim, device=device, dtype=dtype)
+    k = torch.randn(sum(seq_lens), num_heads_kv, head_dim, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    cu_seq = torch.tensor([0, *accumulate(seq_lens)], device=device, dtype=torch.int32)
+    return q, k, v, cu_seq, max(seq_lens)
+
+
+def _reference_varlen_attention(q, k, v, cu_seq, is_causal):
+    """Per-sequence attention returning out (T, Hq, D) and lse (Hq, T)."""
+    group = q.size(1) // k.size(1)
+    k, v = (t.repeat_interleave(group, dim=1) for t in (k, v))
+    outs, lses = [], []
+    for start, end in pairwise(cu_seq.tolist()):
+        scores = torch.einsum("qhd,khd->hqk", q[start:end], k[start:end])
+        scores = scores * q.size(-1) ** -0.5
+        if is_causal:
+            mask = torch.ones_like(scores, dtype=torch.bool).triu(1)
+            scores = scores.masked_fill(mask, float("-inf"))
+        lse = scores.logsumexp(-1)
+        probs = (scores - lse.unsqueeze(-1)).exp()
+        outs.append(torch.einsum("hqk,khd->qhd", probs, v[start:end]))
+        lses.append(lse)
+    return torch.cat(outs), torch.cat(lses, dim=-1)
+
+
+def _sink_rescale_loss(out, lse, sink):
+    """GPT-OSS attention-sink rescale, whose loss depends on lse."""
+    rescale = torch.sigmoid(lse - sink.unsqueeze(-1)).T.unsqueeze(-1)
+    return (out * rescale).float().square().sum()
+
+
+def _assert_sink_rescale_grads_match_reference(
+    test, grads, q, k, v, sink, cu_seq, is_causal
+):
+    """Compare (dq, dk, dv, dsink) with an fp32 reference by relative L2 error.
+
+    dsink comes from autograd outside the attention backward; dq, dk, and dv are the
+    gradients that exercise the lse gradient.
+    """
+    leaves = [t.detach().float().requires_grad_() for t in (q, k, v)]
+    sink_leaf = sink.detach().clone().requires_grad_()
+    out, lse = _reference_varlen_attention(*leaves, cu_seq, is_causal)
+    ref_grads = torch.autograd.grad(
+        _sink_rescale_loss(out, lse, sink_leaf), (*leaves, sink_leaf)
+    )
+    for name, got, ref in zip(("dq", "dk", "dv", "dsink"), grads, ref_grads):
+        error = ((got.float() - ref).norm() / ref.norm()).item()
+        test.assertLessEqual(error, 1e-2, f"{name}: relative L2 error {error:.2e}")
 
 
 def gather_paged_cache(cache: torch.Tensor, block_table: torch.Tensor) -> torch.Tensor:
@@ -649,10 +797,11 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     # flash kernel behind aten::_flash_attention_forward. Reclassifying this as
     # ACCELERATOR needs the planned Capability mechanism, through which each backend
     # reports the flash implementations it supports.
-    # test_varlen_lse_is_not_differentiable and test_batch_invariance also parametrize
-    # over cuDNN: they compare flash against cuDNN rather than being cuDNN-specific, so
-    # they stay here while both classes are CUDA-only. That parameter has to be split
-    # off before this class can go ACCELERATOR.
+    # test_varlen_lse_is_differentiable, test_varlen_lse_gradient_requires_fa4,
+    # test_varlen_lse_gradient_prefers_fa4, and test_batch_invariance also use cuDNN:
+    # they compare flash against cuDNN rather than being cuDNN-specific, so they stay
+    # here while both classes are CUDA-only. That cuDNN use has to be split off before
+    # this class can go ACCELERATOR.
     hw_classification = HardwareClassification.CUDA
 
     @unittest.skipIf(
@@ -941,6 +1090,90 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             sdpa_backend=sdpa_backend,
         )
 
+    @unittest.skipUnless(
+        "fa4" in _varlen_backends(include_fa4_paged_kv=False), "FA4 not supported"
+    )
+    @parametrize("is_causal", [False, True])
+    @parametrize("dense", [False, True])
+    def test_flash_attention_backward_grad_logsumexp(self, device, is_causal, dense):
+        torch.manual_seed(0)
+        seq_lens = [128, 128] if dense else [100, 77, 123]
+        q, k, v, cu_seq, max_len = _make_packed_attention_inputs(
+            device, torch.bfloat16, seq_lens, num_heads_q=4, num_heads_kv=2
+        )
+        # Near typical lse values, so the rescale (and grad_lse) is far from saturated.
+        sink = (torch.randn(q.size(1), device=device) + 4).requires_grad_()
+        if dense:
+            # Equal-length sequences as a (B, S, H, D) batch with lse (B, H, S).
+            batch = len(seq_lens)
+            inputs = [t.view(batch, max_len, *t.shape[1:]) for t in (q, k, v)]
+            cu_seq_arg = None
+        else:
+            inputs, cu_seq_arg = [q, k, v], cu_seq
+        flash_args = (cu_seq_arg, cu_seq_arg, max_len, max_len, 0.0, is_causal)
+
+        with _use_backend("fa4"):
+            out, lse, *_ = torch.ops.aten._flash_attention_forward(
+                *inputs, *flash_args, False
+            )
+            out, lse = (t.detach().requires_grad_() for t in (out, lse))
+            packed_out = out.flatten(0, 1) if dense else out
+            packed_lse = lse.transpose(0, 1).flatten(1) if dense else lse
+            grad_out, grad_lse, dsink = torch.autograd.grad(
+                _sink_rescale_loss(packed_out, packed_lse, sink), (out, lse, sink)
+            )
+            rng_state = torch.zeros(2, dtype=torch.uint64, device=device)
+            grads = torch.ops.aten._flash_attention_backward(
+                grad_out,
+                *inputs,
+                out,
+                lse,
+                *flash_args,
+                rng_state,
+                torch.empty(0, device=device),
+                grad_logsumexp=grad_lse,
+            )
+
+        dq, dk, dv = (g.flatten(0, 1) if dense else g for g in grads)
+        _assert_sink_rescale_grads_match_reference(
+            self, (dq, dk, dv, dsink), q, k, v, sink, cu_seq, is_causal
+        )
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @parametrize(
+        "backend",
+        [b for b in _varlen_backends(include_fa4_paged_kv=False) if b != "fa4"],
+    )
+    def test_flash_attention_backward_grad_logsumexp_requires_fa4(
+        self, device, backend
+    ):
+        q, k, v, cu_seq = _make_causal_varlen_inputs(device)
+        seq_len = q.size(0)
+        flash_args = (cu_seq, cu_seq, seq_len, seq_len, 0.0, True)
+        with _use_backend(backend):
+            out, lse, *_ = torch.ops.aten._flash_attention_forward(
+                q, k, v, *flash_args, False
+            )
+            backward_args = (
+                torch.randn_like(out),
+                q,
+                k,
+                v,
+                out,
+                lse,
+                *flash_args,
+                torch.zeros(2, dtype=torch.uint64, device=device),
+                torch.empty(0, device=device),
+            )
+            torch.ops.aten._flash_attention_backward(*backward_args)
+            message = "not supported on ROCm" if TEST_WITH_ROCM else "requires the FA4"
+            with self.assertRaisesRegex(NotImplementedError, message):
+                torch.ops.aten._flash_attention_backward(
+                    *backward_args, grad_logsumexp=torch.zeros_like(lse)
+                )
+
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
@@ -953,7 +1186,7 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             or not varlen_attention._should_use_cudnn(torch.device(p["device"]).index)
         ),
     )
-    def test_varlen_lse_is_not_differentiable(self, device, backend):
+    def test_varlen_lse_is_differentiable(self, device, backend):
         if backend == SDPBackend.CUDNN_ATTENTION:
             _check_cudnn_varlen_supported(device)
         q, k, v, cu_seq = _make_causal_varlen_inputs(device, requires_grad=True)
@@ -973,8 +1206,148 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             )
 
         self.assertTrue(out.requires_grad)
-        self.assertFalse(lse.requires_grad)
+        self.assertTrue(lse.requires_grad)
         torch.autograd.grad(out.sum(), (q, k, v))
+
+    @unittest.skipUnless(
+        "fa4" in _varlen_backends(include_fa4_paged_kv=False), "FA4 not supported"
+    )
+    @parametrize("is_causal", [False, True])
+    @parametrize("compile", [False, True])
+    def test_varlen_lse_gradient(self, device, is_causal, compile):
+        torch.manual_seed(0)
+        q, k, v, cu_seq, max_len = _make_packed_attention_inputs(
+            device, torch.bfloat16, [100, 77, 123], num_heads_q=4, num_heads_kv=2
+        )
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+        sink = (torch.randn(q.size(1), device=device) + 4).requires_grad_()
+
+        def attention_with_sink(q, k, v, sink):
+            out, lse = varlen_attn(
+                q,
+                k,
+                v,
+                cu_seq,
+                cu_seq,
+                max_len,
+                max_len,
+                window_size=(-1, 0) if is_causal else (-1, -1),
+                enable_gqa=True,
+                return_aux=AuxRequest(lse=True),
+            )
+            return _sink_rescale_loss(out, lse, sink)
+
+        fn = (
+            torch.compile(attention_with_sink, fullgraph=True)
+            if compile
+            else attention_with_sink
+        )
+        with _use_backend("fa4"):
+            grads = torch.autograd.grad(fn(q, k, v, sink), (q, k, v, sink))
+
+        _assert_sink_rescale_grads_match_reference(
+            self, grads, q, k, v, sink, cu_seq, is_causal
+        )
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @parametrize("backend", ["fa2", "cudnn"])
+    @parametrize("compile", [False, True])
+    @decorateIf(
+        unittest.skip("cuDNN varlen attention is not supported on this device"),
+        lambda p: p["backend"] == "cudnn"
+        and (
+            not PLATFORM_SUPPORTS_CUDNN_ATTENTION
+            or not varlen_attention._should_use_cudnn(torch.device(p["device"]).index)
+        ),
+    )
+    def test_varlen_lse_gradient_requires_fa4(self, device, backend, compile):
+        """Backends without a dLSE input accept an unused lse and reject its gradient."""
+        torch.manual_seed(0)
+        q, k, v, cu_seq, max_len = _make_packed_attention_inputs(
+            device, torch.bfloat16, [160, 200], num_heads_q=2, num_heads_kv=2
+        )
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+
+        def loss_fn(q, k, v, return_lse, use_lse):
+            result = varlen_attn(
+                q,
+                k,
+                v,
+                cu_seq,
+                cu_seq,
+                max_len,
+                max_len,
+                return_aux=AuxRequest(lse=return_lse),
+            )
+            out, lse = result if return_lse else (result, None)
+            loss = out.float().square().sum()
+            return loss + lse.sum() if use_lse else loss
+
+        # Backend selection is baked into compiled graphs, so start each case fresh.
+        torch._dynamo.reset()
+        message = (
+            "not supported by the cuDNN backend"
+            if backend == "cudnn"
+            else "requires the FA4 flash attention implementation"
+        )
+        fn = torch.compile(loss_fn, fullgraph=True) if compile else loss_fn
+        with _use_backend(backend):
+            expected = torch.autograd.grad(loss_fn(q, k, v, False, False), (q, k, v))
+            grads = torch.autograd.grad(fn(q, k, v, True, False), (q, k, v))
+            self.assertEqual(grads, expected)
+            with self.assertRaisesRegex(NotImplementedError, message):
+                torch.autograd.grad(fn(q, k, v, True, True), (q, k, v))
+            if compile:
+                # An unused lse returned from a compiled region gets a zero gradient,
+                # which is rejected without a sync; detaching it in the region avoids it.
+                def region(q, k, v, detach):
+                    out, lse = varlen_attn(
+                        q,
+                        k,
+                        v,
+                        cu_seq,
+                        cu_seq,
+                        max_len,
+                        max_len,
+                        return_aux=AuxRequest(lse=True),
+                    )
+                    return out, lse.detach() if detach else lse
+
+                region = torch.compile(region, fullgraph=True)
+                out, _ = region(q, k, v, False)
+                with self.assertRaisesRegex(NotImplementedError, message):
+                    torch.autograd.grad(out.float().square().sum(), (q, k, v))
+                out, _ = region(q, k, v, True)
+                grads = torch.autograd.grad(out.float().square().sum(), (q, k, v))
+                self.assertEqual(grads, expected)
+
+    @unittest.skipUnless(
+        "fa4" in _varlen_backends(include_fa4_paged_kv=False), "FA4 not supported"
+    )
+    def test_varlen_lse_gradient_prefers_fa4(self, device):
+        """With FA4 active, default selection skips cuDNN for a differentiable lse."""
+        _check_cudnn_varlen_supported(device)
+        q, k, v, cu_seq, max_len = _make_packed_attention_inputs(
+            device, torch.bfloat16, [256], num_heads_q=2, num_heads_kv=2
+        )
+        q.requires_grad_()
+
+        def select(return_lse):
+            return varlen_attention._select_backend(
+                q, k, v, cu_seq, cu_seq, max_len, [-1, -1], return_lse=return_lse
+            )
+
+        self.assertEqual(select(True), SDPBackend.CUDNN_ATTENTION.value)
+        with use_fa4():
+            self.assertEqual(select(False), SDPBackend.CUDNN_ATTENTION.value)
+            self.assertEqual(select(True), SDPBackend.FLASH_ATTENTION.value)
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                self.assertEqual(select(True), SDPBackend.CUDNN_ATTENTION.value)
+            explicit = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION]
+            with sdpa_kernel(explicit, set_priority=True):
+                self.assertEqual(select(True), SDPBackend.CUDNN_ATTENTION.value)
 
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
@@ -1507,6 +1880,378 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
             )
             self.assertEqual(out_buf, out)
 
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @parametrize("window_size", [(-1, -1), (-1, 0)])
+    @parametrize("paged", [False, True])
+    @parametrize("empty_sequence", [False, True])
+    @parametrize("num_splits", [1, None])
+    def test_fa2_gqa_decode_matches_mha(
+        self, device, dtype, window_size, paged, empty_sequence, num_splits
+    ):
+        """FA2 packs a GQA call with one query token per sequence: the query heads of
+        a KV head become one query. It packs both windows; calls with a sequence that
+        has no query token stay unpacked. Either way varlen_attn_out must fill the
+        caller's ``out``, and the output and LSE, like those of the same call with the
+        KV heads repeated to MHA (never packed), must match an fp64 golden."""
+        torch.manual_seed(42)
+        num_heads, num_kv_heads, head_dim, page_size = 8, 2, 64, 256
+        # 5 sequences against 4 query heads per KV head, so that the packed LSE layouts
+        # (nheads_kv, ngroups, b) and (nheads_kv, b, ngroups) differ in shape.
+        kv_lens = [300, 1, 520, 256, 77]
+        q_lens = [1, 0, 1, 1, 1] if empty_sequence else [1, 1, 1, 1, 1]
+        group = num_heads // num_kv_heads
+
+        q = torch.randn(sum(q_lens), num_heads, head_dim, device=device, dtype=dtype)
+        kv = make_decode_kv(
+            kv_lens,
+            num_kv_heads,
+            head_dim,
+            paged=paged,
+            device=device,
+            dtype=dtype,
+            page_size=page_size,
+        )
+
+        def run(key, value, cu_seq_k, max_k, **kwargs):
+            out = torch.full_like(q, float("nan"))
+            with _use_backend("fa2"), torch.no_grad():
+                _, lse = varlen_attn_out(
+                    out,
+                    q,
+                    key,
+                    value,
+                    make_cu_seq(q_lens, device),
+                    cu_seq_k,
+                    1,
+                    max_k,
+                    window_size=window_size,
+                    return_aux=AuxRequest(lse=True),
+                    **kwargs,
+                )
+            return out, lse
+
+        out_gqa, lse_gqa = run(
+            kv.k,
+            kv.v,
+            kv.cu_seq_k,
+            kv.max_k,
+            enable_gqa=True,
+            num_splits=num_splits,
+            **kv.kwargs,
+        )
+        out_mha, lse_mha = run(
+            kv.k_contiguous.repeat_interleave(group, dim=1),
+            kv.v_contiguous.repeat_interleave(group, dim=1),
+            make_cu_seq(kv_lens, device),
+            max(kv_lens),
+        )
+        golden_out, golden_lse, threshold = decode_golden(
+            q, kv.k_contiguous, kv.v_contiguous, q_lens, kv_lens, dtype
+        )
+        for out, lse in ((out_gqa, lse_gqa), (out_mha, lse_mha)):
+            self.assertFalse(out.isnan().any())
+            self.assertLessEqual((out - golden_out).abs().max().item(), threshold)
+            self.assertEqual(lse.double(), golden_lse, atol=1e-4, rtol=1e-5)
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @parametrize("num_kv_heads", [8, 2])
+    @parametrize("paged", [False, True])
+    @parametrize("window_size", [(-1, -1), (-1, 0)])
+    @parametrize("head_dim", [32, 64, 96, 128, 160, 192, 224, 256])
+    def test_fa2_decode_batch_invariance(
+        self, device, dtype, num_kv_heads, paged, window_size, head_dim
+    ):
+        """With num_splits=1, decode tokens get the same bits in a decode-only batch as
+        next to a prefill. FA2 packs a decode-only GQA batch and runs it, if causal, on
+        the split-KV kernel; a mixed batch runs unpacked on the standard kernel (split-KV
+        with paged KV), so the KV tiles must match at every head dim. Head dim 128 is
+        where the standard kernel's KV tile depends on causality (sm86/sm89)."""
+        torch.manual_seed(42)
+        num_heads = 8
+        decode_kv_lens = [300, 1, 520]
+        kv_lens = [*decode_kv_lens, 200]
+        q_lens = [1, 1, 1, 200]
+        num_decode = len(decode_kv_lens)
+        q = torch.randn(sum(q_lens), num_heads, head_dim, device=device, dtype=dtype)
+        kv = make_decode_kv(
+            kv_lens, num_kv_heads, head_dim, paged=paged, device=device, dtype=dtype
+        )
+
+        def run(num_seqs):
+            """Attention for the first ``num_seqs`` sequences."""
+            cu_seq_q = make_cu_seq(q_lens[:num_seqs], device)
+            cu_seq_k = kv.cu_seq_k[: num_seqs + 1]
+            if paged:
+                key, value, max_k = kv.k, kv.v, kv.max_k
+                kwargs = {name: t[:num_seqs] for name, t in kv.kwargs.items()}
+            else:
+                key, value = kv.k[: cu_seq_k[-1]], kv.v[: cu_seq_k[-1]]
+                max_k, kwargs = max(kv_lens[:num_seqs]), {}
+            with _use_backend("fa2"), torch.no_grad():
+                return varlen_attn(
+                    q[: cu_seq_q[-1]],
+                    key,
+                    value,
+                    cu_seq_q,
+                    cu_seq_k,
+                    max(q_lens[:num_seqs]),
+                    max_k,
+                    window_size=window_size,
+                    enable_gqa=num_kv_heads < num_heads,
+                    num_splits=1,
+                    **kwargs,
+                )
+
+        decode_out = run(num_decode)
+        mixed_out = run(len(kv_lens))
+        self.assertEqual(mixed_out[:num_decode], decode_out, atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    def test_fa2_paged_split_kv_writes_only_out(self, device):
+        """Split-KV's combine kernel writes max_seqlen_q rows per sequence whatever
+        cu_seqlens_q says. A paged call whose one sequence is shorter than max_seqlen_q
+        must therefore not split, or it writes past ``out``."""
+        torch.manual_seed(42)
+        num_heads, head_dim, page_size, num_pages = 4, 64, 256, 4
+        q_len, max_q, kv_len = 1, 4, num_pages * page_size
+        # A finite sentinel: rows written from uninitialized split buffers can be NaN.
+        sentinel = 3.0
+        buffer = torch.full(
+            (max_q, num_heads, head_dim),
+            sentinel,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        out = buffer[:q_len]
+        q = torch.randn_like(out)
+        k = torch.randn(
+            num_pages,
+            page_size,
+            num_heads,
+            head_dim,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        v = torch.randn_like(k)
+        args = (
+            q,
+            k,
+            v,
+            make_cu_seq([q_len], device),
+            make_cu_seq([kv_len], device),
+            max_q,
+            kv_len,
+        )
+        paged_kwargs = {
+            "seqused_k": torch.tensor([kv_len], device=device, dtype=torch.int32),
+            "block_table": torch.arange(
+                num_pages, device=device, dtype=torch.int32
+            ).view(1, num_pages),
+        }
+        with _use_backend("fa2"), torch.no_grad():
+            varlen_attn_out(out, *args, num_splits=2, **paged_kwargs)
+            expected = varlen_attn(*args, num_splits=1, **paged_kwargs)
+        self.assertEqual(out, expected)
+        self.assertEqual(
+            buffer[q_len:], torch.full_like(buffer[q_len:], sentinel), atol=0, rtol=0
+        )
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "Tests the CUDA FA2 kernels")
+    @parametrize("paged", [False, True])
+    def test_fa2_causal_gqa_decode_honors_num_splits(self, device, paged):
+        """Causal decode-only GQA takes the packed path, the only path on which FA2
+        splits KV for several sequences. So num_splits=2 must change the reduction
+        order (different bits from one split) and both must match an fp64 golden; an
+        unpacked call would run one split whatever num_splits says."""
+        torch.manual_seed(42)
+        num_heads, num_kv_heads, head_dim = 8, 2, 64
+        # Every sequence has KV in both splits (2 x 512 tokens at head dim 64).
+        kv_lens = [600, 700, 520, 1000, 800]
+        q_lens = [1] * len(kv_lens)
+        q = torch.randn(
+            len(kv_lens), num_heads, head_dim, device=device, dtype=torch.bfloat16
+        )
+        kv = make_decode_kv(
+            kv_lens,
+            num_kv_heads,
+            head_dim,
+            paged=paged,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        with _use_backend("fa2"), torch.no_grad():
+            one_split, two_splits = (
+                varlen_attn(
+                    q,
+                    kv.k,
+                    kv.v,
+                    make_cu_seq(q_lens, device),
+                    kv.cu_seq_k,
+                    1,
+                    kv.max_k,
+                    window_size=(-1, 0),
+                    enable_gqa=True,
+                    num_splits=n,
+                    **kv.kwargs,
+                )
+                for n in (1, 2)
+            )
+        self.assertFalse(torch.equal(one_split, two_splits))
+        golden, _, threshold = decode_golden(
+            q, kv.k_contiguous, kv.v_contiguous, q_lens, kv_lens, torch.bfloat16
+        )
+        for out in (one_split, two_splits):
+            self.assertLessEqual((out - golden).abs().max().item(), threshold)
+
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    @setSdpaBackendsToDefaultFinally
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @parametrize(
+        "q_len,k_len,window_size",
+        [
+            (1, 64, (8, 0)),  # pytorch/pytorch#203417 reproducer
+            (16, 64, (32, 0)),
+            (16, 64, (8, 4)),
+            (16, 64, (-1, 0)),  # already bottom-right aligned
+            # seqlen_q > seqlen_k + 1, where FA2's normalization changes the
+            # mask; with a left bound the first rows see no key.
+            (64, 16, (8, 48)),  # right >= max_seqlen_k becomes max_seqlen_k
+            (64, 16, (8, -1)),  # unbounded right becomes max_seqlen_k
+            (64, 16, (-1, 20)),  # right >= max_seqlen_k is dropped: no mask
+        ],
+    )
+    def test_numeric_window_bottom_right(
+        self, device, dtype, q_len, k_len, window_size
+    ):
+        # Numeric sliding windows follow flash-attention 2 (the CUDA build): both
+        # edges are anchored at each sequence's bottom-right diagonal,
+        # j - i = seqlen_k - seqlen_q, after FA2's host-side normalization in
+        # flash_api.cpp. Rows whose window holds no key give zeros.
+        # Covers the dense (_flash_attention_forward without cu_seqlens) and the
+        # varlen path; the varlen batch mixes two different seqlen_k - seqlen_q.
+        if TEST_WITH_ROCM:
+            # CK does not support these windows; pin AOTriton.
+            torch.backends.cuda.preferred_rocm_fa_library("aotriton")
+        torch.manual_seed(0)
+        H, D = 2, 64
+        left, right = window_size
+
+        def fa2_window(max_k):
+            # A side >= max_seqlen_k is unbounded (-1); a lone unbounded side is
+            # then replaced by max_seqlen_k. (-1, 0) is causal, which this
+            # replacement reproduces as well.
+            wl = -1 if left >= max_k else left
+            wr = -1 if right >= max_k else right
+            if wl < 0 and wr < 0:
+                return None
+            return (max_k if wl < 0 else wl, max_k if wr < 0 else wr)
+
+        def ref_attn(q, k, v, max_k):
+            # q: (sq, H, D), k/v: (sk, H, D), computed in fp32
+            sq, sk = q.shape[0], k.shape[0]
+            i = torch.arange(sq, device=q.device)[:, None]
+            j = torch.arange(sk, device=q.device)[None, :]
+            d = sk - sq
+            mask = torch.ones(sq, sk, dtype=torch.bool, device=q.device)
+            window = fa2_window(max_k)
+            if window is not None:
+                wl, wr = window
+                mask &= (j >= i + d - wl) & (j <= i + d + wr)
+            qf, kf, vf = (t.float().transpose(0, 1) for t in (q, k, v))
+            with sdpa_kernel(SDPBackend.MATH):
+                out = F.scaled_dot_product_attention(qf, kf, vf, attn_mask=mask)
+            return out.transpose(0, 1)
+
+        # The expected masks follow FA2's host-side window normalization, so do
+        # not parametrize this test over the other CUDA backends.
+        with _use_backend("fa2"):
+            # Dense
+            q = torch.randn(1, q_len, H, D, device=device, dtype=dtype)
+            k = torch.randn(1, k_len, H, D, device=device, dtype=dtype)
+            v = torch.randn(1, k_len, H, D, device=device, dtype=dtype)
+            out = torch.ops.aten._flash_attention_forward(
+                q,
+                k,
+                v,
+                None,
+                None,
+                q_len,
+                k_len,
+                0.0,
+                False,
+                False,
+                window_size_left=left if left >= 0 else None,
+                window_size_right=right if right >= 0 else None,
+            )[0]
+            self.assertEqual(
+                out[0].float(),
+                ref_attn(q[0], k[0], v[0], k_len),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+
+            # Varlen, forward and backward
+            q_lens = [q_len, max(q_len // 2, 1)]
+            k_lens = [k_len, k_len - 8 if k_len > 8 else k_len]
+            cu_q = torch.tensor(
+                [0, q_lens[0], sum(q_lens)], device=device, dtype=torch.int32
+            )
+            cu_k = torch.tensor(
+                [0, k_lens[0], sum(k_lens)], device=device, dtype=torch.int32
+            )
+            qv = torch.randn(
+                sum(q_lens), H, D, device=device, dtype=dtype, requires_grad=True
+            )
+            kv = torch.randn(
+                sum(k_lens), H, D, device=device, dtype=dtype, requires_grad=True
+            )
+            vv = torch.randn(
+                sum(k_lens), H, D, device=device, dtype=dtype, requires_grad=True
+            )
+            out = varlen_attn(
+                qv,
+                kv,
+                vv,
+                cu_q,
+                cu_k,
+                max(q_lens),
+                max(k_lens),
+                window_size=window_size,
+            )
+            grad = torch.randn_like(out)
+            out.backward(grad)
+
+            qr, kr, vr = (
+                t.detach().float().clone().requires_grad_() for t in (qv, kv, vv)
+            )
+            refs = []
+            for b in range(2):
+                qs = slice(int(cu_q[b]), int(cu_q[b + 1]))
+                ks = slice(int(cu_k[b]), int(cu_k[b + 1]))
+                refs.append(ref_attn(qr[qs], kr[ks], vr[ks], max(k_lens)))
+            ref = torch.cat(refs, dim=0)
+            ref.backward(grad.float())
+            self.assertEqual(out.float(), ref, atol=2e-2, rtol=2e-2)
+            self.assertEqual(qv.grad.float(), qr.grad, atol=3e-2, rtol=3e-2)
+            self.assertEqual(kv.grad.float(), kr.grad, atol=3e-2, rtol=3e-2)
+            self.assertEqual(vv.grad.float(), vr.grad, atol=3e-2, rtol=3e-2)
+
 
 class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
     # cuDNN is the only varlen backend with dedicated aten ops
@@ -1531,6 +2276,74 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
             enable_gqa=False,
             _should_use_cudnn=_should_use_cudnn,
         )
+
+    @skipIfRocm
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @parametrize("is_causal", [False, True])
+    @parametrize("enable_gqa", [False, True])
+    @parametrize("layout", ["fused_qkv", "padded_head_major"])
+    @_skip_cudnn_varlen_unsupported
+    def test_cudnn_varlen_backward_query_layout(
+        self, device, dtype, is_causal, enable_gqa, layout
+    ):
+        _check_cudnn_varlen_supported(device)
+        torch.manual_seed(42)
+        total, num_heads, head_dim = 512, 8, 128
+        num_kv_heads = 2 if enable_gqa else num_heads
+        if layout == "fused_qkv":
+            head_sizes = (num_heads, num_kv_heads, num_kv_heads)
+            qkv = torch.randn(
+                total, sum(head_sizes), head_dim, device=device, dtype=dtype
+            )
+            q, k, v = qkv.split(head_sizes, dim=1)
+        else:
+            # Padding changes Q's token stride; dQ stays dense and head-major.
+            q = torch.randn(num_heads, total, 2 * head_dim, device=device, dtype=dtype)
+            q = q[..., :head_dim].transpose(0, 1)
+            k, v = (
+                torch.randn(total, num_kv_heads, head_dim, device=device, dtype=dtype)
+                for _ in range(2)
+            )
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+        boundaries = [0, 193, 352, total]
+        cu_seq = torch.tensor(boundaries, device=device, dtype=torch.int32)
+        max_len = max(b - a for a, b in pairwise(boundaries))
+        grad_out = torch.randn(total, num_heads, head_dim, device=device, dtype=dtype)
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            out = varlen_attn(
+                q,
+                k,
+                v,
+                cu_seq,
+                cu_seq,
+                max_len,
+                max_len,
+                window_size=(-1, 0) if is_causal else (-1, -1),
+                enable_gqa=enable_gqa,
+            )
+            grads = torch.autograd.grad(out, (q, k, v), grad_out)
+
+        q_ref, k_ref, v_ref = (t.detach().float().requires_grad_() for t in (q, k, v))
+        with sdpa_kernel(SDPBackend.MATH):
+            out_ref = torch.cat(
+                [
+                    F.scaled_dot_product_attention(
+                        q_ref[start:end].transpose(0, 1),
+                        k_ref[start:end].transpose(0, 1),
+                        v_ref[start:end].transpose(0, 1),
+                        is_causal=is_causal,
+                        enable_gqa=enable_gqa,
+                    ).transpose(0, 1)
+                    for start, end in pairwise(boundaries)
+                ]
+            )
+        grads_ref = torch.autograd.grad(
+            out_ref, (q_ref, k_ref, v_ref), grad_out.float()
+        )
+        self.assertEqual(out.float(), out_ref, atol=2e-2, rtol=2e-2)
+        for actual, expected in zip(grads, grads_ref):
+            self.assertEqual(actual.float(), expected, atol=3e-2, rtol=3e-2)
 
     @skipIfRocm
     @unittest.skipIf(
