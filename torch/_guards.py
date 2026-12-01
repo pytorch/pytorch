@@ -762,11 +762,13 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
 class HopSubgraphCache:
     @abstractmethod
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, identifier: str
+        self, fn_code: CodeType, autocast_state: object, identifier: str
     ) -> None: ...
 
     @abstractmethod
-    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]: ...
+    def get_dynamo_installed_submodules(
+        self, fn_code: CodeType, autocast_state: object
+    ) -> list[str]: ...
 
     @abstractmethod
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None: ...
@@ -775,10 +777,14 @@ class HopSubgraphCache:
     def get_autograd_key_entry(self, identifier: str) -> Callable | None: ...
 
     @abstractmethod
-    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None: ...
+    def add_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object, key: Callable
+    ) -> None: ...
 
     @abstractmethod
-    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None: ...
+    def get_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object
+    ) -> Callable | None: ...
 
     @abstractmethod
     def add_functionalize_schema_entry(
@@ -860,34 +866,40 @@ class InvokeSubgraphReuseCondition:
 class InvokeSubgraphCache(HopSubgraphCache):
     def __init__(self) -> None:
         self.autograd_cache: dict[str, Callable] = {}
-        self.proxy_dispatch_cache: dict[str, Callable] = {}
+        self.proxy_dispatch_cache: dict[tuple[str, object], Callable] = {}
         self.functionalize_schema_cache: dict[object, torch._C.FunctionSchema] = {}
-        self.dynamo_installed_submodules: dict[CodeType, list[str]] = defaultdict(list)
+        # The traced subgraph and its output dtypes depend on the autocast
+        # state, so these and the reuse caches are kept per autocast state.
+        self.dynamo_installed_submodules: dict[tuple[CodeType, object], list[str]] = (
+            defaultdict(list)
+        )
         self.lazy_bwd_cache: dict[
             str, dict[tuple[object], tuple[torch.fx.GraphModule, int]]
         ] = defaultdict(dict)
         self.effects_cache: dict[
             str, set
         ] = {}  # Maps identifier -> set of effect types
-        # fn.__code__ → list of (condition, cache_entry) pairs. Walked linearly
-        # on lookup; first matching condition wins.
+        # (fn.__code__, autocast state) → list of (condition, cache_entry)
+        # pairs. Walked linearly on lookup; first matching condition wins.
         self.subgraph_reuse_cache: dict[
-            CodeType,
+            tuple[CodeType, object],
             list[tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry]],
         ] = defaultdict(list)
-        # fn_code → {hash_key → cache_entry}. Used by user-provided
-        # reuse_hash_fn for O(1) subgraph reuse lookup.
+        # (fn_code, autocast state) → {hash_key → cache_entry}. Used by
+        # user-provided reuse_hash_fn for O(1) subgraph reuse lookup.
         self.subgraph_reuse_key_cache: dict[
-            CodeType, dict[int, InvokeSubgraphReuseEntry]
+            tuple[CodeType, object], dict[int, InvokeSubgraphReuseEntry]
         ] = defaultdict(dict)
 
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, identifier: str
+        self, fn_code: CodeType, autocast_state: object, identifier: str
     ) -> None:
-        self.dynamo_installed_submodules[fn_code].append(identifier)
+        self.dynamo_installed_submodules[(fn_code, autocast_state)].append(identifier)
 
-    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]:
-        return self.dynamo_installed_submodules.get(fn_code, [])
+    def get_dynamo_installed_submodules(
+        self, fn_code: CodeType, autocast_state: object
+    ) -> list[str]:
+        return self.dynamo_installed_submodules.get((fn_code, autocast_state), [])
 
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None:
         self.autograd_cache[identifier] = key
@@ -895,11 +907,15 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def get_autograd_key_entry(self, identifier: str) -> Callable | None:
         return self.autograd_cache.get(identifier, None)
 
-    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None:
-        self.proxy_dispatch_cache[identifier] = key
+    def add_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object, key: Callable
+    ) -> None:
+        self.proxy_dispatch_cache[(identifier, autocast_state)] = key
 
-    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None:
-        return self.proxy_dispatch_cache.get(identifier, None)
+    def get_proxy_dispatch_entry(
+        self, identifier: str, autocast_state: object
+    ) -> Callable | None:
+        return self.proxy_dispatch_cache.get((identifier, autocast_state), None)
 
     def add_functionalize_schema_entry(
         self, key: object, schema: torch._C.FunctionSchema
@@ -949,11 +965,12 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def add_reuse_entry(
         self,
         fn_code: CodeType,
+        autocast_state: object,
         condition: InvokeSubgraphReuseCondition,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        entries = self.subgraph_reuse_cache[fn_code]
+        entries = self.subgraph_reuse_cache[(fn_code, autocast_state)]
         if len(entries) >= max_reuse_entries:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
@@ -970,11 +987,12 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def find_reuse_entry(
         self,
         fn_code: CodeType,
+        autocast_state: object,
         evaluator: Callable[
             [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], bool
         ],
     ) -> InvokeSubgraphReuseEntry | None:
-        entries = self.subgraph_reuse_cache.get(fn_code, [])
+        entries = self.subgraph_reuse_cache.get((fn_code, autocast_state), [])
         for i, (condition, entry) in enumerate(entries):
             if evaluator(condition, entry):
                 # MRU: move the hit entry to the front for faster future lookups
@@ -984,18 +1002,21 @@ class InvokeSubgraphCache(HopSubgraphCache):
         return None
 
     def find_reuse_entry_by_key(
-        self, fn_code: CodeType, hash_key: int
+        self, fn_code: CodeType, hash_key: int, autocast_state: object
     ) -> InvokeSubgraphReuseEntry | None:
-        return self.subgraph_reuse_key_cache.get(fn_code, {}).get(hash_key)
+        return self.subgraph_reuse_key_cache.get((fn_code, autocast_state), {}).get(
+            hash_key
+        )
 
     def add_reuse_entry_by_key(
         self,
         fn_code: CodeType,
         hash_key: int,
+        autocast_state: object,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        key_cache = self.subgraph_reuse_key_cache[fn_code]
+        key_cache = self.subgraph_reuse_key_cache[(fn_code, autocast_state)]
         if len(key_cache) >= max_reuse_entries and hash_key not in key_cache:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
