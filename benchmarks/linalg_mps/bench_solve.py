@@ -8,7 +8,7 @@ import subprocess
 import torch
 from torch.utils import benchmark
 
-SIZES = [64, 128, 256, 512, 1024, 2048]
+SIZES = [64, 128, 256, 512, 1024, 2048, 4096]
 CONDS = [1e1, 1e3, 1e5, 1e7]
 DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32, "float64": torch.float64}
 DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
@@ -79,7 +79,7 @@ def make_problem(n, cond):
     s = torch.logspace(0, -math.log10(cond), n, dtype=torch.float64)
     return (U * s) @ V.T, torch.randn(n, 1, dtype=torch.float64)
 
-QR_MAX_N = 512
+QR_MAX_N = 1024
 SOLVERS = {"torch": torch.linalg.solve, "qr": solve_with_qr}
 CONFIGS = [(d, "torch") for d in DTYPES] + [(d, "qr") for d in ("float16", "bfloat16", "float32")]
 default_name = re.sub(r"[^a-z0-9]", "", chip.lower()) + "Torch" + re.sub(r"[^0-9.]", "", torch.__version__.split("+")[0]) + ".csv"
