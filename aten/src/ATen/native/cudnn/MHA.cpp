@@ -1778,6 +1778,9 @@ void run_cudnn_SDP_fprop(
       c10::cuda::CUDACachingAllocator::get()->allocate(workspace_size);
   auto err = mha_graph.execute(handle, variant_pack, workspace_ptr.get());
   check_cudnn_sdpa_execution(std::move(err));
+  if (return_softmaxstats && use_ragged) {
+    softmaxstats = softmaxstats.contiguous().view({b, h, s_q, 1});
+  }
 }
 
 void run_cudnn_SDP_fprop_nestedtensor(
@@ -2010,12 +2013,13 @@ void run_cudnn_SDP_bprop(
     const std::optional<Tensor>& attn_bias,
     const Tensor& o,
     const Tensor& dO,
-    const Tensor& softmaxstats,
+    const Tensor& softmaxstats_input,
     Tensor& dQ,
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
     const Tensor& dropoutoffset) {
+  Tensor softmaxstats = softmaxstats_input;
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
@@ -2069,6 +2073,8 @@ void run_cudnn_SDP_bprop(
   }
   if (use_ragged_in_dense(
           q, k, v, o, attn_bias.has_value(), dropout_probability)) {
+    softmaxstats =
+        softmaxstats_input.transpose(1, 2).contiguous().transpose(1, 2);
     seqlen_q = at::full({b, 1, 1, 1}, s_q, q.options().dtype(kInt));
     seqlen_kv = at::full({b, 1, 1, 1}, s_kv, q.options().dtype(kInt));
     auto cum_seqlen_q = at::full({b + 1, 1, 1, 1}, s_q, q.options().dtype(kInt))

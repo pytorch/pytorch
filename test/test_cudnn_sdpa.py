@@ -126,6 +126,61 @@ class TestCudnnSDPA(TestCase):
         for tensor in (q, k, v):
             self.assertTrue(torch.isfinite(tensor.grad).all().item())
 
+    @parametrize("heads", [1, 4])
+    @parametrize("sq", [1, 129])
+    @force_ragged_in_subprocess
+    def test_lse_meta_layout(self, device, heads, sq):
+        if sq == 1:
+            self.check_decode_support(device)
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        q, k, v = [
+            torch.randn(
+                2, length, heads, 64, device=device, dtype=torch.float16
+            ).transpose(1, 2)
+            for length in (sq, 257, 257)
+        ]
+        op = torch.ops.aten._scaled_dot_product_cudnn_attention.default
+        args = (q, k, v, None, True, 0.0, False, False)
+        actual = op(*args)
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            fake = op(*args)
+        if sq > 1:
+            self.assertEqual(actual[0].stride(), fake[0].stride())
+        self.assertEqual(actual[1].stride(), fake[1].stride())
+        scores = q.float().cpu() @ k.float().cpu().transpose(-2, -1)
+        expected_lse = (scores * q.size(-1) ** -0.5).logsumexp(-1)
+        actual_lse = actual[1].squeeze(-1).cpu()
+        self.assertEqual(actual_lse, expected_lse, atol=1e-4, rtol=1e-4)
+
+    @parametrize("backend", ["aot_eager", "inductor"])
+    @force_ragged_in_subprocess
+    def test_compiled_training(self, device, backend):
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        def fn(q, k, v):
+            return F.scaled_dot_product_attention(q, k, v)
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            for sq, sk in ((129, 257), (130, 258)):
+                tensors = [
+                    torch.randn(2, length, 4, 64, device=device, dtype=torch.float16)
+                    .transpose(1, 2)
+                    .requires_grad_()
+                    for length in (sq, sk, sk)
+                ]
+                refs = [t.detach().clone().requires_grad_() for t in tensors]
+                actual = compiled(*tensors)
+                expected = fn(*refs)
+                self.assertEqual(actual, expected, atol=0.005, rtol=0.005)
+                grad = torch.randn_like(actual)
+                actual.backward(grad)
+                expected.backward(grad)
+                for tensor, ref in zip(tensors, refs):
+                    self.assertEqual(tensor.grad, ref.grad, atol=0.005, rtol=0.005)
+
     @parametrize("value_dim", [64, 128])
     @force_ragged_in_subprocess
     def test_gqa_decode_inference(self, device, value_dim):
