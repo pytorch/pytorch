@@ -188,6 +188,7 @@ aoti_torch_xpu_caching_allocator_raw_alloc: TORCH_VERSION_2_16_0
 aoti_torch_xpu_caching_allocator_raw_delete: TORCH_VERSION_2_16_0
 torch_bool_from_pyobject: TORCH_VERSION_2_16_0
 torch_bool_to_pyobject: TORCH_VERSION_2_16_0
+torch_call_dispatcher_v2: TORCH_VERSION_2_16_0
 torch_cpublas_brgemm: TORCH_VERSION_2_16_0
 torch_cpublas_brgemm_release: TORCH_VERSION_2_16_0
 torch_cpublas_could_pack: TORCH_VERSION_2_16_0
@@ -213,6 +214,7 @@ torch_is_none_pyobject: TORCH_VERSION_2_16_0
 torch_is_warn_always_enabled: TORCH_VERSION_2_16_0
 torch_layout_from_pyobject: TORCH_VERSION_2_16_0
 torch_layout_to_pyobject: TORCH_VERSION_2_16_0
+torch_library_impl_v2: TORCH_VERSION_2_16_0
 torch_memory_format_from_pyobject: TORCH_VERSION_2_16_0
 torch_memory_format_to_pyobject: TORCH_VERSION_2_16_0
 torch_new_list_pyobject: TORCH_VERSION_2_16_0
