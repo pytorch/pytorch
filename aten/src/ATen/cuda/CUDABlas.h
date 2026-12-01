@@ -138,7 +138,7 @@ bool gemm_and_bias(
     // at distinct addresses, which avoids having to copy C into D first.
     // c_ptr and bias are mutually exclusive (asserted): a bias is applied by the
     // epilogue with beta == 0, or is itself the C operand in the Split-K
-    // workaround below, so there is no C operand to point elsewhere. The
+    // workaround in CUDABlas.cpp, so there is no C operand to point elsewhere. The
     // two live in one function because everything around the operands -- the
     // reduction-scheme masks, SM carveout, alignment preferences and heuristic
     // selection -- is identical, and duplicating it drifts.
