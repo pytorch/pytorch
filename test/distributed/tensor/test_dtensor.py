@@ -1982,6 +1982,46 @@ class DTensorStorageOffsetTest(TestCase):
         self.assertEqual(new.to_local(), dt.to_local())
 
 
+class DTensorOldPickleCompatTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group(backend="fake", rank=0, world_size=2, store=FakeStore())
+        self.addCleanup(dist.destroy_process_group)
+        self.mesh = init_device_mesh("cpu", (2,))
+
+    def _old_spec(self, spec):
+        # DTensorSpec has no __setstate__, so pickle restores it with a raw
+        # __dict__ update. An older pickle will carry no _no_mesh_hash.
+        old = DTensorSpec.__new__(DTensorSpec)
+        old.__dict__.update(
+            {k: v for k, v in spec.__dict__.items() if k != "_no_mesh_hash"}
+        )
+        return old
+
+    def test_spec_without_no_mesh_hash(self):
+        spec = DTensorSpec(
+            mesh=self.mesh,
+            placements=(Shard(0),),
+            tensor_meta=TensorMeta(torch.Size([8, 8]), (8, 1), torch.float32),
+        )
+        old = self._old_spec(spec)
+        self.assertEqual(old._hash_key_no_mesh, spec._hash_key_no_mesh)
+        self.assertEqual(hash(old), hash(spec))
+
+    def test_op_on_spec_without_no_mesh_hash(self):
+        # Covers C++ fast path which reads _hash_key_no_mesh off each arg.
+        dt = distribute_tensor(torch.randn(8, 8), self.mesh, [Shard(0)])
+        del dt._spec.__dict__["_no_mesh_hash"]
+        self.assertEqual((dt + dt).to_local(), dt.to_local() * 2)
+
+    def test_mesh_setstate_recomputes_cache_key(self):
+        state = self.mesh.__getstate__()
+        del state["_cache_key"]
+        revived = DeviceMesh.__new__(DeviceMesh)
+        revived.__setstate__(state)
+        self.assertEqual(revived._cache_key, self.mesh._cache_key)
+
+
 instantiate_parametrized_tests(DTensorStorageOffsetTest)
 
 

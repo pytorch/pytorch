@@ -123,7 +123,7 @@ class DTensorSpec:
                 self.shard_order = self.compute_default_shard_order(self.placements)
 
         self._hash: int | None = None
-        self._no_mesh_hash = None
+        self._no_mesh_hash: tuple[Any, ...] | None = None
 
     @staticmethod
     def _normalize_placements_into_shard_order(
@@ -689,9 +689,11 @@ class DTensorSpec:
     @property
     def _hash_key_no_mesh(self) -> tuple[Any, ...]:
         """Return the tuple used for hashing without the actual mesh."""
-        if self._no_mesh_hash is None:
+        # getattr: specs unpickled from older releases carry no _no_mesh_hash.
+        key = getattr(self, "_no_mesh_hash", None)
+        if key is None:
             if self.tensor_meta is not None:
-                self._no_mesh_hash = (
+                key = (
                     self.placements,
                     self.shard_order,
                     self.tensor_meta.shape,
@@ -699,8 +701,9 @@ class DTensorSpec:
                     self.tensor_meta.dtype,
                 )
             else:
-                self._no_mesh_hash = (self.placements, self.shard_order)
-        return self._no_mesh_hash
+                key = (self.placements, self.shard_order)
+            self._no_mesh_hash = key
+        return key
 
     @classmethod
     def from_dim_map(
