@@ -297,7 +297,21 @@ class DtypePropagationOpsHandler:
         return promote_types([x])
 
     @staticmethod
-    def mul(a: DTypeArg, b: DTypeArg, *, native_cuda_execution=None) -> torch.dtype:
+    def cuda_pointwise(
+        index,
+        numel,
+        contiguous,
+        *,
+        vectorized,
+        alignments,
+        itemsize=8,
+        vectorized_tail=False,
+        unroll_prefix=0,
+    ) -> torch.dtype:
+        return torch.bool
+
+    @staticmethod
+    def mul(a: DTypeArg, b: DTypeArg) -> torch.dtype:
         return promote_types([a, b])
 
     @staticmethod
