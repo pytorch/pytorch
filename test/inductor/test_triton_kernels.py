@@ -1272,6 +1272,25 @@ def forward(self, x_1, output_1):
             self.assertEqual(out, (m.x + m.y + z, m.y + m.y + z))
         FileCheck().check_count("add_kernel_0.run(", 2, exactly=True).run(code)
 
+    @requires_gpu
+    @inductor_config.patch(freezing=True, cpp_wrapper=False)
+    def test_freezing_0d_constant_kernel_arg(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("s", torch.tensor(3.0, device=GPU_TYPE))
+
+            def forward(self, x):
+                out = torch.empty_like(x)
+                add_kernel[(1,)](x, self.s, out, 1, BLOCK_SIZE=16)
+                return out
+
+        m = M().eval()
+        x = torch.randn(1, device=GPU_TYPE)
+        # The mutation analysis must not fall back to "assuming every input is mutated"
+        with torch.no_grad(), self.assertNoLogs("torch._dynamo", level="WARNING"):
+            self.assertEqual(torch.compile(m)(x), x + m.s)
+
     @mock.patch.dict(_user_kernel_hops)
     def test_user_kernel_hop_registry(self):
         info = scale_kernel_hop_info

@@ -341,6 +341,39 @@ class TestIndexingSimplification(InductorTestCase):
         self.assertNotIn(q3, sizevars.shape_env.var_to_range)
         self.assertEqual(sizevars.simplify_with_ranges(expr, {q3: 28}), base)
 
+    def test_modular_indexing_removed_with_symbolic_range(self):
+        sizevars = SizeVarAllocator()
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        r = sympy.Symbol("r", integer=True, nonnegative=True)
+        var_ranges = {x: 682 * s0, r: 160}
+
+        # r + 160*x <= 159 + 160*(682*s0 - 1) < 109120*s0 for every s0
+        expr = ModularIndexing(r + 160 * x, 1, 109120 * s0)
+        self.assertEqual(sizevars.simplify_with_ranges(expr, var_ranges), r + 160 * x)
+        # one past the range can wrap, so the mod must stay
+        expr = ModularIndexing(r + 160 * x + 1, 1, 109120 * s0)
+        self.assertEqual(sizevars.simplify_with_ranges(expr, var_ranges), expr)
+
+    @unittest.skipIf(not HAS_GPU, "requires a triton backend")
+    def test_flatten_floordiv_view_is_fused(self):
+        # [s0, (200*s1)//s0, 64] -> [s0*((200*s1)//s0), 64] reindexes through an identity
+        # ModularIndexing over the flattened rows. It must simplify away so the reshaped
+        # output fuses into the reduction kernel instead of becoming a copy kernel.
+        def fn(x, y, w):
+            s0, f = y.size(0), (200 * x.size(0)) // y.size(0)
+            v = x.reshape(-1, 64).view(s0, f, 64)
+            return ((v - v.mean(-1, keepdim=True)) * w).view(s0 * f, 64)
+
+        x = torch.randn(4, 200, 64, device=GPU_TYPE)
+        y = torch.empty(8, device=GPU_TYPE)
+        w = torch.randn(64, device=GPU_TYPE)
+        torch._dynamo.maybe_mark_dynamic(x, 0)
+        torch._dynamo.maybe_mark_dynamic(y, 0)
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), x, y, w)
+        self.assertEqual(actual, fn(x, y, w))
+        self.assertEqual(code.count("@triton.jit"), 1)
+
     def test_remove_zero_terms_generalized(self):
         sizevars = SizeVarAllocator()
         i0 = sympy.Symbol("i0", integer=True, nonneg=True)
