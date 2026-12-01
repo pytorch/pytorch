@@ -19,14 +19,13 @@ namespace c10::xpu {
  * pool.
  *
  * When a stream is requested from a pool, its queue index is selected in
- * round-robin order, starting from index 31: 31, 0, 1, ..., 30, then 31 again.
- * This means that if 33 streams of the same priority are requested, the first
- * and last requests return the same underlying queue, and kernel enqueued on
- * that queue cannot run concurrently.
+ * round-robin order: 0, 1, ..., 31, then 0 again. This means that if 33 streams
+ * of the same priority are requested, the first and last requests return the
+ * same underlying queue, and kernels enqueued on that queue cannot run
+ * concurrently.
  *
- * Queues are created lazily, one at a time, when first requested. The first
- * queue created in each pool is at index 31, followed by index 0, index 1, and
- * so on. Queues that have not yet been requested are not created.
+ * Queues are created lazily, one at a time, when first requested. Queues that
+ * have not yet been requested are not created.
  *
  * It is safe to enqueue a kernel on the same queue from two different
  * threads as the SYCL specification described.

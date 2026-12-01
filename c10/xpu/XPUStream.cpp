@@ -132,34 +132,30 @@ void initGlobalStreamState() {
   stream_flags.resize(num_gpus);
   streams.resize(num_gpus);
   priority_counters.resize(num_gpus);
-  for (auto& counters : priority_counters) {
-    for (auto& counter : counters) {
-      counter.store(kStreamDefaultIndex, std::memory_order_relaxed);
-    }
-  }
 }
 
 void initSingleStream(
     DeviceIndex device_index,
     StreamIdType st,
     StreamIdIndex si) {
-  auto& flag = stream_flags[device_index][static_cast<int>(st)][si];
-  c10::call_once(flag, [device_index, st, si]() {
-    auto& stream = streams[device_index][static_cast<int>(st)][si];
+  const auto p = static_cast<uint8_t>(st);
+  c10::call_once(stream_flags[device_index][p][si], [device_index, p, si]() {
     using namespace sycl::ext::oneapi::property;
-    // Need to align with StreamIdType.
-    static const std::vector<sycl::property_list> properties = {
-        {sycl::property::queue::in_order(), queue::priority_low()},
-        {sycl::property::queue::in_order(), queue::priority_normal()},
-        {sycl::property::queue::in_order(), queue::priority_high()}};
-    TORCH_CHECK(
-        properties.size() == max_compile_time_stream_priorities,
-        "The number of stream priorities should be equal to max_compile_time_stream_priorities");
+    using sycl::property::queue::in_order;
+    // Indexed by StreamIdType.
+    static const std::array properties{
+        sycl::property_list{in_order(), queue::priority_low()},
+        sycl::property_list{in_order(), queue::priority_normal()},
+        sycl::property_list{in_order(), queue::priority_high()}};
+    static_assert(
+        std::tuple_size_v<decltype(properties)> ==
+        max_compile_time_stream_priorities);
+    auto& stream = streams[device_index][p][si];
     stream = std::make_unique<sycl::queue>(
         c10::xpu::get_device_context(),
         c10::xpu::get_raw_device(device_index),
         c10::xpu::asyncHandler,
-        properties[static_cast<int>(st)]);
+        properties[p]);
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
     if (interp) [[unlikely]] {
       (*interp)->trace_gpu_stream_creation(
@@ -185,7 +181,7 @@ void initXPUStreamsOnce() {
   current_streams = std::make_unique<StreamId[]>(num_gpus);
   for (const auto i : c10::irange(num_gpus)) {
     current_streams[i] =
-        makeStreamId(StreamIdType::NORMAL, kStreamsDefaultIndex);
+        makeStreamId(StreamIdType::NORMAL, kStreamDefaultIndex);
   }
 }
 
@@ -235,9 +231,12 @@ sycl::queue& XPUStream::queue() const {
   switch (st) {
     case StreamIdType::LOW:
     case StreamIdType::NORMAL:
-    case StreamIdType::HIGH:
-      // NOLINTNEXTLINE(performance-no-int-to-ptr)
-      return *streams[device_index][static_cast<uint8_t>(st)][si];
+    case StreamIdType::HIGH: {
+      const auto& queue_ptr =
+          streams[device_index][static_cast<uint8_t>(st)][si];
+      TORCH_CHECK(queue_ptr, "XPU stream ", stream_, " has not been created.");
+      return *queue_ptr;
+    }
     // See Note [External XPU Stream]
     case StreamIdType::EXT:
       // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -396,13 +395,9 @@ void syncStreamsOnDevice(DeviceIndex device) {
   } else {
     initXPUStreamsOnce();
     for (const auto p : c10::irange(max_compile_time_stream_priorities)) {
-      for (const auto offset : c10::irange(kStreamsPerPool)) {
-        const auto i = (kStreamsDefaultIndex + offset) % kStreamsPerPool;
-        auto& flag = stream_flags[device][p][i];
-        if (flag.test_once()) {
+      for (const auto i : c10::irange(kStreamsPerPool)) {
+        if (stream_flags[device][p][i].test_once()) {
           streams[device][p][i]->wait_and_throw();
-        } else {
-          break;
         }
       }
     }
