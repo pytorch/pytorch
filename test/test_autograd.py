@@ -81,11 +81,11 @@ from torch.testing._internal.common_utils import (
     scoped_load_inline,
     set_warn_always_context,
     skipCUDANonDefaultStreamIf,
+    skipIfCppFakeTensor,
     skipIfNoLapack,
     skipIfSlowGradcheckEnv,
     skipIfTorchDynamo,
     skipIfWindows,
-    skipIfXpu,
     slowTest,
     TEST_WITH_ASAN,
     TEST_WITH_SLOW,
@@ -1308,6 +1308,22 @@ class TestAutograd(TestCase):
         self.assertEqual(metadata_0.shape, (3,))
         self.assertEqual(metadata_1.shape, (3,))
 
+        class Test(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return grad_output
+
+        x = torch.randn(3, 3, requires_grad=True)
+        x = Test.apply(x)
+        metadata = x.grad_fn._input_metadata[0]
+        self.assertEqual(metadata.shape, (3, 3))
+
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_grad_fn_input_metadata_nested(self):
         # Preserves symints
         nt = torch.nested.nested_tensor(
             [torch.randn(3, 2), torch.randn(2, 2)],
@@ -1322,20 +1338,6 @@ class TestAutograd(TestCase):
         self.assertTrue(nt_metadata.is_nested_tensor)
         self.assertFalse(nt_metadata.is_cpp_nested_tensor)
         self.assertEqual(nt_metadata.dtype, nt.dtype)
-
-        class Test(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, x):
-                return x
-
-            @staticmethod
-            def backward(ctx, grad_output):
-                return grad_output
-
-        x = torch.randn(3, 3, requires_grad=True)
-        x = Test.apply(x)
-        metadata = x.grad_fn._input_metadata[0]
-        self.assertEqual(metadata.shape, (3, 3))
 
     def test_gradient_edge_output(self):
         x = torch.tensor([1.0, 2.0], requires_grad=True)
@@ -6342,6 +6344,8 @@ Done""",
         if grad_shape != torch.Size([5, 10]):
             raise AssertionError(f"expected grad_shape == (5, 10), got {grad_shape}")
 
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_calculate_shape_util_nested(self):
         out = torch.nested.as_nested_tensor(
             [
                 torch.randn(10, 5, requires_grad=True),
@@ -12247,42 +12251,43 @@ get_out().sum().backward()
                 )
                 self.assertTrue(err_msg in e.output.decode("utf-8"))
 
+    def _test_view_func_replay(self, fn, inp, *args, use_unsafe_view_func=False):
+        def _assert_match_metadata(a, b):
+            self.assertEqual(a.size(), b.size())
+            self.assertEqual(a.stride(), b.stride())
+            self.assertEqual(a.storage_offset(), b.storage_offset())
+            self.assertEqual(a.device, b.device)
+            self.assertEqual(a.dtype, b.dtype)
+
+        outs = fn(inp, *args)
+        # handle functions that return multiple views (e.g. split)
+        if isinstance(outs, torch.Tensor):
+            outs = [outs]
+
+        for out in outs:
+            self.assertTrue(out._is_view())
+            self.assertTrue(out._base is inp)
+
+            # forward view_func
+            new_inp = inp.clone()
+            _assert_match_metadata(new_inp, inp)
+            if use_unsafe_view_func:
+                new_out = out._view_func_unsafe(new_inp)
+            else:
+                new_out = out._view_func(new_inp)
+            _assert_match_metadata(new_out, out)
+            self.assertEqual(new_out, out)
+
+            # reverse view_func
+            new_out = out.detach()
+            new_inp = out._rev_view_func_unsafe(new_out)
+            _assert_match_metadata(new_inp, inp)
+            self.assertTrue(new_inp._is_view())
+            self.assertTrue(new_inp._base is new_out)
+
     def test_view_func_replay(self):
         with torch.autograd._force_original_view_tracking(True):
-
-            def _assert_match_metadata(a, b):
-                self.assertEqual(a.size(), b.size())
-                self.assertEqual(a.stride(), b.stride())
-                self.assertEqual(a.storage_offset(), b.storage_offset())
-                self.assertEqual(a.device, b.device)
-                self.assertEqual(a.dtype, b.dtype)
-
-            def _test_fn(fn, inp, *args, use_unsafe_view_func=False):
-                outs = fn(inp, *args)
-                # handle functions that return multiple views (e.g. split)
-                if isinstance(outs, torch.Tensor):
-                    outs = [outs]
-
-                for out in outs:
-                    self.assertTrue(out._is_view())
-                    self.assertTrue(out._base is inp)
-
-                    # forward view_func
-                    new_inp = inp.clone()
-                    _assert_match_metadata(new_inp, inp)
-                    if use_unsafe_view_func:
-                        new_out = out._view_func_unsafe(new_inp)
-                    else:
-                        new_out = out._view_func(new_inp)
-                    _assert_match_metadata(new_out, out)
-                    self.assertEqual(new_out, out)
-
-                    # reverse view_func
-                    new_out = out.detach()
-                    new_inp = out._rev_view_func_unsafe(new_out)
-                    _assert_match_metadata(new_inp, inp)
-                    self.assertTrue(new_inp._is_view())
-                    self.assertTrue(new_inp._base is new_out)
+            _test_fn = self._test_view_func_replay
 
             # test individual view ops
             _test_fn(torch.ops.aten.alias.default, torch.rand(2, 2))
@@ -12345,8 +12350,11 @@ get_out().sum().backward()
 
             _test_fn(chain_with_only_current_view_func, torch.randn(2, 3, 4))
 
-            # TODO: Move this somewhere else
-            # test NT views
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_view_func_replay_nested(self):
+        with torch.autograd._force_original_view_tracking(True):
+            _test_fn = self._test_view_func_replay
+
             from torch.nested._internal.nested_tensor import (
                 nested_view_from_values_offsets,
             )
@@ -16363,37 +16371,6 @@ class TestMultithreadAutograd(TestCase):
         self.assertEqual(err_count[0], 1)
         self.assertEqual(res, "foo")
 
-    @skipIfXpu(msg="torch._C._scatter Not implemented on XPU, issue #143239")
-    def test_dataparallel_saved_tensors_hooks(self):
-        def pack(x):
-            warnings.warn("pack")
-            return x
-
-        _self = self
-
-        class Model(torch.nn.Module):
-            def forward(self, x):
-                with warnings.catch_warnings(record=True) as w:
-                    y = x * x
-                    if torch.accelerator.device_count() >= 2:
-                        # DataParallel is calling the forward in different threads
-                        # without propagating TLS, so hooks should not be called here
-                        _self.assertEqual(len(w), 0)
-                    else:
-                        # DataParallel only uses one thread
-                        # so hooks should be called here
-                        _self.assertGreater(len(w), 0)
-
-        x = torch.ones(5, 5, requires_grad=True)
-        model = torch.nn.DataParallel(Model())
-
-        with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
-            model(x)
-            with warnings.catch_warnings(record=True) as w:
-                y = x * x
-                # hooks should be called here
-                _self.assertGreater(len(w), 0)
-
     def test_python_thread_in_middle(self):
         # User might write a network that starts on one CPU thread, then runs its second half
         # concurrently with other threads (either via python threading or fork/join calls),
@@ -16513,6 +16490,33 @@ class TestMultithreadAutograd(TestCase):
 
 class TestMultithreadAutogradDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @skipXPUIf(True, "torch._C._scatter Not implemented on XPU, issue #143239")
+    def test_dataparallel_saved_tensors_hooks(self, device):
+        def pack(x):
+            warnings.warn("pack")
+            return x
+
+        _self = self
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                with warnings.catch_warnings(record=True) as w:
+                    y = x * x
+                    if len(model.device_ids) >= 2:
+                        # DataParallel calls forward in separate threads without propagating TLS.
+                        _self.assertEqual(len(w), 0)
+                    else:
+                        _self.assertGreater(len(w), 0)
+
+        x = torch.ones(5, 5, requires_grad=True, device=device)
+        model = torch.nn.DataParallel(Model().to(device))
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
+            model(x)
+            with warnings.catch_warnings(record=True) as w:
+                y = x * x
+                _self.assertGreater(len(w), 0)
 
     def test_custom_function_propagates_errors_from_device_thread(self, device):
         class MyFunc(Function):
@@ -18077,6 +18081,8 @@ class TestAutogradMultipleDispatch(TestCase):
             # bogus gradient registered for AutogradCUDA is grad * 2
             self.assertEqual(t.grad, grad * 2)
 
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_autograd_multiple_dispatch_registrations_nested(self, device):
         # test registered AutogradNestedTensor formula
         a = (
             torch.arange(6, dtype=torch.float, device=device)
@@ -18111,6 +18117,8 @@ class TestAutogradMultipleDispatch(TestCase):
         # t.grad is just out.grad by composite op since _test_autograd_multiple_dispatch is just a clone
         self.assertEqual(t.grad, grad)
 
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_autograd_composite_implicit_and_dispatch_registration_nested(self, device):
         # test registered AutogradNestedTensor formula
         a = (
             torch.arange(6, dtype=torch.float, device=device)
@@ -18396,25 +18404,27 @@ class TestAutogradMultipleDispatchGeneric(TestCase):
                     expected[i, i] = 1.0
                 self.assertEqual(x.grad, expected)
 
-    def test_per_dispatch_key_input_saving(self):
-        # Tests that sum.dim_IntList's input is not saved for regular tensors but is saved for nested tensors
-        def foo(x):
-            # Don't modify the input inplace
-            x = x.clone()
-            res = x.sum(-1, keepdim=True)
-            x.add_(x)
-            return res
+    def _test_per_dispatch_key_input_saving(self, x):
+        x = x.clone()
+        res = x.sum(-1, keepdim=True)
+        x.add_(x)
+        return res
 
+    def test_per_dispatch_key_input_saving(self):
         inp = torch.rand(2, requires_grad=True)
         # sum's input is not saved for regular Tensors
-        foo(inp).backward()
+        self._test_per_dispatch_key_input_saving(inp).backward()
 
+    @skipIfCppFakeTensor("no nested tensor support")
+    def test_per_dispatch_key_input_saving_nested(self):
         # sum's input is saved for Nested Tensors
         nt = torch.nested.nested_tensor(
             [torch.rand(2), torch.rand(2)], requires_grad=True
         )
         with self.assertRaisesRegex(RuntimeError, "modified by an inplace operation"):
-            foo(nt).backward(torch.nested.nested_tensor([torch.rand(1), torch.rand(1)]))
+            self._test_per_dispatch_key_input_saving(nt).backward(
+                torch.nested.nested_tensor([torch.rand(1), torch.rand(1)])
+            )
 
 
 @skipIfTorchDynamo("tests eager C++ error paths that Dynamo does not reproduce")
@@ -18952,7 +18962,7 @@ class TestInputGradBuffers(TestCase):
 
     @onlyAccelerator
     def test_lookup_does_not_deadlock_with_python_dispatch(self, device):
-        script = """
+        script = f"""
 import sys
 import threading
 
@@ -18986,7 +18996,7 @@ class DispatchTensor(torch.Tensor):
         dispatch_entered.set()
         if not getter_entering_lookup.wait(timeout=5):
             raise RuntimeError("timed out waiting for InputBuffer lookup")
-        kwargs = {} if kwargs is None else kwargs
+        kwargs = {{}} if kwargs is None else kwargs
         unwrap = lambda value: value.elem if isinstance(value, cls) else value
         return func(*tree_map(unwrap, args), **tree_map(unwrap, kwargs))
 
@@ -19018,7 +19028,7 @@ class Fanout(Function):
 
 seed = torch.ones((), requires_grad=True)
 getter_output = Getter.apply(seed)
-source = torch.ones((), device="cuda", requires_grad=True)
+source = torch.ones((), device={device!r}, requires_grad=True)
 duplicated = source.clone()
 Fanout.apply(getter_output, duplicated, duplicated).backward()
 """
@@ -19123,14 +19133,12 @@ Outer.apply(x).backward()
 
 
 class TestAutogradThreadShutdown(TestCase):
-    # No hw_classification: it checks the engine's device threads both with and
-    # without an accelerator present, so it isn't GENERIC. The test takes no
-    # device parameter and the class doesn't use instantiate_device_type_tests,
-    # so it isn't ACCELERATOR either. Unlabeled, it runs on every job.
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @unittest.skipIf(IS_WINDOWS, "Skipping because doesn't work for windows")
-    def test_thread_shutdown(self):
-        code = """import torch
+    def test_thread_shutdown(self, device):
+        code = f"""import sys
+import torch
 from torch.autograd import Function
 class MyFunction(Function):
     @staticmethod
@@ -19141,18 +19149,15 @@ class MyFunction(Function):
     def backward(ctx, grad):
         return grad
 
-# Run on the accelerator if available to ensure that the worker thread
-# is properly initialized by the time we exit.
-device = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else "cpu"
-
 for shape in [(1,), ()]:
-    v = torch.ones(shape, requires_grad=True, device=device)
+    v = torch.ones(shape, requires_grad=True, device={device!r})
     MyFunction.apply(v).backward()
+print("BACKWARD_COMPLETED", file=sys.stderr)
 """
         s = TestCase.runWithPytorchAPIUsageStderr(code)
-        # The autograd engine creates worker threads only when accelerator devices are present.
-        # So make sure that we do shutdown threads when we're testing an accelerator and make
-        # sure that there is no thread to shutdown when we're not using an accelerator.
+        self.assertRegex(s, "BACKWARD_COMPLETED")
+        # Any backward initializes the device-thread pool. The pool starts worker
+        # threads when accelerators are present, regardless of the tensor's device.
         if torch.accelerator.is_available():
             self.assertRegex(s, "PYTORCH_API_USAGE torch.autograd.thread_shutdown")
         else:
@@ -19273,6 +19278,8 @@ class TestAutogradCudaOnly(TestCase):
 
 @skipIfTorchDynamo("compiled autograd rejects disallow_implicit_grad_accumulation")
 class TestDisallowImplicitGradAccumulation(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def test_raises_instead_of_summing(self, device):
         a = torch.randn(3, device=device, requires_grad=True)
         x = a.sin()
@@ -19429,6 +19436,9 @@ instantiate_device_type_tests(
     TestSelectiveActivationCheckpointCudaOnly, globals(), only_for="cuda"
 )
 instantiate_device_type_tests(TestInputGradBuffers, globals())
+instantiate_device_type_tests(
+    TestAutogradThreadShutdown, globals(), allow_mps=True, allow_xpu=True
+)
 instantiate_device_type_tests(TestDisallowImplicitGradAccumulation, globals())
 
 instantiate_parametrized_tests(TestAutograd)
