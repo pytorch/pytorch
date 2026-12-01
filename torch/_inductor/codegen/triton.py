@@ -1437,7 +1437,6 @@ class TritonOverrides(OpOverrides):
             out_dtype = triton_compute_type(dtype)
         else:
             out_dtype = triton_store_type(dtype)
-
         if (
             dtype == torch.bfloat16
             and src_dtype is not None
@@ -1461,39 +1460,6 @@ class TritonOverrides(OpOverrides):
             and (src_dtype == torch.bool or is_integer_dtype(src_dtype))
         ):
             return f"{x}.to(tl.float32).to({out_dtype})"
-
-        if (
-            src_dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-            and src_dtype != dtype
-            and dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-            and utils.is_strict_cuda_triton()
-        ):
-            if src_dtype == torch.float32 and dtype == torch.float64:
-                # Widening quiets signaling NaNs even if a later cast narrows back.
-                nan = (
-                    f"({x}.to(tl.int32, bitcast=True) | 0x00400000)"
-                    ".to(tl.float32, bitcast=True).to(tl.float64)"
-                )
-                return f"tl.where({x} != {x}, {nan}, {x}.to({out_dtype}))"
-            nan_bits = None
-            if dtype in (torch.float16, torch.bfloat16):
-                nan_bits = 0x7FFF
-            elif src_dtype == torch.float16:
-                nan_bits = 0x7FFFFFFF if dtype == torch.float32 else 0x7FFFFFFFE0000000
-            if nan_bits is not None:
-                # Preserve CUDA's NaN conversion when Triton folds a cast chain.
-                int_type = {2: "tl.int16", 4: "tl.int32", 8: "tl.int64"}[dtype.itemsize]
-                nan = (
-                    f"tl.full((), {nan_bits}, {int_type})"
-                    f".to({triton_type(dtype)}, bitcast=True).to({out_dtype})"
-                )
-                finite = f"{x}.to({out_dtype})"
-                if src_dtype == torch.float64 and dtype in (
-                    torch.float16,
-                    torch.bfloat16,
-                ):
-                    finite = f"triton_helpers.round_to_odd_float32({x}).to({out_dtype})"
-                return f"tl.where({x} != {x}, {nan}, {finite})"
 
         return f"{x}.to({out_dtype})"
 
