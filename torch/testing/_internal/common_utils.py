@@ -3448,6 +3448,10 @@ class CudaNonDefaultStream:
 # this name, in `TestCase.assertLeaksNoCudaTensors` and in
 # `TestCase.wrap_with_cuda_memory_check` predates accelerator-agnostic testing
 # and is kept for the existing call sites.
+# The automatic leak check is still CUDA-only: `wrap_with_cuda_policy` gates
+# on `TEST_CUDA`, so on other accelerators the check runs only through
+# explicit `assertLeaksNoCudaTensors()`, `wrap_with_cuda_memory_check()` or
+# `CudaMemoryLeakCheck` calls.
 class CudaMemoryLeakCheck:
     # Guards the one-time context & RNG initialization below.
     _ctx_rng_initialized = False
@@ -3460,7 +3464,6 @@ class CudaMemoryLeakCheck:
             raise AssertionError('an accelerator must be available when checking for memory leaks')
         self.device_type = acc.type
         self.device_label = self.device_type.upper()
-        self.device_module = torch.get_device_module(acc)
 
         # initialize context & RNG to prevent false positive detections
         # when the test is the first to initialize those
@@ -3478,8 +3481,8 @@ class CudaMemoryLeakCheck:
     # Stores accelerator memory data provided by PyTorch's caching allocator
     #   and the device driver.
     #
-    # NOTE: The undocumented mem_get_info() returns
-    #   (#free bytes, #total bytes available) on the GPU
+    # NOTE: torch.accelerator.get_memory_info() returns
+    #   (free, total) bytes on the device
     def __enter__(self):
         self.caching_allocator_befores = []
         self.driver_befores = []
