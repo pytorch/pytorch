@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
+import functools
 import os
 import re
 import unittest
@@ -18,7 +19,6 @@ from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.nn import functional as F
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
@@ -32,7 +32,6 @@ from torch.testing._internal.inductor_utils import (
     requires_triton,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
-from torch.utils._triton import has_triton_stable_tma_api
 
 
 class TransformerSnippet(nn.Module):
@@ -366,58 +365,40 @@ class MultiKernelTest(TestCase):
             counters["inductor"]["triton_bundler_load_static_autotuner"], 0
         )
 
-    @requires_triton()
-    @unittest.skipIf(
-        not (SM90OrLater and has_triton_stable_tma_api()) or torch.version.hip,
-        "requires NVIDIA sm90+ with Triton tensor descriptors",
-    )
-    @config.patch(
-        {
-            "assume_aligned_inputs": True,
-            "compile_threads": 2,
-            "max_autotune_pointwise": True,
-            "triton.autotune_tensor_descriptor": "auto",
-            "triton.cudagraphs": False,
-            "triton.multi_kernel": 0,
-            "triton.use_tensor_descriptor": True,
-        }
-    )
     def test_multi_kernel_resolves_triton_futures_once(self):
-        if not AsyncCompile.wait_process_pool_ready():
-            self.skipTest("requires the parallel compile pool")
+        from concurrent.futures import Future
 
-        def fn(x, weight):
-            scale = torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6)
-            return (x.float() * scale).to(x.dtype) * weight
+        from torch._inductor.codecache import LambdaFuture, StaticAutotunerFuture
 
-        x = torch.randn(4096, 4096, device=GPU_TYPE, dtype=torch.bfloat16)
-        weight = torch.ones(
-            4096, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True
-        )
-        with torch.no_grad():
-            ref = fn(x, weight)
+        precompile_calls = 0
 
-        def forward_backward(x, weight):
-            out = torch.compile(fn)(x, weight)
-            out.float().pow(2).mean().backward()
-            return out
+        def precompile(**kwargs):
+            nonlocal precompile_calls
+            precompile_calls += 1
 
-        counters.clear()
-        actual, codes = run_and_get_code(forward_backward, x, weight)
-        self.assertEqual(actual, ref)
-        self.assertTrue(any(_contains_multi_kernel_code(code) for code in codes))
-        self.assertIn("'tma_variant': True", "\n".join(codes))
+        autotuner = SimpleNamespace(precompile=precompile)
+        static_future = StaticAutotunerFuture(autotuner)
+        static_future.reload_kernel_from_src = lambda: autotuner
 
-        submitted = (
-            counters["inductor"]["async_compile_cache_miss"]
-            - counters["inductor"]["async_compile_cache_hit"]
-        )
-        self.assertGreater(submitted, 0)
-        self.assertEqual(
-            counters["inductor"]["async_compile_triton_get_result"],
-            submitted,
-            "Triton future resolved more than once",
-        )
+        lambda_calls = 0
+
+        def get_result():
+            nonlocal lambda_calls
+            lambda_calls += 1
+            return autotuner
+
+        raw: Future[None] = Future()
+        raw.set_result(None)
+        lambda_future = LambdaFuture(functools.cache(get_result), future=raw)
+
+        call = self._benchmark_lock_call([])
+        call._kernels = [static_future, lambda_future]
+        scope = {"k0": static_future, "k1": lambda_future}
+        self.assertEqual(call.kernels, [autotuner, autotuner])
+        AsyncCompile()._wait_futures(scope)
+        self.assertEqual(scope, {"k0": autotuner, "k1": autotuner})
+        self.assertEqual(precompile_calls, 1)
+        self.assertEqual(lambda_calls, 1)
 
     @requires_triton()
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")

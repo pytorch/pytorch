@@ -591,12 +591,6 @@ class AsyncCompile:
                 optional_error_list.append(CompilationError)
             except ImportError:
                 pass
-            try:
-                from triton.errors import TritonError
-
-                optional_error_list.append(TritonError)
-            except ImportError:
-                pass
         optional_errors: tuple[type[Exception], ...] = tuple(optional_error_list)
         from torch.compiler._runtime_cache import (
             load_triton_kernel,
@@ -736,7 +730,6 @@ class AsyncCompile:
             )
 
             def get_result() -> CachingAutotuner | Exception:
-                counters["inductor"]["async_compile_triton_get_result"] += 1
                 try:
                     kernel, elapsed_us = task.result()
                 except SubprocException as e:

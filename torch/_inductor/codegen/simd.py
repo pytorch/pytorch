@@ -4883,11 +4883,16 @@ class SIMDScheduling(BaseScheduling):
         config_patches = self._collect_config_patches(node_schedule)
 
         baseline_sig = None
-        if len(kernels) > 1 and any(k.optional for k in kernels):
+        has_optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and len(kernels) > 1
+            and any(k.optional for k in kernels)
+        )
+        if has_optional:
             _, baseline_args, _, baseline_types = kernels[0].args.python_argdefs()
             baseline_sig = (baseline_args, baseline_types)
         for kernel in list(kernels):
-            if kernel.optional:
+            if has_optional and kernel.optional:
                 _, call_args, _, arg_types = kernel.args.python_argdefs()
                 # MultiKernel.call_kernel passes one set of call args to every choice.
                 if baseline_sig is None or (call_args, arg_types) != baseline_sig:
@@ -4898,7 +4903,11 @@ class SIMDScheduling(BaseScheduling):
                 src_code = kernel.codegen_kernel()
             src_hash = code_hash(src_code)
             # A TMA choice whose accesses all fell back to tl.load repeats an earlier one.
-            if kernel.optional and any(k.code_hash == src_hash for k in kernels):
+            if (
+                has_optional
+                and kernel.optional
+                and any(k.code_hash == src_hash for k in kernels)
+            ):
                 kernels.remove(kernel)
                 continue
             kernel_name = self.define_kernel(src_code, node_schedule, kernel)
