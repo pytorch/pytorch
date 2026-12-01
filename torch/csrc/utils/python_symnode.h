@@ -303,7 +303,7 @@ class TORCH_PYTHON_API PythonSymNodeImpl : public c10::SymNodeImpl {
   py::handle getPyObj() const;
 
  private:
-  bool init_cache_();
+  bool ensure_cache_metadata_();
   mutable std::shared_ptr<c10::SafePyObject> pyobj_ = nullptr;
   std::shared_ptr<SymNodeCache> cache_;
   std::shared_ptr<SymNodeCacheData> data_;

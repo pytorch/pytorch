@@ -87,6 +87,70 @@ class TestSymNodeCache(TestCase):
         )
         self.assertEqual(len({id(value.node) for value in results}), 8)
 
+    @parametrize("other_backed", (False, True))
+    def test_unbacked_cache_hits(self, other_backed):
+        env = ShapeEnv()
+        size = env.create_unbacked_symint()
+        other = (
+            self.symbol(env, "other", 7)
+            if other_backed
+            else env.create_unbacked_symint()
+        )
+        tensor = torch.empty((size, other), device="meta")
+        tensor.numel()
+        before = torch._C._symnode_cache_stats()["hits"]
+        results = [tensor.clone().numel() for _ in range(3)]
+        self.assertGreater(torch._C._symnode_cache_stats()["hits"], before)
+        for result in results:
+            self.assertEqual(result.node.expr, size.node.expr * other.node.expr)
+            self.assertIsNone(result.node.hint)
+        self.assertEqual(len({id(result.node) for result in results}), 3)
+
+    @parametrize("hints", ((None, 0), (0, None)))
+    def test_absent_and_zero_hints_do_not_share_results(self, hints):
+        env = ShapeEnv()
+        expr = env.create_unbacked_symint().node.expr
+        for hint in hints:
+            size = torch.SymInt(SymNode(expr, env, int, hint))
+            tensor = torch.empty_strided((2,), (size,), device="meta")
+            tensor.unsqueeze(0).stride(0)
+            before = torch._C._symnode_cache_stats()["hits"]
+            result = tensor.unsqueeze(0).stride(0)
+            self.assertGreater(torch._C._symnode_cache_stats()["hits"], before)
+            self.assertEqual(result.node.expr, 2 * expr)
+            self.assertEqual(result.node.hint, hint)
+
+    @parametrize("pytype,expr", ((int, sympy.Integer(0)), (bool, sympy.false)))
+    def test_materialize_constant_without_hint(self, pytype, expr):
+        env = ShapeEnv()
+        node = SymNode._from_native_cache(expr, env, pytype, None, None, False)
+        self.assertEqual(node.expr, expr)
+        self.assertIsNone(node.hint)
+        self.assertIs(node.shape_env, env)
+
+    def test_unbacked_comparison_cache_hits(self):
+        env = ShapeEnv()
+        stride = env.create_unbacked_symint()
+        env._update_var_to_range(stride.node.expr, ValueRanges(4, 8))
+        tensor = torch.empty_strided((2, 3), (stride, 1), device="meta")
+        self.assertFalse(tensor.is_contiguous())
+        tensor = torch.empty_strided((2, 3), (stride, 1), device="meta")
+        before = torch._C._symnode_cache_stats()["hits"]
+        with patch.object(
+            SymNode, "eq", side_effect=AssertionError("Expected cached comparison")
+        ):
+            self.assertFalse(tensor.is_contiguous())
+        self.assertGreater(torch._C._symnode_cache_stats()["hits"], before)
+
+    def test_unbacked_replacement_invalidates_concrete_query(self):
+        env = ShapeEnv()
+        size = env.create_unbacked_symint()
+        tensor = torch.empty((size, 3), device="meta")
+        for _ in range(3):
+            self.assertIsInstance(tensor.clone().numel(), torch.SymInt)
+        env._set_replacement(size.node.expr, sympy.Integer(7), "cache test")
+        self.assertEqual(tensor.clone().numel(), 21)
+
     @parametrize("optimized", (False, True))
     @parametrize("operand", ("offset", "stride"))
     def test_summation_flags_share_cache(self, optimized, operand):
@@ -126,12 +190,13 @@ class TestSymNodeCache(TestCase):
             self.assertEqual(result.node._expr, lhs.node._expr * rhs.node._expr)
             self.assertEqual(result.node.hint, lhs_hint * rhs_hint)
 
+    @parametrize("backed", (False, True))
     @parametrize("translation_validation", (False, True))
-    def test_materialization_after_replacement(self, translation_validation):
+    def test_materialization_after_replacement(self, backed, translation_validation):
         env = ShapeEnv()
-        size = self.symbol(env, "size", 7)
-        other = self.symbol(env, "other", 7)
-        torch.empty((2, size), device="meta").stride(0)
+        size = self.symbol(env, "size", 7) if backed else env.create_unbacked_symint()
+        other = self.symbol(env, "other", 7) if backed else env.create_unbacked_symint()
+        expected = torch.empty((2, size), device="meta").stride(0).node
         tensor = torch.empty((2, size), device="meta")
         before = torch._C._symnode_cache_stats()["materializations"]
         env._set_replacement(size.node._expr, other.node._expr, "cache test")
@@ -149,9 +214,9 @@ class TestSymNodeCache(TestCase):
         self.assertEqual(
             torch._C._symnode_cache_stats()["materializations"], before + 1
         )
-        self.assertEqual(result.node._expr, size.node._expr)
-        self.assertEqual(result.node.expr, other.node.expr)
-        self.assertEqual(result.node.hint, 7)
+        self.assertEqual(result.node._expr, expected._expr)
+        self.assertEqual(result.node.expr, expected.expr)
+        self.assertEqual(result.node.hint, 7 if backed else None)
         self.assertIsNone(result.node.constant)
         self.assertIs(result.node.fx_node, False)
 
@@ -230,13 +295,19 @@ class TestSymNodeCache(TestCase):
         actual = torch.empty((size, 3), device="meta").numel()
         self.assertEqual(actual.node._expr, other.node._expr * 3)
 
-    def test_range_invalidates_cached_result(self):
+    @parametrize("backed", (False, True))
+    def test_range_invalidates_cached_result(self, backed):
         env = ShapeEnv()
-        size = self.symbol(env, "size", 10)
+        size = self.symbol(env, "size", 10) if backed else env.create_unbacked_symint()
         a = size.node._expr
-        b = self.symbol(env, "b", 9).node._expr
-        c = self.symbol(env, "c", 4).node._expr
-        d = self.symbol(env, "d", 5).node._expr
+        operands = [
+            self.symbol(env, name, hint) if backed else env.create_unbacked_symint()
+            for name, hint in (("b", 9), ("c", 4), ("d", 5))
+        ]
+        b, c, d = [operand.node._expr for operand in operands]
+        if not backed:
+            for expr in (b, c, d):
+                env._constrain_range_for_size(expr, min=2)
         env._set_replacement(b, c + d, "cache test")
         env._update_var_to_range(a, ValueRanges(2, 100))
         env._set_replacement(a, b + 1, "cache test")
@@ -424,12 +495,13 @@ class TestSymNodeCache(TestCase):
         result = torch.empty((size, 3), device="meta").numel()
         self.assertEqual(result.node.expr, size.node.expr * sympy.Integer(3))
 
-    def test_warm_cache_preserves_provenance(self):
+    @parametrize("backed", (False, True))
+    def test_warm_cache_preserves_provenance(self, backed):
         import torch._logging._internal as logging_internal
         import torch.fx.experimental.sym_node as sym_node
 
         env = ShapeEnv()
-        size = self.symbol(env, "size", 7)
+        size = self.symbol(env, "size", 7) if backed else env.create_unbacked_symint()
         tensor = torch.empty_strided((2,), (size,), device="meta")
         for _ in range(3):
             tensor.unsqueeze(0).stride(0)

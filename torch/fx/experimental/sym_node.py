@@ -222,7 +222,7 @@ class SymNode:
         expr: object,
         shape_env: ShapeEnv,
         pytype: type,
-        hint: int | bool,
+        hint: int | bool | None,
         constant: int | float | bool | None,
         optimized_summation: bool,
     ) -> SymNode:
@@ -232,7 +232,7 @@ class SymNode:
             expr,
             None,
             pytype,
-            hint,
+            _NO_HINT if hint is None else hint,
             constant,
             optimized_summation=optimized_summation,
         )

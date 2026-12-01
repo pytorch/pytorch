@@ -52,7 +52,7 @@ struct SymNodeCacheData {
       py::object expr,
       py::object constant,
       PyObject* pytype,
-      int64_t hint,
+      std::optional<int64_t> hint,
       bool optimized_summation)
       : expr(expr.release().ptr(), getPyInterpreter()),
         constant(constant.release().ptr(), getPyInterpreter()),
@@ -64,7 +64,7 @@ struct SymNodeCacheData {
   c10::SafePyObject expr;
   c10::SafePyObject constant;
   PyObject* pytype;
-  int64_t hint;
+  std::optional<int64_t> hint;
   bool optimized_summation;
   uint64_t int_epoch = UINT64_MAX;
   std::optional<int64_t> int_value;
@@ -74,8 +74,13 @@ struct SymNodeCacheData {
 // eligible, so rhs type cannot promote the result. Constant markers and valid
 // summation flags do not change arithmetic semantics.
 // Fields: op, lhs, rhs, lhs_type, lhs_hint, rhs_hint.
-using SymNodeCacheKey = std::
-    tuple<std::string_view, PyObject*, PyObject*, PyObject*, int64_t, int64_t>;
+using SymNodeCacheKey = std::tuple<
+    std::string_view,
+    PyObject*,
+    PyObject*,
+    PyObject*,
+    std::optional<int64_t>,
+    std::optional<int64_t>>;
 
 struct SymNodeCacheEntry {
   // Retaining the operand expressions prevents address reuse in keys.
@@ -118,7 +123,7 @@ struct SymNodeCache {
 PythonSymNodeImpl::PythonSymNodeImpl(py::object pyobj)
     : pyobj_(safe_object(std::move(pyobj))), pyobj_ready_(true) {}
 
-bool PythonSymNodeImpl::init_cache_() {
+bool PythonSymNodeImpl::ensure_cache_metadata_() {
   if (cache_ready_.load(std::memory_order_acquire)) {
     return true;
   }
@@ -146,15 +151,20 @@ bool PythonSymNodeImpl::init_cache_() {
   }
   py::object type = obj.attr("pytype");
   py::object hint = obj.attr("_hint");
-  if (!(type.ptr() == reinterpret_cast<PyObject*>(&PyLong_Type) ||
-        type.ptr() == reinterpret_cast<PyObject*>(&PyBool_Type)) ||
-      !(PyLong_CheckExact(hint.ptr()) || PyBool_Check(hint.ptr()))) {
+  if (type.ptr() != reinterpret_cast<PyObject*>(&PyLong_Type) &&
+      type.ptr() != reinterpret_cast<PyObject*>(&PyBool_Type)) {
     return false;
   }
-  int overflow = 0;
-  auto hint_value = PyLong_AsLongLongAndOverflow(hint.ptr(), &overflow);
-  if (overflow) {
-    return false;
+  std::optional<int64_t> hint_value;
+  if (!hint.is_none()) {
+    if (!(PyLong_CheckExact(hint.ptr()) || PyBool_Check(hint.ptr()))) {
+      return false;
+    }
+    int overflow = 0;
+    hint_value = PyLong_AsLongLongAndOverflow(hint.ptr(), &overflow);
+    if (overflow) {
+      return false;
+    }
   }
   cache_ = native_cache.cast<std::shared_ptr<SymNodeCache>>();
   shape_env_ = safe_object(env);
@@ -191,9 +201,12 @@ py::handle PythonSymNodeImpl::getPyObj() const {
     if (pyobj_ready_.load(std::memory_order_relaxed)) {
       return py::handle(pyobj_->ptr(getPyInterpreter()));
     }
-    py::object hint = data_->pytype == reinterpret_cast<PyObject*>(&PyBool_Type)
-        ? py::object(py::bool_(data_->hint != 0))
-        : py::object(py::int_(data_->hint));
+    py::object hint = py::none();
+    if (data_->hint.has_value()) {
+      hint = data_->pytype == reinterpret_cast<PyObject*>(&PyBool_Type)
+          ? py::object(py::bool_(*data_->hint != 0))
+          : py::object(py::int_(*data_->hint));
+    }
     auto obj = symnode_class().attr("_from_native_cache")(
         py::handle(data_->expr.ptr(getPyInterpreter())),
         py::handle(shape_env_->ptr(getPyInterpreter())),
@@ -262,7 +275,7 @@ c10::SymNode PythonSymNodeImpl::wrap_int(int64_t num) {
   py::gil_scoped_acquire acquire;
   // Wrapping literals does not dispatch or trace, but validation needs their
   // fx_node and the normal constructor's hint checks.
-  bool eligible = init_cache_() &&
+  bool eligible = ensure_cache_metadata_() &&
       !py::handle(shape_env_->ptr(getPyInterpreter()))
            .attr("_translation_validation_enabled")
            .cast<bool>();
@@ -283,7 +296,7 @@ c10::SymNode PythonSymNodeImpl::wrap_int(int64_t num) {
   }
   auto result =
       c10::make_intrusive<PythonSymNodeImpl>(getPyObj().attr("wrap_int")(num));
-  if (eligible && result->init_cache_()) {
+  if (eligible && result->ensure_cache_metadata_()) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
     if (cache_->integers.size() < 1024) {
       cache_->integers.emplace(num, result->data_);
@@ -303,8 +316,8 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
       op == "le" || op == "gt" || op == "ge" || op == "sym_min" ||
       op == "sym_max" || op == "sym_and" || op == "sym_or";
   if (eligible) {
-    eligible = init_cache_() && rhs->init_cache_() && cache_ == rhs->cache_ &&
-        can_cache_now(*shape_env_);
+    eligible = ensure_cache_metadata_() && rhs->ensure_cache_metadata_() &&
+        cache_ == rhs->cache_ && can_cache_now(*shape_env_);
   }
   SymNodeCacheKey key{};
   uint64_t epoch = 0;
@@ -335,7 +348,7 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
   py::gil_scoped_acquire acquire;
   auto result = c10::make_intrusive<PythonSymNodeImpl>(
       getPyObj().attr(fname)(rhs->getPyObj()));
-  if (eligible && result->init_cache_()) {
+  if (eligible && result->ensure_cache_metadata_()) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
     if (cache_->epoch == epoch && cache_->entries.size() < 4096) {
       cache_->entries.emplace(
