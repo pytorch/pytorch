@@ -485,6 +485,7 @@ def run_functionalized_fw_and_collect_metadata(
                 if functional_tensor_storage_changed
                 else None
             )
+            set_onto_input = False
             curr_storage = (
                 None
                 if not isinstance(o, torch.Tensor)
@@ -584,8 +585,10 @@ alias each other from a multi-output view call"
                 # regenerates o from the input at runtime, which would replace o's own
                 # grad_fn. They fall through to the remaining classifications and so
                 # don't share the input's storage in compiled mode, unlike eager.
+                # See OutputAliasInfo.set_onto_input for how o is regenerated.
                 base_idx = inp_inner_storage_refs[inner_storage]
                 output_type = OutputType.alias_of_input
+                set_onto_input = True
 
             # We only need to handle the intermediate base case when both
             # the intermediate base and the output require gradients.
@@ -753,6 +756,7 @@ from a multi-output view call"
                 output_type == OutputType.alias_of_input
                 and base_idx is not None
                 and not input_info[base_idx].mutates_metadata
+                and not set_onto_input
             ):
                 if isinstance(o, FunctionalTensor):
                     view_meta_sequence = ViewMetaSequence(o)
@@ -770,6 +774,7 @@ from a multi-output view call"
                 requires_grad_for_backward=requires_grad
                 and (o._base is None or grad_fn is not None),
                 view_meta_sequence=view_meta_sequence,
+                set_onto_input=set_onto_input,
             )
             output_info.append(out_info)
 

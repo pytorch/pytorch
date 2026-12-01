@@ -816,20 +816,31 @@ def forward(self, primals_1):
 
     def _verify_set__output_aliases_input(self, f, make_inps, base_idx):
         for requires_grad in (False, True):
-            inps = make_inps(requires_grad)
             self.verify_aot_autograd(
-                f, inps, test_mutation=True, keep_inp_mutations=True
+                f,
+                partial(make_inps, requires_grad),
+                test_mutation=True,
+                keep_inp_mutations=True,
             )
 
-            graph_inps = [x.clone() for x in inps]
-            base = graph_inps[base_idx]
+            _, inps = make_inps(requires_grad)
+            base = inps[base_idx]
             compiled_f = self.run_autograd(f, [None], None, True, False)
-            out = compiled_f(*graph_inps)
+            out = compiled_f(*inps)
 
             self.assertIsNot(out, base)
+            self.assertIsNot(out._base, base)
             self.assertEqual(
                 out.untyped_storage().data_ptr(), base.untyped_storage().data_ptr()
             )
+
+            # In eager, out is not an autograd view of base, so an in-place op with
+            # a grad-requiring operand must not rebase base's history.
+            base_grad_fn, base_requires_grad = base.grad_fn, base.requires_grad
+            out.add_(torch.zeros_like(out, requires_grad=True))
+            self.assertIs(type(base.grad_fn), type(base_grad_fn))
+            self.assertEqual(base.requires_grad, base_requires_grad)
+
             base_shape = base.shape
             out.unsqueeze_(0)
             self.assertEqual(base.shape, base_shape)
@@ -842,9 +853,11 @@ def forward(self, primals_1):
             out.mul_(2)
             return out
 
-        self._verify_set__output_aliases_input(
-            f, lambda rg: [torch.ones(4, requires_grad=rg)], base_idx=0
-        )
+        def make_inps(rg):
+            a = torch.ones(4, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
 
     def test_set__view_of_intermediate_onto_input_is_alias_of_input(self):
         def f(a):
@@ -853,9 +866,11 @@ def forward(self, primals_1):
                 out.set_(a)
             return out.view(-1)
 
-        self._verify_set__output_aliases_input(
-            f, lambda rg: [torch.ones(2, 2, requires_grad=rg)], base_idx=0
-        )
+        def make_inps(rg):
+            a = torch.ones(2, 2, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
 
     def test_set__intermediate_onto_input_view_is_alias_of_input(self):
         def f(a):
@@ -864,9 +879,11 @@ def forward(self, primals_1):
                 out.set_(a[1:])
             return out
 
-        self._verify_set__output_aliases_input(
-            f, lambda rg: [torch.arange(4.0, requires_grad=rg)], base_idx=0
-        )
+        def make_inps(rg):
+            a = torch.arange(4.0, requires_grad=rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
 
     def test_set__intermediate_onto_metadata_mutated_input_is_alias_of_input(self):
         def f(a):
@@ -876,11 +893,43 @@ def forward(self, primals_1):
                 out.set_(a)
             return out
 
-        self._verify_set__output_aliases_input(
-            f,
-            lambda rg: [torch.arange(6.0).reshape(2, 3).requires_grad_(rg)],
-            base_idx=0,
-        )
+        def make_inps(rg):
+            a = torch.arange(6.0).reshape(2, 3).requires_grad_(rg)
+            return [a], [a.clone()]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
+
+    def test_set__intermediate_onto_view_of_aliased_input(self):
+        # t0 and ta alias, so they are merged into a synthetic base and the
+        # output's base_idx is remapped onto it.
+        def f(t0, ta):
+            t0.add_(100)
+            out = torch.empty(6, dtype=t0.dtype)
+            with torch.no_grad():
+                out.set_(ta[0])
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(12.0).reshape(2, 6).requires_grad_(rg)
+            t0 = base.clone()
+            return [base], [t0, t0[1:]]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=1)
+
+    def test_set__intermediate_onto_aliased_input(self):
+        def f(a, b):
+            out = torch.empty(6, dtype=a.dtype)
+            with torch.no_grad():
+                out.set_(a)
+            b.add_(1)
+            return out
+
+        def make_inps(rg):
+            base = torch.arange(6.0, requires_grad=rg)
+            x = base.clone()
+            return [base], [x[0:4], x[2:6]]
+
+        self._verify_set__output_aliases_input(f, make_inps, base_idx=0)
 
     def test_set__input_onto_input(self):
         def f(x, y):

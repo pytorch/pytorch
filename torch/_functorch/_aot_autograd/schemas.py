@@ -124,6 +124,11 @@ class OutputAliasInfo:
     # we compare the ViewMeta elements appropriately, i.e. their type and
     # the elements returned by the `as_tuple()` call.
     view_meta_sequence: ViewMetaSequence | None = None
+    # alias_of_input outputs that were set_() onto the input rather than viewed
+    # from it. In eager they are not autograd views of the input, so the runtime
+    # regenerates them with as_strided() (no view_meta_sequence is recorded) and
+    # detaches the result.
+    set_onto_input: bool = False
 
 
 class MutationType(Enum):
