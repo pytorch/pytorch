@@ -4351,6 +4351,17 @@ class CPUReproTests(TestCase):
 
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
+    @parametrize("dtype", _lowp_fp_dtypes)
+    def test_store_lowp_reduction_to_multiple_outputs(self, dtype):
+        def fn(x):
+            return x.sum(0), x.sum(0)
+
+        metrics.reset()
+        self.common(fn, (torch.randn(64, 768, dtype=dtype),))
+        check_metrics_vec_kernel_count(1)
+
+    @requires_vectorization
+    @patch("torch.cuda.is_available", lambda: False)
     def test_sign_cpu_only(self):
         def fn(x):
             return torch.sign(x)
@@ -5512,6 +5523,20 @@ class CPUReproTests(TestCase):
         _, code = run_and_get_cpp_code(fn_opt, *inps)
         self.assertTrue("in_out_ptr" in code)
         self.assertEqual(fn_opt(*inps), fn(*inps))
+
+    @config.patch(inplace_buffers=True)
+    def test_no_inplace_reuse_of_indirect_index_buffer(self):
+        # The topk indices die at the gather, but must not be overwritten by
+        # its output: the gather uses their values as addresses.
+        def fn(scores, ids):
+            idx = torch.topk(scores, 5, dim=1).indices
+            return torch.gather(ids, 1, idx)
+
+        inps = [torch.randn(8, 200), torch.randint(0, 2**40, (8, 200))]
+        fn_opt = torch.compile(fn, backend="inductor")
+        out, code = run_and_get_cpp_code(fn_opt, *inps)
+        self.assertNotIn("in_out_ptr", code)
+        self.assertEqual(out, fn(*inps))
 
     def test_eliminate_meaningless_copy(self):
         def fn(x1, x2):
