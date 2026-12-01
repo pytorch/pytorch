@@ -1111,18 +1111,50 @@ class LoopOrderingTest(TestCase):
         def f(x):
             y = realize(x + 1)
             p = torch.arange(8, device=x.device)
-            z = realize(y[4 * (p % 2) + p // 2])
-            return z * 3
+            return y[4 * (p % 2) + p // 2]
 
         x = torch.arange(8, device=self.device, dtype=torch.float32)
         choices = RejectInvertedFusion()
 
         with V.set_choices_handler(choices):
-            actual = torch.compile(f, fullgraph=True)(x)
+            actual, (code,) = run_and_get_code(torch.compile(f, fullgraph=True), x)
 
         self.assertTrue(choices.rejected_inversion)
         self.assertEqual(metrics.generated_kernel_count, 2)
         self.assertEqual(actual, f(x))
+        # Rolled back: the gather loads y permuted and stores contiguously. Kept, the
+        # inversion would load contiguously and store permuted (x0 % 4, x0 // 4).
+        gather_load = "tl.load(in_ptr0 + (4*((x0 % 2)) + (x0 // 2))"
+        FileCheck().check("def triton").check("def triton").check(gather_load).check(
+            "tl.store(out_ptr0 + (x0), tmp0"
+        ).run(code)
+
+    @parametrize("pattern", ("relu_t", "mul_t"))
+    def test_reorder_before_index_inversion(self, pattern):
+        # A transpose fused with its producer. Inverting the transpose in an early
+        # round flattened it onto one var, so its store needed div/mod (relu_t:
+        # 1-D scattered store, mul_t: tiled over the odd 37-long rows). Reordering
+        # gets first try in the final round and keeps the store affine.
+        if pattern == "relu_t":
+            inps = (torch.randn(16 * 128, 64, dtype=torch.bfloat16),)
+
+            def f(x):
+                r = torch.relu(x.view(16, 128, 64))
+                return r, r.permute(0, 2, 1).contiguous()
+
+        else:
+            inps = (torch.randn(8, 37, dtype=torch.bfloat16), torch.randn(8, 37, 16))
+
+            def f(a, b):
+                m = (b * torch.sigmoid(a).unsqueeze(2)).to(torch.bfloat16)
+                return m, m.permute(0, 2, 1).contiguous()
+
+        inps = tuple(t.to(self.device) for t in inps)
+        out, (code,) = run_and_get_code(torch.compile(f), *inps)
+        self.assertEqual(out, f(*inps))
+        self.assertEqual(code.count("@triton.jit"), 1)
+        stores = [line for line in code.splitlines() if "tl.store(" in line]
+        self.assertFalse([s for s in stores if "//" in s or "%" in s], stores)
 
     def test_reindex_attention_layout_clone_for_index_inversion(self):
         """Regression test for https://github.com/pytorch/pytorch/issues/188635."""

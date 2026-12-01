@@ -11400,8 +11400,10 @@ class Scheduler:
             if new_shared_data_score >= 0:
                 shared_data_score = new_shared_data_score
 
+        # Inversion runs in the final round, after the reorder attempt
         if (
             plan is None
+            and can_reorder
             and config.loop_index_inversion_in_fusion
             and shared_data_score < config.score_fusion_memory_threshold
         ):
