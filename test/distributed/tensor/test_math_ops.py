@@ -2954,6 +2954,65 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(result1.placements[0].is_shard(1))
 
     @with_comms
+    def test_linalg_cross_broadcast(self):
+        # A size-1 dim of one input broadcasts against the other input. Sharding
+        # it like the other input leaves all but the first rank no row to pair
+        # with their shard, which gives wrong values or raises, so the broadcast
+        # input must be replicated: a sharded one costs one all-gather, while
+        # the other input and the output stay sharded.
+        device_mesh = self.build_device_mesh()
+        rows = 2 * self.world_size - 1
+        one_gather = {funcol.all_gather_into_tensor: 1}
+        for big_shape, small_shape, dim in [
+            ((2, 3), (1, 3), 0),
+            ((rows, 3), (1, 3), 0),
+            ((4, rows, 3), (4, 1, 3), 1),
+        ]:
+            big = torch.randn(big_shape, device=self.device_type)
+            small = torch.randn(small_shape, device=self.device_type)
+            dt_big = distribute_tensor(big, device_mesh, [Shard(dim)])
+            for small_placement in (Replicate(), Shard(dim)):
+                dt_small = distribute_tensor(small, device_mesh, [small_placement])
+                for small_first in (True, False):
+                    args = (small, big) if small_first else (big, small)
+                    dt_args = (dt_small, dt_big) if small_first else (dt_big, dt_small)
+                    msg = f"{big_shape=} {small_placement=} {small_first=}"
+                    with CommDebugMode() as comm_mode:
+                        result = torch.linalg.cross(*dt_args)
+                    expected = torch.linalg.cross(*args)
+                    self.assertEqual(result.full_tensor(), expected, msg=msg)
+                    self.assertEqual(result.placements, (Shard(dim),), msg=msg)
+                    comms = {} if small_placement == Replicate() else one_gather
+                    self.assertEqual(comm_mode.get_comm_counts(), comms, msg=msg)
+
+        # The cross-product dim must be whole on every rank, so inputs sharded
+        # on it are redistributed rather than crossed shard by shard, and the
+        # result is not sharded on that dim.
+        a, b = (torch.randn(rows, 3, device=self.device_type) for _ in range(2))
+        dt_a, dt_b = (distribute_tensor(t, device_mesh, [Shard(-1)]) for t in (a, b))
+        result = torch.linalg.cross(dt_a, dt_b)
+        self.assertEqual(result.full_tensor(), torch.linalg.cross(a, b))
+        self.assertNotEqual(result.placements, (Shard(1),))
+
+    @with_comms
+    def test_linalg_cross_broadcast_2d_mesh(self):
+        # Each input broadcasts along the dim that the other one is sharded on,
+        # on another mesh dim, so both stay sharded and nothing is gathered.
+        # This needs a 2-D mesh of all ranks whose two dims are larger than 1.
+        if self.world_size < 4 or self.world_size % 2:
+            self.skipTest("needs a 2-D mesh with both dims larger than 1")
+        mesh_2d = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        a = torch.randn(5, 3, 1, device=self.device_type)
+        b = torch.randn(1, 3, 7, device=self.device_type)
+        dt_a = distribute_tensor(a, mesh_2d, [Shard(0), Replicate()])
+        dt_b = distribute_tensor(b, mesh_2d, [Replicate(), Shard(2)])
+        with CommDebugMode() as comm_mode:
+            result = torch.linalg.cross(dt_a, dt_b, dim=-2)
+        self.assertEqual(result.full_tensor(), torch.linalg.cross(a, b, dim=-2))
+        self.assertEqual(result.placements, (Shard(0), Shard(2)))
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_linalg_solve_partial(self):
         device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))

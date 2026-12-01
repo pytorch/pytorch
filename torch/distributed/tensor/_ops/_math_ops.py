@@ -2073,7 +2073,9 @@ def linalg_pinv_strategy(
 
 
 # linalg_cross is pointwise on every dim except the cross-product dim (which
-# must be size 3).  Shard on any other dim.
+# must be size 3), so it shards on any other dim. Like a pointwise op it
+# broadcasts size-1 dims, and an input that broadcasts along a dim is
+# replicated when the other input and the output are sharded on it.
 @register_single_dim_strategy(
     [aten.linalg_cross.default],
     schema_info=RuntimeSchemaInfo(1),
@@ -2084,13 +2086,20 @@ def linalg_cross_strategy(
     args_schema: tuple[Any, ...],
     kwargs_schema: dict[str, Any],
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    ndim = _get_ndim(args_schema[0])
-    cross_dim = kwargs_schema.get("dim", -1) % ndim
+    shapes = [cast(TensorMeta, arg).shape for arg in args_schema[:2]]
+    out_shape = torch.broadcast_shapes(*shapes)
+    cross_dim = kwargs_schema.get("dim", -1) % len(out_shape)
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
-    for dim in range(ndim):
+    for dim in range(len(out_shape)):
         if dim == cross_dim:
             continue
-        strategies.append([_ShardingPlaceholder(dim)] * 3)
+        rule: list[Placement | _ShardingPlaceholder] = [_ShardingPlaceholder(dim)]
+        for shape in shapes:
+            if guard_or_false(shape[dim] == out_shape[dim]):
+                rule.append(_ShardingPlaceholder(dim))
+            else:
+                rule.append(Replicate())
+        strategies.append(rule)
     return strategies
 
 
