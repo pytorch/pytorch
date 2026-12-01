@@ -940,6 +940,38 @@ class TestLinalg(TestCase):
             self.assertEqual(A.grad.shape, A.shape)
             self.assertEqual(A.grad, torch.zeros_like(A))
 
+    @skipCUDAIfNoCusolver
+    @skipCPUIfNoLapack
+    @dtypes(torch.double, torch.cdouble)
+    def test_det_backward_singular(self, device, dtype):
+        # The gradient of det at a singular matrix is its adjugate, with or
+        # without create_graph.
+        matrices = [
+            [[1., 2.], [2., 4.]],
+            [[1., 0.], [0., 0.]],
+            [[0., 1.], [0., 0.]],
+            [[1., 2., 3.], [4., 5., 6.], [7., 8., 9.]],
+            [[1., 0., 0.], [0., 2., 0.], [0., 0., 0.]],
+            [[0., 0.], [0., 0.]],
+        ]
+        for m in matrices:
+            A = torch.tensor(m, device=device, dtype=dtype, requires_grad=True)
+            det = torch.linalg.det(A)
+            g, = torch.autograd.grad(det, A, torch.ones_like(det), create_graph=True)
+            g_fast, = torch.autograd.grad(det, A, torch.ones_like(det))
+            self.assertEqual(g_fast, g)
+
+        # batch mixing singular and non-singular matrices
+        A = torch.stack([
+            torch.tensor([[1., 2.], [2., 4.]], device=device, dtype=dtype),
+            torch.tensor([[1., 2.], [3., 5.]], device=device, dtype=dtype),
+        ]).requires_grad_()
+        det = torch.linalg.det(A)
+        g, = torch.autograd.grad(det, A, torch.ones_like(det), create_graph=True)
+        g_fast, = torch.autograd.grad(det, A, torch.ones_like(det))
+        self.assertEqual(g_fast, g)
+        self.assertEqual(g_fast[0], torch.tensor([[4., -2.], [-2., 1.]], device=device, dtype=dtype))
+
     @skipIfTorchDynamo("dynamo cannot trace the functorch transforms and autograd.functional used here")
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack
