@@ -988,32 +988,40 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_gather(
         xccl_api_->groupStart(),
         "XCCL groupStart failed in all_gather");
 
-    for (int i = 0; i < comm_size_; ++i) {
-      const at::Tensor& output = tensor_list[i];
-      // oneCCL wants a valid send buffer on every rank, so non-root ranks
-      // point at their own output; only the root's data is broadcast.
-      const at::Tensor& input = (i == rank_) ? tensor : output;
+    try {
+      for (int i = 0; i < comm_size_; ++i) {
+        const at::Tensor& output = tensor_list[i];
+        // oneCCL wants a valid send buffer on every rank, so non-root ranks
+        // point at their own output; only the root's data is broadcast.
+        const at::Tensor& input = (i == rank_) ? tensor : output;
 
-      if (output.numel() == 0) [[unlikely]] {
-        continue;
-      }
+        if (output.numel() == 0) [[unlikely]] {
+          continue;
+        }
 
-      onecclResult_t result = xccl_api_->broadcast(
-          input.data_ptr(),
-          output.data_ptr(),
-          output.numel(),
-          getXcclDataType(output),
-          i,
-          xccl_comm_,
-          stream);
-      if (result != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed while unwinding all_gather");
-        throw XCCLException(
-            *xccl_api_, "XCCL broadcast failed in all_gather", result);
+        onecclResult_t result = xccl_api_->broadcast(
+            input.data_ptr(),
+            output.data_ptr(),
+            output.numel(),
+            getXcclDataType(output),
+            i,
+            xccl_comm_,
+            stream);
+        if (result != onecclSuccess) [[unlikely]] {
+          XCCL_CHECK_IGNORE(
+              xccl_api_,
+              xccl_api_->groupEnd(),
+              "XCCL groupEnd failed while unwinding all_gather");
+          throw XCCLException(
+              *xccl_api_, "XCCL broadcast failed in all_gather", result);
+        }
       }
+    } catch (...) {
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->groupEnd(),
+          "XCCL groupEnd failed in uneven case of all_gather");
+      throw;
     }
 
     XCCL_CHECK(
@@ -1158,33 +1166,41 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::reduce_scatter(
         xccl_api_->groupStart(),
         "XCCL groupStart failed in reduce_scatter");
 
-    for (int i = 0; i < comm_size_; ++i) {
-      const auto& input_tensor = maybe_scaled_input_list[i];
-      if (input_tensor.numel() == 0) [[unlikely]] {
-        continue;
-      }
-      const auto dataType = getXcclDataType(input_tensor);
-      // oneCCL hangs when a non-root rank passes a null receive buffer, so
-      // non-root ranks point at their own input; oneCCL only writes on root.
-      void* recv_ptr =
-          (i == rank_) ? output.data_ptr() : input_tensor.data_ptr();
-      onecclResult_t result = xccl_api_->reduce(
-          input_tensor.data_ptr(),
-          recv_ptr,
-          input_tensor.numel(),
-          dataType,
-          getXcclReduceOp(maybe_new_op, xccl_comm_, input_tensor),
-          i,
-          xccl_comm_,
-          stream);
-      if (result != onecclSuccess) [[unlikely]] {
-        XCCL_CHECK_IGNORE(
-            xccl_api_,
-            xccl_api_->groupEnd(),
-            "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
+    try {
+      for (int i = 0; i < comm_size_; ++i) {
+        const auto& input_tensor = maybe_scaled_input_list[i];
+        if (input_tensor.numel() == 0) [[unlikely]] {
+          continue;
+        }
+        const auto dataType = getXcclDataType(input_tensor);
+        // oneCCL hangs when a non-root rank passes a null receive buffer, so
+        // non-root ranks point at their own input; oneCCL only writes on root.
+        void* recv_ptr =
+            (i == rank_) ? output.data_ptr() : input_tensor.data_ptr();
+        onecclResult_t result = xccl_api_->reduce(
+            input_tensor.data_ptr(),
+            recv_ptr,
+            input_tensor.numel(),
+            dataType,
+            getXcclReduceOp(maybe_new_op, xccl_comm_, input_tensor),
+            i,
+            xccl_comm_,
+            stream);
+        if (result != onecclSuccess) [[unlikely]] {
+          XCCL_CHECK_IGNORE(
+              xccl_api_,
+              xccl_api_->groupEnd(),
+              "XCCL groupEnd failed during error cleanup after reduce failure in reduce_scatter");
+        }
         throw XCCLException(
             *xccl_api_, "XCCL reduce failed in reduce_scatter", result);
       }
+    } catch (...) {
+      XCCL_CHECK_IGNORE(
+          xccl_api_,
+          xccl_api_->groupEnd(),
+          "XCCL groupEnd failed in uneven case of reduce_scatter");
+      throw;
     }
 
     XCCL_CHECK(
@@ -1415,11 +1431,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
 
   size_t sendoffset = 0;
   size_t recvoffset = 0;
-  // Row offsets along dim 0, used to build the self-copy views below.
-  std::vector<int64_t> sendrows(comm_size_);
-  std::vector<int64_t> recvrows(comm_size_);
-  int64_t sendrow = 0;
-  int64_t recvrow = 0;
   for (int i = 0; i < comm_size_; ++i) {
     sendcounts[i] = input_split_sizes[i] * send_elements_per_slice;
     recvcounts[i] = output_split_sizes[i] * recv_elements_per_slice;
@@ -1427,10 +1438,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
     recvdispls[i] = recvoffset;
     sendoffset += sendcounts[i];
     recvoffset += recvcounts[i];
-    sendrows[i] = sendrow;
-    recvrows[i] = recvrow;
-    sendrow += static_cast<int64_t>(input_split_sizes[i]);
-    recvrow += static_cast<int64_t>(output_split_sizes[i]);
   }
 
   char* sptr = static_cast<char*>(input.data_ptr());
@@ -1441,62 +1448,46 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all_v_single(
       xccl_api_->groupStart(),
       "XCCL groupStart failed in all_to_all_v_single");
 
-  for (int i = 0; i < comm_size_; ++i) {
-    if (sendcounts[i] == 0 && recvcounts[i] == 0) [[unlikely]] {
-      continue;
-    }
-    if (sendcounts[i] > 0) {
-      if (i == rank_) {
-        // Own contribution never goes on the wire; copy it locally.
-        c10::StreamGuard guard(stream);
-        output
-            .slice(
-                0,
-                recvrows[i],
-                recvrows[i] + static_cast<int64_t>(output_split_sizes[i]))
-            .copy_(
-                input.slice(
-                    0,
-                    sendrows[i],
-                    sendrows[i] + static_cast<int64_t>(input_split_sizes[i])),
-                /*non_blocking=*/true);
-        continue;
-      } else {
-        onecclResult_t result = xccl_api_->send(
-            sptr + senddispls[i] * type_size,
-            sendcounts[i],
-            dataType,
-            i,
-            xccl_comm_,
-            stream);
-        if (result != onecclSuccess) [[unlikely]] {
-          XCCL_CHECK_IGNORE(
-              xccl_api_,
-              xccl_api_->groupEnd(),
-              "XCCL groupEnd failed during error cleanup after send failure in all_to_all_v_single");
-          throw XCCLException(
-              *xccl_api_, "XCCL send failed in all_to_all_v_single", result);
-        }
+  try {
+    for (int i = 0; i < comm_size_; ++i) {
+      onecclResult_t result_snd = xccl_api_->send(
+          sptr + senddispls[i] * type_size,
+          sendcounts[i],
+          dataType,
+          i,
+          xccl_comm_,
+          stream);
+      if (result_snd != onecclSuccess) [[unlikely]] {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->groupEnd(),
+            "XCCL groupEnd failed during error cleanup after send failure in all_to_all_v_single");
+        throw XCCLException(
+            *xccl_api_, "XCCL send failed in all_to_all_v_single", result_snd);
       }
-    }
 
-    if (recvcounts[i] > 0) {
-      onecclResult_t result = xccl_api_->recv(
+      onecclResult_t result_rcv = xccl_api_->recv(
           rptr + recvdispls[i] * type_size,
           recvcounts[i],
           dataType,
           i,
           xccl_comm_,
           stream);
-      if (result != onecclSuccess) [[unlikely]] {
+      if (result_rcv != onecclSuccess) [[unlikely]] {
         XCCL_CHECK_IGNORE(
             xccl_api_,
             xccl_api_->groupEnd(),
             "XCCL groupEnd failed during error cleanup after recv failure in all_to_all_v_single");
         throw XCCLException(
-            *xccl_api_, "XCCL recv failed in all_to_all_v_single", result);
+            *xccl_api_, "XCCL recv failed in all_to_all_v_single", result_rcv);
       }
     }
+  } catch (...) {
+    XCCL_CHECK_IGNORE(
+        xccl_api_,
+        xccl_api_->groupEnd(),
+        "XCCL groupEnd failed in all_to_all_v_single");
+    throw;
   }
 
   XCCL_CHECK(
@@ -1554,37 +1545,44 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_to_all(
       xccl_api_->groupStart(),
       "XCCL groupStart failed in all_to_all");
 
-  for (int i = 0; i < comm_size_; ++i) {
-    onecclResult_t result = xccl_api_->send(
-        input_tensor_list[i].data_ptr(),
-        input_tensor_list[i].numel(),
-        getXcclDataType(input_tensor_list[i]),
-        i,
-        xccl_comm_,
-        stream);
-    if (result != onecclSuccess) [[unlikely]] {
-      XCCL_CHECK_IGNORE(
-          xccl_api_,
-          xccl_api_->groupEnd(),
-          "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
-      throw XCCLException(
-          *xccl_api_, "XCCL send failed in all_to_all", result);
-    }
+  try {
+    for (int i = 0; i < comm_size_; ++i) {
+      onecclResult_t result_snd = xccl_api_->send(
+          input_tensor_list[i].data_ptr(),
+          input_tensor_list[i].numel(),
+          getXcclDataType(input_tensor_list[i]),
+          i,
+          xccl_comm_,
+          stream);
+      if (result_snd != onecclSuccess) [[unlikely]] {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->groupEnd(),
+            "XCCL groupEnd failed during error cleanup after send failure in all_to_all");
+        throw XCCLException(
+            *xccl_api_, "XCCL send failed in all_to_all", result_snd);
+      }
 
-    onecclResult_t result = xccl_api_->recv(
-        output_tensor_list[i].data_ptr(),
-        output_tensor_list[i].numel(),
-        getXcclDataType(output_tensor_list[i]),
-        i,
-        xccl_comm_,
-        stream);
-    if (result != onecclSuccess) [[unlikely]] {
-      XCCL_CHECK_IGNORE(
-          xccl_api_,
-          xccl_api_->groupEnd(),
-          "XCCL groupEnd failed during error cleanup after recv failure in all_to_all");
-      throw XCCLException(*xccl_api_, "XCCL recv failed in all_to_all", result);
+      onecclResult_t result_rcv = xccl_api_->recv(
+          output_tensor_list[i].data_ptr(),
+          output_tensor_list[i].numel(),
+          getXcclDataType(output_tensor_list[i]),
+          i,
+          xccl_comm_,
+          stream);
+      if (result_rcv != onecclSuccess) [[unlikely]] {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->groupEnd(),
+            "XCCL groupEnd failed during error cleanup after recv failure in all_to_all");
+        throw XCCLException(
+            *xccl_api_, "XCCL recv failed in all_to_all", result_rcv);
+      }
     }
+  } catch (...) {
+    XCCL_CHECK_IGNORE(
+        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in all_to_all");
+    throw;
   }
 
   XCCL_CHECK(
@@ -1681,47 +1679,53 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::scatterImpl(
   XCCL_CHECK(
       xccl_api_, xccl_api_->groupStart(), "XCCL groupStart failed in scatter");
 
-  if (rank_ == root) {
-    for (int i = 0; i < comm_size_; ++i) {
-      if (i != root) {
-        onecclResult_t result = xccl_api_->send(
-            input_tensor_list[i].data_ptr(),
-            input_tensor_list[i].numel(),
-            getXcclDataType(input_tensor_list[i]),
-            i,
-            xccl_comm_,
-            stream);
-        if (result != onecclSuccess) [[unlikely]] {
-          XCCL_CHECK_IGNORE(
-              xccl_api_,
-              xccl_api_->groupEnd(),
-              "XCCL groupEnd failed during error cleanup after send failure in scatter");
-          throw XCCLException(
-              *xccl_api_, "XCCL send failed in scatter", result);
+  try {
+    if (rank_ == root) {
+      for (int i = 0; i < comm_size_; ++i) {
+        if (i != root) {
+          onecclResult_t result = xccl_api_->send(
+              input_tensor_list[i].data_ptr(),
+              input_tensor_list[i].numel(),
+              getXcclDataType(input_tensor_list[i]),
+              i,
+              xccl_comm_,
+              stream);
+          if (result != onecclSuccess) [[unlikely]] {
+            XCCL_CHECK_IGNORE(
+                xccl_api_,
+                xccl_api_->groupEnd(),
+                "XCCL groupEnd failed during error cleanup after send failure in scatter");
+            throw XCCLException(
+                *xccl_api_, "XCCL send failed in scatter", result);
+          }
         }
       }
-    }
 
-    // Root's own chunk never goes on the wire; copy it locally.
-    {
-      c10::StreamGuard guard(stream);
-      output_tensor.copy_(input_tensor_list[root], /*non_blocking=*/true);
+      // Root's own chunk never goes on the wire; copy it locally.
+      {
+        c10::StreamGuard guard(stream);
+        output_tensor.copy_(input_tensor_list[root], /*non_blocking=*/true);
+      }
+    } else {
+      onecclResult_t result = xccl_api_->recv(
+          output_tensor.data_ptr(),
+          output_tensor.numel(),
+          getXcclDataType(output_tensor),
+          root,
+          xccl_comm_,
+          stream);
+      if (result != onecclSuccess) [[unlikely]] {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->groupEnd(),
+            "XCCL groupEnd failed during error cleanup after recv failure in scatter");
+        throw XCCLException(*xccl_api_, "XCCL recv failed in scatter", result);
+      }
     }
-  } else {
-    onecclResult_t result = xccl_api_->recv(
-        output_tensor.data_ptr(),
-        output_tensor.numel(),
-        getXcclDataType(output_tensor),
-        root,
-        xccl_comm_,
-        stream);
-    if (result != onecclSuccess) [[unlikely]] {
-      XCCL_CHECK_IGNORE(
-          xccl_api_,
-          xccl_api_->groupEnd(),
-          "XCCL groupEnd failed during error cleanup after recv failure in scatter");
-      throw XCCLException(*xccl_api_, "XCCL recv failed in scatter", result);
-    }
+  } catch (...) {
+    XCCL_CHECK_IGNORE(
+        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in scatter");
+    throw;
   }
 
   XCCL_CHECK(
@@ -1789,47 +1793,54 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::gatherImpl(
   XCCL_CHECK(
       xccl_api_, xccl_api_->groupStart(), "XCCL groupStart failed in gather");
 
-  if (rank_ == root) {
-    for (int peer_rank = 0; peer_rank < comm_size_; ++peer_rank) {
-      if (peer_rank != root) {
-        const auto& peer_tensor = output_tensor_list[peer_rank];
-        onecclResult_t result = xccl_api_->recv(
-            peer_tensor.data_ptr(),
-            peer_tensor.numel(),
-            getXcclDataType(peer_tensor),
-            peer_rank,
-            xccl_comm_,
-            stream);
-        if (result != onecclSuccess) [[unlikely]] {
-          XCCL_CHECK_IGNORE(
-              xccl_api_,
-              xccl_api_->groupEnd(),
-              "XCCL groupEnd failed during error cleanup after recv failure in gather");
-          throw XCCLException(*xccl_api_, "XCCL recv failed in gather", result);
+  try {
+    if (rank_ == root) {
+      for (int peer_rank = 0; peer_rank < comm_size_; ++peer_rank) {
+        if (peer_rank != root) {
+          const auto& peer_tensor = output_tensor_list[peer_rank];
+          onecclResult_t result = xccl_api_->recv(
+              peer_tensor.data_ptr(),
+              peer_tensor.numel(),
+              getXcclDataType(peer_tensor),
+              peer_rank,
+              xccl_comm_,
+              stream);
+          if (result != onecclSuccess) [[unlikely]] {
+            XCCL_CHECK_IGNORE(
+                xccl_api_,
+                xccl_api_->groupEnd(),
+                "XCCL groupEnd failed during error cleanup after recv failure in gather");
+            throw XCCLException(
+                *xccl_api_, "XCCL recv failed in gather", result);
+          }
         }
       }
-    }
 
-    // Root's own chunk never goes on the wire; copy it locally.
-    {
-      c10::StreamGuard guard(stream);
-      output_tensor_list[root].copy_(input_tensor, /*non_blocking=*/true);
+      // Root's own chunk never goes on the wire; copy it locally.
+      {
+        c10::StreamGuard guard(stream);
+        output_tensor_list[root].copy_(input_tensor, /*non_blocking=*/true);
+      }
+    } else {
+      onecclResult_t result = xccl_api_->send(
+          input_tensor.data_ptr(),
+          input_tensor.numel(),
+          getXcclDataType(input_tensor),
+          root,
+          xccl_comm_,
+          stream);
+      if (result != onecclSuccess) [[unlikely]] {
+        XCCL_CHECK_IGNORE(
+            xccl_api_,
+            xccl_api_->groupEnd(),
+            "XCCL groupEnd failed during error cleanup after send failure in gather");
+        throw XCCLException(*xccl_api_, "XCCL send failed in gather", result);
+      }
     }
-  } else {
-    onecclResult_t result = xccl_api_->send(
-        input_tensor.data_ptr(),
-        input_tensor.numel(),
-        getXcclDataType(input_tensor),
-        root,
-        xccl_comm_,
-        stream);
-    if (result != onecclSuccess) [[unlikely]] {
-      XCCL_CHECK_IGNORE(
-          xccl_api_,
-          xccl_api_->groupEnd(),
-          "XCCL groupEnd failed during error cleanup after send failure in gather");
-      throw XCCLException(*xccl_api_, "XCCL send failed in gather", result);
-    }
+  } catch (...) {
+    XCCL_CHECK_IGNORE(
+        xccl_api_, xccl_api_->groupEnd(), "XCCL groupEnd failed in gather");
+    throw;
   }
 
   XCCL_CHECK(
