@@ -365,6 +365,29 @@ class AOTInductorModelContainer {
         },
         instance);
   }
+
+  // See AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  void run_with_cuda_graphs_on_instance(
+      size_t instance,
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      AtenTensorHandle* output_handles, // array for writing output
+                                        // AtenTensorHandle; handles will be
+                                        // stolen by the caller; the array
+                                        // itself is borrowed
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor) {
+    check_static_inputs_call(instance, stream);
+    run_on_available_model(
+        stream,
+        proxy_executor,
+        [&](const auto& lease) {
+          lease->run_with_static_input_cuda_graphs(
+              input_handles, output_handles, stream);
+        },
+        instance);
+  }
 #endif // USE_CUDA
 
   // Non-thread-aware variant of run(). Obviously unsafe to use in a threaded

@@ -205,12 +205,12 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerRunWithLazyCudaGraphs(
 // - AOTI_CUDA_GRAPH_IO_STATIC_INPUTS: for callers whose inputs are static,
 //   e.g. buffers they pad batches into, kept per model instance. The caller
 //   captures each input layout's graph on an instance, on its own input
-//   tensors, with AOTInductorModelContainerCaptureCudaGraphsOnInstance, and
-//   replays it on that instance, in place: replays read and write those
-//   tensors and return the graph's own outputs, with no copies. Graphs are
-//   only captured explicitly: capture every layout you serve at load, and run
-//   other layouts eagerly with AOTInductorModelContainerRun. The contract,
-//   checked on every call:
+//   tensors, with AOTInductorModelContainerCaptureCudaGraphsOnInstance, then
+//   replays it with AOTInductorModelContainerRunWithCudaGraphsOnInstance,
+//   which reads and writes those tensors in place and returns the graph's own
+//   outputs, with no copies. Graphs are only captured explicitly: capture
+//   every layout you serve at load, and run other layouts eagerly with
+//   AOTInductorModelContainerRun. The contract, checked on every call:
 //   - For each captured graph, every input's address, dtype, sizes and
 //     strides must match capture. A call whose inputs match no graph of the
 //     instance, or whose inputs moved, fails with an error naming the input;
@@ -244,6 +244,22 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerCaptureCudaGraphsOnInstance(
     AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles
                                      // are stolen; the array itself is borrowed
     size_t num_inputs,
+    AOTInductorStreamHandle stream_handle,
+    AOTIProxyExecutorHandle proxy_executor_handle);
+
+// Static-inputs mode: replays model instance `instance`'s CUDA graph for these
+// inputs; see AOTI_CUDA_GRAPH_IO_STATIC_INPUTS.
+AOTI_API AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstance(
+    AOTInductorModelContainerHandle container_handle,
+    size_t instance,
+    AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles
+                                     // are stolen; the array itself is borrowed
+    size_t num_inputs,
+    AtenTensorHandle*
+        output_handles, // array for writing output AtenTensorHandle; handles
+                        // will be stolen by the caller; the array itself is
+                        // borrowed
+    size_t num_outputs,
     AOTInductorStreamHandle stream_handle,
     AOTIProxyExecutorHandle proxy_executor_handle);
 
