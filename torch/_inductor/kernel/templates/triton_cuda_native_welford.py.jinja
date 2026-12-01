@@ -15,7 +15,7 @@
         active = cta < {{plan[7]}}
         if active:
             mean, m2, count = triton_helpers.cuda_native_welford(
-                X, PARTIAL, output, cta, SHAPE, INS, OUTS, RDIMS, N, M,
+                X, PARTIAL, output, cta, SHAPE, INS, RDIMS, N, M,
                 {{plan[1]}}, {{plan[2]}}, {{plan[5]}}, {{plan[6]}}, {{plan[7]}}, {{plan[8]}}, FINAL, {{plan[3]}}, MAX_CTAS)
     {% endfor %}
     {% if FINAL %}
