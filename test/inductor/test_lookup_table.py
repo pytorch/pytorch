@@ -22,7 +22,7 @@ from torch._inductor.utils import fresh_cache, get_num_sms, TMA_DESCRIPTOR_SIZE
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
-from torch.testing._internal.inductor_utils import HAS_CPU, requires_triton
+from torch.testing._internal.inductor_utils import HAS_CPU, HAS_GPU, requires_triton
 from torch.utils._triton import has_triton_stable_tma_api, has_triton_tma_device
 
 
@@ -1103,7 +1103,6 @@ instantiate_device_type_tests(TestLookupTableE2E, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     from torch._inductor.utils import is_big_gpu
-    from torch.utils._triton import has_triton
 
-    if HAS_CPU and has_triton() and is_big_gpu():
+    if HAS_GPU and HAS_CPU and is_big_gpu():
         run_tests()
