@@ -1,11 +1,10 @@
 # Owner(s): ["module: inductor"]
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import mock
 
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
-from torch._inductor import config, ir
+from torch._inductor import config
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -16,7 +15,21 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.testing._internal.inductor_strict_numerics import (
+    assert_strict_equal,
+    fallback_ops,
+    native_fallbacks,
+)
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
+
+
+def assert_materialized_equal(actual, expected):
+    # Eager mv and its gradients return plain tensors, never lazy conj/neg views.
+    for t in tree_leaves(actual):
+        if isinstance(t, torch.Tensor) and (t.is_conj() or t.is_neg()):
+            raise AssertionError("expected a materialized tensor, got a lazy view")
+    assert_strict_equal(actual, expected)
 
 
 class NoNativeCopy(TorchDispatchMode):
@@ -79,17 +92,7 @@ class TestCudaNativeMv(TestCase):
         exported = torch.export.export(
             Model(), inputs(16, 257), dynamic_shapes=({0: m, 1: k}, {0: k})
         )
-        native_ops = set()
-        original = ir.FallbackKernel.codegen
-
-        def record_native(kernel, wrapper):
-            native_ops.add(str(kernel.op_overload))
-            return original(kernel, wrapper)
-
-        with (
-            TemporaryDirectory() as directory,
-            mock.patch.object(ir.FallbackKernel, "codegen", record_native),
-        ):
+        with TemporaryDirectory() as directory, native_fallbacks() as kernels:
             package = torch._inductor.aoti_compile_and_package(
                 exported,
                 package_path=str(Path(directory) / "gemv.pt2"),
@@ -101,8 +104,8 @@ class TestCudaNativeMv(TestCase):
                 expected = torch.mv(x, vector)
                 with NoNativeCopy():
                     actual = loaded(x, vector)
-                self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
-        self.assertNotIn("aten.mv.default", native_ops)
+                assert_materialized_equal(actual, expected)
+        self.assertNotIn("aten.mv.default", fallback_ops(kernels))
 
     @dtypes(
         torch.float16,
@@ -140,7 +143,7 @@ class TestCudaNativeMv(TestCase):
                 expected = model(x, mask, vector)
                 with NoNativeCopy():
                     actual = loaded(x, mask, vector)
-                self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
+                assert_materialized_equal(actual, expected)
 
     @dtypes(
         torch.float16,
@@ -176,11 +179,9 @@ class TestCudaNativeMv(TestCase):
                 grad = torch.randn_like(expected)
                 expected_grads = torch.autograd.grad(expected, (x, vector), grad)
                 actual_grads = torch.autograd.grad(actual, (x, vector), grad)
-                self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
-                for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-                    self.assertEqual(
-                        actual_grad.view(torch.uint8), expected_grad.view(torch.uint8)
-                    )
+                assert_materialized_equal(
+                    (actual, actual_grads), (expected, expected_grads)
+                )
         self.assertEqual(counter.frame_count, 1)
 
     @dtypes(
@@ -206,18 +207,11 @@ class TestCudaNativeMv(TestCase):
             return torch.mv(x[:, mask], vector[mask])
 
         counter = CompileCounterWithBackend("inductor")
-        native_ops = set()
-        original = ir.FallbackKernel.codegen
-
-        def record_native(kernel, wrapper):
-            native_ops.add(str(kernel.op_overload))
-            return original(kernel, wrapper)
-
         with (
             config.patch(
                 numerics="strict", fx_graph_cache=False, cpp_wrapper=cpp_wrapper
             ),
-            mock.patch.object(ir.FallbackKernel, "codegen", record_native),
+            native_fallbacks() as kernels,
         ):
             compiled = torch.compile(fn, backend=counter, fullgraph=True)
             size = 64 if axis == "rows" else columns
@@ -225,9 +219,9 @@ class TestCudaNativeMv(TestCase):
                 mask = torch.arange(size, device=device) < count
                 expected = fn(x, mask, vector)
                 actual = compiled(x, mask, vector)
-                self.assertEqual(actual.view(torch.uint8), expected.view(torch.uint8))
+                assert_materialized_equal(actual, expected)
         self.assertEqual(counter.frame_count, 1)
-        self.assertNotIn("aten.mv.default", native_ops)
+        self.assertNotIn("aten.mv.default", fallback_ops(kernels))
 
     @dtypes(
         torch.float16,
@@ -256,7 +250,7 @@ class TestCudaNativeMv(TestCase):
         out = torch.empty_like(expected)
         with NoNativeCopy():
             cuda_native_mv(x, v, out=out)
-        self.assertEqual(out.view(torch.uint8), expected.view(torch.uint8))
+        assert_materialized_equal(out, expected)
 
 
 instantiate_device_type_tests(TestCudaNativeMv, globals(), only_for="cuda")
