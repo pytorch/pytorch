@@ -70,9 +70,10 @@ from torch.testing._internal.common_utils import (
     TestCase,
     TemporaryFileName,
     decorateIf,
+    xfailIfNoAcceleratorTriton,
 )
 
-from torch.testing._internal.inductor_utils import IS_BIG_GPU, requires_triton
+from torch.testing._internal.inductor_utils import IS_BIG_GPU
 
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
@@ -121,6 +122,27 @@ def prefer_cublaslt_grouped_gemm():
         yield
     finally:
         torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm = old
+
+
+@contextlib.contextmanager
+def cublas_reduction_flags(fp16=None, bf16=None, fp16_accumulation=None):
+    matmul = torch.backends.cuda.matmul
+    # The getters also return allow_splitk, which the attribute getters drop
+    old_fp16 = torch._C._get_cublas_allow_fp16_reduced_precision_reduction()
+    old_bf16 = torch._C._get_cublas_allow_bf16_reduced_precision_reduction()
+    old_fp16_accumulation = matmul.allow_fp16_accumulation
+    try:
+        if fp16 is not None:
+            matmul.allow_fp16_reduced_precision_reduction = fp16
+        if bf16 is not None:
+            matmul.allow_bf16_reduced_precision_reduction = bf16
+        if fp16_accumulation is not None:
+            matmul.allow_fp16_accumulation = fp16_accumulation
+        yield
+    finally:
+        matmul.allow_fp16_reduced_precision_reduction = old_fp16
+        matmul.allow_bf16_reduced_precision_reduction = old_bf16
+        matmul.allow_fp16_accumulation = old_fp16_accumulation
 
 
 @contextlib.contextmanager
@@ -729,13 +751,7 @@ class TestMatmulCuda(InductorTestCase):
         m, k, n = (size + 1, size, size + 2)
         # Disable reduced precision reductions in BFloat16 to bypass some kernels
         # which fail the threshold check
-        orig_bf16 = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-        orig_fp16 = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-        orig_fp16_accumulate = torch.backends.cuda.matmul.allow_fp16_accumulation
-        try:
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = reduced_precision
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = reduced_precision
-            torch.backends.cuda.matmul.allow_fp16_accumulation = fp16_accumulate
+        with cublas_reduction_flags(fp16=reduced_precision, bf16=reduced_precision, fp16_accumulation=fp16_accumulate):
             # Make random tensors on CPU (seed set on common_utils.py import)
             # (Not using numpy because it does not support bfloat16)
             make_arg = partial(random_matrix_with_scaled_reduction_dim, dtype=dtype, device="cpu")
@@ -780,10 +796,6 @@ class TestMatmulCuda(InductorTestCase):
             res_cuda = res_cuda.to("cpu")
             # Compare
             self.assertEqual(res_cpu, res_cuda)
-        finally:
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = orig_bf16
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_fp16
-            torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_accumulate
 
     @onlyCUDA
     @dtypes(torch.cfloat, torch.cdouble)
@@ -865,19 +877,14 @@ class TestMatmulCuda(InductorTestCase):
     @parametrize("size", [32768])
     @parametrize("backend", ["cublaslt", "cublas"])
     def test_cublas_addmm_no_reduced_precision(self, small_size: int, size: int, dtype: torch.dtype, backend):
-        with blas_library_context(backend):
+        with blas_library_context(backend), cublas_reduction_flags(fp16=False):
             torch.backends.cuda.preferred_blas_library(backend)
-            orig_precision = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-            try:
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-                m1 = torch.full((small_size, size), 65504.0, dtype=dtype, device='cuda')
-                m2 = torch.ones((size, small_size), dtype=dtype, device='cuda')
-                m2[size // 2:, :] = -1.0
-                b = torch.zeros((small_size,), dtype=dtype, device='cuda')
-                out = torch.addmm(b, m1, m2, beta=1.0)
-                self.assertEqual(out.sum().item(), 0.0)
-            finally:
-                torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_precision
+            m1 = torch.full((small_size, size), 65504.0, dtype=dtype, device='cuda')
+            m2 = torch.ones((size, small_size), dtype=dtype, device='cuda')
+            m2[size // 2:, :] = -1.0
+            b = torch.zeros((small_size,), dtype=dtype, device='cuda')
+            out = torch.addmm(b, m1, m2, beta=1.0)
+            self.assertEqual(out.sum().item(), 0.0)
 
     @onlyCUDA
     @skipCUDAIfNotRocm
@@ -925,22 +932,20 @@ class TestMatmulCuda(InductorTestCase):
 
     @onlyCUDA
     def test_cublas_and_lt_reduced_precision_fp16_accumulate(self):
-        orig_fp16_accumulate = torch.backends.cuda.matmul.allow_fp16_accumulation
-        torch.backends.cuda.matmul.allow_fp16_accumulation = True
-        x = torch.rand(32, 512, 512, device='cuda', dtype=torch.half)
-        w = torch.rand(512, 512, device='cuda', dtype=torch.half)
-        b = torch.rand(512, device='cuda', dtype=torch.half)
-        out = torch.nn.functional.linear(x, w, b)
-        out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), b.cpu())
-        self.assertEqual(out, out_cpu, atol=5e-3, rtol=8e-3)
+        with cublas_reduction_flags(fp16_accumulation=True):
+            x = torch.rand(32, 512, 512, device='cuda', dtype=torch.half)
+            w = torch.rand(512, 512, device='cuda', dtype=torch.half)
+            b = torch.rand(512, device='cuda', dtype=torch.half)
+            out = torch.nn.functional.linear(x, w, b)
+            out_cpu = torch.nn.functional.linear(x.cpu(), w.cpu(), b.cpu())
+            self.assertEqual(out, out_cpu, atol=5e-3, rtol=8e-3)
 
-        a = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
-        b = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
-        c = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
-        out = torch.baddbmm(a, b, c)
-        out_cpu = torch.baddbmm(a.cpu(), b.cpu(), c.cpu())
-        self.assertEqual(out, out_cpu, atol=1e-3, rtol=5e-3)
-        torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_accumulate
+            a = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+            b = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+            c = torch.rand(16, 128, 128, device='cuda', dtype=torch.half)
+            out = torch.baddbmm(a, b, c)
+            out_cpu = torch.baddbmm(a.cpu(), b.cpu(), c.cpu())
+            self.assertEqual(out, out_cpu, atol=1e-3, rtol=5e-3)
 
     @onlyCUDA
     @toleranceOverride({torch.float16: xtol(atol=1e-3, rtol=3e-3)})
@@ -1035,40 +1040,32 @@ class TestMatmulCuda(InductorTestCase):
     @dtypes(torch.half, torch.bfloat16)
     @parametrize("batched", [False, True])
     @unittest.skipIf(not SM100OrLater, "cuBLAS integration for batch invariance is only on Blackwell")
-    @unittest.skipIf(IS_WINDOWS, "Needs cuBLASLt via preferred_blas_library, which is a no-op on Windows")
+    @unittest.skipIf(IS_WINDOWS, "Windows doesn't support preferred_blas_library, which this test needs for cuBLASLt")
     @serialTest()
     def test_cublas_batch_invariance_blackwell(self, device, dtype, batched):
-        orig_bf16 = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
-        orig_fp16 = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-        try:
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (False, False)
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (False, False)
-            with blas_library_context('cublaslt'):
-                N = 2048
-                K = 6144
-                M_max = 32
-                if batched:
-                    B = 8
-                    x = torch.randn(B, M_max, K, device=device, dtype=dtype)
-                    w = torch.randn(B, N, K, device=device, dtype=dtype).transpose(-2, -1)
-                    full = x @ w
-                    xx = x[:, :1]
-                    out = xx @ w
-                    self.assertEqual(full[:, :1], out, atol=0.0, rtol=0.0)
-                else:
-                    x = torch.randn(M_max, K, device=device, dtype=dtype)
-                    w = torch.randn(N, K, device=device, dtype=dtype).t()
-                    full = x @ w
-                    xx = x[:1]
-                    out = xx @ w
-                    self.assertEqual(full[:1], out, atol=0.0, rtol=0.0)
-        finally:
-            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = orig_bf16
-            torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = orig_fp16
+        with cublas_reduction_flags(fp16=(False, False), bf16=(False, False)), blas_library_context('cublaslt'):
+            N = 2048
+            K = 6144
+            M_max = 32
+            if batched:
+                B = 8
+                x = torch.randn(B, M_max, K, device=device, dtype=dtype)
+                w = torch.randn(B, N, K, device=device, dtype=dtype).transpose(-2, -1)
+                full = x @ w
+                xx = x[:, :1]
+                out = xx @ w
+                self.assertEqual(full[:, :1], out, atol=0.0, rtol=0.0)
+            else:
+                x = torch.randn(M_max, K, device=device, dtype=dtype)
+                w = torch.randn(N, K, device=device, dtype=dtype).t()
+                full = x @ w
+                xx = x[:1]
+                out = xx @ w
+                self.assertEqual(full[:1], out, atol=0.0, rtol=0.0)
 
     # TODO(future PR): enable compile for torch.nn.functional.grouped_mm fallback path
     @onlyOn(["cuda", "xpu"])
-    @requires_triton()
+    @xfailIfNoAcceleratorTriton
     @unittest.skipIf(TEST_CUDA and not SM90OrLater, "Grouped gemm with compile supported on SM90")
     @parametrize("op", ["2d/2d", "2d/3d", "3d/2d", "3d/3d"])
     @parametrize("a_row_major", [False, True])
@@ -1677,11 +1674,8 @@ class TestMatmulCuda(InductorTestCase):
         M, N, K = 32, 32, 32
         device = "cuda"
         dtype = torch.float16
-        with blas_library_context(backend):
+        with blas_library_context(backend), cublas_reduction_flags(fp16_accumulation=True):
             torch.backends.cuda.preferred_blas_library(backend)
-
-            orig_fp16_accum = torch.backends.cuda.matmul.allow_fp16_accumulation
-            torch.backends.cuda.matmul.allow_fp16_accumulation = True
 
             def create_inputs():
                 a = torch.randn(M, K, device=device, dtype=dtype)
@@ -1705,8 +1699,6 @@ class TestMatmulCuda(InductorTestCase):
 
             with self.assertRaises(Exception):
                 torch.mm(a, b, out_dtype=torch.float32)
-
-            torch.backends.cuda.matmul.allow_fp16_accumulation = orig_fp16_accum
 
     @onlyCUDA
     @parametrize("ops", [("mm", torch.mm), ("bmm", torch.bmm), ("addmm", torch.addmm), ("baddbmm", torch.baddbmm)])

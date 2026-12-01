@@ -80,8 +80,8 @@ from torch.testing._internal.common_utils import (
     TEST_CUDA,
     HardwareClassification,
     TestCase,
+    xfailIfNoAcceleratorTriton,
 )
-from torch.testing._internal.inductor_utils import HAS_TRITON
 from torch.testing._internal.common_quantized import (
     _bfloat16_to_float4_e2m1fn_x2,
     _floatx_unpacked_to_f32,
@@ -804,11 +804,6 @@ def make_grouped_gemm_inputs(
 
 
 class _TestFP8MatmulMixin:
-
-    def skip_if_compile_needs_triton(self, device):
-        # Inductor generates Triton kernels on every GPU backend except MPS
-        if torch.device(device).type != "mps" and not HAS_TRITON:
-            self.skipTest("requires triton")
 
     def assert_scaled_addmm_inplace(self, input, expected, args, **kwargs):
         """Check the identity, storage, version, and value contract."""
@@ -1730,6 +1725,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16)
     def test_scaled_addmm_nvfp4(self, device, two_level, output_dtype):
         m = n = k = 128
         alpha, beta = 4.0, -0.5
@@ -1785,7 +1781,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
                     input, *args, beta=beta, alpha=alpha, **kwargs
                 )
 
-            self.skip_if_compile_needs_triton(device)
             compiled_input = input.clone()
             compiled = torch.compile(fn, fullgraph=True)(compiled_input)
             self.assertIs(compiled, compiled_input)
@@ -1814,10 +1809,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/5775
     @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @xfailIfNoAcceleratorTriton
     def test_scaled_addmm_fullgraph(self, device):
         from torch._inductor.utils import run_and_get_code
 
-        self.skip_if_compile_needs_triton(device)
         input, mat1, mat2, scale_a, scale_b = make_tensorwise_scaled_addmm_inputs(
             32, 32, 32, device, torch.bfloat16
         )
@@ -2623,6 +2618,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("which_dim_zero", [0, 1, 2])
     @parametrize("use_torch_compile", [False, True])
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['use_torch_compile'] and 'mps' not in p['device'])
     def test_zero_dim_tensorwise(self, which_dim_zero, use_torch_compile, device) -> None:
         x_dtype, y_dtype = e4m3_type, e4m3_type
         out_dtype = torch.bfloat16
@@ -2641,7 +2637,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         scale_b = torch.tensor(float('-inf'), device=device)
         f = scaled_mm_wrap
         if use_torch_compile:
-            self.skip_if_compile_needs_triton(device)
             f = torch.compile(scaled_mm_wrap)
         out_fp8 = f(x_fp8, y_fp8, scale_a, scale_b, out_dtype=out_dtype)
         self.assertEqual(out_dtype, out_fp8.dtype)
@@ -3377,6 +3372,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_mxfp8_compile(self, device) -> None:
 
         M, K, N = 128, 128, 128
@@ -3398,7 +3394,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         swizzle = mx_swizzle_for(device, A.dtype)
 
-        self.skip_if_compile_needs_triton(device)
         compiled_scaled_mm = torch.compile(scaled_mm_wrap, backend="inductor")
         C = compiled_scaled_mm(
             A,
@@ -3430,6 +3425,7 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         unittest.skip('MXFP4 is not supported on MPS'),
         lambda p: 'mps' in p['device'] and p['recipe'] == 'mxfp4',
     )
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_blockwise_nvfp4_mxfp4_compile(self, device, recipe) -> None:
         if recipe == "nvfp4" and torch.version.hip and not rocm_nvfp4_supported():
             raise unittest.SkipTest("nvfp4 on ROCm requires gfx1250 and ROCm 10.0, skipping")
@@ -3458,8 +3454,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
         block_recipe = ScalingType.BlockWise1x16 if recipe == "nvfp4" else ScalingType.BlockWise1x32
         swizzle = mx_swizzle_for(device, A.dtype)
-
-        self.skip_if_compile_needs_triton(device)
 
         # Quantizing A in the graph makes Inductor generate the kernels that pack it
         @torch.compile(backend="inductor")
@@ -3727,8 +3721,8 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: 'mps' not in p['device'])
     def test_scaled_mm_v2_fullgraph(self, device) -> None:
-        self.skip_if_compile_needs_triton(device)
         m, n, k = 15, 32, 16
         a = torch.randn(m, k, device=device, dtype=torch.bfloat16).to(e4m3_type)
         b = torch.randn(k, n, device=device, dtype=torch.bfloat16).to(e4m3_type).t().contiguous().t()
