@@ -617,66 +617,65 @@ class SourceInfo:
 @dataclasses.dataclass
 class _DynamoCodeCacheEntry:
     """
-    Contains the serializable information associated with a single code object
-    in dynamo. To restore an execution of compiled code, we will need the following
-    ingredients:
-      1. The "original" code object, which serves as the entry point for eager
-         execution, i.e. the code only executed when there's no cache entry hit.
-      2. The python module name this code object belongs to, for identifying the
-         enclosing global scope to inject compiled and resume functions.
-      3. A list of function names that pointing to this code object. There could be
-         multiple function objects pointing to the same code such as recursive functions.
-      4. A list of guarded code that eval frame dispatches to.
-      5. A list of imported module objects unioned from all compiled branches.
-      6. A list of "backends" (compiled fx graph) unioned from all compiled branches.
-      7. A string path used to access the original code object users defined.
-         A code object can be accessed by "{python_module}.{function_name}.{code_source}" .
-      8. A boolean flag indicating whether the function is installed to global scope.
-      9. A boolean flag indicating whether the function has a compile id.
-      10. Whether the entry currently has nothing installable: every compile of
-         it was bypassed (its guards could not be serialized), or a backend
-         artifact was missing when the package was saved. install() then leaves
-         the frame to be traced fresh rather than skipping it as trivial.
-         Cleared once a compile records a guarded code. The save-time writer,
-         PrecompileCacheEntry.from_cache_entry, flags the whole entry when any
-         one of its backend artifacts is missing; CompilePackage.initialize then
-         loads it without its stale guarded codes and backend ids, every variant
-         of that code object included, since install() would have used none.
-         TODO(#196773): prune only the guarded codes whose bytecode names the
-         missing backend at write time, so the other variants stay installable.
-      11. Whether install() skips the frame and everything it calls, until
-         uninstall(). Set on a frame a precompile capture serves as plain
-         Python: its variants inlined its Python callees, which hold no entries
-         of their own.
-      12. Whether Dynamo gave up on the frame during capture and skipped it for
-         the rest of the capture, for any of its soft reasons: an
-         ``Unsupported`` or ``UserError`` raised for the whole code object (a
-         graph break it could not resume from, such as one inside a loop, a
-         ``torch._dynamo.skip_frame()`` call, or an entry generator, which it
-         refuses to trace: a callee generator is refused before it gets an
-         entry, or a backend that failed on the graph with an error Dynamo
-         falls back on, such as ``DynamicOutputShapeException``), or a
-         ``SkipFrame``: a backend that declined the graph, or,
-         outside a precompile capture (which allows empty graphs), a frame that
-         traced no ops. A compile error ``suppress_errors=True`` swallows also
-         makes Dynamo skip the frame but is not flagged, so that failure stays a
-         coverage gap. A frame with no variants is skipped at install like a
-         trivial one; for a frame with variants, an installed precompile
-         artifact serves them and runs a call they miss eagerly instead of
-         refusing it.
+    Serializable information for a single code object in dynamo: everything
+    needed to restore the execution of its compiled code.
     """
 
+    # The "original" code object, which serves as the entry point for eager
+    # execution, i.e. the code only executed when there's no cache entry hit.
     python_code: SerializedCode
+    # The python module name this code object belongs to, for identifying the
+    # enclosing global scope to inject compiled and resume functions.
     python_module: str
+    # The function names pointing to this code object. There could be multiple
+    # function objects pointing to the same code such as recursive functions.
     function_names: list[_FunctionId]
+    # The guarded code that eval frame dispatches to.
     guarded_codes: list[_GuardedCodeCacheEntry]
+    # The module aliases the compiled code reads, mapped to the names of the
+    # modules they stand for, unioned from all compiled branches.
     import_sources: dict[str, str]
+    # The "backends" (compiled fx graph) unioned from all compiled branches.
     backend_ids: list[_BackendId]
+    # The path used to access the original code object users defined. A code
+    # object can be accessed by "{python_module}.{function_name}.{code_source}".
     code_source: str | None
+    # Whether the function is installed to global scope.
     install_to_global: bool
+    # Whether the function has a compile id.
     has_compile_id: bool = False
+    # Whether the entry currently has nothing installable: every compile of it
+    # was bypassed (its guards could not be serialized), or a backend artifact
+    # was missing when the package was saved. install() then leaves the frame
+    # to be traced fresh rather than skipping it as trivial. Cleared once a
+    # compile records a guarded code. The save-time writer,
+    # PrecompileCacheEntry.from_cache_entry, flags the whole entry when any one
+    # of its backend artifacts is missing; CompilePackage.initialize then loads
+    # it without its stale guarded codes and backend ids, every variant of that
+    # code object included, since install() would have used none.
+    # TODO(#196773): prune only the guarded codes whose bytecode names the
+    # missing backend at write time, so the other variants stay installable.
     bypassed: bool = False
+    # Whether install() skips the frame and everything it calls, until
+    # uninstall(). Set on a frame a precompile capture serves as plain Python:
+    # its variants inlined its Python callees, which hold no entries of their
+    # own.
     skip_recursive: bool = False
+    # Whether Dynamo gave up on the frame during capture and skipped it for the
+    # rest of the capture, for any of its soft reasons: an ``Unsupported`` or
+    # ``UserError`` raised for the whole code object (a graph break it could
+    # not resume from, such as one inside a loop, a
+    # ``torch._dynamo.skip_frame()`` call, or an entry generator, which it
+    # refuses to trace: a callee generator is refused before it gets an entry,
+    # or a backend that failed on the graph with an error Dynamo falls back on,
+    # such as ``DynamicOutputShapeException``), or a ``SkipFrame``: a backend
+    # that declined the graph, or, outside a precompile capture (which allows
+    # empty graphs), a frame that traced no ops. A compile error
+    # ``suppress_errors=True`` swallows also makes Dynamo skip the frame but is
+    # not flagged, so that failure stays a coverage gap. A frame with no
+    # variants is skipped at install like a trivial one; for a frame with
+    # variants, an installed precompile artifact serves them and runs a call
+    # they miss eagerly instead of refusing it.
     eager_fallback: bool = False
 
     def without_compiled_code(self) -> "_DynamoCodeCacheEntry":
