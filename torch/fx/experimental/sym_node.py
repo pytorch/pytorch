@@ -21,7 +21,7 @@ import math
 import operator
 import sys
 from functools import lru_cache, update_wrapper
-from typing import Any, overload, TYPE_CHECKING
+from typing import Any, cast, overload, TYPE_CHECKING
 
 import torch
 import torch._logging.structured as structured
@@ -1377,6 +1377,47 @@ def _sympy_is_non_overlapping_and_dense_indicator(
     from torch.utils._sympy.functions import IsNonOverlappingAndDenseIndicator
 
     return IsNonOverlappingAndDenseIndicator(*sizes, *strides)
+
+
+def elementwise_output_stride(*args: Any) -> int | SymInt:
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode, handle_sym_dispatch
+    from torch.utils._sympy.functions import (
+        _eval_elementwise_output_stride,
+        ElementwiseOutputStride,
+    )
+
+    for arg in args:
+        if isinstance(arg, SymInt):
+            node = arg.node
+            if get_proxy_mode():
+                return cast(
+                    int | SymInt,
+                    wrap_node(
+                        to_node(
+                            node,
+                            handle_sym_dispatch(elementwise_output_stride, args, {}),
+                        )
+                    ),
+                )
+            nodes = [to_node(node, value) for value in args]
+            hints = [value.hint for value in nodes]
+            hint = (
+                _eval_elementwise_output_stride(*cast(list[int], hints))
+                if all(value is not None for value in hints)
+                else None
+            )
+            return cast(
+                int | SymInt,
+                wrap_node(
+                    SymNode(
+                        ElementwiseOutputStride(*(value.expr for value in nodes)),
+                        node.shape_env,
+                        int,
+                        hint,
+                    )
+                ),
+            )
+    return _eval_elementwise_output_stride(*args)
 
 
 sizes_strides_methods = {
