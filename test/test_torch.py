@@ -3348,10 +3348,12 @@ class TestTorchDeviceType(TestCase):
     def test_cumsum_cumprod_outer_dim(self, device, dtype):
         # On MI350 and MI450, scans along a non-last dim of at least 32 rows (16 on MI450) run a
         # tiled kernel that splits long columns into chunks. These shapes cover narrow and wide
-        # tiles, partial tiles, several outer rows and chunked columns. On MI350 the one-element
-        # offset makes 1- and 2-byte tiles be copied an element at a time, as are the odd-width rows
-        # of (200, 301) for every dtype; only (40, 1024), and (32, 5) for 1-byte types, then fall
-        # back to the stock kernel.
+        # tiles, partial tiles, several outer rows and chunked columns. On MI350, tiles are copied an
+        # element at a time when the rows are not a whole number of 16-byte vectors, as in most of
+        # these shapes, and for 1- and 2-byte types also one element into their storage. There, the
+        # shapes of fewer than 32 rows, (32, 5) for 1-byte types, and (40, 1024) for 8-byte types and
+        # for 1- and 2-byte types under the offset run the stock kernel; on MI450 only (16, 5) for
+        # 1-byte types does. c128 always does.
         cases = [
             ((16, 5), 0),
             ((32, 5), 0),
@@ -3370,6 +3372,7 @@ class TestTorchDeviceType(TestCase):
         self._check_cumsum_cumprod_outer_dim(device, dtype, cases)
 
     @onlyCUDA
+    @skipIfTorchInductor("inductor lowers cumsum / cumprod itself; this tests the ATen kernels")
     @skipCUDAIfNotRocm
     @runOnRocmArch(MI350_ARCH + MI450_ARCH)
     @dtypes(*all_types_and(torch.half, torch.bfloat16, torch.cfloat))

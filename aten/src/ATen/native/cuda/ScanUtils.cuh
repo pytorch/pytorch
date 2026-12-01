@@ -1291,9 +1291,11 @@ constexpr int64_t kLargeRowMinRows = 128;
 constexpr int64_t kHugeRowBytesPerSM = 4096;
 constexpr int64_t kHugeRowMinRows = 256;
 // Of 1- and 8-byte elements, and of rows copied an element at a time (below), it is also faster
-// from kMidRowBytesPerSM on columns shorter than kMidRowMinRows; so it is of 4-byte elements from
-// kMaxRowBytesPerSM8 to twice that. It is faster on columns of any length of 8-byte elements from
-// kMaxRowBytesPerSM8, and of 4-byte elements copied an element at a time from kMaxRowBytesPerSM4.
+// from kMidRowBytesPerSM to kHugeRowBytesPerSM on columns shorter than kMidRowMinRows; so it is of
+// 4-byte elements from kMaxRowBytesPerSM8 to twice that. It is faster on columns of any length of
+// 8-byte elements from kMaxRowBytesPerSM8, and of 4-byte elements copied an element at a time from
+// kMaxRowBytesPerSM4. The minimums follow the measured crossovers, so they do not grow steadily
+// with the plane: for 1-byte rows copied an element at a time they are 128, 768, 384, then 256.
 constexpr int64_t kMidRowBytesPerSM = 2048;
 constexpr int64_t kMidRowMinRows = 384;
 constexpr int64_t kMaxRowBytesPerSM8 = 8192;
