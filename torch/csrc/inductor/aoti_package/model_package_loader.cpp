@@ -735,7 +735,9 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
     const bool run_single_threaded,
     const size_t num_runners,
     const c10::DeviceIndex device_index,
-    const bool use_stream_affinity)
+    const bool use_stream_affinity,
+    const bool static_inputs,
+    const bool update_addresses)
     : runner_(nullptr), metadata_{} {
   validate_stream_affinity_configuration(
       run_single_threaded, use_stream_affinity);
@@ -962,6 +964,15 @@ AOTIModelPackageLoader::AOTIModelPackageLoader(
   if (use_stream_affinity) {
     runner_->set_use_stream_affinity(true);
   }
+  TORCH_CHECK(
+      !(static_inputs && update_addresses),
+      "static_inputs and update_addresses are exclusive");
+  if (static_inputs) {
+    runner_->set_static_inputs(true);
+  }
+  if (update_addresses) {
+    runner_->set_update_addresses(true);
+  }
 }
 
 AOTIModelPackageLoader::~AOTIModelPackageLoader() {
@@ -999,6 +1010,22 @@ std::vector<at::Tensor> AOTIModelPackageLoader::run_with_lazy_cuda_graphs(
     const std::vector<at::Tensor>& inputs,
     void* stream_handle) {
   return runner_->run_with_lazy_cuda_graphs(inputs, stream_handle);
+}
+
+void AOTIModelPackageLoader::capture_cuda_graphs_on_instance(
+    size_t instance,
+    const std::vector<at::Tensor>& inputs,
+    void* stream_handle) {
+  runner_->capture_cuda_graphs_on_instance(instance, inputs, stream_handle);
+}
+
+std::vector<at::Tensor> AOTIModelPackageLoader::
+    run_with_cuda_graphs_on_instance(
+        size_t instance,
+        const std::vector<at::Tensor>& inputs,
+        void* stream_handle) {
+  return runner_->run_with_cuda_graphs_on_instance(
+      instance, inputs, stream_handle);
 }
 
 std::unordered_map<std::string, std::string> AOTIModelPackageLoader::

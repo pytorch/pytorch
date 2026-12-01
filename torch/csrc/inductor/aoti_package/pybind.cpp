@@ -18,14 +18,18 @@ class AOTIModelPackageLoaderPybind : public AOTIModelPackageLoader {
       const bool run_single_threaded,
       const size_t num_runners,
       const c10::DeviceIndex device_index,
-      const bool use_stream_affinity)
+      const bool use_stream_affinity,
+      const bool static_inputs,
+      const bool update_addresses)
       : AOTIModelPackageLoader(
             model_package_path,
             model_name,
             run_single_threaded,
             num_runners,
             device_index,
-            use_stream_affinity) {}
+            use_stream_affinity,
+            static_inputs,
+            update_addresses) {}
 
   py::list boxed_run(py::list& inputs, void* stream_handle = nullptr) {
     std::vector<at::Tensor> input_tensors;
@@ -59,13 +63,17 @@ void initAOTIPackageBindings(PyObject* module) {
               const bool,
               const size_t,
               const c10::DeviceIndex,
+              const bool,
+              const bool,
               const bool>(),
           py::arg("model_package_path"),
           py::arg("model_name") = "model",
           py::arg("run_single_threaded") = false,
           py::arg("num_runners") = 1,
           py::arg("device_index") = -1,
-          py::arg("use_stream_affinity") = false)
+          py::arg("use_stream_affinity") = false,
+          py::arg("static_inputs") = false,
+          py::arg("update_addresses") = false)
       .def("get_metadata", &AOTIModelPackageLoaderPybind::get_metadata)
       .def(
           "run",
@@ -80,6 +88,18 @@ void initAOTIPackageBindings(PyObject* module) {
       .def(
           "run_with_lazy_cuda_graphs",
           &AOTIModelPackageLoaderPybind::run_with_lazy_cuda_graphs,
+          py::arg("inputs"),
+          py::arg("stream_handle") = nullptr)
+      .def(
+          "capture_cuda_graphs_on_instance",
+          &AOTIModelPackageLoaderPybind::capture_cuda_graphs_on_instance,
+          py::arg("instance"),
+          py::arg("inputs"),
+          py::arg("stream_handle") = nullptr)
+      .def(
+          "run_with_cuda_graphs_on_instance",
+          &AOTIModelPackageLoaderPybind::run_with_cuda_graphs_on_instance,
+          py::arg("instance"),
           py::arg("inputs"),
           py::arg("stream_handle") = nullptr)
       .def("get_call_spec", &AOTIModelPackageLoaderPybind::get_call_spec)

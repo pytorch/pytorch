@@ -46,6 +46,19 @@ class AOTInductorModel : public AOTInductorModelBase<AOTInductorModel> {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor);
 
+#ifdef USE_CUDA
+  // Defined only with aot_inductor.cudagraphs_update_addresses, for the
+  // container's update-addresses mode. Rewrites, in the updater's launch
+  // records, the kernel arguments that point into the inputs that moved since
+  // the last replay.
+  void _update_input_addresses(CudaGraphUpdater& updater);
+  // Why the model can't use the update-addresses mode, e.g. a library call
+  // reads an input, or null.
+  static const char* cuda_graph_update_addresses_refusal();
+  // The inputs the model mutates, or null.
+  static const char* cuda_graph_mutated_inputs();
+#endif // USE_CUDA
+
   template <typename Inputs, typename Outputs>
   Outputs run_impl_minimal_arrayref_interface(
       const Inputs& inputs,

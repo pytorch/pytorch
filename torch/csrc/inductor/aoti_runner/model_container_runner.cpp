@@ -239,6 +239,26 @@ consider rebuild your model with the latest AOTInductor.");
     // so.
     run_with_lazy_cuda_graphs_func_ = nullptr;
   }
+  // Only models compiled with aot_inductor.cudagraphs export these; the
+  // static-inputs methods say so.
+  auto optional_symbol = [&](const char* name) -> void* {
+    try {
+      return model_so_->sym(name);
+    } catch (const at::DynamicLibraryError&) {
+      return nullptr;
+    }
+  };
+  set_cuda_graph_io_mode_func_ =
+      reinterpret_cast<decltype(set_cuda_graph_io_mode_func_)>(
+          optional_symbol("AOTInductorModelContainerSetCudaGraphIOMode"));
+  capture_cuda_graphs_on_instance_func_ =
+      reinterpret_cast<decltype(capture_cuda_graphs_on_instance_func_)>(
+          optional_symbol(
+              "AOTInductorModelContainerCaptureCudaGraphsOnInstance"));
+  run_with_cuda_graphs_on_instance_func_ =
+      reinterpret_cast<decltype(run_with_cuda_graphs_on_instance_func_)>(
+          optional_symbol(
+              "AOTInductorModelContainerRunWithCudaGraphsOnInstance"));
 
   // Hack to find the json file name from the model so file
   size_t lastindex = model_so_path.find_last_of('.');
@@ -467,6 +487,128 @@ std::vector<at::Tensor> AOTIModelContainerRunner::run_with_lazy_cuda_graphs(
   std::vector<AtenTensorHandle> input_handles =
       torch::aot_inductor::unsafe_alloc_new_handles_from_tensors(inputs);
   return run_with_lazy_cuda_graphs_impl(input_handles, stream_handle);
+}
+
+namespace {
+constexpr const char* kStaticInputsUnavailable =
+    "The static-inputs CUDA graph I/O mode is unavailable. Rebuild the model "
+    "with the latest AOTInductor and aot_inductor.cudagraphs=True.";
+} // namespace
+
+void AOTIModelContainerRunner::set_static_inputs(bool static_inputs) {
+  TORCH_CHECK(
+      model_so_ != nullptr,
+      "CUDA graphs are unavailable for custom AOTI device runners");
+  // As for run_with_lazy_cuda_graphs().
+  TORCH_CHECK(
+      !static_inputs || !run_single_threaded_,
+      "static_inputs isn't supported when run_single_threaded is true");
+  TORCH_CHECK(
+      set_cuda_graph_io_mode_func_ != nullptr, kStaticInputsUnavailable);
+  call_model("set_cuda_graph_io_mode_func_(...)", [&] {
+    return set_cuda_graph_io_mode_func_(
+        container_handle_,
+        static_inputs ? AOTI_CUDA_GRAPH_IO_STATIC_INPUTS
+                      : AOTI_CUDA_GRAPH_IO_COPY);
+  });
+}
+
+void AOTIModelContainerRunner::set_update_addresses(bool update_addresses) {
+  TORCH_CHECK(
+      model_so_ != nullptr,
+      "CUDA graphs are unavailable for custom AOTI device runners");
+  TORCH_CHECK(
+      !update_addresses || !run_single_threaded_,
+      "update_addresses isn't supported when run_single_threaded is true");
+  TORCH_CHECK(
+      set_cuda_graph_io_mode_func_ != nullptr, kStaticInputsUnavailable);
+  call_model("set_cuda_graph_io_mode_func_(...)", [&] {
+    return set_cuda_graph_io_mode_func_(
+        container_handle_,
+        update_addresses ? AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES
+                         : AOTI_CUDA_GRAPH_IO_COPY);
+  });
+}
+
+void AOTIModelContainerRunner::capture_cuda_graphs_on_instance(
+    size_t instance,
+    const std::vector<at::Tensor>& inputs,
+    void* stream_handle) {
+  RECORD_USER_SCOPE(
+      "AOTIModelContainerRunner::capture_cuda_graphs_on_instance");
+  TORCH_CHECK(
+      model_so_ != nullptr,
+      "CUDA graphs are unavailable for custom AOTI device runners");
+  std::vector<AtenTensorHandle> input_handles =
+      torch::aot_inductor::unsafe_alloc_new_handles_from_tensors(inputs);
+  capture_cuda_graphs_on_instance_impl(instance, input_handles, stream_handle);
+}
+
+void AOTIModelContainerRunner::capture_cuda_graphs_on_instance_impl(
+    size_t instance,
+    std::vector<AtenTensorHandle>& input_handles,
+    void* stream_handle) {
+  auto free_unstolen_input_handles = c10::make_scope_exit([&input_handles]() {
+    torch::aot_inductor::free_unstolen_handles(input_handles);
+  });
+  TORCH_CHECK(
+      capture_cuda_graphs_on_instance_func_ != nullptr,
+      kStaticInputsUnavailable);
+  call_model("capture_cuda_graphs_on_instance_func_(...)", [&] {
+    return capture_cuda_graphs_on_instance_func_(
+        container_handle_,
+        instance,
+        input_handles.data(),
+        input_handles.size(),
+        reinterpret_cast<AOTInductorStreamHandle>(stream_handle),
+        proxy_executor_handle_);
+  });
+}
+
+std::vector<at::Tensor> AOTIModelContainerRunner::
+    run_with_cuda_graphs_on_instance(
+        size_t instance,
+        const std::vector<at::Tensor>& inputs,
+        void* stream_handle) {
+  RECORD_USER_SCOPE(
+      "AOTIModelContainerRunner::run_with_cuda_graphs_on_instance");
+  TORCH_CHECK(
+      model_so_ != nullptr,
+      "CUDA graphs are unavailable for custom AOTI device runners");
+  ScopedObserverEvent observer_event(
+      observer(), AOTIContainerEvent::kInference, {});
+  std::vector<AtenTensorHandle> input_handles =
+      torch::aot_inductor::unsafe_alloc_new_handles_from_tensors(inputs);
+  return run_with_cuda_graphs_on_instance_impl(
+      instance, input_handles, stream_handle);
+}
+
+std::vector<at::Tensor> AOTIModelContainerRunner::
+    run_with_cuda_graphs_on_instance_impl(
+        size_t instance,
+        std::vector<AtenTensorHandle>& input_handles,
+        void* stream_handle) {
+  return call_run_func(
+      input_handles,
+      "run_with_cuda_graphs_on_instance_func_(...)",
+      [&](AtenTensorHandle* inputs,
+          size_t num_inputs,
+          AtenTensorHandle* output_handles,
+          size_t num_outputs) {
+        // Checked here, so that call_run_func frees the input handles.
+        TORCH_CHECK(
+            run_with_cuda_graphs_on_instance_func_ != nullptr,
+            kStaticInputsUnavailable);
+        return run_with_cuda_graphs_on_instance_func_(
+            container_handle_,
+            instance,
+            inputs,
+            num_inputs,
+            output_handles,
+            num_outputs,
+            reinterpret_cast<AOTInductorStreamHandle>(stream_handle),
+            proxy_executor_handle_);
+      });
 }
 
 std::unordered_map<std::string, std::string> AOTIModelContainerRunner::

@@ -754,13 +754,51 @@ class AOTICompiledModel:
         """
         return self._run(self.loader.run_with_lazy_cuda_graphs, args, kwargs)
 
-    def _run(self, run_fn, args, kwargs):  # type: ignore[no-untyped-def]
+    def capture_cuda_graphs_on_instance(self, instance: int, *args, **kwargs) -> None:  # type: ignore[no-untyped-def]
+        """
+        For a model loaded with ``static_inputs=True``: runs model instance
+        ``instance`` eagerly once on these inputs, then captures a CUDA graph
+        on the input tensors themselves, for
+        ``run_with_cuda_graphs_on_instance``. The inputs are static: they must
+        stay allocated, and later calls of this graph must pass the same
+        tensors, refilled in place. Graphs are only captured here: capture one
+        per input layout (dtypes, sizes and strides) you serve, at load,
+        largest first, and run other layouts by calling the model.
+        ``AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS`` doesn't apply. With
+        ``update_addresses=True``, later calls may pass other tensors of the
+        same layouts instead, and the inputs need not stay allocated.
+        """
+        capture = self.loader.capture_cuda_graphs_on_instance
+        self._run(lambda inputs: capture(instance, inputs), args, kwargs, False)
+
+    def run_with_cuda_graphs_on_instance(self, instance: int, *args, **kwargs):  # type: ignore[no-untyped-def]
+        """
+        For a model loaded with ``static_inputs=True``: replays the CUDA graph
+        that ``capture_cuda_graphs_on_instance`` captured on model instance
+        ``instance`` for these inputs, reading and writing them in place, with
+        no copies. Raises, naming the input, unless every input's address,
+        dtype, sizes and strides match the capture of one of the instance's
+        graphs; it never runs eagerly or replays on stale inputs. The outputs
+        belong to the graph and stay valid only until the instance's next
+        call, which may overwrite them; work still reading them must be
+        ordered before that call. Each instance takes one caller at a time.
+
+        With ``update_addresses=True``, the inputs may be at other addresses
+        than at capture, as long as each is as 16-byte aligned: AOTI first
+        points the captured kernels at them, with no copies.
+        """
+        run = self.loader.run_with_cuda_graphs_on_instance
+        return self._run(lambda inputs: run(instance, inputs), args, kwargs)
+
+    def _run(self, run_fn, args, kwargs, outputs=True):  # type: ignore[no-untyped-def]
         call_spec = self.loader.get_call_spec()
         in_spec = pytree.treespec_loads(call_spec[0])
         out_spec = pytree.treespec_loads(call_spec[1])
         flat_inputs = pytree.tree_flatten((args, reorder_kwargs(kwargs, in_spec)))[0]
         flat_inputs = [x for x in flat_inputs if isinstance(x, torch.Tensor)]
         flat_outputs = run_fn(flat_inputs)
+        if not outputs:
+            return None
         return pytree.tree_unflatten(flat_outputs, out_spec)
 
     def get_metadata(self) -> dict[str, str]:
@@ -1064,6 +1102,8 @@ def _load_aoti(
     num_runners: int,
     device_idx: int,
     use_stream_affinity: bool = False,
+    static_inputs: bool = False,
+    update_addresses: bool = False,
 ) -> AOTICompiledModel:
     loaded_metadata = torch._C._aoti.AOTIModelPackageLoader.load_metadata_from_package(  # type: ignore[attr-defined]
         file, model_name
@@ -1077,6 +1117,8 @@ def _load_aoti(
             num_runners,
             device_idx,
             use_stream_affinity,
+            static_inputs,
+            update_addresses,
         )
     )
 
@@ -1108,6 +1150,8 @@ def load_pt2(
     device_index: int = -1,
     load_weights_from_disk: bool = False,
     use_stream_affinity: bool = False,
+    static_inputs: bool = False,
+    update_addresses: bool = False,
 ) -> PT2ArchiveContents:  # type: ignore[type-arg]
     """
     Loads all the artifacts previously saved with ``package_pt2``.
@@ -1133,6 +1177,16 @@ def load_pt2(
         use_stream_affinity (bool): Whether each non-null device stream should
             retain a stable model instance. This is intended for controlled
             multi-stream benchmarking and can reduce host-side pipelining.
+
+        static_inputs (bool): Whether the model runs as CUDA graphs on static
+            inputs, through ``capture_cuda_graphs_on_instance`` and
+            ``run_with_cuda_graphs_on_instance``; see those methods of the
+            returned model for the contract. Requires a CUDA model compiled
+            with ``aot_inductor.cudagraphs=True``.
+
+        update_addresses (bool): Like ``static_inputs``, but graphs replay on
+            inputs of the captured layouts at any address; see
+            ``torch._inductor.aoti_load_package``.
 
     Returns:
         A ``PT2ArchiveContents`` object which contains all the objects in the PT2.
@@ -1214,6 +1268,8 @@ def load_pt2(
                         num_runners,
                         device_index,
                         use_stream_affinity,
+                        static_inputs,
+                        update_addresses,
                     )
                     for model_name in aoti_model_names
                 }
@@ -1228,6 +1284,8 @@ def load_pt2(
                 num_runners,
                 device_index,
                 use_stream_affinity,
+                static_inputs,
+                update_addresses,
             )
             for model_name in aoti_model_names
         }

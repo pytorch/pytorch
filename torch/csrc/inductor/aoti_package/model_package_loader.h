@@ -14,7 +14,13 @@ class TORCH_API AOTIModelPackageLoader {
       const bool run_single_threaded = false,
       const size_t num_runners = 1,
       const c10::DeviceIndex device_index = -1,
-      const bool use_stream_affinity = false);
+      const bool use_stream_affinity = false,
+      // Runs the model as CUDA graphs on static inputs; see
+      // AOTIModelContainerRunner::set_static_inputs().
+      const bool static_inputs = false,
+      // Or on inputs that keep their layouts but may move; see
+      // AOTIModelContainerRunner::set_update_addresses().
+      const bool update_addresses = false);
   ~AOTIModelPackageLoader();
 
   AOTIModelContainerRunner* get_runner();
@@ -32,6 +38,18 @@ class TORCH_API AOTIModelPackageLoader {
   // Runs the model as CUDA graphs; see
   // AOTInductorModelContainerRunWithLazyCudaGraphs.
   std::vector<at::Tensor> run_with_lazy_cuda_graphs(
+      const std::vector<at::Tensor>& inputs,
+      void* stream_handle = nullptr);
+
+  // Static-inputs CUDA graphs; see
+  // AOTIModelContainerRunner::capture_cuda_graphs_on_instance() and
+  // run_with_cuda_graphs_on_instance().
+  void capture_cuda_graphs_on_instance(
+      size_t instance,
+      const std::vector<at::Tensor>& inputs,
+      void* stream_handle = nullptr);
+  std::vector<at::Tensor> run_with_cuda_graphs_on_instance(
+      size_t instance,
       const std::vector<at::Tensor>& inputs,
       void* stream_handle = nullptr);
 

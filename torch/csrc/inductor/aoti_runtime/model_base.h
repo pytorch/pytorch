@@ -1789,60 +1789,64 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor,
       std::optional<int64_t> max_graphs) {
-    AOTI_RUNTIME_CHECK(
-        cudagraphs_,
-        "Running as CUDA graphs requires compiling the model with "
-        "aot_inductor.cudagraphs=True");
-    if (!run_finished_) {
-      cudaEvent_t run_finished = nullptr;
-      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
-      run_finished_.emplace(run_finished);
-    }
-    if (!cudagraph_manager_) {
-      CudaGraphOptions options;
-      if (max_graphs) {
-        options.max_graphs = *max_graphs;
-      }
-      // Created, and destroyed, only here, so models compiled without
-      // aot_inductor.cudagraphs don't reference the CUDA graph shim
-      // functions through ~CudaGraphManager.
-      cudagraph_manager_ = CudaGraphManagerPtr(
-          new CudaGraphManager(device_idx_, options),
-          [](CudaGraphManager* manager) { delete manager; });
-    }
-
+    auto& manager = cuda_graph_manager(max_graphs, /*static_inputs=*/false);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
-    std::vector<AtenTensorHandle> borrowed_inputs;
-    borrowed_inputs.reserve(inputs.size());
-    for (const auto& input : inputs) {
-      borrowed_inputs.push_back(input.get());
-    }
-    auto* model = static_cast<Model*>(this);
-    // run_impl steals the inputs the manager only lends, so it gets new
-    // handles; it nulls each one it steals, so the rest are freed on error.
-    auto region = [&](AtenTensorHandle* region_inputs,
-                      AtenTensorHandle* region_outputs,
-                      cudaStream_t region_stream) {
-      std::vector<AtenTensorHandle> raw_inputs(borrowed_inputs.size(), nullptr);
-      try {
-        for (size_t i = 0; i < raw_inputs.size(); ++i) {
-          AOTI_TORCH_ERROR_CODE_CHECK(
-              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
-        }
-        model->run_impl(
-            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
-      } catch (...) {
-        for (auto handle : raw_inputs) {
-          if (handle != nullptr) {
-            aoti_torch_delete_tensor_object(handle);
-          }
-        }
-        throw;
-      }
-    };
-    cudagraph_manager_->run(
-        region,
+    auto borrowed_inputs = borrow(inputs);
+    manager.run(
+        cuda_graph_region(proxy_executor),
+        borrowed_inputs.data(),
+        borrowed_inputs.size(),
+        output_handles,
+        num_outputs(),
+        stream);
+    AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
+  }
+
+  // Static-inputs mode, or the update-addresses mode given the model's
+  // _update_input_addresses: runs the model eagerly once on the inputs and
+  // captures a CUDA graph on them; see
+  // AOTInductorModelContainerCaptureCudaGraphsOnInstance.
+  void capture_cuda_graphs_with_static_inputs(
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    auto& manager = cuda_graph_manager(
+        std::nullopt, /*static_inputs=*/true, update_input_addresses);
+    auto inputs =
+        steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
+    auto borrowed_inputs = borrow(inputs);
+    manager.capture_static(
+        cuda_graph_region(proxy_executor),
+        borrowed_inputs.data(),
+        borrowed_inputs.size(),
+        num_outputs(),
+        stream);
+    AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
+  }
+
+  // Static-inputs mode, or the update-addresses mode given the model's
+  // _update_input_addresses: replays the CUDA graph captured for the inputs;
+  // see AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  void run_with_static_input_cuda_graphs(
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      AtenTensorHandle* output_handles, // array for writing output
+                                        // AtenTensorHandle; handles will be
+                                        // stolen by the caller; the array
+                                        // itself is borrowed
+      DeviceStreamType stream,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    auto& manager = cuda_graph_manager(
+        std::nullopt, /*static_inputs=*/true, update_input_addresses);
+    auto inputs =
+        steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
+    auto borrowed_inputs = borrow(inputs);
+    manager.replay_static(
         borrowed_inputs.data(),
         borrowed_inputs.size(),
         output_handles,
@@ -2558,6 +2562,85 @@ class AOTInductorModelBase {
   using CudaGraphManagerPtr =
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
   CudaGraphManagerPtr cudagraph_manager_{nullptr, nullptr};
+
+  // The instance's CudaGraphManager, created on first use with max_graphs,
+  // and again if a manager of the other I/O mode holds no graphs yet.
+  CudaGraphManager& cuda_graph_manager(
+      std::optional<int64_t> max_graphs,
+      bool static_inputs,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    bool update_addresses = static_cast<bool>(update_input_addresses);
+    AOTI_RUNTIME_CHECK(
+        cudagraphs_,
+        "Running as CUDA graphs requires compiling the model with "
+        "aot_inductor.cudagraphs=True");
+    if (!run_finished_) {
+      cudaEvent_t run_finished = nullptr;
+      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
+      run_finished_.emplace(run_finished);
+    }
+    if (cudagraph_manager_ &&
+        (cudagraph_manager_->static_inputs() != static_inputs ||
+         cudagraph_manager_->update_addresses() != update_addresses)) {
+      AOTI_RUNTIME_CHECK(
+          cudagraph_manager_->num_graphs() == 0,
+          "The CUDA graph I/O mode can't change once graphs are captured");
+      cudagraph_manager_.reset();
+    }
+    if (!cudagraph_manager_) {
+      CudaGraphOptions options;
+      if (max_graphs) {
+        options.max_graphs = *max_graphs;
+      }
+      options.static_inputs = static_inputs;
+      options.update_addresses = update_addresses;
+      options.update_input_addresses = update_input_addresses;
+      // Created, and destroyed, only here, so models compiled without
+      // aot_inductor.cudagraphs don't reference the CUDA graph shim
+      // functions through ~CudaGraphManager.
+      cudagraph_manager_ = CudaGraphManagerPtr(
+          new CudaGraphManager(device_idx_, options),
+          [](CudaGraphManager* manager) { delete manager; });
+    }
+    return *cudagraph_manager_;
+  }
+
+  static std::vector<AtenTensorHandle> borrow(
+      const std::vector<RAIIAtenTensorHandle>& inputs) {
+    std::vector<AtenTensorHandle> borrowed;
+    borrowed.reserve(inputs.size());
+    for (const auto& input : inputs) {
+      borrowed.push_back(input.get());
+    }
+    return borrowed;
+  }
+
+  // The model as a region for the CudaGraphManager. run_impl steals the
+  // inputs the manager only lends, so it gets new handles; it nulls each one
+  // it steals, so the rest are freed on error.
+  auto cuda_graph_region(AOTIProxyExecutorHandle proxy_executor) {
+    return [this, proxy_executor](
+               AtenTensorHandle* region_inputs,
+               AtenTensorHandle* region_outputs,
+               cudaStream_t region_stream) {
+      std::vector<AtenTensorHandle> raw_inputs(num_inputs(), nullptr);
+      try {
+        for (size_t i = 0; i < raw_inputs.size(); ++i) {
+          AOTI_TORCH_ERROR_CODE_CHECK(
+              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
+        }
+        static_cast<Model*>(this)->run_impl(
+            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
+      } catch (...) {
+        for (auto handle : raw_inputs) {
+          if (handle != nullptr) {
+            aoti_torch_delete_tensor_object(handle);
+          }
+        }
+        throw;
+      }
+    };
+  }
 #endif // USE_CUDA
 };
 

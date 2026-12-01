@@ -111,6 +111,26 @@ void initAOTIRunnerBindings(PyObject* module) {
           &AOTIModelContainerRunnerCuda::run_with_lazy_cuda_graphs,
           py::arg("inputs"),
           py::arg("stream_handle") = nullptr)
+      .def(
+          "set_static_inputs",
+          &AOTIModelContainerRunnerCuda::set_static_inputs,
+          py::arg("static_inputs"))
+      .def(
+          "set_update_addresses",
+          &AOTIModelContainerRunnerCuda::set_update_addresses,
+          py::arg("update_addresses"))
+      .def(
+          "capture_cuda_graphs_on_instance",
+          &AOTIModelContainerRunnerCuda::capture_cuda_graphs_on_instance,
+          py::arg("instance"),
+          py::arg("inputs"),
+          py::arg("stream_handle") = nullptr)
+      .def(
+          "run_with_cuda_graphs_on_instance",
+          &AOTIModelContainerRunnerCuda::run_with_cuda_graphs_on_instance,
+          py::arg("instance"),
+          py::arg("inputs"),
+          py::arg("stream_handle") = nullptr)
       .def("get_call_spec", &AOTIModelContainerRunnerCuda::get_call_spec)
       .def(
           "get_constant_names_to_original_fqns",
