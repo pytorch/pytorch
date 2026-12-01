@@ -5913,7 +5913,8 @@ def pad(
             For ``int64`` and ``uint64`` inputs an integer ``value`` is used
             exactly. Under ``torch.jit.script``, ``torch.compile``,
             ``torch.export`` and the C++ API it is converted to ``double``
-            first, so integers with magnitude above ``2**53`` are rounded.
+            first, so integers with magnitude above ``2**53`` can be rounded.
+            JIT tracing also uses this conversion for fills at or above ``2**63``.
 
     Examples::
 
@@ -5956,21 +5957,25 @@ def pad(
                 )._replication_pad(input, pad)
         if (
             value is not None
+            and isinstance(input, Tensor)
             and input.dtype in (torch.int64, torch.uint64)
             and not torch.compiler.is_compiling()
             and isinstance(value, numbers.Integral)
+            and isinstance(mode, str)
             and mode == "constant"
         ):
             # _C._nn.pad takes value as a double, which rounds ints above 2**53.
             # constant_pad_nd takes a Scalar and keeps the int exact. Dynamo
             # reports a SymInt as an int and Inductor cannot lower a symbolic
-            # fill, so compiled code keeps using _C._nn.pad. The dtype check
-            # comes first because it is the most selective one, and isinstance
-            # comes before int(value) so a non-integer value is never converted.
+            # fill, so compiled code keeps using _C._nn.pad. FX can pass proxies
+            # for input or mode; leave those comparisons to the traced operator.
             fill = int(value)
             if abs(fill) > 2**53:
                 info = torch.iinfo(input.dtype)
-                if info.min <= fill <= info.max:
+                # JIT graphs can only store signed 64-bit integer constants.
+                if info.min <= fill <= info.max and (
+                    fill < 2**63 or not torch.jit.is_tracing()
+                ):
                     return torch.constant_pad_nd(input, pad, fill)
     return torch._C._nn.pad(input, pad, mode, value)
 

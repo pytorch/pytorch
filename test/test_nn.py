@@ -5965,6 +5965,11 @@ class TestConstantPadNd(TestCase):
         ])
         self.assertEqual(res, expected)
 
+    def test_pad_traced_uint64_fill_value(self):
+        x = torch.zeros(1, dtype=torch.uint64)
+        _, output = torch.jit._get_trace_graph(lambda x: F.pad(x, (0, 1), value=2**63), (x,))
+        self.assertEqual(output, torch.tensor([0, 2**63], dtype=torch.uint64))
+
     def test_preserves_memory_format(self):
         nchw_tensor = torch.rand((1, 2, 5, 3))
         nchw_padded = torch.constant_pad_nd(nchw_tensor, [1, 2], 0.5)
@@ -7434,9 +7439,7 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(F.pad(x, (0, 2), value=np.int64(v)), expected)
 
     def test_pad_int_fill_value_other_dtypes(self, device):
-        # These stay on the old path. Only the float32 and int32 cases with a
-        # fill above 2**53 get past the magnitude check and are stopped by the
-        # dtype filter in F.pad; the others never leave the magnitude check.
+        # Ordinary fills and other dtypes keep the native conversion behavior.
         for x, value, expected in (
             ([5], 3, [3, 5, 3]),
             ([False], True, [True, False, True]),
