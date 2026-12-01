@@ -55,10 +55,31 @@ PyTorch's solver (LU with pivoting) always keeps the backward error tiny, so how
 **Computers we ran on:** Two Apple M3 Pros, and an Apple M2 Max.
 
 ## How to run it
+```bash
+pip install -r requirements.txt
+cd benchmarks/linalg_mps
+python bench_solve.py
+```
 
-## Result
+Run it from inside the folder, not the from the top of the file structure.
+
+The script figures out your chip and saves a CSV named after it in this folder, for example `applem2maxTorch2.15.0.csv`. It works on Mac, Linux and Windows. Without an Appe GP it will only test the CPU.
 
 ## Is the GPU faster?
+
+[Insert plot 2 from analysis.ipybn]
+
+| Matrix size | M2 Max CPU float32 | M2 Max GPU float32 | M3 Pro CPU float32 | M3 Pro GPU float32 |
+|-------------|------|------|------|------|
+| 64   | 0.022 | 0.829 | 0.018 | 0.595 |
+| 256  | 0.197 | 2.897 | 0.163 | 1.667 |
+| 1024 | 3.822 | 12.052 | 5.657 | 6.525 |
+| 2048 | 23.680 | 27.295 | 48.246 | 17.707 |
+| 4096 | 143.854 | 66.611 | 288.032 | 53.249 |
+
+- Small matrices: the GPU is much slower. Every GPU call has a fixed startup cost of about half a millisecond or more, which is longer than the whole CPU solve.
+- Crossover: the GPU starts winning between 1024 and 2048 on the M3 Pro, and between 2048 and 4096 on the M2 Max. At 4096 the GPU is faster on the M3 Pro than the M2 max due to the M2 Max CPU being faster for bigger solves.
+- float64 on the CPU costs on about 1.4-1.8x the time of float32.
 
 ## Accuracy of the GPU
 
