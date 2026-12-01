@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,18 +40,24 @@ struct CudaGraphOptions {
   int64_t max_graphs = 8;
   // The static-inputs I/O mode (AOTI_CUDA_GRAPH_IO_STATIC_INPUTS): graphs are
   // captured with capture_static() on the caller's inputs, with no max_graphs
-  // cap.
+  // cap, and replayed with replay_static(), in place, returning the graphs'
+  // own outputs.
   bool static_inputs = false;
 };
 
 // Runs a capturable part of a model instance eagerly or as CUDA graphs, one
 // graph per input layout (dtypes, sizes, strides). The graphs share one
 // memory pool, so replays run one at a time; each copies the inputs in and
-// clones the outputs out; static-inputs graphs read and write the caller's
-// inputs in place instead. As with torch.cuda.graph, a failed capture's error
-// propagates to the caller; the key captures again on its next call. A
-// failed capture's memory stays in the pool until reset(), or until the next
-// capture if no graph exists. Unlike torch.cuda.graph, a capture doesn't
+// clones the outputs out, except in the static-inputs mode, where graphs read
+// and write the caller's inputs at the addresses they were captured with and
+// replays return views of the graph's outputs. A static-inputs graph keeps
+// only where its outputs are and gives their memory back to the pool, so the
+// next capture reuses it: the manager's graphs share about one set of
+// outputs, the largest layout's if it is captured first, and each call may
+// overwrite the outputs of the previous one. As with torch.cuda.graph, a failed
+// capture's error propagates to the caller; the key captures again on its next
+// call. A failed capture's memory stays in the pool until reset(), or until the
+// next capture if no graph exists. Unlike torch.cuda.graph, a capture doesn't
 // empty the allocator's cache first, so it can run out of memory where an
 // eager call wouldn't. Under the cudaMallocAsync allocator backend
 // (backend:cudaMallocAsync in PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF),
@@ -211,6 +218,41 @@ class CudaGraphManager {
         std::move(key), capture(fn, inputs, num_inputs, num_outputs, stream));
   }
 
+  // Static-inputs mode: replays the graph captured on `inputs`, which reads
+  // and writes them in place, and writes into `outputs` new handles to the
+  // graph's outputs, valid until the manager's next replay. Throws, naming
+  // the input, if no graph was captured with the inputs' dtypes, sizes and
+  // strides, or if an input isn't where its graph was captured with it.
+  void replay_static(
+      AtenTensorHandle* inputs,
+      size_t num_inputs,
+      AtenTensorHandle* outputs,
+      size_t num_outputs,
+      cudaStream_t stream) {
+    std::fill(outputs, outputs + num_outputs, nullptr);
+    AOTI_RUNTIME_CHECK(
+        options_.static_inputs,
+        "CudaGraphManager: replay_static() needs the static-inputs mode");
+    AOTICudaGuard device_guard(device_index_);
+    check_not_capturing(stream);
+    auto key = make_key(inputs, num_inputs);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = graphs_.find(key);
+    if (it == graphs_.end()) {
+      throw_no_static_graph(inputs, num_inputs);
+    }
+    auto& graph = *it->second;
+    for (size_t i = 0; i < num_inputs; ++i) {
+      auto address = data_address(inputs[i]);
+      AOTI_RUNTIME_CHECK(
+          address == graph.input_addresses[i],
+          std::string(kStaticInputsError) + "input " + std::to_string(i) +
+              " is at " + hex(address) + ", but its graph was captured " +
+              "with it at " + hex(graph.input_addresses[i]));
+    }
+    replay(graph, inputs, outputs, num_outputs, stream);
+  }
+
   // Drops all graphs and returns the pool's memory, including any a failed
   // capture left; the next capture starts a new pool.
   void reset() {
@@ -259,6 +301,12 @@ class CudaGraphManager {
     void* data = nullptr;
     AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_data_ptr(tensor, &data));
     return reinterpret_cast<uintptr_t>(data);
+  }
+
+  static std::string hex(uintptr_t address) {
+    std::ostringstream out;
+    out << "0x" << std::hex << address;
+    return out.str();
   }
 
   static CudaGraphOptions checked(const CudaGraphOptions& options) {
@@ -568,6 +616,58 @@ class CudaGraphManager {
     return key;
   }
 
+  static std::string describe_layout(const std::vector<int64_t>& key) {
+    auto dim = static_cast<size_t>(key[1]);
+    auto list = [&](size_t begin) {
+      std::string s = "[";
+      for (size_t d = 0; d < dim; ++d) {
+        s += (d ? ", " : "") + std::to_string(key[begin + d]);
+      }
+      return s + "]";
+    };
+    return "dtype " + std::to_string(key[0]) + ", sizes " + list(2) +
+        " and strides " + list(2 + dim);
+  }
+
+  // Names the first input whose layout differs from the graph that shares the
+  // most input layouts with the call.
+  [[noreturn]] void throw_no_static_graph(
+      AtenTensorHandle* inputs,
+      size_t num_inputs) {
+    std::string msg = std::string(kStaticInputsError) +
+        "no graph of this model instance was captured with these inputs' "
+        "dtypes, sizes and strides";
+    const Graph* closest = nullptr;
+    size_t closest_matches = 0;
+    std::vector<std::vector<int64_t>> keys;
+    for (size_t i = 0; i < num_inputs; ++i) {
+      keys.push_back(layout_key(inputs[i]));
+    }
+    for (const auto& [_, graph] : graphs_) {
+      size_t matches = 0;
+      for (size_t i = 0; i < num_inputs; ++i) {
+        matches += keys[i] == graph->input_layout_keys[i];
+      }
+      if (!closest || matches > closest_matches) {
+        closest = graph.get();
+        closest_matches = matches;
+      }
+    }
+    if (closest) {
+      for (size_t i = 0; i < num_inputs; ++i) {
+        if (keys[i] != closest->input_layout_keys[i]) {
+          msg += ": input " + std::to_string(i) + " has " +
+              describe_layout(keys[i]) + ", but the closest graph was " +
+              "captured with " + describe_layout(closest->input_layout_keys[i]);
+          break;
+        }
+      }
+    } else {
+      msg += ": capture its graphs first";
+    }
+    AOTI_RUNTIME_CHECK(false, msg);
+  }
+
   template <typename Fn>
   void run_eagerly(
       Fn& fn,
@@ -748,10 +848,35 @@ class CudaGraphManager {
               device_index == device_index_,
           "CudaGraphManager: an output of fn is not on the manager's device");
     }
-    if (!options_.static_inputs) {
+    if (options_.static_inputs) {
+      keep_output_addresses(*graph);
+    } else {
       group_output_copies(*graph);
     }
     return graph;
+  }
+
+  // Static-inputs mode, after a capture: swaps each output for a view at the
+  // same address that doesn't own it, so fn's outputs go back to the pool for
+  // the next capture to reuse, while replays keep writing them there.
+  void keep_output_addresses(Graph& graph) {
+    for (auto& output : graph.static_outputs) {
+      auto layout = layout_of(output);
+      void* data = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_data_ptr(output, &data));
+      AtenTensorHandle view = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_create_tensor_from_blob(
+          data,
+          layout.dim,
+          layout.sizes,
+          layout.strides,
+          0,
+          layout.dtype,
+          aoti_torch_device_type_cuda(),
+          device_index_,
+          &view));
+      output = RAIIAtenTensorHandle(view);
+    }
   }
 
   void replay(
@@ -773,13 +898,18 @@ class CudaGraphManager {
           cudaEventRecord(last_replay_.get(), stream), "cudaEventRecord");
     });
     OnExit cleanup([&] { delete_outputs(outputs, num_outputs); });
-    copy_inputs(graph, inputs);
+    if (!options_.static_inputs) {
+      copy_inputs(graph, inputs);
+    }
     graph.graph.replay();
-    auto clones = clone_outputs(graph);
+    auto clones = options_.static_inputs ? std::vector<RAIIAtenTensorHandle>()
+                                         : clone_outputs(graph);
+    const auto& results =
+        options_.static_inputs ? graph.static_outputs : clones;
     for (size_t i = 0; i < num_outputs; ++i) {
       if (graph.output_slots[i] != kNoOutput) {
         AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_new_tensor_handle(
-            clones[graph.output_slots[i]], &outputs[i]));
+            results[graph.output_slots[i]], &outputs[i]));
       }
     }
     record.dismiss();

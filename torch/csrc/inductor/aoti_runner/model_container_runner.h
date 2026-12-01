@@ -53,6 +53,12 @@ class TORCH_API AOTIModelContainerRunner {
       size_t instance,
       const std::vector<at::Tensor>& inputs,
       void* stream_handle = nullptr);
+  // Replays it on the same inputs. The outputs are valid until the instance's
+  // next call; see AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  std::vector<at::Tensor> run_with_cuda_graphs_on_instance(
+      size_t instance,
+      const std::vector<at::Tensor>& inputs,
+      void* stream_handle = nullptr);
 
   std::unordered_map<std::string, std::string> getConstantNamesToOriginalFQNs()
       const;
@@ -167,6 +173,11 @@ class TORCH_API AOTIModelContainerRunner {
       std::vector<AtenTensorHandle>& input_handles,
       void* stream_handle);
 
+  virtual std::vector<at::Tensor> run_with_cuda_graphs_on_instance_impl(
+      size_t instance,
+      std::vector<AtenTensorHandle>& input_handles,
+      void* stream_handle);
+
   std::unique_ptr<at::DynamicLibrary> model_so_;
   decltype(&AOTInductorModelContainerCreateWithDevice) create_func_{nullptr};
   decltype(&AOTInductorModelContainerDelete) delete_func_{nullptr};
@@ -183,6 +194,8 @@ class TORCH_API AOTIModelContainerRunner {
       set_cuda_graph_io_mode_func_{nullptr};
   decltype(&AOTInductorModelContainerCaptureCudaGraphsOnInstance)
       capture_cuda_graphs_on_instance_func_{nullptr};
+  decltype(&AOTInductorModelContainerRunWithCudaGraphsOnInstance)
+      run_with_cuda_graphs_on_instance_func_{nullptr};
   decltype(&AOTInductorModelContainerGetNumConstants) get_num_constants_func_{
       nullptr};
   decltype(&AOTInductorModelContainerGetConstantName) get_constant_name_func_{

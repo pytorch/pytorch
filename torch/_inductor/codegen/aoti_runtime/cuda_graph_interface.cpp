@@ -39,6 +39,30 @@ AOTIRuntimeError AOTInductorModelContainerCaptureCudaGraphsOnInstance(
   return AOTI_RUNTIME_SUCCESS;
 })
 
+AOTIRuntimeError AOTInductorModelContainerRunWithCudaGraphsOnInstance(
+    AOTInductorModelContainerHandle container_handle,
+    size_t instance,
+    AtenTensorHandle* input_handles, // array of input AtenTensorHandle; handles
+                                     // are stolen; the array itself is borrowed
+    size_t num_inputs,
+    AtenTensorHandle*
+        output_handles, // array for writing output AtenTensorHandle; handles
+                        // will be stolen by the caller; the array itself is
+                        // borrowed
+    size_t num_outputs,
+    AOTInductorStreamHandle stream_handle,
+    AOTIProxyExecutorHandle proxy_executor_handle) AOTI_RUNTIME_TRY({
+  auto* container = cuda_graph_container(container_handle);
+  AOTI_VECTOR_SIZE_CHECK(num_inputs, container->num_inputs(), "inputs");
+  AOTI_VECTOR_SIZE_CHECK(num_outputs, container->num_outputs(), "outputs");
+  auto stream =
+      reinterpret_cast<torch::aot_inductor::DeviceStreamType>(stream_handle);
+  AOTINoGradGuard guard;
+  container->run_with_cuda_graphs_on_instance(
+      instance, input_handles, output_handles, stream, proxy_executor_handle);
+  return AOTI_RUNTIME_SUCCESS;
+})
+
 } // extern "C"
 
 #endif // defined(USE_CUDA) && defined(AOTI_CUDA_GRAPHS)
