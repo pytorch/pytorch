@@ -4,21 +4,21 @@
 
 #include <cuda_runtime.h>
 
-#ifndef ROCM_ON_WINDOWS
+#if !defined(ROCM_ON_WINDOWS) && !defined(ROCM_NO_ROCTX)
 #if CUDART_VERSION >= 13000 || defined(TORCH_CUDA_USE_NVTX3)
 #include <nvtx3/nvtx3.hpp>
 #else // CUDART_VERSION >= 13000 || defined(TORCH_CUDA_USE_NVTX3)
 #include <nvToolsExt.h>
 #endif // CUDART_VERSION >= 13000 || defined(TORCH_CUDA_USE_NVTX3)
-#else // ROCM_ON_WINDOWS
+#else // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 #include <c10/util/Exception.h>
-#endif // ROCM_ON_WINDOWS
+#endif // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 #include <c10/cuda/CUDAException.h>
 #include <torch/csrc/utils/pybind.h>
 
 namespace torch::cuda::shared {
 
-#ifndef ROCM_ON_WINDOWS
+#if !defined(ROCM_ON_WINDOWS) && !defined(ROCM_NO_ROCTX)
 struct RangeHandle {
   nvtxRangeId_t id;
   const char* msg;
@@ -69,10 +69,10 @@ void initNvtxBindings(PyObject* module) {
   nvtx.def("deviceRangeEnd", device_nvtxRangeEnd);
 }
 
-#else // ROCM_ON_WINDOWS
+#else // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 
 static void printUnavailableWarning() {
-  TORCH_WARN_ONCE("Warning: roctracer isn't available on Windows");
+  TORCH_WARN_ONCE("Warning: roctracer isn't available");
 }
 
 static int rangePushA(const std::string&) {
@@ -119,6 +119,6 @@ void initNvtxBindings(PyObject* module) {
   nvtx.def("deviceRangeStart", deviceRangeStart);
   nvtx.def("deviceRangeEnd", deviceRangeEnd);
 }
-#endif // ROCM_ON_WINDOWS
+#endif // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 
 } // namespace torch::cuda::shared

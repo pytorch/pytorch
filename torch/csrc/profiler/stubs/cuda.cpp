@@ -1,14 +1,14 @@
 #include <sstream>
 
-#ifndef ROCM_ON_WINDOWS
+#if !defined(ROCM_ON_WINDOWS) && !defined(ROCM_NO_ROCTX)
 #if CUDART_VERSION >= 13000 || defined(TORCH_CUDA_USE_NVTX3)
 #include <nvtx3/nvtx3.hpp>
 #else
 #include <nvToolsExt.h>
 #endif
-#else // ROCM_ON_WINDOWS
+#else // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 #include <c10/util/Exception.h>
-#endif // ROCM_ON_WINDOWS
+#endif // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ApproximateClock.h>
 #include <c10/util/irange.h>
@@ -74,7 +74,7 @@ struct CUDAMethods : public ProfilerStubs {
     return ms * 1000.0;
   }
 
-#ifndef ROCM_ON_WINDOWS
+#if !defined(ROCM_ON_WINDOWS) && !defined(ROCM_NO_ROCTX)
   void mark(const char* name) const override {
     ::nvtxMark(name);
   }
@@ -86,9 +86,9 @@ struct CUDAMethods : public ProfilerStubs {
   void rangePop() const override {
     ::nvtxRangePop();
   }
-#else // ROCM_ON_WINDOWS
+#else // ROCM_ON_WINDOWS || ROCM_NO_ROCTX
   static void printUnavailableWarning() {
-    TORCH_WARN_ONCE("Warning: roctracer isn't available on Windows");
+    TORCH_WARN_ONCE("Warning: roctracer isn't available");
   }
   void mark(const char* name) const override {
     printUnavailableWarning();
