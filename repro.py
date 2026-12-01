@@ -1,3 +1,4 @@
+import itertools
 import torch
 from torch._export.passes.replace_view_ops_with_view_copy_ops_pass import ReplaceViewOpsWithViewCopyOpsPass
 
@@ -15,8 +16,13 @@ def _scbool(v:bool):
 
 class M(torch.nn.Module):
     def forward(self, x, a, b): return x[a.item() : b.item()]
-
+_r = [-20, -12, -4]
 inputs = (torch.randn(12, 6), torch.tensor(1), torch.tensor(5))
-ep = torch.export.export(M(), inputs, dynamic_shapes={"x":{0:torch.export.Dim.DYNAMIC}, "a":None, "b":None}, strict=False)
+ep = torch.export.export(M(), inputs,  strict=False)
 ep = ep._transform_do_not_use(ReplaceViewOpsWithViewCopyOpsPass())
-for n in ep.graph.nodes: print(_scbool(n.target == torch.ops.aten.slice_copy.Tensor), n.target, n.meta["val"], ANSI.reset)
+(ftens, ) = [n.meta["val"] for n in ep.graph.nodes if n.target == torch.ops.aten.slice_copy.Tensor]
+(_a, _b) = (expr:=ftens.shape[0].node.expr).free_symbols
+for s, e in itertools.product(range(-13, 15, 3), range(-13, 15, 3)):
+    print(type(M()(inputs[0], torch.tensor(s), torch.tensor(e)).shape[0]),  type(expr.subs({_a:s, _b:e})))
+    # print(s, e)
+# for n in ep.graph.nodes: print(_scbool(n.target == torch.ops.aten.slice_copy.Tensor), n.target, n.meta["val"], ANSI.reset)
