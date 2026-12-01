@@ -45,9 +45,9 @@
         active = cta < ctas
         if active:
             value = triton_helpers.cuda_native_sum(
-                X, PARTIAL, output, cta, (N,), (1,), (0,), 1, count, 1,
+                X, PARTIAL, output, cta, (N,), (1,), 1, count,
                 {{branch[2]}}, 1, {{branch[3]}}, IV, True, False,
-                ctas, MAX_CTAS, FINAL, True, {{branch[2]}}, {% if COMPLEX %}0{% else %}-1{% endif %})
+                ctas, MAX_CTAS, FINAL, {{branch[2]}}, {% if COMPLEX %}0{% else %}-1{% endif %})
     {% endfor %}
     value = value[None]
     {% if FINAL %}
