@@ -1,0 +1,136 @@
+name: Bump oneDNN in intel/ideep
+
+on:
+  workflow_dispatch:
+    inputs:
+      onednn_ref:
+        description: "oneDNN tag, branch or commit SHA to bump ideep's mkl-dnn submodule to (e.g. v3.15.1)"
+        required: true
+      ideep_base:
+        description: "intel/ideep branch or commit to start from"
+        default: ideep_pytorch
+        required: true
+      ideep_fork:
+        description: "ideep fork to push the bump branch to"
+        default: madhumitha0102/ideep
+        required: true
+      target_branch:
+        description: "Branch on the fork to overwrite (defaults to onednn_<onednn_ref>)"
+        required: false
+      open_pr:
+        description: "Open a draft PR against intel/ideep"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.onednn_ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IDEEP_REPO: intel/ideep
+  ONEDNN_URL: https://github.com/uxlfoundation/oneDNN.git
+  ONEDNN_REF: ${{ inputs.onednn_ref }}
+  IDEEP_BASE: ${{ inputs.ideep_base }}
+  IDEEP_FORK: ${{ inputs.ideep_fork }}
+  OPEN_PR: ${{ inputs.open_pr }}
+
+jobs:
+  bump:
+    if: github.repository_owner != 'pytorch'
+    runs-on: pvc630229
+    steps:
+      - name: Fork intel/ideep if needed
+        env:
+          GH_TOKEN: ${{ secrets.REBASE_TOKEN_MADHU }}
+        run: |
+          set -euo pipefail
+          if parent=$(gh api "repos/${IDEEP_FORK}" --jq '.parent.full_name // ""' 2>/dev/null); then
+            [ "${parent}" = "${IDEEP_REPO}" ] || { echo "::error::${IDEEP_FORK} exists but is not a fork of ${IDEEP_REPO}."; exit 1; }
+            echo "Using existing fork ${IDEEP_FORK}."
+            exit 0
+          fi
+          owner="${IDEEP_FORK%%/*}"
+          args=(-f name="${IDEEP_FORK#*/}" -F default_branch_only=true)
+          [ "${owner}" = "$(gh api user --jq .login)" ] || args+=(-f organization="${owner}")
+          created=$(gh api -X POST "repos/${IDEEP_REPO}/forks" "${args[@]}" --jq .full_name)
+          # GitHub returns the existing fork instead of erroring if the owner already forked under another name.
+          [ "${created}" = "${IDEEP_FORK}" ] || { echo "::error::${owner} already has a fork of ${IDEEP_REPO} at ${created}; set ideep_fork to it."; exit 1; }
+          # Fork creation is asynchronous.
+          for _ in $(seq 30); do
+            if git ls-remote "https://x-access-token:${GH_TOKEN}@github.com/${IDEEP_FORK}.git" HEAD > /dev/null 2>&1; then
+              echo "Created fork ${IDEEP_FORK}." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Timed out waiting for fork ${IDEEP_FORK} to become available."
+          exit 1
+
+      - name: Checkout intel/ideep
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.IDEEP_REPO }}
+          ref: ${{ env.IDEEP_BASE }}
+          fetch-depth: 0
+          filter: blob:none
+          submodules: false
+          token: ${{ secrets.REBASE_TOKEN_MADHU }}
+
+      - name: Bump mkl-dnn and push
+        env:
+          GH_TOKEN: ${{ secrets.REBASE_TOKEN_MADHU }}
+          TARGET_BRANCH: ${{ inputs.target_branch || format('onednn_{0}', inputs.onednn_ref) }}
+        run: |
+          set -euo pipefail
+          case "${TARGET_BRANCH}" in
+            ideep_pytorch|master|main) echo "::error::Refusing to overwrite ${TARGET_BRANCH}."; exit 1 ;;
+          esac
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          old=$(git rev-parse HEAD:mkl-dnn)
+          onednn="${RUNNER_TEMP}/onednn"
+          rm -rf "${onednn}"
+          git init --quiet --bare "${onednn}"
+          git -C "${onednn}" fetch --quiet --depth 1 --filter=blob:none "${ONEDNN_URL}" "${ONEDNN_REF}"
+          new=$(git -C "${onednn}" rev-parse 'FETCH_HEAD^{commit}')
+          version=$(git -C "${onednn}" show FETCH_HEAD:CMakeLists.txt | sed -nE 's/^set\(PROJECT_VERSION "([^"]+)"\)/\1/p')
+          [ -n "${version}" ] || { echo "::error::Could not read PROJECT_VERSION from oneDNN ${new}."; exit 1; }
+          if [ "${old}" = "${new}" ]; then
+            echo "mkl-dnn is already at ${new} on ${IDEEP_BASE}; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "${ONEDNN_REF}" = "v${version}" ]; then
+            title="Upgrade to oneDNN v${version}"
+          else
+            title="Upgrade oneDNN to ${ONEDNN_REF} (commit ${new})"
+          fi
+          git update-index --cacheinfo "160000,${new},mkl-dnn"
+          git commit --quiet -m "${title}"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${IDEEP_FORK}.git" "HEAD:refs/heads/${TARGET_BRANCH}"
+
+          compare="https://github.com/uxlfoundation/oneDNN/compare/${old}...${new}"
+          {
+            echo "## ${title}"
+            echo "- ideep base: \`${IDEEP_BASE}\` ($(git rev-parse --short HEAD~1))"
+            echo "- mkl-dnn: \`${old}\` -> \`${new}\` (oneDNN ${version}), [oneDNN changes](${compare})"
+            echo "- pushed $(git rev-parse --short HEAD) to [${IDEEP_FORK}:${TARGET_BRANCH}](https://github.com/${IDEEP_FORK}/tree/${TARGET_BRANCH})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "${OPEN_PR}" = "true" ] || exit 0
+          git ls-remote --exit-code --heads origin "${IDEEP_BASE}" > /dev/null \
+            || { echo "::error::ideep_base ${IDEEP_BASE} is not a branch of ${IDEEP_REPO}; cannot open a PR against it."; exit 1; }
+          existing=$(gh pr list --repo "${IDEEP_REPO}" --head "${TARGET_BRANCH}" --state open --json url --jq '.[0].url // empty')
+          if [ -n "${existing}" ]; then
+            echo "- updated existing PR: ${existing}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          pr=$(gh pr create --repo "${IDEEP_REPO}" --base "${IDEEP_BASE}" --head "${IDEEP_FORK%%/*}:${TARGET_BRANCH}" --draft \
+            --title "${title}" --body "Bumps the mkl-dnn submodule from ${old} to ${new} (oneDNN ${version}).
+
+          oneDNN changes: ${compare}")
+          echo "- opened draft PR: ${pr}" >> "$GITHUB_STEP_SUMMARY"
