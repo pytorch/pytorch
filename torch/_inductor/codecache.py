@@ -26,7 +26,7 @@ import textwrap
 import threading
 import warnings
 from bisect import bisect_right
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Set as AbstractSet
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -41,7 +41,17 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Any, cast, Generic, Literal, NoReturn, Self, TYPE_CHECKING, TypeVar
+from typing import (
+    Any,
+    cast,
+    Generic,
+    Literal,
+    NoReturn,
+    NotRequired,
+    Self,
+    TYPE_CHECKING,
+    TypeVar,
+)
 from typing_extensions import override, TypedDict
 
 import torch
@@ -64,6 +74,7 @@ from torch._inductor import config, config_comms, exc, metrics
 from torch._inductor.codegen.common import (
     custom_backend_codegen_configs,
     custom_backend_passes,
+    device_op_overrides_dict,
     init_backend_registration,
 )
 from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
@@ -146,7 +157,11 @@ from .cache_key import (
     FX_GRAPH_CACHE_KEY_STRATEGY,
     SYSTEM_CACHE_KEY_STRATEGY,
 )
-from .output_code import CompiledFxGraph
+from .output_code import (
+    annotate_fx_graph_runnable,
+    CompiledFxGraph,
+    fx_graph_runnable_metadata,
+)
 from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
@@ -159,6 +174,8 @@ T = TypeVar("T")
 
 class SystemDeviceInfo(TypedDict):
     name: str | None
+    # The XCC count depends on the compute partition mode, not on the arch.
+    xcc_count: NotRequired[int | None]
 
 
 class SystemVersionInfo(TypedDict, total=False):
@@ -357,6 +374,7 @@ class CacheBase:
                 version_info["cuda"] = torch.version.cuda
             else:
                 device_info["name"] = device_properties.gcnArchName
+                device_info["xcc_count"] = getattr(device_properties, "xcc_count", None)
                 version_info["hip"] = torch.version.hip
             hash_input["device"] = device_info
         except (AssertionError, RuntimeError):
@@ -1634,6 +1652,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -1671,11 +1690,20 @@ class FxGraphHashDetails:
                             kernel
                         )
                     )
+                    do_not_specialize, alignment_exclusions = (
+                        user_defined_triton_kernel_specialization(kernel)
+                    )
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (
+                            kernel_source,
+                            do_not_specialize,
+                            alignment_exclusions,
+                            constant_args,
+                            configs,
+                        )
                     )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
@@ -1746,22 +1774,6 @@ class FxGraphHashDetails:
 
         self.compile_on_one_rank = _coor_enabled()
 
-        # Include cudagraph annotation in cache key only when it changes
-        # behavior. When both fwd and bwd are overridden to the same value,
-        # normalize to a simple boolean (equivalent to flipping the config).
-        # When fwd and bwd differ, include the full annotation.
-        if gm is not None:
-            annotation = gm.meta.get("cudagraph_annotation")
-            if annotation is not None:
-                default = config.triton.cudagraphs
-                if annotation.fwd == annotation.bwd and annotation.fwd is not None:
-                    if annotation.fwd != default:
-                        self.cudagraph_override = annotation.fwd
-                elif (annotation.fwd is not None and annotation.fwd != default) or (
-                    annotation.bwd is not None and annotation.bwd != default
-                ):
-                    self.cudagraph_annotation = annotation
-
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
         self.system_info = CacheBase.get_system()
@@ -1804,6 +1816,13 @@ class FxGraphHashDetails:
 
         # Register inductor backends and custom passes and get their UUIDs.
         init_backend_registration()
+        from torchgen.aoti.fallback_ops import inductor_fallback_ops
+
+        shim_tables = {"": inductor_fallback_ops}
+        for device, overrides in device_op_overrides_dict.items():
+            if (ops := overrides.get_aten_c_shim_ops()) is not None:
+                shim_tables[device] = dict(ops)
+        self.aten_c_shim_ops = json.dumps(shim_tables, sort_keys=True)
         self.custom_backend_passes = tuple(
             map(self._get_custom_pass_detail, custom_backend_passes.values())
         )
@@ -1975,57 +1994,67 @@ class GuardedCache(Generic[T]):
         remote_cache: RemoteCache[JsonDataTy] | None,
         key: str,
     ) -> Generator[tuple[T, bytes, bool], None, None]:
+        """
+        Yield (entry, pickled_content, is_local) for every entry stored under
+        `key`: all local entries first, then the remote one, if any. Entries that
+        fail to load are logged and skipped.
+        """
         if local:
-            subdir = cls._get_tmp_dir_for_key(key)
-            try:
-                names = sorted(os.listdir(subdir))
-            except FileNotFoundError:
-                # Nothing was ever written for this key, or another process cleared
-                # the cache out from under us. The local cache root is shared across
-                # processes, so checking os.path.exists() first would only narrow the
-                # race, not close it. Either way there are no candidates: a miss.
-                names = []
-            except OSError:
-                # Anything else (a bad mode on the cache dir, a dead mount) is not a
-                # race and is worth surfacing, but it still leaves no candidates.
-                log.warning(
-                    "%s unable to list cache entries", cls.__name__, exc_info=True
-                )
-                names = []
-            for path in names:
-                if path.startswith("."):
-                    continue  # Skip temp files from concurrent write_atomic() calls
-                try:
-                    with open(os.path.join(subdir, path), "rb") as f:
-                        content = f.read()
-                        yield pickle.loads(content), content, True
-                except FileNotFoundError:
-                    continue  # Raced with a concurrent cache clear
-                except Exception:
-                    log.warning(
-                        "%s unable to load compiled graph",
-                        cls.__name__,
-                        exc_info=True,
-                    )
-
+            yield from cls._iterate_local_candidates(key)
         if remote_cache:
+            yield from cls._iterate_remote_candidates(remote_cache, key)
+
+    @classmethod
+    def _iterate_local_candidates(
+        cls: type[GuardedCache[T]], key: str
+    ) -> Generator[tuple[T, bytes, bool], None, None]:
+        subdir = cls._get_tmp_dir_for_key(key)
+        try:
+            names = sorted(os.listdir(subdir))
+        except FileNotFoundError:
+            # Nothing was ever written for this key, or another process cleared
+            # the cache out from under us. The local cache root is shared across
+            # processes, so checking os.path.exists() first would only narrow the
+            # race, not close it. Either way there are no candidates: a miss.
+            names = []
+        except OSError:
+            # Anything else (a bad mode on the cache dir, a dead mount) is not a
+            # race and is worth surfacing, but it still leaves no candidates.
+            log.warning("%s unable to list cache entries", cls.__name__, exc_info=True)
+            names = []
+        for path in names:
+            if path.startswith("."):
+                continue  # Skip temp files from concurrent write_atomic() calls
             try:
-                if (cache_data := remote_cache.get(key)) is not None:
-                    if not isinstance(cache_data, dict):
-                        raise AssertionError(
-                            f"Expected dict from remote cache, got {type(cache_data)}"
-                        )
-                    data = cache_data["data"]
-                    if not isinstance(data, (str, bytes)):
-                        raise AssertionError(
-                            f"Expected str or bytes for cache data, got {type(data)}"
-                        )
-                    content = base64.b64decode(data)
-                    yield pickle.loads(content), content, False
+                with open(os.path.join(subdir, path), "rb") as f:
+                    content = f.read()
+                    yield pickle.loads(content), content, True
+            except FileNotFoundError:
+                continue  # Raced with a concurrent cache clear
             except Exception:
                 log.warning(
                     "%s unable to load compiled graph", cls.__name__, exc_info=True
                 )
+
+    @classmethod
+    def _iterate_remote_candidates(
+        cls: type[GuardedCache[T]], remote_cache: RemoteCache[JsonDataTy], key: str
+    ) -> Generator[tuple[T, bytes, bool], None, None]:
+        try:
+            if (cache_data := remote_cache.get(key)) is not None:
+                if not isinstance(cache_data, dict):
+                    raise AssertionError(
+                        f"Expected dict from remote cache, got {type(cache_data)}"
+                    )
+                data = cache_data["data"]
+                if not isinstance(data, (str, bytes)):
+                    raise AssertionError(
+                        f"Expected str or bytes for cache data, got {type(data)}"
+                    )
+                content = base64.b64decode(data)
+                yield pickle.loads(content), content, False
+        except Exception:
+            log.warning("%s unable to load compiled graph", cls.__name__, exc_info=True)
 
     @classmethod
     def find_guarded_entry(
@@ -2048,16 +2077,14 @@ class GuardedCache(Generic[T]):
             hints: List of symint hints paired with evaluate_guards
 
         Returns:
-            A tuple of (graph, pickled_content) if found, or (None, None) if not found
+            A tuple of (entry, pickled_content, cache_info). entry and
+            pickled_content are None if no candidate passed its guards.
         """
         graph = None
         pickled_content = None
         result_status = "full_miss"
         sample_guards_expr = None
         in_local = False
-
-        # Iterate over any entries in the subdir for this key and evaluate
-        # guards to determine whether there's a hit.
 
         for candidate, content, in_local in cls.iterate_over_candidates(
             local, remote_cache, key
@@ -2066,28 +2093,20 @@ class GuardedCache(Generic[T]):
                 raise AssertionError(
                     f"Cache candidate {type(candidate)} missing 'guards_expr' attribute"
                 )
-            if not candidate.guards_expr:  # type: ignore[attr-defined]
-                # No guards to evaluate, so this is a hit.
-                graph = candidate
-                pickled_content = content
-                result_status = "hit"
-                break
-
-            # Evaluate the guard expression in the current context.
-            # If there's not a cache hit, we don't want the evaluation to
-            # affect the current env, e.g., cause the creation of new guards,
-            # so we evaluate with the hints instead of the symbols.
-            hit = bool(evaluate_guards(candidate.guards_expr, hints))  # type: ignore[attr-defined]
-            if hit:
-                graph = candidate
-                pickled_content = content
-                result_status = "hit"
-                sample_guards_expr = candidate.guards_expr
-                break
-            else:
-                # At least one guard missed, log this
-                result_status = "guard_miss"
-                sample_guards_expr = candidate.guards_expr
+            guards_expr = candidate.guards_expr  # type: ignore[attr-defined]
+            if guards_expr:
+                # If there's not a cache hit, we don't want the evaluation to
+                # affect the current env, e.g., cause the creation of new guards,
+                # so we evaluate with the hints instead of the symbols.
+                sample_guards_expr = guards_expr
+                if not evaluate_guards(guards_expr, hints):
+                    result_status = "guard_miss"
+                    continue
+            # No guards to evaluate, or they all passed: a hit.
+            graph = candidate
+            pickled_content = content
+            result_status = "hit"
+            break
 
         info: CacheInfo = {"cache_status_detailed": result_status}
         if sample_guards_expr is not None:
@@ -2238,6 +2257,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
         constants: CompiledFxGraphConstants,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Cache specific post compile steps that need to run if we find a graph in the cache
@@ -2290,14 +2310,17 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         output_code_log.debug("Output code: \n%s", code)
         output_code_log.debug("Output code written to: %s", artifact_path)
-        # On cache hit, use artifact path as filename
+        current_fx_kwargs = cast(
+            "_CompileFxKwargs",
+            {**graph.fx_kwargs, "graph_id": None, **(fx_kwargs or {})},
+        )
+        graph.fx_kwargs = current_fx_kwargs
         trace_structured(
             "artifact",
-            metadata_fn=lambda: {
-                "name": "fx_graph_runnable",
-                "encoding": "string",
-            },
-            payload_fn=lambda: graph.runnable_graph_str,
+            metadata_fn=lambda: fx_graph_runnable_metadata(current_fx_kwargs),
+            payload_fn=lambda: annotate_fx_graph_runnable(
+                graph.runnable_graph_str, current_fx_kwargs
+            ),
         )
         trace_structured(
             "inductor_post_grad_graph",
@@ -2345,6 +2368,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup a compiled graph in the cache by key. On a hit, return the
@@ -2383,12 +2407,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         # Validate extern_libs (e.g. libdevice) match the current env.
         if graph.extern_libs_key is not None:
-            try:
-                backend = torch.utils._triton.triton_backend()
-                current = torch.utils._triton._extern_libs_key(backend)
-            except Exception:
-                current = None
-            if current != graph.extern_libs_key:
+            if FxGraphCache._current_extern_libs_key() != graph.extern_libs_key:
                 cache_info["cache_status_detailed"] = "guard_miss"
                 return None, cache_info
 
@@ -2405,7 +2424,21 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 "fx graph cache key %s post-load guards: %s", key, shape_env.guards
             )
 
-        return FxGraphCache.cache_hit_post_compile(graph, cache_info, constants)
+        return FxGraphCache.cache_hit_post_compile(
+            graph, cache_info, constants, fx_kwargs
+        )
+
+    @staticmethod
+    def _current_extern_libs_key() -> str | None:
+        """
+        Fingerprint of the extern libs (e.g. libdevice) the current Triton backend
+        links against, or None if it can't be computed (e.g. no Triton backend).
+        """
+        try:
+            backend = torch.utils._triton.triton_backend()
+            return torch.utils._triton._extern_libs_key(backend)
+        except Exception:
+            return None
 
     @staticmethod
     def _write_to_local_cache(key: str, content: bytes) -> None:
@@ -2448,13 +2481,8 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         compiled_graph.guards_expr = shape_env.produce_guards_expression(
             placeholders=symints, guards=guards
         )
-        try:
-            backend = torch.utils._triton.triton_backend()
-            compiled_graph.extern_libs_key = torch.utils._triton._extern_libs_key(
-                backend
-            )
-        except Exception:
-            pass
+        if (extern_libs_key := FxGraphCache._current_extern_libs_key()) is not None:
+            compiled_graph.extern_libs_key = extern_libs_key
         disk_compiled_graph = copy(compiled_graph)
         disk_compiled_graph.prepare_for_serialization()
 
@@ -2571,6 +2599,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup the graph with the given key, and return results and metadata.
@@ -2578,7 +2607,13 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         differently from FXGraphCache.
         """
         compiled_graph, cache_info = FxGraphCache._lookup_graph(
-            key, example_inputs, local, remote_cache, constants, evaluate_guards
+            key=key,
+            example_inputs=example_inputs,
+            local=local,
+            remote_cache=remote_cache,
+            constants=constants,
+            evaluate_guards=evaluate_guards,
+            fx_kwargs=fx_kwargs,
         )
         cache_info: CacheInfo = {
             **cache_info,
@@ -4169,9 +4204,17 @@ class CppCodeCache:
             restore_cpp_kernel,
         )
 
+        # With optimized code, the main source is only compiled, so its command
+        # line lacks the flags that reach only the link.
+        link_flags = (
+            " " + " ".join(config.cpp.extra_ldflags) if config.cpp.extra_ldflags else ""
+        )
+
         # Both keys come from here; only the command line passed in differs.
         def kernel_key(cmd_line: str) -> str:
-            return get_hash(main_code.strip(), f"{optimized_code} {cmd_line}")
+            return get_hash(
+                main_code.strip(), f"{optimized_code} {cmd_line}{link_flags}"
+            )
 
         key, main_path = write(main_code, "main.cpp", key=kernel_key(main_cmd_line))
 
