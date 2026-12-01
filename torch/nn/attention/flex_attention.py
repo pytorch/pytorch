@@ -13,8 +13,19 @@ import typing
 import warnings
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, cast, Literal, NamedTuple, overload, TypeAlias, TypeVar
-from typing_extensions import deprecated, Never, NotRequired, Self, TypedDict
+from typing import (
+    Any,
+    cast,
+    Literal,
+    NamedTuple,
+    Never,
+    NotRequired,
+    overload,
+    Self,
+    TypeAlias,
+    TypeVar,
+)
+from typing_extensions import deprecated, TypedDict
 
 import torch
 from torch import Tensor
@@ -262,13 +273,14 @@ class FlexKernelOptions(TypedDict, total=False):
     USE_TMA: NotRequired[bool]
     """Whether to use hardware tensor descriptors for the attention operands.
     This is experimental and may not work on all hardware. It is supported on
-    NVIDIA Hopper+ (TMA), Intel GPUs, and AMD gfx1250 (TDM); the AMD path covers
-    the forward and decode kernels only, not the backward pass. The default is
-    backend-dependent: Intel GPUs and eligible AMD gfx1250 inputs select
-    descriptors automatically, and everything else defaults to False. Setting
-    False forces the pointer path. Setting True requests descriptors but remains
-    subject to the dtype and layout checks, falling back to the pointer path
-    when the operands are ineligible. On AMD gfx1250, setting
+    NVIDIA Hopper+ (TMA), Intel GPUs, and AMD gfx1250/gfx1250-strict (TDM); the
+    AMD path covers the forward and decode kernels only, not the backward pass.
+    The default is backend-dependent: Intel GPUs and eligible AMD
+    gfx1250/gfx1250-strict inputs select descriptors automatically, and
+    everything else defaults to False. Setting False forces the pointer path.
+    Setting True requests descriptors but remains subject to the dtype and
+    layout checks, falling back to the pointer path when the operands are
+    ineligible. On AMD gfx1250/gfx1250-strict, setting
     ``torch._inductor.config.triton.enable_flex_tdm = False`` at compile time
     disables the forward and decode descriptors even for ``USE_TMA=True``; it is
     the control for callers that cannot reach this option, and it does not
@@ -292,6 +304,14 @@ class FlexKernelOptions(TypedDict, total=False):
 
     waves_per_eu: NotRequired[int]
     """ROCm-specific waves per execution unit."""
+
+    NUM_XCCS: NotRequired[int]
+    """Number of XCCs to remap the Triton forward and backward kernels' programs
+    across, so the blocks of one (batch, head) share an XCC's L2. Defaults to
+    the device's XCC count on gfx942 and gfx950 with ROCm 7.0+ and off
+    elsewhere; 0 or 1 disables it. Not used by the decode, FLASH or FLYDSL
+    kernels, and skipped when the flattened grid would not fit; may add a size
+    guard with dynamic shapes."""
 
     BACKEND: NotRequired[_Backend]
     """Selects a specific kernel backend.
@@ -2169,6 +2189,12 @@ def _apply_kernel_options(
                 f"Invalid BACKEND value '{kernel_options['BACKEND']}'. "
                 f"Must be one of {valid_backends}"
             )
+
+    for name, num_xccs in kernel_options.items():
+        if name in ("NUM_XCCS", "fwd_NUM_XCCS", "bwd_NUM_XCCS") and (
+            type(num_xccs) is not int or num_xccs < 0
+        ):
+            raise ValueError(f"{name} must be a non-negative int, got {num_xccs!r}")
 
     kernel_options.setdefault("BACKEND", "AUTO")
     kernel_options.setdefault("PRESCALE_QK", False)

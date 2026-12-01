@@ -1399,6 +1399,8 @@ def test_foo(self, device, dtype, op):
             # Note: it is assumed that the input here is either a tensor or tensorlist
             if isinstance(sample.input, torch.Tensor):
                 sample.input = conjugate(sample.input)
+            elif isinstance(sample.input, tuple):
+                sample.input = (conjugate(sample.input[0]), *sample.input[1:])
             else:
                 sample.input[0] = conjugate(sample.input[0])
 
