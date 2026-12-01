@@ -418,7 +418,22 @@ pre_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # Post grad fusion and options, set to empty dict to disable fusion.
 # Call `torch._inductor.fx_passes.group_batch_fusion.list_group_batch_fusions(False)` to see available fusions.
-post_grad_fusion_options: dict[str, dict[str, Any]] = {}
+# batch_linear_lhs is enabled by default on XPU with static split widths.
+# Assign a merged dict to keep these defaults; assigning a new dict replaces
+# them. Keys: devices (device types or torch.device), min_fuse_set_size,
+# static_widths_only, and max_fuse_tensor_bytes_batch_linear_lhs (max fused
+# weight bytes, counting the copies added for returned outputs). The cap only
+# exists in the shipped entry: a partial dict drops it. A group whose fused
+# bytes are not statically known never fuses under a cap, so a cap with
+# static_widths_only: False is a silent no-op for symbolic widths.
+post_grad_fusion_options: dict[str, dict[str, Any]] = {
+    "batch_linear_lhs": {
+        "devices": ("xpu",),
+        "min_fuse_set_size": 2,
+        "static_widths_only": True,
+        "max_fuse_tensor_bytes_batch_linear_lhs": 4 << 20,
+    },
+}
 
 # enable reordering pass for improving memory locality
 reorder_for_locality = True
