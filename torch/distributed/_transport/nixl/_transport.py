@@ -627,6 +627,12 @@ class NIXLTransport(Transport):
                 return works, error
             self._post(agent, work, None)
             works.append(work)
+            if work._error is not None:
+                if isinstance(work._error, Exception):
+                    return works, work._error
+                raise work._error
+            if work._state not in ("PROC", "DONE"):
+                return works, None
         return works, None
 
     async def _transfer_async(

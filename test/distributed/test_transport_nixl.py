@@ -1041,6 +1041,41 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(targets[1].count_nonzero(), 0)
         self.assertEqual((first._transfers, first._pending), ({}, {}))
 
+    @parametrize("mode", ["raises", "error_state"])
+    def test_batch_transfer_error_stops_dispatch(self, mode):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        agent = first._agent
+
+        def fail_transfer(handle, notif_msg=b""):
+            if mode == "raises":
+                raise RuntimeError("transfer failed")
+            return "ERR"
+
+        with (
+            patch.object(
+                agent, "initialize_xfer", wraps=agent.initialize_xfer
+            ) as starts,
+            patch.object(agent, "transfer", side_effect=fail_transfer) as transfers,
+            patch.object(
+                agent, "check_xfer_state", side_effect=["PROC", "DONE"]
+            ) as checks,
+        ):
+            work = first.write_batch(pairs, async_op=True)
+            # Group 0 was posted; group 1 must not be prepared or posted.
+            self.assertEqual(starts.call_count, 1)
+            self.assertEqual(transfers.call_count, 1)
+            expected = (
+                "transfer failed" if mode == "raises" else "NIXL transfer failed: ERR"
+            )
+            with self.assertRaisesRegex(RuntimeError, expected):
+                work.wait()
+        self.assertTrue(work.is_completed())
+        self.assertEqual(checks.call_count, 2 if mode == "raises" else 0)
+        self.assertEqual(agent.released, 1)
+        self.assertEqual(targets[1].count_nonzero(), 0)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
     def test_batch_lock_wait_past_deadline_starts_nothing(self):
         first, source, targets, remotes = self.connect_peers()
         clock = SimpleNamespace(now=0.0)
