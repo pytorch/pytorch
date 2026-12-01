@@ -240,7 +240,8 @@ Adafactor.__doc__ = (
             of the update calculation to improve numerical stability. This use of epsilon1
             deviates from the algorithm written in the paper! See note below for more details.
             epsilon2 is the term used to avoid having too small a weight update when applying
-            parameter scaling. (default: (None, 1e-3))
+            parameter scaling. If epsilon1 is None, it is ``torch.finfo(param.dtype).eps``
+            for each parameter. (default: (None, 1e-3))
         d (float, optional): the clipping threshold, used to avoid larger-than-desired
             updates.
         weight_decay (float, optional): weight decay coefficient (default: 1e-2)
@@ -489,7 +490,7 @@ def _multi_tensor_adafactor(
     grouped_tensors = _group_tensors_by_device_dtype_and_is_multidim(
         [params, grads, row_vars, col_vars, variances, state_steps]  # type: ignore[list-item]
     )
-    for (_, dtype, is_multidim), (
+    for (_, _, is_multidim), (
         (
             device_params_,
             device_grads_,
@@ -502,11 +503,16 @@ def _multi_tensor_adafactor(
         device_params = cast(list[Tensor], device_params_)
         device_grads = cast(list[Tensor], device_grads_)
         device_state_steps = cast(list[Tensor], device_state_steps_)
+        # dtype is not a reliable group key (it is None when compiling), so the
+        # default eps1 is resolved per tensor
+        clamp_eps1: float | list[float]
+        clamp_eps1_sq: float | list[float]
         if eps1 is None:
-            eps_dtype = dtype if dtype is not None else device_params[0].dtype
-            eps1_group = torch.finfo(eps_dtype).eps
+            clamp_eps1 = [torch.finfo(p.dtype).eps for p in device_params]
+            clamp_eps1_sq = [e * e for e in clamp_eps1]
         else:
-            eps1_group = eps1
+            clamp_eps1 = eps1
+            clamp_eps1_sq = eps1 * eps1
 
         if maximize:
             device_grads = torch._foreach_neg(device_grads)  # type: ignore[assignment]
@@ -575,7 +581,7 @@ def _multi_tensor_adafactor(
             row_var_means = [
                 row_var.mean(dim=-2, keepdim=True) for row_var in device_row_vars
             ]
-            torch._foreach_clamp_min_(row_var_means, eps1_group)
+            torch._foreach_clamp_min_(row_var_means, clamp_eps1)
             torch._foreach_div_(var_estimates, row_var_means)
             del row_var_means
         else:
@@ -591,7 +597,7 @@ def _multi_tensor_adafactor(
             var_estimates = [v.clone() for v in device_variances]
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        torch._foreach_clamp_min_(var_estimates, eps1_group * eps1_group)
+        torch._foreach_clamp_min_(var_estimates, clamp_eps1_sq)
         torch._foreach_rsqrt_(var_estimates)
         torch._foreach_mul_(var_estimates, device_grads)
         updates = var_estimates

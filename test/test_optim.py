@@ -916,24 +916,32 @@ class TestOptimRenewed(TestCase):
     def test_foreach_matches_forloop(self, device, dtype, optim_info):
         self._test_derived_optimizers(device, dtype, optim_info, "foreach")
 
-    @parametrize("shape", [(4, 4), (4,)])
+    @parametrize(
+        "shape",
+        [(4, 4), (4,)],
+        name_fn=lambda shape: "factored" if len(shape) > 1 else "unfactored",
+    )
     def test_adafactor_default_eps1_mixed_dtype_param_group(self, device, shape):
-        def step(param_dtypes, foreach):
+        def step(param_dtypes, foreach, eps=(None, 1e-3)):
             params = [
                 torch.ones(shape, device=device, dtype=dt, requires_grad=True)
                 for dt in param_dtypes
             ]
             for p in params:
                 p.grad = torch.full_like(p, 1e-4)
-            torch.optim.Adafactor(params, lr=0.1, foreach=foreach).step()
+            torch.optim.Adafactor(params, lr=0.1, eps=eps, foreach=foreach).step()
             return {p.dtype: p.detach() for p in params}
 
         # eps1 defaults to the eps of each param dtype, so sharing a param group
         # must give the same result as optimizing each dtype on its own.
+        dtypes = (torch.bfloat16, torch.float32)
         expected = {}
-        for dt in (torch.bfloat16, torch.float32):
+        for dt in dtypes:
             expected.update(step([dt], foreach=False))
-        self.assertNotEqual(expected[torch.float32], expected[torch.bfloat16].float())
+        # The reference for each dtype must change if it gets the other dtype's eps1
+        for dt, other in zip(dtypes, reversed(dtypes), strict=True):
+            wrong_eps = step([dt], foreach=False, eps=(torch.finfo(other).eps, 1e-3))
+            self.assertNotEqual(wrong_eps[dt], expected[dt])
 
         for param_dtypes in (
             [torch.bfloat16, torch.float32],
