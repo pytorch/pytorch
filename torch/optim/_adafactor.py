@@ -371,7 +371,9 @@ def _single_tensor_adafactor(
         col_var = col_vars[i]
         variance = variances[i]
         if eps1 is None:
-            eps1 = torch.finfo(param.dtype).eps
+            param_eps1 = torch.finfo(param.dtype).eps
+        else:
+            param_eps1 = eps1
 
         # update step
         step_t += 1
@@ -405,7 +407,7 @@ def _single_tensor_adafactor(
             )
             col_var.lerp_(col_mean, one_minus_beta2_t)
             var_estimate = row_var @ col_var
-            var_estimate.div_(row_var.mean(dim=-2, keepdim=True).clamp_(min=eps1))
+            var_estimate.div_(row_var.mean(dim=-2, keepdim=True).clamp_(min=param_eps1))
         else:
             if variance is None:
                 raise AssertionError("variance should be defined when grad is a vector")
@@ -415,7 +417,7 @@ def _single_tensor_adafactor(
             var_estimate = variance.clone()
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        update = var_estimate.clamp_(min=eps1 * eps1).rsqrt_()
+        update = var_estimate.clamp_(min=param_eps1 * param_eps1).rsqrt_()
         update.mul_(grad)
         denom = max(1.0, update.norm(2).item() / ((update.numel() ** 0.5) * d))
         param.add_(update, alpha=-alpha / denom)  # type: ignore[arg-type]
@@ -505,7 +507,9 @@ def _multi_tensor_adafactor(
         device_state_steps = cast(list[Tensor], device_state_steps_)
         if eps1 is None:
             eps_dtype = dtype if dtype is not None else device_params[0].dtype
-            eps1 = torch.finfo(eps_dtype).eps
+            group_eps1 = torch.finfo(eps_dtype).eps
+        else:
+            group_eps1 = eps1
 
         if maximize:
             device_grads = torch._foreach_neg(device_grads)  # type: ignore[assignment]
@@ -574,7 +578,7 @@ def _multi_tensor_adafactor(
             row_var_means = [
                 row_var.mean(dim=-2, keepdim=True) for row_var in device_row_vars
             ]
-            torch._foreach_clamp_min_(row_var_means, eps1)
+            torch._foreach_clamp_min_(row_var_means, group_eps1)
             torch._foreach_div_(var_estimates, row_var_means)
             del row_var_means
         else:
@@ -590,7 +594,7 @@ def _multi_tensor_adafactor(
             var_estimates = [v.clone() for v in device_variances]
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        torch._foreach_clamp_min_(var_estimates, eps1 * eps1)
+        torch._foreach_clamp_min_(var_estimates, group_eps1 * group_eps1)
         torch._foreach_rsqrt_(var_estimates)
         torch._foreach_mul_(var_estimates, device_grads)
         updates = var_estimates
