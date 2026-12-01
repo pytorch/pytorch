@@ -1499,6 +1499,7 @@ def add(
         # CUDA uses complex64 opmath for complex32 alpha arithmetic.
         x = x.to(compute_type)
         y = y.to(compute_type)
+    z = y
     if strict_complex or alpha is not None:
         # CUDA multiplies by complex alpha even when it is one.
         z = (1 if alpha is None else alpha) * y
