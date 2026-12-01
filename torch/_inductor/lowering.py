@@ -5917,6 +5917,11 @@ def inplace_constant_pad_nd(
     x.freeze_layout()
 
     _, layout = ir.as_storage_and_layout(x)
+    # The slack past each row must belong to x's own allocation. A NonOwningLayout
+    # buffer (e.g. a cat input written into its slice of the cat output) shares
+    # rows with other buffers, and buffer_to_padded_size has no effect on it.
+    if not isinstance(layout, ir.FixedLayout):
+        return None
     strides = layout.stride
     if strides[1] != 1:
         return None
@@ -9778,6 +9783,11 @@ def triton_kernel_wrap_(
     from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
     constant_args = kernel_side_table.get_constant_args(constant_args_idx)
+    # 0-d tensor constants are lowered to ir.Constant, but the kernel takes a pointer
+    kwargs = {
+        k: ir.ExternKernel.realize_input(v) if isinstance(v, ir.Constant) else v
+        for k, v in kwargs.items()
+    }
     ir.UserDefinedTritonKernel(
         kernel_idx=kernel_idx,
         grid=grid,

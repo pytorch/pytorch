@@ -787,18 +787,14 @@ class GraphLowering(torch.fx.Interpreter):
                 self.dep_size_hint_cache[(dep, count_bytes)] = 0
                 return 0
             try:
-                if (
-                    not dep.has_unbacked_symbols()
-                    or self.sizevars.all_unbacked_explicitly_hinted(dep.get_numel())
-                ):
-                    if count_bytes:
-                        res = dep.numbytes_hint()
-                    else:
-                        res = dep.numel_hint()
+                # Unbacked sizes get the usual unbacked_symint_fallback hint. Sizing
+                # them as 0 made every fusion over unbacked-sized buffers look like
+                # it shared no data, so none of them fused.
+                res = dep.numbytes_hint() if count_bytes else dep.numel_hint()
             except KeyError:
                 # In at least one test (test/inductor/test_torchbind.py) we
                 # create a StarDep that doesn't exist in the graph and calling
-                # `has_unbacked_symbols()` throws an error.
+                # `get_numel()` throws an error.
                 pass
             self.dep_size_hint_cache[(dep, count_bytes)] = res
         return self.dep_size_hint_cache[(dep, count_bytes)]
