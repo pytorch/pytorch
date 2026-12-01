@@ -744,11 +744,6 @@ class SymPyValueRangeAnalysis:
         x = ValueRanges.wrap(x)
         y = ValueRanges.wrap(y)
         # nb. We implement C semantics
-        if not y.is_int and y != ValueRanges.unknown():
-            bound = cls.abs(y).upper
-            lower = 0.0 if x.lower >= 0 else -bound
-            upper = 0.0 if x.upper <= 0 else bound
-            return ValueRanges(lower, upper)
 
         def c_mod(a, b):
             ret = abs(a) % abs(b)
