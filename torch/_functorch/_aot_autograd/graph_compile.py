@@ -33,11 +33,10 @@ from torch._dynamo.utils import (
     dynamo_timed,
     lazy_format_graph_code,
 )
-from torch._guards import CompileContext, require_python_fake_mode, TracingContext
+from torch._guards import CompileContext, TracingContext
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
-from torch._subclasses import FakeTensor
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
@@ -64,7 +63,7 @@ from .autograd_cache import (
 from .codegen import aggregate_runtime_wrapper_sources
 from .descriptors import AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
-from .logging_utils import track_graph_compiling
+from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
     _should_disable_saved_tensors_hooks,
     AOTDedupeWrapper,
@@ -104,6 +103,7 @@ from .utils import (
     contain_metadata_mutation_ops,
     get_default_generator,
     make_boxed_func,
+    maybe_wrap_compiled_graph,
     simple_wraps,
     strict_zip,
     unlift_tokens,
@@ -330,7 +330,7 @@ def _apply_tensorify_python_scalars(module: torch.fx.GraphModule) -> None:
     Util to apply tensorify_python_scalars.
     """
     # TODO(anijain2305) - Add tensorify_python_scalars to the HOP graph passes.
-    fake_mode = require_python_fake_mode(detect_fake_mode())
+    fake_mode = detect_fake_mode()
     if fake_mode is not None and fake_mode.shape_env is not None:
         tensorify_python_scalars(module, fake_mode.shape_env, fake_mode)
 
@@ -586,10 +586,10 @@ def _aot_stage2c_make_inference_function(
 
 
 def collect_fw_donated_buffer_idxs(
-    fw_ins: list[FakeTensor | None],
-    user_fw_outs: list[FakeTensor | None],
-    bw_outs: list[FakeTensor | None],
-    saved_tensors: list[FakeTensor | None],
+    fw_ins: list[Tensor | None],
+    user_fw_outs: list[Tensor | None],
+    bw_outs: list[Tensor | None],
+    saved_tensors: list[Tensor | None],
 ) -> list[int]:
     """
     Checks if the saved tensors are donated buffers, which means a saved tensor is not
@@ -2451,6 +2451,7 @@ def _aot_stage2b_bw_compile(
 
                     placeholder_list[i] = ph_arg.as_strided(ph_size, inductor_stride)
             compiled_bw_func = None
+            graph_name = get_aot_graph_name()
             if (
                 num_symints_saved_for_bw > 0
                 or aot_config.force_non_lazy_backward_lowering
@@ -2484,6 +2485,12 @@ def _aot_stage2b_bw_compile(
                         "failed to eagerly compile backwards for dynamic, suppressing in case backwards not needed",
                         exc_info=True,
                     )
+            # Outside the try: a wrapper raising is a consumer bug, not a
+            # backward-lowering failure, and must not be reported as one.
+            if compiled_bw_func is not None:
+                compiled_bw_func = maybe_wrap_compiled_graph(
+                    compiled_bw_func, "backward", graph_name=graph_name
+                )
             # Compiled autograd will run the bw_module in the backward pass,
             # so recompilation need happen anyway if the backward pass is ever
             # called.
@@ -2894,9 +2901,15 @@ def _aot_stage2b_compile_forward_or_inference(
                 fw_module, adjusted_flat_args, aot_config.decompositions
             )
 
+        graph_name = get_aot_graph_name()
         with TracingContext.report_output_strides() as fwd_output_strides:
             # pyrefly: ignore[not-callable]
             compiled_fw_func = compiler(fw_module, adjusted_flat_args)
+        compiled_fw_func = maybe_wrap_compiled_graph(
+            compiled_fw_func,
+            "inference" if is_inference else "forward",
+            graph_name=graph_name,
+        )
 
         # Make boxed if needed
         if not getattr(compiled_fw_func, "_boxed_call", False):
