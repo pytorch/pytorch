@@ -8,7 +8,6 @@ import logging
 import math
 import operator
 import os
-import struct
 import sys
 import warnings
 from collections import Counter, defaultdict
@@ -586,29 +585,6 @@ def _register_lowering(
         out = decomp_fn(*args, **kwargs)
         validate_ir(out)
 
-        if (
-            isinstance(out, TensorBox)
-            and is_strict_cuda_triton(out.get_device())
-            and V.graph.current_node.target in aten_fn
-            and V.graph.current_node in V.graph.cuda_mul_mutation_storage_nodes
-        ):
-            # Native mutations must retain their storage for saved activations too.
-            native_destination = _cuda_mul_mutation_destination(V.graph.current_node)
-            if native_destination is not None:
-                destination, metadata = native_destination
-                if (
-                    isinstance(out.data, ir.StorageBox)
-                    and isinstance(out.data.data, ir.Buffer)
-                    and isinstance(out.data.data.get_layout(), ir.FixedLayout)
-                ):
-                    # External conversions already own a fixed allocation.
-                    ir.InplaceCopyFallback.create(destination, out)
-                    out = destination
-                else:
-                    out = mutate_to(destination, out, unsafe_alias=True)
-                V.graph.preserve_input_alignment((out.get_name(),))
-                V.graph.current_node.meta["val"] = metadata
-
         return out
 
     aten_fn = get_overloads(aten_fn)
@@ -682,8 +658,6 @@ def promote_constants(
     round_scalar_constants (e.g. remainder); on CPU and MPS only for ops
     passing round_scalars_to_tensor_dtype, unless preserve_scalar_precision
     opts into the backend's OPMATH_SCALAR_CASTING contract.
-    Strict CUDA add/sub/mul use float32 Constants for narrow tensor dtypes
-    so precision barriers retain that scalar opmath precision.
     """
     if not (override_return_dtype is None or type_promotion_kind is None):
         raise AssertionError(
@@ -713,13 +687,6 @@ def promote_constants(
         return [const_func(x) for x in inputs]
     ex = next(x for x in inputs if isinstance(x, (TensorBox, ExpandView, ir.Constant)))
     tensor_dtype = ex.get_dtype()
-    scalar_dtype = tensor_dtype
-    if (
-        round_scalars_to_tensor_dtype
-        and tensor_dtype in (torch.float16, torch.bfloat16)
-        and is_strict_cuda_triton(ex.get_device())
-    ):
-        scalar_dtype = torch.float32
 
     # Round scalars to the tensor's dtype where eager does; see docstring.
     should_round_scalar = tensor_dtype in (
@@ -747,7 +714,7 @@ def promote_constants(
                         value=round_scalar_to_dtype(x, tensor_dtype)
                         if should_round_scalar
                         else x,
-                        dtype=scalar_dtype,
+                        dtype=tensor_dtype,
                         device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
@@ -757,7 +724,7 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=scalar_dtype, device=ex.get_device_or_error()
+                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
                     ),
                     list(ex.get_size()),
                 )
@@ -870,7 +837,6 @@ def make_pointwise(
     override_fn_when_input_bool: Callable[..., Any] | None = None,
     allow_alpha: bool = False,
     use_fma_for_alpha: bool = False,
-    strict_sub_alpha: bool = False,
     triton_fallback: Callable[..., _T] | None = None,
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
@@ -912,9 +878,6 @@ def make_pointwise(
         current_node = (
             getattr(V.graph, "current_node", None) if V.graph is not None else None
         )
-        input_dtype = next(
-            (x.get_dtype() for x in inputs if isinstance(x, IRNode)), None
-        )
         # pyrefly: ignore [bad-assignment]
         inputs = promote_constants(
             inputs,
@@ -922,47 +885,8 @@ def make_pointwise(
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
             preserve_scalar_precision=preserve_scalar_precision,
         )
-        dtype = override_return_dtype or input_dtype or inputs[0].get_dtype()
-        if (
-            round_scalars_to_tensor_dtype
-            and dtype in (torch.float16, torch.bfloat16)
-            and any(inp.get_dtype() == torch.float32 for inp in inputs)
-            and any(is_strict_cuda_triton(inp.get_device()) for inp in inputs)
-        ):
-            # CUDA scalar arithmetic computes in opmath before the narrow cast.
-            result = make_pointwise(
-                fn,
-                override_device=override_device,
-                allow_alpha=allow_alpha,
-                use_fma_for_alpha=use_fma_for_alpha,
-                strict_sub_alpha=strict_sub_alpha,
-            )(*(to_dtype(inp, torch.float32) for inp in inputs), alpha=alpha)
-            return to_dtype(result, dtype)
         if allow_alpha:
             if alpha is not None and alpha != 1:
-                if strict_sub_alpha and any(
-                    is_strict_cuda_triton(inp.get_device()) for inp in inputs
-                ):
-                    if dtype.is_floating_point:
-                        compute_dtype = (
-                            torch.float32
-                            if dtype in (torch.float16, torch.bfloat16)
-                            else dtype
-                        )
-
-                        def sub_fma(a, b):
-                            scale = (
-                                ops.index_expr(-alpha, compute_dtype)
-                                if isinstance(alpha, sympy.Basic)
-                                else ops.constant(-alpha, compute_dtype)
-                            )
-                            return ops.fma(
-                                ops.to_dtype(b, compute_dtype),
-                                scale,
-                                ops.to_dtype(a, compute_dtype),
-                            )
-
-                        return to_dtype(make_pointwise(sub_fma)(*inputs), dtype)
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -981,9 +905,7 @@ def make_pointwise(
                                 lambda a, b, scale: ops.fma(b, scale, a),
                                 preserve_scalar_precision=True,
                             )(*original_inputs, alpha)
-                        return to_dtype(
-                            _add_with_alpha_fma(inputs[0], inputs[1], alpha), dtype
-                        )
+                        return _add_with_alpha_fma(inputs[0], inputs[1], alpha)
 
                 # pyrefly: ignore [bad-assignment]
                 inputs = list(inputs)
@@ -996,6 +918,7 @@ def make_pointwise(
                 raise AssertionError("expected: alpha is None")
         loaders = [x.make_loader() for x in inputs]
         ranges = inputs[0].get_size()
+        dtype = override_return_dtype or inputs[0].get_dtype()
 
         for other in inputs[1:]:
             if not (
@@ -1383,7 +1306,6 @@ def register_pointwise(
     override_fn_when_input_bool=None,
     allow_alpha=False,
     use_fma_for_alpha=False,
-    strict_sub_alpha=False,
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
@@ -1406,7 +1328,6 @@ def register_pointwise(
         override_fn_when_input_bool=override_fn_when_input_bool,
         allow_alpha=allow_alpha,
         use_fma_for_alpha=use_fma_for_alpha,
-        strict_sub_alpha=strict_sub_alpha,
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
         preserve_scalar_precision=preserve_scalar_precision,
@@ -1441,12 +1362,10 @@ def ldexp_lowering(x: TensorBox, n: TensorBox):
     x_dtype = x.get_dtype()
     n_dtype = n.get_dtype()
 
-    if (
-        is_strict_cuda_triton(x.get_device())
-        and x_dtype in (torch.float16, torch.bfloat16)
-        and n_dtype == x_dtype
-    ):
-        return mul(x, pow(full_like(n, 2), n))
+    if is_strict_cuda_triton(x.get_device()) and n_dtype.is_floating_point:
+        # Eager computes mul(x, pow(2, n)); the base is a scalar or 0-d tensor, so
+        # pow takes n's dtype and mul promotes against x.
+        return mul(x, pow(2.0, n))
 
     x_is_float = x_dtype.is_floating_point
     n_is_int = not n_dtype.is_floating_point and n_dtype != torch.bool
@@ -4028,6 +3947,36 @@ for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
         _batch_norm_op,
         layout_constraint=constrain_to_fx_exact_strides,
         override_decomp=True,
+    )
+fallback_batch_norm_backward = fallback_handler(aten.batch_norm_backward.default)
+
+
+@register_lowering(aten.batch_norm_backward.default, type_promotion_kind=None)
+def batch_norm_backward(
+    grad_out,
+    input,
+    weight,
+    running_mean,
+    running_var,
+    save_mean,
+    save_invstd,
+    train,
+    eps,
+    output_mask,
+    reserve,
+):
+    return fallback_batch_norm_backward(
+        grad_out,
+        input,
+        weight,
+        running_mean,
+        running_var,
+        save_mean,
+        save_invstd,
+        train,
+        eps,
+        output_mask,
+        reserve,
     )
 
 
@@ -8295,6 +8244,20 @@ def pow_recursive(x, y, dtype):
     return result
 
 
+def _cuda_pow_from_square(value, dtype, exponent):
+    # PowKernel rounds the square in scalar_t before cubing or inverting it in double.
+    square = ops.to_dtype(ops.mul(value, value), dtype, use_compute_types=False)
+    square = ops.to_dtype(square, get_computation_dtype(dtype))
+    if exponent == 2:
+        return square
+    if exponent == 3:
+        return ops.mul(square, value)
+    f64 = torch.float64
+    inverse = ops.div_rn(ops.constant(1.0, f64), ops.to_dtype(square, f64))
+    inverse = ops.to_dtype(inverse, dtype, use_compute_types=False, src_dtype=f64)
+    return ops.to_dtype(inverse, get_computation_dtype(dtype))
+
+
 @make_pointwise
 def pow_native(a, b):
     return ops.pow(a, b)
@@ -8329,21 +8292,11 @@ def pow(a, b):
         def scalar_power(value, exponent):
             value = ops.to_dtype(value, opmath)
             exponent = ops.to_dtype(exponent, opmath)
-            square = ops.to_dtype(ops.mul(value, value), dtype, use_compute_types=False)
-            square = ops.to_dtype(square, opmath)
-            cube = ops.mul(square, value)
-            inverse_square = ops.div_rn(
-                ops.constant(1.0, torch.float64), ops.to_dtype(square, torch.float64)
-            )
-            inverse_square = ops.to_dtype(
-                inverse_square, dtype, use_compute_types=False, src_dtype=torch.float64
-            )
-            inverse_square = ops.to_dtype(inverse_square, opmath)
             result = ops.pow(value, exponent)
             for power, specialized in (
-                (2.0, square),
-                (3.0, cube),
-                (-2.0, inverse_square),
+                (2.0, _cuda_pow_from_square(value, dtype, 2)),
+                (3.0, _cuda_pow_from_square(value, dtype, 3)),
+                (-2.0, _cuda_pow_from_square(value, dtype, -2)),
                 (-1.0, ops.div_rn(ops.constant(1.0, opmath), value)),
                 (0.5, ops.sqrt(value)),
                 (-0.5, ops.rsqrt(value)),
@@ -8377,39 +8330,17 @@ def pow(a, b):
         embed_exponent = b in (0, 2, 3, -1, -2)
     if embed_exponent:
         loader = a.make_loader()
-        round_cube = (
-            b == 3
-            and dtype in (torch.float16, torch.bfloat16)
+        narrow = dtype in (torch.float16, torch.bfloat16)
+        from_square = (
+            (b == -2 or (b == 3 and narrow))
+            and is_float_dtype(dtype)
             and is_strict_cuda_triton(a.get_device())
         )
 
         def fn(idx):
-            if round_cube:
-                # PowKernel's cube specialization rounds the intermediate in scalar_t.
-                value = loader(idx)
-                square = ops.to_dtype(
-                    ops.mul(value, value), dtype, use_compute_types=False
-                )
-                cube = ops.mul(ops.to_dtype(square, dtype), value)
-                rounded = ops.to_dtype(cube, dtype, use_compute_types=False)
-                return ops.to_dtype(rounded, dtype)
-            if (
-                b == -2
-                and is_float_dtype(dtype)
-                and is_strict_cuda_triton(a.get_device())
-            ):
-                value = loader(idx)
-                square = ops.to_dtype(
-                    ops.mul(value, value), dtype, use_compute_types=False
-                )
-                # PowKernel rounds the square in scalar_t before double division.
-                reciprocal = ops.truediv(
-                    ops.constant(1.0, torch.float64),
-                    ops.to_dtype(square, torch.float64),
-                )
-                rounded = ops.to_dtype(
-                    reciprocal, dtype, use_compute_types=False, src_dtype=torch.float64
-                )
+            if from_square:
+                result = _cuda_pow_from_square(loader(idx), dtype, b)
+                rounded = ops.to_dtype(result, dtype, use_compute_types=False)
                 return ops.to_dtype(rounded, dtype)
             return pow_recursive(loader(idx), b, dtype)
 
@@ -8537,11 +8468,15 @@ def _div_rn(a, b):
     return ops.div_rn(a, b)
 
 
-def _strict_div_dtype(a, b) -> torch.dtype | None:
+def _strict_div_dtype(a, b, promotion=None) -> torch.dtype | None:
     tensors = [x for x in (a, b) if isinstance(x, (TensorBox, ExpandView))]
     if not tensors or not any(is_strict_cuda_triton(x.get_device()) for x in tensors):
         return None
-    dtype = tensors[0].get_dtype()
+    dtype = (
+        tensors[0].get_dtype()
+        if promotion is None
+        else get_promoted_dtype(a, b, type_promotion_kind=promotion)
+    )
     return (
         dtype
         if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -8583,8 +8518,6 @@ def _strict_floor_div_floating(a, b, dtype):
     scalar_divisor = _strict_scalar_divisor(b)
     constant_divisor = isinstance(b, (int, float))
     narrow = dtype in (torch.float16, torch.bfloat16)
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
-    nan_bits = (1 << (dtype.itemsize * 8 - 1)) - 1
 
     scalar_value = b
     opmath = get_computation_dtype(dtype)
@@ -8616,20 +8549,11 @@ def _strict_floor_div_floating(a, b, dtype):
         rounded = ops.where(
             ops.gt(ops.sub(quotient, floored), half), ops.add(floored, one), floored
         )
-        signed_zero = ops.copysign(zero, direct)
-        result = ops.where(ops.eq(quotient, zero), signed_zero, rounded)
-        result = ops.where(ops.eq(b, zero), direct, result)
-        if dtype == torch.float64:
-            return result
-        nan = ops.to_dtype_bitcast(
-            ops.constant(nan_bits, int_dtype), dtype, src_dtype=int_dtype
-        )
-        return ops.where(ops.isnan(result), nan, result)
+        return ops.where(ops.eq(b, zero), direct, rounded)
 
     if constant_divisor:
         return make_pointwise(fn)(a)
     if scalar_divisor:
-        opmath = get_computation_dtype(dtype)
         return make_pointwise(fn, override_return_dtype=dtype, force_output_cast=True)(
             to_dtype(a, opmath), b
         )
@@ -8724,36 +8648,104 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-def _cuda_mul_native_mutation(node):
-    from torch.fx.experimental.proxy_tensor import (
-        _is_original_aten_mutation,
-        _original_aten_view_mutation_base,
-    )
-
-    mutation = node.meta.get("original_aten_mutation")
-    return (
-        _is_original_aten_mutation(node)
-        or _original_aten_view_mutation_base(node) is not None
-    ) and (
-        not isinstance(mutation, tuple) or node.meta["val"].dtype == mutation[0].dtype
-    )
-
-
 def _original_aten_reference_value(node):
     mutation = node.meta.get("original_aten_mutation")
     return mutation[1] if isinstance(mutation, tuple) else node.meta.get("val")
 
 
-def _cuda_mul_mutation_destination(node, native_destination=None, input_node=None):
+def _cuda_native_typed_destinations(native, source_value, view_path=()):
+    from torch.fx.experimental.proxy_tensor import (
+        _replay_original_aten_view,
+        disable_proxy_modes_tracing,
+    )
+    from torch.fx.experimental.symbolic_shapes import (
+        _ignore_fresh_unbacked_symbols_tls_context,
+        statically_known_true,
+        sym_eq,
+    )
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .fx_utils import get_storage
+
+    # A native dtype view can outlive its FX value in the interpreter env.
+    typed_sources = (
+        (buffer.fx_node, TensorBox.create(buffer))
+        for buffer in V.graph.buffers
+        if isinstance(buffer, ir.ExternKernel)
+        and buffer.fx_node is not None
+        and isinstance(buffer.layout, ir.Layout)
+    )
+    exact = []
+    for source, destination in itertools.chain(V.graph.env.items(), typed_sources):
+        value = _original_aten_reference_value(source)
+        if not (
+            isinstance(value, torch.Tensor)
+            and isinstance(destination, TensorBox)
+            and value.dtype == native.dtype == destination.get_dtype()
+            and value.device == native.device
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), source_value.size()))
+        ):
+            continue
+        with (
+            disable_proxy_modes_tracing(),
+            _disable_current_modes(),
+            _ignore_fresh_unbacked_symbols_tls_context(),
+        ):
+            for view_op, args, kwargs in view_path:
+                value = _replay_original_aten_view(value, view_op, args, kwargs, None)
+        if (
+            value.dtype == native.dtype
+            and value.device == native.device
+            and value.is_neg() == native.is_neg()
+            and value.is_conj() == native.is_conj()
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), native.size()))
+            and statically_known_true(sym_eq(value.stride(), native.stride()))
+            and statically_known_true(value.storage_offset() == native.storage_offset())
+        ):
+            destination.realize()
+            exact.append(destination)
+    return exact
+
+
+def _cuda_consistent_alias_destination(destinations):
+    def alias_root(destination):
+        name = destination.get_name()
+        seen = OrderedSet()
+        while name not in seen:
+            seen.add(name)
+            buffer = V.graph.try_get_buffer(name)
+            if buffer is None:
+                return None
+            if not isinstance(buffer, ir.Buffer):
+                return name
+            aliases = buffer.get_inputs_that_alias_output()
+            if not aliases:
+                return name
+            if len(aliases) != 1:
+                return None
+            name = aliases[0]
+        return None
+
+    if not destinations:
+        return None
+    first = destinations[0]
+    root = alias_root(first)
+    if root is None or any(
+        alias_root(destination) != root
+        or destination.get_layout() != first.get_layout()
+        for destination in destinations[1:]
+    ):
+        return None
+    return first
+
+
+def _cuda_native_mutation_destination(node, native_destination):
     from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
     from .fx_utils import get_storage
 
-    if native_destination is None:
-        mutation = node.meta.get("original_aten_mutation")
-        if not isinstance(mutation, tuple) or not isinstance(mutation[0], torch.Tensor):
-            return None
-        native_destination = mutation[0]
     if not statically_known_true(
         sym_eq(native_destination.size(), node.meta["val"].size())
     ):
@@ -8764,12 +8756,7 @@ def _cuda_mul_mutation_destination(node, native_destination=None, input_node=Non
     ):
         return None
     destinations = []
-    sources = V.graph.env.items()
-    if input_node is not None:
-        sources = itertools.chain(
-            sources, ((input_node, V.graph.graph_inputs[input_node.target]),)
-        )
-    for source, destination in sources:
+    for source, destination in V.graph.env.items():
         value = _original_aten_reference_value(source)
         if isinstance(value, torch.Tensor) and get_storage(value) == get_storage(
             native_destination
@@ -8831,216 +8818,16 @@ def _cuda_mul_mutation_destination(node, native_destination=None, input_node=Non
                 ),
             )
         )
-    return destination, native_destination
+    return destination
 
 
-def _cuda_mul_mutation_storage_nodes(graph):
-    from torch.fx.experimental.proxy_tensor import _original_aten_view_mutation_base
-
-    from .fx_utils import get_node_storage, get_storage
-
-    nodes = list(graph.nodes)
-    reaches_mul = OrderedSet()
-    for current in reversed(nodes):
-        for user in current.users:
-            if (
-                user.target == aten.mul.Tensor
-                and user.meta.get("original_aten", user.target)
-                in (aten.mul.Tensor, aten.mul_.Tensor)
-                and all(
-                    isinstance(arg, torch.fx.Node)
-                    and isinstance(value := arg.meta.get("val"), torch.Tensor)
-                    and value.dtype == torch.float64
-                    and (
-                        value.device.type == "cuda"
-                        or (value.device.type == "cpu" and value.ndim == 0)
-                    )
-                    for arg in user.args[:2]
-                )
-            ):
-                reaches_mul.add(current)
-                break
-            if user not in reaches_mul or not user.args:
-                continue
-            if user.args[0] is not current:
-                if (
-                    len(user.args) > 1
-                    and user.args[1] is current
-                    and _original_aten_view_mutation_base(user) is not None
-                ):
-                    reaches_mul.add(current)
-                    break
-                continue
-            mutation = user.meta.get("original_aten_mutation")
-            current_mutation = current.meta.get("original_aten_mutation")
-            value = (
-                current_mutation[0]
-                if isinstance(current_mutation, tuple)
-                and _cuda_mul_native_mutation(current)
-                else _original_aten_reference_value(current)
-            )
-            native_alias = (
-                isinstance(mutation, tuple)
-                and isinstance(value, torch.Tensor)
-                and isinstance(mutation[0], torch.Tensor)
-                and get_storage(value) == get_storage(mutation[0])
-            )
-            if (_cuda_mul_native_mutation(user) and native_alias) or (
-                get_node_storage(current) is not None
-                and get_node_storage(current) == get_node_storage(user)
-            ):
-                reaches_mul.add(current)
-                break
-    return OrderedSet(
-        node
-        for node in nodes
-        if node in reaches_mul
-        and isinstance(value := node.meta.get("val"), torch.Tensor)
-        and _cuda_mul_native_mutation(node)
-        and is_strict_cuda_triton(value.device)
-    )
-
-
-def _cuda_mul_original_mutation_operand(node):
-    from torch._functorch._aot_autograd.descriptors import InputMutationAOTOutput
-    from torch.fx.experimental.proxy_tensor import (
-        _replay_original_aten_view,
-        disable_proxy_modes_tracing,
-    )
-    from torch.fx.experimental.symbolic_shapes import (
-        _ignore_fresh_unbacked_symbols_tls_context,
-    )
-    from torch.fx.passes.reinplace import _is_view_op
+def _cuda_pointwise_execution(inputs, values, *, native_output, with_chunks=False):
+    from torch._tensor_iterator import TensorIterator
     from torch.utils._python_dispatch import _disable_current_modes
 
-    from .fx_utils import get_node_storage, get_storage
-
-    mutation = node.meta.get("original_aten_mutation")
-    context = torch._guards.TracingContext.try_get()
-    if V.graph.is_backward or not isinstance(mutation, tuple) or context is None:
-        return None
-    metadata = context.fw_metadata
-    if metadata is None:
-        return None
-    graph_module = cast(torch.fx.GraphModule, V.graph.module)
-    output_node = next(n for n in graph_module.graph.nodes if n.op == "output")
-    for output, desc in zip(output_node.args[0], output_node.meta.get("desc", ())):
-        if not isinstance(output, torch.fx.Node):
-            continue
-        output_mutation = output.meta.get("original_aten_mutation")
-        if not isinstance(desc, InputMutationAOTOutput) or (
-            isinstance(output_mutation, tuple)
-            and get_storage(output_mutation[0]) != get_storage(mutation[0])
-        ):
-            continue
-        for primal in graph_module.graph.nodes:
-            if (
-                primal.op != "placeholder"
-                or primal.meta.get("desc") != desc.mutated_input
-            ):
-                continue
-            index = V.graph.graph_input_names.index(primal.target)
-            if metadata.input_info[index].mutates_metadata:
-                return None
-
-            def replay(arg):
-                if arg is primal:
-                    return primal.meta["val"]
-                if (
-                    _is_view_op(arg.target)
-                    and get_node_storage(arg) is not None
-                    and get_node_storage(arg) == get_node_storage(arg.args[0])
-                ):
-                    args, kwargs = pytree.tree_map(
-                        lambda x: x.meta["val"] if isinstance(x, torch.fx.Node) else x,
-                        (arg.args[1:], arg.kwargs),
-                    )
-                    base = replay(arg.args[0])
-                    if base is None:
-                        return None
-                    with (
-                        disable_proxy_modes_tracing(),
-                        _disable_current_modes(),
-                        _ignore_fresh_unbacked_symbols_tls_context(),
-                    ):
-                        return _replay_original_aten_view(
-                            base, arg.target, args, kwargs, arg
-                        )
-                previous = arg.meta.get("original_aten_mutation")
-                if (
-                    isinstance(previous, tuple)
-                    and get_storage(previous[0]) == get_storage(mutation[0])
-                    and _cuda_mul_native_mutation(arg)
-                ):
-                    if torch.Tag.out not in arg.meta["original_aten"].tags:
-                        return replay(arg.args[0])
-                    return None
-                if arg.target == aten.clone.default:
-                    if arg.args[0].meta.get(
-                        "aot_runtime_epilogue_input_mutation", False
-                    ):
-                        return replay(arg.args[0])
-                    return None
-                return None
-
-            native = replay(node.args[0])
-            if native is not None:
-                # Autograd may create the final view scatter without original
-                # mutation metadata. Its AOT output descriptor and the operand's
-                # exact replay to this primal still prove the caller geometry.
-                return _cuda_mul_mutation_destination(node, native, primal)
-    return None
-
-
-def _cuda_mul_execution(a, b):
-    node = V.graph.current_node
-    if not (
-        node.target == aten.mul.Tensor
-        # Decompositions of fused native kernels retain their own operand order.
-        and node.meta.get("original_aten", node.target)
-        in (aten.mul.Tensor, aten.mul_.Tensor)
-        and all(
-            isinstance(x, TensorBox)
-            and x.get_dtype() == torch.float64
-            and x.get_device_or_error().type == "cuda"
-            for x in (a, b)
-        )
-        and is_strict_cuda_triton(a.get_device())
-    ):
-        return None
-    local_destination = None
-    if node.meta.get("original_aten") == aten.mul_.Tensor:
-        # Autograd saves a clone before functionalizing mul_; native execution
-        # still uses the destination's original geometry and pointer alignment.
-        destination = _cuda_mul_original_mutation_operand(node)
-        if destination is None:
-            destination = _cuda_mul_mutation_destination(node)
-        if destination is not None:
-            a = destination[0]
-        else:
-            mutation = node.meta.get("original_aten_mutation")
-            if not (
-                isinstance(mutation, tuple)
-                and len(mutation) == 3
-                and mutation[2] is False
-            ):
-                return None
-            # Clone elimination can expose a caller input as the loader, while
-            # native mul_ still observes the local destination's fresh storage.
-            local_destination = mutation[0]
-    from torch._tensor_iterator import binary_op
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    values = []
-    for arg in node.args[:2]:
-        if not isinstance(arg, torch.fx.Node):
-            raise AssertionError("strict CUDA mul requires tensor node operands")
-        values.append(arg.meta["val"])
+    chunks = None
     geometry = []
-    for index, (inp, value) in enumerate(zip((a, b), values)):
-        if index == 0 and local_destination is not None:
-            geometry.append((local_destination.shape, local_destination.stride()))
-            continue
+    for inp, value in zip(inputs, values):
         data = inp
         while isinstance(data, (MutableBox, BaseView)):
             data = data.data
@@ -9049,6 +8836,20 @@ def _cuda_mul_execution(a, b):
             geometry.append((inp.get_size(), layout.stride))
         else:
             geometry.append((value.shape, value.stride()))
+    if with_chunks:
+        # Native's recursive split decisions require concrete byte extents.
+        # Guard backed symbolic geometry so a different shape recompiles.
+        geometry = [
+            (
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in size]
+                ),
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in stride]
+                ),
+            )
+            for size, stride in geometry
+        ]
     if any(
         isinstance(s, torch.SymInt)
         or (isinstance(s, sympy.Expr) and bool(s.free_symbols))
@@ -9057,9 +8858,8 @@ def _cuda_mul_execution(a, b):
     ):
         # For symbolic geometry, match TensorIterator's byte strides to the fresh
         # dense output. Singleton dimensions do not constrain coalescing.
-        output = node.meta["val"]
-        strides = tuple(convert_symint_to_expr(s) for s in output.stride())
-        shape = tuple(convert_symint_to_expr(s) for s in output.shape)
+        strides = tuple(convert_symint_to_expr(s) for s in native_output.stride())
+        shape = tuple(convert_symint_to_expr(s) for s in native_output.shape)
         conditions = []
         for size, stride in geometry:
             pad = len(shape) - len(size)
@@ -9081,29 +8881,47 @@ def _cuda_mul_execution(a, b):
         contiguous = sympy.And(*conditions)
     else:
         with _disable_current_modes():
-            iterator = binary_op(
-                None,
-                *[
-                    torch.empty_strided(
-                        tuple(int(s) for s in size),
-                        tuple(int(s) for s in stride),
-                        dtype=value.dtype,
-                        device="meta",
-                    )
-                    for value, (size, stride) in zip(values, geometry)
-                ],
+            meta_inputs = [
+                torch.empty_strided(
+                    tuple(int(s) for s in size),
+                    tuple(int(s) for s in stride),
+                    dtype=value.dtype,
+                    device="meta",
+                )
+                for value, (size, stride) in zip(values, geometry)
+            ]
+            output = torch.empty_strided(
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.shape]
+                )
+                if with_chunks
+                else native_output.shape,
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.stride()]
+                )
+                if with_chunks
+                else native_output.stride(),
+                dtype=values[0].dtype,
+                device="meta",
             )
-        if not iterator.is_contiguous:
+            iterator = TensorIterator(
+                outputs=[output],
+                const_inputs=meta_inputs,
+                promote_inputs_to_common_dtype=True,
+                cast_common_dtype_to_outputs=True,
+                enforce_safe_casting_to_output=True,
+            )
+        if not iterator.is_contiguous and not with_chunks:
             return None
         strides = tuple(iterator.output().stride())
-        contiguous = sympy.true
-    alignments: list[tuple[str | None, sympy.Expr]] = []
-    for index, (inp, value) in enumerate(zip((a, b), values)):
-        if index == 0 and local_destination is not None:
-            alignments.append(
-                (None, convert_symint_to_expr(local_destination.storage_offset()))
+        contiguous = sympy.true if iterator.is_contiguous else sympy.false
+        if with_chunks:
+            chunks = inductor_prims._cuda_pointwise_chunks(
+                tuple(iterator.shape),
+                [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
             )
-            continue
+    alignments: list[tuple[str | None, sympy.Expr]] = []
+    for inp, value in zip(inputs, values):
         data = inp
         while isinstance(data, (MutableBox, BaseView)):
             data = data.data
@@ -9116,19 +8934,20 @@ def _cuda_mul_execution(a, b):
             alignments.append((storage.get_name(), layout.offset))
         else:
             raise NotImplementedError(
-                "strict CUDA mul requires original operand pointer provenance"
+                "strict CUDA pointwise execution requires original operand pointer provenance"
             )
     V.graph.preserve_input_alignment(name for name, _ in alignments if name is not None)
+    if with_chunks:
+        if chunks is None:
+            raise AssertionError("native pointwise chunks require concrete geometry")
+        return strides, alignments, contiguous, chunks
     return strides, alignments, contiguous
 
 
-def _cuda_mul_pointwise(a, b, execution):
+def _cuda_pointwise_iteration(index, ranges, execution):
     strides, alignments, contiguous = execution
-    loaders = (a.make_loader(), b.make_loader())
-    ranges = a.get_size()
-    numel = sympy_product(ranges)
 
-    def native_contiguous(expr=contiguous):
+    def native_contiguous(expr):
         if expr in (sympy.true, sympy.false):
             return ops.constant(bool(expr), torch.bool)
         if isinstance(expr, sympy.Equality):
@@ -9139,37 +8958,156 @@ def _cuda_mul_pointwise(a, b, execution):
             result = operation(result, native_contiguous(arg))
         return result
 
-    def inner_fn(index):
-        for name, _ in alignments:
-            if name is not None:
-                # Alignment reads the backing pointer even when values come
-                # from an autograd clone. Record its lifetime before scheduling.
-                ops.load(name, sympy.Integer(0))
-        native_index = ops.index_expr(
-            sum(i * s for i, s in zip(index, strides)), torch.int64
-        )
-        native_numel = ops.index_expr(numel, torch.int64)
-        native_alignments = tuple(
+    for name, _ in alignments:
+        if name is not None:
+            # Alignment observes the backing pointer even when values come from
+            # a clone. Retain its lifetime before scheduling.
+            ops.load(name, sympy.Integer(0))
+    return (
+        ops.index_expr(sum(i * s for i, s in zip(index, strides)), torch.int64),
+        ops.index_expr(sympy_product(ranges), torch.int64),
+        tuple(
             (name, ops.index_expr(offset, torch.int64)) for name, offset in alignments
-        )
-        return ops.mul(
-            *(load(index) for load in loaders),
-            native_cuda_execution=(
-                native_index,
-                native_numel,
-                native_alignments,
-                native_contiguous(),
-            ),
-        )
-
-    return Pointwise.create(
-        device=a.get_device(), dtype=a.get_dtype(), ranges=ranges, inner_fn=inner_fn
+        ),
+        native_contiguous(contiguous),
     )
 
 
-@register_lowering([aten.mul], type_promotion_kind=None)
+@register_lowering(inductor_prims.cuda_pointwise_iteration, type_promotion_kind=None)
+def cuda_pointwise_iteration(inputs, *, vectorized_tail=False, unroll_prefix=0):
+    if not all(
+        inp.get_dtype() == inputs[0].get_dtype()
+        and inp.get_dtype()
+        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
+        and is_strict_cuda_triton(inp.get_device())
+        for inp in inputs
+    ):
+        raise NotImplementedError(
+            "native CUDA pointwise geometry requires matching strict float64 or complex inputs"
+        )
+    node = V.graph.current_node
+    values = [arg.meta["val"] for arg in cast(list[torch.fx.Node], node.args[0])]
+    output = node.meta["val"][0]
+    if vectorized_tail or unroll_prefix or inputs[0].get_dtype().is_complex:
+        return _cuda_pointwise_prefix_masks(
+            inputs, values, output, vectorized_tail, unroll_prefix
+        )
+    execution = _cuda_pointwise_execution(inputs, values, native_output=output)
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            if execution is None:
+                return ops.constant(False, torch.bool)
+            native_index, numel, alignments, contiguous = _cuda_pointwise_iteration(
+                index, ranges, execution
+            )
+            return ops.cuda_pointwise(
+                native_index,
+                numel,
+                contiguous,
+                vectorized=vectorized,
+                alignments=alignments,
+            )
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
+
+
+def _cuda_pointwise_prefix_masks(
+    inputs, values, output, vectorized_tail, unroll_prefix
+):
+    strides, alignments, contiguous, chunks = _cuda_pointwise_execution(
+        inputs, values, native_output=output, with_chunks=True
+    )
+    itemsize = inputs[0].get_dtype().itemsize
+    # A complex pointer cannot be loaded by Triton. Bind the same storage through
+    # a supported real view while keeping geometry in original complex bytes.
+    if inputs[0].get_dtype().is_complex:
+        for i, (name, offset) in enumerate(alignments):
+            if name is not None:
+                components = TensorBox.create(
+                    ir.ComplexView.create(aten.view_as_real.default, inputs[i])
+                )
+                storage, _ = ir.as_storage_and_layout(components, freeze=False)
+                alignments[i] = (storage.get_name(), sympy.Integer(0))
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            result = ops.constant(False, torch.bool)
+            physical = sum(i * s for i, s in zip(index, strides)) * itemsize
+            for chunk in chunks:
+                coordinates, remainder, local, count = (
+                    inductor_prims._cuda_pointwise_chunk_index(
+                        physical, chunk, floor_div=FloorDiv, mod=sympy.Mod
+                    )
+                )
+                active = ops.ge(
+                    ops.index_expr(physical, torch.int64),
+                    ops.constant(chunk.offsets[0], torch.int64),
+                )
+                active = ops.logical_and(
+                    active,
+                    ops.eq(
+                        ops.index_expr(remainder, torch.int64),
+                        ops.constant(0, torch.int64),
+                    ),
+                )
+                for coord, size in zip(coordinates, chunk.shape):
+                    active = ops.logical_and(
+                        active,
+                        ops.lt(
+                            ops.index_expr(coord, torch.int64),
+                            ops.constant(size, torch.int64),
+                        ),
+                    )
+                dense = (
+                    count == 1
+                    or len(chunk.shape) == 1
+                    and all(s[0] == itemsize for s in chunk.strides)
+                )
+                chunk_alignments = [
+                    (name, ops.index_expr(offset + advance // itemsize, torch.int64))
+                    for (name, offset), advance in zip(alignments, chunk.offsets[1:])
+                ]
+                chunk_alignments.append(
+                    (None, ops.constant(chunk.offsets[0] // itemsize, torch.int64))
+                )
+                for name, _ in alignments:
+                    if name is not None:
+                        ops.load(name, sympy.Integer(0))
+                selected = ops.cuda_pointwise(
+                    ops.index_expr(local, torch.int64),
+                    ops.constant(count, torch.int64),
+                    ops.constant(dense, torch.bool),
+                    vectorized=vectorized,
+                    alignments=tuple(chunk_alignments),
+                    itemsize=itemsize,
+                    vectorized_tail=vectorized_tail,
+                    unroll_prefix=unroll_prefix,
+                )
+                result = ops.logical_or(result, ops.logical_and(active, selected))
+            return result
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
+
+
+@register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
-    execution = _cuda_mul_execution(a, b)
     for tensor, scalar in ((a, b), (b, a)):
         if (
             isinstance(tensor, TensorBox)
@@ -9177,53 +9115,41 @@ def mul(a, b):
             and is_strict_cuda_triton(tensor.get_device())
             and tensor.get_dtype() in (torch.float16, torch.bfloat16)
         ):
-            return make_pointwise(ops.mul, round_scalars_to_tensor_dtype=True)(
+            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
                 tensor, scalar
             )
-    (a, b), _ = transform_args(
-        [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
-    )
     for tensor, scalar in ((a, b), (b, a)):
         if (
             isinstance(tensor, TensorBox)
-            and isinstance(scalar, float)
-            and math.isnan(scalar)
+            and isinstance(scalar, (int, float, complex))
+            and tensor.get_dtype() in (torch.complex64, torch.complex128)
             and is_strict_cuda_triton(tensor.get_device())
-            and tensor.get_dtype()
-            in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
         ):
-            # CUDA gives a CPU scalar NaN priority on either side of multiplication.
-            dtype = tensor.get_dtype()
-            int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
-            if dtype == torch.float64:
-                bits = (
-                    struct.unpack("q", struct.pack("d", scalar))[0] | 0x0008000000000000
-                )
-            else:
-                bits = (1 << (dtype.itemsize * 8 - 1)) - 1
-            return to_dtype_bitcast(full_like(tensor, bits, dtype=int_dtype), dtype)
-        if (
-            isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float))
-            and is_strict_cuda_triton(tensor.get_device())
-            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
-        ):
-            # CUDA keeps CPU scalars at opmath precision, unlike tensor inputs.
-            def scalar_mul(x):
-                return ops.mul(
-                    ops.to_dtype(x, torch.float32),
-                    ops.constant(scalar, torch.float32),
-                )
+            real, imag = complex_components(tensor)
+            dtype = real.get_dtype()
+            scale = complex(scalar)
 
-            return make_pointwise(scalar_mul)(tensor)
-    both_bool = is_boolean_type(a) and is_boolean_type(b)
-    if both_bool:
+            def component(imaginary, x, y):
+                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
+                return _complex_scale(sr, si, x, y)[imaginary]
+
+            node = V.graph.current_node
+            fake = node.meta.get("val") if node is not None else None
+            strides = (
+                [s * 2 for s in fake.stride()] + [1]
+                if fake is not None
+                else ir.FlexibleLayout.contiguous_strides([*real.get_size(), 2])
+            )
+            require = functools.partial(
+                ir.ExternKernel.require_exact_strides, exact_strides=strides
+            )
+            parts = [
+                make_pointwise(functools.partial(component, i))(real, imag)
+                for i in (False, True)
+            ]
+            return _complex_from_parts(parts[0], parts[1], require)
         return logical_and(a, b)
-    else:
-        if execution is not None:
-            return _cuda_mul_pointwise(a, b, execution)
-        fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
 
 
 register_pointwise_op("mul")
@@ -9306,7 +9232,11 @@ def div(a, b):
         True,
         ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         False,
-        preserve_cpu_scalar_dtype=_strict_div_dtype(a, b) is not None,
+        # Eager reads a CPU scalar divisor in its own dtype, even for integer dividends.
+        preserve_cpu_scalar_dtype=_strict_div_dtype(
+            a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        )
+        is not None,
     )
     dtype = _strict_div_dtype(a, b)
     if dtype is not None and isinstance(b, (int, float)):
@@ -9318,7 +9248,7 @@ def div(a, b):
     a, b = promote_constants(
         (a, b), type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
     )
-    if dtype is not None and dtype in (torch.float16, torch.bfloat16):
+    if dtype in (torch.float16, torch.bfloat16):
 
         def narrow_div(a, b):
             return ops.div_rn(
@@ -9423,9 +9353,8 @@ def sum_(x, axis=None, keepdims=False, *, dtype=None):
         and x.get_device().type == "cuda"
         and torch.version.hip is None
         and (x.get_dtype().is_floating_point or x.get_dtype().is_complex)
+        and (dtype is None or dtype.is_floating_point or dtype.is_complex)
     ):
-        # Broadcast gradients also reduce outer and multiple dimensions. Until
-        # their eager reduction order is implemented, preserve it with ATen.
         node = V.graph.current_node
         if (
             node is not None
@@ -9678,6 +9607,34 @@ add = register_pointwise(
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
+
+
+def complex_components(x):
+    x.realize()
+    conjugate = V.graph.is_conjugate_buffer(x.get_name())
+    if conjugate:
+        x = TensorBox.create(ir.ComplexView.create(aten._conj.default, x))
+    components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
+    real, imag = select(components, -1, 0), select(components, -1, 1)
+    return real, neg(imag) if conjugate else imag
+
+
+def _complex_from_parts(
+    real, imag, require=ir.ExternKernel.require_contiguous_strides, constrain=False
+):
+    parts = require(cat((unsqueeze(real, -1), unsqueeze(imag, -1)), -1))
+    result = TensorBox.create(
+        ir.ComplexView.create(aten.view_as_complex.default, parts)
+    )
+    node = V.graph.current_node
+    if constrain and node is not None:
+        return constrain_to_fake_tensor(result, node.meta.get("val"))
+    return result
+
+
+def _complex_scale(sr, si, x, y):
+    return ops.fma(sr, x, ops.neg(ops.mul(si, y))), ops.fma(sr, y, ops.mul(si, x))
+
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
 
@@ -9960,7 +9917,6 @@ sub = register_pointwise(
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
-    strict_sub_alpha=True,
 )
 
 
@@ -10173,60 +10129,8 @@ logical_xor = register_pointwise(
     convert_input_to_bool=True,
     override_return_dtype=torch.bool,
 )
-
-
-
-
-def _register_minmax(aten_fn):
-    pointwise = register_pointwise(aten_fn)
-    prim = getattr(prims, aten_fn.__name__)
-    fn = ops_wrapper(aten_fn.__name__)
-    selects_nan = aten_fn in (aten.minimum, aten.maximum)
-
-    @register_lowering(
-        [aten_fn, *aten_fn.op_overloads(), prim, *prim.op_overloads()],
-        type_promotion_kind=None,
-    )
-    def inner(a, b):
-        if not any(
-            isinstance(x, TensorBox) and is_strict_cuda_triton(x.get_device())
-            for x in (a, b)
-        ):
-            if not selects_nan:
-                return fallback_handler(aten_fn.default, add_to_fallback_set=False)(
-                    a, b
-                )
-            return pointwise(a, b)
-        dtype = get_promoted_dtype(
-            a, b, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
-        )
-        if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-            return pointwise(a, b)
-        for scalar, tensor in ((a, b), (b, a)):
-            if not (
-                isinstance(scalar, TensorBox)
-                and isinstance(tensor, TensorBox)
-                and scalar.get_device_or_error().type == "cpu"
-                and not scalar.get_size()
-            ):
-                continue
-            scalar = to_dtype(scalar, dtype)
-            scalar.realize()
-            a, b = scalar, tensor
-            break
-        args, _ = transform_args(
-            [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
-        )
-        return make_pointwise(fn)(*args)
-
-    # Keep the existing helper semantics for foreach and clamp callers.
-    return pointwise
-
-
-maximum = _register_minmax(aten.maximum)
-minimum = _register_minmax(aten.minimum)
-fmax = _register_minmax(aten.fmax)
-fmin = _register_minmax(aten.fmin)
+maximum = register_pointwise(aten.maximum)
+minimum = register_pointwise(aten.minimum)
 register_lowering(aten.clamp_min)(maximum)
 register_lowering(aten.clamp_max)(minimum)
 register_op_dtype_propagation_rules(
@@ -10278,14 +10182,6 @@ def signbit(x):
         torch.uint64,
     ):
         return full_like(x, False, dtype=torch.bool)
-    if is_strict_cuda_triton(x.get_device()) and x.get_dtype() in (
-        torch.float16,
-        torch.bfloat16,
-    ):
-        return make_pointwise(
-            lambda bits: ops.lt(bits, ops.constant(0, torch.int16)),
-            override_return_dtype=torch.bool,
-        )(to_dtype_bitcast(x, torch.int16))
     fn = ops_wrapper("signbit")
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
@@ -10308,39 +10204,7 @@ register_pointwise_numeric(aten.asinh)
 register_pointwise_numeric(aten.atan2)
 register_pointwise_numeric(aten.atan)
 register_pointwise_numeric(aten.atanh)
-_copysign_default = register_pointwise_numeric(aten.copysign)
-
-
-@register_lowering(
-    [aten.copysign, *aten.copysign.op_overloads()],
-    broadcast=True,
-    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
-)
-def copysign(a, b):
-    tensor = a if isinstance(a, (TensorBox, ExpandView)) else b
-    if not isinstance(tensor, (TensorBox, ExpandView)):
-        return _copysign_default(a, b)
-    dtype = tensor.get_dtype()
-    if not is_strict_cuda_triton(tensor.get_device()):
-        return _copysign_default(a, b)
-    if isinstance(b, (int, float)):
-        b = math.copysign(1.0, torch.tensor(b, dtype=dtype).item())
-    if dtype not in (torch.float16, torch.bfloat16):
-        return _copysign_default(a, b)
-
-    def fn(a, b):
-        # CUDA's low-precision copysign splices the storage bits directly.
-        magnitude = ops.to_dtype_bitcast(a, torch.int16, src_dtype=dtype)
-        sign = ops.to_dtype_bitcast(b, torch.int16, src_dtype=dtype)
-        bits = ops.bitwise_or(
-            ops.bitwise_and(magnitude, ops.constant(0x7FFF, torch.int16)),
-            ops.bitwise_and(sign, ops.constant(-0x8000, torch.int16)),
-        )
-        return ops.to_dtype_bitcast(bits, dtype, src_dtype=torch.int16)
-
-    return make_pointwise(fn)(a, b)
-
-
+register_pointwise_numeric(aten.copysign)
 register_pointwise_numeric(aten.erfc)
 register_pointwise_numeric(aten.erfinv)
 register_pointwise_numeric(aten.hypot)
@@ -10432,8 +10296,6 @@ for name in pointwise_overrides_data:
             type_promotion_kind=type_promotion_kind,
             triton_fallback=triton_fallback,
         )
-
-
 _log_ndtr_default = lowerings[aten.special_log_ndtr.default]
 
 
