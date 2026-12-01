@@ -54,6 +54,7 @@ from torch._prims_common import (
 )
 from torch._prims_common.wrappers import out_wrapper
 from torch._refs import (
+    addr as decomp_addr,
     logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
@@ -315,6 +316,15 @@ def mv(self, vec):
     ):
         return NotImplemented
     return decomp_mv(self, vec)
+
+
+@register_decomposition(aten.addr.default)
+def addr(self, vec1, vec2, *, beta=1, alpha=1):
+    if is_strict_cuda_triton(self.device) and any(
+        t.is_floating_point() or t.is_complex() for t in (self, vec1, vec2)
+    ):
+        return NotImplemented
+    return decomp_addr(self, vec1, vec2, beta=beta, alpha=alpha)
 
 
 @register_decomposition(aten.adaptive_max_pool3d.default)
