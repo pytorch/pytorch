@@ -889,6 +889,7 @@ finishes after epoch 160:
 >>> # Update bn statistics for the swa_model at the end
 >>> torch.optim.swa_utils.update_bn(loader, swa_model)
 >>> # Use swa_model to make predictions on test data
+>>> swa_model.eval()
 >>> preds = swa_model(test_input)
 ```
 
