@@ -708,7 +708,7 @@ class VarTiling:
     """
 
     var: sympy.Symbol
-    tiling_factor: int
+    tiling_factor: int | sympy.Expr
     score: int
 
 
@@ -724,6 +724,53 @@ class CoalesceVarAnalysis:
     norm_read_writes: FusedNormalizedReadsWrites
 
     suggested_split: VarTiling | None = None
+
+
+def _symbolic_divisor_split(
+    norm_read_writes: "FusedNormalizedReadsWrites",
+    coalesced_by_var: dict[sympy.Symbol, int],
+) -> VarTiling | None:
+    """
+    Split the innermost iteration var of a pointwise kernel by a symbolic size it is divided by.
+
+    With dynamic shapes a flattened var such as n1 in [0, H*D) is indexed as n1 // D and
+    ModularIndexing(n1, 1, D) when D is a symbol. Those are runtime integer divisions per
+    element, and they also hide that each run of D elements is contiguous. Tiling n1 by D
+    makes both plain tile indices. D must provably divide the var's range, so the split is
+    exact for every shape; the size hint only decides whether the x tile is wide enough.
+    """
+    index_vars = norm_read_writes.index_vars
+    if norm_read_writes.reduce_vars or not index_vars:
+        return None
+    var = next(reversed(index_vars))
+    var_range = norm_read_writes.var_ranges[var]
+
+    divisors: Counter[sympy.Expr] = Counter()
+    for memory_expr in itertools.chain(norm_read_writes.reads, norm_read_writes.writes):
+        for node in sympy.preorder_traversal(memory_expr):
+            if isinstance(node, FloorDiv):
+                base, div = node.args
+            elif isinstance(node, ModularIndexing):
+                base, div, mod = node.args
+                if div == 1:
+                    div = mod
+            else:
+                continue
+            if base == var and div.free_symbols:
+                divisors[div] += 1
+
+    sizevars = V.graph.sizevars
+    MIN_TILING_BLOCK = 8
+    for div, _ in divisors.most_common():
+        if sizevars.statically_known_equals(var_range, div):
+            continue
+        if not sizevars.statically_known_multiple_of(var_range, div):
+            continue
+        # The quotient joins the outer vars on y, so only the new x tile has to be wide enough.
+        if sizevars.optimization_hint(div, fallback=0) < MIN_TILING_BLOCK:
+            continue
+        return VarTiling(var, div, coalesced_by_var.get(var, 0))
+    return None
 
 
 def _analyze_memory_coalescing(
@@ -833,6 +880,7 @@ def _analyze_memory_coalescing(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
+            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
         )
 
     # map from var -> tiling -> total_score
@@ -888,6 +936,7 @@ def _analyze_memory_coalescing(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
+            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
         )
 
     best_tiling: tuple[sympy.Expr, int] | None = None
@@ -904,6 +953,7 @@ def _analyze_memory_coalescing(
             coalesced_by_var=coalesced_by_var,
             uncoalesced_addrs=uncoalesced_addrs,
             norm_read_writes=norm_read_writes,
+            suggested_split=_symbolic_divisor_split(norm_read_writes, coalesced_by_var),
         )
 
     # TODO - for strictly pointwise fusions,
