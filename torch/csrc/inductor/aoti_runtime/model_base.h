@@ -1825,6 +1825,30 @@ class AOTInductorModelBase {
     AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
   }
 
+  // Static-inputs mode: replays the CUDA graph captured on the inputs; see
+  // AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  void run_with_static_input_cuda_graphs(
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      AtenTensorHandle* output_handles, // array for writing output
+                                        // AtenTensorHandle; handles will be
+                                        // stolen by the caller; the array
+                                        // itself is borrowed
+      DeviceStreamType stream) {
+    auto& manager = cuda_graph_manager(std::nullopt, /*static_inputs=*/true);
+    auto inputs =
+        steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
+    auto borrowed_inputs = borrow(inputs);
+    manager.replay_static(
+        borrowed_inputs.data(),
+        borrowed_inputs.size(),
+        output_handles,
+        num_outputs(),
+        stream);
+    AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
+  }
+
   bool has_cuda_graphs() {
     return cudagraph_manager_ && cudagraph_manager_->num_graphs() > 0;
   }

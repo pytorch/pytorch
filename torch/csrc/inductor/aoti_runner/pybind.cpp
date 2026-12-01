@@ -121,6 +121,12 @@ void initAOTIRunnerBindings(PyObject* module) {
           py::arg("instance"),
           py::arg("inputs"),
           py::arg("stream_handle") = nullptr)
+      .def(
+          "run_with_cuda_graphs_on_instance",
+          &AOTIModelContainerRunnerCuda::run_with_cuda_graphs_on_instance,
+          py::arg("instance"),
+          py::arg("inputs"),
+          py::arg("stream_handle") = nullptr)
       .def("get_call_spec", &AOTIModelContainerRunnerCuda::get_call_spec)
       .def(
           "get_constant_names_to_original_fqns",
