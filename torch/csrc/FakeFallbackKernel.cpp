@@ -1134,11 +1134,6 @@ void fakeFallback(
           }
         });
   }
-  auto* modeless_fallback = at::impl::getModelessFakeFallback();
-  if (mode == nullptr && modeless_fallback != nullptr) {
-    modeless_fallback(op, dispatchKeySet, stack);
-    return;
-  }
   if (mode == nullptr) {
     unsupported(op, "fake tensors without a mode");
   }
