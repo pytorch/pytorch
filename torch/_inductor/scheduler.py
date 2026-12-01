@@ -10356,79 +10356,20 @@ class Scheduler:
                 return self.dep_size_hint(lhs_dep)
             return -1
 
+        reordered = False
         # Only reorder loops for pointwise for now
         if not node1.is_reduction():
-            pw_node, other_node = node1, node2
-            pw_dep, other_dep = lhs_dep, rhs_dep
+            reordered = node1.reorder_loops_by_dep_pair(lhs_dep, rhs_dep)
         elif not node2.is_reduction():
-            pw_node, other_node = node2, node1
-            pw_dep, other_dep = rhs_dep, lhs_dep
+            reordered = node2.reorder_loops_by_dep_pair(rhs_dep, lhs_dep)
         else:
             loop_ordering_log.debug(
                 "Don't reorder loops since both nodes are reductions: %s v.s. %s",
                 node1.get_name(),
                 node2.get_name(),
             )
-            return -1
 
-        snapshot = _LoopStateSnapshot.create((pw_node,))
-        if not pw_node.reorder_loops_by_dep_pair(pw_dep, other_dep):
-            return -1
-
-        if other_node.is_reduction() and self._reorder_mixes_reduction_access_order(
-            other_node, pw_node
-        ):
-            snapshot.restore()
-            return -1
-
-        return self.score_fusion_memory(node1, node2)
-
-    def _reorder_mixes_reduction_access_order(
-        self, reduction_node: BaseSchedulerNode, pw_node: BaseSchedulerNode
-    ) -> bool:
-        """
-        Would fusing the reordered pointwise into the reduction leave substantial
-        memory coalesced along a pointwise var that is only part of the kernel's
-        flattened x dim?
-
-        Reductions are not tiled over pointwise dims: x is all pointwise vars
-        merged, so such an access is `(x % n) + stride * (x // n)`. Its contiguity
-        breaks every n elements (Triton can't prove any for odd n) and the
-        reduction configs size XBLOCK for the reduction-contiguous accesses. The
-        coalescing analysis still counts it as coalesced, so check it here.
-        Typical case: a transposing pointwise (2D-tiled on its own) reordered to
-        match a reduction over one of its two stride-1 dims.
-        """
-        from .tiling_utils import analyze_memory_coalescing_for_nodes
-
-        def split_x_bytes(nodes: list[BaseSchedulerNode]) -> tuple[int, int]:
-            analysis = analyze_memory_coalescing_for_nodes(nodes)
-            if analysis is None:
-                return 0, 0
-            rw = analysis.norm_read_writes
-            by_var = analysis.coalesced_by_var
-            pw_mem = sum(by_var.get(v, 0) for v in rw.index_vars)
-            red_mem = sum(by_var.get(v, 0) for v in rw.reduce_vars)
-            split_x_mem = pw_mem if len(rw.index_vars) > 1 else 0
-            return min(split_x_mem, red_mem), pw_mem + red_mem
-
-        fused_mem, fused_total = split_x_bytes(
-            [*reduction_node.get_nodes(), *pw_node.get_nodes()]
-        )
-        if fused_mem * 10 < fused_total:
-            return False
-        red_mem, red_total = split_x_bytes(list(reduction_node.get_nodes()))
-        if red_mem * 10 >= red_total:
-            return False
-        loop_ordering_log.debug(
-            "Don't reorder %s for %s: fused reduction would coalesce %d of %d "
-            "bytes along a split pointwise dim",
-            pw_node.get_name(),
-            reduction_node.get_name(),
-            fused_mem,
-            fused_total,
-        )
-        return True
+        return self.score_fusion_memory(node1, node2) if reordered else -1
 
     def _selected_tiling_memory(
         self, nodes: Sequence[BaseSchedulerNode]

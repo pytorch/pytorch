@@ -1117,11 +1117,44 @@ class LoopOrderingTest(TestCase):
         choices = RejectInvertedFusion()
 
         with V.set_choices_handler(choices):
-            actual = torch.compile(f, fullgraph=True)(x)
+            actual, (code,) = run_and_get_code(torch.compile(f, fullgraph=True), x)
 
         self.assertTrue(choices.rejected_inversion)
         self.assertEqual(metrics.generated_kernel_count, 2)
         self.assertEqual(actual, f(x))
+        # Rolled back: the gather loads y permuted and stores contiguously. Kept, the
+        # inversion would load contiguously and store permuted (x0 % 4, x0 // 4).
+        gather_load = "tl.load(in_ptr0 + (4*((x0 % 2)) + (x0 // 2))"
+        FileCheck().check("def triton").check("def triton").check(gather_load).check(
+            "tl.store(out_ptr0 + (x0), tmp0"
+        ).run(code)
+
+    @parametrize("pattern", ("relu_t", "mul_t"))
+    def test_reorder_before_index_inversion(self, pattern):
+        # A transpose fused with its producer. Inverting the transpose in an early
+        # round flattened it onto one var, so its store needed div/mod (relu_t:
+        # 1-D scattered store, mul_t: tiled over the odd 37-long rows). Reordering
+        # gets first try in the final round and keeps the store affine.
+        if pattern == "relu_t":
+            inps = (torch.randn(16 * 128, 64, dtype=torch.bfloat16),)
+
+            def f(x):
+                r = torch.relu(x.view(16, 128, 64))
+                return r, r.permute(0, 2, 1).contiguous()
+
+        else:
+            inps = (torch.randn(8, 37, dtype=torch.bfloat16), torch.randn(8, 37, 16))
+
+            def f(a, b):
+                m = (b * torch.sigmoid(a).unsqueeze(2)).to(torch.bfloat16)
+                return m, m.permute(0, 2, 1).contiguous()
+
+        inps = tuple(t.to(self.device) for t in inps)
+        out, (code,) = run_and_get_code(torch.compile(f), *inps)
+        self.assertEqual(out, f(*inps))
+        self.assertEqual(code.count("@triton.jit"), 1)
+        stores = [line for line in code.splitlines() if "tl.store(" in line]
+        self.assertFalse([s for s in stores if "//" in s or "%" in s], stores)
 
     def test_reindex_attention_layout_clone_for_index_inversion(self):
         """Regression test for https://github.com/pytorch/pytorch/issues/188635."""
@@ -1618,8 +1651,10 @@ class MemoryCoalescingTest(MockSchedulerTest):
 
     def tearDown(self):
         # Analysis failures fall back to default tiling silently; surface them here.
-        self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
-        super().tearDown()
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
 
     def _check_memory_metrics(self, node, expected_tiling):
         analysis = node.get_coalesce_analysis()
@@ -2151,8 +2186,10 @@ layouts = ("cont", "NHWC", "T")
 class TestTiling(TestCase):
     def tearDown(self):
         # Analysis failures fall back to default tiling silently; surface them here.
-        self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
-        super().tearDown()
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
 
     def T(self, layout: str):
         SIZE_A = 128
@@ -2434,6 +2471,45 @@ class TestTiling(TestCase):
             res = torch.compile(foo)(x, y)
         self.assertEqual(res, foo(x, y))
         self.assertGreater(counters["inductor"].pop("coalesce_analysis_failed"), 0)
+
+    @parametrize("transpose", (False, True))
+    def test_reduction_tiles_pointwise_var_coalesced_against_r(self, transpose):
+        # The sum loads along d2, which merges with d0 into x as `x % 313`. With the
+        # transpose fused, the kernel also stores along r, so d2 gets its own tile.
+        def f(x):
+            out = x.sum(1)
+            return (out, x.permute(2, 0, 1).contiguous()) if transpose else out
+
+        x = torch.randn(16, 64, 313, device=GPU_TYPE)
+        out, (code,) = run_and_get_code(torch.compile(f), x)
+        self.assertEqual(out, f(x))
+        self.assertEqual(code.count("@triton.jit"), 1)
+        if transpose:
+            FileCheck().check("ynumel = 16").check("xnumel = 313").run(code)
+        else:
+            FileCheck().check_not("ynumel").run(code)
+
+    def test_unmergeable_vars_skip_size_one(self):
+        from torch._inductor.tiling_utils import (
+            find_unmergeable_vars,
+            FusedNormalizedReadsWrites,
+        )
+
+        a, b, c, s0, s1 = sympy.symbols("a b c s0 s1", integer=True, positive=True)
+
+        def unmergeable(addr):
+            rw = FusedNormalizedReadsWrites(
+                index_vars=OrderedSet([a, b, c]),
+                reduce_vars=OrderedSet(),
+                reads={addr: OrderedSet(["buf0"])},
+                writes={},
+                var_ranges={a: s0, b: 1, c: s1},
+            )
+            return find_unmergeable_vars(rw)
+
+        # b is always 0, so a and c merge despite b's coefficient
+        self.assertEqual(unmergeable(s1 * a + 7 * b + c), OrderedSet())
+        self.assertEqual(unmergeable(2 * s1 * a + c), OrderedSet([c]))
 
 
 class TestSplitIterationRanges(MockSchedulerTest):
