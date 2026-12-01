@@ -812,6 +812,59 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(comm_counts, 0)
         self.assertEqual(z.placements, (Partial("max"),))
 
+        # a real Partial("max") viewed as complex keeps its placement, and neg
+        # negates each float component, so it still flips max to min without
+        # communication
+        local = torch.full((8, 8), 2.0, device=self.device_type) * (self.rank + 1)
+        d_input = DTensor.from_local(local, device_mesh, [Partial("max")])
+        with comm_mode:
+            z = torch.neg(d_input.view(torch.complex64)).view(torch.float32)
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(z.placements, (Partial("min"),))
+        expected = torch.full_like(input, -2.0 * self.world_size)
+        self.assertEqual(z.full_tensor(), expected)
+
+    @with_comms
+    @parametrize("dtype", [torch.int8, torch.int32, torch.uint8])
+    @parametrize("reduce_op", ["max", "min"])
+    def test_neg_integer_partial_max_min(self, dtype, reduce_op):
+        # Integer negation wraps (-INT_MIN == INT_MIN, unsigned -1 is the largest
+        # value), so neg must not flip an integer Partial("max"/"min"): in column
+        # 0 a value that loses the reduction negates into the winner. Column 1
+        # differs on every rank, so skipping the reduction gives wrong values too.
+        mesh = self.build_device_mesh()
+        info = torch.iinfo(dtype)
+        low, high = (info.min, 0) if info.min < 0 else (0, 1)
+        rows = torch.full((self.world_size, 2), high, dtype=dtype)
+        rows[0, 0] = low
+        rows[:, 1] = torch.arange(1, self.world_size + 1, dtype=dtype)
+        sharded = distribute_tensor(rows.to(self.device_type), mesh, [Shard(0)])
+        d_input = sharded.amax(0) if reduce_op == "max" else sharded.amin(0)
+        self.assertEqual(d_input.placements, (Partial(reduce_op),))
+        expected = torch.neg(d_input.full_tensor())
+
+        def check(op, placements):
+            with CommDebugMode() as comm_mode:
+                result = op()
+            self.assertEqual(result.placements, placements)
+            self.assertEqual(comm_mode.get_total_counts(), 1)
+            all_reduce = torch.ops.c10d_functional.all_reduce
+            self.assertEqual(comm_mode.get_comm_counts()[all_reduce], 1)
+            self.assertEqual(result.to_local(), expected)
+            return result
+
+        check(lambda: torch.neg(d_input), (Replicate(),))
+        check(lambda: torch._foreach_neg([d_input])[0], (Replicate(),))
+        # neg.out into a Partial("max"/"min") destination reduces the input
+        # first, and every rank then writes the same values, which are a valid
+        # max/min partial of the result. Each destination starts with fresh
+        # rank-dependent values that differ from the result.
+        for out_op in ("max", "min"):
+            local = torch.full((2,), 7, dtype=dtype, device=self.device_type)
+            out = DTensor.from_local(local + self.rank, mesh, [Partial(out_op)])
+            result = check(lambda: torch.neg(d_input, out=out), (Partial(out_op),))
+            self.assertIs(result, out)
+
     @with_comms
     def test_maximum_mixed_partials_redistribution(self):
         # Test that mixing Partial("max") with Partial("sum") correctly
