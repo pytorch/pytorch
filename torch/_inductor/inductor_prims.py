@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import operator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 from torch import _prims, Tensor
+from torch._prims_common import compute_elementwise_output_strides
 from torch._utils import _get_device_index
 from torch.nn import functional as F
 
@@ -40,6 +43,27 @@ def _blackwell_decompose_k_partial_impl(
     return torch.stack(partials).view(k_split * m_pad, n)
 
 
+def _cudnn_batch_norm_statistics_impl(input, running_mean, running_var, momentum, eps):
+    dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+    shape = (input.shape[1],)
+    mean = (
+        torch.zeros(shape, dtype=dtype, device=input.device)
+        if running_mean is None
+        else running_mean.clone()
+    )
+    var = (
+        torch.ones(shape, dtype=dtype, device=input.device)
+        if running_var is None
+        else running_var.clone()
+    )
+    weight, bias = torch.ones_like(mean), torch.zeros_like(mean)
+    with torch._C._AutoDispatchBelowAutograd():
+        _, save_mean, save_invstd, _ = torch.ops.aten.cudnn_batch_norm.default(
+            input, weight, bias, mean, var, True, momentum, eps
+        )
+    return save_mean, save_invstd, mean, var
+
+
 def make_prim(
     schema: str,
     impl_aten,
@@ -67,6 +91,212 @@ def make_prim(
         doc=doc,
         tags=tags,
     )
+
+
+cudnn_batch_norm_statistics = make_prim(
+    "cudnn_batch_norm_statistics(Tensor input, Tensor? running_mean, Tensor? running_var, float momentum, float eps) -> (Tensor, Tensor, Tensor, Tensor)",
+    _cudnn_batch_norm_statistics_impl,
+    return_type=(_prims.RETURN_TYPE.NEW,) * 4,
+    doc="Compute cuDNN training statistics and updated running statistics without mutating inputs.",
+)
+
+
+def _cuda_pointwise_iteration_layout(inputs):
+    shape = torch.broadcast_shapes(*(tensor.shape for tensor in inputs))
+    strides = compute_elementwise_output_strides(
+        *torch.broadcast_tensors(*inputs), allow_fast_path=False
+    )
+    return shape, strides
+
+
+@dataclass(frozen=True)
+class _CudaPointwiseChunk:
+    shape: tuple[int, ...]
+    strides: tuple[tuple[int, ...], ...]
+    offsets: tuple[int, ...]
+
+
+def _cuda_pointwise_chunks(shape, strides):
+    """Mirror TensorIterator's byte-offset splits, including singleton coalescing."""
+    pending = [(list(shape), [list(s) for s in strides], [0] * len(strides))]
+    chunks = []
+    while pending:
+        size, byte_strides, offsets = pending.pop()
+        # TensorIterator coalesces adjacent dimensions after a singleton narrow.
+        dim = 1
+        while dim < len(size):
+            if (
+                size[dim - 1] == 1
+                or size[dim] == 1
+                or all(size[dim - 1] * s[dim - 1] == s[dim] for s in byte_strides)
+            ):
+                for s in byte_strides:
+                    if size[dim - 1] == 1:
+                        s[dim - 1] = s[dim]
+                    s.pop(dim)
+                size[dim - 1] *= size.pop(dim)
+            else:
+                dim += 1
+        count = math.prod(size)
+        if count <= 2147483647 and all(
+            1 + sum((n - 1) * s for n, s in zip(size, stride)) <= 2147483647
+            for stride in byte_strides
+        ):
+            chunks.append(
+                _CudaPointwiseChunk(
+                    tuple(size), tuple(map(tuple, byte_strides)), tuple(offsets)
+                )
+            )
+            continue
+        # Largest byte extent wins; ties prefer the last iterator dimension.
+        split = max(
+            range(len(size)),
+            key=lambda d: (max((size[d] - 1) * abs(s[d]) for s in byte_strides), d),
+        )
+        half = size[split] // 2
+        for start, length in ((half, size[split] - half), (0, half)):
+            child_size = size.copy()
+            child_size[split] = length
+            pending.append(
+                (
+                    child_size,
+                    [s.copy() for s in byte_strides],
+                    [o + s[split] * start for o, s in zip(offsets, byte_strides)],
+                )
+            )
+    return chunks
+
+
+def _cuda_pointwise_chunk_index(
+    physical, chunk, *, floor_div=operator.floordiv, mod=operator.mod
+):
+    """Decode a physical output byte offset within a possibly gapped chunk."""
+    delta = physical - chunk.offsets[0]
+    coordinates = []
+    for stride in reversed(chunk.strides[0]):
+        coordinates.append(floor_div(delta, stride))
+        delta = mod(delta, stride)
+    coordinates.reverse()
+    local, count = 0, 1
+    for coord, size in zip(coordinates, chunk.shape):
+        local += coord * count
+        count *= size
+    return coordinates, delta, local, count
+
+
+def _cuda_pointwise_iterator(inputs, shape, strides):
+    from torch._tensor_iterator import TensorIterator
+
+    return TensorIterator(
+        outputs=[
+            torch.empty_strided(shape, strides, dtype=inputs[0].dtype, device="meta")
+        ],
+        const_inputs=[
+            torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device="meta")
+            for t in inputs
+        ],
+    )
+
+
+def _cuda_pointwise_iteration_meta(inputs, *, vectorized_tail=False, unroll_prefix=0):
+    if not 0 <= unroll_prefix <= 1024:
+        raise ValueError("unroll_prefix must be between zero and 1024")
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
+    return tuple(
+        _prims.TensorMeta(
+            torch.empty_strided(
+                shape, strides, dtype=torch.bool, device=inputs[0].device
+            )
+        )
+        for _ in range(2)
+    )
+
+
+def _cuda_pointwise_iteration_impl(inputs, *, vectorized_tail=False, unroll_prefix=0):
+    if vectorized_tail or unroll_prefix or inputs[0].dtype.is_complex:
+        return _cuda_pointwise_prefix_impl(inputs, unroll_prefix)
+    expanded = torch.broadcast_tensors(*inputs)
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
+    count = expanded[0].numel()
+    if not all(
+        all(
+            size == 1 or stride == output_stride
+            for size, stride, output_stride in zip(shape, tensor.stride(), strides)
+        )
+        for tensor in expanded
+    ):
+        mask = torch.empty_strided(
+            shape, strides, dtype=torch.bool, device=inputs[0].device
+        ).zero_()
+        return mask, mask.clone()
+    if any(tensor.data_ptr() % 16 for tensor in expanded):
+        mask = torch.empty_strided(
+            shape, strides, dtype=torch.bool, device=inputs[0].device
+        ).fill_(True)
+        return mask, ~mask
+    index = torch.arange(count, dtype=torch.int64, device=inputs[0].device)
+    start = torch.zeros_like(index)
+    size = torch.full_like(index, count)
+    maximum = count
+    while maximum > 268435456:
+        active = size > 268435456
+        half = size // 2
+        right = active & (index - start >= half)
+        start = torch.where(right, start + half, start)
+        size = torch.where(active, torch.where(right, size - half, half), size)
+        maximum = (maximum + 1) // 2
+    vectorized = (index - start < size // 1024 * 1024) & (start % 2 == 0)
+    return (~vectorized).as_strided(shape, strides), vectorized.as_strided(
+        shape, strides
+    )
+
+
+def _cuda_pointwise_prefix_impl(inputs, unroll_prefix):
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
+    iterator = _cuda_pointwise_iterator(inputs, shape, strides)
+    itemsize = inputs[0].element_size()
+    index = torch.arange(math.prod(shape), dtype=torch.int64, device=inputs[0].device)
+    masks = [torch.zeros_like(index, dtype=torch.bool) for _ in range(2)]
+    chunks = _cuda_pointwise_chunks(
+        tuple(iterator.shape),
+        [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
+    )
+    for chunk in chunks:
+        coordinates, remainder, local, scale = _cuda_pointwise_chunk_index(
+            index * itemsize, chunk
+        )
+        active = (index * itemsize >= chunk.offsets[0]) & (remainder == 0)
+        for coord, size in zip(coordinates, chunk.shape):
+            active &= coord < size
+        contiguous = (
+            scale == 1
+            or len(chunk.shape) == 1
+            and all(s[0] == itemsize for s in chunk.strides)
+        )
+        alignment = 2 * itemsize
+        aligned = (
+            all(
+                (t.data_ptr() + o) % alignment == 0
+                for t, o in zip(inputs, chunk.offsets[1:])
+            )
+            and chunk.offsets[0] % alignment == 0
+        )
+        vectorized = torch.full_like(
+            active, contiguous and aligned and itemsize in (4, 8)
+        )
+        unrolled = (local % 1024 < unroll_prefix) & ~vectorized
+        masks[0] |= active & unrolled
+        masks[1] |= active & vectorized
+    return tuple(mask.as_strided(shape, strides) for mask in masks)
+
+
+cuda_pointwise_iteration = _prims._make_prim(
+    schema="cuda_pointwise_iteration(Tensor[] inputs, *, bool vectorized_tail=False, int unroll_prefix=0) -> (Tensor, Tensor)",
+    return_type=_prims.RETURN_TYPE.NEW,
+    meta=_cuda_pointwise_iteration_meta,
+    impl_aten=_cuda_pointwise_iteration_impl,
+    doc="Masks for contiguous unrolled and vectorized iteration of a native CUDA FP64 TensorIterator kernel. The output preserves the common input layout.",
+)
 
 
 def eager_force_stride(input_tensor: Tensor, stride) -> Tensor:
