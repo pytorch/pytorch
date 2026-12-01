@@ -1877,7 +1877,8 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
         x.realize()
     # the strides/offset read below are persisted into DynamicSelectStorageOffset
     # and the as_strided view, so the layout must be frozen first
-    ir.freeze_storage_layout(x)
+    if x.maybe_get_stride_hint() is not None:
+        ir.freeze_storage_layout(x)
     stride = x.maybe_get_stride()
 
     if start_index is not None:
@@ -3998,15 +3999,6 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 ir.ExternKernel.realize_input(arg), meta_stride_expr
             )
 
-        if (
-            isinstance(arg, IRNode)
-            and is_aligned_tensor
-            and arg.maybe_get_stride() is not None
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
         if effn_attn_fwd_bias:
             out_size = list(arg.get_size())
 
@@ -4046,20 +4038,6 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 out_strides[i] = stride
 
             return ir.ExternKernel.require_exact_strides(arg, out_strides)
-
-        if is_aligned_tensor:
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
-
-        if (
-            isinstance(arg, IRNode)
-            and is_aligned_tensor
-            and arg.maybe_get_stride() is not None
-        ):
-            return ir.try_match_insignificant_strides(
-                ir.ExternKernel.realize_input(arg), meta_stride_expr
-            )
 
         def is_aligned(x):
             size = x.get_size()
