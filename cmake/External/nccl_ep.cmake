@@ -81,6 +81,9 @@ if(NOT __NCCL_EP_INCLUDED)
       -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
       -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
       -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER}
+      # Compile through the same launcher (ccache/sccache) as the rest of torch.
+      -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}
+      -DCMAKE_CUDA_COMPILER_LAUNCHER=${CMAKE_CUDA_COMPILER_LAUNCHER}
       # Link the CUDA runtime dynamically (CMake defaults to static). The static
       # cudart does not support CUDA minor-version (enhanced) compatibility, so a
       # static-cudart libnccl_ep cannot run on a minor-older driver; the shared
