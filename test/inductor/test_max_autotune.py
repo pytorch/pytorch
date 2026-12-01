@@ -1435,6 +1435,32 @@ class TestMaxAutotune(TestCase):
 
         self.assertEqual(compiled_out, eager_out)
 
+    @parametrize("beta", (0, 1))
+    @config.patch(
+        {
+            "max_autotune": True,
+            "test_configs.force_extern_kernel_in_multi_template": True,
+            "triton.native_matmul": False,
+        }
+    )
+    def test_addmm_strided_bias_extern_fallback(self, beta):
+        # A strided bias makes realize_inputs copy it.
+        bias = torch.randn(64, device=GPU_TYPE)[::2]
+        x = torch.randn(16, 8, device=GPU_TYPE)
+        y = torch.randn(8, 32, device=GPU_TYPE)
+
+        compiled_out, code = run_and_get_code(
+            torch.compile(torch.addmm), bias, x, y, beta=beta
+        )
+
+        self.assertEqual(compiled_out, torch.addmm(bias, x, y, beta=beta))
+        addmm_call = (
+            f"aoti_torch_{GPU_TYPE}_addmm_out"
+            if config.cpp_wrapper
+            else "extern_kernels.addmm"
+        )
+        FileCheck().check(addmm_call).run(code[0])
+
     @fresh_cache()
     def test_addmm_1d_bias_no_reinterpret_tensor(self):
         """
@@ -5009,6 +5035,7 @@ class TestTemplateConfigPruning(TestCase):
             "gfx1200": [32, 64, 128],
             "gfx950": [128],
             "gfx1250": [128],
+            "gfx1250-strict": [128],
         }
         heuristic = ROCmScaledMMTemplateConfigHeuristic()
         for arch, expected_block_k in expected.items():
@@ -7569,13 +7596,16 @@ def _tdm_fake_kernel(**overrides):
 class TestTDMConfigDenseAndGeneric(TestCase):
     _PREREQS = "torch._inductor.utils._gfx1250_device_prereqs"
 
-    def test_tdm_arch_gate_accepts_only_gfx1250(self):
+    def test_tdm_arch_gate_accepts_gfx1250_peer_targets(self):
         from torch._inductor.utils import is_gfx1250_arch
 
         self.assertTrue(is_gfx1250_arch("gfx1250"))
         self.assertTrue(is_gfx1250_arch("gfx1250:sramecc+:xnack-"))
+        self.assertTrue(is_gfx1250_arch("gfx1250-strict"))
+        self.assertTrue(is_gfx1250_arch("gfx1250-strict:sramecc+:xnack-"))
         self.assertFalse(is_gfx1250_arch("gfx0000"))
         self.assertFalse(is_gfx1250_arch("amd-gfx1250"))
+        self.assertFalse(is_gfx1250_arch("amd-gfx1250-strict"))
 
     def test_tdm_device_prereqs_use_runtime_floor_and_backend_probe(self):
         from torch._inductor.utils import _gfx1250_device_prereqs, _rocm_version_tuple
@@ -8757,7 +8787,7 @@ for _async_test_name in unittest.defaultTestLoader.getTestCaseNames(
 
 @unittest.skipUnless(
     running_on_tdm_device(),
-    "requires gfx1250 with ROCm 7.14+ and TDM-capable Triton",
+    "requires gfx1250/gfx1250-strict with ROCm 7.14+ and TDM-capable Triton",
 )
 @instantiate_parametrized_tests
 class TestTDMEndToEnd(TestCase):
