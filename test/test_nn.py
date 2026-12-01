@@ -11468,6 +11468,143 @@ class TestNNDeviceType(NNTestCase):
         helper((32, 64, 16, 16), (32, 8, 8, 2), False)
         helper((32, 64, 16, 16, 16), (32, 8, 8, 8, 3), False)
 
+    @onlyCUDA
+    @skipIfRocm
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("mode", [0, 2])
+    @parametrize_test("input_requires_grad", [False, True])
+    @parametrize_test("channels_last", [False, True])
+    def test_grid_sample_2d_backward_cuda_channel_stall(
+            self, device, dtype, mode, input_requires_grad, channels_last):
+        channels = 2048
+        inp = torch.tensor([[0., 1.], [0., 1.]], device=device, dtype=dtype).expand(1, channels, 2, 2)
+        fmt = torch.channels_last if channels_last else torch.contiguous_format
+        inp = inp.contiguous(memory_format=fmt)
+        grad_output = torch.ones(1, channels, 1, 1, device=device, dtype=dtype)
+        grid = torch.zeros(1, 1, 1, 2, device=device, dtype=dtype)
+        grad_input, grad_grid = torch.ops.aten.grid_sampler_2d_backward(
+            grad_output, inp, grid, mode, 0, False, [input_requires_grad, True])
+        # The bicubic taps sum to 1.55859375 per channel; 2048 * 1.55859375 = 3192 rounds to 3200 in BF16.
+        expected_x = channels if mode == 0 else (3200 if dtype == torch.bfloat16 else 3192)
+        expected = torch.tensor([expected_x, 0.], device=device, dtype=dtype).reshape_as(grid)
+        self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+        if input_requires_grad:
+            weight = 0.25 if mode == 0 else 0.3525390625
+            self.assertEqual(grad_input, torch.full_like(inp, weight), atol=0, rtol=0)
+            self.assertTrue(grad_input.is_contiguous())
+        else:
+            self.assertIsNone(grad_input)
+
+    @onlyCUDA
+    @skipIfRocm
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("case", ["cancel_overflow", "scale_before_round", "clipped", "channel_cancellation"])
+    @parametrize_test("channels", [2, 257])
+    @parametrize_test("axis", [0, 1])
+    @parametrize_test("input_requires_grad", [False, True])
+    def test_grid_sample_2d_backward_cuda_channel_accumulation(
+            self, device, dtype, case, channels, axis, input_requires_grad):
+        inp = torch.zeros(1, channels, 2, 2, device=device, dtype=dtype)
+        grad_output = torch.zeros(1, channels, 1, 1, device=device, dtype=dtype)
+        grad_output[:, [0, -1]] = 1
+        grid = torch.zeros(1, 1, 1, 2, device=device, dtype=dtype)
+        expected = torch.zeros_like(grid)
+        align_corners, padding_mode = False, 0
+        if case == "cancel_overflow":
+            inp[:, [0, -1], :, 0] = -60000
+            inp[:, [0, -1], :, 1] = 60000
+            grad_output[:, -1] = -1
+        elif case == "channel_cancellation":
+            inp[:, 0, :, 1] = 1
+            inp[:, -1] = 4096
+            expected[..., 0] = 1
+        else:
+            value = 2. ** 127 if dtype == torch.bfloat16 else 60000
+            grad_output[:, -1] = 255. / 256 if dtype == torch.bfloat16 else 1
+            inp[:, [0, -1], :, 1] = value
+            if case == "scale_before_round":
+                align_corners = True
+                expected[..., 0] = value
+            else:
+                grid[..., 0] = -1
+                padding_mode = 1
+        weights = torch.full((2, 2), 0.25, device=device, dtype=dtype)
+        if case == "clipped":
+            weights[:, 0], weights[:, 1] = 0.5, 0
+        if axis == 1:
+            inp = inp.transpose(2, 3)
+            grid, expected = grid.flip(-1), expected.flip(-1)
+            weights = weights.t()
+        inp = inp.contiguous(memory_format=torch.channels_last)
+        grad_input, grad_grid = torch.ops.aten.grid_sampler_2d_backward(
+            grad_output, inp, grid, 0, padding_mode, align_corners, [input_requires_grad, True])
+        self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+        if input_requires_grad:
+            self.assertEqual(grad_input, grad_output * weights, atol=0, rtol=0)
+            self.assertTrue(grad_input.is_contiguous())
+        else:
+            self.assertIsNone(grad_input)
+
+    @onlyCUDA
+    @skipIfRocm
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("input_requires_grad", [False, True])
+    @parametrize_test("axis", [0, 1])
+    def test_grid_sample_2d_backward_cuda_bicubic_channel_cancellation(
+            self, device, dtype, input_requires_grad, axis):
+        inp = torch.zeros(1, 257, 2, 2, device=device, dtype=dtype)
+        inp[:, 0, :, 1] = 1
+        inp[:, -1] = 4096
+        grad_output = torch.zeros(1, 257, 1, 1, device=device, dtype=dtype)
+        grad_output[:, [0, -1]] = 1
+        grid = torch.zeros(1, 1, 1, 2, device=device, dtype=dtype)
+        expected = torch.zeros_like(grid)
+        expected[..., axis] = 1.5625 if dtype == torch.bfloat16 else 1.55859375
+        if axis == 1:
+            inp = inp.transpose(2, 3)
+        inp = inp.contiguous(memory_format=torch.channels_last)
+        grad_input, grad_grid = torch.ops.aten.grid_sampler_2d_backward(
+            grad_output, inp, grid, 2, 0, False, [input_requires_grad, True])
+        self.assertEqual(grad_grid, expected, atol=0, rtol=0)
+        if input_requires_grad:
+            self.assertEqual(grad_input, (grad_output * torch.ones_like(inp)) * 0.3525390625, atol=0, rtol=0)
+        else:
+            self.assertIsNone(grad_input)
+
+    @onlyCUDA
+    @skipIfRocm
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @parametrize_test("mode", [0, 1, 2])
+    @parametrize_test("padding_mode", [0, 1, 2])
+    @parametrize_test("input_requires_grad", [False, True])
+    def test_grid_sample_2d_backward_cuda_channel_oob(
+            self, device, dtype, mode, padding_mode, input_requires_grad):
+        channels = 257
+        inp = torch.ones(1, channels, 9, 9, device=device, dtype=dtype)
+        # None of the sampled taps reaches this sentinel pixel.
+        inp[:, :, 0, 0] = float("inf")
+        grid = torch.tensor([[9 / 8, 1 / 8], [-9 / 8, 1 / 8],
+                             [1 / 8, 9 / 8], [1 / 8, -9 / 8]], device=device, dtype=dtype).reshape(1, 1, 4, 2)
+        grad_output = torch.ones(1, channels, 1, 4, device=device, dtype=dtype)
+        backward = torch.ops.aten.grid_sampler_2d_backward
+        grad_input, grad_grid = backward(
+            grad_output, inp, grid, mode, padding_mode, True, [input_requires_grad, True])
+        reference = backward(grad_output.cpu().double(), inp.cpu().double(), grid.cpu().double(),
+                             mode, padding_mode, True, [input_requires_grad, True])
+        self.assertTrue(torch.isfinite(grad_grid).all())
+        if mode == 1 or padding_mode != 0:
+            self.assertEqual(grad_grid, torch.zeros_like(grad_grid), atol=0, rtol=0)
+            self.assertEqual(reference[1], torch.zeros_like(reference[1]), atol=0, rtol=0)
+        else:
+            self.assertEqual(grad_grid.cpu().double(), reference[1], rtol=0,
+                             atol=channels * torch.finfo(dtype).eps * 4)
+        if input_requires_grad:
+            self.assertEqual(grad_input.cpu().double(), reference[0], rtol=0,
+                             atol=torch.finfo(dtype).eps * 4)
+            self.assertTrue(grad_input.is_contiguous())
+        else:
+            self.assertIsNone(grad_input)
+
     def _test_gumbel_softmax_st_shapes(self, device, dtype, shape, dim, count_expected):
         logits = torch.randn(shape, dtype=torch.float, device=device)
         logits = logits.to(dtype)
