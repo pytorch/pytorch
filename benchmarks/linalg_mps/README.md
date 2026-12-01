@@ -40,7 +40,19 @@ PyTorch's solver (LU with pivoting) always keeps the backward error tiny, so how
 
 ## What we did
 
-**Test Matrices**: bench_solve.py builds each matrix as A = U * diag(s) * $V^T$
+**Test Matrices**: bench_solve.py builds each matrix as $A = U * diag(s) * V^T$. U and V are random rotations from a QR of a random matrix. s goes from 1 down to 1/κ on a log scale, such that the condition number is exactly κ. Then the true answer `x_true` is selected first and then b = A @ x_true is set, such that the real answer is always known and foward error can be measured.
+
+**What varied between runs:**
+- Matrix size: 64, 128, 256, 512, 1024, 2048, 4096
+- Condition Number: 10, 1,000, 100,000, 10,000,000
+- Precision: float16, bfloat16, float32, float64
+- Device: CPU, and the Mac GPU (MPS) when there is one
+- Solver: PyTorch's `torch.linalg.solve`, and our own hand written solver for float 16, bfloat16, and float 32 up to size 1024.
+- Random seed: 5 random seeds were generator for each matrix size such that one matrix doesn't decide the result
+
+**Tracking Time:** We used PyTorchs `torch.utils.benchmark.Timer`, which repeats the solve for at least .2 seconds, reports the median, and waits for the GPU to finish before stopping the clock. Only the first seed time is tracked as the time does not depend on which random matrix it is.
+
+**Computers we ran on:** Two Apple M3 Pros, and an Apple M2 Max.
 
 ## How to run it
 
