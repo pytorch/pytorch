@@ -586,13 +586,35 @@ def compute_elementwise_output_logical_to_physical_perm(
     return list(reversed(perm)), raise_ambiguous
 
 
-def compute_elementwise_output_strides(*tensors) -> tuple[int, ...]:
+def compute_elementwise_output_strides(
+    *tensors, allow_fast_path=True
+) -> tuple[int | torch.SymInt, ...]:
     """
     Computes the output strides for elementwise operations.
     """
     if len(tensors) == 0:
         msg = "Can't compute elementwise output strides for zero tensors!"
         raise ValueError(msg)
+
+    if allow_fast_path is False and tensors[0].ndim == 2:
+        shape = tensors[0].shape
+        transpose = False
+        for tensor in reversed(tensors):
+            strides = [0] * (2 - tensor.ndim) + list(tensor.stride())
+            broadcast = False
+            for dim, size in enumerate(tensor.shape, start=2 - tensor.ndim):
+                broadcast = broadcast | ((size == 1) & (shape[dim] != 1))
+            s0, s1 = strides
+            nonzero = (s0 != 0) & (s1 != 0) & torch.sym_not(broadcast)
+            swap = (s0 < s1) | ((s0 == s1) & (shape[1] > shape[0]))
+            ambiguous = torch.sym_not(nonzero) | ((s0 == s1) & (shape[1] <= shape[0]))
+            transpose = (nonzero & swap) | (ambiguous & transpose)
+        contiguous = make_contiguous_strides_for(shape)
+        # Integer selection flags let concrete and symbolic strides promote together.
+        transposed = torch.sym_ite(transpose, 1, 0)
+        return tuple(
+            c + transposed * (s - c) for s, c in zip((1, shape[0]), contiguous)
+        )
 
     check_same_shape(*tensors, allow_cpu_scalar_tensors=True)
 

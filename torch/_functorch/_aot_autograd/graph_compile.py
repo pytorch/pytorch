@@ -2786,7 +2786,8 @@ def _cache_autograd_info(
                     serialized_bw_module=serialize_graph_module(
                         copy.deepcopy(bw_module)
                         if aot_config.preserve_tangent_layout
-                        else bw_module
+                        else bw_module,
+                        preserve_metadata=aot_config.preserve_tangent_layout,
                     ),
                     min_cut_info_str=min_cut_info_str,
                     backward_input_signature=backward_input_signature,
