@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from torch import SymBool, SymFloat, SymInt
-    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
+    from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, NumberType
     from torch.fx import GraphModule
     from torch.fx.node import Node
     from torch.nn.functional import ScalingType  # type: ignore[attr-defined]
@@ -994,6 +994,14 @@ def decode_device(device: torch.device | None | str) -> torch.device:
     return device
 
 
+def round_scalar_to_dtype(value: NumberType, dtype: torch.dtype) -> NumberType:
+    """Convert a known Python scalar to a dtype, independently of the default device."""
+    # When FakeTensorMode avoids device initialization, moving a CPU literal
+    # to an accelerator can drop its value and leave item() with an unbacked
+    # symbol. See NOTE: [torch.tensor, lift_fresh, and device movement].
+    return torch.tensor(value, dtype=dtype, device="cpu").item()
+
+
 def sympy_product(it: Iterable[sympy.Expr]) -> sympy.Expr:
     return functools.reduce(operator.mul, it, sympy.S.One)
 
@@ -1817,10 +1825,18 @@ def is_affine_indexing(index: sympy.Expr) -> bool:
         return False
 
 
-# The constructs InductorChoices.use_modular_indexing decides about.
+# The view kinds differ in what avoiding them costs: nothing for view_linear,
+# a copy for view_copy, a kernel and a pass of its own for view_pass, and an
+# intermediate that a kernel upstream stores or several users share for view.
 ModularIndexingUse = Literal[
-    "view",  # dim-merging view whose inlined loads need it
-    "reduction",  # flat split of a multi-dim reduction
+    "view",  # dim-merging view of unrealized compute whose inlined loads need it
+    "view_pass",  # the same, where realizing the compute adds a pass over it
+    "view_linear",  # dim-merging view whose inlined loads are affine anyway
+    "view_copy",  # dim-merging view of a realized buffer or a load/cast of one
+    "reduction",  # flat split of a multi-dim reduction whose loads need it
+    # flat split over dims that are row-major contiguous, or of a reduction
+    # over the same ranges and a common buffer as an earlier one that kept it
+    "reduction_linear",
     "repeat",
     "roll",
     "slice_scatter",  # strided slice_scatter
@@ -2265,6 +2281,9 @@ def is_big_gpu(index_or_device: int | torch.device = 0) -> bool:
         device = index_or_device
     else:
         device = torch.device(get_gpu_type(), index_or_device)
+
+    if device.type == torch._C._get_privateuse1_backend_name():
+        return True
 
     # Resolve the threshold outside of the cache so that changing
     # config.max_autotune_gemm_min_sms after the first call takes effect.
@@ -2748,8 +2767,8 @@ def _descriptor_shape_fits_in_int32(
 
 
 def is_gfx1250_arch(arch: str) -> bool:
-    """Return True only for gfx1250, including feature-suffixed GCN names."""
-    return arch.split(":", 1)[0] == "gfx1250"
+    """Return True for gfx1250 peer targets, including feature suffixes."""
+    return arch.split(":", 1)[0] in ("gfx1250", "gfx1250-strict")
 
 
 # The torch.version attributes are process-constant, so the parse happens once.
@@ -3427,7 +3446,7 @@ def use_nv_universal_gemm_template(
     offs: IRNode | None = None,
     g: _IntLike | None = None,
 ) -> bool:
-    """
+    r"""
     Return True if we can use the NVIDIA Universal GEMM Template.
 
     Required conditions:
@@ -3437,11 +3456,13 @@ def use_nv_universal_gemm_template(
         4. Max autotune or max autotune gemm is enabled
         5. Not in AOT Inductor mode (requires runtime JIT compilation)
         6. Base pointers are 16-byte aligned
-        7. Shape dimensions are static
 
     Note:
-        - Shape and stride constraints are handled internally by
-          cutlass.operators.get_operators() which filters incompatible kernels.
+        - This check installs no guards and does not check kernel-specific
+          shape requirements. NVUniversalGemmCaller checks those for each
+          candidate without guards, then again for the selected kernel,
+          installing guards. See Note: [NVGEMM dynamic shapes] in
+          codegen/nv_universal_gemm/nv_universal_gemm.py.
         - GroupedGemm currently only supports TN layout (column-major B).
           Any other layout will act as a noop and fall back to ATen.
     """
@@ -3463,14 +3484,6 @@ def use_nv_universal_gemm_template(
         return False
 
     if not (config.max_autotune or config.max_autotune_gemm):
-        return False
-
-    # cutlass.operators 0.2 cannot handle symbolic shapes because it hashes
-    # dimensions while evaluating its constraints.
-    dims_to_check = [m, n, k]
-    if g is not None:
-        dims_to_check.append(g)
-    if has_free_symbols(dims_to_check):
         return False
 
     # Base pointer must be 16-byte aligned. cutlass.operators can't check this at
@@ -6189,8 +6202,7 @@ def _gfx1250_scale_swizzle_cached(rocm_version: str) -> tuple[bool, bool]:
         version = tuple(int(x) for x in rocm_version.split("-")[0].split("."))
     except ValueError:
         return False, False
-    arch = _rocm_native_device_arch_name("cuda").split(":", 1)[0]
-    if not arch.startswith("gfx1250"):
+    if not is_gfx1250_arch(_rocm_native_device_arch_name("cuda")):
         return False, False
     return version >= (7, 14), version >= (10, 0)
 
