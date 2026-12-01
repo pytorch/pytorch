@@ -22,14 +22,10 @@ address space (all mapped to the same scratch memory) and, when it exits,
 plans them; the second places each allocation in the arena. The recording
 graph is discarded; the placed one is replayed.
 
-Sharing rule. Allocation ``j`` may reuse the memory of allocation ``i`` if ``i``
-was freed before ``j`` was allocated (on the host) and every node of ``i``'s
-free frontier is an ancestor of (or equal to) a node of ``j``'s allocation
-frontier, so that all work issued after ``j``'s allocation depends on the work
-that used ``i``. The frontiers are read from the capture
-(``cudaStreamGetCaptureInfo``): at each allocation, the allocating stream's; at
-each free, the allocation's stream's. This allows sharing across streams
-along synchronization edges. :meth:`torch.Tensor.record_stream` inside the
+Sharing rule: the planner's (torch/csrc/cuda/MemoryPlanner.cpp), over capture
+frontiers read with ``cudaStreamGetCaptureInfo``: at each allocation, the
+allocating stream's; at each free, the allocation's stream's. This allows
+sharing across streams along synchronization edges. :meth:`torch.Tensor.record_stream` inside the
 blocks is not supported (it is ignored): a tensor used on another
 stream must not be freed before that stream's work has been joined.
 """
@@ -135,7 +131,7 @@ class _Recorder:
         self._released = False
 
     def alloc(self, size: int, device: int, stream: int) -> int:
-        frontier = torch._C._cuda_streamCaptureInfo(stream)[1]
+        frontier = torch._C._cuda_streamCaptureInfo(stream)
         aligned = (size + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
         if self._top + aligned > self._end:
             self._reserve(
@@ -186,7 +182,7 @@ class _Recorder:
             if index is not None and self._recording:
                 a = self.allocations[index]
                 # (if a query raises, the free stays unrecorded: live to the end)
-                frontier = torch._C._cuda_streamCaptureInfo(a.stream)[1]
+                frontier = torch._C._cuda_streamCaptureInfo(a.stream)
                 a.free_time, self._time = self._time, self._time + 1
                 a.free_nodes, a.free_width = frontier, len(frontier)
         finally:
@@ -291,7 +287,7 @@ class _Placer:
             self._next_free += 1
 
     def alloc(self, size: int, device: int, stream: int) -> int:
-        width = len(torch._C._cuda_streamCaptureInfo(stream)[1])
+        width = len(torch._C._cuda_streamCaptureInfo(stream))
         k = self.count
         stream_id = self._stream_ids.setdefault(stream, len(self._stream_ids))
         if k >= len(self.allocations) or (
@@ -332,7 +328,7 @@ class _Placer:
                 a = self.allocations[k]
                 alloc_stream = self._streams.pop(k)
                 if a.free_time is not None and self._mismatch is None:
-                    width = len(torch._C._cuda_streamCaptureInfo(alloc_stream)[1])
+                    width = len(torch._C._cuda_streamCaptureInfo(alloc_stream))
                     if width != a.free_width:
                         # (an exception would be lost in the free callback)
                         self._mismatch = (
@@ -349,10 +345,6 @@ class _Placer:
                 f"the first's ({self._mismatch}); the captured step must be "
                 "deterministic, including its stream synchronization"
             )
-
-    def allocator(self) -> torch.cuda.memory._CUDAAllocator:
-        """The allocator of the second capture."""
-        return _python_allocator(self.alloc, self.free)
 
     def finish(self) -> None:
         """Checks, after the second capture, that it made every allocation and
@@ -420,17 +412,9 @@ def _plan(recorder: _Recorder) -> tuple[list[int], torch.Tensor]:
 class MemoryPlannedGraph:
     r"""A CUDA graph whose memory is planned offline.
 
-    The step to capture runs twice, once in each block::
-
-        g = torch.cuda.MemoryPlannedGraph()
-        with g.plan_memory():
-            train_step()
-        with g.capture():
-            static_loss = train_step()
-        g.replay()
-
-    Both blocks must run the same step; the first block may drop the step's
-    outputs.
+    The step to capture runs twice, once in each block (see the example
+    below). Both blocks must run the same step; the first block may drop the
+    step's outputs.
 
     :meth:`plan_memory` captures the step and records every tensor allocation
     and free (the recording graph is discarded); when it exits, a C++ planner
@@ -476,9 +460,8 @@ class MemoryPlannedGraph:
     Limits:
 
     * CUDA only (not ROCm), with the native caching allocator.
-    * Another CUDA graph capture beginning or ending during a block (e.g.
-      conditional nodes, or captures on other threads) is not supported yet:
-      the block raises.
+    * Conditional nodes inside a block are not supported yet: the block
+      raises.
     * Memory allocated under :func:`~torch.cuda.use_mem_pool` inside a block
       stays in that pool and is not planned.
     * :meth:`~torch.Tensor.record_stream` is not supported: inside the blocks it
@@ -567,7 +550,7 @@ class MemoryPlannedGraph:
             )
         self._planned = self._recorder = None
         try:
-            allocator = placer.allocator()
+            allocator = _python_allocator(placer.alloc, placer.free)
             try:
                 graph = torch.cuda.CUDAGraph(keep_graph=True)
                 with _routed_capture(graph, allocator, self.capture_error_mode):

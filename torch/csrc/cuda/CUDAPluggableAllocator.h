@@ -22,26 +22,15 @@ createCustomAllocator(
 TORCH_CUDA_CPP_API void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator);
-// Routing a CUDA graph capture's tensor allocations to `allocator`
-// (torch.cuda.memory._route_capture_allocations). Arm, before the capture
-// begins, returns the routing allocator, which change_current_allocator makes
-// current until routing ends. While it is current, the tensor allocations
-// that the caching allocator would place into `pool` for the capture into
-// `pool` on the current device are made by `allocator`; the other calls that
-// the capture needs are forwarded to the caching allocator. One capture at a
-// time. Disarm (after making the previous allocator current again) is
-// idempotent; it reports whether the routed capture began, and whether
-// another capture began or ended meanwhile (not supported yet).
-TORCH_CUDA_CPP_API std::shared_ptr<
-    c10::cuda::CUDACachingAllocator::CUDAAllocator>
-armCaptureRouting(
+// torch.cuda.memory._route_capture_allocations. Begin, before a capture into
+// `pool` begins, makes a router current that sends the tensor allocations the
+// caching allocator would place into `pool` to `allocator`; end, after the
+// capture ends, makes the caching allocator current again. End is idempotent
+// and returns whether a conditional node began meanwhile (not supported yet).
+TORCH_CUDA_CPP_API void beginCaptureRouting(
     std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator> allocator,
     c10::cuda::MempoolId_t pool);
-struct RoutingOutcome {
-  bool routed_capture = false;
-  bool other_capture = false;
-};
-TORCH_CUDA_CPP_API RoutingOutcome disarmCaptureRouting();
+TORCH_CUDA_CPP_API bool endCaptureRouting();
 
 struct _AllocationMetadata {
   _AllocationMetadata();
