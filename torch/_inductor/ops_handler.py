@@ -368,12 +368,6 @@ class OpsHandler(Generic[T]):
     def maximum(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
-    def fmin(self, x0: T, x1: T) -> T:
-        raise NotImplementedError
-
-    def fmax(self, x0: T, x1: T) -> T:
-        raise NotImplementedError
-
     def fmaximum(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
@@ -553,13 +547,22 @@ class OpsHandler(Generic[T]):
     def sub(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
-    def mul(self, x0: T, x1: T, *, native_cuda_execution=None) -> T:
-        """Multiply, optionally retaining native CUDA iteration and pointer provenance.
+    def cuda_pointwise(
+        self,
+        index: T,
+        numel: T,
+        contiguous: T,
+        *,
+        vectorized: bool,
+        alignments,
+        itemsize=8,
+        vectorized_tail=False,
+        unroll_prefix=0,
+    ) -> T:
+        """Mask for native CUDA FP64 vectorized or unrolled TensorIterator execution."""
+        raise NotImplementedError
 
-        The metadata carries physical index, element count, operand base pointers
-        and offsets, and contiguity. It affects strict FP64 CUDA NaN priority;
-        other backends and dtype propagation ignore it.
-        """
+    def mul(self, x0: T, x1: T) -> T:
         raise NotImplementedError
 
     # NB: this returns a float, like the torch operation
@@ -930,7 +933,7 @@ class BasicMathOpsMixin:
         return f"{a} - {b}"
 
     @staticmethod
-    def mul(a, b, *, native_cuda_execution=None):
+    def mul(a, b):
         return f"{a} * {b}"
 
     @staticmethod
