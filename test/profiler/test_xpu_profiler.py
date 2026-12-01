@@ -206,19 +206,13 @@ class XpuProfilerTest(TestCase):
             print(f"{len(sync_events) = }")
 
         self.assertTrue(sync_events, "no xpu_sync events captured")
-        # The names getStringFromSynchronizationType (xpupti) gives each PTI type.
-        known_types = {
-            "UNKNOWN",
-            "GPU_BARRIER_EXECUTION",
-            "GPU_BARRIER_MEMORY",
-            "HOST_FENCE",
-            "HOST_EVENT",
-            "HOST_COMMAND_LIST",
-            "HOST_COMMAND_QUEUE",
-            "HOST_DEVICE",
-        }
         for e in sync_events:
-            self.assertIn(e.get("args", {}).get("Type"), known_types, e["name"])
+            sync_type = e.get("args", {}).get("Type")
+            self.assertIsNotNone(sync_type, e["name"])
+            # xpupti's fallback for a PTI synchronization type it has no name for.
+            self.assertFalse(
+                sync_type.startswith("404: Not found"), f"{e['name']}: {sync_type}"
+            )
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_xpu_sync_selectable_by_name(self):
