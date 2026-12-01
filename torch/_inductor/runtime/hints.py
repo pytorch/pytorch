@@ -399,6 +399,9 @@ class InductorMeta(typing.TypedDict, total=False):
     mutated_arg_names: typing.Any
     optimize_mem: bool
 
+    per_kernel_reduction_order: bool
+    reduction_order_strict: bool
+
     reduction_rule_group: bool
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)

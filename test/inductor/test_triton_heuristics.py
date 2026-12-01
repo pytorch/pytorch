@@ -927,6 +927,26 @@ class TestTritonHeuristics(TestCase):
         for helper in ("max_with_index", "min_with_index", "welford"):
             self.assertIn(f"triton_helpers.{helper}", tcg._ORDERED_COMBINE)
 
+    def test_strict_reduction_order_tag(self):
+        from torch._inductor.runtime.triton_compat import Config
+        from torch._inductor.runtime.triton_heuristics import _strict_reduction_order
+
+        self.assertTrue(_strict_reduction_order({"reduction_order_strict": True}))
+        self.assertFalse(_strict_reduction_order({}))
+        # A strict kernel built from a pinned config table is FIXED, and still
+        # compiles without FMA contraction.
+        compile_meta = {"num_warps": 4, "num_stages": 1, "debug": False}
+        for meta, fusion in (({"reduction_order_strict": True}, False), ({}, None)):
+            tuner = types.SimpleNamespace(
+                inductor_meta=meta,
+                heuristic_type=HeuristicType.FIXED,
+                device_props=types.SimpleNamespace(type="cpu"),
+            )
+            options = CachingAutotuner._create_compile_options(
+                tuner, Config({}, num_warps=4, num_stages=1), compile_meta
+            )
+            self.assertEqual(options.get("enable_fp_fusion"), fusion)
+
     def test_reduction_order_reaches_triton(self):
         import textwrap
 

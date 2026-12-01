@@ -1579,6 +1579,8 @@ class CachingAutotuner(KernelInterface):
             options["maxnreg"] = maxnreg
         if "enable_fp_fusion" in compile_meta:
             options["enable_fp_fusion"] = compile_meta["enable_fp_fusion"]
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
         if HAS_WARP_SPEC:
             options.update(
                 {
@@ -5579,6 +5581,57 @@ def filter_reduction_configs_for_determinism(
     return configs
 
 
+def _strict_reduction_order(inductor_meta) -> bool:
+    """A reduction kernel a plugin made strict (``per_kernel_reduction_order``):
+    its reductions run in INNER_TREE order, and FMA contraction is off so that
+    the add order alone fixes the bits. Keyed on the tag alone, so a strict
+    kernel built under another heuristic type (e.g. FIXED, from a pinned config
+    table) still compiles without FMA contraction."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+_SELECT_REDUCTION_ORDER: list[Callable[..., bool] | None] = []
+
+
+def _select_reduction_order_hook() -> Callable[..., bool] | None:
+    """The incremental-autotune plugin's reduction-order hook, or None where the
+    plugin is absent; looked up once per process."""
+    if not _SELECT_REDUCTION_ORDER:
+        try:
+            from .fb.incremental import select_reduction_order
+        except ImportError:
+            select_reduction_order = None
+        _SELECT_REDUCTION_ORDER.append(select_reduction_order)
+    return _SELECT_REDUCTION_ORDER[0]
+
+
+def _reduction_order_autotune(
+    size_hints, configs, triton_meta, inductor_meta, heuristic_type, filename
+):
+    """``cached_autotune``, after the incremental-autotune plugin, if present,
+    chooses the kernel's reduction order (``per_kernel_reduction_order``). It
+    sets the kernel module's REDUCTION_ORDER, so it runs where the kernel is
+    defined, before any config compiles."""
+    select_reduction_order = _select_reduction_order_hook()
+
+    def decorator(fn):
+        meta = inductor_meta
+        if select_reduction_order is not None and select_reduction_order(
+            fn, inductor_meta, heuristic_type, configs
+        ):
+            meta = {**inductor_meta, "reduction_order_strict": True}
+        return cached_autotune(
+            size_hints,
+            configs=configs,
+            triton_meta=triton_meta,
+            inductor_meta=meta,
+            heuristic_type=heuristic_type,
+            filename=filename,
+        )(fn)
+
+    return decorator
+
+
 # A launcher outside the rule's R0_BLOCK group replaces the best one inside it
 # only when it is faster by more than this fraction.
 _RULE_GROUP_MARGIN = 0.1
@@ -5732,6 +5785,15 @@ def reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5864,6 +5926,15 @@ def persistent_reduction(
     if return_configs:
         return configs
 
+    if inductor_meta.get("per_kernel_reduction_order"):
+        return _reduction_order_autotune(
+            size_hints,
+            configs,
+            triton_meta,
+            inductor_meta,
+            HeuristicType.PERSISTENT_REDUCTION,
+            filename,
+        )
     return cached_autotune(
         size_hints,
         configs,
