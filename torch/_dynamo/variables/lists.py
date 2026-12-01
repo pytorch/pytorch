@@ -2467,12 +2467,13 @@ class ByteArrayVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # Shared by bytearray.count/find/rfind. These are C method descriptors
-        # without a code object; inlining them raises an internal AttributeError
-        # instead of a graph break. Decline so dispatch falls through to
-        # unimplemented(), the same fallback bytearray_hex/bytearray_decode use
-        # below. Keyword arguments are already rejected by MethodFlags before
-        # the handler runs, so only the positional count needs checking here.
+        # Shared by bytearray.count/find/rfind/startswith/endswith. These are C
+        # method descriptors without a code object; inlining them raises an
+        # internal AttributeError instead of a graph break. Decline so dispatch
+        # falls through to unimplemented(), the same fallback
+        # bytearray_hex/bytearray_decode use below. Keyword arguments are
+        # already rejected by MethodFlags before the handler runs, so only the
+        # positional count needs checking here.
         check_positional(tx, name, len(args), 1, 3)
         try:
             const_args = [arg.as_python_constant() for arg in args]
@@ -2566,6 +2567,22 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "rfind", args, kwargs)
+
+    def bytearray_startswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "startswith", args, kwargs)
+
+    def bytearray_endswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "endswith", args, kwargs)
 
     def bytearray_hex(
         self,
@@ -3004,6 +3021,8 @@ class ByteArrayVariable(VariableTracker):
         "rsplit": Method(bytearray_rsplit),
         "find": Method(bytearray_find),
         "rfind": Method(bytearray_rfind),
+        "startswith": Method(bytearray_startswith),
+        "endswith": Method(bytearray_endswith),
         "splitlines": Method(bytearray_splitlines),
         "partition": Method(bytearray_partition),
         "rpartition": Method(bytearray_rpartition),
