@@ -452,56 +452,11 @@ class TestStaticTritonLauncherUnit(TestCase):
         with DeviceGuard(iface, _resolve_load_device(None, "cpu")):
             pass
 
-    @skipIfRocm
-    def test_global_scratch_allocation(self):
-        kernel = self._global_scratch_kernel()
-        scratch = SimpleNamespace(data_ptr=lambda: 2)
-        alloc_fn = mock.Mock(return_value=scratch)
-        launch_kernel = mock.Mock()
-        kernel.C_impl = SimpleNamespace(_launch_kernel=launch_kernel)
-
-        allocator_var = SimpleNamespace(get=lambda: alloc_fn)
-        with mock.patch(
-            "torch._inductor.runtime.static_triton_launcher._triton_allocator_var",
-            return_value=allocator_var,
-        ):
-            kernel.run(2, 3, 1, 4, 5)
-
-        alloc_fn.assert_called_once_with(192, 16, 4)
-        launch_kernel.assert_called_once_with(1, 2, 3, 1, 4, 0, "OO", (5, scratch), 4)
-
-    @skipIfRocm
-    def test_fast_launcher_rejects_global_scratch(self):
-        import types
-
-        kernel = self._global_scratch_kernel()
-
-        def launcher_body(grid_0, grid_1, grid_2, stream, *args):
-            runner(grid_0, grid_1, grid_2, stream, *args)  # noqa: F821
-
-        launcher = types.FunctionType(
-            launcher_body.__code__, {"runner": kernel.run}, "launcher"
-        )
-        launcher._is_static = True
-        autotuner = object.__new__(CachingAutotuner)
-        autotuner.inductor_meta = {"use_fast_triton_launcher": True}
-        autotuner.device_props = SimpleNamespace(type="cuda")
-        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
-            self.assertIsNone(autotuner._build_fast_launcher(launcher))
-        fast_launcher.assert_not_called()
-
     def test_xpu_rejects_global_scratch(self):
         with self.assertRaisesRegex(
             NotImplementedError, "Global scratch not yet supported"
         ):
             self._global_scratch_kernel(StaticallyLaunchedXpuKernel)
-
-    @unittest.skipUnless(torch.version.hip, "ROCm only")
-    def test_rocm_rejects_global_scratch(self):
-        with self.assertRaisesRegex(
-            NotImplementedError, "Global scratch not yet supported"
-        ):
-            self._global_scratch_kernel()
 
     def test_register_statically_launched_kernel(self):
         # A registered device type dispatches to its kernel class.
@@ -801,6 +756,51 @@ class TestStaticTritonLauncherUnitCuda(TestCase):
         retried_config = autotuner._precompile_config.call_args.args[0]
         self.assertEqual(retried_config.num_stages, 1)
         self.assertEqual(retried_config.kwargs["NUM_STAGES"], 1)
+
+    @skipIfRocm
+    def test_global_scratch_allocation(self):
+        kernel = self._global_scratch_kernel()
+        scratch = SimpleNamespace(data_ptr=lambda: 2)
+        alloc_fn = mock.Mock(return_value=scratch)
+        launch_kernel = mock.Mock()
+        kernel.C_impl = SimpleNamespace(_launch_kernel=launch_kernel)
+
+        allocator_var = SimpleNamespace(get=lambda: alloc_fn)
+        with mock.patch(
+            "torch._inductor.runtime.static_triton_launcher._triton_allocator_var",
+            return_value=allocator_var,
+        ):
+            kernel.run(2, 3, 1, 4, 5)
+
+        alloc_fn.assert_called_once_with(192, 16, 4)
+        launch_kernel.assert_called_once_with(1, 2, 3, 1, 4, 0, "OO", (5, scratch), 4)
+
+    @skipIfRocm
+    def test_fast_launcher_rejects_global_scratch(self):
+        import types
+
+        kernel = self._global_scratch_kernel()
+
+        def launcher_body(grid_0, grid_1, grid_2, stream, *args):
+            runner(grid_0, grid_1, grid_2, stream, *args)  # noqa: F821
+
+        launcher = types.FunctionType(
+            launcher_body.__code__, {"runner": kernel.run}, "launcher"
+        )
+        launcher._is_static = True
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.inductor_meta = {"use_fast_triton_launcher": True}
+        autotuner.device_props = SimpleNamespace(type="cuda")
+        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
+            self.assertIsNone(autotuner._build_fast_launcher(launcher))
+        fast_launcher.assert_not_called()
+
+    @unittest.skipUnless(torch.version.hip, "ROCm only")
+    def test_rocm_rejects_global_scratch(self):
+        with self.assertRaisesRegex(
+            NotImplementedError, "Global scratch not yet supported"
+        ):
+            self._global_scratch_kernel()
 
 
 @requires_gpu_and_triton
