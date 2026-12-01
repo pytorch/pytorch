@@ -684,16 +684,11 @@ class StaticLauncherTestMixin:
 
 @instantiate_parametrized_tests
 class TestStaticTritonLauncherUnitCuda(TestCase):
-    """Unit tests of the CUDA-family launcher runtime (CUDAAutotuner /
-    StaticallyLaunchedCudaKernel) that cannot run on RoCm, split out of
-    TestStaticTritonLauncherUnit so that class holds only device-independent
-    tests and can be declared GENERIC.
-
-    Classified CUDA and not instantiated: the bodies exercise CUDA-internal
-    behavior through mocks and gain nothing from running under XPU or
-    PrivateUse1 class variants. Shared helpers stay on the unit class and are
-    delegated here by reference (staticmethod keeps the factory signature; the
-    plain function rebinds as a method), so nothing is copied that could drift.
+    """Unit tests of the CUDA-family (CUDA and ROCm) launcher runtime
+    (CachingAutotuner / StaticallyLaunchedCudaKernel), split out of
+    TestStaticTritonLauncherUnit and classified CUDA. Shared helpers stay on
+    the unit class and are delegated here by reference, so nothing is copied
+    that could drift.
     """
 
     hw_classification = HardwareClassification.CUDA
