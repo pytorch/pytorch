@@ -2402,7 +2402,10 @@ class CppKernel(Kernel):
             # chunk size to balance accuracy and performance
             chunk_size = 4096
 
-            return V.graph.sizevars.guard_or_false(sympy.Gt(reduction_size, chunk_size))
+            # Decide from the hint without guarding: the helper is correct for any size
+            # (it only adds precision past chunk_size), so a guard would just recompile
+            # dynamic shapes whose reduction size crosses chunk_size.
+            return V.graph.sizevars.optimization_hint(reduction_size) > chunk_size
         return False
 
     def _acc_helper_init(
