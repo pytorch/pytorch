@@ -22,6 +22,8 @@
 // - NaN becomes the format's quiet NaN, with the source's sign for signed
 //   formats that have two (the fnuz formats' only NaN is 0x80): its bits
 //   (sign, payload) can differ from those of the default conversion's NaN.
+// - The fnuz formats have no negative zero (0x80 is their NaN): -0, and
+//   negative values that round to zero, become +0.
 
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/BFloat16.h>
@@ -64,6 +66,20 @@ using Bits = std::conditional_t<
         uint16_t,
         std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>>>;
 
+// std::bit_cast as memcpy, which compilers turn into a register move:
+// torch::headeronly::bit_cast can be std::bit_cast, which device code cannot
+// call without nvcc's --expt-relaxed-constexpr, and __builtin_bit_cast needs
+// GCC 11 or MSVC 19.27, newer than extensions and Inductor's C++ kernels may be
+// compiled with. Not named bit_cast, which argument-dependent lookup would make
+// ambiguous with c10::bit_cast for c10 types.
+template <typename To, typename From>
+C10_HOST_DEVICE inline To cast_bits(const From& x) {
+  static_assert(sizeof(To) == sizeof(From), "the sizes must match");
+  To to;
+  std::memcpy(&to, &x, sizeof(To));
+  return to;
+}
+
 // Whether the default conversion to T saturates to the largest finite value on
 // overflow, rather than producing infinity or, without infinity, NaN.
 template <typename T>
@@ -72,17 +88,6 @@ template <>
 struct Saturates<Float8_e4m3fn> : std::true_type {};
 template <>
 struct Saturates<Float8_e5m3fnu> : std::true_type {};
-
-// memcpy rather than std::bit_cast, which needs C++20 and, in device code,
-// nvcc's --expt-relaxed-constexpr (as does torch::headeronly::bit_cast, which
-// uses std::bit_cast when it is available).
-template <typename To, typename From>
-C10_HOST_DEVICE inline To bit_copy(const From& from) {
-  static_assert(sizeof(To) == sizeof(From), "bit_copy needs equal sizes");
-  To to;
-  std::memcpy(&to, &from, sizeof(To));
-  return to;
-}
 
 // The result of rounding past the largest finite magnitude of T.
 template <typename T>
@@ -96,23 +101,6 @@ constexpr T overflow_value() {
     return L::quiet_NaN();
   }
 }
-
-// The encodings of T's limits, as scalars that device code can use (the
-// functions of numeric_limits are constexpr host functions).
-template <typename T>
-struct LimitBits {
-  static constexpr Bits<T> min = std::numeric_limits<T>::min().x;
-  static constexpr Bits<T> max = std::numeric_limits<T>::max().x;
-  static constexpr Bits<T> nan = std::numeric_limits<T>::quiet_NaN().x;
-  static constexpr Bits<T> overflow = overflow_value<T>().x;
-};
-template <>
-struct LimitBits<float> {
-  static constexpr uint32_t min = 0x00800000;
-  static constexpr uint32_t max = 0x7F7FFFFF;
-  static constexpr uint32_t nan = 0x7FC00000;
-  static constexpr uint32_t overflow = 0x7F800000;
-};
 
 // Requires x != 0. This is std::countl_zero, which needs C++20 and, in device
 // code, nvcc's --expt-relaxed-constexpr.
@@ -128,29 +116,73 @@ C10_HOST_DEVICE inline int leading_zeros(uint64_t x) {
 #endif
 }
 
-} // namespace detail
+// A destination format of convert_with_rounding, as values rather than a type,
+// so that one function, convert_to_format, converts to any of them (e.g. in a
+// single GPU kernel for every dtype). FloatFormatOf<T>::value describes T.
+struct FloatFormat {
+  // Without the implicit leading 1.
+  int mantissa_bits;
+  // Exponent of the smallest normal value (std::numeric_limits'
+  // min_exponent - 1).
+  int min_normal_exponent;
+  bool has_subnormals;
+  // 0 for unsigned formats.
+  uint32_t sign_bit;
+  // Encodings.
+  uint32_t max_finite;
+  uint32_t nan;
+  uint32_t overflow;
+};
 
-// Converts a float or double to a narrower floating-point type with the given
-// rounding direction. Half and BFloat16 sources should be converted to float
-// first, which is exact.
-//
-// Src is float or double. Dst is float (from double only), Half, BFloat16 or
-// a Float8 type:
-// formats are described by their std::numeric_limits (detail::LimitBits reads
-// the encodings of Dst's limits from their x member) and detail::Saturates.
-// Dst's finite magnitudes, in increasing order, must have consecutive encodings
-// starting at 0, which holds for IEEE-like formats including their subnormals.
-template <typename Dst, typename Src>
-C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
-  using detail::Bits;
+// T is described by its std::numeric_limits and Saturates. T's finite
+// magnitudes, in increasing order, must have consecutive encodings starting at
+// 0, which holds for IEEE-like formats including their subnormals. A static
+// member rather than a factory function: device code (convert_with_rounding)
+// can read a constexpr variable, but not call numeric_limits' constexpr host
+// functions without nvcc's --expt-relaxed-constexpr. convert_with_rounding
+// passes it as a constant, which the compiler folds into convert_to_format. The
+// encodings are the member x of c10's types, as cast_bits isn't constexpr;
+// float, which has none, has its own below.
+template <typename T>
+struct FloatFormatOf {
+ private:
+  using L = std::numeric_limits<T>;
+  static_assert(
+      L::is_specialized && !L::is_integer && L::radix == 2,
+      "the destination must be a binary floating-point format");
+  static constexpr bool kHasSubnormals = L::has_denorm == std::denorm_present;
+  static_assert(
+      kHasSubnormals || L::min().x == 0,
+      "a destination without subnormals must have no zero either, so that "
+      "encoding 0 is its smallest normal value");
+
+ public:
+  static constexpr FloatFormat value{
+      L::digits - 1,
+      L::min_exponent - 1,
+      kHasSubnormals,
+      L::is_signed ? uint32_t{1} << (sizeof(T) * 8 - 1) : 0,
+      L::max().x,
+      L::quiet_NaN().x,
+      overflow_value<T>().x};
+};
+
+// IEEE binary32.
+template <>
+struct FloatFormatOf<float> {
+  static constexpr FloatFormat
+      value{23, -126, true, 0x80000000, 0x7F7FFFFF, 0x7FC00000, 0x7F800000};
+};
+
+// convert_with_rounding to the format dst, which must have fewer mantissa bits
+// than Src: returns the encoding of the result.
+template <typename Src>
+C10_HOST_DEVICE C10_ALWAYS_INLINE uint32_t
+convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
   using SrcL = std::numeric_limits<Src>;
-  using DstL = std::numeric_limits<Dst>;
   static_assert(
       std::is_same_v<Src, float> || std::is_same_v<Src, double>,
       "the source must be float or double");
-  static_assert(
-      DstL::is_specialized && !DstL::is_integer && DstL::radix == 2,
-      "the destination must be a binary floating-point format");
 
   constexpr int kSrcMantBits = SrcL::digits - 1;
   // The bits that are neither the sign nor the mantissa.
@@ -160,94 +192,82 @@ C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
   constexpr int kSrcExpMin = SrcL::min_exponent - 1;
   constexpr int kSrcBias = 1 - kSrcExpMin;
 
-  constexpr int kDstMantBits = DstL::digits - 1;
-  constexpr bool kDstHasSubnormals = DstL::has_denorm == std::denorm_present;
-  constexpr int kDstExpMin = DstL::min_exponent - 1;
-  constexpr int kDstBias = (kDstHasSubnormals ? 1 : 0) - kDstExpMin;
-  constexpr uint32_t kDstSignBit =
-      DstL::is_signed ? uint32_t{1} << (sizeof(Dst) * 8 - 1) : 0;
-  constexpr uint32_t kDstMaxFinite = detail::LimitBits<Dst>::max;
-  constexpr uint32_t kDstNaN = detail::LimitBits<Dst>::nan;
-  constexpr uint32_t kDstOverflow = detail::LimitBits<Dst>::overflow;
+  const int dst_bias = (dst.has_subnormals ? 1 : 0) - dst.min_normal_exponent;
   // The fnuz formats encode NaN as negative zero.
-  constexpr bool kDstHasNegZero = DstL::is_signed && kDstNaN != kDstSignBit;
+  const bool dst_has_neg_zero = dst.sign_bit != 0 && dst.nan != dst.sign_bit;
 
-  const auto from_bits = [](uint32_t bits) {
-    return detail::bit_copy<Dst>(static_cast<Bits<Dst>>(bits));
-  };
-
-  auto src_enc = detail::bit_copy<Bits<Src>>(x);
+  // The mantissa arithmetic fits in the source's width (32 bits for float, so
+  // that it doesn't need 64-bit operations).
+  using Mant = Bits<Src>;
+  auto src_enc = cast_bits<Mant>(x);
   auto src_exp = static_cast<uint32_t>((src_enc >> kSrcMantBits) & kSrcExpMax);
-  uint64_t src_mant = src_enc & ((Bits<Src>{1} << kSrcMantBits) - 1);
-  bool neg = DstL::is_signed && (src_enc >> (sizeof(Src) * 8 - 1)) != 0;
+  Mant src_mant = src_enc & ((Mant{1} << kSrcMantBits) - 1);
+  bool neg = dst.sign_bit != 0 && (src_enc >> (sizeof(Src) * 8 - 1)) != 0;
   // Sign bit to apply to a nonzero result; the fnuz NaN is 0x80 either way.
-  uint32_t dst_sign = neg ? kDstSignBit : 0;
+  uint32_t dst_sign = neg ? dst.sign_bit : 0;
 
   if (src_exp == kSrcExpMax) {
-    return from_bits((src_mant != 0 ? kDstNaN : kDstOverflow) | dst_sign);
+    return (src_mant != 0 ? dst.nan : dst.overflow) | dst_sign;
   }
   if (src_exp == 0 && src_mant == 0) {
-    return from_bits(kDstHasNegZero ? dst_sign : 0);
+    return dst_has_neg_zero ? dst_sign : 0;
   }
 
   bool src_normal = src_exp > 0;
 
   // |x| = explicit_mantissa * 2^(unbiased_exponent - kSrcMantBits), where
   // explicit_mantissa has its leading 1 explicitly at bit kSrcMantBits.
-  uint64_t explicit_mantissa = 0;
+  Mant explicit_mantissa = 0;
   int unbiased_exponent = 0;
   if (src_normal) {
     // Make the implicit leading 1 explicit.
-    explicit_mantissa = src_mant | (uint64_t{1} << kSrcMantBits);
+    explicit_mantissa = src_mant | (Mant{1} << kSrcMantBits);
     unbiased_exponent = static_cast<int>(src_exp) - kSrcBias;
   } else {
     // Normalize the subnormal, which takes unbiased_exponent below kSrcExpMin.
-    int norm_shift = detail::leading_zeros(src_mant) - (63 - kSrcMantBits);
+    int norm_shift = leading_zeros(src_mant) - (63 - kSrcMantBits);
     explicit_mantissa = src_mant << norm_shift;
     unbiased_exponent = kSrcExpMin - norm_shift;
   }
 
-  bool dst_normal = unbiased_exponent >= kDstExpMin;
+  bool dst_normal = unbiased_exponent >= dst.min_normal_exponent;
 
-  if (!dst_normal && !kDstHasSubnormals) {
-    static_assert(
-        kDstHasSubnormals || detail::LimitBits<Dst>::min == 0,
-        "a destination without subnormals must have no zero either, so that "
-        "encoding 0 is its smallest normal value");
-    return from_bits(0);
+  if (!dst_normal && !dst.has_subnormals) {
+    // Without subnormals there is no zero either: encoding 0 is the smallest
+    // normal value (see FloatFormatOf).
+    return 0;
   }
 
-  // Number of low bits of explicit_mantissa below Dst's quantum at this
-  // exponent.
-  static_assert(
-      kSrcMantBits > kDstMantBits,
-      "the destination must have fewer mantissa bits than the source");
-  int shift = kSrcMantBits - kDstMantBits;
+  // Number of low bits of explicit_mantissa below the destination's quantum at
+  // this exponent.
+  int shift = kSrcMantBits - dst.mantissa_bits;
   // For subnormals we allow the leading 1 to move to a lower position.
   if (!dst_normal) {
-    shift += kDstExpMin - unbiased_exponent;
+    shift += dst.min_normal_exponent - unbiased_exponent;
   }
-  // Shifts of 64 or more are undefined behavior, hence clamp. This doesn't
-  // change the result: beyond kSrcMantBits + 1 even the leading 1 is below the
-  // guard bit, so the value only sets sticky.
+  // Shifts by Mant's width or more are undefined behavior, hence clamp. This
+  // doesn't change the result: beyond kSrcMantBits + 1 even the leading 1 is
+  // below the guard bit, so the value only sets sticky.
   shift = shift < kSrcMantBits + 2 ? shift : kSrcMantBits + 2;
   // The bits from the quantum up are kept, the one below is the guard bit and
   // the rest are sticky.
-  uint64_t kept = explicit_mantissa >> shift;
+  Mant kept = explicit_mantissa >> shift;
   bool guard = (explicit_mantissa >> (shift - 1)) & 1;
-  bool sticky = (explicit_mantissa & ((uint64_t{1} << (shift - 1)) - 1)) != 0;
+  bool sticky = (explicit_mantissa & ((Mant{1} << (shift - 1)) - 1)) != 0;
 
-  // Dst's unsigned encoding of the value truncated to Dst's precision.
-  uint64_t dst_exp = 0;
-  uint64_t dst_mant = 0;
+  // The destination's unsigned encoding of the value truncated to its
+  // precision. Past the destination's range, it can take more than 32 bits
+  // (from double), but not more than Mant's.
+  Mant dst_exp = 0;
+  Mant dst_mant = 0;
   if (dst_normal) {
-    dst_exp = static_cast<uint64_t>(unbiased_exponent + kDstBias);
-    dst_mant = kept - (uint64_t{1} << kDstMantBits); // drop the leading 1
+    dst_exp = static_cast<Mant>(unbiased_exponent + dst_bias);
+    dst_mant = kept - (Mant{1} << dst.mantissa_bits); // drop the leading 1
   } else {
     dst_mant = kept;
   }
 
-  uint64_t dst_enc = (dst_exp << kDstMantBits) | dst_mant;
+  Mant dst_enc = (dst_exp << dst.mantissa_bits) | dst_mant;
 
   // Consecutive magnitudes have consecutive encodings, so rounding up is a +1
   // that carries into the exponent, or past the largest finite value, by
@@ -256,18 +276,39 @@ C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
       (mode == RoundingMode::TowardPositive && neg) ||
       (mode == RoundingMode::TowardNegative && !neg);
   if (mode == RoundingMode::ToNearestEven) {
-    dst_enc += guard && (sticky || (dst_enc & 1) || kDstMantBits == 0);
+    dst_enc += guard && (sticky || (dst_enc & 1) || dst.mantissa_bits == 0);
   } else if (!to_zero) {
     dst_enc += guard || sticky;
   }
 
-  if (dst_enc > kDstMaxFinite) {
-    return from_bits((to_zero ? kDstMaxFinite : kDstOverflow) | dst_sign);
+  if (dst_enc > dst.max_finite) {
+    return (to_zero ? dst.max_finite : dst.overflow) | dst_sign;
   }
-  if (dst_enc == 0 && !kDstHasNegZero) {
-    return from_bits(0);
+  if (dst_enc == 0 && !dst_has_neg_zero) {
+    return 0;
   }
-  return from_bits(static_cast<uint32_t>(dst_enc) | dst_sign);
+  return static_cast<uint32_t>(dst_enc) | dst_sign;
+}
+
+} // namespace detail
+
+// Converts x to the narrower floating-point type Dst with the given rounding
+// direction, with the semantics described at the top of this file.
+//
+// Src is float or double: Half and BFloat16 sources must be converted to float
+// first, which is exact. Dst is float (from double only), Half, BFloat16 or a
+// Float8 type, as described by detail::FloatFormatOf.
+template <typename Dst, typename Src>
+C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
+  static_assert(
+      std::is_same_v<Src, float> || std::is_same_v<Src, double>,
+      "the source must be float or double");
+  static_assert(
+      std::numeric_limits<Src>::digits > std::numeric_limits<Dst>::digits,
+      "the destination must have fewer mantissa bits than the source");
+  constexpr detail::FloatFormat kDst = detail::FloatFormatOf<Dst>::value;
+  const uint32_t bits = detail::convert_to_format(x, kDst, mode);
+  return detail::cast_bits<Dst>(static_cast<detail::Bits<Dst>>(bits));
 }
 
 HIDDEN_NAMESPACE_END(torch, headeronly)
