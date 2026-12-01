@@ -1150,6 +1150,23 @@ def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     return torch.where(finite_scaled, stable, original)
 
 
+def _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, is_div):
+    # If other is constant scale and cannot grow |inp| (|other| <= 1 for mul,
+    # >= 1 for div), the stable form reproduces every nan/inf of the original
+    # expression and nonfinite guard is not needed
+    if not isinstance(other, (int, float)):
+        return True
+    val = inp.meta.get("val")
+    if not isinstance(val, torch.Tensor) or not val.dtype.is_floating_point:
+        return True
+    if dtype is not None and torch.promote_types(val.dtype, dtype) != dtype:
+        return True
+    finfo = torch.finfo(val.dtype)
+    if is_div:
+        return not (1 <= abs(other) <= finfo.max)
+    return not (finfo.tiny <= abs(other) <= 1)
+
+
 def _other_is_broadcasted_in_dim(match):
     # Check that the scaling factor is constant across the reduction dim,
     # so scaling doesn't change which index corresponds to the maximum value
@@ -1188,6 +1205,8 @@ def _other_is_broadcasted_in_dim(match):
 
 
 def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, False)
+
     def repl(inp, other):
         scaled = inp * other
         if dtype is not None:
@@ -1205,6 +1224,8 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) * (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
@@ -1223,6 +1244,8 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
 
 
 def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, True)
+
     def repl(inp, other):
         scaled = inp / other
         if dtype is not None:
@@ -1240,6 +1263,8 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) / (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
