@@ -13,6 +13,7 @@ These classes integrate with Dynamo's variable tracking system to enable proper
 handling of iterator operations during code transformation and optimization.
 """
 
+import collections
 import inspect
 import itertools
 import operator
@@ -744,9 +745,7 @@ class ZipLongestVariable(IteratorVariable):
                 codegen(it)
             else:
                 codegen.add_push_null(
-                    lambda: codegen.append_output(
-                        codegen.create_load_python_module(iter)  # type: ignore[arg-type]
-                    )
+                    lambda: codegen.load_import_from("builtins", "iter")
                 )
                 codegen.extend_output(
                     [
@@ -1030,6 +1029,17 @@ class DictValuesIterator(DictViewIterator):
 class DictItemsIterator(DictViewIterator):
     _cpython_type = type(iter({}.items()))
     view_type = "items"
+
+
+_ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict().items()))
+
+
+class OrderedDictItemsIterator(DictViewIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+    view_type = "items"
+
+    def python_type(self) -> type:
+        return _ORDERED_DICT_ITERATOR_TYPE
 
 
 class SetIterator(DictViewIterator):
