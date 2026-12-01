@@ -225,7 +225,11 @@ class TestFlyDSLRMSNorm(TestCase):
             ref_dx, ref_dw = grads()
         self._assert_no_flydsl_compiles()
 
-        got_dx, got_dw = grads()
+        # Only the forward is under test: the rstd it saves feeds ATen's
+        # backward. test_flydsl_rmsnorm_bwd.py covers the FlyDSL backward,
+        # which sums dweight in another order and is not bitwise comparable.
+        with pn.operations_disabled("_fused_rms_norm_backward"):
+            got_dx, got_dw = grads()
         self.assertEqual(rmsnorm_cache_info()["fwd"].misses, 1)
         self.assertEqual(got_dx, ref_dx)
         self.assertEqual(got_dw, ref_dw)

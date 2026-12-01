@@ -23434,6 +23434,13 @@ if "flydsl" in dsl_ops_by_dsl:
                     ),
                     "flydsl rms_norm override requires gfx950",
                 ),
+                # The contiguous sample takes the FlyDSL backward and its
+                # non-contiguous twin takes ATen's; the two sum the weight
+                # gradient in different orders.
+                DecorateInfo(
+                    toleranceOverride({torch.float32: tol(atol=1e-3, rtol=1.3e-6)}),
+                    "TestCommon", "test_noncontiguous_samples",
+                ),
             ],
             skips=(
                 # Unsupported FlyDSL dtypes fall through to aten and appear supported,

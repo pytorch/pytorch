@@ -1,4 +1,4 @@
-"""FlyDSL override for ATen's internal fused RMSNorm forward operator."""
+"""FlyDSL overrides for ATen's internal fused RMSNorm forward and backward operators."""
 
 # mypy: allow-untyped-defs
 
@@ -18,7 +18,7 @@ def _common_supported(
     n: int,
     weight: torch.Tensor | None,
 ) -> bool:
-    """Cheap dispatcher predicate for supported forward inputs.
+    """Cheap dispatcher predicate for inputs both directions support.
 
     Size and dtype checks come before device/arch: most declines are size
     misses, and arch is already memoized in ``_is_supported_arch``.
@@ -103,6 +103,76 @@ def _fused_rms_norm_impl(
     return rmsnorm_fwd(input, normalized_shape, weight, float(eps))
 
 
+def _fused_rms_norm_bwd_perf_wins(rows_m: int, n: int) -> bool:
+    # Tuned on gfx950 (MI355X) for eager calls. A FlyDSL launch costs the host
+    # more than an ATen one, so below 2**23 elements the two are about even.
+    # Rows narrower than 1024 gain too little. Rows wider than 16384 stay on
+    # ATen: they are measured at only a few sizes, and float32 is about even
+    # by 32768.
+    return 1024 <= n <= 16384 and rows_m * n >= (1 << 23)
+
+
+def _fused_rms_norm_backward_cond(
+    grad_out: torch.Tensor,
+    input: torch.Tensor,
+    normalized_shape,
+    rstd: torch.Tensor,
+    weight: torch.Tensor | None,
+    output_mask,
+) -> bool:
+    n = normalized_shape_1d(normalized_shape)
+    if n is None or n <= 0:
+        return False
+    # Size first, as in the forward: most declined calls fail the perf gate.
+    rows_m = input.numel() // n
+    if not _fused_rms_norm_bwd_perf_wins(rows_m, n):
+        return False
+    # The kernels always produce both gradients.
+    if not (output_mask[0] and output_mask[1]):
+        return False
+    if not _common_supported(input, n, weight):
+        return False
+    # grad_out may be strided or expanded; the impl makes it contiguous, as
+    # ATen does. rstd is read as M raw floats, so it must already be laid out
+    # that way.
+    device_index = input.get_device()
+    if not (
+        grad_out.shape == input.shape
+        and grad_out.dtype == input.dtype
+        and grad_out.get_device() == device_index
+    ):
+        return False
+    if not (
+        rstd.dtype == torch.float32
+        and rstd.numel() == rows_m
+        and rstd.is_contiguous()
+        and rstd.get_device() == device_index
+    ):
+        return False
+    if not fu._fits_int32_buffer_span(rows_m, n, input.element_size()):
+        return False
+    return True
+
+
+def _fused_rms_norm_backward_impl(
+    grad_out: torch.Tensor,
+    input: torch.Tensor,
+    normalized_shape,
+    rstd: torch.Tensor,
+    weight: torch.Tensor | None,
+    output_mask,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if weight is None:
+        raise RuntimeError("FlyDSL RMSNorm requires an explicit weight")
+
+    # Imported on first dispatch, as in the forward.
+    from .flydsl_rmsnorm_bwd import rmsnorm_bwd
+
+    # contiguous() is a no-op unless grad_out is strided or expanded, which it
+    # is after output.sum().backward().
+    return rmsnorm_bwd(grad_out.contiguous(), input, normalized_shape, rstd, weight)
+
+
 def register_flydsl_rmsnorm_overrides() -> None:
     fu.register_op_override(
         "aten",
@@ -110,4 +180,11 @@ def register_flydsl_rmsnorm_overrides() -> None:
         "CUDA",
         cond=_fused_rms_norm_cond,
         impl=_fused_rms_norm_impl,
+    )
+    fu.register_op_override(
+        "aten",
+        "_fused_rms_norm_backward",
+        "CUDA",
+        cond=_fused_rms_norm_backward_cond,
+        impl=_fused_rms_norm_backward_impl,
     )
