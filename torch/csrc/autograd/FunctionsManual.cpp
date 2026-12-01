@@ -4743,9 +4743,7 @@ Tensor linalg_det_backward(
     // the adjugate of a nearby matrix.
     auto LU_ = LU +
         at::diag_embed(at::where(LU.diagonal(0, -2, -1) == 0., eps, 0.));
-    auto num_swaps =
-        (pivots != (at::arange_symint(pivots.sym_size(-1), pivots.options()) + 1))
-            .sum(-1);
+    auto num_swaps = (pivots != at::ones_like(pivots).cumsum(-1)).sum(-1);
     auto det_ = (1 - 2 * num_swaps.remainder(2)).to(LU.scalar_type()) *
         LU_.diagonal(0, -2, -1).prod(-1);
     // Make d F-transposed as it's what lu_solve expects
