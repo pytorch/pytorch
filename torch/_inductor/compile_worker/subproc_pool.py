@@ -130,29 +130,24 @@ class _SubprocExceptionInfo:
     use it for the message in the exception thrown in the main process.
     """
 
-    def __init__(self, details: str, exc_types: tuple[str, ...] = ()) -> None:
+    def __init__(self, details: str, exc: Exception | None = None) -> None:
         self.details = details
-        self.exc_types = exc_types
+        self.exc = exc  # the job's exception, re-raised as the parent's __cause__
 
 
 class SubprocException(Exception):
     """
-    Thrown when a job in a subprocess raises an Exception. ``exc_types`` holds the
-    qualified names of the job exception's classes (its MRO); it is empty when the
-    pool itself failed to run the job.
+    Thrown when a job in a subprocess raises an Exception.
     """
 
-    def __init__(
-        self, details: str, name: str = "<unknown>", exc_types: tuple[str, ...] = ()
-    ) -> None:
+    def __init__(self, details: str, name: str = "<unknown>") -> None:
         self.details = details
-        self.exc_types = exc_types
         super().__init__(
             f"An exception occurred in a subprocess:\n\nName={name}\n{details}"
         )
 
     def with_name(self, name: str) -> "SubprocException":
-        return SubprocException(self.details, name, self.exc_types)
+        return SubprocException(self.details, name)
 
 
 class SubprocPickler:
@@ -430,9 +425,9 @@ class SubprocPool:
     def _resolve_future(future: Future[Any], result: object) -> None:
         try:
             if isinstance(result, _SubprocExceptionInfo):
-                future.set_exception(
-                    SubprocException(result.details, exc_types=result.exc_types)
-                )
+                exc = SubprocException(result.details)
+                exc.__cause__ = result.exc  # None if the pool, not the job, failed
+                future.set_exception(exc)
             elif isinstance(result, Exception):
                 future.set_exception(result)
             else:
@@ -935,11 +930,17 @@ class SubprocMain:
             try:
                 result = job()
             except Exception as e:
-                exc_types = tuple(
-                    f"{c.__module__}.{c.__qualname__}" for c in type(e).__mro__
-                )
-                result = _SubprocExceptionInfo(traceback.format_exc(), exc_types)
-            return pickler.dumps(result)
+                result = _SubprocExceptionInfo(traceback.format_exc(), e)
+            try:
+                return pickler.dumps(result)
+            except Exception:
+                if not isinstance(result, _SubprocExceptionInfo):
+                    raise
+                # The exception doesn't pickle: send its closest builtin type.
+                exc = result.exc
+                base = next(c for c in type(exc).__mro__ if c.__module__ == "builtins")
+                result.exc = base(f"{type(exc).__qualname__}: {exc}")
+                return pickler.dumps(result)
         finally:
             watchdog.clear_current_job()
 

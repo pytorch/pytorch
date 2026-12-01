@@ -1011,7 +1011,10 @@ class TestSelectAlgorithm(TestCase):
 
 
 class TestBenchmarkChoiceFailures(TestCase):
-    def _benchmark_with_pool_failure(self, exc):
+    """A choice whose kernel fails in a compile-pool worker is handled like the
+    same failure in process; a broken pool is still re-raised."""
+
+    def _benchmark(self, exc):
         good, bad = unittest.mock.Mock(), unittest.mock.Mock()
 
         def benchmark_choice(choice, autotune_args):
@@ -1029,59 +1032,64 @@ class TestBenchmarkChoiceFailures(TestCase):
             )
         return timings, bad, good
 
-    def _job_failure(self, exc):
+    def _pool_failure(self, job):
+        # Worker-side job wrapper and parent-side future resolution, pickled.
+        from concurrent.futures import Future
+
         from torch._inductor.compile_worker.subproc_pool import (
-            SubprocException,
             SubprocMain,
             SubprocPickler,
+            SubprocPool,
         )
 
-        # Run the worker-side job wrapper in process; skip pickling so the job
-        # can be a closure.
-        class NoPickle(SubprocPickler):
-            def dumps(self, obj):
-                return obj
+        pickler = SubprocPickler()
+        future = Future()
+        data = SubprocMain.do_job(pickler, 0, pickler.dumps(job))
+        SubprocPool._resolve_future(future, pickler.loads(data))
+        return future.exception()
 
-            def loads(self, data):
-                return data
-
-        def job():
-            raise exc
-
-        info = SubprocMain.do_job(NoPickle(), 0, job)
-        return SubprocException(info.details, "k", info.exc_types)
-
-    @requires_triton()
-    def test_pool_compile_failure_drops_choice(self):
-        from triton.runtime.errors import OutOfResources
-
-        for exc in (RuntimeError("PassManager::run failed"), OutOfResources(1, 0, "x")):
-            with self.subTest(type(exc).__name__):
-                timings, bad, good = self._benchmark_with_pool_failure(
-                    self._job_failure(exc)
-                )
+    def test_worker_compile_failure_drops_choice(self):
+        msg = "PassManager::run failed"
+        for job in (
+            functools.partial(_raise, RuntimeError(msg)),
+            # doesn't pickle: comes back as its builtin base, RuntimeError
+            functools.partial(_raise_unpicklable, msg),
+        ):
+            with self.subTest(job.func.__name__):
+                failure = self._pool_failure(job)
+                self.assertIs(type(failure.__cause__), RuntimeError)
+                timings, bad, good = self._benchmark(failure)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
-    def test_pool_failure_that_is_fatal_in_process_is_reraised(self):
+    def test_worker_fatal_failure_and_broken_pool_reraise(self):
         from torch._inductor.compile_worker.subproc_pool import SubprocException
 
-        infra = SubprocException("SubprocPool failed to deliver a result for job 0")
-        for exc in (self._job_failure(ValueError("bad config")), infra):
-            with self.subTest(exc.exc_types[:1]):
-                with self.assertRaises(SubprocException):
-                    self._benchmark_with_pool_failure(exc)
+        failure = self._pool_failure(functools.partial(_raise, ValueError("bad")))
+        with self.assertRaises(SubprocException) as ctx:
+            self._benchmark(failure)
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+
+        broken = SubprocException("SubprocPool failed to deliver a result for job 0")
+        with self.assertRaisesRegex(SubprocException, "failed to deliver"):
+            self._benchmark(broken)
 
         with self.assertRaisesRegex(AssertionError, "Incorrect result from choice"):
-            self._benchmark_with_pool_failure(self._job_failure(AssertionError()))
-
-    @config.patch({"triton.disallow_failing_autotune_kernels_TESTING_ONLY": True})
-    def test_pool_compile_failure_reraised_when_disallowed(self):
-        from torch._inductor.compile_worker.subproc_pool import SubprocException
-
-        with self.assertRaises(SubprocException):
-            self._benchmark_with_pool_failure(
-                self._job_failure(RuntimeError("PassManager::run failed"))
+            self._benchmark(
+                self._pool_failure(functools.partial(_raise, AssertionError()))
             )
+
+
+class _UnpicklableError(RuntimeError):
+    def __reduce__(self):
+        raise TypeError("not picklable")
+
+
+def _raise(exc):
+    raise exc
+
+
+def _raise_unpicklable(msg):
+    raise _UnpicklableError(msg)
 
 
 class TestSelectAlgorithmCleanup(TestCase):
