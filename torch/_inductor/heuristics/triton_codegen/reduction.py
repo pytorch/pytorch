@@ -7,6 +7,7 @@ from the base.
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, TYPE_CHECKING
 
@@ -28,7 +29,7 @@ from torch._inductor.runtime.tiling import (
     get_pointwise_prefixes,
     get_z_prefixes,
 )
-from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.utils import is_gfx1250_arch, prefix_is_reduction
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -188,6 +189,18 @@ def _outer_config_opt(
         num_warps=num_warps,
         register_intensive=register_intensive,
     )
+
+
+def _on_gfx1250(triton_meta: dict[str, Any] | None) -> bool:
+    device = (triton_meta or {}).get("device")
+    return device is not None and is_gfx1250_arch(str(device.cc))
+
+
+def _with_num_warps(config: Config, num_warps: int) -> Config:
+    config = copy.copy(config)
+    config.kwargs = dict(config.kwargs)
+    config.num_warps = num_warps
+    return config
 
 
 # ------------------------------------------------------------------
@@ -820,6 +833,38 @@ class ROCmReductionHeuristic(ReductionHeuristic):
 
     def _persistent_xblock_vals(self) -> list[int]:
         return [1, 4, 8, 16, 32, 64, 128, 256]
+
+    def get_persistent_configs(
+        self,
+        *,
+        size_hints: dict[str, int],
+        reduction_hint: Any = False,
+        inductor_meta: dict[str, Any],
+        triton_meta: dict[str, Any],
+    ) -> list[Config]:
+        configs = super().get_persistent_configs(
+            size_hints=size_hints,
+            reduction_hint=reduction_hint,
+            inductor_meta=inductor_meta,
+            triton_meta=triton_meta,
+        )
+        if (
+            _on_gfx1250(triton_meta)
+            and _max_autotune_reduction_enabled(inductor_meta or {})
+            and not triton_meta.get("native_matmul")
+        ):
+            # gfx1250 runs persistent row reductions fastest with one or two
+            # waves per work-group; the shared warp heuristic picks up to 8.
+            from torch._inductor.runtime.triton_heuristics import unique_configs
+
+            narrow = [
+                _with_num_warps(c, num_warps)
+                for c in configs
+                for num_warps in (1, 2)
+                if num_warps < c.num_warps
+            ]
+            configs = unique_configs(configs + narrow)
+        return configs
 
     def _persistent_max_autotune_extras(self, configs, tiny_configs):
         for conf in tiny_configs:
