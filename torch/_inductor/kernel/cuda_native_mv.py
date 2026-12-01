@@ -1,14 +1,17 @@
 # mypy: allow-untyped-defs
+import functools
 
 import sympy
 
 import torch
+from torch._prims_common import corresponding_real_dtype
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from .. import ir, lowering as L
 from ..runtime.cuda_native_mv import _native_options
 from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..virtualized import V
+from .cuda_native_sum import _generate
 from .mm_common import load_kernel_template
 
 
@@ -57,20 +60,17 @@ cuda_native_mv_mma_template = TritonTemplate(
 
 
 def _copy_complex(x, preserve_format):
-    real, imag = L.complex_components(x)
-    parts = L.cat((L.unsqueeze(real, -1), L.unsqueeze(imag, -1)), -1)
+    require = ir.ExternKernel.require_contiguous
     if preserve_format:
         sizes = [V.graph.sizevars.guard_int(s) for s in x.get_size()]
         strides = [V.graph.sizevars.guard_int(s) for s in x.get_stride()]
         cloned = torch.empty_strided(sizes, strides, device="meta").clone()
-        parts = ir.ExternKernel.require_exact_strides(
-            parts, [2 * s for s in cloned.stride()] + [1]
+        require = functools.partial(
+            ir.ExternKernel.require_exact_strides,
+            exact_strides=[2 * s for s in cloned.stride()] + [1],
         )
-    else:
-        parts = ir.ExternKernel.require_contiguous(parts)
-    return ir.TensorBox.create(
-        ir.ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
-    )
+    real, imag = L.complex_components(x)
+    return L._complex_from_parts(real, imag, require)
 
 
 def cuda_native_mv(x, vector):
@@ -122,12 +122,7 @@ def cuda_native_mv(x, vector):
     if m == 0 or k == 0:
         if complex_dtype is not None:
             parts = L.full(
-                [m, 2],
-                0,
-                device=x.get_device(),
-                dtype=torch.float64
-                if complex_dtype == torch.complex128
-                else torch.float32,
+                [m, 2], 0, device=device, dtype=corresponding_real_dtype(complex_dtype)
             )
             return ir.TensorBox.create(
                 ir.ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
@@ -194,32 +189,28 @@ def cuda_native_mv(x, vector):
         else torch.float32
     )
     if kind in (4, 5):
-        first = cuda_native_mv_mma_template.generate(
+        first = _generate(
+            cuda_native_mv_mma_template,
             input_nodes=(x, vector),
             layout=ir.FixedLayout(
                 device,
                 acc_dtype if kind == 5 else x.get_dtype(),
                 [m, ctas] if kind == 5 else [m],
             ),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=kind == 4,
             **options,
-        ).output_node()
+        )
         if kind == 4:
             return first
         final_options = options.copy()
         final_options["KIND"] = 3
-        return cuda_native_mv_template.generate(
+        return _generate(
+            cuda_native_mv_template,
             input_nodes=(x, vector, first),
             layout=ir.FixedLayout(device, x.get_dtype(), [m]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=True,
             **final_options,
-        ).output_node()
+        )
     if complex_dtype is not None:
         x = ir.TensorBox.create(
             ir.ComplexView.create(torch.ops.aten.view_as_real.default, x)
@@ -228,52 +219,44 @@ def cuda_native_mv(x, vector):
             ir.ComplexView.create(torch.ops.aten.view_as_real.default, vector)
         )
         if kind in (2, 3):
-            partial = cuda_native_complex_mv_template.generate(
+            partial = _generate(
+                cuda_native_complex_mv_template,
                 input_nodes=(x, vector),
                 layout=ir.FixedLayout(device, acc_dtype, [m, ctas, 2]),
-                num_stages=1,
-                num_warps=4,
-                triton_meta={"enable_fp_fusion": False},
                 FINAL=False,
                 **options,
-            ).output_node()
+            )
             inputs = (x, vector, partial)
         else:
             inputs = (x, vector)
-        parts = cuda_native_complex_mv_template.generate(
+        parts = _generate(
+            cuda_native_complex_mv_template,
             input_nodes=inputs,
             layout=ir.FixedLayout(device, acc_dtype, [m, 2]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=True,
             **options,
-        ).output_node()
+        )
         return ir.TensorBox.create(
             ir.ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
         )
     if kind in (2, 3):
-        partial = cuda_native_mv_template.generate(
+        partial = _generate(
+            cuda_native_mv_template,
             input_nodes=(x, vector),
             layout=ir.FixedLayout(device, acc_dtype, [m, ctas]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=False,
             **options,
-        ).output_node()
+        )
         inputs = (x, vector, partial)
     else:
         inputs = (x, vector)
-    return cuda_native_mv_template.generate(
+    return _generate(
+        cuda_native_mv_template,
         input_nodes=inputs,
         layout=ir.FixedLayout(device, x.get_dtype(), [m]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
-    ).output_node()
+    )
 
 
 def _aligned_mv(x, vector, plans):
@@ -323,30 +306,26 @@ def _aligned_mv(x, vector, plans):
     partial_shape = [options["M"], max_ctas] + (
         [2] if complex_dtype is not None else []
     )
-    partial = cuda_native_mv_aligned_template.generate(
+    partial = _generate(
+        cuda_native_mv_aligned_template,
         input_nodes=(x, vector),
         layout=ir.FixedLayout(device, acc_dtype, partial_shape),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=False,
         **metadata,
-    ).output_node()
+    )
     V.graph.no_fuse_buffer_names.add(partial.get_name())
     output_shape = [options["M"]] + ([2] if complex_dtype is not None else [])
-    output = cuda_native_mv_aligned_template.generate(
+    output = _generate(
+        cuda_native_mv_aligned_template,
         input_nodes=(x, vector, partial),
         layout=ir.FixedLayout(
             device,
             acc_dtype if complex_dtype is not None else x.get_dtype(),
             output_shape,
         ),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **metadata,
-    ).output_node()
+    )
     if complex_dtype is not None:
         return ir.TensorBox.create(
             ir.ComplexView.create(torch.ops.aten.view_as_complex.default, output)
