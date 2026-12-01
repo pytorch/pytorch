@@ -100,6 +100,7 @@ from .utils import (
     is_gpu,
     is_nvidia_sm100_or_later,
     is_pointwise_use,
+    is_strict_cuda_triton,
     is_triton_fp8_dtype_supported,
     is_view,
     needs_fallback_due_to_atomic_add_limitations,
@@ -1349,6 +1350,11 @@ def ldexp_lowering(x: TensorBox, n: TensorBox):
 
     x_dtype = x.get_dtype()
     n_dtype = n.get_dtype()
+
+    if is_strict_cuda_triton(x.get_device()) and n_dtype.is_floating_point:
+        # Eager computes mul(x, pow(2, n)); the base is a scalar or 0-d tensor, so
+        # pow takes n's dtype and mul promotes against x.
+        return mul(x, pow(2.0, n))
 
     x_is_float = x_dtype.is_floating_point
     n_is_int = not n_dtype.is_floating_point and n_dtype != torch.bool
@@ -8192,7 +8198,11 @@ def pow(a, b):
         if a == 1:
             return full_like(b, 1)
 
-        if a == 2 and is_float_dtype(b.get_dtype()):
+        if (
+            a == 2
+            and is_float_dtype(b.get_dtype())
+            and not is_strict_cuda_triton(b.get_device())
+        ):
             return exp2(b)
 
     if is_integer_pow:
@@ -8363,12 +8373,19 @@ def div_mode(a, b, rounding_mode=None):
 
 @register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
-    both_bool = is_boolean_type(a) and is_boolean_type(b)
-    if both_bool:
+    for tensor, scalar in ((a, b), (b, a)):
+        if (
+            isinstance(tensor, TensorBox)
+            and isinstance(scalar, (int, float, sympy.Basic))
+            and is_strict_cuda_triton(tensor.get_device())
+            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
+        ):
+            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
+                tensor, scalar
+            )
+    if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
-    else:
-        fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
 
 
 register_pointwise_op("mul")
