@@ -313,10 +313,17 @@ def _calls_user_binop(
     else:
         return False
     cls = user.python_type()
-    # Tensor operators accept Python numbers, so e.g. the __radd__ of an int
-    # subclass never runs for ``tensor + A(3)``.
-    if issubclass(cls, (int, float, complex, torch.Tensor)):
+    if issubclass(cls, torch.Tensor):
         return False
+    number = next((t for t in (int, float, complex) if issubclass(cls, t)), None)
+    if number is not None:
+        # Tensor operators accept Python numbers, so e.g. the __radd__ of an int
+        # subclass never runs for ``tensor + A(3)``, but an __mul__ that A
+        # overrides runs first for ``A(3) * tensor``.
+        return user_is_lhs and any(
+            getattr(cls, d, None) is not getattr(number, d, None)
+            for d in _USER_BINOP_DUNDERS[fn]
+        )
     if not has_torch_function(user):
         return True
     # A Tensor operator dispatches to __torch_function__ first, so only the left
@@ -1389,14 +1396,14 @@ class BuiltinVariable(BaseBuiltinVariable):
             )
         ):
             if obj.tensor_args_type(arg_types):
-                user_binop_handler = getattr(obj, f"call_{fn.__name__}", None)
                 if (
                     fn in _USER_BINOP_DUNDERS
                     and len(arg_types) == 2
                     and not has_kwargs
                     and any(issubclass(t, UserDefinedObjectVariable) for t in arg_types)
-                    and user_binop_handler is not None
                 ):
+                    # every operator in _USER_BINOP_DUNDERS has a call_<op> handler
+                    user_binop_handler = getattr(obj, f"call_{fn.__name__}")
 
                     def handle_user_binop(
                         tx: "InstructionTranslatorBase",
@@ -1404,7 +1411,6 @@ class BuiltinVariable(BaseBuiltinVariable):
                         kwargs: dict[str, VariableTracker],
                     ) -> VariableTracker | None:
                         if _calls_user_binop(fn, *args):
-                            # pyrefly: ignore [not-callable]
                             return user_binop_handler(tx, *args)
                         return obj._handle_insert_op_in_graph(tx, args, kwargs)
 

@@ -227,6 +227,40 @@ class TestNbMatrixMultiply(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, y), fn(x, y))
 
+    def test_compile_tensor_matmul_user_defined(self):
+        # https://github.com/pytorch/pytorch/issues/200455
+        class Box:
+            def __init__(self, t):
+                self.t = t
+
+            def __matmul__(self, other):
+                return Box(self.t @ other)
+
+            def __rmatmul__(self, other):
+                return Box(other @ self.t)
+
+        def matmul(b, x):
+            return (b @ x).t
+
+        def rmatmul(b, x):
+            return (x @ b).t
+
+        def imatmul(b, x):
+            b @= x
+            return b.t
+
+        def tensor_imatmul(b, x):
+            x = x.clone()
+            x @= b
+            return x.t
+
+        x = torch.randn(3, 3)
+        for fn in (matmul, rmatmul, imatmul, tensor_imatmul):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt_fn(Box(torch.eye(3)), x), fn(Box(torch.eye(3)), x))
+
     def test_compile_int_tensor_matmul(self):
         def fn(a, b):
             return a @ b

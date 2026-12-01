@@ -1317,6 +1317,50 @@ class TestNbSub(torch._dynamo.test_case.TestCase):
         result = os1 - os2
         self.assertEqual(result, OrderedSet([1]))
 
+    def test_tensor_sub_user_defined(self):
+        # https://github.com/pytorch/pytorch/issues/200455
+        class Box:
+            def __init__(self, t):
+                self.t = t
+
+            def __isub__(self, other):
+                self.t = self.t - other
+                return self
+
+            def __rsub__(self, other):
+                return Box(other - self.t)
+
+        def isub(b, x):
+            b -= x
+            return b.t
+
+        def rsub(b, x):
+            return (x - b).t
+
+        def tensor_isub(b, x):
+            x = x.clone()
+            x -= b
+            return x.t
+
+        x = torch.randn(3)
+        for fn in (isub, rsub, tensor_isub):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(
+                    opt_fn(Box(torch.ones(3)), x), fn(Box(torch.ones(3)), x)
+                )
+
+    def test_tensor_add_int_subclass(self):
+        # Tensor.__add__ accepts an int subclass, so its __radd__ never runs
+        class Int(int):
+            def __radd__(self, other):
+                return "Int.__radd__"
+
+        opt_fn = torch.compile(lambda x, i: x + i, backend="eager", fullgraph=True)
+        x = torch.randn(3)
+        self.assertEqual(opt_fn(x, Int(3)), x + 3)
+
 
 class _AddNotImplemented:
     """Class where __add__ returns NotImplemented"""

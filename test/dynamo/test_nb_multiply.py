@@ -7,6 +7,7 @@ import sys
 
 import torch
 import torch._dynamo.test_case
+from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -77,6 +78,49 @@ class _IntSubWithMul(int):
 
     def __rmul__(self, other):
         return "_IntSubWithMul.__rmul__"
+
+
+class _IntSubMulNotImplemented(int):
+    def __mul__(self, other):
+        return NotImplemented
+
+
+class _TensorBox:
+    def __init__(self, t):
+        self.t = t
+
+    def __mul__(self, other):
+        return _TensorBox(self.t * other)
+
+    def __rmul__(self, other):
+        return _TensorBox(other * self.t)
+
+    def __imul__(self, other):
+        self.t = self.t * other
+        return self
+
+
+class _TorchFunctionBox:
+    def __init__(self, t):
+        self.t = t
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        args = [a.t if isinstance(a, _TorchFunctionBox) else a for a in args]
+        return func(*args, **(kwargs or {})) - 1
+
+    def __mul__(self, other):
+        return self.t * other + 1
+
+
+class _RecordingMode(TorchFunctionMode):
+    def __init__(self):
+        super().__init__()
+        self.funcs = []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        self.funcs.append(func.__name__)
+        return func(*args, **(kwargs or {}))
 
 
 class _BaseWithMul:
@@ -610,6 +654,67 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
             self.assertEqual(
                 str(e), "unsupported operand type(s) for *: 'range' and 'int'"
             )
+
+    # --- Tensor and user-defined object ---
+
+    def test_tensor_mul_user_defined(self):
+        # https://github.com/pytorch/pytorch/issues/200455
+        def mul(b, x):
+            return (b * x).t
+
+        def rmul(b, x):
+            return (x * b).t
+
+        def imul(b, x):
+            b *= x
+            return b.t
+
+        x = torch.randn(3)
+        for fn in (mul, rmul, imul):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(
+                    opt_fn(_TensorBox(torch.ones(3)), x),
+                    fn(_TensorBox(torch.ones(3)), x),
+                )
+
+    def test_tensor_mul_int_subclass(self):
+        # Tensor.__mul__ accepts an int subclass, so its __rmul__ never runs,
+        # but its own __mul__ runs first when it is the left operand.
+        def fn(x, i, j):
+            return x * i, i * x, j * x, x.__mul__(j), x.__rmul__(j)
+
+        args = (torch.randn(3), _IntSubWithMul(2), _IntSubMulNotImplemented(3))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
+    def test_tensor_mul_torch_function_object(self):
+        # Tensor.__mul__ dispatches to __torch_function__, so only the object's
+        # own __mul__ runs first, as the left operand.
+        def fn(b, x):
+            return b * x, x * b
+
+        args = (_TorchFunctionBox(torch.ones(3)), torch.randn(3))
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
+    def test_tensor_mul_user_defined_torch_function_mode(self):
+        # The arg parser rejects the box before Tensor.__mul__ reaches the mode,
+        # so the mode only sees the box's own tensor multiply.
+        def fn(b, x):
+            return (x * b).t
+
+        args = (_TensorBox(torch.ones(3)), torch.randn(3))
+        with _RecordingMode() as eager_mode:
+            expected = fn(*args)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with _RecordingMode():
+            opt_fn(*args)
+        with _RecordingMode() as compiled_mode:
+            actual = opt_fn(*args)
+        self.assertEqual(actual, expected)
+        self.assertEqual(compiled_mode.funcs, eager_mode.funcs)
 
 
 instantiate_parametrized_tests(TestNbMultiply)

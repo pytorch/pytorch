@@ -2828,7 +2828,11 @@ class TensorVariable(VariableTracker):
         # same FX proxy.
         from .builder import wrap_fx_proxy
 
-        if isinstance(other, variables.UserDefinedObjectVariable):
+        # int/float subclasses are UserDefinedConstantVariables, and Tensor
+        # operators accept them as numbers.
+        if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
+            other, ConstantVariable
+        ):
             return VariableTracker.build(tx, NotImplemented)
         lhs, rhs = (other, self) if reverse else (self, other)
         return wrap_fx_proxy(
@@ -2848,7 +2852,9 @@ class TensorVariable(VariableTracker):
         # user-defined operand.
         from .builder import wrap_fx_proxy
 
-        if isinstance(other, variables.UserDefinedObjectVariable):
+        if isinstance(other, variables.UserDefinedObjectVariable) and not isinstance(
+            other, ConstantVariable
+        ):
             return VariableTracker.build(tx, NotImplemented)
         lhs, rhs = (other, self) if reverse else (self, other)
         return wrap_fx_proxy(
