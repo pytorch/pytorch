@@ -901,6 +901,47 @@ def exclusive_scan_decoupled_lookback_64(scratch_base, block_value, index, combi
 
 
 @triton.jit
+def cuda_mul_full_block(index, numel):
+    # TensorIterator recursively halves iterations whose byte offsets exceed int32.
+    index = index.to(tl.int64)
+    start = index * 0
+    size = start + numel
+    while tl.max(tl.reshape(size, (size.numel,))) > 268435456:
+        active = size > 268435456
+        half = size // 2
+        right = active & (index - start >= half)
+        start = tl.where(right, start + half, start)
+        size = tl.where(active, tl.where(right, size - half, half), size)
+    # CUDA's vectorized FP64 pointwise loop uses 128 threads and 8 elements per thread.
+    # An odd chunk start also misaligns the fresh native output pointer.
+    return (index - start < size // 1024 * 1024) & (start % 2 == 0)
+
+
+@triton.jit
+def eager_div_rn(x, y):
+    # Triton's div_rn emits div.rn.ftz.f32 even when kernel FTZ is disabled.
+    return tl.inline_asm_elementwise(
+        "div.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[x, y],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def eager_fmod(a, b):
+    if a.dtype == tl.float64:
+        return libdevice.fmod(a, b)
+    else:
+        # Binary32 fmod results are exactly representable in binary64. Avoid
+        # libdevice's float32 implementation, which flushes subnormals.
+        result = libdevice.fmod(a.to(tl.float64), b.to(tl.float64)).to(tl.float32)
+        return result
+
+
+@triton.jit
 def frexp(x):
     # Decompose the IEEE-754 bit pattern with integer ops rather than calling
     # libdevice.ilogb/ldexp: CUDA compiles libdevice with FTZ, which flushes
