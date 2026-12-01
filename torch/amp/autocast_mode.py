@@ -1,7 +1,9 @@
 # mypy: allow-untyped-defs
 import collections
+import contextlib
 import functools
 import warnings
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -331,13 +333,17 @@ class autocast:
                     mode,
                     torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode,
                 ):
-                    args = (
-                        self.device,
-                        self.fast_dtype,
-                        self._enabled,
-                        self._cache_enabled,
-                    )
+                    if isinstance(self, _UnmanagedAutocast):
+                        args = self._args
+                    else:
+                        args = (
+                            self.device,
+                            self.fast_dtype,
+                            self._enabled,
+                            self._cache_enabled,
+                        )
                     mode.__torch_function__(torch.amp._enter_autocast, (), args)
+                    mode.entered_autocasts.append(self)
                     return self
 
         return self
@@ -364,6 +370,19 @@ class autocast:
                     mode,
                     torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode,
                 ):
+                    entered = mode.entered_autocasts
+                    if entered and entered[-1] is self:
+                        entered.pop()
+                    elif exc_type is None:
+                        # During an error, autocasts entered by _enter_autocast
+                        # can still be open. Let that error propagate instead.
+                        raise RuntimeError(
+                            "Only the latest open autocast can exit while "
+                            "tracing with pre-dispatch (torch.export or "
+                            "make_fx(pre_dispatch=True)). This autocast "
+                            f"({self.device}, {self.fast_dtype}) is not the "
+                            "latest open one, or it was already exited."
+                        )
                     mode.__torch_function__(torch.amp._exit_autocast, (), ())
                     # This is very important because the above line actually doesn't
                     # run exit code so it end up swallowing exceptions.
@@ -385,25 +404,50 @@ class autocast:
 
 # Subclass to distinguish autocast variables created by _enter_autocast (and not managed by a with statement)
 class _UnmanagedAutocast(autocast):
-    pass
+    def __init__(self, *args):
+        super().__init__(*args)
+        # Pre-dispatch tracing records the arguments as given, like the graph
+        # that called _enter_autocast. An omitted dtype resolves when it runs.
+        self._args = args
+
+
+def _top_pre_dispatch_mode():
+    # Act only when the pre-dispatch mode is on top. Modes pushed after it, such
+    # as the one that records torch_fn metadata, see the call first and call it
+    # again with themselves popped.
+    if not torch._C._is_torch_function_mode_enabled():
+        return None
+    mode = torch.overrides._get_current_function_mode()
+    if isinstance(
+        mode, torch.fx.experimental.proxy_tensor.PreDispatchTorchFunctionMode
+    ):
+        return mode
+    return None
 
 
 # These functions aren't meant for public usage.
 # They are what we trace into a graph during pre_dispatch tracing
 # when we encounter an autocast context manager.
 def _enter_autocast(*vals):
-    # For pre-dispatch tracing, if a TorchFunction mode is active, we'll want to trace this into a graph.
-    if torch._C._is_torch_function_mode_enabled():
+    # A graph traced in pre-dispatch mode, such as a Dynamo graph in strict
+    # export or in a control flow branch, replays these calls. Enter the
+    # autocast then too, so that the traced ops see it. __enter__ records it.
+    pre_dispatch = _top_pre_dispatch_mode() is not None
+    if not pre_dispatch and torch._C._is_torch_function_mode_enabled():
         return torch.overrides.handle_torch_function(
             torch.amp._enter_autocast, [], *vals
         )
     mode = _UnmanagedAutocast(*vals)
     mode.__enter__()
+    if pre_dispatch:
+        # Trace with the cast cache off: a cast cached while tracing would be
+        # reused as a constant by a later trace.
+        torch.set_autocast_cache_enabled(False)
     return mode
 
 
 def _exit_autocast(mode):
-    if torch._C._is_torch_function_mode_enabled():
+    if _top_pre_dispatch_mode() is None and torch._C._is_torch_function_mode_enabled():
         return torch.overrides.handle_torch_function(torch.amp._exit_autocast, [], mode)
     mode.__exit__(None, None, None)
 
@@ -413,6 +457,39 @@ def _autocast_state() -> tuple[tuple[bool, _dtype], ...]:
         (torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
         for device in torch._C._autocast_supported_devices()
     )
+
+
+def _autocast_nesting() -> int:
+    # The nesting depth has no getter, so step it up and back down to read it.
+    depth = torch.autocast_increment_nesting() - 1
+    torch.autocast_decrement_nesting()
+    return depth
+
+
+def _restore_autocast_nesting(depth: int) -> None:
+    current = _autocast_nesting()
+    for _ in range(current - depth):
+        # Like autocast.__exit__, drop the cached casts when the last autocast
+        # is left.
+        if torch.autocast_decrement_nesting() == 0:
+            torch.clear_autocast_cache()
+    for _ in range(depth - current):
+        torch.autocast_increment_nesting()
+
+
+@contextlib.contextmanager
+def _preserve_autocast_state() -> Iterator[None]:
+    state = _autocast_state()
+    depth = _autocast_nesting()
+    try:
+        yield
+    finally:
+        for device, (enabled, dtype) in zip(
+            torch._C._autocast_supported_devices(), state
+        ):
+            torch.set_autocast_enabled(device, enabled)
+            torch.set_autocast_dtype(device, dtype)
+        _restore_autocast_nesting(depth)
 
 
 # Casts Tensors and containers of Tensors.  Special-cases passthroughs for strings and np.ndarrays, which
