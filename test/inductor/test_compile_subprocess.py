@@ -11,6 +11,7 @@ import os
 import sys
 import time
 import unittest
+import uuid
 from unittest import mock
 from unittest.mock import patch
 
@@ -298,9 +299,21 @@ class TestSubprocess(TestCase):
         logger_state = _LoggerState()
         logger_state.log_state = parent_log_state
 
+        # This test runs many times per process (CpuTests and GPUTests inherit
+        # it), so use fresh logger names each run and unregister them after.
+        module = f"torch._inductor.test_child_only_{uuid.uuid4().hex}"
+        late_module = module + "_late"
+
+        def forget_loggers():
+            for name in (module, late_module):
+                _internal.log_registry.artifact_log_qnames.discard(name + ".__fusion")
+                logging.Logger.manager.loggerDict.pop(name + ".__fusion", None)
+                logging.Logger.manager.loggerDict.pop(name, None)
+
+        self.addCleanup(forget_loggers)
+
         # Created after the snapshot, like an artifact logger in a module that
         # only the compile worker has imported.
-        module = "torch._inductor.test_compile_subprocess_child_only"
         child_only = _internal.getArtifactLogger(module, "fusion")
         self.assertFalse(child_only.propagate)
 
@@ -308,7 +321,7 @@ class TestSubprocess(TestCase):
         with logger_state as captured_logs:
             child_only.debug("child-only record")
             # Created during the compile, like a module first imported then.
-            late = _internal.getArtifactLogger(module + "_late", "fusion")
+            late = _internal.getArtifactLogger(late_module, "fusion")
             late.debug("late record")
         records = captured_logs.finish()
 

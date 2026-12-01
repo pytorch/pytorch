@@ -320,10 +320,10 @@ class _LoggerState:
     # loggers: enabling a torch._logging artifact only changes the level and
     # propagate flag of its logger, and the (reused) child has to mirror that.
     loggers: dict[str, tuple[int, bool]]
-    # The parent's torch._logging state (enabled artifacts and log levels).
-    # Artifact loggers that only exist in the child, such as ones defined in
-    # modules the child first imports while compiling, are missing from
-    # `loggers`, so the child configures them from this state instead.
+    # The parent's torch._logging state. Levels travel through `loggers`; the
+    # child uses this state's enabled artifacts to configure artifact loggers
+    # that only exist in the child, such as ones defined in modules the child
+    # first imports while compiling, since those are missing from `loggers`.
     log_state: torch._logging._internal.LogState
     # The actual log capturing mechanism - this should be None when we're not
     # actively capturing logs.
@@ -385,10 +385,17 @@ def _inductor_artifact_log_qnames() -> list[str]:
     ]
 
 
+def _set_level(logger: logging.Logger, level: int) -> None:
+    # Logger.setLevel clears the cache of every logger in the process, so skip
+    # it when nothing changes.
+    if logger.level != level:
+        logger.setLevel(level)
+
+
 def _reconfigure_artifact_log(logger: logging.Logger) -> None:
     # Reset to the defaults _init_logs starts from, then apply the current
     # torch._logging state.
-    logger.setLevel(logging.NOTSET)
+    _set_level(logger, logging.NOTSET)
     logger.propagate = True
     torch._logging._internal.configure_artifact_log(logger)
 
@@ -404,6 +411,7 @@ class _CapturedLogs:
     handlers: dict[str, logging.Handler] | None
     saved: dict[str, tuple[int, bool]]
     saved_log_state: torch._logging._internal.LogState | None
+    artifact_qnames: set[str]
 
     def __init__(self, state: _LoggerState) -> None:
         self.state = state
@@ -417,6 +425,9 @@ class _CapturedLogs:
         self.saved = {}
         # The child's own torch._logging state, restored on remove.
         self.saved_log_state = None
+        # Artifact loggers registered when applied; ones registered later were
+        # configured from the parent's state and are reconfigured on remove.
+        self.artifact_qnames = set()
 
     def finish(self) -> list[logging.LogRecord]:
         if self.handlers is not None:
@@ -441,13 +452,12 @@ class _CapturedLogs:
         saved, self.saved = self.saved, {}
         for name, (level, propagate) in saved.items():
             logger = logging.getLogger(name)
-            logger.setLevel(level)
+            _set_level(logger, level)
             logger.propagate = propagate
-        # Artifact loggers first created during this compile were configured
-        # from the parent's state, so reconfigure them from the child's own.
-        for name in _inductor_artifact_log_qnames():
-            if name not in saved:
-                _reconfigure_artifact_log(logging.getLogger(name))
+        registered = torch._logging._internal.log_registry.get_artifact_log_qnames()
+        for name in registered - self.artifact_qnames:
+            _reconfigure_artifact_log(logging.getLogger(name))
+        self.artifact_qnames = set()
 
     def apply(self) -> None:
         from logging.handlers import QueueHandler
@@ -459,6 +469,9 @@ class _CapturedLogs:
         # are configured from the parent's state too.
         self.saved_log_state = torch._logging._internal._get_log_state()
         torch._logging._internal._set_log_state(self.state.log_state)
+        self.artifact_qnames = (
+            torch._logging._internal.log_registry.get_artifact_log_qnames()
+        )
         for name in _inductor_artifact_log_qnames():
             if name not in self.state.loggers:
                 logger = logging.getLogger(name)
@@ -467,7 +480,7 @@ class _CapturedLogs:
         for name, (level, propagate) in self.state.loggers.items():
             logger = logging.getLogger(name)
             self.saved[name] = (logger.level, logger.propagate)
-            logger.setLevel(level)
+            _set_level(logger, level)
             logger.propagate = propagate
             # Records from propagating loggers reach the handler of their
             # nearest non-propagating ancestor, so each record is queued once.
