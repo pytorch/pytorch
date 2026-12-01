@@ -1115,8 +1115,9 @@ class TestNVUniversalGemm(TestCase):
                 )
             ),
             _force_nvgemm_choice(
-                lambda caller: isinstance(caller, NVUniversalGemmCaller)
-                and caller.swap_ab
+                lambda caller: (
+                    isinstance(caller, NVUniversalGemmCaller) and caller.swap_ab
+                )
             ),
         ):
             compiled = torch.compile(scaled_mm_qkv)
@@ -4198,7 +4199,7 @@ class TestNVUniversalGemmHeuristicsIntegration(TestCase):
             layout_a="row",
             layout_b="col",
             count=5,
-            valid_configs=OrderedSet(),
+            valid_configs=None,
             accumulator_type=torch.float32,
             dtype_b=torch.float4_e2m1fn_x2,
             out_dtype=torch.float32,
@@ -4225,7 +4226,7 @@ class TestNVUniversalGemmHeuristicsIntegration(TestCase):
             layout_a="row",
             layout_b="col",
             count=5,
-            valid_configs=OrderedSet(),
+            valid_configs=None,
             accumulator_type=torch.float32,
             dtype_b=torch.float8_e4m3fn,
             out_dtype=torch.float32,
