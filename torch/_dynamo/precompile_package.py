@@ -1916,6 +1916,120 @@ def _summarize(
     )
 
 
+class _GuardLedger:
+    """What a capture's guard filter kept and dropped, per compilation, for the
+    PrecompileSummary.
+
+    A dropped guard does not fail at serving time; it silently widens what a
+    graph is reused for, so the set has to be inspectable.
+    """
+
+    def __init__(self) -> None:
+        # slot -> the rendered code of the first compile that dropped it
+        self.dropped_code: dict[tuple[str, str], str] = {}
+        # slot -> the frames whose compiles kept / dropped / riskily dropped it
+        self.keep_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        self.drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        self.risky_drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        # (co_name, co_filename, co_firstlineno) -> one fact set per compilation
+        self.guard_sets: dict[tuple[str, str, int], list[frozenset[_GuardFact]]] = {}
+
+    def record(
+        self,
+        key: tuple[str, str, int],
+        entries: Sequence[GuardFilterEntry],
+        decisions: Sequence[bool],
+        default_kept: Sequence[bool],
+    ) -> None:
+        """Record one compilation of the frame ``key``: the filter's
+        ``decisions`` on ``entries``, and what the default filter would have
+        kept, against which a drop it would not have made is risky."""
+        namespaces = _module_namespaces(entries)
+        global_state_kept = any(
+            keep and e.guard_type == "GLOBAL_STATE"
+            for keep, e in zip(decisions, entries)
+        )
+        facts: set[_GuardFact] = set()
+        for keep, by_default, entry in zip(decisions, default_kept, entries):
+            # One spelling for every slot and fact, so the dropped, risky and
+            # kept sets and the per-variant facts compare as equals.
+            slot = (entry.guard_type, _normalize(strip_local_scope(entry.name)))
+            # A no-op type's check, where it has one, is GLOBAL_STATE's leaf.
+            enforced = keep or (
+                _is_noop_guard_type(entry.guard_type) and global_state_kept
+            )
+            if enforced:
+                self.keep_frames.setdefault(slot, set()).add(key)
+            else:
+                self.drop_frames.setdefault(slot, set()).add(key)
+                rendered = " ; ".join(_render_code(entry.code_parts))
+                if rendered:
+                    self.dropped_code.setdefault(slot, rendered)
+                if by_default or _is_risky_drop(entry, namespaces):
+                    self.risky_drop_frames.setdefault(slot, set()).add(key)
+            if entry.guard_type in _UNMODELLED_GUARD_TYPES:
+                # Never compared, so never claimed to hold or to vary.
+                continue
+            facts.add(
+                _GuardFact(
+                    guard_type=entry.guard_type,
+                    source=slot[1],
+                    code=_render_code(entry.code_parts),
+                    value=_value_fingerprint(entry),
+                    enforced=enforced,
+                )
+            )
+        self.guard_sets.setdefault(key, []).append(frozenset(facts))
+
+    def lossy_frames(self) -> set[tuple[str, str, int]]:
+        """The frames some compile of which dropped a guard."""
+        return {frame for frames in self.drop_frames.values() for frame in frames}
+
+    def summarize(
+        self,
+        entry: _DynamoCacheEntry,
+        eager: frozenset[tuple[str, str, int]],
+        capture_errors: Sequence[str],
+    ) -> PrecompileSummary:
+        """The report for ``entry``, leaving out the frames in ``eager``."""
+        # A frame served eagerly checks no guard, so neither its guards nor
+        # its drops describe what the artifact serves.
+        guard_sets = {k: v for k, v in self.guard_sets.items() if k not in eager}
+
+        dropped = {s for s, frames in self.drop_frames.items() if not frames <= eager}
+        kept = {s for s, frames in self.keep_frames.items() if not frames <= eager}
+
+        # A dropped slot is risky when the SAME source held DIFFERENT values
+        # across a frame's variants: a dropped guard that told the variants
+        # apart cannot pick between them at serve time. Merely being absent
+        # from one variant (a MODULE_MATCH a branch does not touch) is not.
+        # Only variants some kept guard split apart can be compared, so a
+        # dropped slot that is the sole difference between two calls never
+        # recompiles and is never reported here.
+        risky = {
+            s for s, frames in self.risky_drop_frames.items() if not frames <= eager
+        }
+        for variants in guard_sets.values():
+            values: dict[tuple[str, str], set[str]] = {}
+            for facts in variants:
+                for f in facts:
+                    if not f.enforced:
+                        values.setdefault((f.guard_type, f.source), set()).add(f.value)
+            risky |= {slot for slot, seen in values.items() if len(seen) > 1}
+        return _summarize(
+            entry,
+            dropped=dropped,
+            kept=kept,
+            policy_dropped=set(),
+            risky=risky,
+            truncated=frozenset(),
+            capture_errors=capture_errors,
+            guard_sets=guard_sets,
+            dropped_code=self.dropped_code,
+            served_eagerly=eager,
+        )
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -1958,13 +2072,7 @@ class PrecompileSession(Generic[_P, _R]):
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
-        self._dropped_guard_code: dict[tuple[str, str], str] = {}
-        # slot -> the frames whose compiles kept / dropped / riskily dropped it
-        self._keep_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        self._drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        self._risky_drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        # (co_name, co_filename, co_firstlineno) -> one fact set per compilation
-        self._guard_sets: dict[tuple[str, str, int], list[frozenset[_GuardFact]]] = {}
+        self._guards = _GuardLedger()
         self._capture_errors: list[str] = []
         self._backend_artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
         self._package = _CapturePackage(fn)
@@ -1981,11 +2089,9 @@ class PrecompileSession(Generic[_P, _R]):
         self,
         inner: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]],
     ) -> Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]:
-        """Record what the filter kept and dropped, per compilation, for the summary.
-
-        A dropped guard does not fail at serving time; it silently widens what a
-        graph is reused for, so the set has to be inspectable. One filter call is
-        one compilation, and the package knows which frame is being compiled.
+        """Record what the filter kept and dropped, per compilation, in the
+        guard ledger. One filter call is one compilation, and the package knows
+        which frame is being compiled.
         """
 
         def filter_fn(entries: Sequence[GuardFilterEntry]) -> Sequence[bool]:
@@ -2003,42 +2109,7 @@ class PrecompileSession(Generic[_P, _R]):
                 if current is not None
                 else ("<unknown>", "<unknown>", 0)
             )
-            namespaces = _module_namespaces(entries)
-            global_state_kept = any(
-                keep and e.guard_type == "GLOBAL_STATE"
-                for keep, e in zip(decisions, entries)
-            )
-            facts: set[_GuardFact] = set()
-            for keep, by_default, entry in zip(decisions, default_kept, entries):
-                # One spelling for every slot and fact, so the dropped, risky and
-                # kept sets and the per-variant facts compare as equals.
-                slot = (entry.guard_type, _normalize(strip_local_scope(entry.name)))
-                # A no-op type's check, where it has one, is GLOBAL_STATE's leaf.
-                enforced = keep or (
-                    _is_noop_guard_type(entry.guard_type) and global_state_kept
-                )
-                if enforced:
-                    self._keep_frames.setdefault(slot, set()).add(key)
-                else:
-                    self._drop_frames.setdefault(slot, set()).add(key)
-                    rendered = " ; ".join(_render_code(entry.code_parts))
-                    if rendered:
-                        self._dropped_guard_code.setdefault(slot, rendered)
-                    if by_default or _is_risky_drop(entry, namespaces):
-                        self._risky_drop_frames.setdefault(slot, set()).add(key)
-                if entry.guard_type in _UNMODELLED_GUARD_TYPES:
-                    # Never compared, so never claimed to hold or to vary.
-                    continue
-                facts.add(
-                    _GuardFact(
-                        guard_type=entry.guard_type,
-                        source=slot[1],
-                        code=_render_code(entry.code_parts),
-                        value=_value_fingerprint(entry),
-                        enforced=enforced,
-                    )
-                )
-            self._guard_sets.setdefault(key, []).append(frozenset(facts))
+            self._guards.record(key, entries, decisions, default_kept)
             return decisions
 
         return filter_fn
@@ -2157,7 +2228,7 @@ class PrecompileSession(Generic[_P, _R]):
         standalone driver runs it as plain Python. The entry frame is left alone, since the artifact serves it.
         """
         entry = self._package.cache_entry()
-        lossy = {frame for frames in self._drop_frames.values() for frame in frames}
+        lossy = self._guards.lossy_frames()
         computing = self._package.computing_frames
         eager: set[tuple[str, str, int]] = set()
         codes = list(entry.codes)
@@ -2180,47 +2251,7 @@ class PrecompileSession(Generic[_P, _R]):
 
     def summary(self) -> PrecompileSummary:
         """Coverage and guard information for everything captured so far."""
-        return self._summary_of(*self._served_entry())
-
-    def _summary_of(
-        self, entry: _DynamoCacheEntry, eager: frozenset[tuple[str, str, int]]
-    ) -> PrecompileSummary:
-        # A frame served eagerly checks no guard, so neither its guards nor
-        # its drops describe what the artifact serves.
-        guard_sets = {k: v for k, v in self._guard_sets.items() if k not in eager}
-
-        dropped = {s for s, frames in self._drop_frames.items() if not frames <= eager}
-        kept = {s for s, frames in self._keep_frames.items() if not frames <= eager}
-
-        # A dropped slot is risky when the SAME source held DIFFERENT values
-        # across a frame's variants: a dropped guard that told the variants
-        # apart cannot pick between them at serve time. Merely being absent
-        # from one variant (a MODULE_MATCH a branch does not touch) is not.
-        # Only variants some kept guard split apart can be compared, so a
-        # dropped slot that is the sole difference between two calls never
-        # recompiles and is never reported here.
-        risky = {
-            s for s, frames in self._risky_drop_frames.items() if not frames <= eager
-        }
-        for variants in guard_sets.values():
-            values: dict[tuple[str, str], set[str]] = {}
-            for facts in variants:
-                for f in facts:
-                    if not f.enforced:
-                        values.setdefault((f.guard_type, f.source), set()).add(f.value)
-            risky |= {slot for slot, seen in values.items() if len(seen) > 1}
-        return _summarize(
-            entry,
-            dropped=dropped,
-            kept=kept,
-            policy_dropped=set(),
-            risky=risky,
-            truncated=frozenset(),
-            capture_errors=self._capture_errors,
-            guard_sets=guard_sets,
-            dropped_code=self._dropped_guard_code,
-            served_eagerly=eager,
-        )
+        return self._guards.summarize(*self._served_entry(), self._capture_errors)
 
     def _gated_summary(
         self,
@@ -2230,7 +2261,7 @@ class PrecompileSession(Generic[_P, _R]):
     ) -> PrecompileSummary:
         """Run the coverage and guard gates, or raise saying which one failed."""
         entry, eager = self._served_entry()
-        summary = self._summary_of(entry, eager)
+        summary = self._guards.summarize(entry, eager, self._capture_errors)
         if _is_variantless_entry_fallback(entry):
             # The artifact build refuses this too, so no flag is a way out; say
             # so rather than suggest one. Checked before every other gate and
