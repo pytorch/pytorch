@@ -559,11 +559,8 @@ class DeferredTritonCallWrapper:
     ) -> str:
         """Get the C++ parameter declaration for a given arg type."""
         if isinstance(arg_type, (torch_dtype, UnwrapUnspecArg)):
-            # Each formal TMA argument needs its own copy: the same descriptor
-            # may be passed to multiple formals whose compiler-selected metadata
-            # differs, and each copy is initialized immediately before launch.
             if signature and signature_is_tma_desc(signature.get(name)):
-                return f"{name}_type_ {name}"
+                return f"const {name}_type_& {name}_arg_"
             return f"const {name}_type_& {name}"
         elif issubclass(arg_type, (SymbolicCallArg, sympy.Expr, int)):
             return f"int64_t {name}"
@@ -624,11 +621,24 @@ class DeferredTritonCallWrapper:
                 writer(f"{p},")
             writer(params[-1])
 
-        prefix.writeline(f"static __attribute__((noinline)) void {self.wrapper_name}(")
+        prefix.writeline(f"static AOTI_NOINLINE void {self.wrapper_name}(")
         with prefix.indent():
             emit(prefix.writeline_jit, [*shared_params, cubin_dir_param])
             emit(prefix.writeline_aot, [*shared_params, kernels_param, cubin_dir_param])
         prefix.writeline("){")
+
+        # Each formal TMA argument needs its own copy: the same descriptor
+        # may be passed to multiple formals whose compiler-selected metadata
+        # differs, and each copy is initialized immediately before launch.
+        with prefix.indent():
+            for name, arg_type in zip(arg_names, arg_types):
+                if (
+                    name not in tma_tensor_formals
+                    and isinstance(arg_type, (torch_dtype, UnwrapUnspecArg))
+                    and signature
+                    and signature_is_tma_desc(signature.get(name))
+                ):
+                    prefix.writeline(f"auto {name} = {name}_arg_;")
 
     def generate(self, wrapper: CppWrapperGpu):
         """
