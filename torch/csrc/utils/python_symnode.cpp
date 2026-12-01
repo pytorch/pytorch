@@ -2,7 +2,6 @@
 
 #include <c10/util/hash.h>
 #include <atomic>
-#include <cstdlib>
 #include <mutex>
 #include <string_view>
 #include <tuple>
@@ -11,10 +10,6 @@
 namespace torch {
 
 namespace {
-std::atomic<bool> symnode_cache_enabled{[] {
-  const char* value = std::getenv("TORCH_SYMNODE_CACHE");
-  return value && std::string_view(value) == "1";
-}()};
 std::atomic<uint64_t> cache_hits{0}, cache_misses{0}, wrap_hits{0},
     materializations{0}, int_hits{0}, metadata_snapshots{0};
 
@@ -42,9 +37,6 @@ const py::object& symnode_class() {
 }
 
 bool can_cache_now(const c10::SafePyObject& shape_env) {
-  if (!symnode_cache_enabled.load(std::memory_order_relaxed)) {
-    return false;
-  }
   py::gil_scoped_acquire acquire;
   return symnode_class()
       .attr("_can_use_native_cache")(
@@ -145,10 +137,16 @@ bool PythonSymNodeImpl::init_cache_() {
     return false;
   }
   py::object env = obj.attr("shape_env");
+  if (env.is_none()) {
+    return false;
+  }
+  auto native_cache = env.attr("_native_symnode_cache");
+  if (native_cache.is_none()) {
+    return false;
+  }
   py::object type = obj.attr("pytype");
   py::object hint = obj.attr("_hint");
-  if (env.is_none() ||
-      !(type.ptr() == reinterpret_cast<PyObject*>(&PyLong_Type) ||
+  if (!(type.ptr() == reinterpret_cast<PyObject*>(&PyLong_Type) ||
         type.ptr() == reinterpret_cast<PyObject*>(&PyBool_Type)) ||
       !(PyLong_CheckExact(hint.ptr()) || PyBool_Check(hint.ptr()))) {
     return false;
@@ -156,10 +154,6 @@ bool PythonSymNodeImpl::init_cache_() {
   int overflow = 0;
   auto hint_value = PyLong_AsLongLongAndOverflow(hint.ptr(), &overflow);
   if (overflow) {
-    return false;
-  }
-  auto native_cache = env.attr("_native_symnode_cache");
-  if (native_cache.is_none()) {
     return false;
   }
   cache_ = native_cache.cast<std::shared_ptr<SymNodeCache>>();
@@ -242,8 +236,7 @@ std::optional<int64_t> PythonSymNodeImpl::maybe_as_int() {
   uint64_t epoch = 0;
   // This query does not dispatch or trace. Its memo depends only on ShapeEnv
   // replacements and ranges; metadata-only views must not initialize it.
-  bool eligible = cache_ready_.load(std::memory_order_acquire) &&
-      symnode_cache_enabled.load(std::memory_order_relaxed);
+  bool eligible = cache_ready_.load(std::memory_order_acquire);
   if (eligible) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
     epoch = cache_->epoch;
@@ -269,8 +262,7 @@ c10::SymNode PythonSymNodeImpl::wrap_int(int64_t num) {
   py::gil_scoped_acquire acquire;
   // Wrapping literals does not dispatch or trace, but validation needs their
   // fx_node and the normal constructor's hint checks.
-  bool eligible = symnode_cache_enabled.load(std::memory_order_relaxed) &&
-      init_cache_() &&
+  bool eligible = init_cache_() &&
       !py::handle(shape_env_->ptr(getPyInterpreter()))
            .attr("_translation_validation_enabled")
            .cast<bool>();
@@ -306,11 +298,10 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
   auto* rhs = dynamic_cast<PythonSymNodeImpl*>(other.get());
   TORCH_CHECK(rhs);
   const std::string_view op(fname);
-  bool eligible = symnode_cache_enabled.load(std::memory_order_relaxed) &&
-      (op == "add" || op == "sub" || op == "mul" || op == "int_floordiv" ||
-       op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" ||
-       op == "ge" || op == "sym_min" || op == "sym_max" || op == "sym_and" ||
-       op == "sym_or");
+  bool eligible = op == "add" || op == "sub" || op == "mul" ||
+      op == "int_floordiv" || op == "eq" || op == "ne" || op == "lt" ||
+      op == "le" || op == "gt" || op == "ge" || op == "sym_min" ||
+      op == "sym_max" || op == "sym_and" || op == "sym_or";
   if (eligible) {
     eligible = init_cache_() && rhs->init_cache_() && cache_ == rhs->cache_ &&
         can_cache_now(*shape_env_);
@@ -371,12 +362,6 @@ void initSymNodeCache(py::module_& module) {
           [](const py::tuple&) {
             return std::make_shared<impl::SymNodeCache>();
           }));
-  module.def("_symnode_cache_enabled", [] {
-    return symnode_cache_enabled.load(std::memory_order_relaxed);
-  });
-  module.def("_set_symnode_cache_enabled", [](bool enabled) {
-    symnode_cache_enabled.store(enabled, std::memory_order_relaxed);
-  });
   module.def("_symnode_cache_stats", [] {
     py::dict result;
     result["hits"] = cache_hits.load();

@@ -5,6 +5,7 @@ import io
 import pickle
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from threading import Barrier
 from unittest.mock import patch
 
@@ -45,15 +46,35 @@ class TestSymNodeCache(TestCase):
 
     def setUp(self):
         super().setUp()
-        self.previous = torch._C._symnode_cache_enabled()
-        torch._C._set_symnode_cache_enabled(True)
-        self.addCleanup(torch._C._set_symnode_cache_enabled, self.previous)
+        self.enterContext(torch._dynamo.config.patch(use_cpp_fake_tensor=True))
 
     def symbol(self, env, name, hint):
         expr = env.create_symbol(
             hint, LocalSource(name), dynamic_dim=DimDynamic.DYNAMIC
         )
         return env.create_symintnode(expr, hint=hint)
+
+    @parametrize("enabled", (False, True))
+    @parametrize("fake_mode", (False, True))
+    def test_cpp_fake_tensor_flag_controls_cache(self, enabled, fake_mode):
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=enabled):
+            env = ShapeEnv()
+            size = self.symbol(env, "size", 7)
+            if enabled:
+                self.assertIsInstance(env._native_symnode_cache, torch._C._SymNodeCache)
+            else:
+                self.assertIsNone(env._native_symnode_cache)
+            mode = FakeTensorMode(shape_env=env) if fake_mode else nullcontext()
+            before = torch._C._symnode_cache_stats()
+            with mode:
+                for _ in range(3):
+                    result = torch.empty((size, 3), device="meta").numel()
+            after = torch._C._symnode_cache_stats()
+            self.assertEqual(result.node.expr, size.node.expr * 3)
+            if enabled:
+                self.assertGreater(after["hits"], before["hits"])
+            else:
+                self.assertEqual(after, before)
 
     def test_hits_preserve_result_identity(self):
         env = ShapeEnv()
@@ -233,16 +254,16 @@ class TestSymNodeCache(TestCase):
         expressions = []
         guards = []
         for enabled in (False, True):
-            torch._C._set_symnode_cache_enabled(enabled)
-            env = ShapeEnv()
-            size = self.symbol(env, "size", 7)
-            for _ in range(3):
-                torch.empty((size, 3), device="meta").numel()
-            env._update_var_to_range(size.node.expr, ValueRanges(2, 20))
-            result = torch.empty((size, 3), device="meta").numel()
-            self.assertTrue(result > 10)
-            expressions.append(str(result.node.expr))
-            guards.append([str(guard.expr) for guard in env.guards])
+            with torch._dynamo.config.patch(use_cpp_fake_tensor=enabled):
+                env = ShapeEnv()
+                size = self.symbol(env, "size", 7)
+                for _ in range(3):
+                    torch.empty((size, 3), device="meta").numel()
+                env._update_var_to_range(size.node.expr, ValueRanges(2, 20))
+                result = torch.empty((size, 3), device="meta").numel()
+                self.assertTrue(result > 10)
+                expressions.append(str(result.node.expr))
+                guards.append([str(guard.expr) for guard in env.guards])
         self.assertEqual(expressions[0], expressions[1])
         self.assertEqual(guards[0], guards[1])
 
@@ -277,7 +298,7 @@ class TestSymNodeCache(TestCase):
         else:
             torch.save(size, buffer)
         buffer.seek(0)
-        torch._C._set_symnode_cache_enabled(enabled)
+        self.enterContext(torch._dynamo.config.patch(use_cpp_fake_tensor=enabled))
         if serializer == "pickle":
             restored = pickle.load(buffer)
         else:
@@ -333,7 +354,7 @@ class TestSymNodeCache(TestCase):
 
     @parametrize("enabled", (False, True))
     def test_graph_pickler_ignores_serialized_native_cache(self, enabled):
-        torch._C._set_symnode_cache_enabled(enabled)
+        self.enterContext(torch._dynamo.config.patch(use_cpp_fake_tensor=enabled))
         env = ShapeEnv()
         mode = FakeTensorMode(shape_env=env)
         cache = env._native_symnode_cache

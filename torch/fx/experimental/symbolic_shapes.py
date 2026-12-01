@@ -4081,7 +4081,9 @@ class ShapeEnv:
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._native_symnode_cache = (
-            torch._C._SymNodeCache() if torch._C._symnode_cache_enabled() else None
+            torch._C._SymNodeCache()
+            if torch._dynamo.config.use_cpp_fake_tensor
+            else None
         )
 
     # Pro-tip: if you add new field to ShapeEnv, this affects some accept
@@ -4310,7 +4312,9 @@ class ShapeEnv:
         self._symop_cache: dict[Any, Any] = {}
         self._symop_cache_version = 0
         self._native_symnode_cache = (
-            torch._C._SymNodeCache() if torch._C._symnode_cache_enabled() else None
+            torch._C._SymNodeCache()
+            if torch._dynamo.config.use_cpp_fake_tensor
+            else None
         )
 
         # Each time divisible is changed this should be set to True, this is set in _update_version_counter.
