@@ -1,6 +1,5 @@
 import contextlib
 import os
-import warnings
 from functools import cache
 from typing import cast
 
@@ -132,10 +131,4 @@ def _unconditional_masked():
 
 
 # A ready backend can run callbacks inline; define module APIs before scheduling.
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message="Warning only once for all operators,  other operators may also be overridden\\.",
-        category=UserWarning,
-    )
-    registry._register_all_overrides()
+registry._register_all_overrides()
