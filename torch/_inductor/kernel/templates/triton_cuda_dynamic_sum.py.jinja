@@ -38,9 +38,9 @@
                     active = cta < ctas
                     if active:
                         incoming = triton_helpers.cuda_native_sum(
-                            X + start * STRIDE, PARTIAL, leaf, cta, (1,), (STRIDE,), (0,), 1, count, 1,
+                            X + start * STRIDE, PARTIAL, leaf, cta, (1,), (STRIDE,), 1, count,
                             {{branch[2]}}, 1, {{branch[3]}}, IV, True, False,
-                            ctas, partial_stride, FINAL, True, {{branch[2]}})
+                            ctas, partial_stride, FINAL, {{branch[2]}})
                 {% endfor %}
             {% if FINAL %}
                 value = incoming if leaf == 0 else value + incoming
