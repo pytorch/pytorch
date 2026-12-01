@@ -10816,6 +10816,25 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.common(fn, (torch.rand(3, 4)[:, ::2],), exact_stride=True)
 
+    def test_like_size_one_dim_strides(self):
+        # Test that dense tensors produce exactly equivalent strides when a dimension
+        # has size 1.
+        fns: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = (
+            torch.empty_like,
+            torch.zeros_like,
+            torch.ones_like,
+            functools.partial(torch.full_like, fill_value=3),
+            torch.rand_like,
+            torch.randn_like,
+            functools.partial(torch.randint_like, high=10),
+        )
+        inputs = (
+            torch.rand(1, 5, device=self.device).t(),
+            torch.empty_strided((5, 1), (1, 100), device=self.device),
+        )
+        for fn, a in itertools.product(fns, inputs):
+            self.assertEqual(torch.compile(fn)(a).stride(), fn(a).stride())
+
     def test_full_truncation(self):
         def fn(a):
             return a + torch.full_like(a, 7.777)
