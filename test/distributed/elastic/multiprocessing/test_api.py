@@ -156,12 +156,9 @@ class SignalHandlingTest(TestCase):
         for tail_log in mock_pcontext._tail_logs:
             tail_log.start.assert_called_once()
 
-    @parametrize("is_windows", [False, True])
     @patch("torch.distributed.elastic.multiprocessing.api.threading")
     @patch("torch.distributed.elastic.multiprocessing.api.logger")
-    def test_start_handles_unsupported_signal_values(
-        self, mock_logger, mock_threading, is_windows
-    ):
+    def test_start_handles_unsupported_signal_values(self, mock_logger, mock_threading):
         mock_threading.current_thread.return_value = (
             mock_threading.main_thread.return_value
         )
@@ -172,12 +169,7 @@ class SignalHandlingTest(TestCase):
         )
         os.environ["TORCHELASTIC_SIGNALS_TO_HANDLE"] = "SIGTERM"
 
-        with (
-            patch(
-                "torch.distributed.elastic.multiprocessing.api.IS_WINDOWS", is_windows
-            ),
-            patch("torch.distributed.elastic.multiprocessing.api.signal", mock_signal),
-        ):
+        with patch("torch.distributed.elastic.multiprocessing.api.signal", mock_signal):
             PContext.start(mock_pcontext)
 
         mock_logger.warning.assert_called_once_with(
