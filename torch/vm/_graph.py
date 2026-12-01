@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 import torch.fx
+import torch.utils._pytree as pytree
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.vm._bound import BoundLowering
 from torch.vm._examples import Examples, raw
@@ -782,8 +783,15 @@ def replace_segment(
 
 
 def run_until(gm: torch.fx.GraphModule, node: torch.fx.Node) -> Any:
-    """``node``'s value in the traced run (the block's graphs are pure, so
-    rerunning them changes nothing).
+    """``node``'s value in the traced run, computed by running the graph's
+    operators again up to it, on the traced run's inputs.
+
+    Those inputs are the program's tensors, after the traced run: nothing
+    that writes to one of them, reads one in front of the graph's last
+    write to it or draws numbers is run again (_Again), and a ``node``
+    whose value needs such an operator, or whose tensor the graph writes
+    to behind it, has no value here: ValueError, which says what stands in
+    the way.
 
     The value is computed from the traced run's inputs, the region's weights
     among them. In a region that has weights, asking for it therefore makes
@@ -798,11 +806,19 @@ def run_until(gm: torch.fx.GraphModule, node: torch.fx.Node) -> Any:
     examples = gm.meta.get("vm_example_inputs")
     if isinstance(examples, Examples):
         examples.weights_read()
+    again = _Again(gm, inputs)
+    if node in again.at and again.stale(node) is not None:
+        raise ValueError(f"run_until cannot give {node}'s value: {again.stale(node)}")
     result: dict[str, Any] = {}
 
     class Until(torch.fx.Interpreter):
         def run_node(self, n):
-            v = super().run_node(n)
+            if n in again.left:
+                v = None
+            elif n in again.same:
+                v = self.env[again.same[n]]
+            else:
+                v = super().run_node(n)
             if n is node:
                 result["v"] = v
                 raise StopIteration
@@ -929,9 +945,357 @@ def _same_operator(wanted: str, found: str) -> bool:
     return wanted.split("::", 1)[-1] in (full, full.split(".", 1)[0])
 
 
+# The arguments by which a call says that it does not train: with the
+# constant False for one of them a normalization leaves its running
+# statistics as they are, and a dropout draws nothing.
+_TRAINS = ("train", "training", "use_input_stats")
+# The operators whose result is a view of their first argument whatever
+# they are handed: they read no element of it. (Not ``reshape``,
+# ``contiguous`` or ``flatten``, which copy where they must, and not the
+# overload ``narrow.Tensor``, which reads its start out of a tensor.)
+_VIEWS = frozenset(
+    {
+        "alias",
+        "chunk",
+        "detach",
+        "diagonal",
+        "expand",
+        "expand_as",
+        "movedim",
+        "narrow",
+        "permute",
+        "select",
+        "slice",
+        "split",
+        "split_with_sizes",
+        "squeeze",
+        "t",
+        "transpose",
+        "unbind",
+        "unflatten",
+        "unsqueeze",
+        "view",
+        "view_as",
+    }
+)
+# The operators whose result is in their argument's storage though their
+# schema marks no alias (the views that autograd is not told of).
+_UNMARKED_VIEWS = frozenset(
+    {"_unsafe_view", "unsafe_chunk", "unsafe_split", "unsafe_split_with_sizes"}
+)
+
+
+def _passed(n: torch.fx.Node) -> dict[str, Any]:
+    """What ``n`` passes to the operator it calls, by the names of the
+    operator's arguments: the operator's default where it passes nothing."""
+    arguments = n.target._schema.arguments
+    passed = {a.name: a.default_value for a in arguments if a.has_default_value()}
+    passed.update(zip((a.name for a in arguments), n.args))
+    passed.update(n.kwargs)
+    return passed
+
+
+def _written_by(n: torch.fx.Node) -> list[torch.fx.Node]:
+    """The arguments (those that are nodes) that the operator ``n`` calls
+    may write: the ones its schema marks as written, and the running
+    statistics of a normalization, which no schema marks (stays.UNDECLARED),
+    unless the call passes the constant False for one of _TRAINS. None for
+    a node that calls no operator."""
+    from torch._rust_inductor import stays
+
+    schema = getattr(n.target, "_schema", None) if n.op == "call_function" else None
+    if schema is None:
+        return []
+    passed = _passed(n)
+    statistics = schema.name.partition("::")[2] in stays.UNDECLARED and not any(
+        passed.get(name) is False for name in _TRAINS
+    )
+    return [
+        y
+        for a in schema.arguments
+        if (a.alias_info is not None and a.alias_info.is_write)
+        or (statistics and a.name in stays.STATISTICS)
+        for y in pytree.tree_leaves(passed.get(a.name))
+        if isinstance(y, torch.fx.Node)
+    ]
+
+
+def _draws(n: torch.fx.Node) -> bool:
+    """Whether the operator ``n`` calls may draw numbers: it is tagged so,
+    unless the call says that it does not: the constant False for one of
+    _TRAINS (a dropout of a module in eval mode), or the number 0 for
+    ``dropout_p`` (an attention without dropout)."""
+    op = n.target if n.op == "call_function" else None
+    if (
+        not isinstance(op, torch._ops.OpOverload)
+        or torch.Tag.nondeterministic_seeded not in op.tags
+    ):
+        return False
+    passed = _passed(n)
+    if any(passed.get(name) is False for name in _TRAINS):
+        return False
+    p = passed.get("dropout_p")
+    return not (type(p) in (int, float) and p == 0)
+
+
+def _only_views(n: torch.fx.Node) -> bool:
+    """Whether ``n`` reads no element of the tensors it is handed: one of
+    _VIEWS, or the taking of one result of a node that has several."""
+    if n.op != "call_function":
+        return False
+    schema = getattr(n.target, "_schema", None)
+    if schema is None:
+        return n.target is operator.getitem
+    space, _, name = schema.name.partition("::")
+    if (name, schema.overload_name) == ("narrow", "Tensor"):
+        return False
+    return space == "aten" and name in _VIEWS
+
+
+def _recorded(n: torch.fx.Node) -> list[int] | None:
+    """The storages of the tensors in the value recorded for ``n``
+    (``meta["val"]``), by address; None where none is recorded, or one that
+    has no storage."""
+    if "val" not in n.meta:
+        return None
+    try:
+        return [
+            v.untyped_storage()._cdata
+            for v in pytree.tree_leaves(n.meta["val"])
+            if isinstance(v, torch.Tensor)
+        ]
+    except RuntimeError:
+        return None
+
+
+def _memory(
+    gm: torch.fx.GraphModule, inputs: list[Any]
+) -> tuple[dict[torch.fx.Node, torch.fx.Node], set[torch.fx.Node]]:
+    """For each node of ``gm`` a key that two nodes have in common if their
+    tensors may be over one memory, and the nodes of which the memory is
+    not known. Two nodes share a key where
+
+    - the tracer's _same_memory says so: the operators' schemas (a result
+      marked as an alias of an argument), a call of anything that is no
+      operator, and the placeholders whose tensors in ``inputs`` are in one
+      storage;
+    - their recorded values are in one storage. A traced graph has a value
+      for every node: the graph is run once on tensors without data, made
+      like its inputs and constants, and each operator's own code decides
+      there, as in the traced run, whether its result is in new memory or
+      in an argument's;
+    - one is an item taken out of the other, or one of _UNMARKED_VIEWS
+      made of the other;
+    - one has no recorded value and takes the other: what such a node
+      returns is taken to be over everything it is handed. Those nodes are
+      the second result, with the items taken out of them; and every call
+      is one of them where a placeholder or constant that holds a tensor
+      has no recorded value to hold the others' against.
+
+    So a node is over memory the graph made only where the graph records
+    it: its value is in a storage that no placeholder's and no constant's
+    value is in, and no schema, name or item joins it to one."""
+    from torch._rust_inductor import _same_memory
+
+    by_schema, _ = _same_memory(gm, inputs)
+    key: dict[torch.fx.Node, torch.fx.Node] = {}
+
+    def find(n: torch.fx.Node) -> torch.fx.Node:
+        while key.setdefault(n, n) is not n:
+            key[n] = n = key[key[n]]
+        return n
+
+    held = [n for n in gm.graph.nodes if n.op in ("placeholder", "get_attr")]
+    tensors = dict(zip(gm.graph.find_nodes(op="placeholder"), inputs))
+    recorded = all(
+        _recorded(n)
+        for n in held
+        if isinstance(
+            tensors.get(n) if n.op == "placeholder" else _held(gm, n.target),
+            torch.Tensor,
+        )
+    )
+    first_in: dict[int, torch.fx.Node] = {}
+    unknown: set[torch.fx.Node] = set()
+    for n in gm.graph.nodes:
+        key[find(n)] = find(by_schema[n])
+        storages = _recorded(n) if recorded else None
+        for storage in storages or ():
+            key[find(n)] = find(first_in.setdefault(storage, n))
+        if n.op in ("placeholder", "get_attr", "output"):
+            continue
+        item = n.op == "call_function" and n.target is operator.getitem
+        if storages is None or (item and not unknown.isdisjoint(n.all_input_nodes)):
+            unknown.add(n)
+        elif not item:
+            schema = getattr(n.target, "_schema", None)
+            if schema is None or schema.name.partition("::")[2] not in _UNMARKED_VIEWS:
+                continue
+        for a in n.all_input_nodes:
+            key[find(n)] = find(a)
+    return {n: find(n) for n in gm.graph.nodes}, unknown
+
+
+class _Again:
+    """What a check may compute a second time of ``gm``'s graph.
+
+    A check (swap_checked, run_until, the pipeline's verify) runs operators
+    of the graph again on the traced run's inputs. Those are the program's
+    own tensors, as the traced run left them: what the run wrote is in
+    them, and what it drew is drawn. So a check
+
+    - runs no node that writes to memory the graph did not make (an
+      argument written in place, a module's buffer, an ``out=``, a view of
+      an input, the running statistics of a normalization that trains:
+      _written_by): the program would see the write a second time. Where
+      such a node hands back the tensor it wrote (``x.add_(1)``, an
+      ``out=``), its value is that tensor (``same``); where it does not (a
+      normalization), it has no value here;
+    - runs no node that draws numbers (_draws): the generator would be
+      drawn from twice;
+    - runs no node that reads such memory in front of the graph's last
+      write to it: the write is in the tensor by now, so the node would
+      not read what the traced run read. A node behind the last write
+      reads what the run read, and is run; so is one of _only_views
+      wherever it stands (it reads no element);
+    - runs no node that takes the value of a node without one.
+
+    ``left``: the nodes without a value, each with why (said of the value:
+    "it ..."). ``stale(n, reader)``: why the tensor of ``n`` does not hold
+    now what ``reader`` read of it in the traced run (``n`` held when it
+    was made, without a reader), or None.
+
+    Which nodes are over one memory, and which memory the graph made, goes
+    by what the graph records of its run and not by the operators' schemas
+    alone (_memory): a node is over memory of the graph's own only where
+    its recorded value is in a storage that no input's and no constant's
+    value is in; ``torch.unsafe_chunk`` hands back its argument's memory
+    and no schema says so. A node without a recorded value is taken to be
+    over what it is handed, and whether that is so is not known: a write
+    through it to what may be an input is not made again, and no read of
+    that memory is run, in front of the write or behind it. The last write
+    to a memory is the last node that may write to any of it: what errs,
+    errs towards not running. The order of the graph's nodes is taken for
+    the order the traced run made its reads and writes in.
+
+    A write that hands back the tensor it wrote has that tensor for its
+    value whatever else it takes (``buf.copy_(f(buf))``: ``f(buf)`` read
+    the buffer in front of the write and has no value; the buffer has what
+    the run wrote), so what reads it behind the write is run.
+
+    A node that calls no operator (a kernel, a callable a pass put in) is
+    taken to draw nothing and to write to nothing but what it made: the
+    passes here put none in the place of an operator that does either
+    (swap, swap_checked). Not so a call that a cfg pass merged into the
+    region to be made as it is (``Cfg.merge_across``): what it does, it
+    would do again, and it has no value here. A graph that is one call of a
+    pass's callable (lower_to) has no node with a value: what that call
+    writes is its own."""
+
+    def __init__(self, gm: torch.fx.GraphModule, inputs: list[Any]) -> None:
+        from torch._rust_inductor import _Effect
+
+        nodes = [n for n in gm.graph.nodes if n.op != "output"]
+        self.left: dict[torch.fx.Node, str] = {}
+        self.same: dict[torch.fx.Node, torch.fx.Node] = {}
+        # Per memory the graph did not make and writes: where its last
+        # write stands among the nodes (behind every node where the write
+        # is through a tensor whose memory is not known), and why a read
+        # in front of it is not run.
+        self.last: dict[torch.fx.Node, tuple[int, str]] = {}
+        self.at = {n: i for i, n in enumerate(nodes)}
+        if direct(gm) is not None:
+            self.memory = {n: n for n in nodes}
+            self.left = dict.fromkeys(
+                nodes,
+                "a pass in front lowered the graph to one call, and what that call writes when it is made again is not known",
+            )
+            return
+        self.memory, unknown = _memory(gm, inputs)
+        theirs: dict[torch.fx.Node, str] = {}
+        for n in nodes:
+            if n.op in ("placeholder", "get_attr"):
+                theirs.setdefault(self.memory[n], n.name)
+        writes: dict[torch.fx.Node, list[torch.fx.Node]] = {}
+        unsure: dict[torch.fx.Node, str] = {}
+        for n in nodes:
+            for a in _written_by(n):
+                key = self.memory[a]
+                if key not in theirs:
+                    continue
+                writes.setdefault(n, []).append(a)
+                name = theirs[key]
+                if a in unknown:
+                    unsure[n] = (
+                        f"it depends on memory the graph writes in place through {a.name}, of which no value is recorded: whether that is the input {name}, with the traced run's write in it by now, is not known"
+                    )
+                    self.last[key] = (len(nodes), unsure[n])
+                elif self.last.get(key, (0, ""))[0] < len(nodes):
+                    self.last[key] = (
+                        self.at[n],
+                        f"it depends on what the input {name} held before the graph wrote to it in place: the traced run's write is in {name} by now",
+                    )
+        for n in nodes:
+            if n.op in ("placeholder", "get_attr"):
+                continue
+            behind = next((a for a in n.all_input_nodes if a in self.left), None)
+            wrote = writes.get(n, [])
+            returns = n.target._schema.returns if wrote else []
+            if _draws(n):
+                self.left[n] = (
+                    "it depends on numbers the graph draws: computing it again would draw them again"
+                )
+            elif isinstance(n.target, _Effect):
+                self.left[n] = (
+                    "it comes from a call that a pass merged into the region to be made as it is: computing it again would make the call again"
+                )
+            elif n in unsure:
+                self.left[n] = unsure[n]
+            elif (
+                len(wrote) == 1
+                and wrote[0] not in self.left
+                and len(returns) == 1
+                and returns[0].alias_info is not None
+                and returns[0].alias_info.is_write
+                and self.memory[n] is self.memory[wrote[0]]
+            ):
+                self.same[n] = wrote[0]
+            elif behind is not None:
+                self.left[n] = self.left[behind]
+            elif wrote:
+                name = theirs[self.memory[wrote[0]]]
+                self.left[n] = (
+                    f"it comes from an operator that writes to the input {name} in place: computing it again would write to {name} again"
+                )
+            elif not _only_views(n):
+                early = next(
+                    filter(None, (self.stale(a, n) for a in n.all_input_nodes)), None
+                )
+                if early is not None:
+                    self.left[n] = early
+
+    def stale(
+        self, n: torch.fx.Node, reader: torch.fx.Node | None = None
+    ) -> str | None:
+        if n in self.left:
+            return self.left[n]
+        written = self.last.get(self.memory[n])
+        if written is None:
+            return None
+        if reader is None and self.at[n] >= written[0]:
+            return None
+        if reader is not None and self.at[reader] > written[0]:
+            return None
+        return written[1]
+
+
 def _writes_or_draws(node: torch.fx.Node) -> bool:
     op = _overload(node)
-    return op._schema.is_mutable or torch.Tag.nondeterministic_seeded in op.tags
+    return (
+        op._schema.is_mutable
+        or bool(_written_by(node))
+        or torch.Tag.nondeterministic_seeded in op.tags
+    )
 
 
 def _differs(want: Any, have: Any, rtol: float, atol: float) -> str | None:
@@ -1020,16 +1384,29 @@ def swap_checked(
     gave, and leaves the nodes where it does not: for a block pass that
     swaps subgraphs for kernels of its own.
 
-    The graph runs once on the traced run's inputs, as the region ran it.
-    Where the last node of a kernel has its value, ``target(*args)`` is
-    called on the values its ``args`` have in that run. A kernel that
-    raises, gives another type, shape, dtype or device, or values further
-    from the node's than the kernel's ``rtol`` (else ``rtol``, else
-    ``tolerance`` of the value's dtype) times the larger of the element
-    and the result's largest magnitude, is not put in: its nodes stay, and ``torch.vm.explain`` has
-    a row naming the node and the reason. So is a kernel one of whose
-    nodes is used outside them. Returns the new node of each kernel, None
-    where the nodes stayed.
+    The graph's operators run once more on the traced run's inputs. Where
+    the last node of a kernel has its value, ``target(*args)`` is called on
+    the values its ``args`` have in that run. A kernel that raises, gives
+    another type, shape, dtype or device, or values further from the
+    node's than the kernel's ``rtol`` (else ``rtol``, else ``tolerance`` of
+    the value's dtype) times the larger of the element and the result's
+    largest magnitude, is not put in: its nodes stay, and
+    ``torch.vm.explain`` has a row naming the node and the reason. So is a
+    kernel one of whose nodes is used outside them. Returns the new node of
+    each kernel, None where the nodes stayed.
+
+    The traced run's inputs are the program's own tensors, after that run.
+    An operator that writes to one of them (an argument written in place,
+    a module's buffer, an ``out=``, a view of an input, the running
+    statistics of a normalization that trains), that reads one of them in
+    front of the graph's last write to it, or that draws numbers is
+    therefore not run again (_Again), and a kernel cannot be checked, and
+    is not put in, with a row that says so, if it stands for such an
+    operator, takes a value computed from one, or would read such a tensor
+    in front of that write. A kernel behind the write (an attention that
+    reads a cache the block has just written) is checked on what the
+    traced run read there, and what the graph writes into a tensor it made
+    itself is no obstacle. With no kernel to check nothing runs.
 
     The values are computed from the region's weights: as with
     ``run_until``, what the pass list returns is then the output for these
@@ -1042,6 +1419,7 @@ def swap_checked(
     examples = gm.meta.get("vm_example_inputs")
     if isinstance(examples, Examples):
         examples.weights_read()
+    again = _Again(gm, inputs)
     why: list[str | None] = [None] * len(kernels)
     needs: dict[torch.fx.Node, set[int]] = {}
     last: dict[torch.fx.Node, list[int]] = {}
@@ -1049,6 +1427,17 @@ def swap_checked(
         inside = set(k.nodes)
         if any(u not in inside for n in k.nodes[:-1] for u in n.users):
             why[i] = "a value inside the run it replaces is used elsewhere"
+            continue
+        reasons = [
+            f"it would stand for {n.name}, which writes to an input in place: a check would write there again"
+            for n in k.nodes
+            if n in again.same
+        ]
+        reasons += [again.left.get(n) for n in k.nodes]
+        # The kernel stands where its last node is, and reads there.
+        reasons += [again.stale(a, k.nodes[-1]) for a in _args_nodes(k.args)]
+        why[i] = next(filter(None, [*reasons, again.stale(k.nodes[-1])]), None)
+        if why[i] is not None:
             continue
         for n in [*_args_nodes(k.args), k.nodes[-1]]:
             needs.setdefault(n, set()).add(i)
@@ -1076,7 +1465,10 @@ def swap_checked(
 
     class Run(torch.fx.Interpreter):
         def run_node(self, n: torch.fx.Node) -> Any:
-            v = super().run_node(n)
+            if n in again.left:
+                return None
+            # What a write in place hands back is the tensor it wrote.
+            v = self.env[again.same[n]] if n in again.same else super().run_node(n)
             if n in needs:
                 held[n] = v
             for i in last.get(n, ()):
@@ -1089,8 +1481,9 @@ def swap_checked(
 
     from torch._rust_inductor import autocast_on
 
-    with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
-        Run(gm).run(*inputs)
+    if last:
+        with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
+            Run(gm).run(*inputs)
     out: list[torch.fx.Node | None] = []
     # An argument that an earlier kernel of the list stood in for is that
     # kernel's node by now.
@@ -1204,8 +1597,10 @@ def swap(
     comes from (one line or several functions). An op is named as the
     dispatcher names it (``"aten::mul.Tensor"``), or without its overload or
     namespace (``"mul"``), which matches every overload. A run with an op that
-    writes to its inputs or draws random numbers is left as it is: it cannot
-    be run a second time for the check.
+    writes to its inputs (a normalization that trains writes to its running
+    statistics) or draws random numbers is left as it is, whatever ``check``
+    is, with a row in ``torch.vm.explain`` that names the op: it cannot be
+    run a second time for the check.
 
     ``kernel`` is called with the values the run takes from outside it, in the
     order the run first uses them, and returns what the run gives to what
@@ -1236,6 +1631,7 @@ def swap(
     def swap_pass(
         gm: torch.fx.GraphModule, input_types: list[Any]
     ) -> torch.fx.GraphModule:
+        said: set[torch.fx.Node] = set()
         while True:
             order = list(gm.graph.nodes)
             calls = [
@@ -1248,7 +1644,16 @@ def swap(
                 run = calls[at : at + len(wanted)]
                 if not all(
                     _same_operator(w, _operator(n)) for w, n in zip(wanted, run)
-                ) or any(map(_writes_or_draws, run)):
+                ):
+                    continue
+                kept = next(filter(_writes_or_draws, run), None)
+                if kept is not None:
+                    if run[0] not in said:
+                        said.add(run[0])
+                        note(
+                            gm,
+                            f"{name} is not put in the place of {run[-1].name} ({len(run)} operators from {run[0].name}), which run as traced: {kept.name} writes to what it is handed or draws numbers, and swap leaves such a run as it is",
+                        )
                     continue
                 # What stands between the ops (an item taken out of a result) comes along.
                 seg = _segment_of(

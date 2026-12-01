@@ -39935,31 +39935,37 @@ class TestVmKernelAttention(TestCase):
                 if case == "written_between":
                     self.assertIn(" writes between unsqueeze", said["notes"][0])
 
-    def test_a_repeat_that_is_read_elsewhere_is_what_the_kernel_reads(self, device):
+    def test_a_repeat_made_in_front_of_the_write_is_left_as_traced(self, device):
         # The model repeats the keys, writes the cache, attends and reads
-        # the repeated keys once more: the repeat stays, and the kernel is
-        # handed the repeated keys (as many heads as the query's), not the
-        # cache, which holds the write by then.
-        said = kernels_cell(self, "fuse_attention", "repeat_read_twice", device)
-        kernels_agree(self, said)
-        self.attention_in_use(said)
-        # Handed the cache instead (the cell takes the pass's knowledge of
-        # which nodes the repeat is away), the kernel differs.
-        case = "repeat_read_twice_unowned"
-        said = kernels_cell(self, "fuse_attention", case, device)
-        self.attention_in_use(said)
-        close = [near for _, near, _ in [said["first"], *said["after"]]]
-        self.assertFalse(all(close), msg=str(said))
+        # the repeated keys once more. The kernel would be handed the
+        # repeated keys: a copy of the cache made in front of the cache's
+        # write, which a check cannot compute again (the cache holds the
+        # traced run's write by then). So no kernel is put in, a row says
+        # why, and every call gives eager's bits. Handed the cache instead
+        # (the second cell takes the pass's knowledge of which nodes the
+        # repeat is away), the kernel would differ: it is left out as well.
+        for case in ("repeat_read_twice", "repeat_read_twice_unowned"):
+            with self.subTest(case=case):
+                said = kernels_cell(self, "fuse_attention", case, device)
+                self.attention_as_traced(said)
+                self.assertEqual(len(said["notes"]), 2, msg=str(said))
+                for note in said["notes"]:
+                    self.assertIn("held before the graph wrote to it", note)
 
-    def test_without_the_rule_about_writes_the_kernel_reads_a_later_cache(self, device):
-        # The cell of that rule with the rule switched off: on the traced
-        # run the write wrote what was there, so the kernel passes its
-        # check, and it then reads keys the model's copy was made before.
+    def test_without_the_rule_about_writes_the_check_leaves_the_kernel_out(
+        self, device
+    ):
+        # The cell of that rule with the rule switched off. The kernel
+        # would stand for the model's copy of the keys, which reads the
+        # cache in front of its write, and then read keys the copy was
+        # made before: the check does not compute the copy again, so the
+        # kernel is not put in, and every call gives eager's bits.
         case = "written_between_unguarded"
         said = kernels_cell(self, "fuse_attention", case, device)
-        self.attention_in_use(said)
-        close = [near for _, near, _ in [said["first"], *said["after"]]]
-        self.assertFalse(all(close), msg=str(said))
+        self.attention_as_traced(said)
+        self.assertEqual(len(said["notes"]), 2, msg=str(said))
+        for note in said["notes"]:
+            self.assertIn("held before the graph wrote to it", note)
 
     def test_where_no_region_holds_an_attention_nothing_is_launched(self, device):
         # float32 on CUDA is PyTorch's products and softmax, and with
@@ -40093,11 +40099,18 @@ class TestVmKernelLinear(TestCase):
         said = kernels_cell(self, "fuse_linears", "weight_written", device)
         kernels_agree(self, said)
         self.linears_in_use(said, linears=11, launches=13)
-        # With the passes' rules about writes switched off the three are
-        # one launch that reads the weight before the write, and the keys
-        # the step stores are not eager's: the cell is about the rule.
+        # With the passes' rules about writes switched off the pass puts
+        # the three products together where they would read the weight
+        # before the write, and the keys the step stores are not eager's:
+        # the cell is about the rule. No kernel is put in there any more:
+        # what it would stand for reads the weight in front of its write,
+        # which a check cannot compute again.
         said = kernels_cell(self, "fuse_linears", "weight_written_unguarded", device)
-        self.linears_in_use(said)
+        found = (said["graph"]["small_linears.default("], said["per_call"])
+        self.assertEqual(found, (0, 0), msg=str(said))
+        self.assertTrue(said["notes"], msg=str(said))
+        for note in said["notes"]:
+            self.assertIn("held before the graph wrote to it", note)
         stored = [caches for _, _, caches in said["after"]]
         self.assertFalse(all(stored), msg=str(said))
 
@@ -45899,6 +45912,440 @@ class TestVmKernelLaunchNameGone(TestCase):
 
 
 instantiate_device_type_tests(TestVmKernelLaunchNameGone, globals())
+
+
+# The program of TestVmSecondRuns: MEMBER under the list LIST, twelve calls
+# against eager, each with its own tensors.
+SECOND_RUNS = """
+import json, sys, threading
+import torch
+import torch.vm as vm
+import torch._rust_inductor as ri
+MEMBER, LIST = sys.argv[1], sys.argv[2]
+TARGETS = {"aten.sin.default": torch.sin, "aten.cos.default": torch.cos}
+put_in = []
+def same_values(gm, input_types):
+    # torch.sin and torch.cos in the place of the graph's sin and cos: the
+    # same values, each checked on the traced run's inputs.
+    kernels = [vm.Kernel([n], TARGETS[str(n.target)], (n.args[0],)) for n in gm.graph.nodes if str(n.target) in TARGETS]
+    put_in.append([new is not None for new in vm.swap_checked(gm, kernels)])
+    return gm
+def asks(gm, input_types):
+    # Asks for the traced run's value of each sin and cos of the graph.
+    given = []
+    for n in gm.graph.nodes:
+        if str(n.target) in TARGETS:
+            try:
+                given.append(vm.run_until(gm, n) is not None)
+            except ValueError:
+                given.append(False)
+    put_in.append(given)
+    return gm
+class Base(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.rand(8) + 0.5)
+    def seen(self, x):
+        return [x]
+class Argument(Base):
+    def forward(self, x):
+        x.add_(1)
+        return ((self.w * 2).sin() * x).cos().tanh().exp()
+class Buffer(Base):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("count", torch.zeros(()))
+        self.register_buffer("hits", torch.zeros(()))
+    def forward(self, x):
+        self.count.add_(1)
+        return ((x * self.w).sin() * self.count).cos().tanh().exp()
+    def seen(self, x):
+        return [self.count, self.hits]
+class ReadFirst(Buffer):
+    def forward(self, x):
+        y = ((x * self.w).sin() * self.count).cos()
+        self.count.add_(1)
+        return y.tanh().exp()
+class Out(Base):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("acc", torch.zeros(4, 8))
+    def forward(self, x):
+        torch.add(x, self.acc, out=self.acc)
+        return ((x * self.w).sin() * self.acc).cos().tanh().exp()
+    def seen(self, x):
+        return [self.acc]
+class View(Base):
+    def forward(self, x):
+        x[0].mul_(2)
+        return ((self.w * 2).sin() * x).cos().tanh().exp()
+class Made(Base):
+    def forward(self, x):
+        y = x * self.w
+        y.add_(1)
+        return (y.sin() * 2).cos().tanh().exp()
+class Statistics(Base):
+    def __init__(self):
+        super().__init__()
+        self.bn = torch.nn.BatchNorm1d(8)
+    def forward(self, x):
+        return (self.bn((x * self.w).sin()) * 2).cos().tanh().exp()
+    def seen(self, x):
+        return [self.bn.running_mean, self.bn.running_var, self.bn.num_batches_tracked]
+class Draws(Base):
+    def forward(self, x):
+        return ((x * self.w).sin() * torch.rand_like(x)).cos().tanh().exp()
+    def seen(self, x):
+        return [torch.get_rng_state()]
+class Two(Base):
+    def forward(self, x, y):
+        x.add_(1)
+        return ((self.w * 2).sin() * y).cos().tanh().exp()
+    def seen(self, x, y):
+        return [x, y]
+class OnWeight(Base):
+    def forward(self, x):
+        x.add_(1)
+        return ((self.w * 2).sin() * x).cos().tanh().exp()
+    def seen(self, x):
+        return [x, self.w]
+class Halves(Base):
+    # A buffer written through a part of it that an operator made whose
+    # schema marks no alias.
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("state", torch.ones(4, 8))
+    def forward(self, x):
+        a = (x * self.w).sin()
+        self.part(self.state).mul_(1.5)
+        return (a * self.state).cos().tanh().exp()
+    def seen(self, x):
+        return [self.state]
+def halves(part):
+    return type("Halves", (Halves,), {"part": staticmethod(part)})
+class Average(Buffer):
+    # A buffer written from what was read of it in front of the write.
+    def forward(self, x):
+        self.count.copy_(self.count * 0.9 + x.mean() * 0.1)
+        return ((x * self.w).sin() * self.count).cos().tanh().exp()
+class Pure(Base):
+    def forward(self, x):
+        return ((x * self.w).sin() * 2).cos().tanh().exp()
+made = []
+def effect(y):
+    made.append(1)
+    torch.rand(3)
+class Merged(Base):
+    def forward(self, x):
+        y = (x * self.w).sin()
+        effect(y)
+        return (y * 2).cos().tanh().exp()
+    def seen(self, x):
+        calls = len(made)
+        del made[:]
+        return [torch.tensor(calls), torch.get_rng_state()]
+def merge(cfg: vm.Cfg) -> None:
+    # The call of effect sits in the region, to be made as it is.
+    for call in cfg.calls():
+        if call.callee is effect:
+            cfg.merge_across(call)
+def other_version(gm, input_types):
+    # A second version of the graph, entered wherever its guard holds
+    # (always), that computes something else: a cos for the graph's sin.
+    vm.guard(gm, next(iter(gm.graph.nodes)), vm.Aligned(1))
+    for n in gm.graph.nodes:
+        if str(n.target) == "aten.sin.default":
+            n.target = torch.ops.aten.cos.default
+    gm.recompile()
+    return gm
+def no_kernel(*values):
+    raise AssertionError("the kernel was put in the place of a norm that trains")
+norm_and_product = ["native_batch_norm", "mul"]
+def at(n, do):
+    return lambda call, m: do(m) if call == n else None
+def both(*steps):
+    return lambda call, m: [s(call, m) for s in steps] and None
+def scaled(m):
+    with torch.no_grad():
+        m.w.mul_(2)
+def loaded(k):
+    return lambda m: m.load_state_dict({n: v * k + 1 for n, v in m.state_dict().items()})
+def hooked(m):
+    m.hook = m.register_forward_hook(lambda mod, args, out: mod.hits.add_(1) and None)
+def plain(call, m, x):
+    return (x,)
+no_step = lambda call, m: None
+no_grad = lambda call: torch.no_grad()
+# Per member: the program, the pass that checks, what changes in front of a
+# call, the arguments of a call and what a call runs under.
+MEMBERS = {
+    # The kinds of write.
+    "argument": (Argument, same_values, no_step, plain, no_grad),
+    "buffer": (Buffer, same_values, no_step, plain, no_grad),
+    "read_in_front": (ReadFirst, same_values, no_step, plain, no_grad),
+    "out": (Out, same_values, no_step, plain, no_grad),
+    "view": (View, same_values, no_step, plain, no_grad),
+    "made": (Made, same_values, no_step, plain, no_grad),
+    "statistics": (Statistics, same_values, no_step, plain, no_grad),
+    "draws": (Draws, same_values, no_step, plain, no_grad),
+    # The other ways to a second run.
+    "run_until_buffer": (Buffer, asks, no_step, plain, no_grad),
+    "run_until_argument": (Argument, asks, no_step, plain, no_grad),
+    "two_checks": (Buffer, (same_values, asks), no_step, plain, no_grad),
+    "verify": (Buffer, "verify", no_step, plain, no_grad),
+    "verify_statistics": (Statistics, "verify", no_step, plain, no_grad),
+    "verify_draws": (Draws, "verify", no_step, plain, no_grad),
+    "verify_merged_call": (Merged, (merge, "verify"), no_step, plain, no_grad),
+    "verify_compares": (Pure, (other_version, "verify"), no_step, plain, no_grad),
+    # A view that no schema marks as one, in each of the three.
+    "unsafe_chunk": (halves(lambda t: torch.unsafe_chunk(t, 2)[0]), same_values, no_step, plain, no_grad),
+    "unsafe_split": (halves(lambda t: torch.unsafe_split(t, 2)[0]), same_values, no_step, plain, no_grad),
+    "unsafe_view": (halves(lambda t: torch.ops.aten._unsafe_view(t, (8, 4))), same_values, no_step, plain, no_grad),
+    "run_until_unsafe_chunk": (halves(lambda t: torch.unsafe_chunk(t, 2)[0]), asks, no_step, plain, no_grad),
+    "verify_unsafe_view": (halves(lambda t: torch.ops.aten._unsafe_view(t, (8, 4))), "verify", no_step, plain, no_grad),
+    "written_from_itself": (Average, same_values, no_step, plain, no_grad),
+    # vm.swap on a batch norm that trains, checked on the region's first
+    # calls and unchecked.
+    "swap_norm": (Statistics, vm.swap(norm_and_product, no_kernel), no_step, plain, no_grad),
+    "swap_norm_unchecked": (Statistics, vm.swap(norm_and_product, no_kernel, check=False), no_step, plain, no_grad),
+    # What changes between calls: each new trace is checked on its own run.
+    "shape": (Buffer, same_values, no_step, lambda call, m, x: (x[: 4 - (call >= 8) - (call >= 10)],), no_grad),
+    "shape_read_in_front": (ReadFirst, same_values, no_step, lambda call, m, x: (x[: 4 - (call >= 8) - (call >= 10)],), no_grad),
+    "dtype": (Buffer, same_values, both(at(8, lambda m: m.double()), at(10, lambda m: m.float())), lambda call, m, x: (x.double() if call in (8, 9) else x,), no_grad),
+    "train_eval": (Statistics, same_values, both(at(8, lambda m: m.eval()), at(10, lambda m: m.train())), plain, no_grad),
+    "grad": (Buffer, same_values, no_step, plain, lambda call: torch.enable_grad() if call in (8, 9) else torch.no_grad()),
+    "autocast": (Buffer, same_values, no_step, plain, lambda call: torch.autocast("cpu", dtype=torch.bfloat16) if call in (8, 9) else torch.no_grad()),
+    "hook": (Buffer, same_values, both(at(8, hooked), at(10, lambda m: m.hook.remove())), plain, no_grad),
+    "weight_in_place": (Buffer, same_values, both(at(8, scaled), at(10, scaled)), plain, no_grad),
+    "weight_replaced": (Buffer, same_values, both(at(8, lambda m: setattr(m, "w", torch.nn.Parameter(torch.full((8,), 3.0)))), at(10, lambda m: setattr(m, "count", torch.ones(())))), plain, no_grad),
+    "weight_replaced_read_in_front": (ReadFirst, same_values, both(at(8, lambda m: setattr(m, "w", torch.nn.Parameter(torch.full((8,), 3.0)))), at(10, lambda m: setattr(m, "count", torch.ones(())))), plain, no_grad),
+    "load_state_dict": (Buffer, same_values, both(at(8, loaded(2)), at(10, loaded(3))), plain, no_grad),
+    "inputs_alias": (Two, same_values, no_step, lambda call, m, x: (x, x.view_as(x) if call in (8, 9) else x if call >= 10 else x * 3), no_grad),
+    "input_aliases_weight": (OnWeight, same_values, no_step, lambda call, m, x: (m.w.detach() if call in (8, 9) else x[0],), no_grad),
+    "two_threads": (Argument, same_values, no_step, plain, no_grad),
+    "device": (Buffer, same_values, both(at(8, lambda m: m.cuda()), at(10, lambda m: m.cpu())), lambda call, m, x: (x.cuda() if call in (8, 9) else x,), no_grad),
+}
+program, checks, step, arguments, context = MEMBERS[MEMBER]
+checks = checks if isinstance(checks, tuple) else (checks,)
+verify = "verify" in checks
+checks = tuple(c for c in checks if c != "verify")
+LISTS = {
+    "default": (*vm.DEFAULT_PASSES, *checks),
+    "effects": (vm.passes.Effects(), *vm.DEFAULT_PASSES, *checks),
+    "fast": (*vm.FAST[:-1], *checks, vm.FAST[-1]),
+}
+torch.manual_seed(0)
+eager = program()
+torch.manual_seed(0)
+compiled = program()
+g = vm(lambda *xs: compiled(*xs), passes=vm.configure(LISTS[LIST], regions={"at": 3, "observe": 1}, pure_calls=1), verify=verify)
+def close(a, b):
+    if (a.dtype, a.shape, a.device, a.requires_grad) != (b.dtype, b.shape, b.device, b.requires_grad):
+        return False
+    a, b = a.detach(), b.detach()
+    return torch.allclose(a, b, rtol=1e-4, atol=1e-5) if LIST == "fast" else torch.equal(a, b)
+def together(args):
+    out = [None, None]
+    def work(i):
+        with context(0):
+            out[i] = g(*args[i])
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return out
+said = {"same": [], "state": [], "ran": []}
+for call in range(12):
+    for m in (eager, compiled):
+        step(call, m)
+    x = torch.randn(4, 8)
+    # One set of arguments per run: two for eager and two for the compiled
+    # function, which two threads call at once in one member.
+    sets = [[arguments(call, m, x.clone()) for _ in range(2)] for m in (eager, compiled)]
+    n = 2 if MEMBER == "two_threads" else 1
+    with context(call):
+        state = torch.get_rng_state()
+        want = [eager(*a) for a in sets[0][:n]]
+        left = [t.detach().clone() for a in sets[0][:n] for t in eager.seen(*a)]
+        torch.set_rng_state(state)
+        runs = sum(r.runs for r in ri.traces)
+        got = together(sets[1]) if n == 2 else [g(*sets[1][0])]
+        found = [t.detach() for a in sets[1][:n] for t in compiled.seen(*a)]
+    said["same"].append(all(close(a, b) for a, b in zip(got, want)))
+    said["state"].append(all(close(a, b) for a, b in zip(found, left)))
+    said["ran"].append(sum(r.runs for r in ri.traces) - runs)
+said["put_in"] = put_in
+said["notes"] = [line.strip() for line in vm.explain(g).splitlines() if "not put in" in line or "verify: " in line]
+said["versions"] = [["other_version" in v.passes, v.hits] for v in vm.versions(g)]
+print(json.dumps(said))
+"""
+# Per member: what a check may say of the graph's two kernels (the sin,
+# which the write does not reach, and the cos, which reads what is written:
+# behind the write in most members, in front of it in ``read_in_front``),
+# the first trace's first; none where no check runs.
+SECOND_RUNS_MEMBERS = {
+    "argument": ((True, True),),
+    "buffer": ((True, True),),
+    "read_in_front": ((True, False),),
+    "out": (),
+    "view": ((True, True),),
+    "made": ((True, True),),
+    "statistics": ((True, False),),
+    "draws": ((True, False),),
+    "run_until_buffer": ((True, True),),
+    "run_until_argument": ((True, True),),
+    "two_checks": ((True, True), ()),
+    "verify": (),
+    "verify_statistics": (),
+    "verify_draws": (),
+    "verify_merged_call": (),
+    "verify_compares": (),
+    "unsafe_chunk": ((True, True),),
+    "unsafe_split": ((True, True),),
+    "unsafe_view": ((True, True),),
+    "run_until_unsafe_chunk": ((True, True),),
+    "verify_unsafe_view": (),
+    "written_from_itself": ((True, True),),
+    "swap_norm": (),
+    "swap_norm_unchecked": (),
+    "shape": ((True, True),),
+    "shape_read_in_front": ((True, False),),
+    "dtype": ((True, True),),
+    "train_eval": ((True, False), (True, True)),
+    "grad": ((True, True),),
+    "autocast": ((True, True),),
+    "hook": ((True, True),),
+    "weight_in_place": ((True, True),),
+    "weight_replaced": ((True, True),),
+    "weight_replaced_read_in_front": ((True, False),),
+    "load_state_dict": ((True, True),),
+    "inputs_alias": ((True, True),),
+    "input_aliases_weight": ((True, True),),
+    "two_threads": ((True, True),),
+}
+
+
+# The members that are not run under the fast list, each with why.
+SECOND_RUNS_NOT_FAST = {
+    "draws": "the numbers Inductor draws are not eager's",
+    "verify_draws": "the numbers Inductor draws are not eager's",
+    "verify_merged_call": "a region that holds a merged call is given to no block pass",
+}
+# Under the fast list a write through what torch.unsafe_chunk or
+# torch.unsafe_split made is lost in a region's runs, with a check and
+# without one: what Inductor is handed takes the part for new memory.
+SECOND_RUNS_NOT_FAST.update(
+    dict.fromkeys(
+        ("unsafe_chunk", "unsafe_split", "run_until_unsafe_chunk"),
+        "the write is lost under the fast list, whatever checks",
+    )
+)
+
+
+def second_runs_child(test, member, passes, allowed):
+    """Runs MEMBER under the list PASSES in a process of its own and holds
+    what it says against eager on every call and against ``allowed``."""
+    command = [sys.executable, "-c", SECOND_RUNS, member, passes]
+    ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    test.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+    said = json.loads(ran.stdout.strip().splitlines()[-1])
+    test.assertEqual(said["same"], [True] * 12, msg=str(said))
+    test.assertEqual(said["state"], [True] * 12, msg=str(said))
+    checks = [tuple(c) for c in said["put_in"]]
+    test.assertEqual(checks[:1], list(allowed[:1]), msg=str(said))
+    test.assertLessEqual(set(checks), set(allowed), msg=str(said))
+    why = ("wrote to it in place", "writes to an input", "the graph draws")
+    why += ("writes to the input", "a pass merged into the region")
+    why += ("writes to what it is handed", "differs from the version below")
+    for note in said["notes"]:
+        test.assertTrue(any(w in note for w in why), msg=note)
+    if not member.startswith("run_until"):
+        # (A value run_until refuses is an error the member's pass catches.)
+        left_out = any(not all(c) for c in checks) or member.startswith("swap_norm")
+        rows = any("not put in" in n for n in said["notes"])
+        test.assertEqual(rows, left_out, msg=str(said))
+    return said
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmSecondRuns(TestCase):
+    """A block pass that checks what it makes of a graph runs operators of
+    the graph a second time, on the traced run's own tensors
+    (``vm.swap_checked``, ``vm.run_until``, ``verify=True``). No such run
+    writes to a tensor the program can see, reads one in front of the
+    graph's last write to it or draws numbers: a kernel whose check would
+    is left out with a row in ``vm.explain``, a value that would need it is
+    refused, the versions are not compared; a kernel behind the write is
+    checked and put in. Each member is a module whose forward writes in one
+    of the ways a program can (an argument in place, a buffer, an ``out=``,
+    a view of an input, the statistics of a batch norm that trains, a
+    tensor the forward made itself, a part of a buffer that
+    ``torch.unsafe_chunk``, ``torch.unsafe_split`` or ``aten._unsafe_view``
+    made, whose schemas mark no alias, a buffer written from what was read
+    of it) or draws, under a list with a pass that
+    checks a ``torch.sin`` for the graph's sin and a ``torch.cos`` for its
+    cos; the later members change something between calls 7 and 8 and
+    between calls 9 and 10 (a shape, a dtype, the device, train and eval,
+    grad mode, autocast, a hook, a weight in place, replaced, loaded, an
+    input that is the weight's memory or the other input's) or call from
+    two threads at once. On every one of twelve calls the result and what
+    the forward wrote are eager's, under the default list, with the stores
+    pass in front and under the fast list (where what Inductor draws is not
+    eager's: ``draws`` is not run there). ``verify=True`` runs no version
+    again of a region that writes, draws, trains a batch norm or holds a
+    call that a cfg pass merged into it (the call is made once a call, as
+    eager makes it), and says so in a row; where the graph is pure it still
+    compares: a version that computes something else is dropped.
+    ``vm.swap`` leaves a batch norm that trains, checked or not, with a
+    row: its statistics move once a call."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("passes", ["default", "effects", "fast"])
+    @parametrize("member", list(SECOND_RUNS_MEMBERS))
+    def test_a_check_writes_nothing_the_program_sees(self, member, passes):
+        if passes == "fast" and member in SECOND_RUNS_NOT_FAST:
+            self.skipTest(SECOND_RUNS_NOT_FAST[member])
+        allowed = SECOND_RUNS_MEMBERS[member]
+        said = second_runs_child(self, member, passes, allowed)
+        if member != "out":
+            self.assertGreater(sum(said["ran"]), 0, msg=str(said))
+        if member == "verify_compares":
+            self.assertEqual(len(said["notes"]), 1, msg=str(said))
+            self.assertIn("differs from the version below", said["notes"][0])
+            other = [hits for passes, hits in said["versions"] if passes]
+            self.assertEqual(other, [0], msg=str(said))
+        elif member.startswith("verify"):
+            self.assertEqual(len(said["notes"]), 1, msg=str(said))
+            self.assertIn("verify: the versions are not run", said["notes"][0])
+        if member == "verify_merged_call":
+            self.assertIn("a pass merged into the region", said["notes"][0])
+        if member.startswith("swap_norm"):
+            self.assertEqual(len(said["notes"]), 1, msg=str(said))
+            self.assertIn("native_batch_norm writes to what", said["notes"][0])
+
+
+instantiate_parametrized_tests(TestVmSecondRuns)
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmSecondRunsDevices(TestCase):
+    """TestVmSecondRuns' module with a buffer written in place, moved to
+    the device between calls 7 and 8 and back between calls 9 and 10: the
+    trace on each device is checked on its own run's tensors."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize("passes", ["default", "effects", "fast"])
+    def test_a_check_after_a_move_writes_nothing(self, device, passes):
+        if torch.device(device).type != "cuda":
+            self.skipTest("the member moves its module to CUDA and back")
+        said = second_runs_child(self, "device", passes, ((True, True),))
+        self.assertGreater(sum(said["ran"]), 0, msg=str(said))
+
+
+instantiate_device_type_tests(TestVmSecondRunsDevices, globals())
 
 
 if __name__ == "__main__":

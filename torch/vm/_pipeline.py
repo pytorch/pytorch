@@ -30,6 +30,7 @@ from torch.vm import _guards
 from torch.vm._bound import bind_versions, BoundLowering
 from torch.vm._examples import Examples, raw
 from torch.vm._graph import (
+    _Again,
     below_autocast,
     copy_graph_module,
     data_reads,
@@ -256,7 +257,7 @@ class Pipeline:
                 v.run, as_traced = run_of(v.gm, gm)
                 taken_over = taken_over or not as_traced
         if self.verify:
-            self._verify(versions, inputs, report)
+            self._verify(versions, inputs, report, gm)
         return _dispatch(versions), report.const_read, taken_over
 
     def _apply(self, p, gm, input_types, inputs, report, stage="forward", last=False):
@@ -409,13 +410,31 @@ class Pipeline:
             keep_inference_input_mutations=True,
         )
 
-    def _verify(self, versions, inputs, report):
+    def _verify(self, versions, inputs, report, traced):
         """Compares each version with the one below on the traced run's inputs
         and drops those that differ (within their replacements' tolerances).
         They run as a region runs them: with autocast off (see
-        torch._rust_inductor._region_of_graph)."""
+        torch._rust_inductor._region_of_graph). The inputs are the
+        program's tensors after the traced run, and a version is run whole:
+        where the graph as traced has a node that cannot be run a second
+        time (it writes to a tensor of the program, draws numbers, or is a
+        call that a cfg pass merged into the region: _graph._Again),
+        nothing is compared, and a note says so. One version alone has
+        nothing to be compared with, and is not run."""
         from torch._rust_inductor import autocast_on
 
+        again = _Again(traced, inputs)
+        if again.left or again.same:
+            first = next(
+                n for n in traced.graph.nodes if n in again.left or n in again.same
+            )
+            why = again.left.get(first, "it writes to an input in place")
+            report.notes.append(
+                f"verify: the versions are not run a second time to be compared ({first.name}: {why})"
+            )
+            return
+        if len(versions) < 2:
+            return
         with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
             want = versions[0].run(*inputs)
             for v in versions[1:]:

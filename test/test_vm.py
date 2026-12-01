@@ -16,6 +16,7 @@ import functools
 import gc
 import inspect
 import math
+import operator
 import os
 import shutil
 import subprocess
@@ -12140,6 +12141,738 @@ class TestVmCaptureGivenUp(TestCase):
             sources += [inspect.getsource(getattr(found, n)) for n in helpers]
             self.assertTrue(any("capture_given_up(" in t for t in sources), msg=key)
             self.assertLessEqual(len(reason.split()), 6, msg=key)
+
+
+def checked_graph(build, *inputs, values=True):
+    """A graph of the operators ``build`` calls on its placeholders, as a
+    block pass is handed it: with the traced run's inputs and, unless
+    ``values`` is False, with a value recorded for every node as a traced
+    graph has one: the graph run once on tensors that have no data."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    g = torch.fx.Graph()
+    g.output(build(g, *[g.placeholder(f"t{i}") for i in range(len(inputs))]))
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    gm.meta["vm_example_inputs"] = list(inputs)
+
+    class Recorded(torch.fx.Interpreter):
+        def run_node(self, n):
+            out = super().run_node(n)
+            if n.op != "output":
+                n.meta["val"] = out
+            return out
+
+    if values:
+        with FakeTensorMode() as mode:
+            Recorded(gm).run(*[mode.from_tensor(t) for t in inputs])
+    return gm
+
+
+def checked_tail(g, first, second):
+    """``(sin(first * 2) * second).cos()``: a sin whose value does not
+    depend on ``second``, and a cos whose value does."""
+    aten = torch.ops.aten
+    sin = g.call_function(
+        aten.sin.default, (g.call_function(aten.mul.Tensor, (first, 2)),)
+    )
+    return g.call_function(
+        aten.cos.default, (g.call_function(aten.mul.Tensor, (sin, second)),)
+    )
+
+
+def checked_argument(g, t0, t1):
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return checked_tail(g, t1, t0)
+
+
+def checked_result_of_the_write(g, t0, t1):
+    return checked_tail(g, t1, g.call_function(torch.ops.aten.add_.Tensor, (t0, 1)))
+
+
+def checked_read_in_front(g, t0, t1):
+    out = checked_tail(g, t1, t0)
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return out
+
+
+def checked_read_between(g, t0, t1):
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return checked_read_in_front(g, t0, t1)
+
+
+def checked_copy_in_front(g, t0, t1):
+    copy = g.call_function(torch.ops.aten.clone.default, (t0,))
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return checked_tail(g, t1, copy)
+
+
+def checked_out(g, t0, t1):
+    g.call_function(torch.ops.aten.add.out, (t1, t1), {"out": t0})
+    return checked_tail(g, t1, t0)
+
+
+def checked_view(g, t0, t1):
+    row = g.call_function(torch.ops.aten.select.int, (t0, 0, 0))
+    g.call_function(torch.ops.aten.mul_.Tensor, (row, 2))
+    return checked_tail(g, t1, t0)
+
+
+def checked_view_in_front(g, t0, t1):
+    # The view is made in front of the write and read behind it.
+    row = g.call_function(torch.ops.aten.select.int, (t0, 0, 0))
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return checked_tail(g, t1, row)
+
+
+def checked_other_view(g, t0, t1, t2):
+    # t2 is a view of t0 that the program made: the write is seen in it.
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return checked_tail(g, t1, t2)
+
+
+def checked_other_view_in_front(g, t0, t1, t2):
+    out = checked_tail(g, t1, t2)
+    g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+    return out
+
+
+def checked_made(g, t0, t1):
+    made = g.call_function(torch.ops.aten.mul.Tensor, (t0, 3))
+    g.call_function(torch.ops.aten.add_.Tensor, (made, 1))
+    return checked_tail(g, t1, made)
+
+
+def checked_item(g, made):
+    """``made``, or its first item where the operator returns a list."""
+    returns = made.target._schema.returns
+    if str(returns[0].type) != "List[Tensor]":
+        return made
+    return g.call_function(operator.getitem, (made, 0))
+
+
+def checked_through(view, *args):
+    # A write through what ``view`` makes of the input, read behind it.
+    def build(g, t0, t1):
+        part = checked_item(g, g.call_function(view, (t0, *args)))
+        g.call_function(torch.ops.aten.mul_.Tensor, (part, 2))
+        return checked_tail(g, t1, t0)
+
+    return build
+
+
+def checked_through_in_front(g, t0, t1):
+    out = checked_tail(g, t1, t0)
+    part = checked_item(
+        g, g.call_function(torch.ops.aten.unsafe_chunk.default, (t0, 2))
+    )
+    g.call_function(torch.ops.aten.mul_.Tensor, (part, 2))
+    return out
+
+
+def checked_copy_of_itself(g, t0, t1):
+    # t0.copy_(t0 * 0.5 + t1): what is copied read t0 in front of the write.
+    aten = torch.ops.aten
+    half = g.call_function(aten.mul.Tensor, (t0, 0.5))
+    new = g.call_function(aten.add.Tensor, (half, t1))
+    return checked_tail(g, t1, g.call_function(aten.copy_.default, (t0, new)))
+
+
+def checked_masked_by_itself(g, t0, t1):
+    # t0.masked_fill_(t0 > 1, 0.25): the mask read t0 in front of the write.
+    aten = torch.ops.aten
+    mask = g.call_function(aten.gt.Scalar, (t0, 1.0))
+    g.call_function(aten.masked_fill_.Scalar, (t0, mask, 0.25))
+    return checked_tail(g, t1, t0)
+
+
+def checked_statistics(training):
+    def build(g, t0, t1, mean, var):
+        norm = torch.ops.aten.batch_norm.default
+        args = (t0, None, None, mean, var, training, 0.1, 1e-5, False)
+        return checked_tail(g, t1, g.call_function(norm, args))
+
+    return build
+
+
+def checked_dropout(train):
+    def build(g, t0, t1):
+        dropped = g.call_function(torch.ops.aten.dropout.default, (t0, 0.5, train))
+        return checked_tail(g, t1, dropped)
+
+    return build
+
+
+def checked_attention(**dropout):
+    def build(g, t0, t1):
+        attend = torch.ops.aten.scaled_dot_product_attention.default
+        return checked_tail(g, t1, g.call_function(attend, (t0, t0, t0), dropout))
+
+    return build
+
+
+def checked_drawn(g, t0, t1):
+    return checked_tail(g, t1, g.call_function(torch.ops.aten.rand_like.default, (t0,)))
+
+
+CHECKED_EARLY = "what the input t0 held before the graph wrote to it in place"
+CHECKED_DRAWN = "numbers the graph draws"
+# Per graph: its builder, how many inputs it has beside the two of
+# checked_tail, and what the row of the cos (whose value depends on the
+# second operand) says where it cannot be checked.
+CHECKED_GRAPHS = {
+    "argument_written_in_place": (checked_argument, 0, None),
+    "result_of_the_write": (checked_result_of_the_write, 0, None),
+    "read_in_front_of_the_write": (checked_read_in_front, 0, CHECKED_EARLY),
+    "read_between_two_writes": (checked_read_between, 0, CHECKED_EARLY),
+    "copy_made_in_front_of_the_write": (checked_copy_in_front, 0, CHECKED_EARLY),
+    "out": (checked_out, 0, None),
+    "view_of_an_input": (checked_view, 0, None),
+    "view_made_in_front_of_the_write": (checked_view_in_front, 0, None),
+    "another_view_of_the_input": (checked_other_view, 1, None),
+    "another_view_read_in_front": (checked_other_view_in_front, 1, CHECKED_EARLY),
+    "statistics_of_a_norm_that_trains": (
+        checked_statistics(True),
+        2,
+        "an operator that writes to the input t2 in place",
+    ),
+    "statistics_of_a_norm_that_does_not": (checked_statistics(False), 2, None),
+    "dropout_that_trains": (checked_dropout(True), 0, CHECKED_DRAWN),
+    "dropout_that_does_not": (checked_dropout(False), 0, None),
+    "attention_with_dropout": (checked_attention(dropout_p=0.5), 0, CHECKED_DRAWN),
+    "attention_without": (checked_attention(), 0, None),
+    "attention_with_dropout_of_zero": (checked_attention(dropout_p=0.0), 0, None),
+    "numbers_drawn": (checked_drawn, 0, CHECKED_DRAWN),
+    "tensor_the_graph_made": (checked_made, 0, None),
+    # Views whose schema marks no alias: the write is to the input.
+    "written_through_unsafe_chunk": (
+        checked_through(torch.ops.aten.unsafe_chunk.default, 2),
+        0,
+        None,
+    ),
+    "written_through_unsafe_split": (
+        checked_through(torch.ops.aten.unsafe_split.Tensor, 2),
+        0,
+        None,
+    ),
+    "written_through_unsafe_split_with_sizes": (
+        checked_through(torch.ops.aten.unsafe_split_with_sizes.default, [1, 3]),
+        0,
+        None,
+    ),
+    "written_through_unsafe_view": (
+        checked_through(torch.ops.aten._unsafe_view.default, [8, 4]),
+        0,
+        None,
+    ),
+    "written_through_chunk": (
+        checked_through(torch.ops.aten.chunk.default, 2),
+        0,
+        None,
+    ),
+    "read_in_front_of_a_write_through_unsafe_chunk": (
+        checked_through_in_front,
+        0,
+        CHECKED_EARLY,
+    ),
+    # A write that takes what was read of its own tensor in front of it.
+    "copied_from_itself": (checked_copy_of_itself, 0, None),
+    "masked_by_itself": (checked_masked_by_itself, 0, None),
+}
+# The graphs of CHECKED_GRAPHS that write to an input through a tensor a
+# node made: without recorded values the check does not know whose memory
+# that tensor is over.
+CHECKED_THROUGH = (
+    "view_of_an_input",
+    "tensor_the_graph_made",
+    "written_through_unsafe_chunk",
+    "written_through_unsafe_split",
+    "written_through_unsafe_split_with_sizes",
+    "written_through_unsafe_view",
+    "written_through_chunk",
+    "read_in_front_of_a_write_through_unsafe_chunk",
+)
+CHECKED_UNKNOWN = "of which no value is recorded"
+# Per overload of the operators the check takes for views (they read no
+# element of their argument: _graph._VIEWS): what it is handed behind the
+# tensor (a 4 x 8 float32; OTHER: a second tensor of that shape).
+CHECKED_OTHER = object()
+CHECKED_VIEWS = {
+    "alias": (),
+    "chunk": (2,),
+    "detach": (),
+    "diagonal": (),
+    "expand": ([2, 4, 8],),
+    "expand_as": (CHECKED_OTHER,),
+    "movedim.int": (0, 1),
+    "movedim.intlist": ([0], [1]),
+    "narrow": (0, 1, 2),
+    "permute": ([1, 0],),
+    "select.int": (0, 1),
+    "slice.Tensor": (0, 1, 3),
+    "split.Tensor": (2,),
+    "split.sizes": ([1, 3],),
+    "split_with_sizes": ([1, 3],),
+    "squeeze": (),
+    "squeeze.dim": (0,),
+    "squeeze.dims": ([0],),
+    "t": (),
+    "transpose.int": (0, 1),
+    "unbind.int": (),
+    "unflatten.int": (1, [2, 4]),
+    "unsqueeze": (0,),
+    "view": ([8, 4],),
+    "view.dtype": (torch.int32,),
+    "view_as": (CHECKED_OTHER,),
+}
+# The overload of a view's name that reads an element: its start.
+CHECKED_NOT_VIEWS = ("narrow.Tensor",)
+
+
+def checked_inputs(name, device):
+    """The traced run's tensors of a graph of CHECKED_GRAPHS."""
+    t0 = torch.rand(4, 8, device=device) + 0.5
+    t1 = torch.rand(4, 8, device=device)
+    more = CHECKED_GRAPHS[name][1]
+    if more == 1:
+        return [t0, t1, t0.view_as(t0)]
+    if more == 2:
+        return [t0, t1, torch.zeros(8, device=device), torch.ones(8, device=device)]
+    return [t0, t1]
+
+
+def checked_kernels(gm):
+    """torch.sin and torch.cos for the graph's sin and cos."""
+    targets = {"aten.sin.default": torch.sin, "aten.cos.default": torch.cos}
+    return [
+        vm.Kernel([n], targets[str(n.target)], (n.args[0],))
+        for n in gm.graph.nodes
+        if str(n.target) in targets
+    ]
+
+
+@unittest.skipUnless(HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmCheckedSwaps(TestCase):
+    """A pass that checks what it puts into a graph (``vm.swap_checked``,
+    ``vm.run_until``, ``vm.swap``) computes values of the graph a second
+    time, on the traced run's inputs: the program's own tensors. It runs no
+    operator again that writes to one of them (an argument written in
+    place, an ``out=``, a view of an input, the running statistics of a
+    normalization that trains), that reads one in front of the graph's
+    last write to it, or that draws numbers; a kernel whose check would
+    need one is left out with a row that says so, and a value that would
+    need one is refused. What reads a written input behind its last write
+    is run (it reads what the traced run read), and so is what the graph
+    writes into a tensor it made itself. Each graph here is built by hand,
+    with tensors in the place of the traced run's inputs: after the check
+    every one of them has the values and the version counter it had, and
+    the generators their state."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def unchanged(self, inputs, check):
+        before = [(t.clone(), t._version) for t in inputs]
+        cpu, cuda = torch.get_rng_state(), None
+        if inputs[0].is_cuda:
+            cuda = torch.cuda.get_rng_state(inputs[0].device)
+        out = check()
+        for t, (was, version) in zip(inputs, before):
+            self.assertEqual(t, was, atol=0, rtol=0)
+            self.assertEqual(t._version, version)
+        self.assertEqual(torch.get_rng_state(), cpu)
+        if cuda is not None:
+            self.assertEqual(torch.cuda.get_rng_state(inputs[0].device), cuda)
+        return out
+
+    @parametrize("name", list(CHECKED_GRAPHS))
+    def test_swap_checked_runs_nothing_again_that_the_program_sees(self, device, name):
+        build, _, row = CHECKED_GRAPHS[name]
+        inputs = checked_inputs(name, device)
+        gm = checked_graph(build, *inputs)
+        kernels = checked_kernels(gm)
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual([new is not None for new in put_in], [True, row is None])
+        targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertIn(torch.sin, targets)
+        self.assertEqual(torch.cos in targets, row is None)
+        notes = gm.meta.get("vm_notes", [])
+        if row is None:
+            self.assertEqual(list(notes), [])
+        else:
+            self.assertEqual(len(notes), 1)
+            self.assertIn("cos is not put in the place of cos", notes[0])
+            self.assertIn(row, notes[0])
+
+    @parametrize("name", list(CHECKED_GRAPHS))
+    def test_run_until_runs_nothing_again_that_the_program_sees(self, device, name):
+        build, _, row = CHECKED_GRAPHS[name]
+        inputs = checked_inputs(name, device)
+        gm = checked_graph(build, *inputs)
+        sin, cos = (k.nodes[0] for k in checked_kernels(gm))
+        got = self.unchanged(inputs, lambda: vm.run_until(gm, sin))
+        self.assertEqual(got, (inputs[1] * 2).sin(), atol=0, rtol=0)
+        if row is None:
+            self.unchanged(inputs, lambda: vm.run_until(gm, cos))
+            return
+        refused = "run_until cannot give cos_default's value: it .*" + row
+        with self.assertRaisesRegex(ValueError, refused):
+            self.unchanged(inputs, lambda: vm.run_until(gm, cos))
+
+    def test_a_written_input_has_its_value_behind_its_last_write(self, device):
+        inputs = checked_inputs("read_between_two_writes", device)
+        gm = checked_graph(checked_read_between, *inputs)
+        written, other = gm.graph.find_nodes(op="placeholder")
+        add = torch.ops.aten.add_.Tensor
+        first, last = (n for n in gm.graph.nodes if n.target is add)
+        self.assertIs(vm.run_until(gm, other), inputs[1])
+        for early in (written, first):
+            with self.assertRaisesRegex(ValueError, CHECKED_EARLY):
+                self.unchanged(inputs, lambda: vm.run_until(gm, early))
+        got = self.unchanged(inputs, lambda: vm.run_until(gm, last))
+        self.assertIs(got, inputs[0])
+
+    def test_a_kernel_in_the_place_of_a_write_is_left_out(self, device):
+        inputs = checked_inputs("argument_written_in_place", device)
+        gm = checked_graph(checked_argument, *inputs)
+        add = next(n for n in gm.graph.nodes if n.target is torch.ops.aten.add_.Tensor)
+        calls = []
+
+        def kernel(t):
+            calls.append(t)
+            return t.add_(1)
+
+        kernels = [vm.Kernel([add], kernel, (add.args[0],))]
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual(put_in, [None])
+        self.assertEqual(calls, [])
+        self.assertIn(add, list(gm.graph.nodes))
+        row = "it would stand for add__tensor, which writes"
+        self.assertIn(row, gm.meta["vm_notes"][0])
+
+    def test_nothing_runs_without_a_kernel_to_check(self, device):
+        inputs = checked_inputs("argument_written_in_place", device)
+        calls = []
+
+        def counted(t):
+            calls.append(t)
+            return t
+
+        def build(g, t0, t1):
+            g.call_function(torch.ops.aten.add_.Tensor, (t0, 1))
+            return checked_tail(g, g.call_function(counted, (t1,)), t0)
+
+        gm = checked_graph(build, *inputs)
+        del calls[:]
+        self.assertEqual(self.unchanged(inputs, lambda: vm.swap_checked(gm, [])), [])
+        add = next(n for n in gm.graph.nodes if n.target is torch.ops.aten.add_.Tensor)
+        writer = [vm.Kernel([add], torch.add, (add.args[0], 1))]
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, writer))
+        self.assertEqual(put_in, [None])
+        self.assertEqual(calls, [])
+
+    def test_a_lowered_graph_is_not_run_again(self, device):
+        inputs = checked_inputs("argument_written_in_place", device)
+        calls = []
+
+        def lowering(t0, t1):
+            calls.append(t0.add_(1))
+            return (t1,)
+
+        gm = vm.lower_to(checked_graph(checked_argument, *inputs), lowering)
+        self.assertEqual(self.unchanged(inputs, lambda: vm.swap_checked(gm, [])), [])
+        call = next(n for n in gm.graph.nodes if n.op == "call_function")
+        with self.assertRaisesRegex(ValueError, "lowered the graph to one call"):
+            self.unchanged(inputs, lambda: vm.run_until(gm, call))
+        self.assertEqual(calls, [])
+
+    def test_what_does_not_train_writes_and_draws_nothing(self, device):
+        # What the rule rests on: with the constant False for its training
+        # argument a normalization leaves its running statistics as they
+        # are and a dropout draws nothing; with True each does.
+        x = torch.rand(4, 8, device=device) + 0.5
+        aten = torch.ops.aten
+        norms = {
+            aten.batch_norm.default: lambda m, v, t: (
+                x,
+                None,
+                None,
+                m,
+                v,
+                t,
+                0.1,
+                1e-5,
+                False,
+            ),
+            aten.instance_norm.default: lambda m, v, t: (
+                x[None],
+                None,
+                None,
+                m[:4],
+                v[:4],
+                t,
+                0.1,
+                1e-5,
+                False,
+            ),
+            aten.native_batch_norm.default: lambda m, v, t: (
+                x,
+                None,
+                None,
+                m,
+                v,
+                t,
+                0.1,
+                1e-5,
+            ),
+            aten._batch_norm_impl_index.default: lambda m, v, t: (
+                x,
+                None,
+                None,
+                m,
+                v,
+                t,
+                0.1,
+                1e-5,
+                False,
+            ),
+        }
+        if torch.device(device).type == "cuda":
+            norms[aten.cudnn_batch_norm.default] = lambda m, v, t: (
+                x[:, :, None, None],
+                torch.ones(8, device=device),
+                torch.zeros(8, device=device),
+                m,
+                v,
+                t,
+                0.1,
+                1e-5,
+            )
+        for norm, args in norms.items():
+            for trains in (False, True):
+                mean, var = torch.zeros(8, device=device), torch.ones(8, device=device)
+                norm(*args(mean, var, trains))
+                written = bool((mean != 0).any()) or bool((var != 1).any())
+                self.assertEqual(written, trains, msg=f"{norm} {trains}")
+        drops = {
+            aten.dropout.default: lambda t: (x, 0.5, t),
+            aten.feature_dropout.default: lambda t: (x, 0.5, t),
+            aten.alpha_dropout.default: lambda t: (x, 0.5, t),
+            aten.feature_alpha_dropout.default: lambda t: (x, 0.5, t),
+            aten.native_dropout.default: lambda t: (x, 0.5, t),
+            aten.rrelu.default: lambda t: (-x, 0.1, 0.3, t),
+            aten.scaled_dot_product_attention.default: lambda t: (
+                x,
+                x,
+                x,
+                None,
+                0.5 * t,
+            ),
+            aten.rrelu_with_noise.default: lambda t: (
+                -x,
+                torch.zeros_like(x),
+                0.1,
+                0.3,
+                t,
+            ),
+        }
+        for drop, args in drops.items():
+            self.assertIn(torch.Tag.nondeterministic_seeded, drop.tags)
+            for trains in (False, True):
+                torch.manual_seed(0)
+                before = torch.rand(3, device=device)
+                torch.manual_seed(0)
+                drop(*args(trains))
+                drawn = not torch.equal(torch.rand(3, device=device), before)
+                self.assertEqual(drawn, trains, msg=f"{drop} {trains}")
+
+    @parametrize("check", [True, False])
+    @parametrize("training", [True, False])
+    def test_swap_leaves_a_norm_that_trains(self, device, training, check):
+        # swap runs the operators it replaced beside the kernel on a
+        # region's first calls: statistics would be updated twice a call.
+        # It leaves the run whatever ``check`` is, and says so in a row.
+        inputs = checked_inputs("statistics_of_a_norm_that_trains", device)
+        gm = checked_graph(checked_statistics(training), *inputs)
+        swap = vm.swap(["batch_norm"], lambda *values: values[0], check=check)
+        out = swap(gm, [])
+        norm = torch.ops.aten.batch_norm.default
+        self.assertEqual(any(n.target is norm for n in out.graph.nodes), training)
+        rows = list(gm.meta.get("vm_notes", []))
+        self.assertEqual(len(rows), 1 if training else 0)
+        if training:
+            self.assertIn("is not put in the place of batch_norm_default", rows[0])
+            self.assertIn("batch_norm_default writes to what it is handed", rows[0])
+
+    @parametrize("name", list(CHECKED_GRAPHS))
+    def test_without_recorded_values_no_memory_is_the_graphs_own(self, device, name):
+        # A graph none of whose nodes has a recorded value: every tensor a
+        # node made is taken to be over what the node was handed. Nothing
+        # the program sees is written or drawn again, and no kernel is put
+        # in that the check of the recorded graph leaves out.
+        build = CHECKED_GRAPHS[name][0]
+        inputs = checked_inputs(name, device)
+        recorded = checked_graph(build, *inputs)
+        with_values = vm.swap_checked(recorded, checked_kernels(recorded))
+        gm = checked_graph(build, *inputs, values=False)
+        kernels = checked_kernels(gm)
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        for bare, known in zip(put_in, with_values):
+            self.assertFalse(bare is not None and known is None)
+        rows = list(gm.meta.get("vm_notes", []))
+        self.assertEqual(len(rows), sum(new is None for new in put_in))
+        if name in CHECKED_THROUGH:
+            self.assertEqual(put_in, [None, None])
+            for row in rows:
+                self.assertIn(CHECKED_UNKNOWN, row)
+                self.assertIn("the input t0", row)
+        gm = checked_graph(build, *inputs, values=False)
+        for k in checked_kernels(gm):
+            try:
+                self.unchanged(inputs, lambda: vm.run_until(gm, k.nodes[0]))
+            except ValueError as e:
+                self.assertIn("run_until cannot give", str(e))
+                continue
+            self.assertNotIn(name, CHECKED_THROUGH)
+
+    def test_an_item_of_a_list_without_a_recorded_value(self, device):
+        # The item has a recorded value and the list it is taken out of
+        # has none: whose memory the item is over is not known.
+        inputs = checked_inputs("written_through_chunk", device)
+        build = CHECKED_GRAPHS["written_through_chunk"][0]
+        gm = checked_graph(build, *inputs)
+        chunk = next(n for n in gm.graph.nodes if "chunk" in str(n.target))
+        del chunk.meta["val"]
+        kernels = checked_kernels(gm)
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual([new is not None for new in put_in], [True, False])
+        self.assertIn(CHECKED_UNKNOWN, gm.meta["vm_notes"][0])
+        self.assertIn("through getitem", gm.meta["vm_notes"][0])
+
+    def test_an_input_without_a_recorded_value(self, device):
+        # The nodes have recorded values and an input has none: there is
+        # nothing to hold the storages of the nodes' values against.
+        inputs = checked_inputs("tensor_the_graph_made", device)
+        gm = checked_graph(checked_made, *inputs)
+        del next(iter(gm.graph.nodes)).meta["val"]
+        kernels = checked_kernels(gm)
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual(put_in, [None, None])
+        self.assertIn(CHECKED_UNKNOWN, gm.meta["vm_notes"][0])
+
+    def test_the_views_are_the_overloads_the_dispatcher_has(self, device):
+        from torch.vm._graph import _VIEWS
+
+        have = {
+            name.partition("::")[2]
+            for name in torch._C._dispatch_get_all_op_names()
+            if name.startswith("aten::")
+        }
+        have = {name for name in have if name.partition(".")[0] in _VIEWS}
+        self.assertEqual(have, {*CHECKED_VIEWS, *CHECKED_NOT_VIEWS})
+        self.assertEqual({name.partition(".")[0] for name in CHECKED_VIEWS}, _VIEWS)
+
+    def view_graph(self, name, device, start=None):
+        """``sin(view(t0) * 2)`` with ``t0.add_(1)`` between the view and the
+        product (``start``: ``sin(narrow(t0, 0, t2, 1) * 2)`` with
+        ``t2.add_(1)`` between, t2 holding ``start``), the tensors as a
+        traced run of it leaves them, and what that run handed the sin."""
+        aten = torch.ops.aten
+        packet, _, overload = name.partition(".")
+        view = getattr(getattr(aten, packet), overload or "default")
+        inputs = [torch.rand(4, 8, device=device) + 0.5 for _ in range(2)]
+        if start is not None:
+            inputs.append(torch.tensor(start, device=device))
+
+        def build(g, t0, t1, *more):
+            if more:
+                made = g.call_function(view, (t0, 0, more[0], 1))
+            else:
+                args = [t1 if a is CHECKED_OTHER else a for a in CHECKED_VIEWS[name]]
+                made = checked_item(g, g.call_function(view, (t0, *args)))
+            g.call_function(aten.add_.Tensor, (more[0] if more else t0, 1))
+            doubled = g.call_function(aten.mul.Tensor, (made, 2))
+            return g.call_function(aten.sin.default, (doubled,))
+
+        # (No value can be recorded for a narrow that reads its start.)
+        gm = checked_graph(build, *inputs, values=start is None)
+        handed = []
+
+        class Traced(torch.fx.Interpreter):
+            def run_node(self, n):
+                out = super().run_node(n)
+                if n.target is aten.mul.Tensor:
+                    handed.append(out.clone())
+                return out
+
+        Traced(gm).run(*inputs)
+        return gm, inputs, handed[0]
+
+    @parametrize("name", list(CHECKED_VIEWS))
+    def test_a_view_made_in_front_of_a_write_is_run(self, device, name):
+        # The check makes the view again behind the traced run's write: a
+        # view reads no element, so what reads it behind the write is
+        # handed what the traced run handed it.
+        gm, inputs, traced = self.view_graph(name, device)
+        seen = []
+
+        def kernel(x):
+            seen.append(x.clone())
+            return torch.sin(x)
+
+        sin = next(n for n in gm.graph.nodes if n.target is torch.ops.aten.sin.default)
+        kernels = [vm.Kernel([sin], kernel, (sin.args[0],))]
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertIsNotNone(put_in[0])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0], traced, atol=0, rtol=0)
+
+    @parametrize("start", [0, 3])
+    def test_a_narrow_that_reads_its_start_is_no_view(self, device, start):
+        # narrow.Tensor reads its start out of a tensor. With that tensor
+        # written behind it, the check's narrow would take another row
+        # than the traced run's (or none: a start past the end raises).
+        gm, inputs, _ = self.view_graph("narrow.Tensor", device, start)
+        seen = []
+        sin = next(n for n in gm.graph.nodes if n.target is torch.ops.aten.sin.default)
+        kernels = [vm.Kernel([sin], seen.append, (sin.args[0],))]
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual(put_in, [None])
+        self.assertEqual(seen, [])
+        early = "held before the graph wrote to it in place"
+        self.assertIn(early, gm.meta["vm_notes"][0])
+        with self.assertRaisesRegex(ValueError, early):
+            self.unchanged(inputs, lambda: vm.run_until(gm, sin))
+
+    def test_a_merged_call_is_not_made_again(self, device):
+        # A call that a cfg pass merged into a region is a node that calls
+        # no operator, and what it does it would do again.
+        import torch._rust_inductor as ri
+
+        inputs = checked_inputs("argument_written_in_place", device)
+        calls = []
+
+        def effect(t):
+            calls.append(t)
+            return t
+
+        merged = ri._effect(effect, ri.autocast_on())
+
+        def build(g, t0, t1):
+            return checked_tail(g, t1, g.call_function(merged, (t0,)))
+
+        gm = checked_graph(build, *inputs, values=False)
+        kernels = checked_kernels(gm)
+        put_in = self.unchanged(inputs, lambda: vm.swap_checked(gm, kernels))
+        self.assertEqual([new is not None for new in put_in], [True, False])
+        self.assertIn(
+            "a call that a pass merged into the region", gm.meta["vm_notes"][0]
+        )
+        cos = kernels[1].nodes[0]
+        with self.assertRaisesRegex(ValueError, "a pass merged into the region"):
+            vm.run_until(gm, cos)
+        self.assertEqual(calls, [])
+
+
+instantiate_device_type_tests(TestVmCheckedSwaps, globals())
 
 
 if __name__ == "__main__":
