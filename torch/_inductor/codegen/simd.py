@@ -6272,8 +6272,23 @@ class SIMDScheduling(BaseScheduling):
             nrw = coalesce_analysis.norm_read_writes
             split_run_vars = pw_coalesced & find_unmergeable_vars(nrw)
 
+        # A symbolic inner range that is merged with the outer vars into one tiled dim
+        # has to be recovered with a runtime (64-bit) div/mod, which also defeats
+        # Triton's divisibility specialization, so pointwise kernels prefer to split it.
+        symbolic_unmergeable_vars: OrderedSet[sympy.Symbol] = OrderedSet()
+        if reduction_numel == 1 and sympy_product(pw_ranges).free_symbols:
+            nrw = coalesce_analysis.norm_read_writes
+            symbolic_unmergeable_vars = find_unmergeable_vars(nrw)
+
+        def needs_symbolic_divmod(group: list[sympy.Symbol], i: int) -> bool:
+            return group[i] in symbolic_unmergeable_vars and bool(
+                sympy_product(ranges[u] for u in group[i:]).free_symbols
+            )
+
         def is_costly_merge(group: list[sympy.Symbol]) -> bool:
-            return len(group) > 1 and group[-1] in split_run_vars
+            return (len(group) > 1 and group[-1] in split_run_vars) or any(
+                needs_symbolic_divmod(group, i) for i in range(1, len(group))
+            )
 
         # score of a pointwise or reduction split
         scored_sub_split: dict[Any, _SubSplit] = {}
@@ -6396,7 +6411,7 @@ class SIMDScheduling(BaseScheduling):
         overlapping_iter_vars |= OrderedSet(
             iter_vars[i - 1]
             for i in range(1, len(iter_vars))
-            if iter_vars[i] in split_run_vars
+            if iter_vars[i] in split_run_vars or needs_symbolic_divmod(iter_vars, i)
         )
         for v in overlapping_iter_vars:
             score_split.append(

@@ -2511,6 +2511,59 @@ class TestTiling(TestCase):
         self.assertEqual(unmergeable(s1 * a + 7 * b + c), OrderedSet())
         self.assertEqual(unmergeable(2 * s1 * a + c), OrderedSet([c]))
 
+    @parametrize("pattern", ("cat", "gather", "bias"))
+    @parametrize("dynamic", (False, True))
+    @parametrize("coalesce", (False, True))
+    def test_symbolic_inner_dim_picks_2d(self, pattern, dynamic, coalesce):
+        # A 1-D kernel would split its index with a runtime div/mod by the symbolic inner size
+        if pattern == "cat":
+            inps = (torch.randn(64, 256), torch.randn(64, 13))
+
+            def f(x, y):
+                return torch.cat([x, y], 1) * 2
+
+        elif pattern == "gather":
+            inps = (torch.randn(512, 200), torch.randn(64, 200))
+            inps += (torch.randint(0, 64, (512,)),)
+
+            def f(b, w, idx):
+                return b + w[idx]
+
+        else:
+            inps = (torch.randn(512, 200), torch.randn(200))
+
+            def f(x, b):
+                return x + b
+
+        with inductor_config.patch({"triton.coalesce_tiling_analysis": coalesce}):
+            out, code = run_and_get_code(torch.compile(f, dynamic=dynamic), *inps)
+        if dynamic and coalesce:
+            FileCheck().check("ynumel").check_not("xindex // ks").run(code[0])
+        else:
+            FileCheck().check_not("ynumel").run(code[0])
+        self.assertEqual(out, f(*inps))
+
+    @parametrize("dynamic", (False, True))
+    @parametrize("coalesce", (False, True))
+    def test_strided_row_reduction_inner_hint(self, dynamic, coalesce):
+        # rows are contiguous along the reduction dim, but the row stride (symbolic when
+        # dynamic) makes the deps non-contiguous; the tiling scores upgrade it to INNER
+        def f(x, w, b):
+            return F.layer_norm(x[:, :1024], (1024,), w, b)
+
+        inps = (torch.randn(16384, 1040), torch.randn(1024), torch.randn(1024))
+        with inductor_config.patch({"triton.coalesce_tiling_analysis": coalesce}):
+            out, code = run_and_get_code(torch.compile(f, dynamic=dynamic), *inps)
+        if coalesce:
+            FileCheck().check("ReductionHint.INNER").check("def triton_per_").run(
+                code[0]
+            )
+        else:
+            FileCheck().check("ReductionHint.DEFAULT").check("def triton_red_").run(
+                code[0]
+            )
+        self.assertEqual(out, f(*inps))
+
 
 class TestSplitIterationRanges(MockSchedulerTest):
     """Unit tests for SIMDKernel._split_iteration_ranges."""
