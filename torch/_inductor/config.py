@@ -2894,6 +2894,17 @@ class aot_inductor:
     # raises. See AOTI_CUDA_GRAPH_IO_STATIC_INPUTS in aoti_runtime/interface.h.
     cudagraphs: bool = False
 
+    # Requires cudagraphs. Also generates what the update-addresses CUDA graph
+    # I/O mode needs: graphs captured on one set of inputs replay on inputs of
+    # the same layouts at other addresses, after AOTI points the captured
+    # Triton kernels at them, with no copies. Shapes are fixed per captured
+    # graph; addresses may change; outputs stay valid only until the model
+    # instance's next call. Models in which a library call reads or writes an
+    # input still compile, for the other modes, but can't select this one. Also
+    # allows models that mutate inputs, which then can't use copy mode. See
+    # AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES in aoti_runtime/interface.h.
+    cudagraphs_update_addresses: bool = False
+
     # flag to force weight to be appended to the shared library and mapped by the runtime
     # rather than embedded into the data section. Needed to support 1B+ parameter models
     force_mmap_weights: bool = False

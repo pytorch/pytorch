@@ -1803,16 +1803,19 @@ class AOTInductorModelBase {
     AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
   }
 
-  // Static-inputs mode: runs the model eagerly once on the inputs and captures
-  // a CUDA graph on them; see
+  // Static-inputs mode, or the update-addresses mode given the model's
+  // _update_input_addresses: runs the model eagerly once on the inputs and
+  // captures a CUDA graph on them; see
   // AOTInductorModelContainerCaptureCudaGraphsOnInstance.
   void capture_cuda_graphs_with_static_inputs(
       AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
                                        // handles are stolen; the array itself
                                        // is borrowed
       DeviceStreamType stream,
-      AOTIProxyExecutorHandle proxy_executor) {
-    auto& manager = cuda_graph_manager(std::nullopt, /*static_inputs=*/true);
+      AOTIProxyExecutorHandle proxy_executor,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    auto& manager = cuda_graph_manager(
+        std::nullopt, /*static_inputs=*/true, update_input_addresses);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
     auto borrowed_inputs = borrow(inputs);
@@ -1825,8 +1828,9 @@ class AOTInductorModelBase {
     AOTI_RUNTIME_CUDA_CHECK(cudaEventRecord(*run_finished_, stream));
   }
 
-  // Static-inputs mode: replays the CUDA graph captured on the inputs; see
-  // AOTInductorModelContainerRunWithCudaGraphsOnInstance.
+  // Static-inputs mode, or the update-addresses mode given the model's
+  // _update_input_addresses: replays the CUDA graph captured for the inputs;
+  // see AOTInductorModelContainerRunWithCudaGraphsOnInstance.
   void run_with_static_input_cuda_graphs(
       AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
                                        // handles are stolen; the array itself
@@ -1835,8 +1839,10 @@ class AOTInductorModelBase {
                                         // AtenTensorHandle; handles will be
                                         // stolen by the caller; the array
                                         // itself is borrowed
-      DeviceStreamType stream) {
-    auto& manager = cuda_graph_manager(std::nullopt, /*static_inputs=*/true);
+      DeviceStreamType stream,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    auto& manager = cuda_graph_manager(
+        std::nullopt, /*static_inputs=*/true, update_input_addresses);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
     auto borrowed_inputs = borrow(inputs);
@@ -2561,7 +2567,9 @@ class AOTInductorModelBase {
   // and again if a manager of the other I/O mode holds no graphs yet.
   CudaGraphManager& cuda_graph_manager(
       std::optional<int64_t> max_graphs,
-      bool static_inputs) {
+      bool static_inputs,
+      const CudaGraphUpdateFn& update_input_addresses = nullptr) {
+    bool update_addresses = static_cast<bool>(update_input_addresses);
     AOTI_RUNTIME_CHECK(
         cudagraphs_,
         "Running as CUDA graphs requires compiling the model with "
@@ -2572,7 +2580,8 @@ class AOTInductorModelBase {
       run_finished_.emplace(run_finished);
     }
     if (cudagraph_manager_ &&
-        cudagraph_manager_->static_inputs() != static_inputs) {
+        (cudagraph_manager_->static_inputs() != static_inputs ||
+         cudagraph_manager_->update_addresses() != update_addresses)) {
       AOTI_RUNTIME_CHECK(
           cudagraph_manager_->num_graphs() == 0,
           "The CUDA graph I/O mode can't change once graphs are captured");
@@ -2584,6 +2593,8 @@ class AOTInductorModelBase {
         options.max_graphs = *max_graphs;
       }
       options.static_inputs = static_inputs;
+      options.update_addresses = update_addresses;
+      options.update_input_addresses = update_input_addresses;
       // Created, and destroyed, only here, so models compiled without
       // aot_inductor.cudagraphs don't reference the CUDA graph shim
       // functions through ~CudaGraphManager.

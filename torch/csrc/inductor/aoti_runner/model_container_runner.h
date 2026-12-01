@@ -47,6 +47,10 @@ class TORCH_API AOTIModelContainerRunner {
   // AOTI_CUDA_GRAPH_IO_STATIC_INPUTS for the contract. Must be called before
   // any graph is captured.
   void set_static_inputs(bool static_inputs);
+  // Selects the update-addresses CUDA graph I/O mode instead, in which graphs
+  // replay on inputs of the captured layouts at any address; see
+  // AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES for the contract.
+  void set_update_addresses(bool update_addresses);
   // Captures model instance `instance`'s CUDA graph on these inputs; see
   // AOTInductorModelContainerCaptureCudaGraphsOnInstance.
   void capture_cuda_graphs_on_instance(
