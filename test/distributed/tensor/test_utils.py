@@ -22,6 +22,7 @@ from torch.distributed.tensor import DeviceMesh, distribute_tensor, DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._ops.utils import (
     is_tensor_evenly_shardable,
+    is_tensor_evenly_shardable_on_dim,
     is_tensor_shardable,
 )
 from torch.distributed.tensor._utils import (
@@ -2267,6 +2268,51 @@ class TestIsTensorShardable(LocalTensorTestBase):
         spec = self._create_spec((4, 2), [_StridedShard(0, split_factor=3), Shard(0)])
         # not evenly shardable now because of the split_factor
         self.assertFalse(is_tensor_evenly_shardable([16, 8], spec))
+
+    def test_is_tensor_evenly_shardable_on_dim(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        spec = self._create_spec((2, 2), [_StridedShard(0, split_factor=2), Shard(0)])
+        # Every rank holds 3 of 12 rows, but 3, 3, 2 and 2 of 10 rows. An
+        # unbacked size counts as uneven unless it is provably divisible, as
+        # 4 * u0 is.
+        self.assertTrue(is_tensor_evenly_shardable_on_dim([12, 4], spec, 0))
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([10, 4], spec, 0))
+        u0 = ShapeEnv().create_unbacked_symint()
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([u0, 4], spec, 0))
+        self.assertTrue(is_tensor_evenly_shardable_on_dim([4 * u0, 4], spec, 0))
+
+        # Only the split_factor check rejects 6 rows on 2 ranks (the 4 and 2
+        # rows that flattening 3 sharded columns gives) and 12 rows behind a
+        # Shard(0) (4 and 2 rows per rank). 4 * u0 rows on three mesh dims
+        # pass it but leave every other rank empty for u0 = 1; only the final
+        # check catches that, and an unprovably divisible u0 on Shard(0).
+        spec = self._create_spec((2,), [_StridedShard(0, split_factor=2)])
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([6, 4], spec, 0))
+        spec = self._create_spec((2, 2), [Shard(0), _StridedShard(0, split_factor=2)])
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([12, 4], spec, 0))
+        placements = [_StridedShard(0, split_factor=2), Shard(0), Shard(0)]
+        spec = self._create_spec((2, 2, 2), placements)
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([4 * u0, 4], spec, 0))
+        spec = self._create_spec((4,), [Shard(0)])
+        self.assertFalse(is_tensor_evenly_shardable_on_dim([u0, 4], spec, 0))
+
+    def test_mean_evenness_with_runtime_assert(self):
+        from torch.distributed.tensor._ops._math_ops import (
+            _is_spec_evenly_sharded_on_dim,
+        )
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # torch._check(u0 % 8 == 0) proves that every rank holds u0 / 4 rows,
+        # but ShapeEnv cannot derive u0 % 4 == 0 from it, so mean's check has
+        # to accept the stricter divisor that the runtime assert proves.
+        u0 = ShapeEnv().create_unbacked_symint()
+        torch._check(u0 % 8 == 0)
+        mesh = init_device_mesh("cpu", (2, 2))
+        placements = (_StridedShard(0, split_factor=2), Shard(0))
+        meta = TensorMeta(torch.Size([u0, 4]), (4, 1), torch.float32)
+        spec = DTensorSpec(mesh, placements, tensor_meta=meta)
+        self.assertTrue(_is_spec_evenly_sharded_on_dim(spec, 0))
 
 
 UtilTestWithLocalTensor = create_local_tensor_test_class(

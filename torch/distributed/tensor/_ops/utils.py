@@ -278,7 +278,13 @@ def is_tensor_evenly_shardable(shape: Sequence[int], spec: DTensorSpec) -> bool:
 def is_tensor_evenly_shardable_on_dim(
     shape: Sequence[int], spec: DTensorSpec, dim: int
 ) -> bool:
-    """Check if the shape is evenly shardable according to the spec on dim."""
+    """Check if the shape is evenly shardable according to the spec on dim.
+
+    If True, every rank holds the same number of elements on dim. Unbacked
+    sizes that cannot be shown to be divisible count as uneven.
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
+
     dim = normalize_dim(dim, len(shape))
 
     num_shards = 1
@@ -286,16 +292,16 @@ def is_tensor_evenly_shardable_on_dim(
         if _is_shard_like(placement) and placement.dim == dim:
             num_shards *= spec.mesh.size(i)
             if isinstance(placement, _StridedShard):
-                # _StridedShard._split_tensor first chunks into split_factor
-                # groups, then into num_shards within each group, so the dim
-                # must be divisible by the product of both.  This is stricter
-                # than the final num_shards check and implies it.  Note:
-                # num_shards already includes spec.mesh.size(i) from this
-                # iteration, so the check covers the full shard count.
-                if cast(Any, shape[dim]) % (placement.split_factor * num_shards) != 0:
+                # _StridedShard._split_tensor cuts the local dim into
+                # split_factor groups of mesh.size(i) chunks. If the earlier
+                # mesh dims split dim evenly, all chunks are equal when
+                # split_factor * num_shards divides shape[dim]; later mesh dims
+                # are checked by the rest of the loop and the final return.
+                num_chunks = placement.split_factor * num_shards
+                if not guard_or_false(cast(Any, shape[dim]) % num_chunks == 0):
                     return False
 
-    return shape[dim] % num_shards == 0
+    return guard_or_false(shape[dim] % num_shards == 0)
 
 
 def is_tensor_dim_sharded(spec: DTensorSpec, dim: int) -> bool:

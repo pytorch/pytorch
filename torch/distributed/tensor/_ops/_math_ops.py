@@ -38,7 +38,7 @@ from torch.distributed.tensor.placement_types import (
     Replicate,
     Shard,
 )
-from torch.fx.experimental.symbolic_shapes import guard_or_false
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 
 aten = torch.ops.aten
@@ -501,17 +501,21 @@ def linear_reduction_single_dim_strategy(
 
 
 def _is_spec_evenly_sharded_on_dim(spec: DTensorSpec, dim: int) -> bool:
-    shape = spec.shape
-    dim = normalize_dim(dim, len(shape))
-
-    num_shards = 1
-    for mesh_dim, placement in enumerate(spec.placements):
-        if _is_shard_like(placement) and placement.dim == dim:
-            num_shards *= spec.mesh.size(mesh_dim)
-            if isinstance(placement, _StridedShard):
-                num_shards *= placement.split_factor
-
-    return guard_or_false(cast(Any, shape[dim]) % num_shards == 0)
+    """Return True only if every rank holds the same number of elements on dim."""
+    dim = normalize_dim(dim, spec.ndim)
+    # The product of every mesh size and split_factor on dim is a stricter
+    # divisor than the ones is_tensor_evenly_shardable_on_dim checks, and
+    # ShapeEnv can prove it from a torch._check (e.g. u0 % 8 == 0 for
+    # [_StridedShard(0, split_factor=2), Shard(0)] on a 2 x 2 mesh) without
+    # deriving u0 % 4 == 0. Checking it statically first installs no guard.
+    divisor = math.prod(
+        spec.mesh.size(i) * (p.split_factor if isinstance(p, _StridedShard) else 1)
+        for i, p in enumerate(spec.placements)
+        if _is_shard_like(p) and p.dim == dim
+    )
+    if statically_known_true(cast(Any, spec.shape[dim]) % divisor == 0):
+        return True
+    return is_tensor_evenly_shardable_on_dim(spec.shape, spec, dim)
 
 
 def _mean_full_mesh_strategy_filter(

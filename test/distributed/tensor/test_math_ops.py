@@ -28,6 +28,7 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
     SequenceParallel,
 )
+from torch.distributed.tensor.placement_types import _StridedShard
 from torch.overrides import TorchFunctionMode
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
@@ -676,6 +677,37 @@ class DistMathOpsTest(DTensorContinuousTestBase):
     @skip_unless_torch_gpu
     def test_mean(self):
         self.linear_op_reductions("mean")
+
+    @with_comms
+    @skip_if_lt_x_gpu(4, allow_cpu=True)
+    def test_mean_strided_shard(self):
+        mesh = init_device_mesh(self.device_type, (2, 2))
+        placements = (_StridedShard(0, split_factor=2), Shard(0))
+        # With 12 rows every rank holds 3 rows, so mean keeps Partial("avg")
+        # without comms. With 10 rows the ranks hold 3, 3, 2 and 2 rows, so
+        # averaging the local means would be wrong and the input is replicated.
+        for rows, even in ((12, True), (10, False)):
+            tensor = torch.randn(rows, 4, device=self.device_type)
+            replicated = distribute_tensor(tensor, mesh, [Replicate(), Replicate()])
+            dtensor = replicated.redistribute(mesh, placements)
+            with CommDebugMode() as comm_mode:
+                out = dtensor.mean(0)
+            if even:
+                self.assertEqual(out.placements, (Partial("avg"), Partial("avg")))
+                self.assertEqual(comm_mode.get_total_counts(), 0)
+            else:
+                self.assertEqual(out.placements, (Replicate(), Replicate()))
+            self.assertEqual(out.full_tensor(), tensor.mean(0))
+
+        # Flattening 3 columns sharded over 2 ranks gives a _StridedShard
+        # with 4 and 2 elements per rank, so mean has to replicate it as
+        # well; averaging the two local means would give 2.75, not 2.5.
+        tensor = torch.arange(6.0, device=self.device_type).view(2, 3)
+        flat = distribute_tensor(tensor, mesh, [Replicate(), Shard(1)]).flatten()
+        self.assertEqual(flat.placements[1], _StridedShard(0, split_factor=2))
+        out = flat.mean()
+        self.assertEqual(out.placements, (Replicate(), Replicate()))
+        self.assertEqual(out.full_tensor(), tensor.mean())
 
     # TODO: forward test can be removed once test_softmax_with_bwd passes on CPU
     @with_comms
