@@ -916,6 +916,35 @@ class TestOptimRenewed(TestCase):
     def test_foreach_matches_forloop(self, device, dtype, optim_info):
         self._test_derived_optimizers(device, dtype, optim_info, "foreach")
 
+    @parametrize("shape", [(4, 4), (4,)])
+    def test_adafactor_default_eps1_mixed_dtype_param_group(self, device, shape):
+        def step(param_dtypes, foreach):
+            params = [
+                torch.ones(shape, device=device, dtype=dt, requires_grad=True)
+                for dt in param_dtypes
+            ]
+            for p in params:
+                p.grad = torch.full_like(p, 1e-4)
+            torch.optim.Adafactor(params, lr=0.1, foreach=foreach).step()
+            return {p.dtype: p.detach() for p in params}
+
+        # eps1 defaults to the eps of each param dtype, so sharing a param group
+        # must give the same result as optimizing each dtype on its own.
+        expected = {}
+        for dt in (torch.bfloat16, torch.float32):
+            expected.update(step([dt], foreach=False))
+        self.assertNotEqual(expected[torch.float32], expected[torch.bfloat16].float())
+
+        for param_dtypes in (
+            [torch.bfloat16, torch.float32],
+            [torch.float32, torch.bfloat16],
+        ):
+            forloop = step(param_dtypes, foreach=False)
+            foreach = step(param_dtypes, foreach=True)
+            for dt in param_dtypes:
+                self.assertEqual(forloop[dt], expected[dt], atol=0, rtol=0)
+                self.assertEqual(foreach[dt], forloop[dt])
+
     @onlyAccelerator
     @skipMPS
     @deviceCountAtLeast(2)
