@@ -2938,12 +2938,11 @@ ExprPtr SimplifierUnderContext::mutate(const IfThenElsePtr& v) {
   ExprPtr true_val = v->true_value();
   ExprPtr false_val = v->false_value();
 
-  // Normalize the predicate without restarting the context pass on its subtree.
-  // The outer polynomial pass handles arithmetic in the branch values.
   auto simplified_condition =
       simplifyArithmetic(condition->accept_mutator(this));
-  auto simplified_true_val = true_val->accept_mutator(this);
-  auto simplified_false_val = false_val->accept_mutator(this);
+  auto simplified_true_val = simplifyArithmetic(true_val->accept_mutator(this));
+  auto simplified_false_val =
+      simplifyArithmetic(false_val->accept_mutator(this));
   if (simplified_condition->isConstant()) {
     return immediateAs<int>(simplified_condition) ? simplified_true_val
                                                   : simplified_false_val;
@@ -2967,8 +2966,8 @@ ExprPtr SimplifierUnderContext::mutate(const CompareSelectPtr& v) {
 
   auto simplified_lhs = simplifyArithmetic(lhs->accept_mutator(this));
   auto simplified_rhs = simplifyArithmetic(rhs->accept_mutator(this));
-  auto simplified_ret1 = ret1->accept_mutator(this);
-  auto simplified_ret2 = ret2->accept_mutator(this);
+  auto simplified_ret1 = simplifyArithmetic(ret1->accept_mutator(this));
+  auto simplified_ret2 = simplifyArithmetic(ret2->accept_mutator(this));
 
   ExprPtr simplified_cmp_select_expr = nullptr;
   if ((simplified_lhs == lhs) && (simplified_rhs == rhs) &&

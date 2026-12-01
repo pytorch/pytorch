@@ -44,7 +44,7 @@ TEST(TETest, RemoveProfiling) {
 TEST(TETest, SimplifyNestedConditionalExpressions) {
   using namespace tensorexpr;
   const VarHandle x("x", kInt);
-  constexpr int depth = 20;
+  constexpr int depth = 100;
   ExprHandle expr = IntImm::make(-1);
   for (int i = depth - 1; i >= 0; --i) {
     const auto key = IntImm::make(i);
@@ -72,8 +72,12 @@ TEST(TETest, SimplifyConditionalWithEqualExpandedBranches) {
   const auto minus_one = IntImm::make(-1);
   const auto expr = IfThenElse::make(
       condition, Mul::make(minus_one, Mul::make(minus_one, x)), x);
-  auto simplified = IRSimplifier::simplify(expr);
-  EXPECT_EQ(simplified.node(), x.node());
+
+  EXPECT_EQ(IRSimplifier::simplify(expr).node(), x.node());
+  const auto difference = IRSimplifier::simplify(Sub::make(expr, x));
+  const auto zero = to<IntImm>(difference.node());
+  ASSERT_TRUE(zero);
+  EXPECT_EQ(zero->value(), 0);
 }
 
 TEST(TETest, SimplifyConditionalUsingLoopBounds) {
