@@ -513,6 +513,23 @@ void AOTIModelContainerRunner::set_static_inputs(bool static_inputs) {
   });
 }
 
+void AOTIModelContainerRunner::set_update_addresses(bool update_addresses) {
+  TORCH_CHECK(
+      model_so_ != nullptr,
+      "CUDA graphs are unavailable for custom AOTI device runners");
+  TORCH_CHECK(
+      !update_addresses || !run_single_threaded_,
+      "update_addresses isn't supported when run_single_threaded is true");
+  TORCH_CHECK(
+      set_cuda_graph_io_mode_func_ != nullptr, kStaticInputsUnavailable);
+  call_model("set_cuda_graph_io_mode_func_(...)", [&] {
+    return set_cuda_graph_io_mode_func_(
+        container_handle_,
+        update_addresses ? AOTI_CUDA_GRAPH_IO_UPDATE_ADDRESSES
+                         : AOTI_CUDA_GRAPH_IO_COPY);
+  });
+}
+
 void AOTIModelContainerRunner::capture_cuda_graphs_on_instance(
     size_t instance,
     const std::vector<at::Tensor>& inputs,

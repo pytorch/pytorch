@@ -17,7 +17,10 @@ class TORCH_API AOTIModelPackageLoader {
       const bool use_stream_affinity = false,
       // Runs the model as CUDA graphs on static inputs; see
       // AOTIModelContainerRunner::set_static_inputs().
-      const bool static_inputs = false);
+      const bool static_inputs = false,
+      // Or on inputs that keep their layouts but may move; see
+      // AOTIModelContainerRunner::set_update_addresses().
+      const bool update_addresses = false);
   ~AOTIModelPackageLoader();
 
   AOTIModelContainerRunner* get_runner();

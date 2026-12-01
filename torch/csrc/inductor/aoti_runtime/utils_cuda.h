@@ -203,15 +203,21 @@ class AOTICudaMemPool {
 // harmless there, since the graph is discarded.
 class AOTICudaGraph {
  public:
-  AOTICudaGraph() : graph_(nullptr, delete_cuda_graph) {
+  // keep_graph keeps the captured cudaGraph_t, for raw_graph() and
+  // instantiate().
+  explicit AOTICudaGraph(bool keep_graph = false)
+      : graph_(nullptr, delete_cuda_graph), keep_graph_(keep_graph) {
     CUDAGraphHandle ptr = nullptr;
     AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_create_cuda_graph(
-        /*keep_graph=*/0, /*num_rng_states=*/0, &ptr));
+        /*keep_graph=*/keep_graph ? 1 : 0, /*num_rng_states=*/0, &ptr));
     graph_.reset(ptr);
   }
 
   ~AOTICudaGraph() {
     end_open_capture();
+    if (exec_ != nullptr) {
+      (void)cudaGraphExecDestroy(exec_);
+    }
   }
 
   AOTICudaGraph(const AOTICudaGraph&) = delete;
@@ -234,14 +240,51 @@ class AOTICudaGraph {
     AOTI_RUNTIME_CHECK(
         capture_stream_ != nullptr, "AOTICudaGraph: no capture to end");
     AOTICudaStreamGuard guard(capture_stream_, device_index_);
+    // The graph being captured is the one the shim keeps.
+    cudaGraph_t captured = nullptr;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+#ifndef USE_ROCM
+    if (keep_graph_ &&
+        cudaStreamGetCaptureInfo(
+            capture_stream_, &status, nullptr, &captured) != cudaSuccess) {
+      captured = nullptr;
+      (void)cudaGetLastError();
+    }
+#endif
     // Called once per capture, as the shim requires, even if it fails.
     capture_stream_ = nullptr;
     AOTI_TORCH_ERROR_CODE_CHECK(
         aoti_torch_cuda_graph_capture_end(graph_.get()));
+    raw_graph_ = captured;
+  }
+
+  // With keep_graph, after capture_end(): the captured graph.
+  cudaGraph_t raw_graph() const {
+    return raw_graph_;
+  }
+
+  // With keep_graph: instantiates an exec of the captured graph, which
+  // replay() launches from then on, so the caller can update its nodes.
+  cudaGraphExec_t instantiate() {
+    AOTI_RUNTIME_CHECK(raw_graph_ != nullptr, "AOTICudaGraph: no kept graph");
+    AOTI_RUNTIME_CUDA_CHECK(cudaGraphInstantiateWithFlags(
+        &exec_,
+        raw_graph_,
+        cudaGraphInstantiateFlagAutoFreeOnLaunch |
+            cudaGraphInstantiateFlagUseNodePriority));
+    return exec_;
   }
 
   void replay() {
-    AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_cuda_graph_replay(graph_.get()));
+    if (exec_ == nullptr) {
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_cuda_graph_replay(graph_.get()));
+      return;
+    }
+    void* stream = nullptr;
+    AOTI_TORCH_ERROR_CODE_CHECK(
+        aoti_torch_get_current_cuda_stream(device_index_, &stream));
+    AOTI_RUNTIME_CUDA_CHECK(
+        cudaGraphLaunch(exec_, static_cast<cudaStream_t>(stream)));
   }
 
  private:
@@ -269,6 +312,9 @@ class AOTICudaGraph {
   }
 
   std::unique_ptr<CUDAGraphOpaque, DeleterFnPtr> graph_;
+  bool keep_graph_;
+  cudaGraph_t raw_graph_ = nullptr;
+  cudaGraphExec_t exec_ = nullptr;
   cudaStream_t capture_stream_ = nullptr;
   int32_t device_index_ = 0;
 };
