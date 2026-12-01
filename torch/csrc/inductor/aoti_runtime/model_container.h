@@ -304,6 +304,10 @@ class AOTInductorModelContainer {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor) {
     AOTI_RUNTIME_CHECK(max_graphs_env_.error.empty(), max_graphs_env_.error);
+    AOTI_RUNTIME_CHECK(
+        !static_inputs_,
+        "In the static-inputs CUDA graph I/O mode, the model runs as CUDA "
+        "graphs only on a given instance");
     // The checkout and its completion event can't be captured.
     AOTI_RUNTIME_CHECK(
         !is_stream_capturing(stream),
@@ -328,6 +332,38 @@ class AOTInductorModelContainer {
       }
       mark_captured();
     });
+  }
+
+  // See AOTInductorModelContainerSetCudaGraphIOMode.
+  void set_cuda_graph_io_mode(int32_t io_mode) {
+    AOTI_RUNTIME_CHECK(
+        io_mode == AOTI_CUDA_GRAPH_IO_COPY ||
+            io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS,
+        "Unknown CUDA graph I/O mode " + std::to_string(io_mode));
+    AOTI_RUNTIME_CHECK(
+        !captured_cuda_graphs_,
+        "The CUDA graph I/O mode can't change once graphs are captured");
+    static_inputs_ = io_mode == AOTI_CUDA_GRAPH_IO_STATIC_INPUTS;
+  }
+
+  // See AOTInductorModelContainerCaptureCudaGraphsOnInstance.
+  void capture_cuda_graphs_on_instance(
+      size_t instance,
+      AtenTensorHandle* input_handles, // array of input AtenTensorHandle;
+                                       // handles are stolen; the array itself
+                                       // is borrowed
+      DeviceStreamType stream,
+      AOTIProxyExecutorHandle proxy_executor) {
+    check_static_inputs_call(instance, stream);
+    run_on_available_model(
+        stream,
+        proxy_executor,
+        [&](const auto& lease) {
+          lease->capture_cuda_graphs_with_static_inputs(
+              input_handles, stream, proxy_executor);
+          captured_cuda_graphs_ = true;
+        },
+        instance);
   }
 #endif // USE_CUDA
 
@@ -1068,6 +1104,27 @@ class AOTInductorModelContainer {
         "graphs");
   }
   std::atomic<bool> captured_cuda_graphs_{false};
+  // AOTI_CUDA_GRAPH_IO_STATIC_INPUTS rather than AOTI_CUDA_GRAPH_IO_COPY.
+  std::atomic<bool> static_inputs_{false};
+
+#ifdef USE_CUDA
+  void check_static_inputs_call(size_t instance, DeviceStreamType stream) {
+    AOTI_RUNTIME_CHECK(
+        static_inputs_,
+        "CUDA graphs on a given instance require the static-inputs CUDA graph "
+        "I/O mode; see AOTInductorModelContainerSetCudaGraphIOMode");
+    AOTI_RUNTIME_CHECK(
+        instance < pool_.size(),
+        "Model instance " + std::to_string(instance) +
+            " doesn't exist; the container has " +
+            std::to_string(pool_.size()));
+    // The checkout and its completion event can't be captured.
+    AOTI_RUNTIME_CHECK(
+        !is_stream_capturing(stream),
+        "CUDA graphs on a given instance can't be captured or run inside a "
+        "CUDA graph capture");
+  }
+#endif // USE_CUDA
 
   // Folds the active constants if their state is INITIALIZED (after the .so
   // constants load, an update of the active buffer, or a swap to an updated
@@ -1077,12 +1134,14 @@ class AOTInductorModelContainer {
   // event after the work it enqueues, as AOTInductorModel::run() does: the
   // pool reclaims an in-flight instance only through that event. fn receives
   // the instance's lease as const, so it can't end or move it; if fn throws,
-  // the instance goes back to the pool without waiting for that work.
+  // the instance goes back to the pool without waiting for that work. With
+  // `instance`, fn runs on that model instance, once it is free.
   template <typename Fn>
   void run_on_available_model(
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor,
-      Fn&& fn) {
+      Fn&& fn,
+      std::optional<size_t> instance = std::nullopt) {
     std::shared_lock model_lk(model_exec_mutex_);
 
     auto& const_folded = active().fold_state;
@@ -1115,8 +1174,12 @@ class AOTInductorModelContainer {
           "Unknown constant state: " + toStringConstantState(const_folded));
     }
 
-    [[maybe_unused]] auto stream_lock = pool_.acquire_stream_lock(stream);
-    auto lease = pool_.checkout(stream);
+    // A given instance serializes its own callers.
+    [[maybe_unused]] auto stream_lock = instance
+        ? decltype(pool_.acquire_stream_lock(stream)){}
+        : pool_.acquire_stream_lock(stream);
+    auto lease =
+        instance ? pool_.checkout_model(*instance) : pool_.checkout(stream);
     std::forward<Fn>(fn)(std::as_const(lease));
     lease.mark_in_flight();
   }
