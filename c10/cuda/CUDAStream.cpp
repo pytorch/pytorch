@@ -24,13 +24,11 @@ constexpr int kStreamTypeBits = 4;
 int max_stream_priorities;
 
 // Non-default streams
-// Note: the number of CUDA devices is determined at run time,
-// and the low and high priority pools are lazily initialized
-// when the first stream is requested for a device.
-// The device flags track the initialization of each device, while
-// the low and high priority counters track, for each device, the next stream
-// in the pool to be returned when a stream is requested (round-robin fashion
-// , see the note in CUDAStream.h).
+// Note: The number of devices and priority pools is determined at runtime, with
+// up to four priority pools per device. On CUDA, the first pool request for a
+// device initializes its pools. On HIP, each pooled stream is initialized on
+// first use. Each device and priority has a counter for round-robin selection
+// (see the note in CUDAStream.h).
 // The streams are "leaked": they are created but never destroyed because the
 // destruction of global variables could happen after the CUDA runtime has
 // already been destroyed and thus invoking cudaStreamDestroy could lead to a
@@ -211,7 +209,7 @@ void initSingleStream(int p, DeviceIndex device_index, int i) {
   }
 }
 
-// Creates the low and high priority stream pools for the specified device
+// Creates the stream pools for all supported priorities on this device.
 // Warning: only call once per device!
 void initDeviceStreamState(DeviceIndex device_index) {
   for (const auto i : c10::irange(kStreamsPerPool)) {

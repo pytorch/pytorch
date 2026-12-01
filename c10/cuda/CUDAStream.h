@@ -15,8 +15,10 @@
  * associated with creating, retaining, and destroying cuStreams.
  *
  * Each device has a default stream and up to four priority pools. The number
- * of pools depends on the runtime's supported priority range. Pooled streams
- * are initialized lazily.
+ * of pools depends on the runtime's supported priority range. On CUDA, the
+ * first pool request for a device creates all streams in its priority pools.
+ * On ROCm, each pooled stream is created when its native handle is first
+ * requested (see Note [HIP Lazy Streams]).
  *
  * Each priority pool contains 32 streams, returned in round-robin order.
  * Requests to the same pool return slots 0 through 31, then slot 0 again.
@@ -185,9 +187,10 @@ class C10_CUDA_API CUDAStream {
  * instead, streams are preallocated from the pool and returned in a
  * round-robin fashion.
  *
- * You can request a stream from the high priority pool by setting
- * isHighPriority to true, or a stream for a specific device by setting device
- * (defaulting to the current CUDA device.)
+ * Set isHighPriority to true to select the highest-priority pool. Otherwise,
+ * the default-priority pool (priority 0) is used. You can request a stream
+ * for a specific device by setting device (defaulting to the current CUDA
+ * device).
  */
 C10_CUDA_API CUDAStream
 getStreamFromPool(const bool isHighPriority = false, DeviceIndex device = -1);
