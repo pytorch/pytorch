@@ -600,6 +600,9 @@ class FlatParamHandle:
         self._needs_pre_backward_unshard = False
         # Was the handle prefetched? Set on successful _prefetch_handle and unshard
         self._prefetched = False
+        # Whether an unreduced gradient from a prior `no_sync()` backward is
+        # pending reduction on the next synchronized backward
+        self._has_unreduced_no_sync_grad = False
         # Optimistically assume a valid input `params` and set dtype attributes
         # before `_init_flat_param()`, which performs the actual validation
         self._orig_param_dtype = params[0].dtype
