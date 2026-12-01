@@ -34,9 +34,7 @@ def _common_supported(
     if weight is None:
         return False
     if not (
-        weight.shape == (n,)
-        and weight.dtype == input.dtype
-        and weight.is_contiguous()
+        weight.shape == (n,) and weight.dtype == input.dtype and weight.is_contiguous()
     ):
         return False
     # Prefer is_cuda / get_device over building torch.device objects.
