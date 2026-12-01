@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 from collections.abc import Callable
+from typing import cast, TypeAlias
 
 import torch
 from torch._ops import OpOverload
@@ -13,6 +14,10 @@ from torch.distributed.tensor._ops.utils import infer_broadcast_dims_map
 from torch.distributed.tensor.placement_types import Partial, Placement, Replicate
 
 
+_PartialRules: TypeAlias = (
+    list[list[Placement]] | Callable[[ArgsType, KwargsType], list[list[Placement]]]
+)
+
 aten = torch.ops.aten
 prims = torch.ops.prims
 
@@ -21,7 +26,7 @@ unary_linear_ops = [aten.to.dtype]
 
 
 def _common_pointwise_single_dim_strategy(
-    partial_extra_rules: list[list[Placement | _ShardingPlaceholder]] | None = None,
+    partial_extra_rules: _PartialRules | None = None,
 ) -> Callable[
     [OpOverload, ArgsType, KwargsType], list[list[Placement | _ShardingPlaceholder]]
 ]:
@@ -30,6 +35,17 @@ def _common_pointwise_single_dim_strategy(
     Returns strategies shaped [output, *args] only.  Tensor kwarg placements
     (e.g. ``out``, ``lr``) are appended by the wrapper in
     ``_register_single_dim_pointwise``.
+
+    ``partial_extra_rules`` is a fixed list of rows, or a function that
+    returns them from the op's ``(args_schema, kwargs_schema)``, in which
+    tensors appear as ``TensorMeta`` (for foreach ops, args hold one list
+    element at a time and kwargs are passed whole).  The function is not
+    given the op; an ``out=`` overload shows up as ``"out"`` in
+    ``kwargs_schema``.  Either way, rows are [output, *tensor args] without
+    tensor kwargs, and rows of any other length are dropped.  A function may
+    only depend on what the sharding cache keys on: tensor metas, positional
+    args from the registration's ``static_argnum`` on, and the ``out`` kwarg
+    (only tensor metas for foreach ops).
     """
 
     def strategy(
@@ -64,10 +80,16 @@ def _common_pointwise_single_dim_strategy(
                 else:
                     shard_placements.append(Replicate())
             placements.append(shard_placements)
-        if partial_extra_rules:
+        extra_rules = cast(
+            list[list[Placement | _ShardingPlaceholder]] | None,
+            partial_extra_rules(args_schema, kwargs_schema)
+            if callable(partial_extra_rules)
+            else partial_extra_rules,
+        )
+        if extra_rules:
             n_tensors = len(tensor_arg_metas)
             expected_len = num_outputs + n_tensors
-            for rule in partial_extra_rules:
+            for rule in extra_rules:
                 # Filter rather than assert: some ops (e.g. mul.Tensor) mix
                 # unary rules (len 2, for scalar promotion) and binary rules
                 # (len 3, for tensor-tensor), so mismatched lengths are expected.
@@ -99,13 +121,13 @@ _specially_registered_ops: set[OpOverload] = set()
 
 def _register_single_dim_pointwise(
     op: OpOverload,
-    partial_extra_rules: list[list[Placement]] | None = None,
+    partial_extra_rules: _PartialRules | None = None,
     static_argnum: int = 0,
 ) -> None:
     if partial_extra_rules is not None:
         _specially_registered_ops.add(op)
     inner_fn = _common_pointwise_single_dim_strategy(
-        partial_extra_rules=partial_extra_rules  # pyrefly: ignore[bad-argument-type]
+        partial_extra_rules=partial_extra_rules
     )
 
     # Wrap to append tensor kwarg placements in schema declaration order.
@@ -373,8 +395,29 @@ neg_ops = [
 
 _NEG_RULES: list[list[Placement]] = _UNARY_LINEAR_RULES + _NON_INCREASING_RULES
 
+# Fixed-width integer negation wraps (-INT_MIN == INT_MIN, and unsigned -1 is the
+# largest value), so neg reverses the order only of floating-point values,
+# including the components of complex ones. An integer max/min is reduced first,
+# and neg.out may write that replicated result into a Partial("max"/"min")
+# destination, since the max or min of equal values is that value.
+_NEG_INTEGER_OUT_RULES: list[list[Placement]] = [
+    *_UNARY_LINEAR_RULES,
+    [Partial("max"), Replicate()],
+    [Partial("min"), Replicate()],
+]
+
+
+def _neg_rules(
+    args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement]]:
+    dtype = cast(TensorMeta, args_schema[0]).dtype
+    if dtype.is_floating_point or dtype.is_complex:
+        return _NEG_RULES
+    return _NEG_INTEGER_OUT_RULES if "out" in kwargs_schema else _UNARY_LINEAR_RULES
+
+
 for op in neg_ops:
-    _register_single_dim_pointwise(op, _NEG_RULES)
+    _register_single_dim_pointwise(op, _neg_rules)
 
 # xlog1py(x, y) = x * log1p(y). Linear in x with y replicated:
 # (a+b)*log1p(y) = a*log1p(y) + b*log1p(y).
