@@ -25,6 +25,7 @@ from torch.distributed.tensor._ops.single_dim_strategy import (
 from torch.distributed.tensor._ops.utils import (
     as_list,
     generate_redistribute_costs,
+    has_empty_shard,
     is_tensor_evenly_shardable_on_dim,
     normalize_dim,
     normalize_dims,
@@ -454,15 +455,63 @@ LINEAR_REDUCTION_OPS = [
     op for op in LINEAR_REDUCTION_OP_MAP if op not in NON_LINEAR_BOOL_REDUCTION_OPS
 ]
 
+# max and min have no identity, so unlike the other linear reductions they
+# cannot reduce an empty shard. These ops and _foreach_max are registered with
+# _max_min_full_mesh_strategy_filter, which rejects the strategies that would.
+MAX_MIN_REDUCTION_OPS = [
+    op for op in LINEAR_REDUCTION_OPS if LINEAR_REDUCTION_OP_MAP[op] in ("max", "min")
+]
+
+
+def _max_min_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject max/min strategies that leave some rank an empty shard of a reduced dim.
+
+    max and min have no identity, so their kernels raise on an empty reduced dim
+    instead of producing a value the Partial reduction could ignore. The
+    single-dim rule cannot see shard sizes, so this checks the full-mesh input
+    spec. Foreach ops reach it with the per-tensor op (_foreach_max as max).
+    The candidate specs have the default shard order. An input in another order
+    is redistributed to one of them (keeping its placements would cost a
+    reorder), so the layout the kernel sees is one this filter checked.
+    """
+    op = op_schema.op
+    if op._schema.name not in (
+        "aten::max",
+        "aten::min",
+        "aten::amax",
+        "aten::amin",
+        "prims::amax",
+        "prims::amin",
+    ):
+        raise AssertionError(f"Expected a max/min reduction, got {op}")
+    input_spec = input_specs[0]
+    dims = _argmax_argmin_reduction_dims(
+        op, op_schema.args_schema, op_schema.kwargs_schema, input_spec.ndim
+    )
+    return not has_empty_shard(input_spec, dims)
+
 
 @register_single_dim_strategy(
     FOREACH_LINEAR_REDUCTION_OPS,
     schema_info=RuntimeSchemaInfo(1, needs_pytree=True),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
 )
 @register_single_dim_strategy(
-    LINEAR_REDUCTION_OPS,
+    MAX_MIN_REDUCTION_OPS,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_uneven_sharding=True,
+    allow_unbacked_sharding=False,
+    full_mesh_strategy_filter=_max_min_full_mesh_strategy_filter,
+)
+@register_single_dim_strategy(
+    [op for op in LINEAR_REDUCTION_OPS if op not in MAX_MIN_REDUCTION_OPS],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,

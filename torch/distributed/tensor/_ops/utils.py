@@ -308,6 +308,61 @@ def is_tensor_partial(spec: DTensorSpec) -> bool:
     return any(p.is_partial() for p in spec.placements)
 
 
+def has_empty_shard(spec: DTensorSpec, /, dims: Iterable[int] | None = None) -> bool:
+    """Return True if sharding leaves some rank no elements of a dim in ``dims``.
+
+    Sharding splits a dim like ``torch.chunk``, which can leave trailing ranks
+    empty even when the dim has at least as many elements as there are shards:
+    4 rows on 3 ranks are split 2, 2, 0. Only sharded dims are checked, so an
+    unsharded dim of size 0 does not count. Mesh dims that shard the same tensor
+    dim are applied in the spec's ``shard_order``. Dims that a ``_StridedShard``
+    shards are never reported: for uneven sizes their layout depends on how the
+    DTensor was built, and redistributing them is not reliable. ``dims`` defaults
+    to every dim and may be negative. A size that is not a constant counts as
+    non-empty, so no guard is installed.
+    """
+    shard_order = spec.shard_order
+    if spec.use_strided_shard_as_shard_order:
+        shard_order = DTensorSpec.compute_default_shard_order(spec.placements)
+    dim_set = None if dims is None else set(normalize_dims(list(dims), spec.ndim))
+    for entry in shard_order:
+        size = spec.shape[entry.tensor_dim]
+        static_size = (
+            size.node.maybe_as_int() if isinstance(size, torch.SymInt) else size
+        )
+        if (
+            static_size is None
+            or (dim_set is not None and entry.tensor_dim not in dim_set)
+            or any(
+                isinstance(spec.placements[m], _StridedShard) for m in entry.mesh_dims
+            )
+        ):
+            continue
+        # The sizes the ranks' shards of the dim can have, one mesh dim at a time.
+        # Shard sizes never grow with the rank: if the last rank's shard is
+        # non-empty, all other ranks have the first rank's size, so ranks 0 and
+        # n - 1 have every size; if it is empty, the answer is already known.
+        sizes = {static_size}
+        for mesh_dim in entry.mesh_dims:
+            n = spec.mesh.size(mesh_dim)
+            sizes = {_shard_size(s, n, r) for s in sizes for r in (0, n - 1)}
+            if 0 in sizes:
+                return True
+    return False
+
+
+def _shard_size(size: int, num_shards: int, rank: int) -> int:
+    """The number of elements ``rank`` holds when ``size`` elements are sharded.
+
+    DTensor pads ``size`` to ``num_shards`` chunks of ``ceil(size / num_shards)``
+    elements and drops the padding, so the trailing ranks can get fewer elements
+    or none. Same as ``Shard.local_shard_size_and_offset`` for an int size,
+    without its symbolic-shape handling, which costs more than this whole check.
+    """
+    full = -(-size // num_shards)
+    return max(0, min(full, size - rank * full))
+
+
 def infer_broadcast_dims_map(
     common_shape: torch.Size, input_shape: torch.Size
 ) -> list[int]:

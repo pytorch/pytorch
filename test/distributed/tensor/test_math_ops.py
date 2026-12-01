@@ -2402,6 +2402,49 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(out.placements[0].is_replicate())
         self.assertEqual(out.full_tensor(), torch.max(dt.full_tensor()))
 
+    @with_comms
+    @parametrize("rows", ["empty", "single", "uneven"])
+    def test_reduction_without_identity_empty_shard(self, rows):
+        # torch.chunk leaves trailing ranks empty: 2 * world_size - 2 rows give
+        # the last rank none (6 rows on 4 ranks are split 2, 2, 2, 0), and one
+        # row leaves all but the first rank empty. max and min have no identity,
+        # so such shards are gathered instead of reduced locally, while uneven
+        # non-empty shards, or any shard when only dim 1 is reduced, are not.
+        device_mesh = self.build_device_mesh()
+        ws = self.world_size
+        num_rows = {
+            "empty": 2 * ws - 2 if ws > 2 else 1,
+            "single": 1,
+            "uneven": 2 * ws - 1,
+        }
+        x = torch.randn(num_rows[rows], 5, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        partial_reductions = [
+            (torch.max, "max"),
+            (torch.min, "min"),
+            (torch.amax, "max"),
+            (lambda t: torch.amin(t, 0), "min"),
+            (lambda t: torch.ops.prims.amax(t, [0]), "max"),
+            (lambda t: torch._foreach_max([t]), "max"),
+        ]
+        for fn, reduce_op in partial_reductions:
+            with CommDebugMode() as comm_mode:
+                out = fn(dx)
+            expected = fn(x)
+            if isinstance(expected, torch.Tensor):
+                out, expected = [out], [expected]
+            placement = Partial(reduce_op) if rows == "uneven" else Replicate()
+            for o, e in zip(out, expected, strict=True):
+                self.assertEqual(o.placements, (placement,))
+                self.assertEqual(o.full_tensor(), e)
+            comms = {} if rows == "uneven" else {funcol.all_gather_into_tensor: 1}
+            self.assertEqual(comm_mode.get_comm_counts(), comms)
+        with CommDebugMode() as comm_mode:
+            out = torch.amax(dx, 1)
+        self.assertEqual(out.placements, (Shard(0),))
+        self.assertEqual(comm_mode.get_total_counts(), 0)
+        self.assertEqual(out.full_tensor(), torch.amax(x, 1))
+
     @skip_if_lt_x_gpu(4)
     @with_comms
     def test_std(self):
