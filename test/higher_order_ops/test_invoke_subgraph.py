@@ -5791,6 +5791,29 @@ class GraphModule(torch.nn.Module):
 
         _verify_exported_program_signature(ep)
 
+    def test_autocast_inside_region(self):
+        # Non-strict export traces the region with Dynamo, so its autocast
+        # block is replayed like one in a strict export graph.
+        @nested_compile_region
+        def gn(x):
+            with torch.autocast("cpu", enabled=False):
+                return x.mm(x)
+
+        class M(torch.nn.Module):
+            def forward(self, x, w):
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    y = gn(x)
+                    return y, y.mm(w)
+
+        x, w = torch.randn(4, 4), torch.randn(4, 4)
+        expected = M()(x, w)
+        ep = torch.export.export(M(), (x, w), strict=self.strict)
+        self.assertEqual(
+            [o.meta["val"].dtype for o in ep.graph.output_node().args[0]],
+            [o.dtype for o in expected],
+        )
+        self.assertEqual(ep.module()(x, w), expected)
+
     def test_invoke_subgraph_placeholder_forwards_kwargs(self):
         # Under non-strict export (``torch.compiler.is_compiling()`` True but
         # not Dynamo) the placeholder goes through a small wrapper that must
