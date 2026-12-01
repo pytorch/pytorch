@@ -12,7 +12,7 @@ import torch.backends.cudnn as cudnn
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import tf32_on_and_off
+from torch.testing._internal.common_cuda import ROCM_VERSION, tf32_on_and_off
 from torch.testing._internal.common_device_type import (
     disablecuDNN,
     disableMkldnn,
@@ -4682,10 +4682,16 @@ class TestConvolutionNNCUDA(NNTestCase):
     def test_conv3d_cudnn_broken(self, device, dtype):
         if TEST_WITH_ROCM:
             props = torch.cuda.get_device_properties(device)
-            # Partitioned (DPX/CPX) gfx950 has no hipBLASLt kernels for this GEMM;
-            # a full gfx950 has 256 CUs.
-            if "gfx950" in props.gcnArchName and props.multi_processor_count < 256:
-                self.skipTest("no hipBLASLt kernels on partitioned gfx950 (#168696)")
+            # Partitioned (DPX/CPX) gfx950 (a full gfx950 has 256 CUs) has no
+            # hipBLASLt kernels for this GEMM before ROCm 10.3.
+            if (
+                "gfx950" in props.gcnArchName
+                and props.multi_processor_count < 256
+                and ROCM_VERSION < (10, 3)
+            ):
+                self.skipTest(
+                    "no hipBLASLt kernels on partitioned gfx950 with ROCm < 10.3 (#168696)"
+                )
         x = torch.rand(1, 16, 124, 1282, 722, dtype=dtype, device=device)
         m = torch.nn.Conv3d(
             16,
