@@ -162,9 +162,7 @@ class CUDAAllocator : public DeviceAllocator {
   // registration, or inductor cudagraph_trees warmup).
   virtual void markCaptureBegin(c10::DeviceIndex /*device*/) {}
   virtual void markCaptureEnd(c10::DeviceIndex /*device*/) {}
-  // Registration-aware versions (see CUDAGraphMemory.h), which CUDAGraph
-  // calls through the current allocator. Allocators that do not track capture
-  // registrations (e.g. out-of-tree allocators) get the legacy hooks above.
+  // Registration-aware versions; by default they call the legacy hooks above.
   virtual void markCaptureBegin(
       c10::DeviceIndex device,
       const CUDAGraphMemory::CaptureRegistration& /*registration*/) {
@@ -189,12 +187,8 @@ class CUDAAllocator : public DeviceAllocator {
         CaptureStatus::None;
   }
   virtual void releasePool(c10::DeviceIndex device, MempoolId_t mempool_id) = 0;
-  // Whether the open beginAllocateToPool scopes of `device` would place an
-  // allocation on `stream` from the calling thread in the private pool
-  // `mempool_id` (the same newest-first match as allocation). For an
-  // allocator layered over this one (e.g. the capture routing allocator in
-  // torch/csrc/cuda/CUDAPluggableAllocator.cpp); not called on the
-  // allocation path.
+  // Whether an allocation on `stream` from the calling thread would go to the
+  // private pool `mempool_id`. For allocators layered over this one.
   virtual bool wouldAllocateToPool(
       c10::DeviceIndex /*device*/,
       cudaStream_t /*stream*/,
