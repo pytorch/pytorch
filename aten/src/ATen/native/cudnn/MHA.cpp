@@ -579,27 +579,29 @@ struct MHAGraphCache {
   using const_iterator = typename MapType::const_iterator;
 
   MapType engine_cache;
-  int count = 0;
-  int hits = 0;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
 
   // no mutexes here as caches are now thread local for v8, can also return a
   // pointer to the Execution Plan if we know it will not be invalidated by
   // another thread
   iterator find(const KeyType& key) {
-    static bool flag =
-        c10::utils::check_env("TORCH_CUDNN_SDPA_CACHE_DEBUG") == true;
-    if (flag && count) {
-      TORCH_WARN(
-          "SDPA Cache Called ",
-          count,
-          " times. Hit rate: ",
-          100 * hits / count,
-          "%");
-    }
-    count++;
     auto it = engine_cache.find(key);
     if (it != engine_cache.end()) {
       hits++;
+    } else {
+      misses++;
+    }
+    static bool flag =
+        c10::utils::check_env("TORCH_CUDNN_SDPA_CACHE_DEBUG") == true;
+    if (flag) {
+      TORCH_WARN(
+          "cuDNN SDPA cache: size=",
+          engine_cache.size(),
+          " hits=",
+          hits,
+          " misses=",
+          misses);
     }
     return it;
   }
@@ -1684,9 +1686,12 @@ void run_cudnn_SDP_fprop(
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       return_softmaxstats,
       false);
-  auto [cache_it, not_found] = getMHAGraphCache_().try_emplace(key, nullptr);
-  if (not_found) {
-    cache_it->second = build_graph(
+  // Insert only successfully built graphs; a failed build must not leave a
+  // null entry behind.
+  MHAGraphCache& cache = getMHAGraphCache_();
+  auto cache_it = cache.find(key);
+  if (cache_it == cache.end()) {
+    auto graph = build_graph(
         b,
         h,
         s_q,
@@ -1706,6 +1711,7 @@ void run_cudnn_SDP_fprop(
         _dropoutseed,
         _dropoutoffset,
         handle);
+    cache_it = cache.try_emplace(key, std::move(graph)).first;
   }
   const fe::graph::Graph& mha_graph = *cache_it->second;
   std::unordered_map<int64_t, void*> variant_pack = {
@@ -2064,10 +2070,10 @@ void run_cudnn_SDP_bprop(
       is_causal ? CausalMask::TOP_LEFT : CausalMask::NONE,
       true,
       false);
-  auto [cache_it, not_found] =
-      getMHAGraphBackwardCache_().try_emplace(key, nullptr);
-  if (not_found) {
-    cache_it->second = build_graph_backward(
+  MHAGraphCache& cache = getMHAGraphBackwardCache_();
+  auto cache_it = cache.find(key);
+  if (cache_it == cache.end()) {
+    auto graph = build_graph_backward(
         b,
         h,
         s_q,
@@ -2090,6 +2096,7 @@ void run_cudnn_SDP_bprop(
         _dropoutseed,
         _dropoutoffset,
         handle);
+    cache_it = cache.try_emplace(key, std::move(graph)).first;
   }
   const fe::graph::Graph& mha_graph = *cache_it->second;
 

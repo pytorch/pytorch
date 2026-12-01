@@ -1724,6 +1724,7 @@ ownership:
       - /test/cpython/
       - /test/distributions/
       - /test/nn/
+      - /test/test_cudnn_sdpa.py
       - /test/test_modules.py
       - /test/test_nn.py
       - /test/test_numpy_interop.py
