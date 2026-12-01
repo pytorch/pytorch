@@ -1,345 +1,281 @@
-device,dtype,solver,n,cond,ms,fwd_err,bwd_err,error,torch,chip,os,os_version
-cpu,float16,torch,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,64,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,64,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,64,10.0,0.021988917025737464,1.011922274680884e-06,6.0933359214612e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,64,10.0,0.8342875022208318,1.080885380489704e-06,5.971346545200491e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,64,10.0,0.027064916503150016,1.6099111025464666e-15,1.024060478645974e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,64,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,64,10.0,1.880129100754857,0.009557038411057494,0.000293021153507684,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,64,10.0,7.204541499959305,0.008635926963743192,0.00027543748292552147,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,64,10.0,1.9275667029432952,0.05063629446696863,0.0017993984480247313,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,64,10.0,6.331783300265671,0.05063629446696863,0.0017993984480247313,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,64,10.0,1.897662499686703,1.4411017003621757e-06,4.996036167562735e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,64,10.0,7.367875019554049,1.022660249427054e-06,3.60060146289484e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,64,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,64,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,64,1000.0,0.021789562480989844,2.5002639901166176e-05,3.421140166489492e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,64,1000.0,0.8366395981283858,1.4880733115264387e-05,2.717093207239533e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,64,1000.0,0.026455125014763325,3.264890198900231e-14,1.0836379801444503e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,64,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,64,1000.0,1.8667833996005356,25.579251966283,0.0005741344463350131,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,64,1000.0,6.042929200339131,25.579251966283,0.0005741344463350131,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,64,1000.0,1.9729207968339326,94.5052319928931,0.0009718977002906966,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,64,1000.0,7.119521003914997,94.5052319928931,0.0009718977002906966,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,64,1000.0,1.85441670473665,0.007090414898752772,3.427496185180532e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,64,1000.0,6.744252098724247,0.0032720399456528555,1.5921708743788518e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,64,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,64,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,64,100000.0,0.02063750001252629,0.00038096084733836843,1.882274545176785e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,64,100000.0,0.8311688026878983,0.00038868271886731344,2.0216075929239885e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,64,100000.0,0.026982500014128167,6.224765390649479e-13,4.590741857988983e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,64,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,64,100000.0,1.8857667047996074,1368.833611938603,5.9459932831114166e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,64,100000.0,10.999083518981934,1369.9753044031843,6.132766881896742e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,64,100000.0,1.897554099559784,307.78989840653895,0.0004421755113761198,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,64,100000.0,6.432572950143367,307.78989840653895,0.0004421755113761198,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,64,100000.0,2.000283304369077,13.166194072815216,8.3973995379801e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,64,100000.0,6.373618697398341,2.8880705677222553,9.467360415602844e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,64,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,64,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,64,10000000.0,0.02064514550147578,0.05315583116383858,2.439708246450602e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,64,10000000.0,0.8262729505077004,0.04363871841904716,2.534618945406518e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,64,10000000.0,0.02781035451334901,1.094108954545507e-10,5.6432151223141e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,64,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,64,10000000.0,1.8752708041574806,3793.7811982820685,4.967265379954806e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,64,10000000.0,7.2049584705382586,3793.7811982820685,4.967265379954806e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,64,10000000.0,1.982258300995454,539.4660550935016,0.0002953485347705866,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,64,10000000.0,7.265020511113107,539.4660550935016,0.0002953485347705866,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,64,10000000.0,1.8679375003557652,224659.07490469445,9.977917135692053e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,64,10000000.0,7.160667038988322,93581.08764486252,7.382888088044519e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,128,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,128,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,128,10.0,0.05477970847277902,1.7436667992923702e-06,8.789277818045531e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,128,10.0,1.5010937524493781,1.4815426556559217e-06,7.26654615754619e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,128,10.0,0.06348587499815038,3.893793361501939e-15,1.8547593209740804e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,128,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,128,10.0,4.009904200211167,0.00781820821248071,0.00019742562304674054,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,128,10.0,13.713749998714775,0.007601786956615713,0.0001931841710949153,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,128,10.0,4.672220902284607,0.05728449154947609,0.0015429971937249002,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,128,10.0,13.948749983683228,0.0582400930165054,0.0015381381484244033,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,128,10.0,4.032199998619035,1.3670177491016642e-06,4.1162300701171364e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,128,10.0,14.396750018931925,8.361638882794506e-07,2.2741067325394036e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,128,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,128,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,128,1000.0,0.05694824951933697,1.4746056260668561e-05,3.13796269465672e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,128,1000.0,1.5562082990072668,2.0151135402138172e-05,3.9471356949309936e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,128,1000.0,0.06617810399620794,3.375039145285269e-14,7.449266260942026e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,128,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,128,1000.0,4.147066699806601,10.617835026356246,0.0004336818307731078,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,128,1000.0,13.720166985876858,10.618044413313447,0.00043356690620519707,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,128,1000.0,5.014543799916282,50.56331881192411,0.000698815830965817,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,128,1000.0,16.745479486417025,50.56331881192411,0.000698815830965817,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,128,1000.0,4.279962502187118,0.002484501706207011,1.2538029276982367e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,128,1000.0,16.329500009305775,0.001256206525743289,5.321878472298593e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,128,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,128,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,128,100000.0,0.055866062466520816,0.0009022864595914039,3.0333621459235715e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,128,100000.0,1.6026250028517097,0.0011274817157269198,1.8803108256246843e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,128,100000.0,0.06606347896740772,1.807856867742804e-12,8.137116891678386e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,128,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,128,100000.0,4.098824999528006,2206.580922189981,5.058432708252621e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,128,100000.0,13.784290989860892,2194.977164681595,5.017372388650402e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,128,100000.0,4.794975003460422,355.51686914950426,0.0003712391614346533,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,128,100000.0,14.077792002353817,355.51686914950426,0.0003712391614346533,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,128,100000.0,4.154683294473216,43.201977860153846,5.280126465196844e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,128,100000.0,13.659458025358617,10.966516922010925,5.509243883850461e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,128,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,128,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,128,10000000.0,0.054527958505786955,0.05538856315198752,2.2584244465507782e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,128,10000000.0,1.4999687002273276,0.06415219857319154,2.1488837784839546e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,128,10000000.0,0.06423279151204044,1.1136719809523193e-10,6.863049535537533e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,128,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,128,10000000.0,3.9753646007739007,2613.24830250877,4.3643521120344734e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,128,10000000.0,13.80758301820606,2650.6781018207034,4.359863674346827e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,128,10000000.0,4.677170800277963,468.4438425838689,0.00033459017593024895,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,128,10000000.0,13.668292027432472,468.4438425838689,0.00033459017593024895,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,128,10000000.0,4.014387499773875,211153.29801954568,6.555862087186622e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,128,10000000.0,13.485583011060953,58986.51417819512,6.280530860135195e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,256,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,256,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,256,10.0,0.19485749944578856,5.138230642646966e-06,2.1845056954953642e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,256,10.0,2.890729100909084,2.602659474623896e-06,9.769154751168065e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,256,10.0,0.26108563004527247,9.649569745925406e-15,3.536983146964219e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,256,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,256,10.0,9.75183304399252,0.009542495651782548,0.00018470705953273016,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,256,10.0,29.201166005805135,0.008621532751823521,0.0001715152566385833,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,256,10.0,15.825541981030256,0.08301518627131538,0.001564574400103896,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,256,10.0,28.918208030518144,0.0859830073123701,0.0016037297379438548,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,256,10.0,11.98887499049306,2.3878252867072457e-06,4.796930656107529e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,256,10.0,26.851709000766277,1.3153850748974869e-06,2.4696358496723857e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,256,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,256,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,256,1000.0,0.1937724999152124,2.7300970184936637e-05,6.444366617822495e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,256,1000.0,2.885925001464784,3.196272097560499e-05,3.779235011446784e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,256,1000.0,0.2615277050063014,6.343527249740717e-14,1.4066724905397584e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,256,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,256,1000.0,10.124792024726048,12.548402811531808,0.00032053092687220135,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,256,1000.0,28.120458009652793,13.518091299319181,0.00033564238553185984,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,256,1000.0,15.60316700488329,73.43345798804123,0.0006439940324850746,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,256,1000.0,27.74293700349517,73.38807348452843,0.0006385549937475588,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,256,1000.0,12.533375003840774,0.004946123540538826,1.6218376202109376e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,256,1000.0,26.63968747947365,0.0025721498183835763,7.061029625572787e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,256,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,256,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,256,100000.0,0.1945800002431497,0.001276392038787296,4.9626196645626916e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,256,100000.0,2.8716707951389253,0.0013065698739496234,2.4171044886087e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,256,100000.0,0.259791454882361,2.550459458839622e-12,9.118816616762147e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,256,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,256,100000.0,9.877083008177578,1941.2492929113664,4.995942425342739e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,256,100000.0,26.796062506036833,2065.4728213705057,5.008332158970429e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,256,100000.0,15.289625007426366,223.27687392947848,0.00036961213784591763,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,256,100000.0,32.02891699038446,223.92208169423375,0.00037882997620910424,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,256,100000.0,12.49772950541228,42.937179810287574,4.062482547373291e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,256,100000.0,27.65412550070323,10.057950066591278,4.273813750557132e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,256,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,256,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,256,10000000.0,0.1957108301576227,0.058632508380687946,4.1016634025353005e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,256,10000000.0,3.010425000684336,0.07067148297714582,2.085312100375845e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,256,10000000.0,0.26115458516869694,1.0115253470190275e-10,5.441419339557813e-17,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,256,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,256,10000000.0,9.93387500056997,2181.459061679352,3.7797945422870366e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,256,10000000.0,27.693416486727074,2268.9005804721437,3.8338604366078096e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,256,10000000.0,15.356292016804218,245.98762483883513,0.00030293837541822964,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,256,10000000.0,28.061979013727978,245.98762483883513,0.00030293837541822964,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,256,10000000.0,12.044999981299043,247571.68061815013,5.100696299888185e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,256,10000000.0,27.39295849460177,42891.891096108964,5.252418745037401e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,512,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,512,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,512,10.0,0.8023975003743544,9.311678984783365e-06,2.7780321741693723e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,512,10.0,5.864699999801815,5.5079509930088354e-06,1.3257793748398162e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,512,10.0,1.3413333042990416,1.81944513550935e-14,4.851335369065399e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,512,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,512,10.0,33.373249985743314,0.014039646090356225,0.00019840632462615727,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,512,10.0,59.16875001275912,0.013118456358137177,0.00018223825279339723,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,512,10.0,99.15616700891405,0.1016173522627976,0.0014372714796831085,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,512,10.0,61.38152049970813,0.10740001794572945,0.0014658173744050366,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,512,10.0,44.34120800578967,3.786096980213076e-06,5.2127091666185576e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,512,10.0,60.14222951489501,1.821988436491014e-06,2.5057686677974013e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,512,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,512,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,512,1000.0,0.7808891602326185,4.356094428777172e-05,1.0755915484299634e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,512,1000.0,5.823885402060114,5.461580457990787e-05,4.852889401115394e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,512,1000.0,1.2597291497513652,1.0208184778129107e-13,1.838474292495444e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,512,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,512,1000.0,32.44924999307841,18.068098609840273,0.0002311763166704194,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,512,1000.0,61.37904149363749,16.250227163473458,0.0002444300803610604,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,512,1000.0,95.71725002024323,67.567183558183,0.000562991835673657,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,512,1000.0,63.643854489782825,67.06192959308049,0.0005673018398855687,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,512,1000.0,44.56620797282085,0.008734492547004334,1.8471772755876112e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,512,1000.0,62.80177048756741,0.002445654199393445,5.458101546819199e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,512,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,512,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,512,100000.0,0.8032187499338761,0.0021200577177122684,7.941944656720661e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,512,100000.0,5.85360414988827,0.002321259596833657,3.050449410542481e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,512,100000.0,1.2872583494754508,3.291396482707182e-12,1.3288399920412614e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,512,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,512,100000.0,33.26583304442465,1241.7985493882297,4.767205295065585e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,512,100000.0,58.8012499792967,1297.6856964259232,4.5642590848475426e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,512,100000.0,95.46612499980256,168.63227281011515,0.00032077073243276543,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,512,100000.0,59.862833528313786,167.79852218845463,0.00031943020221030655,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,512,100000.0,43.910458975005895,41.47178152507997,2.9099150061579436e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,512,100000.0,59.545146010350436,8.665596392912516,2.9110568820398356e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,512,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,512,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,512,10000000.0,0.7983595901168883,0.08613599589430435,5.4032463720034726e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,512,10000000.0,5.85283745022025,0.10172826199858541,2.3952928791621914e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,512,10000000.0,1.3150041486369446,2.0210972468233013e-10,1.0501443144783938e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,512,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,512,10000000.0,32.74649998638779,2016.8219725089793,3.4873012453803244e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,512,10000000.0,58.491437521297485,1927.7124002916128,3.972421461038345e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,512,10000000.0,95.48687498318031,279.0969525408184,0.00027003711858939307,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,512,10000000.0,59.64808349381201,279.90187867704196,0.0002726122392207199,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,512,10000000.0,44.049167016055435,287512.49717498245,4.1766129471377405e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,512,10000000.0,59.53387499903329,84785.4390847308,3.2561958193231724e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,1024,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,1024,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,1024,10.0,3.836543802754022,2.3489364670427463e-05,4.959330967999705e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,1024,10.0,12.266458012163639,1.1532509502941289e-05,2.0703113839698763e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,1024,10.0,5.988068747683428,4.5895390077160986e-14,9.109420667836902e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,1024,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,1024,10.0,166.93027046858333,0.017732581039154177,0.00017836736420635265,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,1024,10.0,159.73918701638468,0.018257845024037253,0.00018234615607091618,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,1024,10.0,666.3776670466177,0.15989754851171267,0.0015154716739757697,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,1024,10.0,160.8582079934422,0.15570933407134668,0.0014773364552087462,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,1024,10.0,245.65949995303527,4.971891021558421e-06,4.983577339012423e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,1024,10.0,163.8719580078032,2.443306219869587e-06,2.4594006976878483e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,1024,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,1024,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,1024,1000.0,3.6531896010274068,9.832318675382775e-05,1.7247664777659896e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,1024,1000.0,12.138833000790328,8.715019194840669e-05,7.288444870765042e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,1024,1000.0,5.848560453159735,1.76212138906823e-13,3.8823732110695266e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,1024,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,1024,1000.0,166.43004197976552,22.343465886624966,0.00018215341275408306,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,1024,1000.0,161.35274947737344,24.568132565367097,0.00017535370505523598,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,1024,1000.0,669.1719579976052,68.2334437341258,0.00054059519302758,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,1024,1000.0,159.30547949392349,69.27353516508089,0.0005478213723975043,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,1024,1000.0,243.834541994147,0.011949572294531273,1.9065136632548252e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,1024,1000.0,166.14833346102387,0.003481412515057374,5.3716877526249e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,1024,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,1024,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,1024,100000.0,3.6560978973284364,0.0034466133753780874,1.5042868121356968e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,1024,100000.0,12.168542016297579,0.0040026484221087,4.7344336441156826e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,1024,100000.0,5.866899999091402,6.893283434410002e-12,2.5853373268050784e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,1024,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,1024,100000.0,166.1183754913509,1202.2116820667095,4.714026614722655e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,1024,100000.0,167.07070849952288,1243.152824471292,4.616088495323708e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,1024,100000.0,669.8172920150682,168.18868728645955,0.00030657377249811564,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,1024,100000.0,159.4939374772366,168.21055862630112,0.00030519753195984206,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,1024,100000.0,246.505458955653,78.37532991606201,2.1761957440419275e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,1024,100000.0,165.92220848542638,15.31286289579075,2.0825630163362275e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,1024,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,1024,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,1024,10000000.0,3.6410770495422184,0.17836727192181187,1.3613689713100896e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,1024,10000000.0,12.07649998832494,0.18250588734036213,3.326803240556826e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,1024,10000000.0,5.873254197649659,2.851927351916821e-10,2.1021718326056063e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,1024,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,qr,1024,10000000.0,167.23797947634012,1799.244389909957,3.2585355278637056e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,qr,1024,10000000.0,159.08362448681146,1863.0280548145088,3.404628401421233e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,qr,1024,10000000.0,669.1011670045555,250.94003001729686,0.00022800614943836427,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,qr,1024,10000000.0,163.30243748961948,242.3340662406568,0.00022631450731778162,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,qr,1024,10000000.0,245.75712502701208,325640.2650850685,3.5065631871873905e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,qr,1024,10000000.0,165.7201040070504,94571.17692697044,2.4781167665282056e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,2048,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,2048,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,2048,10.0,22.379582980647683,5.597314326259632e-05,8.734391180280837e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,2048,10.0,27.736374991945922,2.102485061916908e-05,2.6876270275361923e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,2048,10.0,39.5600215124432,1.2087740658077604e-13,1.8650284092049364e-15,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,2048,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,2048,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,2048,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,2048,1000.0,22.94779196381569,0.0002099681760278586,4.646777785871656e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,2048,1000.0,27.77541699470021,0.00020574327932902677,1.0908494140680008e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,2048,1000.0,39.3354999832809,3.595231845896969e-13,7.52632459848389e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,2048,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,2048,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,2048,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,2048,100000.0,22.371083963662386,0.0067106803355537654,3.0268751332462167e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,2048,100000.0,27.63666701503098,0.006350498825339246,8.164594719084079e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,2048,100000.0,39.59295799722895,1.2530850882101194e-11,5.576983923547089e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,2048,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,2048,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,2048,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,2048,10000000.0,22.263916966039687,0.3194295793905291,1.67189021587689e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,2048,10000000.0,27.740249963244423,0.3141566265298712,5.04182568329674e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,2048,10000000.0,39.553646493004635,5.265184635289591e-10,3.454802692986488e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,2048,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,4096,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,4096,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,4096,10.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,4096,10.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,4096,10.0,141.2730834854301,0.00015685245287935971,1.745497576347219e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,4096,10.0,68.57370800571516,4.334259126955338e-05,4.195040842901288e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,4096,10.0,218.69370801141486,3.0023973274526587e-13,3.3837422394314025e-15,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,4096,10.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,4096,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,4096,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,4096,1000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,4096,1000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,4096,1000.0,145.36510399193503,0.00034725160718626977,6.542426728874372e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,4096,1000.0,69.43024997599423,0.00037644617836140974,1.739270191653625e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,4096,1000.0,224.09529198193923,6.761466624347048e-13,1.3388633425097959e-15,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,4096,1000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,4096,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,4096,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,4096,100000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,4096,100000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,4096,100000.0,141.13845801330172,0.01368792779387189,5.207804661804776e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,4096,100000.0,68.90979094896466,0.013542510514528022,1.0899254441467016e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,4096,100000.0,214.12562497425824,2.4994934462407683e-11,1.03790701082132e-15,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,4096,100000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float16,torch,4096,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'Half'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float16,torch,4096,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got Half",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,bfloat16,torch,4096,10000000.0,,,,"NotImplementedError: ""lu_cpu"" not implemented for 'BFloat16'",2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,bfloat16,torch,4096,10000000.0,,,,"RuntimeError: linalg.lu_factor(): MPS supports float32 and complex64 inputs, got BFloat16",2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float32,torch,4096,10000000.0,141.87289547408,0.7395678983862084,3.257946497229395e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float32,torch,4096,10000000.0,69.05270798597485,0.8424834736613726,7.520941256474215e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
-cpu,float64,torch,4096,10000000.0,218.4907499467954,1.2704821273286602e-09,6.481784625006579e-16,,2.15.0,Apple M2 Max,Darwin,27.2.1
-mps,float64,torch,4096,10000000.0,,,,TypeError: Cannot convert a MPS Tensor to float64 dtype as the MPS framework doesn't support float64. Please use float32 instead.,2.15.0,Apple M2 Max,Darwin,27.2.1
+device,dtype,solver,n,cond,seed,ms,fwd_err,bwd_err,error,torch,chip,os,os_version
+cpu,float32,qr,64,10.0,0,1.9324957975186408,1.4411017003621757e-06,4.996036167562735e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10.0,0,8.202791505027562,1.022660249427054e-06,3.60060146289484e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10.0,1,,1.306606754469976e-06,4.387292367229759e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10.0,1,,9.773268356179654e-07,3.138261524588375e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10.0,2,,9.155524949577041e-07,3.9713080572372415e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10.0,2,,6.49311459323631e-07,2.6605554856721092e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10.0,3,,1.729297717095503e-06,5.535995311600748e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10.0,3,,8.739528935512175e-07,3.3399155863245595e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10.0,4,,8.544301211654821e-07,3.515361600874035e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10.0,4,,6.390338020895326e-07,2.596087640749177e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,1000.0,0,1.906933300779201,0.004353477402763763,2.4954279143959427e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,1000.0,0,6.243943748995662,0.001154277916647254,7.503105350043347e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,1000.0,1,,0.001932706729255244,1.193926712593481e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,1000.0,1,,0.0008135981786287481,5.312089669205262e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,1000.0,2,,0.003645761066713856,2.202209160654527e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,1000.0,2,,0.0016368462217661323,8.570422807257247e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,1000.0,3,,0.005552651851379255,3.3489725833642528e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,1000.0,3,,0.00123207111914632,8.524131499078913e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,1000.0,4,,0.002957163745293554,1.4746545878433597e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,1000.0,4,,0.0015641541527581452,9.547968991426798e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,100000.0,0,1.9297416030894965,11.597225594956884,9.547987207948401e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,100000.0,0,8.404645486734807,7.487704155801286,7.489207261732212e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,100000.0,1,,9.41936505910129,8.382699712901722e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,100000.0,1,,1.851074497683168,1.0009322342285612e-05,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,100000.0,2,,10.537586308835627,8.522270023294286e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,100000.0,2,,10.540698905098939,7.003384915118183e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,100000.0,3,,25.62471129189901,8.103808318304984e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,100000.0,3,,13.683366094011902,7.388415869935967e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,100000.0,4,,8.166734917728697,9.645524048392629e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,100000.0,4,,6.345082268858975,7.150882765994337e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10000000.0,0,1.9221332971937954,200655.6491493091,7.678605538065708e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10000000.0,0,8.076708007138222,44159.09917757404,9.669449996133537e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10000000.0,1,,38254.70647180494,1.3370608146997096e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10000000.0,1,,35547.71177481064,8.56580566901435e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10000000.0,2,,193564.13536934156,7.96542318772923e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10000000.0,2,,124736.74159243029,6.616003172879596e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10000000.0,3,,412993.86141903704,7.154139579494554e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10000000.0,3,,85976.88134233121,8.530186060428208e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,64,10000000.0,4,,226131.39764371878,8.243065836160974e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,64,10000000.0,4,,74697.66879182427,7.41245224462763e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10.0,0,4.4159999990370125,1.706845331810312e-06,4.4831951680539934e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10.0,0,16.693229001248255,9.468180091840263e-07,2.4982613844639436e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10.0,1,,1.7369989554656172e-06,4.588512389403952e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10.0,1,,9.211756406224188e-07,2.5415817475172806e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10.0,2,,1.4523757221872524e-06,4.2457991904086495e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10.0,2,,8.512560367754179e-07,2.491151397498684e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10.0,3,,1.3155733755867836e-06,3.8967110350076635e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10.0,3,,9.262722034457553e-07,2.483705988234726e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10.0,4,,1.4695272488874252e-06,3.8548621583959434e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10.0,4,,1.0061681938302985e-06,2.5559864517588007e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,1000.0,0,4.263129096943885,0.004483682370697325,1.9964723115813106e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,1000.0,0,15.975208021700382,0.00135123056435463,5.374208313526922e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,1000.0,1,,0.004075122035738951,1.9222113607110415e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,1000.0,1,,0.0027110398942711577,1.01834160076362e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,1000.0,2,,0.004705807542631006,1.9175518934457616e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,1000.0,2,,0.0019503816637471486,8.588186705779598e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,1000.0,3,,0.0031115776419861586,1.2924914393292503e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,1000.0,3,,0.0013299536075192279,5.537296994982926e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,1000.0,4,,0.002789617283748337,1.175226115330586e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,1000.0,4,,0.0009680667108124159,4.794973598056193e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,100000.0,0,4.233850003220141,28.355257069928665,5.410298603207186e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,100000.0,0,15.892499999608845,9.610650088235221,5.510452005826426e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,100000.0,1,,60.91201377831057,5.2160777421577165e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,100000.0,1,,16.93426004624715,5.307133448384479e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,100000.0,2,,26.38004437603763,5.735988042797435e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,100000.0,2,,10.821606908846192,5.008954264435471e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,100000.0,3,,23.19323693761632,5.522533914578175e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,100000.0,3,,6.657476365375452,5.616226423418371e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,100000.0,4,,20.26393228031366,4.9741398506262266e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,100000.0,4,,4.295631996626318,5.688991315180291e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10000000.0,0,4.321637499378994,202968.57336744876,5.9224510168570533e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10000000.0,0,16.26737497281283,44531.35849228604,6.465638357181752e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10000000.0,1,,374176.4475401645,6.395416259983621e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10000000.0,1,,122264.61348923216,6.535255291138722e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10000000.0,2,,261936.94149536465,7.032596065224104e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10000000.0,2,,25927.73525701929,9.615582526339235e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10000000.0,3,,206764.02346785064,7.296755754256885e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10000000.0,3,,78240.24314194544,6.537443949636761e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,128,10000000.0,4,,73126.422024603,7.424562793833712e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,128,10000000.0,4,,30817.464282103552,5.537481539783218e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10.0,0,12.871646002167836,2.0151621070615446e-06,4.204646544376805e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10.0,0,28.229457995621487,1.727878570896856e-06,2.8286453495525595e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10.0,1,,3.3519759382684176e-06,5.701173005672567e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10.0,1,,1.4711069518554799e-06,2.6809191350642633e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10.0,2,,2.129184547483983e-06,4.473902597672954e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10.0,2,,1.5344394213407165e-06,2.9141198166874126e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10.0,3,,2.4504208884623235e-06,4.666181228852015e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10.0,3,,1.2973123616955922e-06,2.4835045577572723e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10.0,4,,2.3560274713723347e-06,4.5885484898512876e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10.0,4,,1.2313532880863564e-06,2.5274639398583077e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,1000.0,0,12.440750026144087,0.006979242595120699,2.225709377644598e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,1000.0,0,26.60262500285171,0.00250187320894783,7.112533222168861e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,1000.0,1,,0.007747973820389621,2.1883024807390396e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,1000.0,1,,0.0022621469678824027,6.449955553587548e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,1000.0,2,,0.005383437920871222,1.7039874069088142e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,1000.0,2,,0.0014176521223892445,4.964445773016371e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,1000.0,3,,0.0062714190352577415,2.05114171268833e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,1000.0,3,,0.0024607172701513027,7.567626227922718e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,1000.0,4,,0.005547751330580111,1.8677211323970697e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,1000.0,4,,0.002425783256900332,6.507645341251835e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,100000.0,0,12.27112504420802,48.260206944568225,3.873710729846671e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,100000.0,0,27.30902048642747,9.209777150325268,4.531716319449597e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,100000.0,1,,27.709952805564193,3.9917039484775595e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,100000.0,1,,9.00917009540087,4.367559826984143e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,100000.0,2,,36.43438972078734,3.825262171782582e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,100000.0,2,,9.180080597773335,3.928449448820925e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,100000.0,3,,50.06041158376917,3.6335556522543478e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,100000.0,3,,13.674071992345674,3.778981115819037e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,100000.0,4,,41.138994127100936,4.952897359874843e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,100000.0,4,,9.953061968007894,4.438739404636621e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10000000.0,0,12.719895545160398,275395.1243255056,5.7378974586453385e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10000000.0,0,28.617958014365286,94435.79001500993,4.604998961318385e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10000000.0,1,,147152.23712220616,5.433776282363766e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10000000.0,1,,57609.10151309416,5.44199004038785e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10000000.0,2,,260104.94520945524,4.990462115695122e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10000000.0,2,,65011.696044991535,5.041083825099864e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10000000.0,3,,147819.7119939309,6.568621723996498e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10000000.0,3,,82388.03294432534,4.900135156186698e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,256,10000000.0,4,,292053.46643450874,5.231409216359563e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,256,10000000.0,4,,85958.47017018849,5.2220034268477765e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10.0,0,46.95291700772941,3.362379331773105e-06,4.5571611671234956e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10.0,0,64.25795852555893,1.8411193340727524e-06,2.412339177670187e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10.0,1,,3.0664771114633807e-06,4.4478862828185974e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10.0,1,,1.7235404521568469e-06,2.3693370587272537e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10.0,2,,3.75418456767119e-06,4.953696032745441e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10.0,2,,1.7007111342318012e-06,2.3181085297875367e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10.0,3,,3.2572705214530447e-06,4.618942168399957e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10.0,3,,1.91622639375195e-06,2.591299299343183e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10.0,4,,3.850533917995756e-06,5.145572090245443e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10.0,4,,2.0013184468641794e-06,2.7175331239396822e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,1000.0,0,44.89358398132026,0.00704669329894555,1.628269928673792e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,1000.0,0,65.80706246313639,0.0020947397462048175,4.5373152537526027e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,1000.0,1,,0.007921679872695831,1.7335259115447166e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,1000.0,1,,0.0023755656559074573,5.169083064910684e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,1000.0,2,,0.009727676472597514,2.1358873086079497e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,1000.0,2,,0.0022241650155900624,5.177561815552489e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,1000.0,3,,0.00802217463149435,1.9707036720529313e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,1000.0,3,,0.0029345871992251704,5.980320910373191e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,1000.0,4,,0.010338624777862007,2.2785236173797976e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,1000.0,4,,0.0038126325376209255,7.949389373001768e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,100000.0,0,45.253083982970566,40.23285638726294,2.9665684583182335e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,100000.0,0,59.51220847782679,10.288871008752377,2.946854387248795e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,100000.0,1,,37.98481538571715,3.0286210646445106e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,100000.0,1,,10.169214938144494,2.9663063088143594e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,100000.0,2,,58.85737377756201,2.9704055027312192e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,100000.0,2,,14.331106576371976,2.78226790800856e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,100000.0,3,,50.03554908455914,2.9166077485403332e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,100000.0,3,,16.387995451281164,2.6480047433621615e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,100000.0,4,,67.32023776210391,3.08487596212913e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,100000.0,4,,12.421161195935314,3.0973401851420745e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10000000.0,0,45.801666972693056,267134.893925935,4.0970531006910296e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10000000.0,0,62.98460447578691,76195.54859400298,3.2576991358795713e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10000000.0,1,,264545.5248955329,4.008299713417801e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10000000.0,1,,44474.129755154434,4.400099913208818e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10000000.0,2,,341511.47732129734,4.2422127021387163e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10000000.0,2,,58511.82209824707,3.7061117903367445e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10000000.0,3,,284567.6451755869,4.171093001848678e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10000000.0,3,,84518.92983360613,3.376423396613213e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,512,10000000.0,4,,363534.35395790933,4.328758862825048e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,512,10000000.0,4,,106246.47674653311,3.4991315835875105e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10.0,0,270.48750000540167,5.219018050108845e-06,5.164738013791698e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10.0,0,165.23208349826746,2.5212497310087572e-06,2.5607113032157555e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10.0,1,,4.3647162232709955e-06,4.573482166627651e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10.0,1,,2.312077049992567e-06,2.377598258171786e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10.0,2,,4.62699856102717e-06,4.69208159684611e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10.0,2,,2.4699895194326304e-06,2.4631725088291472e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10.0,3,,5.271069077838646e-06,5.1901923498798164e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10.0,3,,2.903926248462477e-06,2.792905341716116e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10.0,4,,5.24648003252178e-06,5.0456037062406265e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10.0,4,,2.476677949530347e-06,2.4680838185195954e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,1000.0,0,271.7905419995077,0.014679281809164743,2.3902446013108796e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,1000.0,0,161.30339601659216,0.0038567099577476913,5.972114962912066e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,1000.0,1,,0.011682957223585404,1.8552670084211037e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,1000.0,1,,0.003579513313628458,5.345913025640553e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,1000.0,2,,0.013070326729532336,2.0351568332278345e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,1000.0,2,,0.0034559032935729847,5.344834870832211e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,1000.0,3,,0.013165916549991526,2.1176195359815114e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,1000.0,3,,0.0030830858251148312,5.076591087157073e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,1000.0,4,,0.01334957849985719,2.0955749816960913e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,1000.0,4,,0.0029832201312142235,4.861058688626835e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,100000.0,0,246.2105000158772,83.6544818892284,2.154846440251086e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,100000.0,0,166.93354150629602,15.731086174593177,2.0372287385928447e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,100000.0,1,,78.28928578730414,2.1078065720016416e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,100000.0,1,,11.934277863279906,2.2267670434192593e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,100000.0,2,,76.31528393542922,2.1505535764777913e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,100000.0,2,,15.064181587561952,2.0172264584870172e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,100000.0,3,,81.68041819681893,2.234704917961877e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,100000.0,3,,17.299649574410616,1.99779377452191e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,100000.0,4,,81.84112594922364,2.0107107772692117e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,100000.0,4,,13.806391425695361,2.0557745374520837e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10000000.0,0,247.7075830101967,365245.39184598735,3.39652800236784e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10000000.0,0,166.80387500673532,98401.2531737874,2.612628050057169e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10000000.0,1,,293885.2038533219,3.323750626045353e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10000000.0,1,,73633.02249724341,2.5157837880734777e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10000000.0,2,,373143.3252990031,3.3090216595706615e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10000000.0,2,,111723.67403793473,2.4201321602869787e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10000000.0,3,,378037.3966389799,3.2773224024323766e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10000000.0,3,,92029.9563718993,2.547407149901011e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,1024,10000000.0,4,,368611.7008570735,3.240448229666094e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,1024,10000000.0,4,,94447.57572789413,2.3726674746234703e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10.0,0,2443.0313340271823,7.295770729875568e-06,5.1066189874766215e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10.0,0,648.1683340389282,3.4984445461146127e-06,2.4210098219138287e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10.0,1,,7.044095062921502e-06,4.955684857993157e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10.0,1,,3.6492526783039074e-06,2.4992091313178278e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10.0,2,,7.078515731619778e-06,4.980575741252935e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10.0,2,,3.4795675602290336e-06,2.4384817710433338e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10.0,3,,6.7309035014727055e-06,4.840653900519726e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10.0,3,,3.453431710343639e-06,2.4269066435764956e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10.0,4,,6.599769967971503e-06,4.8223457692579584e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10.0,4,,3.3689052846016858e-06,2.452806359632625e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,1000.0,0,2517.466916993726,0.0203809965392843,2.216259719319992e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,1000.0,0,641.8714160099626,0.004010406304527381,4.5420349371211976e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,1000.0,1,,0.017292538563691097,2.0488988863705074e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,1000.0,1,,0.004510346504675007,4.992921207766197e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,1000.0,2,,0.020639231407445065,2.322518876820279e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,1000.0,2,,0.00437667745453129,5.014121214230411e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,1000.0,3,,0.01862276376828697,2.066814902610261e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,1000.0,3,,0.003736625820104176,4.2773963936955397e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,1000.0,4,,0.018027028359221303,2.1454964759718946e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,1000.0,4,,0.0047448742874762065,5.161846334533886e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,100000.0,0,2412.1542500215583,103.90011350042961,1.5307132087024494e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,100000.0,0,647.2208749619313,17.01013255291531,1.4762039641464142e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,100000.0,1,,102.60881840263929,1.5184009759530474e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,100000.0,1,,15.90912832675859,1.5213172518520643e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,100000.0,2,,104.81934961502279,1.5365148979438452e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,100000.0,2,,16.718922211626698,1.515190661038459e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,100000.0,3,,102.49237439891624,1.494161237381152e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,100000.0,3,,15.383038942999592,1.520401118779798e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,100000.0,4,,111.52727221776838,1.5267120534151714e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,100000.0,4,,15.396323656822348,1.5188479796252656e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10000000.0,0,2408.7602920481004,376313.8321206931,2.635483114117904e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10000000.0,0,635.7224159874022,99899.74167408704,1.8579810484686934e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10000000.0,1,,368470.1954563125,2.7797849656091654e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10000000.0,1,,90708.67942083425,1.8935825688649514e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10000000.0,2,,343427.0188816481,2.8079714015181245e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10000000.0,2,,84180.16515900516,1.8996279772851532e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10000000.0,3,,337545.02402787516,2.7594389453562056e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10000000.0,3,,98651.96500728837,1.746273502920814e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,2048,10000000.0,4,,359962.9365806487,2.8701293517731995e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,2048,10000000.0,4,,92343.89416268622,1.963101008925369e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10.0,0,27145.08183399448,9.884156158030827e-06,5.046176963438247e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10.0,0,4511.292625044007,4.8439570619647296e-06,2.4161506345331272e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10.0,1,,9.770846640459872e-06,4.943901932580029e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10.0,1,,4.678582207122243e-06,2.3826931529645632e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10.0,2,,1.0080494612647933e-05,5.0205211496731966e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10.0,2,,4.542306671603436e-06,2.3387886709235454e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10.0,3,,1.0057710745274665e-05,5.0549352163391323e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10.0,3,,4.751387823944915e-06,2.4125353676524248e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10.0,4,,9.49771799063156e-06,4.9071754275728956e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10.0,4,,4.73684580697663e-06,2.406403613509921e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,1000.0,0,26853.087834024336,0.027310045391857527,2.2229301289083407e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,1000.0,0,4849.114499986172,0.00619507015280409,4.939038295092935e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,1000.0,1,,0.025374143069409005,2.079416103185933e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,1000.0,1,,0.005956904418346812,4.817799913687665e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,1000.0,2,,0.02622147407531261,2.106641331206421e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,1000.0,2,,0.00611603733938595,4.86670111324129e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,1000.0,3,,0.02642601378165413,2.1170385910722093e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,1000.0,3,,0.005314204757460758,4.303178782503429e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,1000.0,4,,0.027031170816117556,2.1699158670067024e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,1000.0,4,,0.005739227487887771,4.602752132418878e-07,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,100000.0,0,27252.33941699844,169.87762519210594,1.0677480400541008e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,100000.0,0,4735.0017499993555,20.630378683250232,1.1101018572516855e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,100000.0,1,,167.604508184364,1.0301344615711815e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,100000.0,1,,23.088791354984636,1.033005160647956e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,100000.0,2,,153.39002464122873,1.0687764744971055e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,100000.0,2,,23.831168889402928,1.0584354058443912e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,100000.0,3,,140.49916622135277,1.0753197554411471e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,100000.0,3,,21.23085328464538,1.0506342137990863e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,100000.0,4,,139.85079251241154,1.1226187021639294e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,100000.0,4,,22.062128780697748,1.0692966917523817e-06,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10000000.0,0,27268.702000030316,376232.98289977136,2.3460961684588755e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10000000.0,0,4738.785125024151,132256.23838111313,1.3462050089712582e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10000000.0,1,,368742.02610084554,2.3396652720070937e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10000000.0,1,,125431.64167664564,1.3848558039251896e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10000000.0,2,,335324.31531840167,2.4079854558243997e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10000000.0,2,,129420.2692429866,1.3653795097665826e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10000000.0,3,,327230.13477159996,2.4290478576657855e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10000000.0,3,,115444.57272746616,1.381252965784703e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+cpu,float32,qr,4096,10000000.0,4,,379271.58830600086,2.3152459623277447e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1
+mps,float32,qr,4096,10000000.0,4,,119046.27619366374,1.4166021745536461e-08,,2.15.0,Apple M2 Max,Darwin,27.2.1

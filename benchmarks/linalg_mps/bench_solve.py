@@ -104,27 +104,27 @@ with open(out, "w", newline="") as f:
                 for dname, solver_name in CONFIGS:
                     if solver_name == "qr" and n > QR_MAX_N:
                         continue
-                dt, solve = DTYPES[dname], SOLVERS[solver_name]
-                A_r = A64.to(dt).double()
-                b_r = A_r @ x_true
+                    dt, solve = DTYPES[dname], SOLVERS[solver_name]
+                    A_r = A64.to(dt).double()
+                    b_r = A_r @ x_true
 
-                for dev in DEVICES:
-                    row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, seed=seed, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
-                    try:
-                        A, b = A_r.to(dt).to(dev), b_r.to(dt).to(dev)
-                        x = solve(A, b)
-                        xd = x.cpu().double()
-                        row["fwd_err"] = float(norm(xd - x_true) / norm(x_true))
-                        row["bwd_err"] = float(norm(A_r @ xd - b_r) / (norm(A_r) * norm(xd) + norm(b_r)))
-                        if seed == 0:
-                            t = benchmark.Timer(stmt="solve(A, b)", globals={"solve": solve, "A": A, "b": b})
-                            row["ms"] = t.blocked_autorange(min_run_time=0.2).median * 1e3
-                    except Exception as e:
-                        msg = " ".join(str(e).split())
-                        row["error"] = f"{type(e).__name__}: {msg[:1000]}"
+                    for dev in DEVICES:
+                        row = dict(device=dev, dtype=dname, solver=solver_name, n=n, cond=cond, seed=seed, torch=torch.__version__, chip=chip, os=os_name, os_version=os_version)
+                        try:
+                            A, b = A_r.to(dt).to(dev), b_r.to(dt).to(dev)
+                            x = solve(A, b)
+                            xd = x.cpu().double()
+                            row["fwd_err"] = float(norm(xd - x_true) / norm(x_true))
+                            row["bwd_err"] = float(norm(A_r @ xd - b_r) / (norm(A_r) * norm(xd) + norm(b_r)))
+                            if seed == 0:
+                                t = benchmark.Timer(stmt="solve(A, b)", globals={"solve": solve, "A": A, "b": b})
+                                row["ms"] = t.blocked_autorange(min_run_time=0.2).median * 1e3
+                        except Exception as e:
+                            msg = " ".join(str(e).split())
+                            row["error"] = f"{type(e).__name__}: {msg[:1000]}"
 
-                    writer.writerow(row)
-                    f.flush()
-                    print(row)
+                        writer.writerow(row)
+                        f.flush()
+                        print(row)
 
 print("wrote", out)
