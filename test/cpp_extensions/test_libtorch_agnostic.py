@@ -74,6 +74,7 @@ class TestLibtorchAgnostic(TestCase):
     - libtorch_agn_2_14: Extension built with TORCH_TARGET_VERSION=2.14.0
     - libtorch_agn_2_15: Extension built with TORCH_TARGET_VERSION=2.15.0
     - libtorch_agn_2_16: Extension built with TORCH_TARGET_VERSION=2.16.0
+    - libtorch_agn_2_17: Extension built with TORCH_TARGET_VERSION=2.17.0
 
     Tests should be decorated with @skipIfTorchVersionLessThan to indicate the
     version that they target.
@@ -169,6 +170,16 @@ class TestLibtorchAgnostic(TestCase):
                 )
         else:
             print(f"Skipping 2.16 extension (running on PyTorch {torch.__version__})")
+
+        if (current_major > 2) or (current_major == 2 and current_minor >= 17):
+            try:
+                import libtorch_agn_2_17  # noqa: F401
+            except Exception:
+                install_cpp_extension(
+                    extension_root=base_dir / "libtorch_agn_2_17_extension"
+                )
+        else:
+            print(f"Skipping 2.17 extension (running on PyTorch {torch.__version__})")
 
     def assertStableError(self, error_type, *, regex_before, regex_after):
         regex = regex_before if _torchVersionLessThan(2, 13) else regex_after
@@ -1947,12 +1958,12 @@ for warning in w:
             # check that grad mode is restored to the outer value after the guard
             self.assertEqual(torch.is_grad_enabled(), outer_enabled)
 
-    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchVersionLessThan(2, 17)
     @onlyCPU
     @parametrize("outer_enabled", [False, True])
     @parametrize("inner_enabled", [False, True])
     def test_auto_fw_grad_mode_guard(self, device, outer_enabled, inner_enabled):
-        import libtorch_agn_2_16 as libtorch_agnostic
+        import libtorch_agn_2_17 as libtorch_agnostic
 
         with torch.autograd.forward_ad._set_fwd_grad_enabled(outer_enabled):
             self.assertEqual(

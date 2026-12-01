@@ -9,7 +9,7 @@ HIDDEN_NAMESPACE_BEGIN(torch, stable)
 // ABI-stable counterparts to the guards in c10/core/GradMode.h. Guards must be
 // destroyed on the thread where they were constructed, in reverse order.
 // Minimum compatible version: PyTorch 2.9.
-// Build time minimum version: PyTorch 2.16.
+// Build time minimum version: PyTorch 2.17.
 struct GradMode {
   static bool is_enabled() {
     return aoti_torch_grad_mode_is_enabled();
@@ -38,10 +38,10 @@ struct NoGradGuard : public AutoGradMode {
   NoGradGuard() : AutoGradMode(/*enabled=*/false) {}
 };
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
-// Minimum compatible version: PyTorch 2.16
-// Build time minimum version: PyTorch 2.16.
+// Minimum compatible version: PyTorch 2.17
+// Build time minimum version: PyTorch 2.17.
 struct AutoFwGradMode {
   AutoFwGradMode(bool enabled) : prev_mode(torch_is_fw_grad_mode_enabled()) {
     torch_set_fw_grad_mode_enabled(enabled);
@@ -56,6 +56,6 @@ struct AutoFwGradMode {
   bool prev_mode;
 };
 
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 HIDDEN_NAMESPACE_END(torch, stable)

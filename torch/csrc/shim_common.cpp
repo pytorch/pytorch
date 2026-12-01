@@ -798,7 +798,7 @@ AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled() {
   return c10::InferenceMode::is_enabled();
 }
 
-  AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled() {
+AOTI_TORCH_EXPORT bool torch_is_fw_grad_mode_enabled() {
   return c10::AutogradState::get_tls_state().get_fw_grad_mode();
 }
 
