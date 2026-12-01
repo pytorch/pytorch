@@ -252,6 +252,11 @@ class AutoFunctionalizeTests(torch._inductor.test_case.TestCase):
                 )
                 self.assertFalse(can_auto_functionalize(torch.ops.mylib.a))
 
+        with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
+            lib.define("a(Tensor(a!) x) -> None")
+            lib.impl("a", lambda x: None, "Functionalize")
+            self.assertFalse(can_auto_functionalize(torch.ops.mylib.a.default))
+
     @torch._inductor.config.patch(enable_auto_functionalized_v2=False)
     def test_auto_functionalize_old(self):
         with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
@@ -1717,9 +1722,7 @@ def forward(self, arg0_1: "f32[10, 10][10, 1]cpu"):
 
             if torch._dynamo.config.assume_static_by_default:
                 if _dynamic:
-                    self.assertExpectedInline(
-                        graph_aot,
-                        """\
+                    expected = """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         clone: "f32[s77][1]cpu" = torch.ops.aten.clone.default(arg0_1)
         nonzero: "i64[u0, 1][1, u0]cpu" = torch.ops.aten.nonzero.default(clone);  clone = None
@@ -1733,7 +1736,10 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, getitem_1);  arg0_1 = copy_ = None
         alias_1: "f32[s77][1]cpu" = torch.ops.aten.alias.default(getitem_1);  getitem_1 = None
         slice_2: "f32[u0, 1][1, u0]cpu" = torch.ops.aten.slice.Tensor(getitem_2);  getitem_2 = None
-        return (alias_1, slice_2)""",
+        return (alias_1, slice_2)"""
+                    self.assertExpectedInline(
+                        graph_aot,
+                        expected,
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
@@ -1764,9 +1770,7 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             # 2. Run with inductor backend
             if torch._dynamo.config.assume_static_by_default:
                 if _dynamic:
-                    self.assertExpectedInline(
-                        graph_inductor,
-                        """\
+                    expected = """\
 def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         clone: "f32[s77][1]cpu" = torch.ops.aten.clone.default(arg0_1)
         nonzero: "i64[u0, 1][1, u0]cpu" = torch.ops.aten.nonzero.default(clone);  clone = None
@@ -1779,7 +1783,10 @@ def forward(self, arg0_1: "f32[s77][1]cpu", arg1_1: "Sym(s77)"):
         foo_default = torch.ops.mylib.foo.default(alias_default, alias_default_1);  alias_default = alias_default_1 = foo_default = None
         copy_: "f32[s77][1]cpu" = torch.ops.aten.copy_.default(arg0_1, arg0_1);  copy_ = None
         slice_2: "f32[u0, 1][1, u0]cpu" = torch.ops.aten.slice.Tensor(convert_element_type);  convert_element_type = None
-        return (arg0_1, slice_2)""",
+        return (arg0_1, slice_2)"""
+                    self.assertExpectedInline(
+                        graph_inductor,
+                        expected,
                         ignore_comments=True,
                         ignore_empty_lines=True,
                     )
