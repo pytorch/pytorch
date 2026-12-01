@@ -3833,13 +3833,9 @@ Tensor& _int_mm_out_cpu(const Tensor& self, const Tensor& mat2, Tensor& result) 
       TORCH_WARN(func_name, " failed, switching to BLAS gemm: ", e.what());
     }
   }
-  // Each signed byte product has magnitude at most 128 * 128. Bound K
-  // so all partial sums (including SIMD lanes) fit in an int32_t.
-  constexpr int64_t kMaxSafeSignedDotK =
-      std::numeric_limits<int32_t>::max() / (128 * 128);
+  // The AVX2 kernel processes complete 16-byte vectors plus a scalar tail.
   if (!dispatched && self.scalar_type() == at::kChar &&
-      self.stride(1) == 1 && mat2.stride(0) == 1 &&
-      self.size(1) >= 16 && self.size(1) <= kMaxSafeSignedDotK) {
+      self.stride(1) == 1 && mat2.stride(0) == 1 && self.size(1) >= 16) {
     dispatched = int_mm_fallback_stub(kCPU, self, mat2, result);
   }
   if (!dispatched) {

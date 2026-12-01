@@ -7,8 +7,11 @@
 #include <ATen/cpu/vec/vec.h>
 #include <ATen/native/cpu/int_mm_kernel.h>
 #include <ATen/native/cpu/utils.h>
-#include <c10/util/irange.h>
 #include <c10/util/Unroll.h>
+#include <c10/util/bit_cast.h>
+#include <c10/util/irange.h>
+
+#include <algorithm>
 
 #if defined(CPU_CAPABILITY_AVX2)
 #include <immintrin.h>
@@ -435,10 +438,75 @@ void int8pack_mm_kernel(
   }
 }
 
-bool int_mm_fallback_kernel(
-    const Tensor& a,
-    const Tensor& b,
-    Tensor& out) {
+#if defined(CPU_CAPABILITY_AVX2)
+C10_ALWAYS_INLINE __m256i widen_int8(const int8_t* ptr) {
+  return _mm256_cvtepi8_epi16(
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
+}
+
+C10_ALWAYS_INLINE uint32_t reduce_int_mm_accum(__m256i accum) {
+  __m128i sum = _mm_add_epi32(
+      _mm256_castsi256_si128(accum), _mm256_extracti128_si256(accum, 1));
+  sum = _mm_hadd_epi32(sum, sum);
+  sum = _mm_hadd_epi32(sum, sum);
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
+}
+
+C10_ALWAYS_INLINE int32_t int_mm_dot_avx2(
+    const int8_t* a,
+    const int8_t* b,
+    int64_t k) {
+  __m256i accum = _mm256_setzero_si256();
+  int64_t j = 0;
+  for (; j + 16 <= k; j += 16) {
+    accum = _mm256_add_epi32(
+        accum, _mm256_madd_epi16(widen_int8(a + j), widen_int8(b + j)));
+  }
+  // Use the same modulo-2^32 arithmetic for the vector and scalar sums.
+  uint32_t value = reduce_int_mm_accum(accum);
+  for (; j < k; ++j) {
+    value += static_cast<int32_t>(a[j]) * static_cast<int32_t>(b[j]);
+  }
+  return c10::bit_cast<int32_t>(value);
+}
+
+C10_ALWAYS_INLINE void int_mm_four_rows_avx2(
+    const int8_t* x0,
+    const int8_t* y,
+    int32_t* out,
+    int64_t k,
+    int64_t lda,
+    int64_t ldc) {
+  const auto* x1 = x0 + lda;
+  const auto* x2 = x1 + lda;
+  const auto* x3 = x2 + lda;
+  __m256i a0 = _mm256_setzero_si256();
+  __m256i a1 = a0, a2 = a0, a3 = a0;
+  int64_t j = 0;
+  for (; j + 16 <= k; j += 16) {
+    const auto w = widen_int8(y + j);
+    a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(widen_int8(x0 + j), w));
+    a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(widen_int8(x1 + j), w));
+    a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(widen_int8(x2 + j), w));
+    a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(widen_int8(x3 + j), w));
+  }
+  uint32_t v0 = reduce_int_mm_accum(a0), v1 = reduce_int_mm_accum(a1);
+  uint32_t v2 = reduce_int_mm_accum(a2), v3 = reduce_int_mm_accum(a3);
+  for (; j < k; ++j) {
+    const int32_t w = y[j];
+    v0 += static_cast<int32_t>(x0[j]) * w;
+    v1 += static_cast<int32_t>(x1[j]) * w;
+    v2 += static_cast<int32_t>(x2[j]) * w;
+    v3 += static_cast<int32_t>(x3[j]) * w;
+  }
+  out[0] = c10::bit_cast<int32_t>(v0);
+  out[ldc] = c10::bit_cast<int32_t>(v1);
+  out[2 * ldc] = c10::bit_cast<int32_t>(v2);
+  out[3 * ldc] = c10::bit_cast<int32_t>(v3);
+}
+#endif
+
+bool int_mm_fallback_kernel(const Tensor& a, const Tensor& b, Tensor& out) {
 #if defined(CPU_CAPABILITY_AVX2)
   const auto* a_data = a.const_data_ptr<int8_t>();
   const auto* b_data = b.const_data_ptr<int8_t>();
@@ -448,107 +516,96 @@ bool int_mm_fallback_kernel(
   const int64_t n = b.size(1);
   const int64_t lda = a.stride(0);
   const int64_t ldb = b.stride(1);
-  if (m >= 4) {
-    const int64_t full_blocks = m / 4;
-    const int64_t blocked = full_blocks * n;
-    const int64_t tail_rows = m - 4 * full_blocks;
-    at::parallel_for(0, blocked + tail_rows * n, 1, [&](int64_t begin, int64_t end) {
-      for (int64_t i = begin; i < end; ++i) {
-        if (i < blocked) {
-          const int64_t row = (i / n) * 4;
-          const int64_t col = i % n;
-          const auto* x0 = a_data + row * lda;
-          const auto* x1 = x0 + lda;
-          const auto* x2 = x1 + lda;
-          const auto* x3 = x2 + lda;
-          const auto* y = b_data + col * ldb;
-          __m256i acc0 = _mm256_setzero_si256();
-          __m256i acc1 = acc0, acc2 = acc0, acc3 = acc0;
-          int64_t j = 0;
-          const auto widen = [](const int8_t* ptr) {
-            return _mm256_cvtepi8_epi16(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr)));
-          };
-          for (; j + 16 <= k; j += 16) {
-            const auto by = widen(y + j);
-            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(widen(x0 + j), by));
-            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(widen(x1 + j), by));
-            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(widen(x2 + j), by));
-            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(widen(x3 + j), by));
-          }
-          const auto reduce = [](__m256i accum) {
-            __m128i sum = _mm_add_epi32(
-                _mm256_castsi256_si128(accum), _mm256_extracti128_si256(accum, 1));
-            sum = _mm_hadd_epi32(sum, sum);
-            sum = _mm_hadd_epi32(sum, sum);
-            return _mm_cvtsi128_si32(sum);
-          };
-          int32_t v0 = reduce(acc0), v1 = reduce(acc1);
-          int32_t v2 = reduce(acc2), v3 = reduce(acc3);
-          for (; j < k; ++j) {
-            const int32_t b_val = y[j];
-            v0 += static_cast<int32_t>(x0[j]) * b_val;
-            v1 += static_cast<int32_t>(x1[j]) * b_val;
-            v2 += static_cast<int32_t>(x2[j]) * b_val;
-            v3 += static_cast<int32_t>(x3[j]) * b_val;
-          }
-          c_data[row * n + col] = v0;
-          c_data[(row + 1) * n + col] = v1;
-          c_data[(row + 2) * n + col] = v2;
-          c_data[(row + 3) * n + col] = v3;
-          continue;
-        }
-        const int64_t scalar_index = i - blocked + 4 * full_blocks * n;
-        const auto* x = a_data + (scalar_index / n) * lda;
-        const auto* y = b_data + (scalar_index % n) * ldb;
-        __m256i accum = _mm256_setzero_si256();
-        int64_t j = 0;
-        for (; j + 16 <= k; j += 16) {
-          const auto ax = _mm256_cvtepi8_epi16(
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + j)));
-          const auto by = _mm256_cvtepi8_epi16(
-              _mm_loadu_si128(reinterpret_cast<const __m128i*>(y + j)));
-          // Pairwise products are accumulated in int32, not saturated to int16.
-          accum = _mm256_add_epi32(accum, _mm256_madd_epi16(ax, by));
-        }
-        __m128i sum = _mm_add_epi32(
-            _mm256_castsi256_si128(accum), _mm256_extracti128_si256(accum, 1));
-        sum = _mm_hadd_epi32(sum, sum);
-        sum = _mm_hadd_epi32(sum, sum);
-        int32_t value = _mm_cvtsi128_si32(sum);
-        for (; j < k; ++j) {
-          value += static_cast<int32_t>(x[j]) * static_cast<int32_t>(y[j]);
-        }
-        c_data[scalar_index] = value;
+  if (m == 1) {
+    at::parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t col = begin; col < end; ++col) {
+        c_data[col] = int_mm_dot_avx2(a_data, b_data + col * ldb, k);
       }
     });
     return true;
   }
-  at::parallel_for(0, m * n, 1, [&](int64_t begin, int64_t end) {
-    for (int64_t i = begin; i < end; ++i) {
-      const auto* x = a_data + (i / n) * lda;
-      const auto* y = b_data + (i % n) * ldb;
-      __m256i accum = _mm256_setzero_si256();
-      int64_t j = 0;
-      for (; j + 16 <= k; j += 16) {
-        const auto ax = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(x + j)));
-        const auto by = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(y + j)));
-        // Pairwise products are accumulated in int32, not saturated to int16.
-        accum = _mm256_add_epi32(accum, _mm256_madd_epi16(ax, by));
-      }
-      __m128i sum = _mm_add_epi32(
-          _mm256_castsi256_si128(accum), _mm256_extracti128_si256(accum, 1));
-      sum = _mm_hadd_epi32(sum, sum);
-      sum = _mm_hadd_epi32(sum, sum);
-      int32_t value = _mm_cvtsi128_si32(sum);
-      for (; j < k; ++j) {
-        value += static_cast<int32_t>(x[j]) * static_cast<int32_t>(y[j]);
-      }
-      c_data[i] = value;
+
+  const int64_t full_groups = m / 4;
+  const int64_t groups = full_groups + m % 4;
+
+  if (m >= 32 && n >= 64 && k >= 256) {
+    // Reuse a panel of B across up to eight row groups.
+    constexpr int64_t group_tile = 8;
+    constexpr int64_t weight_panel_bytes = 128 * 1024;
+    const int64_t col_tile = std::clamp<int64_t>(weight_panel_bytes / k, 1, 32);
+    const int64_t row_tiles = 1 + (groups - 1) / group_tile;
+    const int64_t col_tiles = 1 + (n - 1) / col_tile;
+    const int64_t tiles = row_tiles * col_tiles;
+    // Partial row or column tiles can carry much less work than full tiles.
+    const int64_t full_tiles = (m / (4 * group_tile)) * (n / col_tile);
+    const bool partial_row_tile = m % (4 * group_tile) != 0;
+    const bool partial_col_tile = n % col_tile != 0;
+    // With tails on both axes, use the finer-grained schedule so a contiguous
+    // worker range is not left with mostly narrow column tiles.
+    if (!(partial_row_tile && partial_col_tile) &&
+        full_tiles / at::get_num_threads() >= 2) {
+      // Cycle through row tiles within each column panel when one row tile is
+      // partial, so contiguous worker ranges mix full tiles and tail tiles.
+      const int64_t minor_tiles = partial_row_tile ? row_tiles : col_tiles;
+      at::parallel_for(
+          0, tiles, 1,
+          [&](int64_t begin, int64_t end) {
+            for (int64_t tile = begin; tile < end; ++tile) {
+              const int64_t major = tile / minor_tiles;
+              const int64_t minor = tile % minor_tiles;
+              const int64_t first_group =
+                  (partial_row_tile ? minor : major) * group_tile;
+              const int64_t first_col =
+                  (partial_row_tile ? major : minor) * col_tile;
+              const int64_t last_group = std::min(first_group + group_tile, groups);
+              const int64_t last_col = std::min(first_col + col_tile, n);
+              for (int64_t group = first_group; group < last_group; ++group) {
+                if (group < full_groups) {
+                  const int64_t row = 4 * group;
+                  for (int64_t col = first_col; col < last_col; ++col) {
+                    int_mm_four_rows_avx2(
+                        a_data + row * lda, b_data + col * ldb,
+                        c_data + row * n + col, k, lda, n);
+                  }
+                } else {
+                  const int64_t row = 3 * full_groups + group;
+                  for (int64_t col = first_col; col < last_col; ++col) {
+                    c_data[row * n + col] = int_mm_dot_avx2(
+                        a_data + row * lda, b_data + col * ldb, k);
+                  }
+                }
+              }
+            }
+          });
+      return true;
     }
-  });
+  }
+
+  const auto run = [&](auto has_full_groups) {
+    const int64_t blocked = full_groups * n;
+    at::parallel_for(0, groups * n, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t i = begin; i < end; ++i) {
+        if constexpr (decltype(has_full_groups)::value) {
+          if (i < blocked) {
+            const int64_t row = (i / n) * 4;
+            const int64_t col = i % n;
+            int_mm_four_rows_avx2(
+                a_data + row * lda, b_data + col * ldb,
+                c_data + row * n + col, k, lda, n);
+            continue;
+          }
+        }
+        const int64_t index = i + 3 * blocked;
+        c_data[index] = int_mm_dot_avx2(
+            a_data + (index / n) * lda, b_data + (index % n) * ldb, k);
+      }
+    });
+  };
+  if (full_groups == 0) {
+    run(std::false_type{});
+  } else {
+    run(std::true_type{});
+  }
   return true;
 #else
   (void)a;
