@@ -6138,7 +6138,7 @@ event={kernel_event} node=add stack_trace=a = s + self.c""",
         )
 
 
-instantiate_device_type_tests(TestFXProfiler, globals(), except_for="cpu", allow_xpu=True)
+instantiate_device_type_tests(TestFXProfiler, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
 
 
 class TestFXDevice(JitTestCase):
