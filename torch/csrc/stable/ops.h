@@ -10,6 +10,7 @@
 
 #include <torch/csrc/inductor/aoti_torch/generated/c_shim_aten.h>
 #include <torch/csrc/stable/c/shim.h>
+#include <torch/csrc/stable/dispatcher.h>
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/version.h>
 #include <torch/headeronly/core/ScalarType.h>
@@ -43,13 +44,8 @@ inline torch::stable::Tensor empty_like(const torch::stable::Tensor& self) {
       torch::stable::detail::from(std::nullopt),
       torch::stable::detail::from(std::nullopt),
       torch::stable::detail::from(std::nullopt)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::empty_like", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::empty_like", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::empty_like", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -313,13 +309,8 @@ inline torch::stable::Tensor transpose(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim0),
       torch::stable::detail::from(dim1)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::transpose", "int", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::transpose", "int", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::transpose", "int", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -400,13 +391,8 @@ inline torch::stable::Tensor flatten(
       torch::stable::detail::from(self),
       torch::stable::detail::from(start_dim),
       torch::stable::detail::from(end_dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::flatten", "using_ints", stack.data(), TORCH_ABI_VERSION));
-#else
-  STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::flatten", "using_ints", stack.data()));
-#endif
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::flatten", "using_ints", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -428,13 +414,8 @@ inline torch::stable::Tensor unsqueeze(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::unsqueeze", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::unsqueeze", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::unsqueeze", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -456,13 +437,8 @@ inline torch::stable::Tensor squeeze(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dim)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::squeeze", "dim", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::squeeze", "dim", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::squeeze", "dim", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -490,13 +466,8 @@ inline torch::stable::Tensor select(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(index)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::select", "int", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::select", "int", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::select", "int", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -517,13 +488,8 @@ inline torch::stable::Tensor matmul(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::matmul", "", stack.data(), TORCH_ABI_VERSION));
-#else
   STABLE_TORCH_ERROR_CODE_CHECK(
-      aoti_torch_call_dispatcher("aten::matmul", "", stack.data()));
-#endif
+      torch::stable::call_dispatcher("aten::matmul", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -605,8 +571,8 @@ inline torch::stable::Tensor empty(
       torch::stable::detail::from(device),
       torch::stable::detail::from(pin_memory),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::empty", "memory_format", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::empty", "memory_format", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -668,8 +634,8 @@ inline torch::stable::Tensor empty_strided(
       torch::stable::detail::from(layout),
       torch::stable::detail::from(device),
       torch::stable::detail::from(pin_memory)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::empty_strided", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::empty_strided", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -715,8 +681,8 @@ inline torch::stable::Tensor slice(
       torch::stable::detail::from(start),
       torch::stable::detail::from(end),
       torch::stable::detail::from(step)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::slice", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::slice", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -738,8 +704,8 @@ inline torch::stable::Tensor reshape(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(shape)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::reshape", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::reshape", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -761,7 +727,7 @@ inline torch::stable::Tensor view(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(size)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::view", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::view", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -782,8 +748,8 @@ inline torch::stable::Tensor view(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dtype)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::view", "dtype", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::view", "dtype", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -957,8 +923,8 @@ inline torch::stable::Tensor to(
       torch::stable::detail::from(non_blocking),
       torch::stable::detail::from(copy),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::to", "dtype_layout", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::to", "dtype_layout", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1010,8 +976,8 @@ inline torch::stable::Tensor contiguous(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self),
       torch::stable::detail::from(memory_format)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::contiguous", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::contiguous", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1137,8 +1103,8 @@ inline torch::stable::Tensor sum(
       torch::stable::detail::from(dim),
       torch::stable::detail::from(keepdim),
       torch::stable::detail::from(dtype)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sum", "dim_IntList", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sum", "dim_IntList", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1169,8 +1135,8 @@ inline torch::stable::Tensor& sum_out(
       torch::stable::detail::from(keepdim),
       torch::stable::detail::from(dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sum", "IntList_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sum", "IntList_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1287,8 +1253,8 @@ inline torch::stable::Tensor bitwise_and(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_and", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_and", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1308,8 +1274,8 @@ inline torch::stable::Tensor bitwise_or(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_or", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_or", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1329,8 +1295,8 @@ inline torch::stable::Tensor bitwise_left_shift(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_left_shift", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_left_shift", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1350,8 +1316,8 @@ inline torch::stable::Tensor bitwise_right_shift(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bitwise_right_shift", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::bitwise_right_shift", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1372,8 +1338,8 @@ inline torch::stable::Tensor permute(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dims)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::permute", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::permute", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1398,8 +1364,8 @@ inline torch::stable::Tensor index_select(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(index)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::index_select", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::index_select", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1419,8 +1385,8 @@ inline torch::stable::Tensor floor_divide(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::floor_divide", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::floor_divide", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1439,8 +1405,8 @@ inline bool is_pinned(const torch::stable::Tensor& self) {
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self),
       torch::stable::detail::from(std::nullopt)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::is_pinned", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::is_pinned", "", stack.data()));
   return torch::stable::detail::to<bool>(stack[0]);
 }
 
@@ -1465,7 +1431,7 @@ inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> sort(
       torch::stable::detail::from(dim),
       torch::stable::detail::from(descending)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::sort", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::sort", "", stack.data()));
   return std::make_tuple(
       torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
       torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
@@ -1495,8 +1461,8 @@ inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> sort(
       torch::stable::detail::from(stable),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(descending)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::sort", "stable", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::sort", "stable", stack.data()));
   return std::make_tuple(
       torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
       torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
@@ -1518,8 +1484,8 @@ inline torch::stable::Tensor masked_select(
   const auto num_args = 2;
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(mask)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::masked_select", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::masked_select", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1544,8 +1510,8 @@ inline torch::stable::Tensor& mm_out(
       torch::stable::detail::from(self),
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::mm", "out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::mm", "out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1575,8 +1541,8 @@ inline torch::stable::Tensor& mm_out(
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out_dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::mm", "dtype_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::mm", "dtype_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1603,8 +1569,8 @@ inline torch::stable::Tensor& bmm_out(
       torch::stable::detail::from(self),
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bmm", "out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::bmm", "out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1634,8 +1600,8 @@ inline torch::stable::Tensor& bmm_out(
       torch::stable::detail::from(mat2),
       torch::stable::detail::from(out_dtype),
       torch::stable::detail::from(out)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::bmm", "dtype_out", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::bmm", "dtype_out", stack.data()));
   // Clean up the handle in stack[0], discard the temporary
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return out;
@@ -1659,7 +1625,7 @@ inline torch::stable::Tensor flip(
   std::array<StableIValue, num_args> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(dims)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::flip", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::flip", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1697,8 +1663,8 @@ inline torch::stable::Tensor from_file(
       torch::stable::detail::from(layout),
       torch::stable::detail::from(device),
       torch::stable::detail::from(pin_memory)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::from_file", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::from_file", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 }
 
@@ -1738,7 +1704,7 @@ inline torch::stable::Tensor roll(
       torch::stable::detail::from(shifts),
       torch::stable::detail::from(dims)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::roll", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::roll", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1769,8 +1735,8 @@ inline torch::stable::Tensor repeat_interleave(
   std::array<StableIValue, 2> stack{
       torch::stable::detail::from(repeats),
       torch::stable::detail::from(output_size)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::repeat_interleave", "Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1811,11 +1777,8 @@ inline torch::stable::Tensor repeat_interleave(
       torch::stable::detail::from(repeats),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(output_size)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::repeat_interleave",
-      "self_Tensor",
-      stack.data(),
-      TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "self_Tensor", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1856,8 +1819,8 @@ inline torch::stable::Tensor repeat_interleave(
       torch::stable::detail::from(repeats),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(output_size)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::repeat_interleave", "self_int", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::repeat_interleave", "self_int", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1887,8 +1850,8 @@ inline bool equal(
 #elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
   std::array<StableIValue, 2> stack{
       torch::stable::detail::from(self), torch::stable::detail::from(other)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::equal", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::equal", "", stack.data()));
   return torch::stable::detail::to<bool>(stack[0]);
 #endif
 }
@@ -1913,8 +1876,8 @@ inline torch::stable::Tensor nonzero(const torch::stable::Tensor& self) {
   return torch::stable::Tensor(ret0);
 #elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
   std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::nonzero", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::nonzero", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1953,8 +1916,8 @@ inline torch::stable::Tensor expand(
       torch::stable::detail::from(self),
       torch::stable::detail::from(size),
       torch::stable::detail::from(implicit)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::expand", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::expand", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -1988,8 +1951,8 @@ inline torch::stable::Tensor all(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(keepdim)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::all", "dim", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::all", "dim", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -2028,8 +1991,8 @@ inline torch::stable::Tensor all(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(keepdim)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::all", "dims", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::all", "dims", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -2055,7 +2018,7 @@ inline torch::stable::Tensor all(const torch::stable::Tensor& self) {
 #elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
   std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
   STABLE_TORCH_ERROR_CODE_CHECK(
-      torch_call_dispatcher("aten::all", "", stack.data(), TORCH_ABI_VERSION));
+      torch::stable::call_dispatcher("aten::all", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -2080,8 +2043,8 @@ inline torch::stable::Tensor median(const torch::stable::Tensor& self) {
   return torch::stable::Tensor(ret0);
 #elif TORCH_FEATURE_VERSION >= TORCH_VERSION_2_10_0
   std::array<StableIValue, 1> stack{torch::stable::detail::from(self)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::median", "", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::median", "", stack.data()));
   return torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
 #endif
 }
@@ -2117,8 +2080,8 @@ inline std::tuple<torch::stable::Tensor, torch::stable::Tensor> median(
       torch::stable::detail::from(self),
       torch::stable::detail::from(dim),
       torch::stable::detail::from(keepdim)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::median", "dim", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(
+      torch::stable::call_dispatcher("aten::median", "dim", stack.data()));
   return std::make_tuple(
       torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
       torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
@@ -2159,8 +2122,8 @@ inline torch::stable::Tensor index_fill_(
       torch::stable::detail::from(dim),
       torch::stable::detail::from(index),
       torch::stable::detail::from(value)};
-  STABLE_TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
-      "aten::index_fill_", "int_Tensor", stack.data(), TORCH_ABI_VERSION));
+  STABLE_TORCH_ERROR_CODE_CHECK(torch::stable::call_dispatcher(
+      "aten::index_fill_", "int_Tensor", stack.data()));
   (void)torch::stable::detail::to<torch::stable::Tensor>(stack[0]);
   return self;
 #endif
