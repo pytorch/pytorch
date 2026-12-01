@@ -1312,38 +1312,51 @@ class CompilePackage:
         if self._innermost_fn is None:
             raise AssertionError("innermost_fn returned None")
         if dynamo is not None:
-            if not isinstance(dynamo, _DynamoCacheEntry):
-                raise AssertionError(f"Expected _DynamoCacheEntry, got {type(dynamo)}")
-            dynamo.check_versions()
-            if not ignore_inlined_sources:
-                dynamo.source_info.check_unchanged()
-                self._source_info = dynamo.source_info
-
-            main, *codes = dynamo.codes
-            self._codes = {self._innermost_fn.__code__: main}
-            for code in codes:
-                self._codes[SerializedCode.to_code_object(code.python_code)] = code
-            for key, code in self._codes.items():
-                if code.bypassed:
-                    # install() installs nothing from a bypassed entry beyond its
-                    # import sources and resume functions, so its guarded codes
-                    # and backend ids are dead; the fresh compile's record
-                    # replaces them and the next save writes an installable
-                    # entry. A copy, not a clear: the caller's entry may be a
-                    # store's own object (InMemoryDynamoStore hands out what it
-                    # holds).
-                    self._codes[key] = code.without_compiled_code()
-            # The codes come back, so the device they recorded must too, or one
-            # recompile after a reload re-saves the entry as what that frame
-            # alone named. The collapse is a maximum under one order, so
-            # re-collapsing its string with later frames gives what the full
-            # set would: the re-saved string is never below the loaded one.
-            self._device_types = frozenset((dynamo.device_type,))
+            self._restore(self._innermost_fn.__code__, dynamo, ignore_inlined_sources)
         else:
             self._add_function(
                 self._innermost_fn.__code__, self._innermost_fn.__module__
             )
         self._initialized = True
+
+    def _restore(
+        self,
+        main_code: types.CodeType,
+        dynamo: _DynamoCacheEntry,
+        ignore_inlined_sources: bool,
+    ) -> None:
+        """
+        Load a saved entry's codes, keyed by their code objects with the first
+        one under main_code, after checking that it was written by a compatible
+        system and, unless ignore_inlined_sources, that the sources it inlined
+        are unchanged.
+        """
+        if not isinstance(dynamo, _DynamoCacheEntry):
+            raise AssertionError(f"Expected _DynamoCacheEntry, got {type(dynamo)}")
+        dynamo.check_versions()
+        if not ignore_inlined_sources:
+            dynamo.source_info.check_unchanged()
+            self._source_info = dynamo.source_info
+
+        main, *codes = dynamo.codes
+        self._codes = {main_code: main}
+        for code in codes:
+            self._codes[SerializedCode.to_code_object(code.python_code)] = code
+        for key, code in self._codes.items():
+            if code.bypassed:
+                # install() installs nothing from a bypassed entry beyond its
+                # import sources and resume functions, so its guarded codes and
+                # backend ids are dead; the fresh compile's record replaces them
+                # and the next save writes an installable entry. A copy, not a
+                # clear: the caller's entry may be a store's own object
+                # (InMemoryDynamoStore hands out what it holds).
+                self._codes[key] = code.without_compiled_code()
+        # The codes come back, so the device they recorded must too, or one
+        # recompile after a reload re-saves the entry as what that frame alone
+        # named. The collapse is a maximum under one order, so re-collapsing its
+        # string with later frames gives what the full set would: the re-saved
+        # string is never below the loaded one.
+        self._device_types = frozenset((dynamo.device_type,))
 
     def _add_function(
         self,
