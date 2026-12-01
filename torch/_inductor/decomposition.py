@@ -3,7 +3,6 @@ import functools
 import logging
 import math
 import operator
-import struct
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any, cast, TypeAlias, TypeVar
@@ -44,7 +43,10 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
-from torch._refs.nn.functional import _aten_hardtanh as decomp_hardtanh
+from torch._refs.nn.functional import (
+    _aten_hardtanh as decomp_hardtanh,
+    threshold as decomp_threshold,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -128,6 +130,7 @@ decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
+    aten.sinc,
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
@@ -135,9 +138,40 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
-    aten.hardtanh.default,  # inductor preserves NaN payloads under strict numerics
+    aten.gelu.default,
+    aten.gelu_backward.default,
+    aten.glu_backward.default,
+    aten.threshold.default,
+    aten.hardtanh.default,
+    aten.hardswish_backward.default,
+    aten.hardswish.default,
+    aten.hardsigmoid.default,
+    aten.hardsigmoid_backward.default,
+    aten.mish_backward.default,
+    aten.huber_loss.default,
+    aten.huber_loss_backward.default,
+    aten.smooth_l1_loss.default,
+    aten.smooth_l1_loss_backward.default,
+    aten.soft_margin_loss.default,
+    aten.soft_margin_loss_backward.default,
+    aten.binary_cross_entropy.default,
+    aten.binary_cross_entropy_backward.default,
+    aten.binary_cross_entropy_with_logits.default,
+    aten.mse_loss.default,
+    aten.mse_loss_backward.default,
+    aten.logaddexp.default,
+    aten.logaddexp2.default,
+    aten.logit.default,
+    aten.sigmoid_backward.default,
+    aten.sgn,
+    aten.silu_backward.default,
+    aten.softplus.default,
+    aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
+    aten.mvlgamma,  # preserve eager rounding and reduction order
+    aten.mv.default,
+    aten.addr.default,
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
     aten.select_scatter,  # need to be in the ATen graph in order for it to work with the re-inplacing pass
@@ -447,10 +481,20 @@ def sym_constrain_range_for_size(
     return
 
 
-def _use_strict_clamp(a: torch.Tensor, dtype: torch.dtype | None = None) -> bool:
-    return is_strict_cuda_triton(a.device) and (
-        a.dtype if dtype is None else dtype
-    ) in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+@register_decomposition(aten.threshold.default)
+def threshold(
+    a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
+) -> torch.Tensor:
+    if not is_strict_cuda_triton(a.device) or a.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        return cast(torch.Tensor, decomp_threshold(a, threshold, value))
+    # Eager compares against the threshold converted to the input dtype.
+    bound = torch.scalar_tensor(threshold, dtype=a.dtype, device=a.device)
+    return torch.where(a <= bound, torch.full_like(a, value), a)
 
 
 @register_decomposition(aten.hardtanh.default)
@@ -459,14 +503,34 @@ def hardtanh(
     min_val: torch.types.Number = -1,
     max_val: torch.types.Number = 1,
 ) -> torch.Tensor:
-    if _use_strict_clamp(a):
-        # Preserve the original input bits before the reference's opmath casts.
-        return clamp(a, min_val, max_val)
+    if (
+        is_strict_cuda_triton(a.device)
+        and a.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+        and isinstance(min_val, (int, float))
+        and isinstance(max_val, (int, float))
+    ):
+        # Native hardtanh truncates scalar bounds before integral clamp.
+        lo, hi = int(min_val), int(max_val)
+        scalar_limits = torch.iinfo(torch.int64)
+        limits = torch.iinfo(a.dtype)
+        if (
+            scalar_limits.min <= lo <= scalar_limits.max
+            and scalar_limits.min <= hi <= scalar_limits.max
+            and lo <= limits.max
+            and hi >= limits.min
+        ):
+            lower = torch.scalar_tensor(
+                max(lo, limits.min), dtype=a.dtype, device=a.device
+            )
+            upper = torch.scalar_tensor(
+                min(hi, limits.max), dtype=a.dtype, device=a.device
+            )
+            return torch.clamp(a, lower, upper)
     return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
 
 
 @pw_cast_for_opmath_non_tensor_args
-def _clamp_default(
+def _clamp_opmath(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
@@ -478,118 +542,25 @@ def _clamp_default(
     return x
 
 
-def _clamp_tensor_cast(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    return x.to(dtype)
-
-
-def _clamp_nan_fill(x: torch.Tensor, value: torch.types.Number | None) -> torch.Tensor:
-    if value is None or x.dtype == torch.bfloat16:
-        return torch.full_like(x, float("nan"))
-    if isinstance(value, torch.SymFloat):
-        bits = torch.scalar_tensor(value, dtype=torch.float64, device=x.device).view(
-            torch.int64
-        )
-    else:
-        value_bits = int.from_bytes(struct.pack("<d", value), "little", signed=True)
-        bits = torch.scalar_tensor(value_bits, dtype=torch.int64, device=x.device)
-    # Match the host Scalar conversion, including NaN sign and payload.
-    if x.dtype == torch.float16:
-        bits = ((bits >> 48) & 0x8000) | 0x7E00
-    elif x.dtype == torch.float32:
-        bits = ((bits >> 32) & 0x80000000) | ((bits >> 29) & 0x7FFFFF) | 0x7FC00000
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]
-    shape, permutation = _get_shape_permutation_like(x)
-    return bits.to(int_dtype).expand(shape).clone().permute(permutation).view(x.dtype)
-
-
-def _strict_clamp(
-    x: torch.Tensor,
-    min: torch.types.Number | torch.Tensor | None = None,
-    max: torch.types.Number | torch.Tensor | None = None,
-    *,
-    nan_fill_value: torch.types.Number | None = None,
-) -> torch.Tensor:
-    tensor_bounds = isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
-    dtype = x.dtype
-    if config.strict_pointwise and tensor_bounds:
-        _, dtype = elementwise_dtypes(
-            x, min, max, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
-        )
-    if not _use_strict_clamp(x, dtype) or (min is None and max is None):
-        return NotImplemented
-
-    compute_dtype = dtype if tensor_bounds else utils.get_computation_dtype(dtype)
-    nan_bounds = None
-    if tensor_bounds:
-        # TensorIterator converts all operands to their joint result dtype.
-        x = _clamp_tensor_cast(x, dtype)
-        lo = _clamp_tensor_cast(min, dtype) if isinstance(min, torch.Tensor) else None
-        hi = _clamp_tensor_cast(max, dtype) if isinstance(max, torch.Tensor) else None
-    else:
-        # Eager checks NaN bounds before converting either to opmath precision.
-        if (isinstance(min, (int, float)) and math.isnan(min)) or (
-            isinstance(max, (int, float)) and math.isnan(max)
-        ):
-            return _clamp_nan_fill(x, nan_fill_value)
-        min = -float("inf") if min is None else min
-        max = float("inf") if max is None else max
-        if any(isinstance(v, torch.SymFloat) for v in (min, max)):
-            # Tensorification avoids scalar specialization and lost negative zero.
-            one = torch.scalar_tensor(1.0, dtype=compute_dtype, device=x.device)
-            lo, hi = one * min, one * max
-            nan_bounds = torch.isnan(lo) | torch.isnan(hi)
-        else:
-            lo = torch.scalar_tensor(min, dtype=compute_dtype, device=x.device)
-            hi = torch.scalar_tensor(max, dtype=compute_dtype, device=x.device)
-    result = x.to(compute_dtype)
-    if lo is not None:
-        result = (
-            torch.maximum(result, lo)
-            if hi is None
-            else torch.where(result < lo, lo, result)
-        )
-    if hi is not None:
-        result = (
-            torch.minimum(result, hi)
-            if lo is None
-            else torch.where(hi < result, hi, result)
-        )
-    result = result.to(dtype)
-    # Preserve input NaN bits through opmath casts and min/max optimizations.
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[x.element_size()]
-    bits = result.view(int_dtype)
-    if tensor_bounds:
-        # Eager's NaN precedence is input, lower bound, then upper bound.
-        for bound in (hi, lo):
-            if bound is not None:
-                bits = torch.where(torch.isnan(bound), bound.view(int_dtype), bits)
-    bits = torch.where(torch.isnan(x), x.view(int_dtype), bits)
-    if nan_bounds is not None:
-        nan = _clamp_nan_fill(x, nan_fill_value).view(int_dtype)
-        bits = torch.where(nan_bounds, nan, bits)
-    return bits.view(dtype)
-
-
-@register_decomposition(aten.clamp)
+@register_decomposition([aten.clamp])
 def clamp(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
 ) -> torch.Tensor:
-    result = _strict_clamp(x, min, max)
-    return _clamp_default(x, min, max) if result is NotImplemented else result
-
-
-@register_decomposition(aten.clamp_min)
-def clamp_min(x: torch.Tensor, min: torch.types.Number | torch.Tensor) -> torch.Tensor:
-    nan_fill = None if isinstance(min, torch.Tensor) else min
-    return _strict_clamp(x, min=min, nan_fill_value=nan_fill)
-
-
-@register_decomposition(aten.clamp_max)
-def clamp_max(x: torch.Tensor, max: torch.types.Number | torch.Tensor) -> torch.Tensor:
-    nan_fill = None if isinstance(max, torch.Tensor) else max
-    return _strict_clamp(x, max=max, nan_fill_value=nan_fill)
+    if is_strict_cuda_triton(x.device) and (
+        isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
+    ):
+        # Eager rounds tensor bounds to the result dtype once; going through
+        # opmath first would round a wider bound twice.
+        operands = [v for v in (x, min, max) if v is not None]
+        _, dtype = elementwise_dtypes(
+            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+        )
+        min, max = (
+            v.to(dtype) if isinstance(v, torch.Tensor) else v for v in (min, max)
+        )
+    return _clamp_opmath(x, min, max)
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.
@@ -1028,15 +999,11 @@ def lift(self: torch.Tensor) -> torch.Tensor:
 
 @register_decomposition([aten.fmin, prims.fmin])
 def fmin(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    if is_strict_cuda_triton(self.device) or is_strict_cuda_triton(other.device):
-        return NotImplemented
     return torch.where(torch.isnan(other) | (other > self), self, other)
 
 
 @register_decomposition([aten.fmax, prims.fmax])
 def fmax(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    if is_strict_cuda_triton(self.device) or is_strict_cuda_triton(other.device):
-        return NotImplemented
     return torch.where(torch.isnan(other) | (other < self), self, other)
 
 
