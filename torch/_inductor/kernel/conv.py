@@ -1133,17 +1133,14 @@ def convolution_backward_lowering(
             V.graph.num_channels_last_conv += 1
             input = ir.ExternKernel.require_channels_last(input)  # type: ignore[assignment]
             grad_out = ir.ExternKernel.require_channels_last(grad_out)  # type: ignore[assignment]
-        else:
-            # provisional strides only pick the order input/grad_out are frozen into
-            with ir.allow_layout_analysis():
-                peek = conv_bwd_weight_layout(grad_out, input, weight, **kwargs)
-            stride_order = ir.get_stride_order(guard(peek.stride))
-            input = ir.ExternKernel.require_stride_order(input, stride_order)  # type: ignore[assignment]
-            grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
         # dw is a fresh buffer that the aten (out=) and triton kernels write in any
-        # layout, so weight's provisional strides may steer it without a freeze
+        # layout, so provisional strides may steer it without a freeze
         with ir.allow_layout_analysis():
             layout_dw = conv_bwd_weight_layout(grad_out, input, weight, **kwargs)
+        if not (V.graph.layout_opt and ndim == 2):
+            stride_order = ir.get_stride_order(guard(layout_dw.stride))
+            input = ir.ExternKernel.require_stride_order(input, stride_order)  # type: ignore[assignment]
+            grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
 
         args_w = [input, grad_out]
 
@@ -1193,17 +1190,14 @@ def convolution_backward_lowering(
             V.graph.num_channels_last_conv += 1
             grad_out = ir.ExternKernel.require_channels_last(grad_out)  # type: ignore[assignment]
             weight = ir.ExternKernel.require_channels_last(weight)  # type: ignore[assignment]
-        else:
-            # provisional strides only pick the order grad_out/weight are frozen into
-            with ir.allow_layout_analysis():
-                peek = conv_bwd_input_layout(grad_out, input, weight, **kwargs)
-            stride_order = ir.get_stride_order(guard(peek.stride))
-            grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
-            weight = ir.ExternKernel.require_stride_order(weight, stride_order)  # type: ignore[assignment]
         # dx is a fresh buffer that the aten (out=) and triton kernels write in any
-        # layout, so input's provisional strides may steer it without a freeze
+        # layout, so provisional strides may steer it without a freeze
         with ir.allow_layout_analysis():
             layout_dx = conv_bwd_input_layout(grad_out, input, weight, **kwargs)
+        if not (V.graph.layout_opt and ndim == 2):
+            stride_order = ir.get_stride_order(guard(layout_dx.stride))
+            grad_out = ir.ExternKernel.require_stride_order(grad_out, stride_order)  # type: ignore[assignment]
+            weight = ir.ExternKernel.require_stride_order(weight, stride_order)  # type: ignore[assignment]
 
         args_x = [grad_out, weight]
 

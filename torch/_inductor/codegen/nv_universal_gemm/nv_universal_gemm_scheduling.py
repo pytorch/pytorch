@@ -524,6 +524,8 @@ class NVUniversalGemmScheduling(NVGemmEpilogueLowering, BaseScheduling):
         for choice in ir_node._choices:
             if not isinstance(choice, NVUniversalGemmCaller):
                 continue
+            if not choice.is_layout_compatible():
+                continue
             if require_epilogue_fusion and not choice.supports_epilogue_fusion:
                 continue
             if not NVUniversalGemmScheduling._supports_reduction_layout(
