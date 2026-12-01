@@ -335,8 +335,8 @@ std::optional<int64_t> guarding_hint(const c10::SymInt& s) {
 bool preserve_symbolic_elementwise_strides(
     MetaDesc& out,
     ArrayRef<MetaDesc> args,
-    c10::SymBool allow_fast = c10::SymBool(true),
     bool preserve_dense = false) {
+  c10::SymBool allow_fast(true);
   const auto unbacked = [](const c10::SymInt& value) {
     return value.is_heap_allocated() && !is_nested_int(value) && !guarding_hint(value).has_value();
   };
@@ -701,7 +701,7 @@ ScalarType get_higher_dtype(std::optional<ScalarType> a, ScalarType b) {
 MetaDesc _convert_element_type_meta(const MetaDesc& a, ScalarType dtype) {
   MetaDesc out = a;
   out.dtype = dtype;
-  if (preserve_symbolic_elementwise_strides(out, {a}, c10::SymBool(true), true)) {
+  if (preserve_symbolic_elementwise_strides(out, {a}, true)) {
     return out;
   }
   if (!is_non_overlapping_and_dense_or_false(a)) {

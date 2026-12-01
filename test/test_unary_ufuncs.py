@@ -43,6 +43,7 @@ from torch.testing._internal.common_methods_invocations import (
 from torch.testing._internal.common_mps import mps_ops_modifier
 from torch.testing._internal.common_utils import (
     decorateIf,
+    dtype_name,
     gradcheck,
     HardwareClassification,
     is_iterable_of_tensors,
@@ -52,6 +53,7 @@ from torch.testing._internal.common_utils import (
     skipIfNoSciPy,
     skipIfTorchDynamo,
     slowTest,
+    subtest,
     suppress_warnings,
     TEST_SCIPY,
     TestCase,
@@ -1920,147 +1922,128 @@ class TestUnaryUfuncs(TestCase):
         self.assertEqual(torch.special.erfinv(x), expected, atol=0, rtol=4 * torch.finfo(dtype).eps)
 
 
+def _polygamma_inf_parity(x, order):
+    return [math.inf, math.inf] if order % 2 else [-math.inf, math.inf]
+
+
+def _polygamma_half_integer_neighbors(points):
+    def inputs(dtype, device):
+        x = torch.tensor(points, device=device, dtype=dtype)
+        below = torch.nextafter(x, torch.full_like(x, -math.inf))
+        above = torch.nextafter(x, torch.full_like(x, math.inf))
+        return torch.cat((below, above))
+
+    return inputs
+
+
+def _polygamma_rtol(float32, float64):
+    return lambda dtype: float32 if dtype == torch.float32 else float64
+
+
+def _polygamma_two_eps(dtype):
+    return 2 * torch.finfo(dtype).eps
+
+
+_POLYGAMMA_GAMMA_OVERFLOW = {
+    40: [-8327848.721661187, -1.0456275197134683e-38, -6.534094169482355e-99],
+    60: [-8.345955089401754e20, -5.074489050284016e-47, -2.5143328721589466e-137],
+    100: [-9.333237300479084e56, -1.729482540444945e-55, -5.419983498754258e-206],
+    200: [-7.886578711401554e173, -1.289428502515622e-49, -0.0],
+}
+_POLYGAMMA_NEAR_HALF_INTEGER = {
+    (torch.float32, 2): [-0.8288081723144936, -0.0015473789916810635, -12.823114532658765, -0.8287908801942379, 0.0014253105417598986, 12.823114532656946],
+    (torch.float32, 4): [-3.475166016430169, -0.1173571018354836, -1072.561971129474, -3.4737917317858114, 0.11735705713427359, 1072.561971129474],
+    (torch.float64, 2): [-0.8287966442343415, -6.103422772911467e-05, -2.268073085788694e-08, -0.8287966442343092, -6.103422219204894e-05, 2.2678911868483397e-08],
+    (torch.float64, 4): [-3.474249826668932, -2.2569199601860484e-08, -1.7907269179361025e-06, -3.4742498266663717, -2.2132010412911263e-08, 1.7907269179361025e-06],
+}
+
+# (name, dtypes, order, x, expected, rtol, check_signbit). x is a value list/scalar or
+# x(dtype, device); expected is a value list/scalar or expected(x, order) (values or tensor);
+# rtol is a float or rtol(dtype). Comparisons use atol=0.
+_POLYGAMMA_CASES = [
+    ("reflected_coordinate_precision", (torch.float32,), 22802602, -8388607.5, -0.0014508652966469526, 1e-5, False),
+    ("reflected_coordinate_double_precision", (torch.float64,), 12242053029736148, -4503599627370495.5, -6.526404762613034e-8, 1e-12, False),
+    ("int64_order_precision", (torch.bfloat16, torch.float32, torch.float64), 3133965575612453543, 1152921504606846976.0, 5.721986471507503e-9, _polygamma_two_eps, False),
+    *(
+        (f"integer_order_parity_order_{order}", (torch.float16, torch.bfloat16, torch.float32, torch.float64), order, [-1.75, -1.25], _polygamma_inf_parity, 0, False)
+        for order in (256, 2048, 16777216, 9223372036854775806, 9223372036854775807)
+    ),
+    *(
+        (f"int64_order_finite_order_{order}", (torch.float64,), order, x, expected, 1e-12, False)
+        for order, x, expected in (
+            (2147483648, 790015084.3510504, -0.0001574225751854272),
+            (4294967296, 1580030168.7021008, -0.0001113145623444198),
+            (9007199254740992, 3313563428353948.0, -5.669937532338715e-8),
+            (9223372036854775807, 3.393088950634443e18, 4.127275873978224e-145),
+        )
+    ),
+    *(
+        (f"near_negative_half_integer_order_{order}", (torch.float32, torch.float64), order, _polygamma_half_integer_neighbors([-0.5, -127.5, -1048575.5]),
+         lambda x, order: _POLYGAMMA_NEAR_HALF_INTEGER[x.dtype, order], _polygamma_rtol(1e-5, 1e-12), False)
+        for order in (2, 4)
+    ),
+    *(
+        (f"large_order_finite_double_order_{order}", (torch.float64,), order, x, expected, 1e-12, False)
+        for order, x, expected in (
+            (1000, 367.87944117144235, -0.2307353336857205432384),
+            (10000, 3678.7944117144234, -0.07295250225765654676302),
+            (1000000, 367879.44117144233, -0.007295113595951233267297),
+            (1000000000, 367879441.17144233, -0.0002306916987383346168118),
+        )
+    ),
+    *(
+        (f"large_order_finite_order_{order}", (torch.float32,), order, x, expected, 1e-5, False)
+        for order, x, expected in (
+            (1000, 367.87945556640625, -0.2307262980),
+            (10000, 3678.79443359375, -0.07294816325),
+            (1000000, 367879.4375, -0.007368283509493551),
+        )
+    ),
+    *(
+        (f"negative_half_integer_low_precision_order_{order}", (torch.float16, torch.bfloat16), order, [-63.5, -127.5], expected, _polygamma_two_eps, True)
+        for order, expected in ((4, [-3.5755513082649705e-7, -2.2350605007385875e-8]), (40, [-1.1354636749779649e-26, -1.0456275197134683e-38]))
+    ),
+    # The reflection term vanishes for even orders at half-integers.
+    *(
+        (f"negative_half_integer_order_{order}", (torch.float32, torch.float64), order, [-127.5, -4095.5, -1048575.5],
+         lambda x, order: torch.polygamma(order, 1 - x), _polygamma_rtol(1e-5, 1e-12), False)
+        for order in (2, 4)
+    ),
+    *(
+        (f"negative_large_order_infinity_order_{order}", (torch.float32,), order, [-127.75, -127.25], _polygamma_inf_parity, 0, False)
+        for order in (39, 40, 128)
+    ),
+    *(
+        (f"gamma_overflow_order_{order}_negative_{negative}", (torch.float32, torch.float64), order,
+         [-127.5, -4095.5] if negative else [10.0, 128.5, 4096.5],
+         expected[1:] if negative else expected, _polygamma_rtol(1e-4, 1e-12), True)
+        for order, expected in _POLYGAMMA_GAMMA_OVERFLOW.items()
+        for negative in (False, True)
+    ),
+]
+
+
 class TestNativePolygammaNumerics(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @dtypes(torch.float32)
-    def test_polygamma_reflected_coordinate_precision(self, device, dtype):
-        x = torch.tensor(-8388607.5, device=device, dtype=dtype)
-        expected = torch.tensor(-0.0014508652966469526, device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(22802602, x), expected, atol=0, rtol=1e-5)
-
-    @dtypes(torch.float64)
-    def test_polygamma_reflected_coordinate_double_precision(self, device, dtype):
-        x = torch.tensor(-4503599627370495.5, device=device, dtype=dtype)
-        expected = torch.tensor(-6.526404762613034e-8, device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(12242053029736148, x), expected, atol=0, rtol=1e-12)
-
-    @dtypes(torch.bfloat16, torch.float32, torch.float64)
-    def test_polygamma_int64_order_precision(self, device, dtype):
-        x = torch.tensor(1152921504606846976.0, device=device, dtype=dtype)
-        expected = torch.tensor(5.721986471507503e-9, device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(3133965575612453543, x), expected, atol=0, rtol=2 * torch.finfo(dtype).eps)
-
-    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    @parametrize("order", (256, 2048, 16777216, 9223372036854775806, 9223372036854775807))
-    def test_polygamma_integer_order_parity(self, device, dtype, order):
-        x = torch.tensor([-1.75, -1.25], device=device, dtype=dtype)
-        values = [math.inf, math.inf] if order % 2 else [-math.inf, math.inf]
-        expected = torch.tensor(values, device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(order, x), expected)
-
-    @dtypes(torch.float64)
-    @parametrize("order", (2147483648, 4294967296, 9007199254740992, 9223372036854775807))
-    def test_polygamma_int64_order_finite(self, device, dtype, order):
-        inputs = {
-            2147483648: 790015084.3510504,
-            4294967296: 1580030168.7021008,
-            9007199254740992: 3313563428353948.0,
-            9223372036854775807: 3.393088950634443e18,
-        }
-        references = {
-            2147483648: -0.0001574225751854272,
-            4294967296: -0.0001113145623444198,
-            9007199254740992: -5.669937532338715e-8,
-            9223372036854775807: 4.127275873978224e-145,
-        }
-        x = torch.tensor(inputs[order], device=device, dtype=dtype)
-        expected = torch.tensor(references[order], device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(order, x), expected, atol=0, rtol=1e-12)
-
-    @dtypes(torch.float32, torch.float64)
-    @parametrize("order", (2, 4))
-    def test_polygamma_near_negative_half_integer(self, device, dtype, order):
-        references = {
-            (torch.float32, 2): [-0.8288081723144936, -0.0015473789916810635, -12.823114532658765, -0.8287908801942379, 0.0014253105417598986, 12.823114532656946],
-            (torch.float32, 4): [-3.475166016430169, -0.1173571018354836, -1072.561971129474, -3.4737917317858114, 0.11735705713427359, 1072.561971129474],
-            (torch.float64, 2): [-0.8287966442343415, -6.103422772911467e-05, -2.268073085788694e-08, -0.8287966442343092, -6.103422219204894e-05, 2.2678911868483397e-08],
-            (torch.float64, 4): [-3.474249826668932, -2.2569199601860484e-08, -1.7907269179361025e-06, -3.4742498266663717, -2.2132010412911263e-08, 1.7907269179361025e-06],
-        }
-        x = torch.tensor([-0.5, -127.5, -1048575.5], device=device, dtype=dtype)
-        below = torch.nextafter(x, torch.full_like(x, -math.inf))
-        above = torch.nextafter(x, torch.full_like(x, math.inf))
-        expected = torch.tensor(references[dtype, order], device=device, dtype=dtype)
-        rtol = 1e-5 if dtype == torch.float32 else 1e-12
-        self.assertEqual(torch.polygamma(order, torch.cat((below, above))), expected, atol=0, rtol=rtol)
-
-    @dtypes(torch.float64)
-    @parametrize("order", (1000, 10000, 1000000, 1000000000))
-    def test_polygamma_large_order_finite_double(self, device, dtype, order):
-        inputs = {
-            1000: 367.87944117144235,
-            10000: 3678.7944117144234,
-            1000000: 367879.44117144233,
-            1000000000: 367879441.17144233,
-        }
-        references = {
-            1000: -0.2307353336857205432384,
-            10000: -0.07295250225765654676302,
-            1000000: -0.007295113595951233267297,
-            1000000000: -0.0002306916987383346168118,
-        }
-        x = torch.tensor(inputs[order], device=device, dtype=dtype)
-        expected = torch.tensor(references[order], device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(order, x), expected, atol=0, rtol=1e-12)
-
-    @dtypes(torch.float32)
-    @parametrize("order", (1000, 10000, 1000000))
-    def test_polygamma_large_order_finite(self, device, dtype, order):
-        inputs = {1000: 367.87945556640625, 10000: 3678.79443359375, 1000000: 367879.4375}
-        references = {1000: -0.2307262980, 10000: -0.07294816325, 1000000: -0.007368283509493551}
-        x = torch.tensor(inputs[order], device=device, dtype=dtype)
-        expected = torch.tensor(references[order], device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(order, x), expected, atol=0, rtol=1e-5)
-
-    @dtypes(torch.float16, torch.bfloat16)
-    @parametrize("order", (4, 40))
-    def test_polygamma_negative_half_integer_low_precision(self, device, dtype, order):
-        references = {
-            4: [-3.5755513082649705e-7, -2.2350605007385875e-8],
-            40: [-1.1354636749779649e-26, -1.0456275197134683e-38],
-        }
-        x = torch.tensor([-63.5, -127.5], device=device, dtype=dtype)
-        expected = torch.tensor(references[order], device=device, dtype=dtype)
+    @parametrize(
+        "case",
+        [
+            subtest((case, dtype), name=f"{case[0]}_{dtype_name(dtype)}")
+            for case in _POLYGAMMA_CASES
+            for dtype in case[1]
+        ],
+    )
+    def test_polygamma(self, device, case):
+        (_, _, order, x, expected, rtol, check_signbit), dtype = case
+        x = x(dtype, device) if callable(x) else torch.tensor(x, device=device, dtype=dtype)
+        if callable(expected):
+            expected = expected(x, order)
+        expected = torch.as_tensor(expected, device=device, dtype=dtype)
         actual = torch.polygamma(order, x)
-        self.assertEqual(actual, expected, atol=0, rtol=2 * torch.finfo(dtype).eps)
-        self.assertEqual(actual.signbit(), expected.signbit())
-
-    @dtypes(torch.float32, torch.float64)
-    @parametrize("order", (2, 4))
-    def test_polygamma_negative_half_integer(self, device, dtype, order):
-        x = torch.tensor([-127.5, -4095.5, -1048575.5], device=device, dtype=dtype)
-        # The reflection term vanishes for even orders at half-integers.
-        expected = torch.polygamma(order, 1 - x)
-        rtol = 1e-5 if dtype == torch.float32 else 1e-12
-        self.assertEqual(torch.polygamma(order, x), expected, atol=0, rtol=rtol)
-
-    @dtypes(torch.float32)
-    @parametrize("order", (39, 40, 128))
-    def test_polygamma_negative_large_order_infinity(self, device, dtype, order):
-        x = torch.tensor([-127.75, -127.25], device=device, dtype=dtype)
-        values = [math.inf, math.inf] if order % 2 else [-math.inf, math.inf]
-        expected = torch.tensor(values, device=device, dtype=dtype)
-        self.assertEqual(torch.polygamma(order, x), expected)
-
-    @dtypes(torch.float32, torch.float64)
-    @parametrize("order", (40, 60, 100, 200))
-    @parametrize("negative", (False, True))
-    def test_polygamma_gamma_overflow(self, device, dtype, order, negative):
-        references = {
-            40: [-8327848.721661187, -1.0456275197134683e-38, -6.534094169482355e-99],
-            60: [-8.345955089401754e20, -5.074489050284016e-47, -2.5143328721589466e-137],
-            100: [-9.333237300479084e56, -1.729482540444945e-55, -5.419983498754258e-206],
-            200: [-7.886578711401554e173, -1.289428502515622e-49, -0.0],
-        }
-        x = torch.tensor([10.0, 128.5, 4096.5], device=device, dtype=dtype)
-        expected = torch.tensor(references[order], device=device, dtype=dtype)
-        if negative:
-            x = 1 - x[1:]
-            expected = expected[1:]
-        actual = torch.polygamma(order, x)
-        rtol = 1e-4 if dtype == torch.float32 else 1e-12
-        self.assertEqual(actual, expected, atol=0, rtol=rtol)
-        self.assertEqual(actual.signbit(), expected.signbit())
+        self.assertEqual(actual, expected, atol=0, rtol=rtol(dtype) if callable(rtol) else rtol)
+        if check_signbit:
+            self.assertEqual(actual.signbit(), expected.signbit())
 
 
 class TestUnaryUfuncsCpuOnly(TestCase):

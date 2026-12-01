@@ -45,6 +45,7 @@ from ..utils import (
     get_current_backend,
     IndentedBuffer,
     ir_dataclass,
+    is_strict_cuda_triton,
     ScopedDict,
     sympy_dot,
     sympy_index_symbol,
@@ -1262,15 +1263,11 @@ class OpDecompositions:
         result = ops.where(ops.le(abs_x, ops.constant(8.0, dtype)), small, large)
         return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
-    @staticmethod
-    def _strict_i1(x: OpVarT, dtype: torch.dtype = torch.float32) -> OpsValue:
-        return OpDecompositions._strict_i1_impl(x, modified_bessel=False, dtype=dtype)
-
     # The CUDA jiterator uses these coefficients for float32 and float64.
-    # Its i1 variants differ in factor ordering and the NaN sign at -inf.
+    # Its i1 variants differ in factor ordering.
     @staticmethod
     def _strict_i1_impl(
-        x: OpVarT, modified_bessel: bool, dtype: torch.dtype = torch.float32
+        x: OpVarT, modified_bessel: bool = False, dtype: torch.dtype = torch.float32
     ) -> OpsValue:
         a = (
             2.77791411276104639959e-18,
@@ -1360,9 +1357,7 @@ class OpDecompositions:
         if dtype == torch.float64:
             # ATen's double Cephes expression also supplies its infinity NaNs.
             return result
-        nan = ops.sub(x, x)
-        infinity = nan if modified_bessel else ops.copysign(nan, x)
-        return ops.where(ops.isinf(abs_x), infinity, result)
+        return ops.where(ops.isinf(abs_x), ops.sub(x, x), result)
 
     @staticmethod
     def expm1(x: OpVarT) -> OpVarT:
@@ -1392,14 +1387,6 @@ class OpDecompositions:
     @staticmethod
     def relu(x: OpVarT) -> OpVarT:
         return ops.maximum(x, ops.constant(0, torch.int32))
-
-    @staticmethod
-    def fmin(a: OpVarT, b: OpVarT) -> OpVarT:
-        return ops.where(ops.or_(ops.isnan(b), ops.gt(b, a)), a, b)
-
-    @staticmethod
-    def fmax(a: OpVarT, b: OpVarT) -> OpVarT:
-        return ops.where(ops.or_(ops.isnan(b), ops.lt(b, a)), a, b)
 
     @staticmethod
     def fma(x: OpVarT, y: OpVarT, z: OpVarT) -> OpVarT:
@@ -1463,8 +1450,6 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
-    """Common scalar operations and explicit errors for backend-specific operations."""
-
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1615,36 +1600,6 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
             f"{type(self).__name__}: bucketize should be handled by CSEProxy"
         )
 
-    def cuda_pointwise_unrolled(
-        self,
-        index: OpVarT,
-        numel: OpVarT,
-        contiguous: OpVarT,
-        *,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ) -> OpVarT:
-        raise NotImplementedError(
-            f"{type(self).__name__}: cuda_pointwise_unrolled only implemented for Triton backend"
-        )
-
-    def cuda_pointwise_vectorized(
-        self,
-        index: OpVarT,
-        numel: OpVarT,
-        contiguous: OpVarT,
-        *,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ) -> OpVarT:
-        raise NotImplementedError(
-            f"{type(self).__name__}: cuda_pointwise_vectorized only implemented for Triton backend"
-        )
-
     def halide_clamp(self, value: OpVarT, size: sympy.Expr, check: bool) -> OpVarT:
         raise NotImplementedError(
             f"{type(self).__name__}: halide_clamp only implemented for Halide backend"
@@ -1753,6 +1708,20 @@ def _triton_cyl_bessel_i(order: int, x: str) -> str:
     )
 
 
+def _strict_triton_special(name: str, default: Callable[[Any], str]):
+    def impl(x: Any) -> str:
+        from .triton import triton_arg_dtype
+
+        if is_strict_cuda_triton() and triton_arg_dtype(x) in (
+            torch.float32,
+            torch.float64,
+        ):
+            return f"triton_helpers.aten_{name}({x})"
+        return default(x)
+
+    return impl
+
+
 # NB: if you add a new special function, don't forget to update
 # torch._inductor.ops_handler too
 pointwise_overrides_data: dict[str, OverridesData] = dict(
@@ -1764,25 +1733,25 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     bessel_j0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "j", x),
+        triton=_strict_triton_special("bessel_j0", lambda x: _triton_bessel(0, "j", x)),
         name="special_bessel_j0",
     ),
     bessel_j1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "j", x),
+        triton=_strict_triton_special("bessel_j1", lambda x: _triton_bessel(1, "j", x)),
         name="special_bessel_j1",
     ),
     bessel_y0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "y", x),
+        triton=_strict_triton_special("bessel_y0", lambda x: _triton_bessel(0, "y", x)),
         name="special_bessel_y0",
     ),
     bessel_y1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "y", x),
+        triton=_strict_triton_special("bessel_y1", lambda x: _triton_bessel(1, "y", x)),
         name="special_bessel_y1",
     ),
     digamma=OverridesData(
@@ -1796,7 +1765,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     erfcx=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"calc_erfcx({x})",
-        triton=lambda x: f"libdevice.erfcx({x})",
+        triton=_strict_triton_special("erfcx", lambda x: f"libdevice.erfcx({x})"),
         name="special_erfcx",
     ),
     fma=OverridesData(

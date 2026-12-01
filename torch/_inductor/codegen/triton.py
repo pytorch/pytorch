@@ -12,7 +12,6 @@ import logging
 import math
 import operator
 import os
-import struct
 import textwrap
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
@@ -123,7 +122,6 @@ from ..virtualized import _ops as ops, ReductionType, StoreMode, V
 from ..wrapper_benchmark import get_kernel_category_by_source_code
 from .block_analysis import BlockPatternMatcher
 from .common import (
-    _triton_bessel,
     _triton_cyl_bessel_i,
     ArgName,
     BackendFeature,
@@ -134,6 +132,7 @@ from .common import (
     IndentedBuffer,
     InplacedBuffer,
     is_buffer_removed,
+    OpDecompositions,
     OpOverrides,
     PythonPrinter,
     RemovedArg,
@@ -1511,7 +1510,7 @@ class TritonOverrides(OpOverrides):
 
         if (
             src_dtype == torch.float64
-            and dtype in TRITON_FLOAT8_DTYPES
+            and dtype in (torch.float16, torch.bfloat16, *TRITON_FLOAT8_DTYPES)
             and utils.is_strict_cuda_triton()
         ):
             return f"triton_helpers.round_to_odd_float32({x}).to({out_dtype})"
@@ -1540,39 +1539,6 @@ class TritonOverrides(OpOverrides):
         ):
             return f"{x}.to(tl.float32).to({out_dtype})"
 
-        if (
-            src_dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-            and src_dtype != dtype
-            and dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-            and utils.is_strict_cuda_triton()
-        ):
-            if src_dtype == torch.float32 and dtype == torch.float64:
-                # Widening quiets signaling NaNs even if a later cast narrows back.
-                nan = (
-                    f"({x}.to(tl.int32, bitcast=True) | 0x00400000)"
-                    ".to(tl.float32, bitcast=True).to(tl.float64)"
-                )
-                return f"tl.where({x} != {x}, {nan}, {x}.to({out_dtype}))"
-            nan_bits = None
-            if dtype in (torch.float16, torch.bfloat16):
-                nan_bits = 0x7FFF
-            elif src_dtype == torch.float16:
-                nan_bits = 0x7FFFFFFF if dtype == torch.float32 else 0x7FFFFFFFE0000000
-            if nan_bits is not None:
-                # Preserve CUDA's NaN conversion when Triton folds a cast chain.
-                int_type = {2: "tl.int16", 4: "tl.int32", 8: "tl.int64"}[dtype.itemsize]
-                nan = (
-                    f"tl.full((), {nan_bits}, {int_type})"
-                    f".to({triton_type(dtype)}, bitcast=True).to({out_dtype})"
-                )
-                finite = f"{x}.to({out_dtype})"
-                if src_dtype == torch.float64 and dtype in (
-                    torch.float16,
-                    torch.bfloat16,
-                ):
-                    finite = f"triton_helpers.round_to_odd_float32({x}).to({out_dtype})"
-                return f"tl.where({x} != {x}, {nan}, {finite})"
-
         return f"{x}.to({out_dtype})"
 
     @staticmethod
@@ -1597,37 +1563,17 @@ class TritonOverrides(OpOverrides):
 
     @staticmethod
     def _shaped_constant(value, dtype, shape):
-        if config.strict_pointwise and dtype == torch.bfloat16 and math.isnan(value):
-            # Host Scalar conversion canonicalizes bfloat16 NaNs before filling.
-            value = float("nan")
         type_ = torch._prims_common.dtype_to_type(dtype)
         triton_val = constant_repr(type_(value))
         triton_type = triton_compute_type(dtype)
 
-        if (
-            config.strict_pointwise
-            and math.isnan(value)
-            and triton_type in ("tl.float16", "tl.bfloat16")
-        ):
-            raw = (
-                0x7FC0
-                if dtype == torch.bfloat16
-                else int.from_bytes(struct.pack("<e", value), "little")
-            )
-            return (
-                f"tl.full({shape}, {raw:#x}, tl.uint16).to({triton_type}, bitcast=True)"
-            )
-
-        # Preserve encodings that floating scalar constants can canonicalize.
-        if triton_type in ("tl.float32", "tl.float64") and (
-            (value == 0 and math.copysign(1.0, value) < 0)
-            or (config.strict_pointwise and math.isnan(value))
-        ):
-            bits = 32 if triton_type == "tl.float32" else 64
-            raw = int.from_bytes(
-                struct.pack("<f" if bits == 32 else "<d", value), "little"
-            )
-            return f"tl.full({shape}, {raw:#x}, tl.uint{bits}).to({triton_type}, bitcast=True)"
+        # Triton's scalar_constant() treats -0.0 as 0 (since -0.0 == 0 in Python),
+        # Work around by encoding -0.0 as its IEEE 754 hex in uint and bitcasting.
+        if value == 0 and math.copysign(1.0, value) < 0:
+            if triton_type == "tl.float32":
+                return f"tl.full({shape}, 0x80000000, tl.uint32).to({triton_type}, bitcast=True)"
+            elif triton_type == "tl.float64":
+                return f"tl.full({shape}, 0x8000000000000000, tl.uint64).to({triton_type}, bitcast=True)"
 
         # NOTE: We use tl.full here to get the expected type.
         # Otherwise, subnormal float32 values are treated as fp64
@@ -1674,64 +1620,33 @@ class TritonOverrides(OpOverrides):
         return f"{x} - {y}"
 
     @staticmethod
-    def _cuda_pointwise_vectorized(
-        index, numel, alignments, contiguous, *, itemsize=8, vectorized_tail=False
+    def cuda_pointwise(
+        index,
+        numel,
+        contiguous,
+        *,
+        vectorized,
+        alignments,
+        itemsize=8,
+        vectorized_tail=False,
+        unroll_prefix=0,
     ):
         if itemsize not in (4, 8):
-            return "tl.full([], False, tl.int1)"
-        vectorized = f"({contiguous})"
-        if not vectorized_tail:
-            vectorized += f" & triton_helpers.cuda_mul_full_block({index}, {numel})"
-        for name, offset in alignments:
-            ptr = f"{V.kernel.args.input(name)}.to(tl.int64)" if name else "0"
-            vectorized += (
-                f" & ((({ptr}) + ({offset}) * {itemsize}) % {2 * itemsize} == 0)"
-            )
-        return vectorized
-
-    @staticmethod
-    def cuda_pointwise_unrolled(
-        index,
-        numel,
-        contiguous,
-        *,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ):
-        vectorized = TritonOverrides._cuda_pointwise_vectorized(
-            index,
-            numel,
-            alignments,
-            contiguous,
-            itemsize=itemsize,
-            vectorized_tail=vectorized_tail,
-        )
+            vector = "tl.full([], False, tl.int1)"
+        else:
+            vector = f"({contiguous})"
+            if not vectorized_tail:
+                vector += f" & triton_helpers.cuda_mul_full_block({index}, {numel})"
+            for name, offset in alignments:
+                ptr = f"{V.kernel.args.input(name)}.to(tl.int64)" if name else "0"
+                vector += (
+                    f" & ((({ptr}) + ({offset}) * {itemsize}) % {2 * itemsize} == 0)"
+                )
+        if vectorized:
+            return f"({contiguous}) & ({vector})"
         if unroll_prefix:
-            return f"({index} % 1024 < {unroll_prefix}) & ~({vectorized})"
-        return f"({contiguous}) & ~({vectorized})"
-
-    @staticmethod
-    def cuda_pointwise_vectorized(
-        index,
-        numel,
-        contiguous,
-        *,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ):
-        vectorized = TritonOverrides._cuda_pointwise_vectorized(
-            index,
-            numel,
-            alignments,
-            contiguous,
-            itemsize=itemsize,
-            vectorized_tail=vectorized_tail,
-        )
-        return f"({contiguous}) & ({vectorized})"
+            return f"({index} % 1024 < {unroll_prefix}) & ~({vector})"
+        return f"({contiguous}) & ~({vector})"
 
     @staticmethod
     def mul(x, y):
@@ -1755,17 +1670,6 @@ class TritonOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def abs(x):
         return f"tl_math.abs({x})"
-
-    @staticmethod
-    def neg(x):
-        if utils.is_strict_cuda_triton() and getattr(x, "dtype", None) in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.eager_neg({x})"
-        return f"-{x}"
 
     # TODO - register these ops as having divergent dtype
     # output if doing graph pass to remove consecutive casts
@@ -1858,8 +1762,6 @@ class TritonOverrides(OpOverrides):
     @maybe_upcast_float32()
     # pyrefly: ignore [bad-override]
     def sqrt(x):
-        if getattr(x, "dtype", None) == torch.float64:
-            return f"libdevice.sqrt({x})"
         return f"tl.sqrt_rn({x})"
 
     @staticmethod
@@ -1893,22 +1795,6 @@ class TritonOverrides(OpOverrides):
     # pyrefly: ignore [bad-override]
     def maximum(a, b):
         return f"tl.maximum({a}, {b}, tl.PropagateNan.ALL)"
-
-    @staticmethod
-    def _fminmax(a, b, name):
-        result = f"tl.{name}({a}, {b})"
-        both_nan = f"tl.{name}({a}, {b}, tl.PropagateNan.ALL)"
-        return f"tl.where(({a} != {a}) & ({b} != {b}), {both_nan}, {result})"
-
-    @staticmethod
-    # pyrefly: ignore [bad-override]
-    def fmin(a, b):
-        return TritonOverrides._fminmax(a, b, "minimum")
-
-    @staticmethod
-    # pyrefly: ignore [bad-override]
-    def fmax(a, b):
-        return TritonOverrides._fminmax(a, b, "maximum")
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -2598,7 +2484,6 @@ class TritonOverrides(OpOverrides):
         return f"tl.sigmoid({x})"
 
     @staticmethod
-    @maybe_upcast_float32(convert_output=False)
     # pyrefly: ignore [bad-override]
     def signbit(x):
         # x < 0 is wrong for -0.0 in floating point, so use libdevice for supported floating
@@ -2838,40 +2723,29 @@ class TritonKernelOverrides(TritonOverrides):
         return cast(Any, TritonOverrides).log_ndtr(x)
 
     @staticmethod
-    def _use_aten_fp32_special(x):
-        return utils.is_strict_cuda_triton() and triton_arg_dtype(x) == torch.float32
+    def _cyl_bessel_i(order, x):
+        if utils.is_strict_cuda_triton() and (dtype := triton_arg_dtype(x)) in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            dtype = torch.float64 if dtype == torch.float64 else torch.float32
+            strict = (
+                OpDecompositions._strict_i1_impl
+                if order
+                else OpDecompositions._strict_i0
+            )
+            return strict(ops.to_dtype(x, dtype), dtype=dtype).value
+        return _triton_cyl_bessel_i(order, x)
 
     @staticmethod
     def i0(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        ):
-            from torch._inductor.codegen.common import OpDecompositions
-
-            dtype = (
-                torch.float64 if triton_arg_dtype(x) == torch.float64 else torch.float32
-            )
-            return OpDecompositions._strict_i0(ops.to_dtype(x, dtype), dtype).value
-        return _triton_cyl_bessel_i(0, x)
+        return TritonKernelOverrides._cyl_bessel_i(0, x)
 
     @staticmethod
     def i1(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        ):
-            from torch._inductor.codegen.common import OpDecompositions
-
-            dtype = (
-                torch.float64 if triton_arg_dtype(x) == torch.float64 else torch.float32
-            )
-            return OpDecompositions._strict_i1(ops.to_dtype(x, dtype), dtype).value
-        return _triton_cyl_bessel_i(1, x)
+        return TritonKernelOverrides._cyl_bessel_i(1, x)
 
     @staticmethod
     def modified_bessel_i0(x):
@@ -2879,8 +2753,6 @@ class TritonKernelOverrides(TritonOverrides):
             torch.float32,
             torch.float64,
         ):
-            from torch._inductor.codegen.common import OpDecompositions
-
             # CUDA's modified i0 leaves the final FP64 recurrence unfused.
             return OpDecompositions._strict_i0(
                 x, cast(torch.dtype, dtype), fuse_final=dtype != torch.float64
@@ -2893,57 +2765,10 @@ class TritonKernelOverrides(TritonOverrides):
             torch.float32,
             torch.float64,
         ):
-            from torch._inductor.codegen.common import OpDecompositions
-
             return OpDecompositions._strict_i1_impl(
                 x, modified_bessel=True, dtype=cast(torch.dtype, dtype)
             ).value
         return _triton_cyl_bessel_i(1, x)
-
-    @staticmethod
-    def bessel_j0(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_bessel_j0({x})"
-        return _triton_bessel(0, "j", x)
-
-    @staticmethod
-    def bessel_j1(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_bessel_j1({x})"
-        return _triton_bessel(1, "j", x)
-
-    @staticmethod
-    def bessel_y0(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_bessel_y0({x})"
-        return _triton_bessel(0, "y", x)
-
-    @staticmethod
-    def bessel_y1(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_bessel_y1({x})"
-        return _triton_bessel(1, "y", x)
-
-    @staticmethod
-    def erfcx(x):
-        if utils.is_strict_cuda_triton() and triton_arg_dtype(x) in (
-            torch.float32,
-            torch.float64,
-        ):
-            return f"triton_helpers.aten_erfcx({x})"
-        return f"libdevice.erfcx({x})"
 
     @classmethod
     def constant(cls, value, dtype):

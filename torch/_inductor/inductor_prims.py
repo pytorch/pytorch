@@ -10,10 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import _prims, Tensor
-from torch._prims_common import (
-    compute_elementwise_output_strides,
-    make_contiguous_strides_for,
-)
+from torch._prims_common import compute_elementwise_output_strides
 from torch._utils import _get_device_index
 from torch.nn import functional as F
 
@@ -215,14 +212,10 @@ torch.library.register_autograd(
 )
 
 
-def _cuda_pointwise_iteration_layout(inputs, contiguous_output):
+def _cuda_pointwise_iteration_layout(inputs):
     shape = torch.broadcast_shapes(*(tensor.shape for tensor in inputs))
-    strides = (
-        make_contiguous_strides_for(shape)
-        if contiguous_output
-        else compute_elementwise_output_strides(
-            *torch.broadcast_tensors(*inputs), allow_fast_path=False
-        )
+    strides = compute_elementwise_output_strides(
+        *torch.broadcast_tensors(*inputs), allow_fast_path=False
     )
     return shape, strides
 
@@ -316,12 +309,10 @@ def _cuda_pointwise_iterator(inputs, shape, strides):
     )
 
 
-def _cuda_pointwise_iteration_meta(
-    inputs, contiguous_output=True, *, vectorized_tail=False, unroll_prefix=0
-):
+def _cuda_pointwise_iteration_meta(inputs, *, vectorized_tail=False, unroll_prefix=0):
     if not 0 <= unroll_prefix <= 1024:
         raise ValueError("unroll_prefix must be between zero and 1024")
-    shape, strides = _cuda_pointwise_iteration_layout(inputs, contiguous_output)
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
     return tuple(
         _prims.TensorMeta(
             torch.empty_strided(
@@ -332,15 +323,11 @@ def _cuda_pointwise_iteration_meta(
     )
 
 
-def _cuda_pointwise_iteration_impl(
-    inputs, contiguous_output=True, *, vectorized_tail=False, unroll_prefix=0
-):
+def _cuda_pointwise_iteration_impl(inputs, *, vectorized_tail=False, unroll_prefix=0):
     if vectorized_tail or unroll_prefix or inputs[0].dtype.is_complex:
-        return _cuda_pointwise_prefix_impl(
-            inputs, contiguous_output, vectorized_tail, unroll_prefix
-        )
+        return _cuda_pointwise_prefix_impl(inputs, unroll_prefix)
     expanded = torch.broadcast_tensors(*inputs)
-    shape, strides = _cuda_pointwise_iteration_layout(inputs, contiguous_output)
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
     count = expanded[0].numel()
     if not all(
         all(
@@ -375,10 +362,8 @@ def _cuda_pointwise_iteration_impl(
     )
 
 
-def _cuda_pointwise_prefix_impl(
-    inputs, contiguous_output, vectorized_tail, unroll_prefix
-):
-    shape, strides = _cuda_pointwise_iteration_layout(inputs, contiguous_output)
+def _cuda_pointwise_prefix_impl(inputs, unroll_prefix):
+    shape, strides = _cuda_pointwise_iteration_layout(inputs)
     iterator = _cuda_pointwise_iterator(inputs, shape, strides)
     itemsize = inputs[0].element_size()
     index = torch.arange(math.prod(shape), dtype=torch.int64, device=inputs[0].device)
@@ -410,24 +395,18 @@ def _cuda_pointwise_prefix_impl(
         vectorized = torch.full_like(
             active, contiguous and aligned and itemsize in (4, 8)
         )
-        if not vectorized_tail:
-            vectorized &= local < scale // 1024 * 1024
-        unrolled = (
-            (local % 1024 < unroll_prefix) & ~vectorized
-            if unroll_prefix
-            else contiguous & ~vectorized
-        )
+        unrolled = (local % 1024 < unroll_prefix) & ~vectorized
         masks[0] |= active & unrolled
         masks[1] |= active & vectorized
     return tuple(mask.as_strided(shape, strides) for mask in masks)
 
 
 cuda_pointwise_iteration = _prims._make_prim(
-    schema="cuda_pointwise_iteration(Tensor[] inputs, bool contiguous_output=True, *, bool vectorized_tail=False, int unroll_prefix=0) -> (Tensor, Tensor)",
+    schema="cuda_pointwise_iteration(Tensor[] inputs, *, bool vectorized_tail=False, int unroll_prefix=0) -> (Tensor, Tensor)",
     return_type=_prims.RETURN_TYPE.NEW,
     meta=_cuda_pointwise_iteration_meta,
     impl_aten=_cuda_pointwise_iteration_impl,
-    doc="Masks for contiguous unrolled and vectorized iteration of a native CUDA FP64 TensorIterator kernel. The output can be freshly contiguous or preserve the common input layout.",
+    doc="Masks for contiguous unrolled and vectorized iteration of a native CUDA FP64 TensorIterator kernel. The output preserves the common input layout.",
 )
 
 

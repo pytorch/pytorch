@@ -2042,7 +2042,6 @@ def _convert_element_type_meta(a: TensorLikeType, dtype: torch.dtype) -> TensorL
     # dtype conversion preserves dense strides
     if free_unbacked_symbols((a.shape, a.stride())):
         strides = utils.compute_elementwise_output_strides(a, preserve_dense=True)
-    elif torch._prims_common.is_non_overlapping_and_dense_or_false(a):
         strides = a.stride()
     else:
         strides = utils.compute_elementwise_output_strides(a)
