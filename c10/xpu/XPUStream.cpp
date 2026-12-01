@@ -137,11 +137,12 @@ void initSingleStreamOnce(
     DeviceIndex device_index,
     StreamIdType st,
     StreamIdIndex si) {
+  // Priority pool index; only LOW/NORMAL/HIGH reach here.
   const auto p = static_cast<uint8_t>(st);
   c10::call_once(stream_flags[device_index][p][si], [device_index, p, si]() {
     using namespace sycl::ext::oneapi::property;
     using sycl::property::queue::in_order;
-    // Indexed by StreamIdType.
+    // Indexed by priority type (LOW/NORMAL/HIGH).
     static const std::array properties{
         sycl::property_list{in_order(), queue::priority_low()},
         sycl::property_list{in_order(), queue::priority_normal()},
