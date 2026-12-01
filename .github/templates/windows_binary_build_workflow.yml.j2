@@ -293,9 +293,12 @@ jobs:
 
 {%- if branches == "nightly" %}
 
+  # Nightly uploads even when a Windows wheel test fails, so one flaky test does not
+  # drop that night's Windows wheels. Every other push, release candidate tags (whl/test)
+  # included, uploads only after all the wheel tests passed.
   wheel-upload:
     name: ${{ matrix.build_name }}-upload
-    if: ${{ !cancelled() && needs.get-label-type.result == 'success' && github.repository_owner == 'pytorch' }}
+    if: ${{ !cancelled() && needs.get-label-type.result == 'success' && github.repository_owner == 'pytorch' && (github.ref == 'refs/heads/nightly' || needs.wheel-test.result == 'success') }}
     permissions:
       id-token: write
       contents: read
