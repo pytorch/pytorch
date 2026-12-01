@@ -1274,6 +1274,18 @@ else:
         compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
         self.assertEqual(compiled(x, 0.5), fn(x, 0.5))
 
+    @parametrize("backend", ["eager", "inductor"])
+    def test_symint_mod_nonneg_float(self, backend):
+        def fn(x):
+            if x.shape[0] % 1.5 == 0:
+                return x + 1
+            return x * 2 if x.shape[0] % 0.5 == 0 else x
+
+        compiled = torch.compile(fn, backend=backend, dynamic=True, fullgraph=True)
+        for size in [6, 7, 16]:
+            x = torch.randn(size)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(specialize_float=False)
     def test_unspec_roundtrip_float_input(self):
         def f(x, y):
