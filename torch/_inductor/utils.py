@@ -4750,9 +4750,8 @@ def is_rocm() -> bool:
     return torch.version.hip is not None
 
 
-@functools.lru_cache(None)
-def _triton_supported_fp8_dtypes(
-    backend_name: str, arch: int | str, warp_size: int
+def _query_triton_supported_fp8_dtypes(
+    backend_name: str, arch: int | str | dict[str, Any], warp_size: int
 ) -> tuple[str, ...] | None:
     if not has_triton_package():
         return None
@@ -4773,12 +4772,29 @@ def _triton_supported_fp8_dtypes(
     return tuple(supported_fp8_dtypes)
 
 
+@functools.lru_cache(None)
+def _triton_supported_fp8_dtypes(
+    backend_name: str, arch: int | str, warp_size: int
+) -> tuple[str, ...] | None:
+    return _query_triton_supported_fp8_dtypes(backend_name, arch, warp_size)
+
+
+@functools.lru_cache(None)
+def _triton_supported_fp8_dtypes_for_device(
+    device: torch.device,
+) -> tuple[str, ...] | None:
+    props = DeviceProperties.create(device)
+    return _query_triton_supported_fp8_dtypes(
+        props.type, props.cc, props.warp_size_or_default
+    )
+
+
 def is_triton_fp8_dtype_supported(
     dtype: torch.dtype,
     device: torch.device | str | None = None,
     *,
     triton_backend: str | None = None,
-    triton_arch: int | str | None = None,
+    triton_arch: int | str | dict[str, Any] | None = None,
     warp_size: int | None = None,
 ) -> bool:
     if dtype not in TRITON_FLOAT8_DTYPES:
@@ -4790,31 +4806,28 @@ def is_triton_fp8_dtype_supported(
         if device is None:
             return True
         device = torch.device(device)
-        if device.type != "cuda":
+        if device.type not in ("cuda", "xpu"):
             return True
-        if not torch.cuda.is_available():
+        device_interface = get_interface_for_device(device)
+        if not device_interface.is_available():
             return True
-
-        device_index = device.index
-        if device_index is None:
-            device_index = torch.cuda.current_device()
-        properties = torch.cuda.get_device_properties(device_index)
-        if is_rocm():
-            triton_backend = "hip"
-            triton_arch = properties.gcnArchName.split(":")[0]
+        if device.index is None:
+            device = torch.device(device.type, device_interface.current_device())
+        supported_fp8_dtypes = _triton_supported_fp8_dtypes_for_device(device)
+    else:
+        if triton_arch is None:
+            raise ValueError("triton_arch must be provided with triton_backend")
+        if warp_size is None:
+            warp_size = 64 if triton_backend == "hip" else 32
+        if isinstance(triton_arch, dict):
+            supported_fp8_dtypes = _query_triton_supported_fp8_dtypes(
+                triton_backend, triton_arch, warp_size
+            )
         else:
-            triton_backend = "cuda"
-            triton_arch = properties.major * 10 + properties.minor
-        warp_size = getattr(properties, "warp_size", None)
+            supported_fp8_dtypes = _triton_supported_fp8_dtypes(
+                triton_backend, triton_arch, warp_size
+            )
 
-    if triton_arch is None:
-        raise ValueError("triton_arch must be provided with triton_backend")
-    if warp_size is None:
-        warp_size = 64 if triton_backend == "hip" else 32
-
-    supported_fp8_dtypes = _triton_supported_fp8_dtypes(
-        triton_backend, triton_arch, warp_size
-    )
     if supported_fp8_dtypes is None:
         return True
     return triton_dtype in supported_fp8_dtypes

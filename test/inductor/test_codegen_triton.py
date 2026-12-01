@@ -61,6 +61,7 @@ from torch.testing._internal.inductor_utils import (
     HAS_CPU,
     HAS_GPU,
     HAS_GPU_AND_TRITON,
+    HAS_XPU_AND_TRITON,
     TRITON_HAS_CPU,
 )
 from torch.utils._ordered_set import OrderedSet
@@ -2153,6 +2154,25 @@ def helper(x):
         self.assertTrue(
             is_triton_fp8_dtype_supported(
                 torch.float8_e5m2fnuz, triton_backend="hip", triton_arch="gfx942"
+            )
+        )
+
+    @unittest.skipUnless(HAS_XPU_AND_TRITON, "requires XPU and Triton")
+    def test_fp8_dtype_support_xpu(self):
+        self.assertTrue(is_triton_fp8_dtype_supported(torch.float8_e4m3fn, "xpu"))
+        self.assertTrue(is_triton_fp8_dtype_supported(torch.float8_e5m2, "xpu"))
+        self.assertFalse(is_triton_fp8_dtype_supported(torch.float8_e4m3fnuz, "xpu"))
+        self.assertFalse(is_triton_fp8_dtype_supported(torch.float8_e5m2fnuz, "xpu"))
+
+        capability = torch.xpu.get_device_capability()
+        self.assertTrue(
+            is_triton_fp8_dtype_supported(
+                torch.float8_e4m3fn, triton_backend="xpu", triton_arch=capability
+            )
+        )
+        self.assertFalse(
+            is_triton_fp8_dtype_supported(
+                torch.float8_e4m3fnuz, triton_backend="xpu", triton_arch=capability
             )
         )
 
