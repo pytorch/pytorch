@@ -691,6 +691,10 @@ STRICT_CASES += [
 ]
 
 
+def _flipped(x):
+    return x.flip(0), x
+
+
 def _quotient_inputs(p):
     values = specials(p.dtype, p.device)
     other = 0.7 if p.scalar else values.repeat(values.numel())
@@ -713,6 +717,42 @@ def _arithmetic_opmath(p, x, y):
 
 
 STRICT_CASES += [
+    Case(
+        "logit_backward_bounds",
+        lambda p, grad, x: torch.ops.aten.logit_backward.default(grad, x, p.eps),
+        lambda p: _flipped(
+            torch.tensor(
+                [
+                    -float("inf"),
+                    -1.0,
+                    -0.0,
+                    0.0,
+                    0.1,
+                    0.5,
+                    0.7,
+                    1.0,
+                    float("inf"),
+                    float("nan"),
+                ],
+                device=p.device,
+                dtype=p.dtype,
+            )
+        ),
+        grid={
+            "numerics": STRICT_MODES,
+            "eps": (
+                None,
+                -1.0,
+                -1e-100,
+                -(2.0**-149),
+                -(2.0**-150),
+                2.0**-150,
+                0.0,
+                0.1,
+                0.7,
+            ),
+        },
+    ),
     Case(
         "xlogy_scalar_log",
         lambda p, x: torch.xlogy(x, 2.7296853065490723),
@@ -2085,6 +2125,30 @@ class StrictNumericsTest(StrictNumericsTestCase):
 instantiate_device_type_tests(StrictNumericsTest, globals(), only_for="cuda")
 
 
+class LogitBackwardDecompositionTest(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("eps", (None, -1.0, -1e-100, -1e-8, float("nan")))
+    def test_negative_epsilon(self, device, dtype, eps):
+        from torch._decomp.decompositions import logit_backward
+
+        x = torch.tensor([-1.0, 0.25, 1.5], device=device, dtype=dtype).repeat(1024)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.logit_backward.default(grad, x, eps)
+        self.assertEqual(logit_backward(grad, x, eps), expected, atol=0, rtol=0)
+
+        def fn(grad, x):
+            return torch.ops.aten.logit_backward.default(grad, x, eps)
+
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True)(grad, x), expected, atol=0, rtol=0
+        )
+
+
+instantiate_device_type_tests(
+    LogitBackwardDecompositionTest, globals(), only_for=("cpu", "cuda")
+)
+
+
 # Compare eager and compiled pointwise OpInfos on reference and raw-bit inputs.
 
 
@@ -2321,9 +2385,6 @@ BACKWARD_XFAIL = frozenset(
         ("i0", "bfloat16"),
         ("i0", "float16"),
         ("i0", "float32"),
-        ("logit", "bfloat16"),
-        ("logit", "float16"),
-        ("logit", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
