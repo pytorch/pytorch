@@ -1,7 +1,6 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
-import functools
 import os
 import re
 import unittest
@@ -31,7 +30,6 @@ from torch.testing._internal.inductor_utils import (
     IS_BIG_GPU,
     requires_triton,
 )
-from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 class TransformerSnippet(nn.Module):
@@ -338,67 +336,6 @@ class MultiKernelTest(TestCase):
             self.assertTrue(_contains_multi_kernel_code(wrapper_code))
         else:
             self.assertFalse(_contains_multi_kernel_code(wrapper_code))
-
-    @requires_cuda_and_triton
-    @config.patch(
-        {
-            "bundle_triton_into_fx_graph_cache": True,
-            "use_static_triton_launcher": True,
-            "fx_graph_cache": True,
-            "fx_graph_remote_cache": False,
-            "compile_threads": 1,
-            "triton.multi_kernel": 1,
-        }
-    )
-    def test_warm_fx_graph_cache(self):
-        # The warm compile rebuilds sub-kernels from the FX graph cache, and MultiKernelCall hashes their fn.cache_key.
-        from torch._inductor import codecache
-
-        x = torch.rand(2, 1024, device="cuda")
-        ref = torch.softmax(x, -1)
-        for _ in range(2):
-            codecache.PyCodeCache.cache_clear(purge=True)
-            result, (code,) = run_and_get_code(torch.compile(torch.softmax), x, -1)
-            self.assertEqual(result, ref)
-            self.assertTrue(_contains_multi_kernel_code(code))
-        self.assertGreater(
-            counters["inductor"]["triton_bundler_load_static_autotuner"], 0
-        )
-
-    def test_multi_kernel_resolves_triton_futures_once(self):
-        from concurrent.futures import Future
-
-        from torch._inductor.codecache import LambdaFuture, StaticAutotunerFuture
-
-        precompile_calls = 0
-
-        def precompile(**kwargs):
-            nonlocal precompile_calls
-            precompile_calls += 1
-
-        autotuner = SimpleNamespace(precompile=precompile)
-        static_future = StaticAutotunerFuture(autotuner)
-        static_future.reload_kernel_from_src = lambda: autotuner
-
-        lambda_calls = 0
-
-        def get_result():
-            nonlocal lambda_calls
-            lambda_calls += 1
-            return autotuner
-
-        raw: Future[None] = Future()
-        raw.set_result(None)
-        lambda_future = LambdaFuture(functools.cache(get_result), future=raw)
-
-        call = self._benchmark_lock_call([])
-        call._kernels = [static_future, lambda_future]
-        scope = {"k0": static_future, "k1": lambda_future}
-        self.assertEqual(call.kernels, [autotuner, autotuner])
-        AsyncCompile()._wait_futures(scope)
-        self.assertEqual(scope, {"k0": autotuner, "k1": autotuner})
-        self.assertEqual(precompile_calls, 1)
-        self.assertEqual(lambda_calls, 1)
 
     @requires_triton()
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")

@@ -563,13 +563,12 @@ class AsyncCompile:
                 torch._inductor.codecache.PyCodeCache.load(source_code), kernel_name
             )
 
-        from torch._precompile import PrecompileError
         from torch.compiler._no_compile import (
             check_compilation_allowed,
             is_compilation_forbidden,
         )
 
-        optional_error_list: list[type[Exception]] = []
+        optional_errors: tuple[type[Exception], ...] = ()
         if optional:
             from torch._inductor.runtime.triton_compat import OutOfResources, PTXASError
             from torch._inductor.runtime.triton_heuristics import (
@@ -577,21 +576,18 @@ class AsyncCompile:
                 NoTritonLaunchersError,
             )
 
-            optional_error_list.extend(
-                (
-                    NoTritonConfigsError,
-                    NoTritonLaunchersError,
-                    OutOfResources,
-                    PTXASError,
-                )
+            optional_errors = (
+                NoTritonConfigsError,
+                NoTritonLaunchersError,
+                OutOfResources,
+                PTXASError,
             )
             try:
                 from triton.compiler.errors import CompilationError
 
-                optional_error_list.append(CompilationError)
+                optional_errors += (CompilationError,)
             except ImportError:
                 pass
-        optional_errors: tuple[type[Exception], ...] = tuple(optional_error_list)
         from torch.compiler._runtime_cache import (
             load_triton_kernel,
             record_triton_kernel,
@@ -634,6 +630,8 @@ class AsyncCompile:
 
         # Cache miss
         if optional and is_compilation_forbidden():
+            from torch._precompile import PrecompileError
+
             # An artifact holds no kernel for an optional choice its build dropped, so serving drops it too.
             return PrecompileError(
                 f"no_compilation() holds no kernel for the optional {kernel_name}"

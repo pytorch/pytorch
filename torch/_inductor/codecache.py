@@ -27,7 +27,7 @@ import threading
 import warnings
 from bisect import bisect_right
 from collections.abc import Set as AbstractSet
-from concurrent.futures import TimeoutError as FuturesTimeoutError
+from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -5931,15 +5931,10 @@ class LambdaFuture(CodeCacheFuture):
 
     def result(self, timeout: float | None = None) -> Callable[..., Any]:
         if timeout is not None and self.future is not None:
-            # Wait on the underlying cross-process future with the caller's
-            # timeout; result_fn owns any failure from a completed future.
-            try:
-                self.future.result(timeout=timeout)
-            except FuturesTimeoutError:
-                if not self.future.done():
-                    raise
-            except Exception:
-                pass
+            # Wait on the underlying cross-process future; result_fn owns any failure from it.
+            _, not_done = futures_wait((self.future,), timeout=timeout)
+            if not_done:
+                raise FuturesTimeoutError
         return self.result_fn()
 
 
@@ -5970,6 +5965,7 @@ class StaticAutotunerFuture(CodeCacheFuture):
                 "reload_kernel_from_src must be set before calling result()"
             )
         with dynamo_timed("StaticAutotunerFuture.warm_precompile"):
+            self.static_autotuner.restore_after_unpickle(old_values=None)
             self.static_autotuner.recheck_autotune_cache(
                 reload_kernel_from_src=self.reload_kernel_from_src
             )

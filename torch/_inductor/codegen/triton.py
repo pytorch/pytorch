@@ -9422,7 +9422,11 @@ class TritonScheduling(SIMDScheduling):
         # (keyed on the exact string) hits at wrapper time instead of compiling the
         # kernel twice and overwriting the same cache file.
         src_code = "\n" + textwrap.dedent(src_code).strip() + "\n"
-        optional = isinstance(kernel, SIMDKernel) and kernel.optional
+        optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and isinstance(kernel, SIMDKernel)
+            and kernel.optional
+        )
         if (
             optional or not wrapper.defines_triton_kernels_as_code()
         ) and async_compile.use_process_pool():
@@ -9446,20 +9450,17 @@ class TritonScheduling(SIMDScheduling):
         metadata_comment = f"# kernel path: {kernel_path}"
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
-        emit_kwargs: dict[str, Any] = {
-            "metadata": metadata_comment,
-            # A template is built with its one config already.
-            "pin_config": not isinstance(
-                kernel, torch._inductor.select_algorithm.TritonTemplateKernel
-            ),
-        }
-        if optional:
-            emit_kwargs["optional"] = True
+        emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
             src_code,
             current_device.type,
+            metadata=metadata_comment,
+            # A template is built with its one config already.
+            pin_config=not isinstance(
+                kernel, torch._inductor.select_algorithm.TritonTemplateKernel
+            ),
             **emit_kwargs,
         )
 
@@ -9660,9 +9661,13 @@ class TritonScheduling(SIMDScheduling):
             kernel_type, kernel_features, kernel_args, kernel_kwargs
         )
         apply_grid_split_kernel_kwargs(kernel_features, kernel_kwargs)
-        pins = self.tensor_descriptor_variant_pins(
-            DeviceProperties.create(V.graph.get_current_device_or_throw())
-        )
+        pins: list[dict[str, bool]] = []
+        if config.triton.autotune_tensor_descriptor != "off":
+            device = V.graph.get_current_device_or_throw()
+            if device.type == "cuda":
+                pins = self.tensor_descriptor_variant_pins(
+                    DeviceProperties.create(device)
+                )
         if pins:
             from .nv_universal_gemm.nv_universal_gemm_scheduling import (
                 NVUniversalGemmScheduling,
@@ -9693,17 +9698,14 @@ class TritonScheduling(SIMDScheduling):
         choices = self.add_multi_kernel_choices(kernel, kernel_args, kernel_kwargs)
         if len(choices) > 1 or not pins:
             return choices
-        # The pinned choices replace that kernel, which Kernel.__init__ already counted.
-        metrics.generated_kernel_count -= 1
-        choices = [
-            kernel_type(*kernel_args, **{**kernel_kwargs, **pin}) for pin in pins
-        ]
-        for choice in choices:
-            choice._in_multi_kernel = True
-        for choice in choices[1:]:
-            choice.optional = True
+        kernel._in_multi_kernel = True
+        for pin in pins[1:]:
+            variant = kernel_type(*kernel_args, **{**kernel_kwargs, **pin})
+            variant._in_multi_kernel = True
+            variant.optional = True
             # Shared, not copied: it fills during codegen, and MultiKernel needs identical call args.
-            choice.must_keep_buffers = choices[0].must_keep_buffers
+            variant.must_keep_buffers = kernel.must_keep_buffers
+            choices.append(variant)
         return choices
 
     @staticmethod

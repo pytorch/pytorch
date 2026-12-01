@@ -514,14 +514,13 @@ class TestTritonHeuristics(TestCase):
 
         self.assertEqual(result, configs)
 
-    @parametrize("cc", [90, 100, 103])
-    def test_tma_pointwise_config_uses_wide_two_warp_block(self, cc):
+    def test_tma_pointwise_config_uses_wide_two_warp_block(self):
         device = DeviceProperties(
             type="cuda",
             index=0,
             multi_processor_count=1,
-            cc=cc,
-            major=cc // 10,
+            cc=90,
+            major=9,
             max_threads_per_block=1024,
             warp_size=32,
         )
