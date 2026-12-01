@@ -8158,6 +8158,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 torch.are_deterministic_algorithms_enabled()
             )
 
+        if not config.triton.debug_asserts:
+            inductor_meta["triton_debug_asserts"] = False
         if torch.version.hip is not None:
             inductor_meta["is_hip"] = True
         if config.is_fbcode():

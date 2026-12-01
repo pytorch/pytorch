@@ -70,6 +70,7 @@ from torch._inductor.runtime.triton_heuristics import (
     _num_warps,
     _persistent_reduction_configs,
     _reduction_configs,
+    _should_enable_triton_debug_asserts,
     autotune_hints_to_configs,
     cached_autotune,
     CachingAutotuner,
@@ -3262,6 +3263,53 @@ class TestWarpSizeUnification(TestCase):
             size_hints, 128, num_warps=1, min_elem_per_thread=4, warp_size=64
         )
         self.assertEqual(cfg64.kwargs["XBLOCK"], 2 * cfg32.kwargs["XBLOCK"])
+
+
+@instantiate_parametrized_tests
+class TestTritonDebugAsserts(TestCase):
+    @parametrize(
+        "is_hip,triton_version,overrides,expected",
+        [
+            (False, (3, 6), {}, True),
+            (False, (3, 6), {"triton_debug_asserts": False}, False),
+            (False, (3, 6), {"assert_indirect_indexing": False}, False),
+            (True, (3, 6), {}, False),
+            (True, (3, 9), {}, True),
+            (True, (3, 9), {"triton_debug_asserts": True}, True),
+            (True, (3, 9), {"triton_debug_asserts": False}, False),
+        ],
+    )
+    def test_should_enable_triton_debug_asserts(
+        self, is_hip, triton_version, overrides, expected
+    ):
+        inductor_meta = {"assert_indirect_indexing": True, **overrides}
+        if is_hip:
+            inductor_meta["is_hip"] = True
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.get_triton_version",
+            return_value=triton_version,
+        ):
+            self.assertEqual(
+                _should_enable_triton_debug_asserts(inductor_meta), expected
+            )
+
+    def test_inductor_meta_carries_knob_only_when_off(self):
+        from torch._inductor.codegen.triton import TritonKernel
+
+        with patch("torch.utils._triton.triton_hash_with_backend", return_value="0"):
+            with config.patch({"triton.debug_asserts": True}):
+                default_meta = TritonKernel.inductor_meta_common()
+            with config.patch({"triton.debug_asserts": False}):
+                off_meta = TritonKernel.inductor_meta_common()
+        # The default leaves generated kernels and their cache keys unchanged.
+        self.assertNotIn("triton_debug_asserts", default_meta)
+        self.assertFalse(off_meta["triton_debug_asserts"])
+        with patch(
+            "torch._inductor.runtime.triton_heuristics.get_triton_version",
+            return_value=(3, 9),
+        ):
+            self.assertTrue(_should_enable_triton_debug_asserts(default_meta))
+            self.assertFalse(_should_enable_triton_debug_asserts(off_meta))
 
 
 class TestMakeLaunchersMemory(TestCase):

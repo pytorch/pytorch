@@ -334,6 +334,7 @@ class InductorMeta(typing.TypedDict, total=False):
     # Global inductor config snapshot (inductor_meta_common / inductor_meta_from_config)
     backend_hash: str | None
     assert_indirect_indexing: bool
+    triton_debug_asserts: bool
     autotune_local_cache: bool
     autotune_pointwise: bool
     autotune_remote_cache: bool | None

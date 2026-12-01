@@ -2475,6 +2475,15 @@ class triton:
     # Synchronize before and after every compiled graph.
     debug_sync_graph = False
 
+    # Compile Triton device asserts (`tl.device_assert`, e.g. the indirect
+    # indexing bounds checks) into kernels where the platform supports them.
+    # False compiles them out. Unlike `assert_indirect_indexing = False`,
+    # the bounds checks are still generated, so kernels that could read out of
+    # bounds on made-up inputs are still not tuned on them.
+    debug_asserts: bool = (
+        os.environ.get("TORCHINDUCTOR_TRITON_DEBUG_ASSERTS", "1") == "1"
+    )
+
     # Synchronize after every kernel launch, to help pinpoint bugs
     debug_sync_kernel = False
 
