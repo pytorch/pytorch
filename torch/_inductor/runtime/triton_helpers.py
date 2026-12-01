@@ -419,6 +419,20 @@ def max_with_first_index(value, index, dim):
     return max_value, _first_index_of(value, max_value, index, dim)
 
 
+# Ordered twins for codegen's triton.per_kernel_reduction_order. The index
+# reduction is integer, so only the value reduction takes the order.
+@triton.jit
+def min_with_first_index_ordered(value, index, dim, reduction_ordering: tl.constexpr):
+    min_value = tl.reduce(value, dim, minimum, reduction_ordering=reduction_ordering)
+    return min_value, _first_index_of(value, min_value, index, dim)
+
+
+@triton.jit
+def max_with_first_index_ordered(value, index, dim, reduction_ordering: tl.constexpr):
+    max_value = tl.reduce(value, dim, maximum, reduction_ordering=reduction_ordering)
+    return max_value, _first_index_of(value, max_value, index, dim)
+
+
 @triton.jit
 def min_with_index(value, index, dim):
     return tl.reduce((value, index), dim, minimum_with_index)
@@ -452,6 +466,32 @@ def online_softmax_reduce(
     out_max_keepdim = tl.expand_dims(out_max, dim)
     delta = tl.where(out_max_keepdim == float("-inf"), 0, lhs_max - out_max_keepdim)
     out_sum = tl.sum(lhs_sum * exp(delta, use_fast_math), dim)
+    return out_max, out_sum
+
+
+@triton.jit
+def online_softmax_reduce_ordered(
+    lhs_max,
+    lhs_sum,
+    dim,
+    use_fast_math: tl.constexpr,
+    strict_signed_zero: tl.constexpr,
+    reduction_ordering: tl.constexpr,
+):
+    """online_softmax_reduce with the given reduction ordering."""
+    if strict_signed_zero:
+        out_max = tl.reduce(
+            lhs_max, dim, _maximum_reduce, reduction_ordering=reduction_ordering
+        )
+    else:
+        out_max = tl.reduce(
+            lhs_max, dim, maximum, reduction_ordering=reduction_ordering
+        )
+    out_max_keepdim = tl.expand_dims(out_max, dim)
+    delta = tl.where(out_max_keepdim == float("-inf"), 0, lhs_max - out_max_keepdim)
+    out_sum = tl.sum(
+        lhs_sum * exp(delta, use_fast_math), dim, reduction_ordering=reduction_ordering
+    )
     return out_max, out_sum
 
 
