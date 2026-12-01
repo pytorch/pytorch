@@ -618,22 +618,6 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         layout_str = f"{trans_a}{trans_b}_ROW_MAJOR"
         return nvMatmulHeuristics.NvMatmulHeuristicsMatmulLayout[layout_str]
 
-    def _make_validity_callback(
-        self,
-        valid_configs: OrderedSet[ConfigKey],
-    ):
-        """
-        Create callback for nvMatmulHeuristics that only accepts configurations
-        matching the available cutlass.operators kernel tile/cluster shapes.
-        """
-
-        def validity_check(kernel_config_ptr, problem_ptr):
-            kernel = kernel_config_ptr.contents
-            key = _make_config_key_from_heuristics_kernel(kernel)
-            return 1 if key in valid_configs else 0
-
-        return validity_check
-
     def _get_heuristic_configs(
         self,
         m: int,
@@ -643,7 +627,7 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         layout_a: str,
         layout_b: str,
         count: int,
-        valid_configs: OrderedSet[ConfigKey],
+        valid_configs: OrderedSet[ConfigKey] | None,
         accumulator_type: torch.dtype = torch.float32,
         batch_size: int = 1,
         dtype_b: torch.dtype | None = None,
@@ -652,9 +636,12 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         """
         Get kernel configurations recommended by nvMatmulHeuristics.
 
-        Uses validity callback to filter to cutlass.operators-compatible configs.
+        Filters to the supplied cutlass.operators configs. None queries all configs.
         """
         import nvMatmulHeuristics
+
+        interface_ex = nvMatmulHeuristics.NvMatmulHeuristicsInterfaceEx
+        uses_new_api = hasattr(interface_ex, "backendSetCallbackProperty")
 
         dtype_to_cublas = {
             torch.float64: "D",
@@ -663,7 +650,7 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
             torch.bfloat16: "T",
             torch.float8_e4m3fn: "Q",
             torch.float8_e5m2: "R",
-            torch.float4_e2m1fn_x2: "F4",
+            torch.float4_e2m1fn_x2: "O" if uses_new_api else "F4",
         }
         a_char = dtype_to_cublas.get(dtype_a, "H")
         b_char = dtype_to_cublas.get(dtype_b or dtype_a, a_char)
@@ -672,7 +659,7 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
 
         # nvMatmulHeuristics precision string formats:
         # - 3-letter {A}{B}{out}: used for standard GEMM and multi-char tokens (F4, BF)
-        # - 5-letter {A}{B}{C}{compute}{D}: used for single-char FP8 types (Q, R, O)
+        # - 5-letter {A}{B}{C}{compute}{D}: used for FP8 types (Q/R) and 0.2 FP4 (O)
         has_multichar = any(len(c) > 1 for c in (a_char, b_char, out_char))
         if has_multichar:
             precision = f"{a_char}{b_char}{out_char}"
@@ -681,36 +668,50 @@ class NVUniversalGemmHeuristics(GemmMaxAutotuneTemplateConfigHeuristics):
         else:
             precision = f"{a_char}{acc_char}{out_char}"
 
-        # NvMatmulHeuristicsInterfaceEx configuration:
-        # - backend=CUTLASS3: Use CUTLASS 3.x kernel database for Hopper+ GPUs
-        #   TODO(nikhilap): Update when nvMatmulHeuristics supports CUTLASS 4
-        # - flags=PERF_MODEL_BASED_AUTO_TUNING: Rank kernels using analytical
-        #   performance model (faster than empirical profiling)
-        # - load_discovery_implicitly=True: Auto-load kernel discovery sets on demand
-        lh = nvMatmulHeuristics.NvMatmulHeuristicsInterfaceEx(
-            backend=nvMatmulHeuristics.NvMatmulHeuristicsTarget.CUTLASS3,
-            flags=nvMatmulHeuristics.NvMatmulHeuristicsFlags.PERF_MODEL_BASED_AUTO_TUNING,
-            load_discovery_implicitly=True,
+        # The 0.2 API moved discovery management to Interface and reshaped
+        # the problem and validity callback arguments.
+        interface = (
+            nvMatmulHeuristics.NvMatmulHeuristicsInterface
+            if uses_new_api
+            else interface_ex
         )
+        target = nvMatmulHeuristics.NvMatmulHeuristicsTarget.CUTLASS3
+        flags = nvMatmulHeuristics.NvMatmulHeuristicsFlags.PERF_MODEL_BASED_AUTO_TUNING
+        lh = interface(backend=target, flags=flags, load_discovery_implicitly=True)
 
-        backend = lh.createBackend(nvMatmulHeuristics.NvMatmulHeuristicsTarget.CUTLASS3)
-
-        validity_callback = self._make_validity_callback(valid_configs)
-        lh.setBackendCallbackProperty(
-            backend,
-            nvMatmulHeuristics.NvMatmulHeuristicsBackendPropertyCallbackKind.KERNEL_ADDITIONAL_VALIDITY_CHECK,
-            validity_callback,
-        )
+        def is_valid(kernel):
+            return valid_configs is None or (
+                _make_config_key_from_heuristics_kernel(kernel) in valid_configs
+            )
 
         layout = self._get_layout_enum(layout_a, layout_b)
+        backend = lh.createBackend(target)
 
-        lh.loadInternalDiscoverySet(layout, precision=precision)
+        try:
+            callback_kind = nvMatmulHeuristics.NvMatmulHeuristicsBackendPropertyCallbackKind.KERNEL_ADDITIONAL_VALIDITY_CHECK
+            if uses_new_api:
+                lh.backendSetCallbackProperty(backend, callback_kind, is_valid)
+                problem = lh.makeNvMatmulHeuristicsProblem(
+                    (m, n, k),
+                    layout,
+                    batch_size=batch_size,
+                )
+            else:
+                lh.setBackendCallbackProperty(
+                    backend,
+                    callback_kind,
+                    lambda kernel_config_ptr, _problem_potr: is_valid(
+                        kernel_config_ptr.contents
+                    ),
+                )
+                problem = lh.makeNvMatmulHeuristicsProblem(
+                    m, n, k, layout, batch_size=batch_size
+                )
 
-        problem = lh.makeNvMatmulHeuristicsProblem(
-            m, n, k, layout, batch_size=batch_size
-        )
-        raw_configs = lh.getEx(problem, count, backend, precision=precision)
-        lh.destroyBackend(backend)
+            lh.loadInternalDiscoverySet(layout, precision=precision)
+            raw_configs = lh.getEx(problem, count, backend, precision=precision)
+        finally:
+            lh.destroyBackend(backend)
 
         if not raw_configs:
             autotuning_log.debug(
