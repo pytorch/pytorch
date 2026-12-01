@@ -5230,15 +5230,19 @@ Here are the ways to call ``to``:
     unsigned ``torch.float8_e8m0fnu`` and ``torch.float8_e5m3fnu`` round the
     magnitude, so ``"toward_negative"`` behaves like ``"toward_zero"``;
     ``torch.float8_e8m0fnu`` clamps below :math:`2^{{-127}}` and rounds ties up.
-    Infinities and NaN convert as without :attr:`round`, in every mode (NaN's
-    sign and payload may differ).
+    Infinities convert as without :attr:`round`, in every mode, and NaN to a
+    NaN whose sign and payload are unspecified: they can differ between
+    devices, GPUs and memory layouts, between eager and compiled code, and from
+    a conversion without :attr:`round`.
 
     A device change is a separate transfer, blocking (even with
     :attr:`non_blocking`) when the conversion then runs on the CPU, and the
-    result is never ``self``. The gradient is the identity, as for a plain
-    conversion. On a DTensor with a ``Partial`` sum or average placement (or
-    max or min, when converting to a float8 dtype), the input is reduced before
-    it is rounded (a conversion without :attr:`round` keeps the placement).
+    result is never ``self``; the conversion runs on the CUDA device if there
+    is one (the source, if both are), and otherwise on the CPU. The gradient is
+    the identity, as for a plain conversion. On a DTensor with a ``Partial`` sum
+    or average placement (or max or min, when converting to a float8 dtype),
+    the input is reduced before it is rounded (a conversion without
+    :attr:`round` keeps the placement).
 
 Example::
 
