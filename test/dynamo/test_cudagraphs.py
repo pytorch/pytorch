@@ -1,6 +1,7 @@
 # Owner(s): ["module: cuda graphs"]
 
 import functools
+import unittest
 
 import torch
 import torch._dynamo
@@ -10,15 +11,7 @@ import torch._dynamo.testing
 import torch._inductor.cudagraph_trees as cudagraph_trees
 from torch._dynamo.testing import same
 from torch.testing import FileCheck
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    skipCUDAIf,
-)
-from torch.testing._internal.common_utils import (
-    HardwareClassification,
-    TEST_CUDA_GRAPH,
-    TEST_XPU,
-)
+from torch.testing._internal.common_utils import TEST_CUDA_GRAPH
 from torch.testing._internal.logging_utils import logs_to_string
 
 
@@ -64,11 +57,10 @@ def patch_all(ok=True):
 N_ITERS = 5
 
 
+@unittest.skipIf(not torch.cuda.is_available(), "these tests require cuda")
 class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
     @patch_all()
-    def test_basic(self, device):
+    def test_basic(self):
         def model(x, y):
             return (x + y) * y
 
@@ -78,12 +70,12 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
                 loss = model(x, y).sum()
                 loss.backward()
 
-        x = torch.randn(3, device=device, requires_grad=True)
-        y = torch.randn(3, device=device)
+        x = torch.randn(3, device="cuda", requires_grad=True)
+        y = torch.randn(3, device="cuda")
         fn(x, y)
 
     @patch_all()
-    def test_dtoh(self, device):
+    def test_dtoh(self):
         def model(x, y):
             a = x + y
             b = a.cpu() * 3
@@ -95,12 +87,12 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
                 loss = model(x, y).sum()
                 loss.backward()
 
-        x = torch.randn(3, device=device, requires_grad=True)
-        y = torch.randn(3, device=device)
+        x = torch.randn(3, device="cuda", requires_grad=True)
+        y = torch.randn(3, device="cuda")
         fn(x, y)
 
     @torch._inductor.config.patch({"graph_partition": True, "triton.cudagraphs": True})
-    def test_cpu_input_skips_despite_inductor_graph_partition(self, device):
+    def test_cpu_input_skips_despite_inductor_graph_partition(self):
         # This backend never partitions, so Inductor's graph_partition must not
         # make it tolerate a cpu input: the capture would fail.
         def fn(x, y):
@@ -112,7 +104,7 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
         )
         with ctx():
             for i in range(3):
-                x = torch.full((4,), float(i), device=device)
+                x = torch.full((4,), float(i), device="cuda")
                 y = torch.full((4,), float(10 * i))
                 self.assertEqual(compiled(x, y), fn(x, y))
         FileCheck().check("skipping cudagraphs due to cpu device (arg1_1)").run(
@@ -121,7 +113,7 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
         self.assertEqual(torch._dynamo.utils.counters["inductor"]["cudagraph_skips"], 1)
 
     @patch_all()
-    def test_htod(self, device):
+    def test_htod(self):
         def model(x, y):
             a = x + y
             return a * 3
@@ -132,11 +124,11 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
                 loss = model(x, y).sum()
                 loss.backward()
 
-        x = torch.randn(3, device=device, requires_grad=True)
+        x = torch.randn(3, device="cuda", requires_grad=True)
         y = torch.randn((), device="cpu")
         fn(x, y)
 
-    def test_mutate_input(self, device):
+    def test_mutate_input(self):
         def model(x, y):
             y.add_(3)
             return x * y
@@ -150,12 +142,12 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
                     self.assertTrue(same(y, y_orig + 3))
                     loss.backward()
 
-        x = torch.randn(3, device=device, requires_grad=True)
-        y = torch.randn(3, device=device)
+        x = torch.randn(3, device="cuda", requires_grad=True)
+        y = torch.randn(3, device="cuda")
         fn(x, y)
 
     @patch_all()
-    def test_mutate_constant(self, device):
+    def test_mutate_constant(self):
         def model(x, y):
             c = torch.tensor(1)
             c.add_(2)
@@ -166,17 +158,17 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
             for i in range(N_ITERS):
                 with self.subTest(i):
                     loss = model(x, y).sum()
-                    self.assertTrue(same(loss, torch.tensor(3.0, device=device)))
+                    self.assertTrue(same(loss, torch.tensor(3.0, device="cuda")))
                     loss.backward()
 
-        x = torch.randn(1, device=device, requires_grad=True)
-        y = torch.randn(1, device=device)
+        x = torch.randn(1, device="cuda", requires_grad=True)
+        y = torch.randn(1, device="cuda")
         fn(x, y)
 
     @patch_all()
-    def test_factory(self, device):
+    def test_factory(self):
         def model(y):
-            x = torch.zeros(3, device=device)
+            x = torch.zeros(3, device="cuda:0")
             x.add_(3)
             return x * y
 
@@ -187,11 +179,11 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
                     loss = model(y).sum()
                     loss.backward()
 
-        y = torch.randn(3, device=device, requires_grad=True)
+        y = torch.randn(3, device="cuda:0", requires_grad=True)
         fn(y)
 
     @patch_all()
-    def test_mutated_metadata(self, device):
+    def test_mutated_metadata(self):
         # more tortured example at
         # https://github.com/pytorch/pytorch/issues/81385
         def model(x):
@@ -205,13 +197,13 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
             for i in range(N_ITERS):
                 with self.subTest(i):
                     rx = model(x)
-                    self.assertTrue(same(rx, torch.full((20,), 2.0, device=device)))
+                    self.assertTrue(same(rx, torch.full((20,), 2.0, device="cuda:0")))
 
-        x = torch.empty(0, device=device)
+        x = torch.empty(0, device="cuda:0")
         fn(x)
 
     @patch_all()
-    def test_dead_fill(self, device):
+    def test_dead_fill(self):
         def model(x):
             x = x.clone()
             y = x[0:0]
@@ -224,14 +216,14 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
             for i in range(N_ITERS):
                 with self.subTest(i):
                     rx, ry = model(x)
-                    self.assertTrue(same(rx, torch.full((20,), 2.0, device=device)))
-                    self.assertTrue(same(ry, torch.empty(0, device=device)))
+                    self.assertTrue(same(rx, torch.full((20,), 2.0, device="cuda:0")))
+                    self.assertTrue(same(ry, torch.empty(0, device="cuda:0")))
 
-        x = torch.empty(20, device=device)
+        x = torch.empty(20, device="cuda:0")
         fn(x)
 
-    @skipCUDAIf(not TEST_CUDA_GRAPH, "cuda graph test is skipped")
-    def test_inference_mode_does_not_need_mark_step_begin(self, device):
+    @unittest.skipIf(not TEST_CUDA_GRAPH, "cuda graph test is skipped")
+    def test_inference_mode_does_not_need_mark_step_begin(self):
         # This tests that torch.inference_mode() removes the need for
         # the user to call torch.compiler.mark_step_begin()
 
@@ -243,7 +235,7 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
             with torch.inference_mode():
                 return x.sin()
 
-        x = torch.randn(4, device=device, requires_grad=False)
+        x = torch.randn(4, device="cuda", requires_grad=False)
 
         compiled_foo = torch.compile(foo, backend="cudagraphs")
 
@@ -259,7 +251,7 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
             "Replaying inference workload should not warn about repeated graph captures",
         )
 
-    def test_compile_during_capture_errors(self, device):
+    def test_compile_during_capture_errors(self):
         # https://github.com/pytorch/pytorch/issues/185074
         from torch._dynamo.exc import TorchRuntimeError
 
@@ -268,37 +260,28 @@ class TestAotCudagraphs(torch._dynamo.test_case.TestCase):
 
         comp_fn = torch.compile(backend="eager")(fn)
 
-        x = torch.randn(10, device=device)
+        x = torch.randn(10, device="cuda")
 
-        capture = (
-            torch.cuda.graph(torch.cuda.CUDAGraph())
-            if self.device_type == "cuda"
-            else torch.accelerator.Graph()
-        )
         # Should raise TorchRuntimeError when trying to compile during capture
-        with (
-            capture,
-            self.assertRaisesRegex(
-                TorchRuntimeError,
-                rf"cannot JIT compile during {self.device_type.upper()} graph capture",
-            ),
+        with self.assertRaisesRegex(
+            TorchRuntimeError,
+            r"cannot JIT compile during CUDA graph capture",
         ):
-            comp_fn(x)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                comp_fn(x)
 
         self.assertEqual(comp_fn(x), fn(x))
-
-
-instantiate_device_type_tests(
-    TestAotCudagraphs, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-)
 
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
 
-    if not TEST_CUDA_GRAPH and not TEST_XPU:
-        import sys
+    if not TEST_CUDA_GRAPH:
+        if __name__ == "__main__":
+            import sys
 
-        sys.exit(0)
+            sys.exit(0)
+        raise unittest.SkipTest("cuda graph test is skipped")
 
     run_tests()

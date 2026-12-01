@@ -748,12 +748,12 @@ std::vector<::c10::ShapeSymbol> Broadcast(
     }
   }
   if (rank_0 < rank_1) {
-    for (const auto idx : c10::irange(rank_min, rank_max)) {
+    for (size_t idx = rank_min; idx < rank_max; idx++) {
       size_t shape_idx = rank_max - 1 - idx;
       final_shape[shape_idx] = input_shape_value_1[shape_idx];
     }
   } else {
-    for (const auto idx : c10::irange(rank_min, rank_max)) {
+    for (size_t idx = rank_min; idx < rank_max; idx++) {
       size_t shape_idx = rank_max - 1 - idx;
       final_shape[shape_idx] = input_shape_value_0[shape_idx];
     }
@@ -1811,7 +1811,7 @@ void UpdateOutputTypeByONNXProto(
   // get data from value_info and updated original graph.
   const auto updateNodeOutputsByONNXValueInfo =
       [&](const onnx::ValueInfoProto& v_info) {
-        for (const auto i : c10::irange(n->outputs().size())) {
+        for (size_t i = 0; i < n->outputs().size(); ++i) {
           if (clone_node->output(i)->debugName() == v_info.name()) {
             UpdateTorchValueByOnnxValueInfo(
                 n->output(i), v_info, symbol_dim_map, dim_symbol_map);
@@ -1834,7 +1834,7 @@ void FetchBlockInputMetadataFromParent(Block* b) {
   auto n = b->owningNode();
   if (nullptr != n && n->kind() == ::c10::onnx::Loop) {
     // Copy node input metadata to subgraph input.
-    for (const auto i : c10::irange(n->inputs().size())) {
+    for (size_t i = 0; i < n->inputs().size(); ++i) {
       b->inputs().at(i)->setType(n->inputs().at(i)->type());
     }
   }
@@ -2167,7 +2167,7 @@ void ONNXShapeTypeInference(
       const auto& inferred_shape = inferred_shape_pair->second;
       int rank = inferred_shape.dim_size();
       std::vector<::c10::ShapeSymbol> final_shape(rank);
-      for (const auto i : c10::irange(rank)) {
+      for (int i = 0; i < rank; ++i) {
         final_shape[i] = ONNXDimToShapeSymbol(
             inferred_shape.dim(i), symbol_dim_map, dim_symbol_map);
       }

@@ -102,7 +102,6 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
-    unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
@@ -725,16 +724,20 @@ class UserFunctionVariable(BaseUserFunctionVariable):
         return self.fn.__globals__
 
     def should_allow_nested_graph_breaks(self) -> bool:
-        from torch._dynamo.trace_rules import (
-            BUILTIN_INLINE_WHEN_CALLED,
-            is_ngb_suppressed_inline,
-        )
-
+        trace_rules = torch._dynamo.trace_rules
         filename = self.get_filename()
-        if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
+        ):
             return False
-        if is_ngb_suppressed_inline(filename):
+        if trace_rules.is_ngb_suppressed_module(filename):
             return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -891,9 +894,6 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
-        # func_memberlist marks these READONLY; reads keep the existing path.
-        "__globals__": Member(unmodeled_get, readonly_setter),
-        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -932,14 +932,14 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
+        obj: VariableTracker,
         owner: VariableTracker,
     ) -> VariableTracker:
         # Mirrors func_descr_get which calls PyMethod_New to bind
         # the function to an instance, and returns the function itself when
         # there is no instance.
         # https://github.com/python/cpython/blob/3.13/Objects/funcobject.c#L1119
-        if obj is None:
+        if obj.is_constant_none():
             return self
         source = obj.source and AttrSource(obj.source, self.fn.__name__)
         return UserMethodVariable(self, obj, source=source)
@@ -1385,6 +1385,15 @@ class LocalGeneratorObjectVariable(VariableTracker):
         return f"{self.__class__.__name__}({self.get_name()})"
 
     __repr__ = __str__
+
+    def can_reconstruct(
+        self,
+        codegen: "PyCodegen",
+        *,
+        allow_cache: bool = True,
+        visiting: set[int],
+    ) -> bool | None:
+        return None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         from torch._dynamo.side_effects import disallow_side_effects_in_generator
@@ -2074,13 +2083,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             return SourcelessBuilder.create_internal_torch_ctx_manager(
                 func
             ).call_function(tx, [self.im_self, *args], kwargs)
-        elif func is torch.cuda.use_mem_pool._recreate_cm:
-            # A function decorated with use_mem_pool: rebuild the context from
-            # the decorator's arguments, as for the `with` form.
-            args_var = self.im_self.tp_getattro_impl(tx, "_args")
-            use_mem_pool = torch.cuda.use_mem_pool
-            ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
-            return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
         if self.is_constant:
             fn = getattr(self.im_self.value, func.__name__)  # type: ignore[attr-defined]
             return invoke_and_store_as_constant(tx, fn, self.get_name(), args, kwargs)
@@ -2123,7 +2125,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker | None,
+        obj: VariableTracker,
         owner: VariableTracker,
     ) -> VariableTracker:
         # method_descr_get: a bound method does not re-bind. Only reached where
@@ -2462,9 +2464,6 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
-        # func_memberlist marks these READONLY; reads keep the existing path.
-        "__globals__": Member(unmodeled_get, readonly_setter),
-        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {

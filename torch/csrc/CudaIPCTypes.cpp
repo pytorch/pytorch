@@ -1,4 +1,5 @@
 #include <ATen/MapAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/csrc/CudaIPCTypes.h>
 #include <atomic>
 #include <map>
@@ -150,32 +151,44 @@ CudaIPCSentData::CudaIPCSentData(
       offset_(offset),
       counter_ptr_(counter_ptr),
       device_(device) {
-  auto stream = c10::impl::VirtualGuardImpl(device_.type()).getStream(device_);
 #if !defined(USE_ROCM)
-  // Backends may limit the number of live interprocess events, so fall back to
-  // stream sync once TORCH_IPC_MAXIMUM_EVENTS_TO_USE is reached.
+  // CUDA have the unofficial limit on the number of recorded blocking
+  // interprocess events, to prevent using of all events, we are switching to
+  // StreamSync before limit reached.
+  //
+  //  ```python
+  //  import torch
+  //  a = [ torch.cuda.Event(
+  //      enable_timing=False, blocking=True, interprocess=True) for i in
+  //      range(30000) ]
+  //  [i.record() for i in a]
+  //  ```
+  //
   if (cuda_ipc_global_entities.sync_events_used_.load() <
       CUDA_IPC_MAXIMUM_EVENTS_TO_USE) {
     // TODO: More efficient would be to create event inside of main thread (at
     // the moment of the queue.put). The reason this is more efficient is
     // because the main thread may have queued extra work on the stream, which
     // this event will consequently wait for (uselessly).
-    event_.emplace(
-        device_.type(),
-        c10::EventFlag::INTERPROCESS | c10::EventFlag::BLOCKING);
-    event_->record(stream);
     cuda_ipc_global_entities.sync_events_used_++;
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(
+        &event_,
+        cudaEventDisableTiming | cudaEventInterprocess |
+            cudaEventBlockingSync));
+    C10_CUDA_CHECK(cudaEventRecord(
+        event_, c10::cuda::getCurrentCUDAStream(device.index())));
     event_sync_required_ = true;
   } else {
-    stream.synchronize();
-    event_ = std::nullopt;
+    auto stream = c10::cuda::getCurrentCUDAStream(device.index());
+    at::cuda::stream_synchronize(stream);
+    event_ = nullptr;
     event_sync_required_ = false;
   }
 #else
-  // ROCm uses stream sync instead of IPC events: re-opening the same IPC event
-  // handle in one process fails with hipErrorInvalidValue, and
-  // hipIpcOpenEventHandle fails after a few thousand shared tensors.
-  stream.synchronize();
+  // cuIpcGetEventHandle with HIP is not supported, so we have to sync
+  // stream instead of passing event
+  auto stream = c10::cuda::getCurrentCUDAStream(device.index());
+  at::cuda::stream_synchronize(stream);
   event_sync_required_ = false;
 #endif
 }
@@ -188,7 +201,8 @@ CudaIPCSentData::~CudaIPCSentData() {
 #if !defined(USE_ROCM)
   try {
     if (event_sync_required_) {
-      event_.reset();
+      at::cuda::CUDAGuard device_guard(device_.index());
+      C10_CUDA_CHECK(cudaEventDestroy(event_));
       if (!CudaIPCGlobalEntities::alive) {
         return;
       }

@@ -59,20 +59,14 @@ from .utils import (
     unwrap_if_wrapper,
 )
 from .variables import (
-    BoolBuiltinVariable,
     BuiltinVariable,
     ByteArrayBuiltinVariable,
-    BytesBuiltinVariable,
-    ComplexBuiltinVariable,
     DictBuiltinVariable,
-    FloatBuiltinVariable,
-    FrozenSetBuiltinVariable,
     FunctionalCallVariable,
     FunctorchHigherOrderVariable,
     GetAttrBuiltinVariable,
     HasAttrBuiltinVariable,
     InspectSignatureVariable,
-    IntBuiltinVariable,
     IterBuiltinVariable,
     ListBuiltinVariable,
     LocalGeneratorFunctionVariable,
@@ -83,12 +77,9 @@ from .variables import (
     PyTreeTreeIsLeafFunctionVariable,
     ReparametrizeModuleCallVariable,
     SetAttrBuiltinVariable,
-    SetBuiltinVariable,
     SkipFunctionVariable,
     SparseTensorCreationSkipVariable,
-    StrBuiltinVariable,
     TorchInGraphFunctionVariable,
-    TupleBuiltinVariable,
     UserFunctionVariable,
     UserMethodVariable,
 )
@@ -1187,7 +1178,6 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._nn._test_warn_in_autograd",
         "torch._C._nn._upsample_bicubic2d_aa",
         "torch._C._nn._upsample_bilinear2d_aa",
-        "torch._C._nn._upsample_inter_area2d",
         "torch._C._nn._upsample_lanczos2d_aa",
         "torch._C._nn._upsample_nearest_exact1d",
         "torch._C._nn._upsample_nearest_exact2d",
@@ -3447,13 +3437,6 @@ BUILTIN_SKIPLIST = (
     linecache,
 )
 
-# Builtin modules that should be skipped at the top-level (PEP 523 frame
-# evaluation) but inlined when called from code dynamo is already tracing.
-# For example, copy.deepcopy should be inlined when the user calls it inside
-# a compiled function, but copy module frames should be skipped when they
-# appear as top-level frames (e.g. called internally by autograd).
-BUILTIN_INLINE_WHEN_CALLED: set[str] = set()
-
 # third party libraries skiplist is defined by str, because users may not use these libraries.
 # we should use lazy import & skip in the future.
 THIRDPARTY_SKIPLIST = (
@@ -3615,18 +3598,24 @@ if torch.distributed.is_available():
 # Modules in MOD_INLINELIST where nested graph breaks should be suppressed.
 # These are large internal modules that are inlined for correctness but whose
 # internal operations are not worth compiling as separate NGB subgraphs.
-NGB_SUPPRESS_INLINELIST: set[str] = {
-    "torch.testing._creation",
-    "torch.testing._internal.common_utils",
+NGB_SUPPRESS_MODULES: set[str] = set()
+
+# NGB-only module/qualname matching avoids importing test-only modules.
+NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
+    "torch._prims_common.wrappers": {"_maybe_resize_out"},
+    "torch.testing._comparison": {"assert_close"},
+    "torch.testing._creation": {"make_tensor"},
+    "torch.testing._internal.common_nn": {"get_new_module_tests"},
+    "torch.testing._internal.common_utils": {"TestCase.assertEqual", "TestCase.setUp"},
 }
 
 if torch.distributed.is_available():
-    NGB_SUPPRESS_INLINELIST.add("torch.distributed")
+    NGB_SUPPRESS_MODULES.add("torch.distributed")
 
-if not NGB_SUPPRESS_INLINELIST <= MOD_INLINELIST:
+if not NGB_SUPPRESS_MODULES <= MOD_INLINELIST:
     raise AssertionError(
-        "NGB_SUPPRESS_INLINELIST entries must also be in MOD_INLINELIST: "
-        f"{NGB_SUPPRESS_INLINELIST - MOD_INLINELIST}"
+        "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
+        f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
     )
 
 
@@ -3783,8 +3772,14 @@ SKIP_DIRS = [
 ]
 SKIP_DIRS.extend(map(_as_posix_path, filter(None, map(_module_dir, BUILTIN_SKIPLIST))))
 
-BUILTIN_INLINE_WHEN_CALLED.update(
-    filter(None, (_module_dir(copy), _as_posix_path(_config_module.__file__)))
+# Builtin modules that should be skipped at the top-level (PEP 523 frame
+# evaluation) but inlined when called from code dynamo is already tracing.
+# For example, copy.deepcopy should be inlined when the user calls it inside
+# a compiled function, but copy module frames should be skipped when they
+# appear as top-level frames (e.g. called internally by autograd).
+# Preserve the previous set iteration order for custom filename matchers.
+BUILTIN_INLINE_WHEN_CALLED: tuple[str, ...] = tuple(
+    set(filter(None, (_module_dir(copy), _as_posix_path(_config_module.__file__))))
 )
 
 SKIP_DIRS_RE = re.compile(r"match nothing^")
@@ -3875,9 +3870,7 @@ def check_file(filename: str | None, is_inlined_call: bool = False) -> SkipResul
             return SkipResult(False, f"file matches LEGACY_MOD_INLINELIST ({d})")
     if is_inlined_call and is_torch_inline_allowed(filename):
         return SkipResult(False, f"file matches MOD_INLINELIST ({filename})")
-    if is_inlined_call and any(
-        filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED
-    ):
+    if is_inlined_call and filename.startswith(BUILTIN_INLINE_WHEN_CALLED):
         return SkipResult(
             False, f"file matches BUILTIN_INLINE_WHEN_CALLED ({filename})"
         )
@@ -4140,18 +4133,24 @@ def is_torch_inline_allowed(filename: str) -> bool:
 
 
 @functools.cache
-def get_ngb_suppress_inlinelist() -> set[str]:
+def _is_builtin_inline_when_called(filename: str, prefixes: tuple[str, ...]) -> bool:
+    return filename.startswith(prefixes)
+
+
+@functools.cache
+def get_ngb_suppress_module_paths() -> set[str]:
     torch_dir = _module_dir(torch)
     if torch_dir is None:
         return set()
     return {
         _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
-        for m in NGB_SUPPRESS_INLINELIST
+        for m in NGB_SUPPRESS_MODULES
     }
 
 
-def is_ngb_suppressed_inline(filename: str) -> bool:
-    return any(filename.startswith(d) for d in get_ngb_suppress_inlinelist())
+@functools.cache
+def is_ngb_suppressed_module(filename: str) -> bool:
+    return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
 @functools.cache
@@ -4174,22 +4173,13 @@ Main entry point for looking up the trace rule (the Dynamo variable) for a given
 """
 
 BUILTIN_CALLABLES = {
-    bool: BoolBuiltinVariable,
     bytearray: ByteArrayBuiltinVariable,
-    bytes: BytesBuiltinVariable,
-    complex: ComplexBuiltinVariable,
     dict: DictBuiltinVariable,
-    float: FloatBuiltinVariable,
-    frozenset: FrozenSetBuiltinVariable,
     getattr: GetAttrBuiltinVariable,
     hasattr: HasAttrBuiltinVariable,
-    int: IntBuiltinVariable,
     iter: IterBuiltinVariable,
     list: ListBuiltinVariable,
-    set: SetBuiltinVariable,
     setattr: SetAttrBuiltinVariable,
-    str: StrBuiltinVariable,
-    tuple: TupleBuiltinVariable,
 }
 
 
@@ -4355,5 +4345,7 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules.get_tensor_method.cache_clear()
     torch._dynamo.trace_rules.get_legacy_mod_inlinelist.cache_clear()
     torch._dynamo.trace_rules.get_mod_inlinelist.cache_clear()
-    torch._dynamo.trace_rules.get_ngb_suppress_inlinelist.cache_clear()
+    torch._dynamo.trace_rules._is_builtin_inline_when_called.cache_clear()
+    torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()

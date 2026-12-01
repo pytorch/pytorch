@@ -15,7 +15,7 @@ from abc import abstractmethod
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Generic, NamedTuple, overload, Self, TYPE_CHECKING, TypeVar
+from typing import Any, Generic, NamedTuple, overload, TYPE_CHECKING, TypeVar
 from typing_extensions import dataclass_transform
 
 import torch
@@ -244,20 +244,10 @@ class SLoc:
             return f"({floc})"
 
 
-class _ShapeGuardFields(NamedTuple):
+class ShapeGuard(NamedTuple):
     expr: sympy.logic.boolalg.Boolean
     sloc: SLoc
-
-
-class ShapeGuard(_ShapeGuardFields):
-    __slots__ = ()
-
-    # Pickles from older versions carry extra trailing fields (e.g. the removed
-    # size_oblivious); accept and drop them so saved ShapeEnvs still load.
-    def __new__(
-        cls, expr: sympy.logic.boolalg.Boolean, sloc: SLoc, *_legacy: object
-    ) -> Self:
-        return super().__new__(cls, expr, sloc)
+    size_oblivious: bool
 
 
 @dataclasses.dataclass(slots=True)
@@ -295,7 +285,6 @@ class Guard:
     # serialize_guards refuses it.
     _unserializable: type | None = None
     _force_dict_keys_match: bool = False
-    recompile_hint: str | None = dataclasses.field(default=None, compare=False)
 
     def __hash__(self) -> int:
         if self._hash is None:
@@ -483,49 +472,24 @@ class DuplicateInputs(GuardEnvExpr):
             )
 
 
+"""
+A class representing storage overlap relations among inputs that aliases the same storage.
+
+Given that a set of tensors alias the same storage, this guard checks whether they actually
+have overlapping storages.
+
+While non_overlapping_sources represent input tensors that definitely don't have any storage
+overlapping with any other input, overlapping_sources represent tensors that either:
+
+1. Do overlap some other input tensor
+2. Might not overlap some other input tensor, but we are not sure
+"""
+
+
 @dataclasses.dataclass(frozen=True)
 class StorageOverlap(GuardEnvExpr):
-    """
-    A class representing storage overlap relations among inputs that aliases the same storage.
-
-    Given that a set of tensors alias the same storage, this guard checks whether they actually
-    have overlapping storages, and that they all still share one storage.
-
-    While non_overlapping_sources represent input tensors that definitely don't have any storage
-    overlapping with any other input, overlapping_sources represent tensors that either:
-
-    1. Do overlap some other input tensor
-    2. Might not overlap some other input tensor, but we are not sure
-
-    Only installed when the StorageOverlapPartition guard is turned off (see
-    _use_storage_overlap_partition_guard).
-    """
-
     overlapping_sources: list[Source]
     non_overlapping_sources: list[Source]
-
-
-@dataclasses.dataclass(frozen=True)
-class StorageOverlapPartition(GuardEnvExpr):
-    """
-    Guard that the storage overlap partition of the input tensors at
-    input_sources is unchanged. overlapping_indices lists the groups of
-    overlapping inputs in the form the C++ checker produces and compares with
-    ==: indices into input_sources, singleton groups omitted, each group
-    ascending, groups ordered by their smallest index. storage_groups, in the
-    same form, lists the inputs that shared a storage, which must still each
-    share one.
-    """
-
-    input_sources: list[Source]
-    overlapping_indices: tuple[tuple[int, ...], ...]
-    storage_groups: tuple[tuple[int, ...], ...]
-
-    def __post_init__(self) -> None:
-        if len(set(self.input_sources)) != len(self.input_sources):
-            raise AssertionError(
-                f"input_sources must be unique, got {self.input_sources}"
-            )
 
 
 """
@@ -787,13 +751,11 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
 class HopSubgraphCache:
     @abstractmethod
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, autocast_state: object, identifier: str
+        self, fn_code: CodeType, identifier: str
     ) -> None: ...
 
     @abstractmethod
-    def get_dynamo_installed_submodules(
-        self, fn_code: CodeType, autocast_state: object
-    ) -> list[str]: ...
+    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]: ...
 
     @abstractmethod
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None: ...
@@ -802,14 +764,10 @@ class HopSubgraphCache:
     def get_autograd_key_entry(self, identifier: str) -> Callable | None: ...
 
     @abstractmethod
-    def add_proxy_dispatch_entry(
-        self, identifier: str, autocast_state: object, key: Callable
-    ) -> None: ...
+    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None: ...
 
     @abstractmethod
-    def get_proxy_dispatch_entry(
-        self, identifier: str, autocast_state: object
-    ) -> Callable | None: ...
+    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None: ...
 
     @abstractmethod
     def add_functionalize_schema_entry(
@@ -891,40 +849,34 @@ class InvokeSubgraphReuseCondition:
 class InvokeSubgraphCache(HopSubgraphCache):
     def __init__(self) -> None:
         self.autograd_cache: dict[str, Callable] = {}
-        self.proxy_dispatch_cache: dict[tuple[str, object], Callable] = {}
+        self.proxy_dispatch_cache: dict[str, Callable] = {}
         self.functionalize_schema_cache: dict[object, torch._C.FunctionSchema] = {}
-        # The traced subgraph and its output dtypes depend on the autocast
-        # state, so these and the reuse caches are kept per autocast state.
-        self.dynamo_installed_submodules: dict[tuple[CodeType, object], list[str]] = (
-            defaultdict(list)
-        )
+        self.dynamo_installed_submodules: dict[CodeType, list[str]] = defaultdict(list)
         self.lazy_bwd_cache: dict[
             str, dict[tuple[object], tuple[torch.fx.GraphModule, int]]
         ] = defaultdict(dict)
         self.effects_cache: dict[
             str, set
         ] = {}  # Maps identifier -> set of effect types
-        # (fn.__code__, autocast state) → list of (condition, cache_entry)
-        # pairs. Walked linearly on lookup; first matching condition wins.
+        # fn.__code__ → list of (condition, cache_entry) pairs. Walked linearly
+        # on lookup; first matching condition wins.
         self.subgraph_reuse_cache: dict[
-            tuple[CodeType, object],
+            CodeType,
             list[tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry]],
         ] = defaultdict(list)
-        # (fn_code, autocast state) → {hash_key → cache_entry}. Used by
-        # user-provided reuse_hash_fn for O(1) subgraph reuse lookup.
+        # fn_code → {hash_key → cache_entry}. Used by user-provided
+        # reuse_hash_fn for O(1) subgraph reuse lookup.
         self.subgraph_reuse_key_cache: dict[
-            tuple[CodeType, object], dict[int, InvokeSubgraphReuseEntry]
+            CodeType, dict[int, InvokeSubgraphReuseEntry]
         ] = defaultdict(dict)
 
     def add_dynamo_installed_submodule(
-        self, fn_code: CodeType, autocast_state: object, identifier: str
+        self, fn_code: CodeType, identifier: str
     ) -> None:
-        self.dynamo_installed_submodules[(fn_code, autocast_state)].append(identifier)
+        self.dynamo_installed_submodules[fn_code].append(identifier)
 
-    def get_dynamo_installed_submodules(
-        self, fn_code: CodeType, autocast_state: object
-    ) -> list[str]:
-        return self.dynamo_installed_submodules.get((fn_code, autocast_state), [])
+    def get_dynamo_installed_submodules(self, fn_code: CodeType) -> list[str]:
+        return self.dynamo_installed_submodules.get(fn_code, [])
 
     def add_autograd_key_entry(self, identifier: str, key: Callable) -> None:
         self.autograd_cache[identifier] = key
@@ -932,15 +884,11 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def get_autograd_key_entry(self, identifier: str) -> Callable | None:
         return self.autograd_cache.get(identifier, None)
 
-    def add_proxy_dispatch_entry(
-        self, identifier: str, autocast_state: object, key: Callable
-    ) -> None:
-        self.proxy_dispatch_cache[(identifier, autocast_state)] = key
+    def add_proxy_dispatch_entry(self, identifier: str, key: Callable) -> None:
+        self.proxy_dispatch_cache[identifier] = key
 
-    def get_proxy_dispatch_entry(
-        self, identifier: str, autocast_state: object
-    ) -> Callable | None:
-        return self.proxy_dispatch_cache.get((identifier, autocast_state), None)
+    def get_proxy_dispatch_entry(self, identifier: str) -> Callable | None:
+        return self.proxy_dispatch_cache.get(identifier, None)
 
     def add_functionalize_schema_entry(
         self, key: object, schema: torch._C.FunctionSchema
@@ -990,12 +938,11 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def add_reuse_entry(
         self,
         fn_code: CodeType,
-        autocast_state: object,
         condition: InvokeSubgraphReuseCondition,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        entries = self.subgraph_reuse_cache[(fn_code, autocast_state)]
+        entries = self.subgraph_reuse_cache[fn_code]
         if len(entries) >= max_reuse_entries:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
@@ -1012,12 +959,11 @@ class InvokeSubgraphCache(HopSubgraphCache):
     def find_reuse_entry(
         self,
         fn_code: CodeType,
-        autocast_state: object,
         evaluator: Callable[
             [InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry], bool
         ],
     ) -> InvokeSubgraphReuseEntry | None:
-        entries = self.subgraph_reuse_cache.get((fn_code, autocast_state), [])
+        entries = self.subgraph_reuse_cache.get(fn_code, [])
         for i, (condition, entry) in enumerate(entries):
             if evaluator(condition, entry):
                 # MRU: move the hit entry to the front for faster future lookups
@@ -1027,21 +973,18 @@ class InvokeSubgraphCache(HopSubgraphCache):
         return None
 
     def find_reuse_entry_by_key(
-        self, fn_code: CodeType, hash_key: int, autocast_state: object
+        self, fn_code: CodeType, hash_key: int
     ) -> InvokeSubgraphReuseEntry | None:
-        return self.subgraph_reuse_key_cache.get((fn_code, autocast_state), {}).get(
-            hash_key
-        )
+        return self.subgraph_reuse_key_cache.get(fn_code, {}).get(hash_key)
 
     def add_reuse_entry_by_key(
         self,
         fn_code: CodeType,
         hash_key: int,
-        autocast_state: object,
         entry: InvokeSubgraphReuseEntry,
         max_reuse_entries: int = 8,
     ) -> None:
-        key_cache = self.subgraph_reuse_key_cache[(fn_code, autocast_state)]
+        key_cache = self.subgraph_reuse_key_cache[fn_code]
         if len(key_cache) >= max_reuse_entries and hash_key not in key_cache:
             raise RuntimeError(
                 f"invoke_subgraph: exceeded maximum reuse entries "
@@ -1475,6 +1418,14 @@ class Source:
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
+
+    def can_reconstruct(self, codegen: PyCodegen, *, visiting: set[int]) -> bool | None:
+        r"""can_reconstruct(codegen, *, visiting) -> bool | None
+
+        Classify reconstruction without realizing values or emitting code.
+        ``True`` proves success, ``False`` proves failure, and ``None`` is unknown.
+        """
+        return None
 
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         """

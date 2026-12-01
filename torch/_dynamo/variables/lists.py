@@ -982,8 +982,19 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.sq_length_impl(tx)
 
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not RangeVariable or "range" in codegen.tx.f_globals:
+            return None
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "range"))
+        if "range" in codegen.tx.f_globals:
+            raise AssertionError("'range' must not be shadowed in f_globals")
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(range))  # type: ignore[arg-type]
+        )
         codegen.foreach(self.items)
         codegen.extend_output(create_call_function(3, False))
 
@@ -1224,6 +1235,13 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             self, args[0], [], tx=tx
         )
 
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not ListVariable:
+            return super().can_reconstruct_value(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Only a sourceless object needs the empty-then-fill placeholder. Once
         # it has a source -- including the TempLocalSource that
@@ -1435,7 +1453,6 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/listobject.c#L3597-L3616
     tp_methods = {
-        "__getitem__": Method.from_slot(BaseListVariable.mp_subscript_impl),
         "append": Method(BaseListVariable.list_append),
         "extend": Method(BaseListVariable.list_extend),
         "insert": Method(BaseListVariable.list_insert),
@@ -1724,9 +1741,22 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     def is_python_constant(self) -> bool:
         return super().is_python_constant() and self.maxlen.is_python_constant()
 
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not DequeVariable:
+            return None
+        return codegen.can_reconstruct_values(
+            [self.maxlen, *self.items], visiting=visiting
+        )
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # To deal with self-referential sets
-        codegen.add_push_null(lambda: codegen.load_import_from("collections", "deque"))
+        codegen.add_push_null(
+            lambda: codegen.append_output(
+                codegen.create_load_python_module(collections.deque)  # type: ignore[arg-type]
+            )
+        )
         codegen.append_output(create_instruction("BUILD_LIST", arg=0))
         codegen(self.maxlen)
         codegen.extend_output([*codegen.create_call_function_kw(2, ("maxlen",), False)])
@@ -2036,21 +2066,31 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # tuple.__new__(cls, iterable=()); `self` is the TupleBuiltinVariable
-        # __new__ was found on, `args[0]` is the actual (possibly subclassed)
-        # cls.
+        # tuple.__new__(cls, iterable=()); `self` is the BuiltinVariable(tuple)
+        # __new__ was found on (there's no TupleBuiltinVariable -- BuiltinVariable
+        # delegates here explicitly), `args[0]` is the actual (possibly
+        # subclassed) cls.
+        from .builtin import BuiltinVariable
+
         if not 1 <= len(args) <= 2:
             return VariableTracker.tp_new_impl(self, tx, args, kwargs)
         # tuple_new rejects keywords only when tuple's own tp_init would run.
         cls = args[0].as_python_constant()
         if cls is tuple or cls.__init__ is tuple.__init__:
             no_keywords(tx, "tuple", kwargs)
-        if cls is tuple:
+        if isinstance(args[0], BuiltinVariable) and args[0].fn is tuple:
             init_args = unpack_iterable(tx, args[1]) if len(args) == 2 else []
             return TupleVariable(init_args, mutation_type=ValueMutationNew())
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], args[1:], tx=tx
         )
+
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not TupleVariable:
+            return super().can_reconstruct_value(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)
@@ -2467,13 +2507,12 @@ class ByteArrayVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # Shared by bytearray.count/find/rfind/startswith/endswith. These are C
-        # method descriptors without a code object; inlining them raises an
-        # internal AttributeError instead of a graph break. Decline so dispatch
-        # falls through to unimplemented(), the same fallback
-        # bytearray_hex/bytearray_decode use below. Keyword arguments are
-        # already rejected by MethodFlags before the handler runs, so only the
-        # positional count needs checking here.
+        # Shared by bytearray.count/find/rfind. These are C method descriptors
+        # without a code object; inlining them raises an internal AttributeError
+        # instead of a graph break. Decline so dispatch falls through to
+        # unimplemented(), the same fallback bytearray_hex/bytearray_decode use
+        # below. Keyword arguments are already rejected by MethodFlags before
+        # the handler runs, so only the positional count needs checking here.
         check_positional(tx, name, len(args), 1, 3)
         try:
             const_args = [arg.as_python_constant() for arg in args]
@@ -2567,22 +2606,6 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "rfind", args, kwargs)
-
-    def bytearray_startswith(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        return self._bytearray_search(tx, "startswith", args, kwargs)
-
-    def bytearray_endswith(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker | None:
-        return self._bytearray_search(tx, "endswith", args, kwargs)
 
     def bytearray_hex(
         self,
@@ -3021,8 +3044,6 @@ class ByteArrayVariable(VariableTracker):
         "rsplit": Method(bytearray_rsplit),
         "find": Method(bytearray_find),
         "rfind": Method(bytearray_rfind),
-        "startswith": Method(bytearray_startswith),
-        "endswith": Method(bytearray_endswith),
         "splitlines": Method(bytearray_splitlines),
         "partition": Method(bytearray_partition),
         "rpartition": Method(bytearray_rpartition),
@@ -3060,8 +3081,17 @@ class ByteArrayVariable(VariableTracker):
         "isupper": Method(bytearray_isupper),
     }
 
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is ByteArrayVariable and type(self.data) is bytearray:
+            return True
+        return None
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "bytearray"))
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(bytearray))  # type: ignore[arg-type]
+        )
         codegen.append_output(codegen.create_load_const(bytes(self.data)))
         codegen.extend_output(create_call_function(1, False))
 
@@ -3176,6 +3206,13 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
             ),
         )
         return proxy
+
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not SizeVariable:
+            return None
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("torch", "Size"))
@@ -3443,6 +3480,13 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         other_tuple = TupleVariable(list(other.items))
         return generic_richcompare(tx, self_tuple, other_tuple, op)
 
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not SliceVariable:
+            return None
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)
         codegen.append_output(create_instruction("BUILD_SLICE", arg=len(self.items)))
@@ -3566,7 +3610,9 @@ class BaseListIteratorVariable(IteratorVariable):
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # starting in 3.15 GET_ITER creates virtual iterators (see https://github.com/python/cpython/issues/145668), so use builtin iter instead
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "iter"))
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(iter))  # type: ignore[arg-type]
+        )
         if not self.is_exhausted:
             remaining_items = self.items[self.index :]
         else:
@@ -3677,8 +3723,12 @@ class ByteArrayIteratorVariable(IteratorVariable):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Match ListIteratorVariable: rebuild from remaining items so iterator
         # position survives graph breaks (iter(parent) would restart at index 0).
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "iter"))
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "bytearray"))
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(iter))  # type: ignore[arg-type]
+        )
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(bytearray))  # type: ignore[arg-type]
+        )
         data = self.parent.data
         if self.is_exhausted or self.index >= len(data):
             remaining = b""
@@ -3866,7 +3916,9 @@ class ListReverseIteratorVariable(IteratorVariable):
                 )
             )
             codegen.add_push_null(
-                lambda: codegen.load_import_from("builtins", "reversed")
+                lambda: codegen.append_output(
+                    codegen.create_load_python_module(reversed)  # type: ignore[arg-type]
+                )
             )
             codegen(self.source_seq)
             codegen.extend_output(create_call_function(1, False))
@@ -3875,7 +3927,9 @@ class ListReverseIteratorVariable(IteratorVariable):
             codegen.extend_output(create_call_function(2, False))
         else:
             codegen.add_push_null(
-                lambda: codegen.load_import_from("builtins", "reversed")
+                lambda: codegen.append_output(
+                    codegen.create_load_python_module(reversed)  # type: ignore[arg-type]
+                )
             )
             codegen(self.source_seq)
             codegen.extend_output(create_call_function(1, False))
@@ -3944,8 +3998,12 @@ class RangeIteratorVariable(IteratorVariable):  # noqa: RVT001
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # starting in 3.15 GET_ITER creates virtual iterators (see https://github.com/python/cpython/issues/145668), so use builtin iter instead
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "iter"))
-        codegen.add_push_null(lambda: codegen.load_import_from("builtins", "range"))
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(iter))  # type: ignore[arg-type]
+        )
+        codegen.add_push_null(
+            lambda: codegen.append_output(codegen.create_load_python_module(range))  # type: ignore[arg-type]
+        )
         codegen.append_output(codegen.create_load_const(self.start))
         codegen.append_output(codegen.create_load_const(self.stop))
         codegen.append_output(codegen.create_load_const(self.step))

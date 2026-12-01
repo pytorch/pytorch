@@ -52,10 +52,7 @@ from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
     blas_library_context,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
-)
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyCUDA,
+    TEST_MULTIGPU,
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -67,14 +64,8 @@ from torch.testing._internal.common_utils import (
     parametrize,
     skipIfRocm,
     TEST_CUDA_GRAPH,
-    TEST_XPU,
 )
-from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    HAS_CUDA_AND_TRITON,
-    HAS_MULTIGPU,
-    HAS_XPU_AND_TRITON,
-)
+from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 from torch.testing._internal.logging_utils import logs_to_string
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -98,7 +89,7 @@ importlib.import_module("filelock")
 
 aten = torch.ops.aten
 requires_multigpu = functools.partial(
-    unittest.skipIf, not HAS_MULTIGPU, "requires multiple GPU devices"
+    unittest.skipIf, not TEST_MULTIGPU, "requires multiple cuda devices"
 )
 from io import StringIO
 
@@ -393,10 +384,10 @@ class GraphTreeBackendTests(TestCase):
                     )
 
 
-if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
+if HAS_CUDA_AND_TRITON:
 
     def get_all_cudagraph_segments():
-        segments = torch.get_device_module(GPU_TYPE).memory_snapshot()
+        segments = torch.cuda.memory_snapshot()
         return [segment for segment in segments if segment["segment_pool_id"] != (0, 0)]
 
     def all_live_blocks():
@@ -430,14 +421,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.graph_stack.enter_context(
                 dynamo_config.patch(automatic_dynamic_shapes=True)
             )
-            self.device_idx = torch.rand([0], device=self.device_type).device.index
+            self.device_idx = torch.rand([0], device="cuda").device.index
             warnings.filterwarnings("ignore")
 
         def tearDown(self):
             super().tearDown()
             torch._dynamo.reset()
             gc.collect()
-            torch.get_device_module(self.device_type).empty_cache()
+            torch.cuda.empty_cache()
             self.graph_stack.close()
 
             self.assertIsNone(self.get_manager())
@@ -460,7 +451,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         def get_manager(self, device_index=None):
             return torch._inductor.cudagraph_trees.get_container(
-                self.device_idx if device_index is None else device_index
+                device_index if device_index else self.device_idx
             ).tree_manager
 
         def get_roots(self):
@@ -518,18 +509,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def num_checkpoints(self):
             return self.get_manager().debug_checkpointing_counter
 
-        def test_run_simple(self, device):
+        def test_run_simple(self):
             def foo(x):
                 return x * x * x
 
             foo_opt = torch.compile(foo)
-            ones = torch.ones([4, 4], device=device)
-            zeros = torch.zeros([5, 5], device=device)
+            ones = torch.ones([4, 4], device="cuda")
+            zeros = torch.zeros([5, 5], device="cuda")
             self.run_twc(foo_opt, ones)
             self.run_twc(foo_opt, zeros)
             self.assertEqual(self.get_root_children(), [0, 0])
 
-        def test_cached_tensor_refcount_signatures(self, device):
+        def test_cached_tensor_refcount_signatures(self):
             # Canary for the exact counting arithmetic the cached-tensor
             # liveness check depends on. If CPython refcount baselines or the
             # PyObject-preservation coupling (C++ holder => induced Python
@@ -543,7 +534,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             # Phase 1: no autograd anywhere -- pure cache-only baseline.
             with torch.no_grad():
-                x = torch.randn(64, 64, device=device)
+                x = torch.randn(64, 64, device="cuda")
                 for _ in range(3):
                     out = f_nograd(x)
                     del out
@@ -563,8 +554,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def f(x, w):
                 return torch.tanh(x * w).sum()
 
-            x = torch.randn(64, 64, device=device, requires_grad=True)
-            w = torch.nn.Parameter(torch.randn(64, 64, device=device))
+            x = torch.randn(64, 64, device="cuda", requires_grad=True)
+            w = torch.nn.Parameter(torch.randn(64, 64, device="cuda"))
             # warm/record with the same liveness pattern phase 2 uses (loss
             # dropped before backward), so replay invariants match
             for _ in range(3):
@@ -620,7 +611,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(sys.getrefcount(cached[i]), 3)
                 self.assertEqual(cached[i]._use_count(), 1)
 
-        def test_held_output_backward_after_other_call(self, device):
+        def test_held_output_backward_after_other_call(self):
             # A user-held compiled output must keep its grad_fn across other
             # compiled calls (which trigger cached-tensor liveness checks and
             # the stale-autograd-meta detach): backward through it afterwards
@@ -633,9 +624,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def b(y):
                 return y.sum()
 
-            x = torch.randn(64, 64, device=device, requires_grad=True)
-            w = torch.nn.Parameter(torch.randn(64, 64, device=device))
-            y = torch.randn(8, device=device)
+            x = torch.randn(64, 64, device="cuda", requires_grad=True)
+            w = torch.nn.Parameter(torch.randn(64, 64, device="cuda"))
+            y = torch.randn(8, device="cuda")
 
             for _ in range(3):
                 out = f(x, w)
@@ -653,7 +644,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             (g_ref,) = torch.autograd.grad(torch.tanh(x_ref * w).sum(), x_ref)
             self.assertEqual(g, g_ref)
 
-        def test_cross_graph_stale_grad_fn_bounded_growth(self, device):
+        def test_cross_graph_stale_grad_fn_bounded_growth(self):
             # Graph-2's stale grad_fn pins graph-1's output (depth 0); the
             # liveness sweep must still collapse the pin and keep recordings
             # bounded in forgot-no_grad inference.
@@ -665,9 +656,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def f2(y, w2):
                 return torch.tanh(y @ w2).mean()
 
-            w = torch.nn.Parameter(torch.randn(128, 128, device=device))
-            w2 = torch.nn.Parameter(torch.randn(128, 128, device=device))
-            x = torch.randn(32, 128, device=device)
+            w = torch.nn.Parameter(torch.randn(128, 128, device="cuda"))
+            w2 = torch.nn.Parameter(torch.randn(128, 128, device="cuda"))
+            x = torch.randn(32, 128, device="cuda")
 
             for _ in range(4):
                 out = f2(f1(x, w), w2)
@@ -679,7 +670,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 del out
             self.assertEqual(self.get_manager().new_graph_id().id, graphs_before + 1)
 
-        def test_severed_backward_rerecord_repro(self, device):
+        def test_severed_backward_rerecord_repro(self):
             # Production repro: another root fn runs the liveness sweep while
             # a backward is pending, then a static-input move forces that
             # backward to re-record. Saved activations must keep the forward
@@ -699,9 +690,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # a uses the large-block pool while b stays in the small-block
             # pool, so their segments never overlap and b cannot clobber
             # a severed saved activations
-            x = torch.randn(1024, 512, device=device, requires_grad=True)
-            w = torch.nn.Parameter(torch.randn(1024, 512, device=device))
-            y = torch.randn(8, device=device)
+            x = torch.randn(1024, 512, device="cuda", requires_grad=True)
+            w = torch.nn.Parameter(torch.randn(1024, 512, device="cuda"))
+            y = torch.randn(8, device="cuda")
 
             def a_iter(move_w=False):
                 loss = a(x, w)
@@ -747,7 +738,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         msg=f"backward recorded as root node {nd.id.id}",
                     )
 
-        def test_mark_step_overrides_pending_backward(self, device):
+        def test_mark_step_overrides_pending_backward(self):
             # an explicit generation advance declares prior outputs dead even
             # with a backward pending (user override beats SavedVariable
             # liveness): the next replay rebinds the cached output impl to the
@@ -757,8 +748,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def f(x, w):
                 return torch.tanh(x * w).sum()
 
-            x = torch.randn(64, 64, device=device, requires_grad=True)
-            w = torch.nn.Parameter(torch.randn(64, 64, device=device))
+            x = torch.randn(64, 64, device="cuda", requires_grad=True)
+            w = torch.nn.Parameter(torch.randn(64, 64, device="cuda"))
             for _ in range(3):
                 loss = f(x, w)
                 (g,) = torch.autograd.grad(loss, x)
@@ -766,7 +757,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             loss = f(x, w)
             torch.compiler.cudagraph_mark_step_begin()
-            x2 = torch.randn(64, 64, device=device, requires_grad=True)
+            x2 = torch.randn(64, 64, device="cuda", requires_grad=True)
             loss2 = f(x2, w)
             with self.assertRaisesRegex(
                 RuntimeError, "not have been used in the graph"
@@ -778,7 +769,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             (g_ref,) = torch.autograd.grad(torch.tanh(x_ref * w).sum(), x_ref)
             self.assertEqual(g2, g_ref)
 
-        def test_grad_accumulation_microbatch_numerics(self, device):
+        def test_grad_accumulation_microbatch_numerics(self):
             # within one generation, each microbatch's pending backward keeps
             # its saved activations alive (tree growth, never severing):
             # accumulated grads must match eager exactly
@@ -786,8 +777,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def f(x, w):
                 return torch.tanh(x * w).sum()
 
-            w = torch.nn.Parameter(torch.randn(64, 64, device=device))
-            xs = [torch.randn(64, 64, device=device) for _ in range(2)]
+            w = torch.nn.Parameter(torch.randn(64, 64, device="cuda"))
+            xs = [torch.randn(64, 64, device="cuda") for _ in range(2)]
             for _ in range(3):
                 losses = [f(x, w) for x in xs]
                 for loss in losses:
@@ -804,7 +795,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 torch.tanh(x * w_ref).sum().backward()
             self.assertEqual(w.grad, w_ref.grad)
 
-        @onlyCUDA
         def test_registered_cuda_backend_smoke(self):
             from torch._inductor import graph_tree_backend as backend
 
@@ -866,7 +856,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     del run
                     torch._dynamo.reset()
 
-        def test_multithreaded_cudagraph_trees(self, device):
+        def test_multithreaded_cudagraph_trees(self):
             import queue
             import threading
             import traceback
@@ -884,8 +874,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 check_manager: bool, start_barrier: threading.Barrier | None = None
             ) -> None:
                 try:
-                    x = torch.rand(4, 4, device=device)
-                    y = torch.rand(4, 4, device=device)
+                    x = torch.rand(4, 4, device="cuda")
+                    y = torch.rand(4, 4, device="cuda")
                     expected = foo(x, y)
                     if start_barrier is not None:
                         start_barrier.wait()
@@ -952,7 +942,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def test_rng_trees(self):
             self.check_rng()
 
-        @onlyCUDA
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         @torch._inductor.config.patch("fallback_random", True)
         def test_rng_non_trees(self):
@@ -977,7 +966,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 generator.manual_seed(0)
             self.assertEqual(graphed([x, *generators]), expected)
 
-        def test_mutation_reinplaced(self, device):
+        def test_mutation_reinplaced(self):
             import torch.nn as nn
 
             class Model(nn.Module):
@@ -988,11 +977,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     input = torch.logical_xor(input=input, other=other, out=out)
                     return input
 
-            x = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float32).to(device)
-            y = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float32).to(device)
-            z = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float16).to(device)
+            x = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float32).cuda()
+            y = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float32).cuda()
+            z = torch.rand([1, 2, 1, 4, 9, 7], dtype=torch.float16).cuda()
 
-            model = Model().to(device)
+            model = Model().cuda()
             eag = model(x, y, z)
             log_stream, ctx = logs_to_string(
                 "torch._inductor.cudagraph_utils", "cudagraphs"
@@ -1016,7 +1005,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "torch._inductor.cudagraph_utils", "cudagraphs"
             )
             with ctx():
-                foo(torch.ones([10], device=self.device_type), torch.ones([20]))
+                foo(torch.ones([10], device="cuda"), torch.ones([20]))
 
             # graph partition splits on cpu ops; the cudagraphs backend never
             # partitions
@@ -1034,8 +1023,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             with ctx():
                 foo(
-                    torch.ones([10], device=torch.device(self.device_type, 0)),
-                    torch.ones([10], device=torch.device(self.device_type, 1)),
+                    torch.ones([10], device="cuda:0"), torch.ones([10], device="cuda:1")
                 )
 
             FileCheck().check("skipping cudagraphs due to multiple devices").run(
@@ -1054,7 +1042,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             }
         )
         def test_graph_lowering_partition_decision_overrides_config(
-            self, device, customized_wrapper
+            self, customized_wrapper
         ):
             # An unsplit graph gets whole-graph handling under graph_partition:
             # the input asserts stay in call(), the whole graph is captured and
@@ -1069,7 +1057,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return x.sin() + 1
 
             compiled = torch.compile(f)
-            x = torch.randn(8, device=device)
+            x = torch.randn(8, device="cuda")
             with (
                 _force_partition_plan(GraphPartitionPlan.no_partition()),
                 mock.patch.object(
@@ -1101,7 +1089,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             }
         )
         def test_graph_lowering_cudagraphs_per_partition_overrides_config(
-            self, device, cudagraphs_per_partition
+            self, cudagraphs_per_partition
         ):
             # The scheduler splits per op only when the partitions are for CUDA
             # Graphs, whatever triton.cudagraphs says. Otherwise everything,
@@ -1110,7 +1098,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def f(x):
                 return x.sin() + 1
 
-            x = torch.randn(8, device=device)
+            x = torch.randn(8, device="cuda")
             with (
                 config.patch("triton.cudagraphs", not cudagraphs_per_partition),
                 _force_partition_plan(
@@ -1156,7 +1144,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         )
         def test_partition_reorder_follows_graph_lowering(
             self,
-            device,
             uses_graph_partition,
             cudagraphs_per_partition,
             cudagraphs,
@@ -1170,7 +1157,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return (x + 1).sin(), y.cos()
 
             reorder = Scheduler.reorder_for_partition_with_simple_dependency
-            x, y = torch.randn(8, device=device), torch.randn(8, device=device)
+            x, y = torch.randn(8, device="cuda"), torch.randn(8, device="cuda")
             with (
                 config.patch(
                     {
@@ -1200,7 +1187,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
 
         @torch._inductor.config.patch("triton.cudagraph_skip_dynamic_graphs", True)
-        def test_skip_symbolic(self, device):
+        def test_skip_symbolic(self):
             @torch.compile(dynamic=True)
             def foo(x, y):
                 return x + y
@@ -1212,7 +1199,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "torch._inductor.cudagraph_utils", "cudagraphs"
             )
             with scheduler_ctx(), utils_ctx():
-                foo(torch.rand([10], device=device), torch.rand([10], device=device))
+                foo(torch.rand([10], device="cuda"), torch.rand([10], device="cuda"))
 
             if config.graph_partition:
                 FileCheck().check("reason=dynamic shape ops").check("x + y").run(
@@ -1229,7 +1216,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "triton.cudagraph_skip_dynamic_graphs": True,
             }
         )
-        def test_skip_symbolic_static_shapes(self, device):
+        def test_skip_symbolic_static_shapes(self):
             @torch.compile
             def foo(x, y):
                 return x + y
@@ -1240,8 +1227,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             with scheduler_ctx():
                 actual = self.run_twc(
                     foo,
-                    torch.rand([10], device=device),
-                    torch.rand([10], device=device),
+                    torch.rand([10], device="cuda"),
+                    torch.rand([10], device="cuda"),
                 )
 
             self.assertEqual(actual.shape, (10,))
@@ -1255,14 +1242,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "triton.cudagraph_skip_dynamic_graphs": True,
             }
         )
-        def test_skip_symbolic_precomputed_size(self, device):
+        def test_skip_symbolic_precomputed_size(self):
             @torch.compile(fullgraph=True)
             def fn(x, y):
                 p = y.shape[0] // 2
                 return torch.nn.functional.pad(x, (p, -p))
 
-            x = torch.randn(32, device=device)
-            y = torch.randn(8, device=device)
+            x = torch.randn(32, device="cuda")
+            y = torch.randn(8, device="cuda")
             torch._dynamo.mark_static(x)
             torch._dynamo.mark_dynamic(y, 0)
 
@@ -1278,7 +1265,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._dynamo.config.patch("cudagraph_backend_keep_input_mutation", True)
         @torch._dynamo.config.patch("cudagraph_backend_support_input_mutation", True)
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
-        def test_mutation_on_inp(self, device, backend, trees_off_after_build):
+        def test_mutation_on_inp(self, backend, trees_off_after_build):
             def foo(x):
                 x.add_(2)
                 return x
@@ -1286,7 +1273,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             foo = get_compile_fn(backend)(foo)
 
             def inp():
-                return torch.ones([10], device=device)
+                return torch.ones([10], device="cuda")
 
             log_stream, ctx = logs_to_string(
                 "torch._inductor.cudagraph_utils", "cudagraphs"
@@ -1306,7 +1293,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.buf = torch.ones([10], device=device)
+                    self.buf = torch.ones([10], device="cuda")
 
                 def forward(self, x):
                     self.buf.add_(x)
@@ -1333,14 +1320,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             skips = 1 if backend == "inductor" else 2
             self.assertEqual(counters["inductor"]["cudagraph_skips"], skips)
 
-        def test_input_storage_mutation_skips_cudagraphs(self, device):
+        def test_input_storage_mutation_skips_cudagraphs(self):
             class Mod(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.weight = nn.Parameter(torch.randn(4, 4, device=device))
+                    self.weight = nn.Parameter(torch.randn(4, 4, device="cuda"))
                     self.register_buffer(
                         "mask",
-                        torch.tril(torch.ones(4, 4, device=device)),
+                        torch.tril(torch.ones(4, 4, device="cuda")),
                     )
 
                 def forward(self, x):
@@ -1350,7 +1337,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             torch.manual_seed(0)
             model = Mod().eval()
-            x = torch.randn(4, 4, device=device)
+            x = torch.randn(4, 4, device="cuda")
 
             with torch.no_grad():
                 expected = model(x)
@@ -1380,7 +1367,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._dynamo.config.patch("cudagraph_backend_keep_input_mutation", True)
         @torch._dynamo.config.patch("cudagraph_backend_support_input_mutation", False)
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", False)
-        def test_mutation_cudagraph_managed_tensors_config(self, device, backend):
+        def test_mutation_cudagraph_managed_tensors_config(self, backend):
             def foo(x):
                 return x + 1
 
@@ -1400,7 +1387,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             with ctx():
                 for _ in range(3):
                     torch.compiler.cudagraph_mark_step_begin()
-                    inp = torch.rand([4], device=device)
+                    inp = torch.rand([4], device="cuda")
 
                     tmp = foo(inp)
                     mut_out = mut(tmp)
@@ -1417,7 +1404,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._dynamo.config.patch("cudagraph_backend_support_input_mutation", True)
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
         def test_mutation_cudagraph_managed_tensors(
-            self, device, backend, trees_off_after_build
+            self, backend, trees_off_after_build
         ):
             def foo(x):
                 return x + 1
@@ -1443,7 +1430,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         trees_off = config.patch("triton.cudagraph_trees", False)
                         self.graph_stack.enter_context(trees_off)
                     torch.compiler.cudagraph_mark_step_begin()
-                    inp = torch.rand([4], device=device)
+                    inp = torch.rand([4], device="cuda")
 
                     tmp = foo(inp)
                     mut_out = mut(tmp)
@@ -1456,7 +1443,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertTrue("cudagraph_skips" not in counters["inductor"])
 
             torch.compiler.cudagraph_mark_step_begin()
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             tmp = foo(inp)
             mut_inp = tmp.clone()
             # in this case, what previously a mutated cudagraph managed tensor is no longer,
@@ -1476,7 +1463,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._dynamo.config.patch("cudagraph_backend_keep_input_mutation", True)
         @torch._dynamo.config.patch("cudagraph_backend_support_input_mutation", True)
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
-        def test_mutation_cudagraph_managed_tensor_warn(self, device, backend):
+        def test_mutation_cudagraph_managed_tensor_warn(self, backend):
             def foo(x):
                 return x.add_(1)
 
@@ -1484,7 +1471,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return z.add(3)
 
             def inp():
-                return torch.rand([4], device=device)
+                return torch.rand([4], device="cuda")
 
             foo = get_compile_fn(backend)(foo)
             fee = get_compile_fn(backend)(fee)
@@ -1507,9 +1494,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._dynamo.config.patch("cudagraph_backend_keep_input_mutation", True)
         @torch._dynamo.config.patch("cudagraph_backend_support_input_mutation", True)
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
-        def test_mutation_cudagraph_managed_tensor_warn_only_once(
-            self, device, backend
-        ):
+        def test_mutation_cudagraph_managed_tensor_warn_only_once(self, backend):
             def foo(x):
                 return x + 1
 
@@ -1518,7 +1503,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return x
 
             def inp():
-                return torch.rand([4], device=device)
+                return torch.rand([4], device="cuda")
 
             mut = get_compile_fn(backend)(mut)
             foo = get_compile_fn(backend)(foo)
@@ -1545,7 +1530,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
 
-        def test_index_put(self, device):
+        def test_index_put(self):
             def fn(x, y, z):
                 x = torch.zeros_like(x)
                 return x.index_put_([y], z, True)
@@ -1555,9 +1540,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             for i in range(3):
 
                 def args():
-                    x = torch.zeros((512, 512), dtype=torch.bool, device=device)
-                    y = torch.arange(512, dtype=torch.int64, device=device)
-                    z = torch.ones((512, 512), dtype=torch.bool, device=device)
+                    x = torch.zeros((512, 512), dtype=torch.bool, device="cuda")
+                    y = torch.arange(512, dtype=torch.int64, device="cuda")
+                    z = torch.ones((512, 512), dtype=torch.bool, device="cuda")
                     return x, y, z
 
                 if i == 0:
@@ -1568,7 +1553,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 self.assertEqual(fn(*args()), out)
 
-        def test_index_put_boolean_fallback_partitions_cudagraphs(self, device):
+        def test_index_put_boolean_fallback_partitions_cudagraphs(self):
             """
             Test that index_put_ with boolean indices (which uses fallback path)
             properly partitions around the unsafe op. This tests the fix for
@@ -1581,9 +1566,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return result
 
             fn_c = torch.compile(mode="reduce-overhead")(fn)
-            x = torch.randn(4, 8, device=device)
-            mask = torch.tensor([True, False, True, False], device=device)
-            values = torch.randn(2, 8, device=device)
+            x = torch.randn(4, 8, device="cuda")
+            mask = torch.tensor([True, False, True, False], device="cuda")
+            values = torch.randn(2, 8, device="cuda")
 
             if config.graph_partition:
                 # Check that we partition (unsafe op runs inline, cudagraphable parts are partitioned)
@@ -1592,9 +1577,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 # Verify correctness
                 for _ in range(3):
-                    x = torch.randn(4, 8, device=device)
-                    mask = torch.tensor([True, False, True, False], device=device)
-                    values = torch.randn(2, 8, device=device)
+                    x = torch.randn(4, 8, device="cuda")
+                    mask = torch.tensor([True, False, True, False], device="cuda")
+                    values = torch.randn(2, 8, device="cuda")
                     out = fn_c(x, mask, values)
                     expected = fn(x, mask, values)
                     self.assertEqual(out, expected)
@@ -1614,7 +1599,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertGreater(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_index_put_boolean_mutation_across_partitions(self, device):
+        def test_index_put_boolean_mutation_across_partitions(self):
             """
             Test that index_put_ with boolean indices correctly passes the mutated
             buffer to subsequent partitions. This tests the fix for mutation buffers
@@ -1636,9 +1621,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return result * 2 + result.sum()
 
             fn_c = torch.compile(mode="reduce-overhead")(fn)
-            x = torch.randn(4, 8, device=device)
-            mask = torch.tensor([True, False, True, False], device=device)
-            values = torch.randn(2, 8, device=device)
+            x = torch.randn(4, 8, device="cuda")
+            mask = torch.tensor([True, False, True, False], device="cuda")
+            values = torch.randn(2, 8, device="cuda")
 
             # Verify we get multiple partitions
             _, code = run_and_get_code(fn_c, x, mask, values)
@@ -1646,16 +1631,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             # Verify correctness across multiple runs (tests cudagraph replay)
             for _ in range(3):
-                x = torch.randn(4, 8, device=device)
-                mask = torch.tensor([True, False, True, False], device=device)
-                values = torch.randn(2, 8, device=device)
+                x = torch.randn(4, 8, device="cuda")
+                mask = torch.tensor([True, False, True, False], device="cuda")
+                values = torch.randn(2, 8, device="cuda")
                 out = fn_c(x, mask, values)
                 expected = fn(x, mask, values)
                 self.assertEqual(out, expected)
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_custom_op_mutation_with_cudagraph_unsafe(self, device):
+        def test_graph_partition_custom_op_mutation_with_cudagraph_unsafe(self):
             """
             Test that custom ops with mutations work correctly with cudagraph-unsafe
             ops that cause partition splits. This tests that mutated buffers from
@@ -1666,7 +1651,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "mylib::mutating_op",
                 mutates_args=["x"],
                 schema="(Tensor(a!)? x) -> (Tensor, Tensor)",
-                device_types=self.device_type,
+                device_types="cuda",
             )
             def mutating_op(x) -> tuple[torch.Tensor, torch.Tensor]:
                 x.add_(1)
@@ -1680,7 +1665,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "mylib::cudagraph_unsafe_combine",
                 mutates_args=[],
                 schema="(Tensor x, Tensor y, Tensor x1, Tensor y1) -> Tensor",
-                device_types=self.device_type,
+                device_types="cuda",
                 tags=(torch._C.Tag.cudagraph_unsafe,),
             )
             def cudagraph_unsafe_combine(x0, x1, y0, y1) -> torch.Tensor:
@@ -1703,7 +1688,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             f_compiled = torch.compile(f, mode="reduce-overhead")
 
-            x = torch.randn((2, 4, 8), device=device)
+            x = torch.randn((2, 4, 8), device="cuda")
 
             # Verify we get multiple partitions
             _, code = run_and_get_code(f_compiled, x.clone())
@@ -1711,7 +1696,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             # Verify correctness across multiple runs (tests cudagraph replay)
             for _ in range(5):
-                x = torch.randn((2, 4, 8), device=device)
+                x = torch.randn((2, 4, 8), device="cuda")
                 x_cloned = x.clone()
                 eager_out = f(x)
                 compiled_out = f_compiled(x_cloned)
@@ -1719,7 +1704,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cat_across_partitions(self, device):
+        def test_graph_partition_cat_across_partitions(self):
             # cat inputs are written in place into the cat buffer. When they are
             # computed in different partitions, the cat buffer must be allocated
             # once and passed across partitions.
@@ -1746,19 +1731,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return torch.cat([a, c, e])
 
             f_compiled = torch.compile(f, mode="reduce-overhead")
-            x = torch.randn(64, 128, device=device)
-            y = torch.randn(64, 128, device=device)
+            x = torch.randn(64, 128, device="cuda")
+            y = torch.randn(64, 128, device="cuda")
 
             _, code = run_and_get_code(f_compiled, x, y)
             self.assertGreaterEqual(get_num_partitions(code), 3)
-            FileCheck().check_count(
-                f"empty_strided_{self.device_type}((3, 128)", 1, exactly=True
-            ).run(code[0])
+            FileCheck().check_count("empty_strided_cuda((3, 128)", 1, exactly=True).run(
+                code[0]
+            )
             # Each partition writes its slice in place into the single cat
             # buffer, which later partitions take as an input.
-            cat_buf = re.search(
-                rf"(\w+) = empty_strided_{self.device_type}\(\(3, 128\)", code[0]
-            )[1]
+            cat_buf = re.search(r"(\w+) = empty_strided_cuda\(\(3, 128\)", code[0])[1]
             for i, partition in enumerate(code[0].split("def partition_")[1:4]):
                 self.assertIn(f"reinterpret_tensor({cat_buf}, ", partition)
                 if i > 0:
@@ -1776,7 +1759,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         )
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_tma_tensor_from_other_partition(self, device):
+        def test_graph_partition_tma_tensor_from_other_partition(self):
             # TMA descriptors alias their tensor via NonOwningLayout but only read
             # it, so the tensor must stay owned by its producer or graph input.
             from torch.testing._internal.triton_utils import (
@@ -1810,15 +1793,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return tma_add(a, c), tma_add(y, c)
 
             f_compiled = torch.compile(f, mode="reduce-overhead", fullgraph=True)
-            x = torch.randn(1024, device=device)
-            y = torch.randn(1024, device=device)
+            x = torch.randn(1024, device="cuda")
+            y = torch.randn(1024, device="cuda")
 
             _, code = run_and_get_code(f_compiled, x, y)
             self.assertGreaterEqual(get_num_partitions(code), 2)
             for _ in range(3):
                 self.assertEqual(f_compiled(x, y), f(x, y))
 
-        def test_function_compiled_multiple_times(self, device):
+        def test_function_compiled_multiple_times(self):
             def foo(x):
                 y = foo2(x)
                 y2 = foo2(y)
@@ -1829,7 +1812,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return x * x * x
 
             foo_opt = torch.compile(foo)
-            ones = torch.ones([4, 4], device=device)
+            ones = torch.ones([4, 4], device="cuda")
             foo(ones)
             foo_opt(ones)
             foo_opt(ones)
@@ -1838,7 +1821,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             children = self.get_root_children()
             self.assertEqual(children, [1])
 
-        def test_end_recording_early(self, device):
+        def test_end_recording_early(self):
             def foo(x):
                 y = x * x * x
                 torch._dynamo.graph_break()
@@ -1852,7 +1835,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             foo_opt = torch.compile(foo)
 
             for _ in range(3):
-                out = foo_opt(torch.ones([4, 4], device=device))
+                out = foo_opt(torch.ones([4, 4], device="cuda"))
                 del out
 
                 # when I tried inducing separate recordings via graph break,
@@ -1862,15 +1845,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 GenerationTracker.generation -= 1
 
-                out = foo2(torch.ones([4, 4], device=device))
+                out = foo2(torch.ones([4, 4], device="cuda"))
                 del out
 
-            foo_opt(torch.ones([4, 4], device=device))
+            foo_opt(torch.ones([4, 4], device="cuda"))
 
             # Two separate traces - one has a child, one doesn't
             self.assertEqual(self.get_root_children(), [1, 0])
 
-        def test_execution_into_recording(self, device):
+        def test_execution_into_recording(self):
             def foo(x):
                 y = x + x
 
@@ -1880,7 +1863,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     return y - 10
 
             foo_opt = torch.compile(foo)
-            inp = torch.zeros([4, 4], dtype=torch.float, device=device)
+            inp = torch.zeros([4, 4], dtype=torch.float, device="cuda")
             self.assertEqual(foo_opt(inp), foo(inp))
             self.assertEqual(foo_opt(inp), foo(inp))
 
@@ -1910,17 +1893,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # should be in execution mode
             self.assertEqual(all_live_block_count(), 0)
 
-        def test_forward_with_skipped_cudagraphed_backward(self, device):
+        def test_forward_with_skipped_cudagraphed_backward(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
 
             for _ in range(3):
-                inp = torch.rand([20, 20], device=device, requires_grad=True)
+                inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                 out = foo(inp)
 
                 with config.patch(force_disable_cudagraph_TESTING_ONLY=True):
-                    back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+                    back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
                     out.backward(back_inp)
 
             # we should not have cudagraph'd the backwards
@@ -1934,7 +1917,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch("fx_graph_remote_cache", False)
         # Currently fx graph cache is turned off for specialize_float=False
         @torch._dynamo.config.patch("specialize_float", True)
-        def test_cache_hit_forward_miss_backward(self, device):
+        def test_cache_hit_forward_miss_backward(self):
             # Test that we don't cache cudagraphs, skipping cudagraphs on backward on a cache miss
 
             @torch.compile(mode="reduce-overhead")
@@ -1949,14 +1932,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 AOTAutogradCache.clear()
 
                 with config.patch(force_disable_cudagraph_TESTING_ONLY=True):
-                    inp = torch.rand([20, 20], device=device, requires_grad=True)
+                    inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                     out = foo(inp)
                     self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
 
                     # Reset dynamo and related caches except for FXGraphCache
                     torch._dynamo.reset()
                     # Forwards should be a cache hit now, we still skip cudagraphs
-                    inp = torch.rand([20, 20], device=device, requires_grad=True)
+                    inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                     out = foo(inp)
                     self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
                     self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
@@ -1964,7 +1947,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 # Run the backward without the force-disable knob; cache should
                 # miss for the backward, but cudagraphs should not run because
                 # the forward already skipped.
-                back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+                back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
                 out.backward(back_inp)
                 self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
 
@@ -1973,9 +1956,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
 
             torch._dynamo.reset()
-            inp = torch.rand([20, 20], device=device, requires_grad=True)
+            inp = torch.rand([20, 20], device="cuda", requires_grad=True)
             out = foo(inp)
-            back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+            back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
             out.backward(back_inp)
 
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
@@ -1997,13 +1980,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             # Run with device index 1 so that we can see
             # on a cache hit we stay on device index 1
-            device = torch.device(self.device_type, 1)
-            with torch.accelerator.device_index(1):
-                inp = torch.rand([20, 20], device=device, requires_grad=True)
+            with torch.cuda._DeviceGuard(1):
+                torch.cuda.set_device(1)
+
+                inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                 out = foo(inp)
                 self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
                 # Compile the backward and save to cache
-                back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+                back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
                 out.backward(back_inp)
                 self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
                 self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
@@ -2013,13 +1997,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 for i in range(3):
                     torch._dynamo.reset()
 
-                    inp = torch.rand([20, 20], device=device, requires_grad=True)
+                    inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                     out = foo(inp)
                     # Should cache hit each time; boxed_forward_device_index should still be set properly to 1
                     self.assertEqual(
                         counters["aot_autograd"]["autograd_cache_hit"], i + 1
                     )
-                    back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+                    back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
                     out.backward(back_inp)
 
             # After everything, we should have cudagraphs on device 1
@@ -2078,7 +2062,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch("fx_graph_remote_cache", False)
         # Currently fx graph cache is turned off for specialize_float=False
         @torch._dynamo.config.patch("specialize_float", True)
-        def test_cached_forward_backward(self, device):
+        def test_cached_forward_backward(self):
             counters.clear()
             AOTAutogradCache.clear()
             FxGraphCache.clear()
@@ -2089,7 +2073,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y = x * 2
                 return torch.sin(y) * torch.nn.functional.dropout(x, p=0.4)
 
-            inp = torch.rand([4, 4], requires_grad=True, device=device)
+            inp = torch.rand([4, 4], requires_grad=True, device="cuda")
             inp2 = inp.detach().clone().requires_grad_(True)
             out = foo(inp)
 
@@ -2126,7 +2110,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
         @parametrize("backend", ("inductor", "cudagraphs"))
-        def test_forward_backward_not_called(self, device, backend):
+        def test_forward_backward_not_called(self, backend):
             def foo(x, y):
                 x_out = x * x * x
                 torch._dynamo.graph_break()
@@ -2137,7 +2121,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for _ in range(3):
                 inps = [
-                    torch.rand([20, 20], requires_grad=True, device=device)
+                    torch.rand([20, 20], requires_grad=True, device="cuda")
                     for _ in range(2)
                 ]
                 x_out, y_out = foo(inps[0], inps[1])
@@ -2150,27 +2134,25 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(new_id, 3)
 
         def _test_unaligned_static_input_impl(self, expected_clones):
-            device = self.device_type
-
             def fn(x, y):
                 return (x + y,)
 
             def get_aligned_inputs():
-                return [torch.rand([5, 5], device=device) for _ in range(2)]
+                return [torch.rand([5, 5], device="cuda") for _ in range(2)]
 
             mod = make_fx(fn)(*get_aligned_inputs())
 
             mode = torch._subclasses.FakeTensorMode()
 
             with mode:
-                inps = [torch.rand([6, 5], device=device)[1:] for _ in range(2)]
+                inps = [torch.rand([6, 5], device="cuda")[1:] for _ in range(2)]
 
             compiled_f = compile_fx_inner(
                 mod, inps, static_input_idxs=[0], cudagraphs=True
             )
 
             def get_unaligned_inputs():
-                return [torch.rand([6, 5], device=device)[1:] for _ in range(2)]
+                return [torch.rand([6, 5], device="cuda")[1:] for _ in range(2)]
 
             class CloneCounterMode(TorchDispatchMode):
                 def __init__(self) -> None:
@@ -2192,7 +2174,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def test_unaligned_static_input_trees(self):
             self._test_unaligned_static_input_impl(expected_clones=0)
 
-        @onlyCUDA
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         def test_unaligned_static_input_non_trees(self):
             self._test_unaligned_static_input_impl(expected_clones=0)
@@ -2203,7 +2184,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("implicit_fallbacks", True)
-        def test_graph_partition_custom_rule(self, device):
+        def test_graph_partition_custom_rule(self):
             @torch.library.custom_op("mylib::bar", mutates_args=())
             def bar(x: torch.Tensor, flag: int) -> torch.Tensor:
                 return x.clone()
@@ -2218,7 +2199,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x = x + 1
                 return x
 
-            x = torch.randn(2, device=device)
+            x = torch.randn(2, device="cuda")
             f_compiled = torch.compile(f, mode="reduce-overhead", fullgraph=True)
             _, code = run_and_get_code(f_compiled, x, True)
             num_partitions = get_num_partitions(code)
@@ -2268,7 +2249,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("implicit_fallbacks", True)
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
-        def test_cudagraph_unsafe_unbacked_ops(self, device):
+        def test_cudagraph_unsafe_unbacked_ops(self):
             @torch.library.custom_op("mylib::get_size", mutates_args=())
             def get_size(x: torch.Tensor) -> int:
                 return x.shape[0] // 2
@@ -2278,9 +2259,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ctx = torch.library.get_ctx()
                 return ctx.new_dynamic_size(min=0, max=x.shape[0])
 
-            x = torch.randn(8, 8, device=device)
-            W1 = torch.randn(8, 8, device=device)
-            W2 = torch.randn(8, 8, device=device)
+            x = torch.randn(8, 8, device="cuda")
+            W1 = torch.randn(8, 8, device="cuda")
+            W2 = torch.randn(8, 8, device="cuda")
 
             def f(q):
                 # input q is on gpu. Here, we have 1 cuda addition op followed by cpu <> gpu device copy
@@ -2289,7 +2270,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 # or 2 graph partitions in total).
                 q = q + 1
                 q_cpu = q.cpu()
-                q = q_cpu.to(device)
+                q = q_cpu.cuda()
 
                 num_decode = torch.ops.mylib.get_size(q)  # Returns unbacked SymInt
 
@@ -2340,7 +2321,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         # by partitioning rather than disabling cudagraphs, and the FileCheck
         # pattern below never appears.
         @torch._inductor.config.patch("graph_partition", False)
-        def test_topk_skips_cudagraph_on_hip(self, device):
+        def test_topk_skips_cudagraph_on_hip(self):
             # rocm workaround: topk kernels fault under cudagraph trees
             # on the 2nd replay of a recorded graph.
             BEAM_SIZE = 64
@@ -2362,11 +2343,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     h0 = torch.randn(
                         8,
                         BEAM_SIZE * VOCAB_SIZE,
-                        device=device,
+                        device="cuda",
                         dtype=torch.bfloat16,
                     )
                     compiled(h0)
-                    torch.get_device_module(device).synchronize()
+                    torch.cuda.synchronize()
 
             if torch.version.hip is not None:
                 FileCheck().check(
@@ -2376,7 +2357,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("implicit_fallbacks", True)
-        def test_graph_partition_with_memory_plan_reuse(self, device):
+        def test_graph_partition_with_memory_plan_reuse(self):
             BATCH_SIZE = 16
             MLP_SIZE = 128
             HIDDEN_SIZE = 128
@@ -2464,7 +2445,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                         hidden_size=hidden_size,
                     )
 
-                    self.hidden_states = torch.zeros((BATCH_SIZE, MLP_SIZE)).to(device)
+                    self.hidden_states = torch.zeros((BATCH_SIZE, MLP_SIZE)).cuda()
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     bsz = x.shape[0]
@@ -2481,19 +2462,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     hidden_size=HIDDEN_SIZE,
                 )
                 .eval()
-                .to(device)
+                .cuda()
             )
 
             compiled_model = torch.compile(eager_model, mode="reduce-overhead")
 
-            inputs = torch.randn(BATCH_SIZE, MLP_SIZE).to(device)
+            inputs = torch.randn(BATCH_SIZE, MLP_SIZE).cuda()
 
             for _ in range(3):
                 eager_out = eager_model(inputs)
                 compiled_out = compiled_model(inputs)
                 self.assertEqual(eager_out, compiled_out)
 
-        @onlyCUDA
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("triton.cudagraph_trees", False)
         def test_graph_partition_gc(self):
@@ -2509,7 +2489,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             gc.collect()
             self.assertIsNone(self.get_manager())
 
-        def test_sparsity(self, device):
+        def test_sparsity(self):
             def foo(view_6, buf31):
                 return aten._sparse_coo_tensor_with_dims_and_tensors(
                     1,
@@ -2519,19 +2499,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     buf31,
                     dtype=torch.float32,
                     layout=torch.sparse_coo,
-                    device=device,
+                    device="cuda",
                     pin_memory=None,
                 )
 
             foo_opt = torch.compile(foo)
 
-            view_6 = torch.zeros([1, 102397], dtype=torch.int64, device=device)
-            buf31 = torch.rand([102397, 64], device=device)
+            view_6 = torch.zeros([1, 102397], dtype=torch.int64, device="cuda")
+            buf31 = torch.rand([102397, 64], device="cuda")
 
             for _ in range(3):
                 self.assertEqual(foo_opt(view_6, buf31), foo(view_6, buf31))
 
-        def test_accumulate_multiple_recordings(self, device):
+        def test_accumulate_multiple_recordings(self):
             def foo(x):
                 y = x + x + x
                 torch._dynamo.graph_break()
@@ -2543,16 +2523,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             foo_opt = torch.compile(foo)
 
             # two separate compilations & recordings
-            out1 = self.run_twc(foo_opt, torch.zeros([5], device=device))
+            out1 = self.run_twc(foo_opt, torch.zeros([5], device="cuda"))
 
             # out1 gets manually freed
-            out2 = self.run_twc(foo_opt, torch.zeros([6], device=device))
+            out2 = self.run_twc(foo_opt, torch.zeros([6], device="cuda"))
 
             self.assertEqual(all_live_block_count(), 1)
 
-            out3 = self.run_twc(foo_opt, torch.ones([5], device=device))
+            out3 = self.run_twc(foo_opt, torch.ones([5], device="cuda"))
 
-            self.assertEqual(out3, foo(torch.ones([5], device=device)))
+            self.assertEqual(out3, foo(torch.ones([5], device="cuda")))
 
             self.assertEqual(all_live_block_count(), 1)
             del out1, out2
@@ -2563,18 +2543,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(all_live_block_count(), 0)
 
         @torch._inductor.config.patch("freezing", True)
-        def test_constant_output(self, device):
+        def test_constant_output(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
                     self.param = torch.nn.Parameter(
-                        torch.tensor([float(i) for i in range(10)], device=device)
+                        torch.tensor([float(i) for i in range(10)], device="cuda")
                     )
 
                 def forward(self, inp):
                     return self.param, self.param[0:2], inp + 2
 
-            inp = torch.tensor([2], device=device)
+            inp = torch.tensor([2], device="cuda")
             m = Mod()
             with torch.no_grad():
                 out_eager = m(inp)
@@ -2583,7 +2563,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 for _ in range(3):
                     self.assertEqual(out_eager, m_comp(inp))
 
-        def test_live_outputs_multiple_graphs(self, device):
+        def test_live_outputs_multiple_graphs(self):
             def foo(x):
                 x = x + x + x
                 y = x + 1
@@ -2596,9 +2576,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             foo_opt = torch.compile(foo)
 
-            self.run_twc(foo_opt, torch.zeros([5], device=device))
+            self.run_twc(foo_opt, torch.zeros([5], device="cuda"))
             self.assertEqual(self.num_checkpoints(), 0)
-            out = self.run_twc(foo_opt, torch.ones([5], device=device))
+            out = self.run_twc(foo_opt, torch.ones([5], device="cuda"))
 
             self.assertEqual(all_live_block_count(), 1)
 
@@ -2609,11 +2589,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # and then again to record it
             self.assertEqual(self.num_checkpoints(), 2)
 
-        def test_expanded_inputs(self, device):
-            x = torch.rand(1, 512, device=device).expand(4, 512)
+        def test_expanded_inputs(self):
+            x = torch.rand(1, 512, device="cuda").expand(4, 512)
 
             def foo(x):
-                return x + 4 + torch.ones([4, 512], device=device)
+                return x + 4 + torch.ones([4, 512], device="cuda")
 
             foo_opt = torch.compile()(foo)
 
@@ -2623,13 +2603,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_tensor_dies_between_checkpoint(self, device):
+        def test_tensor_dies_between_checkpoint(self):
             def foo(args):
                 x = args[0]
                 args.clear()
                 return x + torch.rand_like(x), x + 2
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             original_input = inp
             inp_list = [inp]
             foo_cg = self.cudagraphify_impl(foo, inp_list, ())
@@ -2660,13 +2640,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(all_live_block_count(), 0)
 
             # Replay the original RNG graph after restoring its pool checkpoint.
-            torch.get_device_module(device).manual_seed(123)
+            torch.cuda.manual_seed(123)
             expected = original_input + torch.rand_like(original_input)
-            torch.get_device_module(device).manual_seed(123)
+            torch.cuda.manual_seed(123)
             actual, _ = self.replay_next_generation(foo_cg, [original_input])
             self.assertEqual(actual, expected)
 
-        def test_aliased_storage_single_weakref(self, device):
+        def test_aliased_storage_single_weakref(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 x = x * 20
@@ -2674,13 +2654,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y = x * 10
                 y_alias = y[0]
                 torch._dynamo.graph_break()
-                ind = torch.tensor(4, device=device)
+                ind = torch.tensor(4, device="cuda")
                 x_alias2 = x[ind:]
                 y_alias2 = y[ind:]
                 return x, x_alias, x_alias2, y_alias, y_alias2
 
             for _ in range(4):
-                outs = foo(torch.rand([20, 20], device=device))
+                outs = foo(torch.rand([20, 20], device="cuda"))
 
                 ptr_to_ref = {
                     out.untyped_storage().data_ptr(): out.untyped_storage()._cdata
@@ -2701,13 +2681,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
         def _test_aliasing_static_ref(self):
-            device = self.device_type
-
             class Mod(torch.nn.Linear):
                 def forward(self, x):
                     return self.weight.T @ x, self.weight.T, self.weight[0:4]
 
-            m = Mod(10, 10).to(device)
+            m = Mod(10, 10).cuda()
 
             @torch.compile(mode="reduce-overhead")
             def foo(mod, x):
@@ -2719,7 +2697,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             param_c = cdata(m.weight)
             for _ in range(3):
-                x = torch.rand([10, 10], device=device, requires_grad=True)
+                x = torch.rand([10, 10], device="cuda", requires_grad=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 out1, alias_1, alias_2 = foo(m, x)
                 self.assertEqual(len({param_c, cdata(alias_1), cdata(alias_2)}), 1)
@@ -2748,12 +2726,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self._test_aliasing_static_ref()
 
         @torch._inductor.config.patch("implicit_fallbacks", True)
-        def test_multinomial(self, device):
+        def test_multinomial(self):
             def sample_multinomial(probs, num_samples, replacement=True):
                 return torch.multinomial(probs, num_samples, replacement=replacement)
 
             # Create and prepare probability tensor on GPU
-            probs = torch.tensor([0.1, 0.2, 0.3, 0.4]).to(device)
+            probs = torch.tensor([0.1, 0.2, 0.3, 0.4]).cuda()
             probs = probs / probs.sum()
 
             # Sample using the function
@@ -2775,13 +2753,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(samples, samples_compiled)
             self.assertEqual(num_skipped, counters["inductor"]["cudagraph_skips"])
 
-        def test_checkpointing_resets_persistent_refs(self, device):
+        def test_checkpointing_resets_persistent_refs(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x @ x
 
             def inp():
-                return torch.rand([20, 20], device=device, requires_grad=False)
+                return torch.rand([20, 20], device="cuda", requires_grad=False)
 
             for _ in range(3):
                 foo(inp())
@@ -2820,8 +2798,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(curr_node.unaliased_in_all_paths[0])
             self.assertIsNot(new_out, out_ref())
 
-        def test_aliased_static_parameter(self, device):
-            inp = torch.rand([20, 20], device=device)
+        def test_aliased_static_parameter(self):
+            inp = torch.rand([20, 20], device="cuda")
 
             def foo(args):
                 x = args[0]
@@ -2838,7 +2816,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(node.cached_tensor_outputs, [None])
             self.assertEqual(node.unaliased_in_all_paths, [False])
 
-        def test_warmup_stream_sync(self, device):
+        def test_warmup_stream_sync(self):
             def foo(args):
                 x = args[0]
                 args.clear()
@@ -2847,20 +2825,20 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     x = x @ x
                 return (x,)
 
-            inp = torch.rand([4096, 4096], device=device)
+            inp = torch.rand([4096, 4096], device="cuda")
             ref = foo([inp])[0]
-            torch.get_device_module(device).synchronize()
+            torch.cuda.synchronize()
 
-            user_stream = torch.get_device_module(device).Stream()
-            with torch.get_device_module(device).stream(user_stream):
+            user_stream = torch.cuda.Stream()
+            with torch.cuda.stream(user_stream):
                 foo_cg = self.cudagraphify_impl(foo, [inp], (0,))
                 out = foo_cg([inp])[0]
                 y = out + 1
                 self.assertEqual(y, ref + 1)
 
-        def test_unaligned_static_parameter(self, device):
+        def test_unaligned_static_parameter(self):
             def gen_inp():
-                inp = torch.ones([20], device=device)
+                inp = torch.ones([20], device="cuda")
                 return [inp[1:]]
 
             def foo(args):
@@ -2878,18 +2856,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             node = self.curr_node()
             self.assertEqual(node.static_input_data_ptrs, [None])
 
-        def test_amp_cache_disabled(self, device):
+        def test_amp_cache_disabled(self):
             @torch.compile()
             def foo(x):
                 return x + x
 
             for _ in range(3):
-                out = foo(torch.rand([4, 4], device=device, requires_grad=True))
+                out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
 
             # amp cache for cudagraph outputs should be disabled
-            t2 = torch.rand([4, 4], device=device)
+            t2 = torch.rand([4, 4], device="cuda")
 
-            with torch.autocast(device_type=self.device_type, dtype=torch.float16):
+            with torch.cuda.amp.autocast():
                 run_once = out @ t2
 
                 out.detach().zero_()
@@ -2898,12 +2876,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 self.assertNotEqual(run_once, run_twice)
 
-        def test_remove_hooks_on_cached_tensors(self, device):
+        def test_remove_hooks_on_cached_tensors(self):
             @torch.compile()
             def foo(x):
                 return x * x
 
-            inp = torch.rand([4], device=device, requires_grad=True)
+            inp = torch.rand([4], device="cuda", requires_grad=True)
 
             for _ in range(5):
                 out = foo(inp)
@@ -2916,17 +2894,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             @torch.compile()
             def foo(x):
-                return torch.rand([4], device=device, requires_grad=True)
+                return torch.rand([4], device="cuda", requires_grad=True)
 
             for _ in range(5):
                 out = foo(inp)
                 self.assertIsNone(out._post_accumulate_grad_hooks)
                 out.register_post_accumulate_grad_hook(lambda: None)
 
-        def test_multiple_insert_removal_caching(self, device):
+        def test_multiple_insert_removal_caching(self):
             torch._C._set_cached_tensors_enabled(True)
             try:
-                x = torch.rand([4], device=device)
+                x = torch.rand([4], device="cuda")
 
                 torch._C._add_cached_tensor(x)
                 self.assertTrue(torch._C._is_cached_tensor(x))
@@ -2938,11 +2916,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             finally:
                 torch._C._set_cached_tensors_enabled(False)
 
-        def test_accumulate_grad(self, device):
+        def test_accumulate_grad(self):
             # cudagraph trees shouldn't interfere with accumulation logic
 
             def compute_grad(grad_output, create_graph):
-                x = torch.randn(5, 5, requires_grad=True, device=device)
+                x = torch.randn(5, 5, requires_grad=True, device="cuda")
 
                 @torch.compile()
                 def foo(x):
@@ -2956,7 +2934,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return x_grad, x_grad_clone
 
             for _ in range(3):
-                grad_output = torch.ones(5, 5, device=device)
+                grad_output = torch.ones(5, 5, device="cuda")
 
                 # Accumulate in-place when create_graph is False
                 x_grad, x_grad_clone = compute_grad(grad_output, create_graph=False)
@@ -2966,29 +2944,29 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x_grad, x_grad_clone = compute_grad(grad_output, create_graph=True)
                 self.assertEqual(x_grad, x_grad_clone)
 
-        def test_frozen_fn(self, device):
+        def test_frozen_fn(self):
             @torch.compile()
             def foo(x):
                 return x @ x
 
             for _ in range(3):
-                out = foo(torch.rand([10, 10], device=device))
+                out = foo(torch.rand([10, 10], device="cuda"))
 
             self.assertTrue(self.get_manager().new_graph_id().id == 1)
             frozen = torch._dynamo.run(foo)
 
             for _ in range(3):
-                out = frozen(torch.rand([10, 10], device=device))
+                out = frozen(torch.rand([10, 10], device="cuda"))
 
             # didn't do additional recordings
             self.assertTrue(self.get_manager().new_graph_id().id == 2)
 
-        def test_empty_cpu_tensor(self, device):
+        def test_empty_cpu_tensor(self):
             def foo(x):
                 return x @ x, torch.tensor([])
 
             foo_opt = torch.compile(foo)
-            x = torch.rand([4], device=device)
+            x = torch.rand([4], device="cuda")
 
             for _ in range(3):
                 out_opt = foo_opt(x)
@@ -2996,8 +2974,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             self.assertTrue(self.get_manager().new_graph_id().id == 1)
 
-        def test_output_alias(self, device):
-            inp = torch.rand([20, 20], device=device)
+        def test_output_alias(self):
+            inp = torch.rand([20, 20], device="cuda")
 
             def foo(args):
                 x = args[0]
@@ -3015,16 +2993,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             self.assertEqual(self.curr_node().cached_tensor_outputs, [None, None])
 
-        def test_empty_storage(self, device):
+        def test_empty_storage(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return (
                     (x + x + x),
-                    torch.zeros([0], device=device),
-                    torch.zeros([100], device=device)[0:0],
+                    torch.zeros([0], device="cuda"),
+                    torch.zeros([100], device="cuda")[0:0],
                 )
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             for _ in range(3):
                 out = foo(inp)
                 node = self.curr_node()
@@ -3032,23 +3010,23 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             @torch.compile(mode="reduce-overhead")
             def foo(x):
-                return (x + x + x), torch.rand([4], device=device) + 10
+                return (x + x + x), torch.rand([4], device="cuda") + 10
 
-            inp = torch.rand([0], device=device)
+            inp = torch.rand([0], device="cuda")
             for _ in range(3):
                 out = foo(inp)
                 node = self.curr_node()
                 self.assertEqual(len(list(node.path_live_weakrefs())), 1)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_aliased_output_checkpoint(self, device):
+        def test_aliased_output_checkpoint(self):
             def foo(args):
                 x = args[0]
                 args.clear()
                 y = x + 2
                 return x + 1, y, y[0]
 
-            inp = torch.rand([4, 4], device=device)
+            inp = torch.rand([4, 4], device="cuda")
             foo_cg = self.cudagraphify_impl(foo, [inp], ())
             foo_cg([inp])
             foo_cg([inp])
@@ -3076,7 +3054,6 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             del x
             self.assertEqual(all_live_block_count(), 0)
 
-        @onlyCUDA
         @unittest.skipUnless(
             (IS_X86 or IS_ARM64) and IS_LINUX, "cpp contexts are linux x86/aarch64 only"
         )
@@ -3134,18 +3111,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     self.device_idx
                 ).tree_manager = None
 
-        def test_peristed_output_livenes(self, device):
+        def test_peristed_output_livenes(self):
             @torch.compile
             def foo(x):
                 return x + x
 
             for _ in range(3):
-                foo(torch.rand([2, 2], device=device))
+                foo(torch.rand([2, 2], device="cuda"))
 
             node = self.get_manager().current_node
             self.assertEqual(len(list(node.path_live_weakrefs())), 0)
 
-            out = foo(torch.rand([2, 2], device=device))
+            out = foo(torch.rand([2, 2], device="cuda"))
             self.assertTrue(out is node.cached_tensor_outputs[0])
             self.assertEqual(len(list(node.path_live_weakrefs())), 1)
 
@@ -3157,13 +3134,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(len(list(node.path_live_weakrefs())), 0)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_tensor_no_longer_in_pool(self, device):
+        def test_tensor_no_longer_in_pool(self):
             def foo(args):
                 x = args[0]
                 args.clear()
                 return x + 1, x + 2
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             inp_list = [inp]
             foo_cg = self.cudagraphify_impl(foo, inp_list, ())
             x1, x2 = foo_cg(inp_list)
@@ -3196,7 +3173,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_managed_input_rerecord_action", "copy"
         )
-        def test_demote_only_changing_cudagraph_managed_input(self, device):
+        def test_demote_only_changing_cudagraph_managed_input(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3207,7 +3184,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return [changing + stable]
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(consumer, [inp, inp], ())
 
@@ -3246,7 +3223,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "triton.cudagraph_managed_input_rerecord_limit": 1,
             }
         )
-        def test_demoted_input_alias_lifetime(self, device):
+        def test_demoted_input_alias_lifetime(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3257,7 +3234,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return [x + y]
 
-            inp = torch.ones(4, device=device)
+            inp = torch.ones(4, device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(consumer, [inp, inp], ())
             child = None
@@ -3278,7 +3255,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "triton.cudagraph_managed_input_rerecord_limit": 3,
             }
         )
-        def test_does_not_demote_stabilized_cudagraph_managed_input(self, device):
+        def test_does_not_demote_stabilized_cudagraph_managed_input(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3289,7 +3266,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return [x + y]
 
-            inp = torch.rand(4, device=device)
+            inp = torch.rand(4, device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(consumer, [inp, inp], ())
             for stable, changing in ((0, 2), (1, 3), (1, 4), (1, 5)):
@@ -3311,7 +3288,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_managed_input_rerecord_action", "skip"
         )
-        def test_skip_changing_cudagraph_managed_input(self, device):
+        def test_skip_changing_cudagraph_managed_input(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3326,7 +3303,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return [x + 1]
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(consumer, [inp], ())
 
@@ -3357,7 +3334,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(consumer_calls, 3)
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
 
-        def test_managed_input_rerecord_compile_options(self, device):
+        def test_managed_input_rerecord_compile_options(self):
             def fn(x):
                 return x + 1
 
@@ -3369,8 +3346,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     "triton.cudagraph_managed_input_rerecord_action": "skip",
                 },
             )
-            actual = compiled(torch.ones(4, device=device))
-            self.assertEqual(actual, torch.full((4,), 2.0, device=device))
+            actual = compiled(torch.ones(4, device="cuda"))
+            self.assertEqual(actual, torch.full((4,), 2.0, device="cuda"))
 
             wrapped_functions = list(self.get_manager().ids_to_funcs.values())
             self.assertEqual(len(wrapped_functions), 1)
@@ -3382,13 +3359,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
 
         @parametrize("compile_options", (False, True))
-        def test_initial_mempool_allocation(self, device, compile_options):
+        def test_initial_mempool_allocation(self, compile_options):
             def foo(args):
                 x = args[0]
                 args.clear()
                 return [x + 1]
 
-            inp = torch.rand([2 * (1 << 20)], device=device)
+            inp = torch.rand([2 * (1 << 20)], device="cuda")
             option = {"triton.cudagraph_initial_mempool_allocation_gb": 40 / 1024}
             if compile_options:
                 foo_cg = torch.compile(
@@ -3416,7 +3393,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_managed_input_rerecord_limit", 1
         )
-        def test_does_not_demote_static_cudagraph_pool_input(self, device):
+        def test_does_not_demote_static_cudagraph_pool_input(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3427,7 +3404,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return [x * 2]
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(consumer, [inp], (0,))
 
@@ -3453,7 +3430,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_managed_input_rerecord_limit", 1
         )
-        def test_does_not_demote_input_aliasing_mutated_managed_input(self, device):
+        def test_does_not_demote_input_aliasing_mutated_managed_input(self):
             def producer(args):
                 x = args[0]
                 args.clear()
@@ -3465,7 +3442,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y.add_(1)
                 return [x + y]
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             producer_cg = self.cudagraphify_impl(producer, [inp], ())
             consumer_cg = self.cudagraphify_impl(
                 consumer,
@@ -3506,9 +3483,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_managed_input_rerecord_limit", 1
         )
-        def test_does_not_demote_or_skip_aliased_cudagraph_managed_input(
-            self, device, action
-        ):
+        def test_does_not_demote_or_skip_aliased_cudagraph_managed_input(self, action):
             with torch._inductor.config.patch(
                 "triton.cudagraph_managed_input_rerecord_action", action
             ):
@@ -3523,7 +3498,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     args.clear()
                     return [x]
 
-                inp = torch.rand([4], device=device)
+                inp = torch.rand([4], device="cuda")
                 producer_cg = self.cudagraphify_impl(producer, [inp], ())
                 consumer_cg = self.cudagraphify_impl(consumer, [inp], ())
 
@@ -3546,7 +3521,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_rerecording_logs_reason(self, device):
+        def test_rerecording_logs_reason(self):
             import logging
 
             from torch.testing._internal.logging_utils import log_settings
@@ -3556,7 +3531,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return x + 1, x + 2
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             inp_list = [inp]
             # Create placeholder info for the input
             foo_placeholders = (PlaceholderInfo("arg0", None, [], None),)
@@ -3593,14 +3568,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_checkpoint_shared_output_storage_deallocation(self, device):
+        def test_checkpoint_shared_output_storage_deallocation(self):
             def foo(args):
                 x = args[0]
                 args.clear()
                 x_tmp = x + 1
                 return x[0], x[1]
 
-            inp = torch.rand([2, 2], device=device)
+            inp = torch.rand([2, 2], device="cuda")
             inp_list = [inp]
             foo_cg = self.cudagraphify_impl(foo, inp_list, ())
             foo_cg(inp_list)
@@ -3629,14 +3604,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(all_live_block_count(), 0)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_cleanup(self, device):
+        def test_cleanup(self):
             def test_closure():
                 @torch.compile
                 def foo(x):
                     return x + 1 + 2, x * 10
 
-                foo(torch.rand([4], device=device))
-                return foo(torch.rand([4], device=device))
+                foo(torch.rand([4], device="cuda"))
+                return foo(torch.rand([4], device="cuda"))
 
             out1, out2 = test_closure()
             torch._dynamo.reset()
@@ -3649,13 +3624,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertTrue(self.get_manager() is None)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_forward_backward(self, device):
+        def test_forward_backward(self):
             @torch.compile
             def foo(x):
                 y = x * 2
                 return torch.sin(y) * torch.nn.functional.dropout(x, p=0.4)
 
-            inp = torch.rand([4, 4], requires_grad=True, device=device)
+            inp = torch.rand([4, 4], requires_grad=True, device="cuda")
             out = foo(inp)
             out.sum().backward()
 
@@ -3676,34 +3651,34 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
-        def test_separate_recordings(self, device):
+        def test_separate_recordings(self):
             def foo_unopt(x, y):
                 return (x + 1) @ y
 
             foo = torch.compile(foo_unopt)
 
             foo_unopt(
-                torch.ones([20, 20], device=device), torch.ones([20, 20], device=device)
+                torch.ones([20, 20], device="cuda"), torch.ones([20, 20], device="cuda")
             )
 
             inps = [
-                torch.ones([20, 20], device=device, requires_grad=False)
+                torch.ones([20, 20], device="cuda", requires_grad=False)
                 for _ in range(2)
             ]
 
             out = foo(*inps)
-            torch.get_device_module(device).synchronize()
+            torch.cuda.synchronize()
             foo(*inps)
-            torch.get_device_module(device).synchronize()
+            torch.cuda.synchronize()
             foo(*inps)
-            torch.get_device_module(device).synchronize()
+            torch.cuda.synchronize()
 
             foo_unopt(
-                torch.ones([20, 20], device=device), torch.ones([20, 20], device=device)
+                torch.ones([20, 20], device="cuda"), torch.ones([20, 20], device="cuda")
             )
 
             inps2 = [
-                torch.rand([40, 40], device=device, requires_grad=False)
+                torch.rand([40, 40], device="cuda", requires_grad=False)
                 for _ in range(2)
             ]
 
@@ -3714,11 +3689,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # two separate roots
             self.assertEqual(self.get_root_children(), [0, 0])
 
-        def test_alias_of_parameter(self, device):
+        def test_alias_of_parameter(self):
             class AliasMod(nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.param = torch.nn.Parameter(torch.rand([20, 20], device=device))
+                    self.param = torch.nn.Parameter(torch.rand([20, 20], device="cuda"))
 
                 def forward(self, x):
                     return self.param[0], self.param, self.param + x
@@ -3727,7 +3702,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def foo(mod, inp):
                 return mod(inp)
 
-            inp = torch.rand([20, 20], device=device)
+            inp = torch.rand([20, 20], device="cuda")
             mod = AliasMod()
 
             storage_ref = torch.multiprocessing.reductions.StorageWeakRef(
@@ -3752,27 +3727,26 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     args.clear()
                     return (x + 3,)
 
-                device = torch.device(self.device_type, self.device_idx)
-                inp = torch.rand([20, 20], device=device)
+                inp = torch.rand([20, 20], device=f"cuda:{self.device_idx}")
 
                 inp_list = [inp]
                 foo_cg = self.cudagraphify_impl(foo, inp_list, ())
                 for _ in range(3):
                     self.assertEqual(foo_cg([inp]), foo([inp]))
 
-                next_idx = (self.device_idx + 1) % torch.accelerator.device_count()
+                next_idx = (self.device_idx + 1) % torch.cuda.device_count()
                 self.assertTrue(self.get_manager(device_index=next_idx) is None)
                 self.assertFalse(self.get_manager(device_index=self.device_idx) is None)
 
             test()
             self.assertTrue(self.get_manager(device_index=self.device_idx) is None)
 
-        def test_error_on_dealloc_use(self, device):
+        def test_error_on_dealloc_use(self):
             @torch.compile()
             def foo(x):
                 return x * x * x
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             out = foo(inp)
             out2 = foo(inp)
 
@@ -3784,12 +3758,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             with self.assertRaisesRegex(Exception, "overwritten by a subsequent"):
                 out2 + out2
 
-        def test_error_on_dealloc_use2(self, device):
+        def test_error_on_dealloc_use2(self):
             @torch.compile()
             def foo(x):
                 return x * x * x
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             out = foo(inp).detach()
             out2 = foo(inp).detach()
 
@@ -3819,7 +3793,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @parametrize(
             "variant", ("default", "no_graph_partition", "no_keep_output_stride")
         )
-        def test_clone_live_output_on_new_generation(self, device, variant):
+        def test_clone_live_output_on_new_generation(self, variant):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
@@ -3830,7 +3804,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             }.get(variant, {})
             with config.patch(patches):
                 inputs = [
-                    torch.randn(4, device=device, dtype=torch.float32) + i
+                    torch.randn(4, device="cuda", dtype=torch.float32) + i
                     for i in range(4)
                 ]
                 live_outputs = []
@@ -3891,13 +3865,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
-        def test_clone_live_output_keeps_cache_when_output_dead(self, device):
+        def test_clone_live_output_keeps_cache_when_output_dead(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
 
             inputs = [
-                torch.randn(4, device=device, dtype=torch.float32) + i for i in range(4)
+                torch.randn(4, device="cuda", dtype=torch.float32) + i for i in range(4)
             ]
             out = self.run_next_generation(foo, inputs[0])
             del out
@@ -3921,14 +3895,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
-        def test_clone_live_aliased_output_storage_on_new_generation(self, device):
+        def test_clone_live_aliased_output_storage_on_new_generation(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 y = x * x
                 return y, y[1:]
 
             inputs = [
-                torch.randn(4, 4, device=device, dtype=torch.float32) + i
+                torch.randn(4, 4, device="cuda", dtype=torch.float32) + i
                 for i in range(4)
             ]
             live_outputs = []
@@ -3965,7 +3939,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_clone_live_retargets_non_user_visible_output_alias(self, device):
+        def test_clone_live_retargets_non_user_visible_output_alias(self):
             def foo(args):
                 x = args[0]
                 args.clear()
@@ -3973,7 +3947,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return y, y[1:]
 
             inputs = [
-                torch.randn(4, 4, device=device, dtype=torch.float32) + i
+                torch.randn(4, 4, device="cuda", dtype=torch.float32) + i
                 for i in range(4)
             ]
             live_outputs = []
@@ -4013,7 +3987,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_clone_live_prior_graph_output_alias(self, device):
+        def test_clone_live_prior_graph_output_alias(self):
             def foo(args):
                 x = args[0]
                 args.clear()
@@ -4025,7 +3999,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return (x[1:],)
 
             inputs = [
-                torch.randn(4, 4, device=device, dtype=torch.float32) + i
+                torch.randn(4, 4, device="cuda", dtype=torch.float32) + i
                 for i in range(4)
             ]
             live_outputs = []
@@ -4071,13 +4045,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
-        def test_clone_live_output_storage_with_only_user_view_live(self, device):
+        def test_clone_live_output_storage_with_only_user_view_live(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x
 
             inputs = [
-                torch.randn(4, 4, device=device, dtype=torch.float32) + i
+                torch.randn(4, 4, device="cuda", dtype=torch.float32) + i
                 for i in range(4)
             ]
             live_outputs = []
@@ -4100,7 +4074,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(replay_out, inputs[2] * inputs[2])
             self.assertEqual(next_out, inputs[3] * inputs[3])
 
-        def test_clone_live_output_used_as_next_generation_input(self, device):
+        def test_clone_live_output_used_as_next_generation_input(self):
             @torch.compile(mode="reduce-overhead")
             def step(x, bias):
                 return x * 0.99 + bias
@@ -4117,9 +4091,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "triton.cudagraph_trees_generation_cloning", "user_visible"
             ):
                 live_outputs = []
-                inp = torch.randn(4, device=device, dtype=torch.float32)
+                inp = torch.randn(4, device="cuda", dtype=torch.float32)
                 biases = [
-                    torch.randn(4, device=device, dtype=torch.float32) * 0.01 + i
+                    torch.randn(4, device="cuda", dtype=torch.float32) * 0.01 + i
                     for i in range(5)
                 ]
                 x = inp
@@ -4145,7 +4119,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(next_out, expected_out * 0.99 + biases[4])
 
                 producer_inputs = [
-                    torch.randn(8, device=device, dtype=torch.float32) + i
+                    torch.randn(8, device="cuda", dtype=torch.float32) + i
                     for i in range(5)
                 ]
                 for i in range(3):
@@ -4179,7 +4153,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         )
         @parametrize("graph_partition", (True, False))
         def test_clone_live_output_saved_for_backward_on_mark_step(
-            self, device, graph_partition
+            self, graph_partition
         ):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
@@ -4188,7 +4162,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             with config.patch("graph_partition", graph_partition):
                 live_outputs = []
                 inp = torch.randn(
-                    4, device=device, dtype=torch.float32
+                    4, device="cuda", dtype=torch.float32
                 ).requires_grad_()
                 out = self.run_next_generation(foo, inp)
                 expected = out.detach().clone()
@@ -4197,17 +4171,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.save_live_outputs(live_outputs, out)
 
                 inp2 = (
-                    torch.randn(4, device=device, dtype=torch.float32) + 1
+                    torch.randn(4, device="cuda", dtype=torch.float32) + 1
                 ).requires_grad_()
                 out2 = self.run_next_generation(foo, inp2)
                 self.save_live_outputs(live_outputs, out2)
                 inp3 = (
-                    torch.randn(4, device=device, dtype=torch.float32) + 2
+                    torch.randn(4, device="cuda", dtype=torch.float32) + 2
                 ).requires_grad_()
                 out3 = self.replay_next_generation(foo, inp3)
                 self.save_live_outputs(live_outputs, out3)
                 inp4 = (
-                    torch.randn(4, device=device, dtype=torch.float32) + 3
+                    torch.randn(4, device="cuda", dtype=torch.float32) + 3
                 ).requires_grad_()
                 out4 = self.replay_next_generation(foo, inp4)
                 self.save_live_outputs(live_outputs, out4)
@@ -4220,15 +4194,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
-        def test_clone_live_output_saved_for_backward_with_only_user_view_live(
-            self, device
-        ):
+        def test_clone_live_output_saved_for_backward_with_only_user_view_live(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return torch.sigmoid(x)
 
             live_outputs = []
-            inp = torch.randn(4, device=device, dtype=torch.float32).requires_grad_()
+            inp = torch.randn(4, device="cuda", dtype=torch.float32).requires_grad_()
             out = self.run_next_generation(foo, inp)
             out_view = out[1:]
             expected_view = out_view.detach().clone()
@@ -4237,17 +4209,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.save_live_outputs(live_outputs, out_view)
 
             inp2 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 1
+                torch.randn(4, device="cuda", dtype=torch.float32) + 1
             ).requires_grad_()
             out2 = self.run_next_generation(foo, inp2)
             self.save_live_outputs(live_outputs, out2)
             inp3 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 2
+                torch.randn(4, device="cuda", dtype=torch.float32) + 2
             ).requires_grad_()
             out3 = self.replay_next_generation(foo, inp3)
             self.save_live_outputs(live_outputs, out3)
             inp4 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 3
+                torch.randn(4, device="cuda", dtype=torch.float32) + 3
             ).requires_grad_()
             out4 = self.replay_next_generation(foo, inp4)
             self.save_live_outputs(live_outputs, out4)
@@ -4258,30 +4230,30 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_trees_generation_cloning", "user_visible"
         )
-        def test_clone_live_view_output_saved_for_backward_on_mark_step(self, device):
+        def test_clone_live_view_output_saved_for_backward_on_mark_step(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return torch.sigmoid(x)[1:]
 
             live_outputs = []
-            inp = torch.randn(4, device=device, dtype=torch.float32).requires_grad_()
+            inp = torch.randn(4, device="cuda", dtype=torch.float32).requires_grad_()
             out = self.run_next_generation(foo, inp)
             expected = out.detach().clone()
             old_data_ptr = out.untyped_storage().data_ptr()
             self.save_live_outputs(live_outputs, out)
 
             inp2 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 1
+                torch.randn(4, device="cuda", dtype=torch.float32) + 1
             ).requires_grad_()
             out2 = self.run_next_generation(foo, inp2)
             self.save_live_outputs(live_outputs, out2)
             inp3 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 2
+                torch.randn(4, device="cuda", dtype=torch.float32) + 2
             ).requires_grad_()
             out3 = self.replay_next_generation(foo, inp3)
             self.save_live_outputs(live_outputs, out3)
             inp4 = (
-                torch.randn(4, device=device, dtype=torch.float32) + 3
+                torch.randn(4, device="cuda", dtype=torch.float32) + 3
             ).requires_grad_()
             out4 = self.replay_next_generation(foo, inp4)
             self.save_live_outputs(live_outputs, out4)
@@ -4290,10 +4262,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertNotEqual(out.untyped_storage().data_ptr(), old_data_ptr)
 
         @parametrize("generation_cloning", (None, "user_visible"))
-        def test_grad_accumulation_dealloc_error_message(
-            self, device, generation_cloning
-        ):
-            model = torch.nn.Linear(10, 1, device=device)
+        def test_grad_accumulation_dealloc_error_message(self, generation_cloning):
+            model = torch.nn.Linear(10, 1, device="cuda")
             compiled_model = torch.compile(
                 model, fullgraph=True, mode="reduce-overhead"
             )
@@ -4301,7 +4271,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def run_iter():
                 torch.compiler.cudagraph_mark_step_begin()
                 x = torch.randn(
-                    (10,), dtype=torch.float32, requires_grad=True, device=device
+                    (10,), dtype=torch.float32, requires_grad=True, device="cuda"
                 )
                 loss = compiled_model(x).clone().sum().clone()
                 loss.backward()
@@ -4320,7 +4290,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "gradient accumulation"
             ).check(".grad tensor").run(str(exc.exception))
 
-        def test_output_node_has_stack_traces_inference(self, device):
+        def test_output_node_has_stack_traces_inference(self):
             """Test that output_stack_traces on the output node provides
             stack traces even when a post-grad pass strips them from arg nodes
             in inference mode."""
@@ -4336,7 +4306,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def foo(x):
                     return x * x * x
 
-                inp = torch.rand([4], device=device)
+                inp = torch.rand([4], device="cuda")
                 out = foo(inp).detach()
                 out2 = foo(inp).detach()
 
@@ -4345,7 +4315,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 self.assertIn("x * x * x", repr(exc.exception))
 
-        def test_output_node_has_stack_traces_training(self, device):
+        def test_output_node_has_stack_traces_training(self):
             """Test that output_stack_traces on the output node provides
             stack traces even when a post-grad pass strips them from arg nodes
             in training mode (fwd/bwd graph split via partitioner)."""
@@ -4361,7 +4331,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def foo(x):
                     return x * x * x
 
-                inp = torch.rand([4], device=device, requires_grad=True)
+                inp = torch.rand([4], device="cuda", requires_grad=True)
                 # Complete fwd+bwd to compile both graphs
                 torch.compiler.cudagraph_mark_step_begin()
                 foo(inp).sum().backward()
@@ -4378,12 +4348,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertIn("x * x * x", repr(exc.exception))
 
         @unittest.skipIf(not torch.backends.cudnn.is_available(), "requires cudnn")
-        def test_conv_benchmark(self, device):
+        def test_conv_benchmark(self):
             with torch.backends.cudnn.flags(
                 enabled=True, benchmark=True, deterministic=False
             ):
-                m = torch.nn.Conv2d(5, 6, [3, 3]).to(device)
-                inp = torch.randn([2, 5, 16, 16]).to(device)
+                m = torch.nn.Conv2d(5, 6, [3, 3]).cuda()
+                inp = torch.randn([2, 5, 16, 16]).cuda()
 
                 @torch.compile()
                 def foo(m, inp):
@@ -4391,12 +4361,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 foo(m, inp)
 
-        def test_single_stream_use(self, device):
+        def test_single_stream_use(self):
             @torch.compile()
             def foo(x):
                 return (x * x * x).relu()
 
-            inp = torch.rand([4], device=device, requires_grad=True)
+            inp = torch.rand([4], device="cuda", requires_grad=True)
             streams = set()
             streams_init = {seg["stream"] for seg in get_all_cudagraph_segments()}
             for _ in range(4):
@@ -4410,7 +4380,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
         @torch._dynamo.config.patch("assume_static_by_default", False)
-        def test_dynamic_backward(self, device):
+        def test_dynamic_backward(self):
             def foo(x):
                 x = torch.cat([x, x])
                 return torch.addmm(x, x, x).relu(), x.size(0)
@@ -4436,13 +4406,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(g0, g1)
                 self.assertEqual(g0, g2)
 
-            inp = torch.randn(2, 4, device=device, requires_grad=True)
+            inp = torch.randn(2, 4, device="cuda", requires_grad=True)
             run_big_test(inp)
 
-            inp = torch.randn(3, 6, device=device, requires_grad=True)
+            inp = torch.randn(3, 6, device="cuda", requires_grad=True)
             run_big_test(inp)
 
-        def test_dynamic_warmup(self, device):
+        def test_dynamic_warmup(self):
             COUNTER = 0
 
             def f(inps):
@@ -4452,7 +4422,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 COUNTER += 1
                 return x * 2
 
-            x = torch.randn(2, device=device)
+            x = torch.randn(2, device="cuda")
             inp_list = [2, x]
             foo_cg = self.cudagraphify_impl(f, inp_list, ())
             foo_cg(inp_list)  # warmup
@@ -4461,14 +4431,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(COUNTER, 2)
 
             # Switching the size will require a warmup again
-            x = torch.randn(3, device=device)
+            x = torch.randn(3, device="cuda")
             inp_list = [3, x]
             foo_cg(inp_list)  # warmup
             foo_cg([3, x])  # record
             foo_cg([3, x])  # replay
             self.assertEqual(COUNTER, 4)
 
-        def test_mark_warmup_incomplete(self, device):
+        def test_mark_warmup_incomplete(self):
             mark_warmup_incomplete = torch.compiler.cudagraph_mark_warmup_incomplete
             mark_warmup_incomplete()
             self.assertIsNone(self.get_manager())
@@ -4478,7 +4448,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 inps.clear()
                 return (x + 1,)
 
-            x = torch.randn(2, device=device)
+            x = torch.randn(2, device="cuda")
             stable_cg = self.cudagraphify_impl(stable, [x], ())
             stable_out = stable_cg([x])
             manager = self.get_manager()
@@ -4523,7 +4493,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(manager.warmed_up_functions, warmed_functions)
             del out
 
-        def test_forward_generation(self, device):
+        def test_forward_generation(self):
             def foo(x):
                 return x * x * x
 
@@ -4532,7 +4502,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             foo_opt = torch.compile(foo)
             foo2_opt = torch.compile(foo2)
-            ones = torch.ones([4, 4], device=device, requires_grad=True)
+            ones = torch.ones([4, 4], device="cuda", requires_grad=True)
 
             out = foo_opt(ones)
             out2 = foo2_opt(out)
@@ -4554,17 +4524,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(self.get_manager().running_forwards_with_pending_backwards)
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
-        def test_warn_on_pending_backward(self, device):
+        def test_warn_on_pending_backward(self):
             @torch.compile
             def foo(x):
                 return x * x * x
 
-            out = foo(torch.rand([4, 4], device=device, requires_grad=True))
-            out = foo(torch.rand([4, 4], device=device, requires_grad=True))
+            out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
+            out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
 
             warnings.resetwarnings()
             with warnings.catch_warnings(record=True) as w:
-                out = foo(torch.rand([4, 4], device=device, requires_grad=True))
+                out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
 
             # Match substring only; scan all warnings in case another warning fires first.
             msgs = [str(x.message) for x in w]
@@ -4574,20 +4544,20 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             self.assertTrue(self.get_manager().new_graph_id().id == 0)
 
-        def test_mark_step(self, device):
+        def test_mark_step(self):
             @torch.compile
             def foo(x):
                 return x * x * x
 
             torch.compiler.cudagraph_mark_step_begin()
-            out = foo(torch.rand([4, 4], device=device, requires_grad=True))
+            out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
 
             torch.compiler.cudagraph_mark_step_begin()
-            out = foo(torch.rand([4, 4], device=device, requires_grad=True))
+            out = foo(torch.rand([4, 4], device="cuda", requires_grad=True))
             self.assertFalse(self.get_manager().new_graph_id().id == 0)
 
         @torch._dynamo.config.patch("capture_scalar_outputs", True)
-        def test_incompatible_cudagraph_ops_item(self, device):
+        def test_incompatible_cudagraph_ops_item(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x.item()
@@ -4603,8 +4573,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "torch._inductor.cudagraph_utils", "cudagraphs"
             )
             with scheduler_ctx(), utils_ctx():
-                self.assertEqual(foo(torch.tensor(3, device=device)), 3)
-                self.assertEqual(foo(torch.tensor(6, device=device)), 6)
+                self.assertEqual(foo(torch.tensor(3, device="cuda")), 3)
+                self.assertEqual(foo(torch.tensor(6, device="cuda")), 6)
 
             if config.graph_partition:
                 FileCheck().check(
@@ -4616,13 +4586,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ).run(utils_log_stream.getvalue())
 
         @torch._dynamo.config.patch("compiled_autograd", True)
-        def test_compiled_autograd_static_input_params(self, device):
+        def test_compiled_autograd_static_input_params(self):
             @torch.compile(mode="reduce-overhead")
             def bwd(loss):
                 loss.backward()
 
-            model = torch.nn.Linear(10, 10, bias=False, device=device)
-            x = torch.randn(10, 10, device=device)
+            model = torch.nn.Linear(10, 10, bias=False, device="cuda")
+            x = torch.randn(10, 10, device="cuda")
             for _ in range(5):
                 out = model(x)
                 bwd(out.sum())
@@ -4636,7 +4606,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
 
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
-        def test_incompatible_cudagraph_ops_nonzero(self, device):
+        def test_incompatible_cudagraph_ops_nonzero(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x.nonzero()
@@ -4649,11 +4619,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             with scheduler_ctx(), utils_ctx():
                 self.assertEqual(
-                    foo(torch.tensor([1, 0, 2], device=device)),
+                    foo(torch.tensor([1, 0, 2], device="cuda")),
                     torch.tensor([[0], [2]]),
                 )
                 self.assertEqual(
-                    foo(torch.tensor([1, 0, 0], device=device)), torch.tensor([[0]])
+                    foo(torch.tensor([1, 0, 0], device="cuda")), torch.tensor([[0]])
                 )
 
             if config.graph_partition:
@@ -4666,15 +4636,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ).run(utils_log_stream.getvalue())
 
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
-        def test_incompatible_cudagraph_ops_nonzero_graph_breaks(self, device):
+        def test_incompatible_cudagraph_ops_nonzero_graph_breaks(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 y = x.nonzero()  # skip
                 torch._dynamo.graph_break()
                 return y.nonzero()  # skip 2 times (due to recompile)
 
-            foo(torch.tensor([1, 0, 2], device=device))
-            foo(torch.tensor([1, 0, 0], device=device))
+            foo(torch.tensor([1, 0, 2], device="cuda"))
+            foo(torch.tensor([1, 0, 0], device="cuda"))
 
             if config.graph_partition:
                 self.assertEqual(counters["inductor"]["cudagraph_partitions"], 0)
@@ -4683,7 +4653,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(counters["inductor"]["cudagraph_skips"], 3)
 
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
-        def test_incompatible_cudagraph_ops_nonzero_backend(self, device):
+        def test_incompatible_cudagraph_ops_nonzero_backend(self):
             @torch.compile(backend="cudagraphs")
             def foo(x):
                 return x.nonzero()
@@ -4693,11 +4663,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             with ctx():
                 self.assertEqual(
-                    foo(torch.tensor([1, 0, 2], device=device)),
+                    foo(torch.tensor([1, 0, 2], device="cuda")),
                     torch.tensor([[0], [2]]),
                 )
                 self.assertEqual(
-                    foo(torch.tensor([1, 0, 0], device=device)), torch.tensor([[0]])
+                    foo(torch.tensor([1, 0, 0], device="cuda")), torch.tensor([[0]])
                 )
 
             FileCheck().check(
@@ -4707,7 +4677,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._dynamo.config.patch("capture_dynamic_output_shape_ops", True)
         @torch._inductor.config.patch({"cpp_wrapper": True, "graph_partition": True})
-        def test_skip_cpp_wrapper(self, device):
+        def test_skip_cpp_wrapper(self):
             def foo(x):
                 return x + 1
 
@@ -4717,7 +4687,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "torch._inductor.cudagraph_utils", "cudagraphs"
             )
             with ctx():
-                t = torch.rand([32], device=device)
+                t = torch.rand([32], device="cuda")
                 self.assertEqual(foo(t), foo_c(t))
 
             FileCheck().check(
@@ -4728,7 +4698,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @parametrize("cudagraphs", [False, True])
         @parametrize("wrapper", ["cpp_wrapper", "fx_wrapper"])
         @torch._inductor.config.patch("graph_partition", True)
-        def test_wrapper_refuses_override_cudagraphs(self, device, cudagraphs, wrapper):
+        def test_wrapper_refuses_override_cudagraphs(self, cudagraphs, wrapper):
             # An annotation must not undo the wrapper's refusal. Ignoring it is
             # a warning, but only a refused triton.cudagraphs=True counts as a skip.
             @torch._dynamo.override_cudagraphs(fwd=True)
@@ -4745,7 +4715,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertLogs("torch._inductor.compile_fx", "WARNING") as warned,
             ):
                 for _ in range(3):
-                    t = torch.rand([32], device=device)
+                    t = torch.rand([32], device="cuda")
                     self.assertEqual(foo(t), foo_c(t))
 
             skip_reason = (
@@ -4764,28 +4734,28 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             {"graph_partition": True, "triton.cudagraphs": True}
         )
-        def test_annotation_disable_skips_cudagraph_partitions(self, device):
+        def test_annotation_disable_skips_cudagraph_partitions(self):
             # override_cudagraphs(fwd=False) turns capture off for this compile
             # only, so its lowering must not split the graph for CUDA Graphs.
             @torch._dynamo.override_cudagraphs(fwd=False)
             def foo(x):
                 return x.sin() + 1
 
-            x = torch.rand([32], device=device)
+            x = torch.rand([32], device="cuda")
             out, (code,) = run_and_get_code(torch.compile(foo), x)
             self.assertEqual(out, foo(x))
             self.assertNotIn("def partition_0", code)
             self.assertIsNone(self.get_manager())
 
-        def test_storage_access_error(self, device):
-            x = torch.rand([4], device=device)
+        def test_storage_access_error(self):
+            x = torch.rand([4], device="cuda")
             torch._C._set_storage_access_error_msg(x, "custom error msg")
 
             with self.assertRaisesRegex(Exception, "custom error msg"):
                 device = x.untyped_storage()
 
-        def test_clear_storage_data_ptr_access_error(self, device):
-            x = torch.rand([4], device=device)
+        def test_clear_storage_data_ptr_access_error(self):
+            x = torch.rand([4], device="cuda")
             storage = x.untyped_storage()
             storage_ptr = storage.data_ptr()
             storage_impl_ptr = storage._cdata
@@ -4803,19 +4773,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # Should not raise
             storage.data_ptr()
 
-        def test_side_stream_memory_allocation(self, device):
+        def test_side_stream_memory_allocation(self):
+            device = f"cuda:{self.device_idx}"
+
             def multi_stream_allocation(args):
-                side_stream = torch.get_device_module(device).Stream()
-                side_stream.wait_stream(
-                    torch.get_device_module(device).current_stream()
-                )
-                with torch.get_device_module(device).stream(side_stream):
+                side_stream = torch.cuda.Stream()
+                side_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side_stream):
                     side_stream_buffer = torch.ones(
                         *args, device=device, dtype=torch.float32
                     )
-                torch.get_device_module(device).current_stream().wait_stream(
-                    side_stream
-                )
+                torch.cuda.current_stream().wait_stream(side_stream)
 
                 main_stream_buffer = torch.ones(
                     *args, device=device, dtype=torch.float32
@@ -4863,8 +4831,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(exp_grad, compiled_grad)
 
         def run_static_input_param_test(self, fn_eager, num_graphs):
-            device = self.device_type
-            with torch.device(device):
+            with torch.device("cuda"):
                 fn_compiled = torch.compile(fn_eager, mode="reduce-overhead")
 
                 p1 = torch.nn.Parameter(torch.rand([2, 2]))
@@ -4879,8 +4846,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 self.assertEqual(self.get_manager().new_graph_id().id, num_graphs)
 
         def _module_test(self, mod, name="weight", param_wrapping=True):
-            device = self.device_type
-            with torch.device(device):
+            with torch.device("cuda"):
 
                 def fn(x, mod):
                     return mod(x)
@@ -4926,25 +4892,25 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.run_static_input_param_test(fn, 4)
 
         @torch._dynamo.config.patch("error_on_recompile", True)
-        def test_multi_dispatch_single_compile_builtin_module(self, device):
+        def test_multi_dispatch_single_compile_builtin_module(self):
             # Verify that we don't recompile when changing the param of a builtin module
             # and that we record another cudagraph
             # Note: Linear is a builtin module so we enable that config setting above
-            self._module_test(torch.nn.Linear(2, 3, device=device))
+            self._module_test(torch.nn.Linear(2, 3, device="cuda"))
 
         @torch._dynamo.config.patch("error_on_recompile", True)
-        def test_multi_dispatch_single_compile_builtin_module_buffers(self, device):
+        def test_multi_dispatch_single_compile_builtin_module_buffers(self):
             # Verify that we don't recompile when changing the buffer of a builtin module
             # and that we record another cudagraph
             self._module_test(
-                torch.nn.BatchNorm1d(2, device=device),
+                torch.nn.BatchNorm1d(2, device="cuda"),
                 name="running_mean",
                 param_wrapping=False,
             )
 
         @torch._inductor.config.patch("triton.cudagraphs", True)
         @torch._dynamo.config.patch("error_on_recompile", True)
-        def test_multi_dispatch_custom_module(self, device):
+        def test_multi_dispatch_custom_module(self):
             # Test that we can correctly dispatch multiple graphs
             # if params of a custom module change
             class TestModule(torch.nn.Module):
@@ -4956,11 +4922,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     return self.weight * x
 
             self._module_test(
-                TestModule(torch.nn.Parameter(torch.rand([2, 2], device=device)))
+                TestModule(torch.nn.Parameter(torch.rand([2, 2], device="cuda")))
             )
 
         @torch._dynamo.config.patch("error_on_recompile", True)
-        def test_multi_dispatch_custom_module_buffer(self, device):
+        def test_multi_dispatch_custom_module_buffer(self):
             # Test that we can correctly dispatch multiple graphs
             # if buffers of a custom module change
             class TestModule(torch.nn.Module):
@@ -4974,8 +4940,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             self._module_test(
                 TestModule(
-                    torch.nn.Parameter(torch.rand([2, 2], device=device)),
-                    torch.rand([2, 2], device=device),
+                    torch.nn.Parameter(torch.rand([2, 2], device="cuda")),
+                    torch.rand([2, 2], device="cuda"),
                 ),
                 name="buf",
                 param_wrapping=False,
@@ -5035,7 +5001,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._dynamo.config.patch("error_on_recompile", True)
         @torch._inductor.config.patch("triton.cudagraph_unexpected_rerecord_limit", 1)
-        def test_param_ptr_churn_does_not_count_toward_rerecord_limit(self, device):
+        def test_param_ptr_churn_does_not_count_toward_rerecord_limit(self):
             # Distinct nn parameter pointers across calls trigger
             # StaticInputIdxMismatch each time. Those mismatches re-record but
             # must not count against cudagraph_unexpected_rerecord_limit, since
@@ -5043,7 +5009,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def fn(x, y):
                 return x * y
 
-            with torch.device(device):
+            with torch.device("cuda"):
                 fn_compiled = torch.compile(fn, mode="reduce-overhead")
                 # Burn through more distinct params than the limit (1) allows
                 # if they were counted.
@@ -5059,7 +5025,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     self.assertEqual(count, 0)
 
         @torch._dynamo.config.patch("error_on_recompile", True)
-        def test_no_rerecord_with_mark_static_address(self, device):
+        def test_no_rerecord_with_mark_static_address(self):
             class Mod(torch.nn.Module):
                 def __init__(self):
                     super().__init__()
@@ -5068,12 +5034,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def forward(self, x):
                     return self.linear(x)
 
-            mod = Mod().to(device)
+            mod = Mod().cuda()
 
             def fn_eager(x, marked_static_y):
                 return torch.cos(x) + mod(marked_static_y)
 
-            with torch.device(device):
+            with torch.device("cuda"):
                 fn_compiled = torch.compile(fn_eager, mode="reduce-overhead")
 
                 # y is marked static
@@ -5091,7 +5057,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 # One forward and one backward
                 self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
-        def test_cudagraph_annotation_disable(self, device):
+        def test_cudagraph_annotation_disable(self):
             @torch._dynamo.override_cudagraphs(fwd=False, bwd=False)
             def helper(x):
                 return x + 1
@@ -5099,14 +5065,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def fn(x):
                 return helper(x)
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             fn_compiled = torch.compile(fn, mode="reduce-overhead")
             result = fn_compiled(inp)
 
             self.assertEqual(result, inp + 1)
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_disable_fwd_bwd(self, device):
+        def test_cudagraph_annotation_disable_fwd_bwd(self):
             @torch._dynamo.override_cudagraphs(fwd=False, bwd=False)
             def helper(x):
                 return (x * x).sin()
@@ -5114,7 +5080,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def fn(x):
                 return helper(x)
 
-            inp = torch.randn(4, 4, device=device, requires_grad=True)
+            inp = torch.randn(4, 4, device="cuda", requires_grad=True)
             fn_compiled = torch.compile(fn, mode="reduce-overhead")
             out = fn_compiled(inp)
             out.sum().backward()
@@ -5122,7 +5088,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(out, inp.detach().pow(2).sin())
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_disable_bwd_only(self, device):
+        def test_cudagraph_annotation_disable_bwd_only(self):
             @torch._dynamo.override_cudagraphs(bwd=False)
             def helper(x):
                 return (x * x).sin()
@@ -5134,7 +5100,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             # Run forward+backward pair for cudagraph warmup and recording
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device, requires_grad=True)
+                inp = torch.randn(4, 4, device="cuda", requires_grad=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 out = fn_compiled(inp)
                 out.sum().backward()
@@ -5145,74 +5111,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # One graph for forward (backward is disabled)
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
-        @torch._functorch.config.patch("enable_autograd_cache", True)
-        @torch._inductor.config.patch("fx_graph_cache", True)
-        @torch._inductor.config.patch("fx_graph_remote_cache", False)
-        @torch._dynamo.config.patch("specialize_float", True)
-        def test_cudagraph_annotation_disable_bwd_only_cache_hit(self, device):
-            # A cache hit gives the backward a cudagraphs box of its own, as the
-            # compile did.
-            @torch._dynamo.override_cudagraphs(bwd=False)
-            def helper(x):
-                return (x * x).sin()
-
-            def fn(x):
-                return helper(x)
-
-            AOTAutogradCache.clear()
-            for hits in (0, 1):
-                torch._dynamo.reset()
-                counters.clear()
-                fn_compiled = torch.compile(fn, mode="reduce-overhead")
-                for _ in range(3):
-                    inp = torch.randn(4, 4, device=device, requires_grad=True)
-                    torch.compiler.cudagraph_mark_step_begin()
-                    out = fn_compiled(inp)
-                    out.sum().backward()
-                self.assertEqual(out, inp.detach().pow(2).sin())
-                self.assertEqual(inp.grad, 2 * inp.detach() * inp.detach().pow(2).cos())
-                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits)
-                # The override is reported once, on a hit as on a compile.
-                self.assertEqual(counters["inductor"]["cudagraph_skips"], 1)
-                # One graph for forward (backward is disabled)
-                self.assertEqual(self.get_manager().new_graph_id().id, 1)
-
-        @torch._functorch.config.patch("enable_autograd_cache", True)
-        @torch._inductor.config.patch("fx_graph_cache", True)
-        @torch._inductor.config.patch("fx_graph_remote_cache", False)
-        @torch._dynamo.config.patch("specialize_float", True)
-        @parametrize("overridden_first", (True, False))
-        def test_cudagraph_annotation_disable_bwd_only_cache_key(
-            self, device, overridden_first
-        ):
-            # A backward kept out and one that was not are different cache
-            # entries: neither compile is served the other's.
-            def helper(x):
-                return (x * x).sin()
-
-            overridden = torch._dynamo.override_cudagraphs(bwd=False)(helper)
-
-            AOTAutogradCache.clear()
-            for override in (overridden_first, not overridden_first):
-                torch._dynamo.reset()
-                counters.clear()
-
-                def fn(x):
-                    return overridden(x) if override else helper(x)
-
-                fn_compiled = torch.compile(fn, mode="reduce-overhead")
-                for _ in range(3):
-                    inp = torch.randn(4, 4, device=device, requires_grad=True)
-                    torch.compiler.cudagraph_mark_step_begin()
-                    out = fn_compiled(inp)
-                    out.sum().backward()
-                self.assertEqual(inp.grad, 2 * inp.detach() * inp.detach().pow(2).cos())
-                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
-                # The backward is a CUDA graph unless the override keeps it out.
-                graphs = 1 if override else 2
-                self.assertEqual(self.get_manager().new_graph_id().id, graphs)
-
-        def test_cudagraph_annotation_disable_fwd_only(self, device):
+        def test_cudagraph_annotation_disable_fwd_only(self):
             @torch._dynamo.override_cudagraphs(fwd=False)
             def helper(x):
                 return (x * x).sin()
@@ -5220,7 +5119,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def fn(x):
                 return helper(x)
 
-            inp = torch.randn(4, 4, device=device, requires_grad=True)
+            inp = torch.randn(4, 4, device="cuda", requires_grad=True)
             fn_compiled = torch.compile(fn, mode="reduce-overhead")
             out = fn_compiled(inp)
             out.sum().backward()
@@ -5229,7 +5128,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # fwd override also disables bwd since the BoxedBool is shared
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_graph_break_selective(self, device):
+        def test_cudagraph_annotation_graph_break_selective(self):
             """Annotated function only disables cudagraphs for graph segments
             that inline it. Other segments after a graph break are unaffected."""
 
@@ -5248,7 +5147,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 w = disabled_fn(z)
                 return w
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             # Warmup + record
             out = compiled(inp)
@@ -5259,7 +5158,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # Only g2 uses cudagraphs (1 graph recorded)
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
-        def test_cudagraph_annotation_multiple_functions(self, device):
+        def test_cudagraph_annotation_multiple_functions(self):
             """Multiple annotated functions each disable their containing graph."""
 
             @torch._dynamo.override_cudagraphs(fwd=False, bwd=False)
@@ -5276,7 +5175,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 z = no_cg_mul(y)
                 return z
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             out = compiled(inp)
             out = compiled(inp)
@@ -5286,7 +5185,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # Both segments disabled, no cudagraphs
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_deeply_nested(self, device):
+        def test_cudagraph_annotation_deeply_nested(self):
             """Annotation on an innermost function propagates through
             nested inlining to disable cudagraphs for the whole graph."""
 
@@ -5303,14 +5202,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def model(x):
                 return outer(x)
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             out = compiled(inp)
 
             self.assertEqual(out, ((inp + 1) * 2).sin())
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_context_manager(self, device):
+        def test_cudagraph_annotation_context_manager(self):
             """Context manager disables cudagraphs for all graphs within block,
             including across graph breaks."""
 
@@ -5324,7 +5223,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 torch._dynamo.graph_break()
                 return w + 3  # g4: outside context, cudagraphs ON
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             out = compiled(inp)
             out = compiled(inp)
@@ -5334,7 +5233,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # g1 and g4 use cudagraphs (2 graphs recorded)
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
-        def test_cudagraph_annotation_module_forward(self, device):
+        def test_cudagraph_annotation_module_forward(self):
             """Annotation on a module's forward method disables cudagraphs
             when that module is called inside a compiled function."""
 
@@ -5343,14 +5242,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def forward(self, x):
                     return x + 1
 
-            mod = MyModule().to(device)
+            mod = MyModule().cuda()
 
             def model(x):
                 # g1: mod.forward has annotation -> cudagraphs OFF
                 y = mod(x)
                 return y * 2
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             out = compiled(inp)
             out = compiled(inp)
@@ -5359,7 +5258,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertIsNone(self.get_manager())
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable(self, device):
+        def test_cudagraph_annotation_enable(self):
             """override_cudagraphs(fwd=True, bwd=True) force-enables cudagraphs
             even when config.triton.cudagraphs is False."""
 
@@ -5373,7 +5272,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             fn_compiled = torch.compile(fn)
 
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device)
+                inp = torch.randn(4, 4, device="cuda")
                 torch.compiler.cudagraph_mark_step_begin()
                 out = fn_compiled(inp)
 
@@ -5385,7 +5284,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             {"triton.cudagraphs": False, "graph_partition": True}
         )
-        def test_cudagraph_annotation_enable_with_compile_options(self, device, bwd):
+        def test_cudagraph_annotation_enable_with_compile_options(self, bwd):
             """override_cudagraphs(fwd=True) still enables cudagraphs, and graph
             partition still splits off the CPU op, when torch.compile is given
             options={"triton.cudagraphs": False}. bwd=False keeps backward out."""
@@ -5400,7 +5299,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             fn_compiled = torch.compile(fn, options={"triton.cudagraphs": False})
 
             for _ in range(3):
-                x = torch.randn(4, 4, device=device, requires_grad=True)
+                x = torch.randn(4, 4, device="cuda", requires_grad=True)
                 y = torch.randn(4)
                 torch.compiler.cudagraph_mark_step_begin()
                 out = fn_compiled(x, y)
@@ -5416,7 +5315,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             {"triton.cudagraphs": False, "graph_partition": True, "freezing": True}
         )
-        def test_cudagraph_annotation_enable_freezing(self, device):
+        def test_cudagraph_annotation_enable_freezing(self):
             """override_cudagraphs(fwd=True) enables cudagraphs, and graph
             partition splits off the CPU op, on the freezing inference path."""
 
@@ -5427,7 +5326,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.param = torch.nn.Parameter(torch.randn(4, 4, device=device))
+                    self.param = torch.nn.Parameter(torch.randn(4, 4, device="cuda"))
 
                 def forward(self, x, y):
                     return helper(x, self.param, y)
@@ -5437,7 +5336,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with torch.no_grad():
                 for _ in range(3):
-                    x = torch.randn(4, 4, device=device)
+                    x = torch.randn(4, 4, device="cuda")
                     y = torch.randn(4)
                     torch.compiler.cudagraph_mark_step_begin()
                     out = mod_compiled(x, y)
@@ -5448,7 +5347,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable_fwd_bwd(self, device):
+        def test_cudagraph_annotation_enable_fwd_bwd(self):
             """override_cudagraphs(fwd=True, bwd=True) force-enables cudagraphs
             for both forward and backward when config disables them."""
 
@@ -5462,7 +5361,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             fn_compiled = torch.compile(fn)
 
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device, requires_grad=True)
+                inp = torch.randn(4, 4, device="cuda", requires_grad=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 out = fn_compiled(inp)
                 out.sum().backward()
@@ -5473,7 +5372,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable_fwd_only(self, device):
+        def test_cudagraph_annotation_enable_fwd_only(self):
             """override_cudagraphs(fwd=True) force-enables cudagraphs for
             forward. Backward is also enabled since the BoxedBool is shared."""
 
@@ -5487,7 +5386,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             fn_compiled = torch.compile(fn)
 
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device, requires_grad=True)
+                inp = torch.randn(4, 4, device="cuda", requires_grad=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 out = fn_compiled(inp)
                 out.sum().backward()
@@ -5501,14 +5400,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             {"triton.cudagraphs": False, "graph_partition": True, "freezing": True}
         )
         @dynamo_config.patch(capture_dynamic_output_shape_ops=True)
-        def test_cudagraph_annotation_enable_freezing_nonzero(self, device):
+        def test_cudagraph_annotation_enable_freezing_nonzero(self):
             """override_cudagraphs(fwd=True) applies to a frozen inference graph
             as to any other: the nonzero is split off into call() and the
             linear's partition is captured."""
 
             import torch._inductor.compile_fx as compile_fx
 
-            mod = nn.Linear(8, 8).to(device).eval()
+            mod = nn.Linear(8, 8).cuda().eval()
 
             @torch._dynamo.override_cudagraphs(fwd=True)
             def fn(x):
@@ -5524,11 +5423,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     wraps=compile_fx.fw_compiler_freezing,
                 ) as freezing_spy,
             ):
-                inp = torch.randn(4, 8, device=device)
+                inp = torch.randn(4, 8, device="cuda")
                 out, (code,) = run_and_get_code(fn_compiled, inp)
                 self.assertEqual(out, fn(inp))
                 for _ in range(2):
-                    inp = torch.randn(4, 8, device=device)
+                    inp = torch.randn(4, 8, device="cuda")
                     self.assertEqual(fn_compiled(inp), fn(inp))
 
             self.assertEqual(freezing_spy.call_count, 1)
@@ -5540,7 +5439,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable_context_manager(self, device):
+        def test_cudagraph_annotation_enable_context_manager(self):
             """Context manager force-enables cudagraphs for segments within
             the block when config disables them."""
 
@@ -5556,7 +5455,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             compiled = torch.compile(model)
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device)
+                inp = torch.randn(4, 4, device="cuda")
                 torch.compiler.cudagraph_mark_step_begin()
                 out = compiled(inp)
 
@@ -5566,7 +5465,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable_nested_callee_graph_break(self, device):
+        def test_cudagraph_annotation_enable_nested_callee_graph_break(self):
             """Context manager enables cudagraphs across a graph break that
             occurs inside a nested callee, even though the `with` block lives
             in the caller's frame and the callee is compiled as a separate
@@ -5583,7 +5482,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             compiled = torch.compile(model)
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device)
+                inp = torch.randn(4, 4, device="cuda")
                 torch.compiler.cudagraph_mark_step_begin()
                 out = compiled(inp)
 
@@ -5593,7 +5492,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_cudagraph_annotation_enable_module_forward_graph_break(self, device):
+        def test_cudagraph_annotation_enable_module_forward_graph_break(self):
             """Decorator on a module's forward enables cudagraphs for every
             segment even when the forward contains a graph break (the forward
             is compiled as a separate frame from its caller)."""
@@ -5605,14 +5504,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     torch._dynamo.graph_break()
                     return y * 2  # segment 2 -> cudagraphs
 
-            mod = MyModule().to(device)
+            mod = MyModule().cuda()
 
             def model(x):
                 return mod(x)
 
             compiled = torch.compile(model)
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device)
+                inp = torch.randn(4, 4, device="cuda")
                 torch.compiler.cudagraph_mark_step_begin()
                 out = compiled(inp)
 
@@ -5620,7 +5519,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertIsNotNone(self.get_manager())
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
-        def test_cudagraph_annotation_disable_nested_callee_graph_break(self, device):
+        def test_cudagraph_annotation_disable_nested_callee_graph_break(self):
             """Context manager disables cudagraphs across a graph break inside a
             nested callee compiled as a separate frame, even though the default
             (reduce-overhead) config would otherwise record cudagraphs."""
@@ -5634,7 +5533,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 with torch._dynamo.override_cudagraphs(fwd=False, bwd=False):
                     return callee(x)
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
             compiled = torch.compile(model, mode="reduce-overhead")
             out = compiled(inp)
 
@@ -5642,9 +5541,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # No callee segment is recorded despite reduce-overhead default.
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_annotation_disable_bwd_nested_callee_graph_break(
-            self, device
-        ):
+        def test_cudagraph_annotation_disable_bwd_nested_callee_graph_break(self):
             """Asymmetric override (fwd=True, bwd=False) propagates across a
             graph break in a separately-compiled callee: both forward segments
             record cudagraphs while the backward is disabled."""
@@ -5660,7 +5557,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             compiled = torch.compile(model, mode="reduce-overhead")
             for _ in range(3):
-                inp = torch.randn(4, 4, device=device, requires_grad=True)
+                inp = torch.randn(4, 4, device="cuda", requires_grad=True)
                 torch.compiler.cudagraph_mark_step_begin()
                 out = compiled(inp)
                 out.sum().backward()
@@ -5671,14 +5568,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # matching the forward-only count of the enable variant above.
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
-        def test_cudagraph_min_partition_size_skip_small(self, device):
+        def test_cudagraph_min_partition_size_skip_small(self):
             """Partitions with fewer kernels than the threshold are skipped."""
 
             # Simple function with few kernels
             def fn(x):
                 return x * 2
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
 
             # Set threshold high enough to skip this simple function
             with torch._inductor.config.patch(
@@ -5692,7 +5589,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             # Partition was too small, so no cudagraph recorded
             self.assertIsNone(self.get_manager())
 
-        def test_cudagraph_min_partition_size_allow_large(self, device):
+        def test_cudagraph_min_partition_size_allow_large(self):
             """Partitions with enough kernels pass the threshold."""
 
             # Function with multiple operations -> more kernels
@@ -5704,7 +5601,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y = y * x
                 return y @ y
 
-            inp = torch.randn(4, 4, device=device)
+            inp = torch.randn(4, 4, device="cuda")
 
             # Set threshold low enough to allow this function
             with torch._inductor.config.patch(
@@ -5718,11 +5615,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertIsNotNone(self.get_manager())
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
-        def test_tensor_constant_mutation(self, device):
+        def test_tensor_constant_mutation(self):
             class Foo(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.tensor_constant = torch.ones((2, 3), device=device)
+                    self.tensor_constant = torch.ones((2, 3), device="cuda")
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     self.tensor_constant += 1
@@ -5730,18 +5627,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             foo = Foo()
             foo = torch.compile(foo, mode="reduce-overhead")
-            inp = torch.rand((2, 3), device=device)
+            inp = torch.rand((2, 3), device="cuda")
             for _ in range(3):
                 foo(inp)
 
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
-        def test_rerecord_if_static_input_address_changed(self, device):
+        def test_rerecord_if_static_input_address_changed(self):
             # By setting triton.cudagraph_support_input_mutation=True, we force re-record
             # if static tensor addresses changed.
             class Goo(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(2, 2, device=device)
+                    self.linear = torch.nn.Linear(2, 2, device="cuda")
 
                 def forward(self, x) -> torch.Tensor:
                     return self.linear(x)
@@ -5750,24 +5647,24 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def __init__(self) -> None:
                     super().__init__()
                     self.register_buffer(
-                        "static_tensor", torch.zeros((2, 2), device=device)
+                        "static_tensor", torch.zeros((2, 2), device="cuda")
                     )
                     self.goo = Goo()
 
                 def forward(self, x) -> torch.Tensor:
-                    self.static_tensor.add_(torch.ones((2, 2), device=device))
+                    self.static_tensor.add_(torch.ones((2, 2), device="cuda"))
                     return self.static_tensor + x + self.goo(x)
 
             foo = Foo()
             foo = torch.compile(foo, mode="reduce-overhead")
-            inp = torch.rand((2, 2), device=device)
+            inp = torch.rand((2, 2), device="cuda")
 
             for _ in range(3):
                 foo(inp)
 
             # mutates static input tensors' addresses
-            foo.static_tensor = torch.ones((2, 2), device=device)
-            foo.goo.linear.bias = torch.nn.Parameter(torch.ones((2,), device=device))
+            foo.static_tensor = torch.ones((2, 2), device="cuda")
+            foo.goo.linear.bias = torch.nn.Parameter(torch.ones((2,), device="cuda"))
 
             for _ in range(3):
                 foo(inp)
@@ -5777,11 +5674,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_dynamic_shape_rerecord_limit", 2
         )
-        def test_dynamic_shape_rerecord_limit_stops_recording_new_shapes(self, device):
+        def test_dynamic_shape_rerecord_limit_stops_recording_new_shapes(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(3, 3, device=device)
+                    self.linear = torch.nn.Linear(3, 3, device="cuda")
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     return self.linear(x)
@@ -5792,7 +5689,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled = torch.compile(mod, mode="reduce-overhead", dynamic=True)
 
             inps = [
-                torch.rand((batch_size, 3), device=device)
+                torch.rand((batch_size, 3), device="cuda")
                 for batch_size in (10, 20, 30, 40)
             ]
             # warning_once caches globally on its args; clear it so this test
@@ -5823,12 +5720,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             "triton.cudagraph_dynamic_shape_rerecord_limit", 2
         )
-        def test_dynamic_shape_rerecord_limit_training(self, device):
-            mod = torch.nn.Linear(3, 3, device=device)
+        def test_dynamic_shape_rerecord_limit_training(self):
+            mod = torch.nn.Linear(3, 3, device="cuda")
             compiled = torch.compile(mod, mode="reduce-overhead", dynamic=True)
 
             def inp(batch_size):
-                return torch.rand((batch_size, 3), device=device)
+                return torch.rand((batch_size, 3), device="cuda")
 
             torch._logging._internal.warning_once.cache_clear()
             log_stream, ctx = logs_to_string(
@@ -5862,17 +5759,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             FileCheck().check(f"forward {msg}").check(f"backward {msg}").run(logs)
 
         @torch._inductor.config.patch("triton.cudagraph_dynamic_shape_warn_limit", 1)
-        def test_skip_if_dynamic_shape_limit_reached1(self, device):
+        def test_skip_if_dynamic_shape_limit_reached1(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(3, 3, device=device)
+                    self.linear = torch.nn.Linear(3, 3, device="cuda")
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     return self.linear(x)
 
             def iter(batch_size: int, mod: torch.nn.Module):
-                x = torch.rand((batch_size, 3), device=device)
+                x = torch.rand((batch_size, 3), device="cuda")
                 for _ in range(3):
                     mod(x)
 
@@ -5897,12 +5794,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
 
         @torch._inductor.config.patch("triton.cudagraph_dynamic_shape_warn_limit", 1)
-        def test_skip_if_dynamic_shape_limit_reached2(self, device):
+        def test_skip_if_dynamic_shape_limit_reached2(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
                     self.attn = torch.nn.MultiheadAttention(
-                        embed_dim=3, num_heads=3, device=device
+                        embed_dim=3, num_heads=3, device="cuda"
                     )
 
                 def forward(
@@ -5913,9 +5810,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             mod = torch.compile(Mod(), mode="reduce-overhead")
 
             def iter(batch_size: int, length: int):
-                q = torch.rand((batch_size, length, 3), device=device)
-                k = torch.rand((batch_size, length, 3), device=device)
-                v = torch.rand((batch_size, length, 3), device=device)
+                q = torch.rand((batch_size, length, 3), device="cuda")
+                k = torch.rand((batch_size, length, 3), device="cuda")
+                v = torch.rand((batch_size, length, 3), device="cuda")
                 for _ in range(3):
                     mod(q, k, v)
 
@@ -5939,17 +5836,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
 
         @torch._inductor.config.patch("triton.cudagraph_dynamic_shape_warn_limit", 1)
-        def test_warn_once_if_dynamic_shape_limit_reached(self, device):
+        def test_warn_once_if_dynamic_shape_limit_reached(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(3, 3, device=device)
+                    self.linear = torch.nn.Linear(3, 3, device="cuda")
 
                 def forward(self, x: torch.Tensor) -> torch.Tensor:
                     return self.linear(x)
 
             def iter(batch_size: int, mod: torch.nn.Module):
-                x = torch.rand((batch_size, 3), device=device)
+                x = torch.rand((batch_size, 3), device="cuda")
                 for _ in range(3):
                     mod(x)
 
@@ -5976,39 +5873,39 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
 
         @torch._inductor.config.patch("cpp_wrapper", 1)
-        def test_cpp_wrapper(self, device):
+        def test_cpp_wrapper(self):
             def f(x):
                 return torch.sin(x)
 
             compiled = torch.compile(f, mode="reduce-overhead")
-            example_input = torch.randn(10, device=device)
+            example_input = torch.randn(10, device="cuda")
             compiled_result = self.run_twc(compiled, example_input)
             eager_result = f(example_input)
             self.assertEqual(compiled_result, eager_result)
 
         # cpp_wrapper skips cudagraphs with graph partitioning on.
         @torch._inductor.config.patch({"cpp_wrapper": True, "graph_partition": False})
-        def test_cpp_wrapper_cpu_constant(self, device):
+        def test_cpp_wrapper_cpu_constant(self):
             # The CPU constant is folded into a CUDA constant, so nothing runs
             # on the CPU and the graph is still captured.
             def f(x):
                 return x + torch.arange(16.0).view(4, 4).to(x.device)
 
             compiled = torch.compile(f, mode="reduce-overhead")
-            x = torch.randn(4, 4, device=device)
+            x = torch.randn(4, 4, device="cuda")
             self.assertEqual(self.run_twc(compiled, x), f(x))
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition(self, device):
+        def test_graph_partition(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.cuda()
 
-            x, y = [torch.randn(2, 2, device=device) for _ in range(2)]
+            x, y = [torch.randn(2, 2, device="cuda") for _ in range(2)]
             x_cloned, y_cloned = [tmp.clone() for tmp in [x, y]]
             eager_out = f(x, y)
 
@@ -6023,16 +5920,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @parametrize("split", (False, True))
-        def test_graph_partition_input_asserts(self, device, split):
+        def test_graph_partition_input_asserts(self, split):
             def f(x, y, c):
                 a = x.sin()
                 if split:
-                    a = (a.cpu() + c).to(device)
+                    a = (a.cpu() + c).cuda()
                 return (a * y,)
 
             inps = [
-                torch.randn(8, 8, device=device),
-                torch.randn(8, 8, device=device),
+                torch.randn(8, 8, device="cuda"),
+                torch.randn(8, 8, device="cuda"),
                 torch.randn(8, 8),
             ]
             out, (code,) = run_and_get_code(
@@ -6082,14 +5979,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @lowering.force_fallback(torch.ops.prims.device_put.default)
-        def test_graph_partition_device_put_fallback(self, device):
+        def test_graph_partition_device_put_fallback(self):
             def f(x):
-                return (x + 1).cpu().to(device)
+                return (x + 1).cpu().cuda()
 
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             for i in range(3):
-                x = torch.full((2,), i, dtype=torch.int32, device=device)
+                x = torch.full((2,), i, dtype=torch.int32, device="cuda")
                 eager_out = f(x)
                 compiled_out = compiled_f(x)
                 self.assertEqual(eager_out, compiled_out)
@@ -6099,19 +5996,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cross_device_custom_op_fallback(self, device):
-            device = torch.device(device)
+        def test_graph_partition_cross_device_custom_op_fallback(self):
+            device = torch.device("cuda", self.device_idx)
 
-            @torch.library.custom_op("mylib::cpu_to_device", mutates_args=())
-            def cpu_to_device(x: torch.Tensor) -> torch.Tensor:
+            @torch.library.custom_op("mylib::cpu_to_cuda", mutates_args=())
+            def cpu_to_cuda(x: torch.Tensor) -> torch.Tensor:
                 return x.to(device)
 
-            @cpu_to_device.register_fake
+            @cpu_to_cuda.register_fake
             def _(x):
                 return torch.empty_like(x, device=device)
 
             def f(x):
-                return cpu_to_device(x) + 1
+                return cpu_to_cuda(x) + 1
 
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
@@ -6121,37 +6018,37 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 compiled_out = compiled_f(x)
                 self.assertEqual(eager_out, compiled_out)
 
-            # Only the downstream add should be recorded.
+            # Only the downstream CUDA add should be recorded.
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cross_device_out_variant_custom_op(self, device):
+        def test_graph_partition_cross_device_out_variant_custom_op(self):
             # With a Tag.out overload, the op lowers to ExternKernelOut rather
             # than FallbackKernel.
-            device = torch.device(device)
+            device = torch.device("cuda", self.device_idx)
 
-            def to_device(x):
+            def to_cuda(x):
                 return x.to(device)
 
-            def to_device_out(x, *, out):
+            def to_cuda_out(x, *, out):
                 return out.copy_(x)
 
             with torch.library._scoped_library("mylib", "FRAGMENT") as lib:
-                lib.define("to_device(Tensor x) -> Tensor")
+                lib.define("to_cuda(Tensor x) -> Tensor")
                 lib.define(
-                    "to_device.out(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
+                    "to_cuda.out(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
                     tags=(torch.Tag.out,),
                 )
-                lib.impl("to_device", to_device, "CompositeExplicitAutograd")
-                lib.impl("to_device.out", to_device_out, "CompositeExplicitAutograd")
+                lib.impl("to_cuda", to_cuda, "CompositeExplicitAutograd")
+                lib.impl("to_cuda.out", to_cuda_out, "CompositeExplicitAutograd")
 
-                @torch.library.register_fake("mylib::to_device", lib=lib)
+                @torch.library.register_fake("mylib::to_cuda", lib=lib)
                 def _(x):
                     return torch.empty_like(x, device=device)
 
                 def f(x):
-                    return torch.ops.mylib.to_device(x) + 1
+                    return torch.ops.mylib.to_cuda(x) + 1
 
                 compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
@@ -6161,12 +6058,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     compiled_out = compiled_f(x)
                     self.assertEqual(eager_out, compiled_out)
 
-                # Only the downstream add should be recorded.
+                # Only the downstream CUDA add should be recorded.
                 self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cross_device_multi_output_custom_op(self, device):
+        def test_graph_partition_cross_device_multi_output_custom_op(self):
             # The op's MultiOutput children have to be split out with it.
             @torch.library.custom_op("mylib::scale_both", mutates_args=())
             def scale_both(
@@ -6185,7 +6082,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
             for i in range(3):
-                x = torch.ones(4, device=device)
+                x = torch.ones(4, device="cuda")
                 s = torch.tensor(float(i + 1))
                 eager_out = f(x, s)
                 compiled_out = compiled_f(x, s)
@@ -6196,7 +6093,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cross_device_output_custom_op(self, device):
+        def test_graph_partition_cross_device_output_custom_op(self):
             # The op reads only CUDA tensors but writes one of its outputs to the CPU.
             @torch.library.custom_op("mylib::with_cpu_sum", mutates_args=())
             def with_cpu_sum(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -6213,7 +6110,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
             for i in range(3):
-                x = torch.full((4,), float(i), device=device)
+                x = torch.full((4,), float(i), device="cuda")
                 eager_out = f(x)
                 compiled_out = compiled_f(x)
                 self.assertEqual(eager_out, compiled_out)
@@ -6222,15 +6119,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_index_put_cpu_indices(self, device):
+        def test_graph_partition_index_put_cpu_indices(self):
             def f(x, idx):
-                y = torch.ops.aten.index_put(x * 2, [idx], torch.ones(2, device=device))
+                y = torch.ops.aten.index_put(x * 2, [idx], torch.ones(2, device="cuda"))
                 return y + 1
 
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
             for i in range(3):
-                x = torch.full((8,), float(i), device=device)
+                x = torch.full((8,), float(i), device="cuda")
                 idx = torch.tensor([1, 3 + i])
                 eager_out = f(x, idx)
                 compiled_out = compiled_f(x, idx)
@@ -6242,16 +6139,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @config.patch("graph_partition", True)
         @parametrize("dtype", (torch.complex64, torch.complex128))
         @parametrize("copy_to_cpu", (False, True))
-        def test_graph_partition_index_put_output(self, device, dtype, copy_to_cpu):
+        def test_graph_partition_index_put_output(self, dtype, copy_to_cpu):
             def fn(x, index):
                 out = torch.zeros_like(x)
                 out[:, index] = x
                 return out.cpu() if copy_to_cpu else out
 
             fn_c = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
-            index = torch.arange(16, device=device).flip(0)
+            index = torch.arange(16, device="cuda").flip(0)
             for i in range(3):
-                x = torch.randn(4, 16, device=device, dtype=dtype)
+                x = torch.randn(4, 16, device="cuda", dtype=dtype)
                 if i == 0:
                     actual, code = run_and_get_code(fn_c, x, index)
                     self.assertIn(
@@ -6266,7 +6163,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "needs flash attention")
-        def test_graph_partition_sdpa_dropout_not_split(self, device):
+        def test_graph_partition_sdpa_dropout_not_split(self):
             # Flash attention returns RNG state that its backward reads. Its meta
             # kernel creates those tensors on the meta device, and FakeTensorMode
             # gives them the inputs' device. If they came out on the CPU, the
@@ -6277,7 +6174,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return (out * 2).float().sum()
 
             def make_input():
-                x = torch.randn(2, 4, 128, 64, device=device, dtype=torch.half)
+                x = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.half)
                 return x.requires_grad_()
 
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
@@ -6295,15 +6192,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @skipIfRocm
-        def test_graph_partition_max_autotune_skips_linalg_eigh(self, device):
+        def test_graph_partition_max_autotune_skips_linalg_eigh(self):
             from torch._inductor.utils import is_cudagraph_unsafe_fx_node
 
             def f(x):
                 affinity = torch.matmul(x, x.transpose(-2, -1))
                 return torch.linalg.eigh(affinity)
 
-            gen = torch.Generator(device=device).manual_seed(0)
-            x = torch.randn(2, 6, 4, device=device, generator=gen)
+            gen = torch.Generator(device="cuda").manual_seed(0)
+            x = torch.randn(2, 6, 4, device="cuda", generator=gen)
             affinity = torch.matmul(x, x.transpose(-2, -1))
             gm = make_fx(lambda a: torch.ops.aten._linalg_eigh.default(a))(affinity)
             eigh_node = next(
@@ -6328,7 +6225,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_log_message(self, device):
+        def test_graph_partition_log_message(self):
             def foo(x, y):
                 return (x + 1, y + 2)
 
@@ -6336,7 +6233,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             log_stream, ctx = logs_to_string("torch._inductor.scheduler", "cudagraphs")
             with ctx():
-                foo(torch.ones([10], device=device), torch.ones([20]))
+                foo(torch.ones([10], device="cuda"), torch.ones([20]))
 
             FileCheck().check_count(
                 "Created 2 graph partitions: 1 cudagraphable, 1 non-cudagraphable",
@@ -6349,8 +6246,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             )
             with ctx():
                 # trigger recording
-                foo(torch.ones([10], device=device), torch.ones([20]))
-                foo(torch.ones([10], device=device), torch.ones([20]))
+                foo(torch.ones([10], device="cuda"), torch.ones([20]))
+                foo(torch.ones([10], device="cuda"), torch.ones([20]))
 
             FileCheck().check_count(
                 "Recording function=partition_0, mode=INFERENCE, cuda_graph_id=0,",
@@ -6359,13 +6256,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             ).run(log_stream.getvalue())
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar1(self, device):
+        def test_graph_partition_cpu_scalar1(self):
             def f(x, y):
                 return x + y
 
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
-            inputs = (torch.ones(2, 2, device=device), torch.ones((), device="cpu"))
+            inputs = (torch.ones(2, 2, device="cuda"), torch.ones((), device="cpu"))
             for i in range(3):
                 if i == 0:
                     _, code = run_and_get_code(compiled_f, *inputs)
@@ -6376,7 +6273,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar2(self, device):
+        def test_graph_partition_cpu_scalar2(self):
             def f(x, y, z):
                 return x + y, x + z
 
@@ -6384,8 +6281,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             inputs = (
                 torch.ones((), device="cpu"),
-                torch.ones(2, 2, device=device),
-                torch.ones(2, 2, device=device),
+                torch.ones(2, 2, device="cuda"),
+                torch.ones(2, 2, device="cuda"),
             )
             for i in range(3):
                 if i == 0:
@@ -6397,7 +6294,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar3(self, device):
+        def test_graph_partition_cpu_scalar3(self):
             def f(x, y, cpu_scalar_tensor):
                 z = x + y
                 z = z + cpu_scalar_tensor
@@ -6406,8 +6303,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             inputs = (
-                torch.randn(2, 2, device=device),
-                torch.randn(2, 2, device=device),
+                torch.randn(2, 2, device="cuda"),
+                torch.randn(2, 2, device="cuda"),
                 torch.tensor(1, device="cpu"),
             )
             for i in range(3):
@@ -6420,7 +6317,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar4(self, device):
+        def test_graph_partition_cpu_scalar4(self):
             # cpu_scalar_tensor is accessed by cpu_scalar2 which is
             # added with a gpu tensor z. This test checks the cpu
             # scalar tensors are still moved in this case.
@@ -6433,8 +6330,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             inputs = (
-                torch.randn(2, 2, device=device),
-                torch.randn(2, 2, device=device),
+                torch.randn(2, 2, device="cuda"),
+                torch.randn(2, 2, device="cuda"),
                 torch.tensor(1, device="cpu"),
             )
             for i in range(3):
@@ -6449,7 +6346,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch("graph_partition", True)
         # turn on input mutation support to avoid skipping cudagraph at dynamo level
         @torch._inductor.config.patch("triton.cudagraph_support_input_mutation", True)
-        def test_graph_partition_cpu_scalar_mutation(self, device):
+        def test_graph_partition_cpu_scalar_mutation(self):
             # tests that input mutation on a cpu scalar tensor x is correctly
             # handled when moving x to gpu at the beginning of the graph.
 
@@ -6458,20 +6355,20 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return x.copy_(y)
 
             x = torch.tensor(1)
-            y = torch.tensor(2, device=device)
+            y = torch.tensor(2, device="cuda")
 
             for _ in range(3):
                 foo(x, y)
 
             self.assertEqual(x, torch.tensor(2, device="cpu"))
-            self.assertEqual(y, torch.tensor(2, device=device))
+            self.assertEqual(y, torch.tensor(2, device="cuda"))
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar_device_put(self, device):
+        def test_graph_partition_cpu_scalar_device_put(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
-                y = x.to(device)
+                y = x.to("cuda")
                 z = y.to("cpu")
                 return z
 
@@ -6482,7 +6379,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(x, torch.tensor(1, device="cpu"))
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar_multiple(self, device):
+        def test_graph_partition_cpu_scalar_multiple(self):
             def f(x, y, z):
                 return x + y, x + z
 
@@ -6491,7 +6388,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             inputs = (
                 torch.ones((), device="cpu"),
                 torch.ones((), device="cpu"),
-                torch.ones(2, 2, device=device),
+                torch.ones(2, 2, device="cuda"),
             )
             for i in range(3):
                 if i == 0:
@@ -6505,7 +6402,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("triton.cudagraphs", False)
-        def test_graph_partition_reduce_overhead_mode_effectiveness(self, device):
+        def test_graph_partition_reduce_overhead_mode_effectiveness(self):
             # test that `mode="reduce-overhead"` still controls whether
             # cudagraph is applied. i.e., cudagraph is not applied when
             # mode="default".
@@ -6514,9 +6411,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.cuda()
 
-            x, y = [torch.randn(2, 2, device=device) for _ in range(2)]
+            x, y = [torch.randn(2, 2, device="cuda") for _ in range(2)]
 
             f_compiled = torch.compile(f)
             for _ in range(5):
@@ -6524,26 +6421,23 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager() is None, True)
 
         @torch._inductor.config.patch("graph_partition", False)
-        def test_view_only_cuda_graph_suppresses_empty_warning(self, device):
+        def test_view_only_cuda_graph_suppresses_empty_warning(self):
             counters.clear()
 
             def fn(x):
                 return x.reshape(1, -1, 4)
 
-            x = torch.randn(6, 4, device=device)
+            x = torch.randn(6, 4, device="cuda")
             compiled_fn = torch.compile(fn, fullgraph=True)
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 for _ in range(3):
                     actual = compiled_fn(x)
-                    torch.get_device_module(device).synchronize()
+                    torch.cuda.synchronize()
 
             self.assertEqual(actual, fn(x))
             self.assertFalse(
-                any(
-                    f"{self.device_type.upper()} Graph is empty" in str(w.message)
-                    for w in caught
-                )
+                any("CUDA Graph is empty" in str(w.message) for w in caught)
             )
             self.assertEqual(
                 counters["inductor"]["cudagraph_recorded_non_static_inputs"], 1
@@ -6551,13 +6445,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertIsNotNone(self.get_manager())
 
         @torch._inductor.config.patch("triton.slow_path_cudagraph_asserts", True)
-        def test_kernel_free_allocation_uses_cudagraph_pool(self, device):
+        def test_kernel_free_allocation_uses_cudagraph_pool(self):
             def fn(x):
                 return torch.empty_like(x)
 
             for graph_partition in (False, True):
                 torch._dynamo.reset()
-                x = torch.randn(6, 4, device=device)
+                x = torch.randn(6, 4, device="cuda")
                 with (
                     torch._inductor.config.patch("graph_partition", graph_partition),
                     warnings.catch_warnings(record=True) as caught,
@@ -6566,18 +6460,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     compiled_fn = torch.compile(fn, fullgraph=True)
                     for _ in range(3):
                         actual = compiled_fn(x)
-                        torch.get_device_module(device).synchronize()
+                        torch.cuda.synchronize()
 
                 self.assertEqual(actual.shape, x.shape)
                 self.assertFalse(
-                    any(
-                        f"{self.device_type.upper()} Graph is empty" in str(w.message)
-                        for w in caught
-                    )
+                    any("CUDA Graph is empty" in str(w.message) for w in caught)
                 )
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_forward_backward(self, device):
+        def test_graph_partition_forward_backward(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
@@ -6588,12 +6479,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     y1 = x + 2
                     y_cpu = y1.cpu() + 1
                     z = x @ y1
-                    inp = x1 + y1 + z + y_cpu.to(device)
+                    inp = x1 + y1 + z + y_cpu.cuda()
                     return self.linear(inp)
 
-            model = Mod().to(device)
+            model = Mod().cuda()
 
-            input_data = torch.randn(16, 16).to(device)
+            input_data = torch.randn(16, 16).cuda()
 
             criterion = torch.nn.CrossEntropyLoss()
             optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
@@ -6602,7 +6493,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for _ in range(5):
                 output = compiled_model(input_data)
-                loss = criterion(output, torch.randint(0, 10, (16,)).to(device))
+                loss = criterion(output, torch.randint(0, 10, (16,)).cuda())
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
@@ -6611,20 +6502,20 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 3)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar_used_in_cpu_op(self, device):
+        def test_graph_partition_cpu_scalar_used_in_cpu_op(self):
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(4, 4, device=device)
+                    self.linear = torch.nn.Linear(4, 4, device="cuda")
                     self.cpu_scale = torch.nn.Parameter(torch.tensor(1.0))
 
                 def forward(self, x):
                     y = self.linear(x)
                     cpu_val = y.sum().cpu() * self.cpu_scale
-                    return y + cpu_val.to(device)
+                    return y + cpu_val.cuda()
 
             model = Mod()
-            x = torch.randn(4, 4, device=device)
+            x = torch.randn(4, 4, device="cuda")
 
             compiled_model = torch.compile(model, mode="reduce-overhead")
 
@@ -6641,7 +6532,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for _ in range(5):
                 output = compiled_model(x)
-                loss = criterion(output, torch.randint(0, 4, (4,)).to(device))
+                loss = criterion(output, torch.randint(0, 4, (4,)).cuda())
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
@@ -6651,7 +6542,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(compiled_out, eager_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_scalar_as_output(self, device):
+        def test_graph_partition_cpu_scalar_as_output(self):
             """
             When a CPU scalar placeholder is moved to GPU by ConstructorMoverPass,
             the forward graph's output must NOT replace the CPU placeholder with
@@ -6661,14 +6552,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             class Mod(torch.nn.Module):
                 def __init__(self) -> None:
                     super().__init__()
-                    self.linear = torch.nn.Linear(4, 4, device=device)
+                    self.linear = torch.nn.Linear(4, 4, device="cuda")
                     self.cpu_scale = torch.nn.Parameter(torch.tensor(1.0))
 
                 def forward(self, x):
                     return self.linear(x) * self.cpu_scale
 
             model = Mod()
-            x = torch.randn(4, 4, device=device)
+            x = torch.randn(4, 4, device="cuda")
 
             compiled_model = torch.compile(model, mode="reduce-overhead")
             compiled_model(x)
@@ -6678,7 +6569,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for _ in range(5):
                 output = compiled_model(x)
-                loss = criterion(output, torch.randint(0, 4, (4,)).to(device))
+                loss = criterion(output, torch.randint(0, 4, (4,)).cuda())
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
@@ -6688,7 +6579,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(compiled_out, eager_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_saved_activation_not_static(self, device):
+        def test_graph_partition_saved_activation_not_static(self):
             # When the forward is partitioned, saved activations produced
             # by inline code between partitions (e.g., DeviceCopy) are
             # NOT at fixed addresses. The backward must not mark them as
@@ -6705,12 +6596,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     a = x * 2
                     # CPU round-trip creates a DeviceCopy partition boundary.
                     # The .cuda() result is an activation saved for backward.
-                    b = a.cpu().to(device)
+                    b = a.cpu().cuda()
                     c = b * b
                     return self.linear(c)
 
-            model = Mod().to(device)
-            input_data = torch.randn(16, 16, device=device)
+            model = Mod().cuda()
+            input_data = torch.randn(16, 16, device="cuda")
 
             with record_graph_partition_compiles() as compiles:
                 compiled_model = torch.compile(model, mode="reduce-overhead")
@@ -6732,7 +6623,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             train_steps(compiled_model, input_data, steps=4)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_single_captured_partition_not_static(self, device):
+        def test_graph_partition_single_captured_partition_not_static(self):
             from torch._inductor.utils import count_tangents
 
             class Mod(torch.nn.Module):
@@ -6743,12 +6634,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def forward(self, x):
                     # Leading CPU round-trip: everything after it is one captured
                     # partition, and the mul it feeds is saved for backward.
-                    b = x.cpu().to(device)
+                    b = x.cpu().cuda()
                     c = b * b
                     return self.linear(c)
 
-            model = Mod().to(device)
-            input_data = torch.randn(16, 16, device=device)
+            model = Mod().cuda()
+            input_data = torch.randn(16, 16, device="cuda")
 
             with record_graph_partition_compiles() as compiles:
                 compiled_model = torch.compile(model, mode="reduce-overhead")
@@ -6768,7 +6659,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertTrue(compiles.forward_is_cudagraph_partitioned)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_no_partition_keeps_static(self, device):
+        def test_graph_partition_no_partition_keeps_static(self):
             # When graph_partition is enabled but the forward has no unsafe
             # ops, forward_is_cudagraph_partitioned should be False and all saved
             # tensors remain static in the backward.
@@ -6780,8 +6671,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 def forward(self, x):
                     return self.linear(x * x + 1)
 
-            model = Mod().to(device)
-            input_data = torch.randn(16, 16, device=device)
+            model = Mod().cuda()
+            input_data = torch.randn(16, 16, device="cuda")
 
             with record_graph_partition_compiles() as compiles:
                 compiled_model = torch.compile(model, mode="reduce-overhead")
@@ -6824,19 +6715,17 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager() is None, True)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_forward_with_skipped_cudagraphed_backward(
-            self, device
-        ):
+        def test_graph_partition_forward_with_skipped_cudagraphed_backward(self):
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x * x * x
 
             for _ in range(3):
-                inp = torch.rand([20, 20], device=device, requires_grad=True)
+                inp = torch.rand([20, 20], device="cuda", requires_grad=True)
                 out = foo(inp)
 
                 with config.patch(force_disable_cudagraph_TESTING_ONLY=True):
-                    back_inp = torch.empty_strided([20, 20], [0, 1], device=device)
+                    back_inp = torch.empty_strided([20, 20], [0, 1], device="cuda")
                     out.backward(back_inp)
 
             # we should not have cudagraph'd the backwards
@@ -6847,25 +6736,23 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._functorch.config.patch("force_non_lazy_backward_lowering", True)
-        def test_graph_partition_forward_with_eagerly_lowered_skipped_backward(
-            self, device
-        ):
+        def test_graph_partition_forward_with_eagerly_lowered_skipped_backward(self):
             # The backward is an expand with no kernel, so it runs without a CUDA
             # graph, and it is lowered before the forward's first call creates the
             # manager.
-            w = torch.rand([20], device=device, requires_grad=True)
+            w = torch.rand([20], device="cuda", requires_grad=True)
 
             @torch.compile(mode="reduce-overhead")
             def foo(x):
                 return x.sin().sum() + w.sum()
 
             backwards = self._spy_on_backward_generation()
-            out = foo(torch.rand([20], device=device))
+            out = foo(torch.rand([20], device="cuda"))
             # Lowered with the forward, before the forward's first call.
             self.assertEqual(backwards(), 1)
             out.backward()
             for _ in range(2):
-                foo(torch.rand([20], device=device)).backward()
+                foo(torch.rand([20], device="cuda")).backward()
 
             self.assertEqual(w.grad, torch.full_like(w, 3))
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
@@ -6877,10 +6764,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch("graph_partition", True)
         # Currently fx graph cache is turned off for specialize_float=False
         @torch._dynamo.config.patch("specialize_float", True)
-        def test_cache_hit_forward_with_skipped_backward(self, device):
+        def test_cache_hit_forward_with_skipped_backward(self):
             # An AOTAutogradCache hit post-compiles the backward with the forward,
             # before the forward's first call, under the default lazy lowering.
-            w = torch.rand([20], device=device, requires_grad=True)
+            w = torch.rand([20], device="cuda", requires_grad=True)
 
             def foo(x):
                 return x.sin().sum() + w.sum()
@@ -6893,7 +6780,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 compiled = torch.compile(foo, mode="reduce-overhead")
                 for _ in range(3):
                     w.grad = None
-                    compiled(torch.rand([20], device=device)).backward()
+                    compiled(torch.rand([20], device="cuda")).backward()
                     self.assertEqual(w.grad, torch.ones_like(w))
                 self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits)
                 # Before the fix the hit's post-compile raised, which the cache
@@ -6906,10 +6793,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._inductor.config.patch("triton.cudagraph_capture_sizes", (2,))
-        def test_skipped_backward_of_a_forward_that_recorded_no_graph(self, device):
+        def test_skipped_backward_of_a_forward_that_recorded_no_graph(self):
             # The forward has no int input, so capture sizes run it eagerly and
             # no manager exists when its kernel-free backward runs.
-            w = torch.rand([20], device=device, requires_grad=True)
+            w = torch.rand([20], device="cuda", requires_grad=True)
 
             @torch.compile(mode="reduce-overhead")
             def foo(x):
@@ -6917,20 +6804,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             backwards = self._spy_on_backward_generation()
             for _ in range(3):
-                foo(torch.rand([20], device=device)).backward()
+                foo(torch.rand([20], device="cuda")).backward()
             self.assertEqual(w.grad, torch.full_like(w, 3))
             self.assertEqual(backwards(), 1)
             self.assertIsNone(self.get_manager())
 
         @torch._inductor.config.patch("graph_partition", False)
         @torch._inductor.config.patch("triton.cudagraph_capture_sizes", (2,))
-        def test_skipped_backward_without_partition_of_a_forward_without_graph(
-            self, device
-        ):
+        def test_skipped_backward_without_partition_of_a_forward_without_graph(self):
             # Lazily lowered, without partition: capture sizes run the forward
             # eagerly (no manager), and the backward's own fail reason takes
             # post-compile's skip branch, which wraps it to mark a manager.
-            w = torch.rand([20], device=device, requires_grad=True)
+            w = torch.rand([20], device="cuda", requires_grad=True)
 
             @torch.compile(mode="reduce-overhead")
             def foo(x):
@@ -6938,7 +6823,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             backwards = self._spy_on_backward_generation()
             for _ in range(3):
-                x = torch.rand([20], device=device)
+                x = torch.rand([20], device="cuda")
                 out = foo(x)
                 w.grad = None
                 with config.patch(force_disable_cudagraph_TESTING_ONLY=True):
@@ -6950,7 +6835,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         # Under graph partition the backend ignores CPU ops when it checks for skips.
         @torch._inductor.config.patch("graph_partition", False)
         @torch._functorch.config.patch("force_non_lazy_backward_lowering", True)
-        def test_cudagraphs_backend_with_eagerly_lowered_skipped_backward(self, device):
+        def test_cudagraphs_backend_with_eagerly_lowered_skipped_backward(self):
             # The backward round-trips through the CPU, so it runs without a CUDA
             # graph, and it is lowered before the forward creates the manager.
             class Double(torch.autograd.Function):
@@ -6960,12 +6845,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 @staticmethod
                 def backward(ctx, grad):
-                    return grad.cpu().to(device) * 2
+                    return grad.cpu().cuda() * 2
 
             def foo(x):
                 return Double.apply(x).sin().sum()
 
-            x = torch.rand([20], device=device, requires_grad=True)
+            x = torch.rand([20], device="cuda", requires_grad=True)
             expected = 2 * torch.cos(2 * x.detach())
             compiled = torch.compile(foo, backend="cudagraphs")
             out = compiled(x)
@@ -6981,7 +6866,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertFalse(self.get_manager().running_forwards_with_pending_backwards)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_forward_backward_not_called(self, device):
+        def test_graph_partition_forward_backward_not_called(self):
             # tests saved tensor is handled correctly
             def foo(x, y):
                 x_out = x * x * x
@@ -6993,7 +6878,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for _ in range(3):
                 inps = [
-                    torch.rand([20, 20], requires_grad=True, device=device)
+                    torch.rand([20, 20], requires_grad=True, device="cuda")
                     for _ in range(2)
                 ]
                 x_out, y_out = foo(inps[0], inps[1])
@@ -7013,7 +6898,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             foo = torch.compile(foo, mode="reduce-overhead")
             for _ in range(3):
-                foo(torch.ones([10], device=self.device_type), torch.ones([20]))
+                foo(torch.ones([10], device="cuda"), torch.ones([20]))
 
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
@@ -7023,8 +6908,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             with ctx():
                 for _ in range(3):
                     foo(
-                        torch.ones([10], device=torch.device(self.device_type, 0)),
-                        torch.ones([10], device=torch.device(self.device_type, 1)),
+                        torch.ones([10], device="cuda:0"),
+                        torch.ones([10], device="cuda:1"),
                     )
 
             FileCheck().check("skipping cudagraphs due to multiple devices").run(
@@ -7035,7 +6920,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(new_id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_dynamic_shapes(self, device):
+        def test_graph_partition_dynamic_shapes(self):
             def foo(x):
                 return x + 1
 
@@ -7043,27 +6928,27 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for input_shape in range(1, 4):
                 for _ in range(3):
-                    compiled_foo(torch.randn(input_shape, device=device))
+                    compiled_foo(torch.randn(input_shape, device="cuda"))
 
             # 3 cudagraphs for 3 input shapes
             self.assertEqual(self.get_manager().new_graph_id().id, 3)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_op_and_dynamic_shapes(self, device):
+        def test_graph_partition_cpu_op_and_dynamic_shapes(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.cuda()
 
             f_compiled = torch.compile(f)
-            x, y = torch.ones(3, 3, device=device), torch.randn(3, 3, device=device)
+            x, y = torch.ones(3, 3, device="cuda"), torch.randn(3, 3, device="cuda")
             for _ in range(3):
                 compiled_out = f_compiled(x, y)
                 self.assertEqual(compiled_out, f(x, y))
 
-            x, y = torch.ones(4, 4, device=device), torch.randn(4, 4, device=device)
+            x, y = torch.ones(4, 4, device="cuda"), torch.randn(4, 4, device="cuda")
             for _ in range(3):
                 compiled_out = f_compiled(x, y)
                 self.assertEqual(compiled_out, f(x, y))
@@ -7073,7 +6958,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @config.patch("graph_partition", False)
-        def test_skip_cudagraph_unsafe_ops(self, device):
+        def test_skip_cudagraph_unsafe_ops(self):
             @torch.library.custom_op(
                 "mylib::mysin",
                 mutates_args=["out_list"],
@@ -7097,7 +6982,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x = x / 3
                 return x, s[0]
 
-            x = torch.randn(3, requires_grad=False, device=device)
+            x = torch.randn(3, requires_grad=False, device="cuda")
             expected = fn(x)
             compiled_f = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
 
@@ -7116,7 +7001,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_custom_op(self, device):
+        def test_graph_partition_custom_op(self):
             @torch.library.custom_op(
                 "mylib::movement",
                 mutates_args=(),
@@ -7125,7 +7010,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def movement(pic: torch.Tensor) -> torch.Tensor:
                 img = pic.cpu()
                 cropped_img = (img + 1) * 2
-                return cropped_img.to(device) / 255.0
+                return cropped_img.cuda() / 255.0
 
             @movement.register_fake
             def _(pic):
@@ -7139,7 +7024,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def modify(pic: torch.Tensor) -> torch.Tensor:
                 pic1 = pic + 1
                 pic1_cpu = (pic1.cpu() + 1) * 2
-                return pic1_cpu.to(device) + pic
+                return pic1_cpu.cuda() + pic
 
             @modify.register_fake
             def _(pic):
@@ -7153,7 +7038,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def _(pic):
                 return torch.empty_like(pic)
 
-            img = torch.randn(3, 64, 64, device=device)
+            img = torch.randn(3, 64, 64, device="cuda")
 
             def f(img):
                 x = (img + 10) * 2
@@ -7184,7 +7069,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @config.patch("graph_partition", True)
-        def test_graph_partition_custom_op_mutation(self, device):
+        def test_graph_partition_custom_op_mutation(self):
             @torch.library.custom_op(
                 "mylib::mysin",
                 mutates_args=["out_list"],
@@ -7208,7 +7093,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x = x / 3
                 return x, s[0]
 
-            x = torch.randn(3, requires_grad=False, device=device)
+            x = torch.randn(3, requires_grad=False, device="cuda")
             expected = fn(x)
             compiled_f = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
             for _ in range(3):
@@ -7220,12 +7105,12 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_custom_op_mutation_late_free(self, device):
+        def test_graph_partition_custom_op_mutation_late_free(self):
             @torch.library.custom_op(
                 "mylib::op1",
                 mutates_args=["x"],
                 schema="(Tensor(a!)?  x) -> (Tensor, Tensor)",
-                device_types=self.device_type,
+                device_types="cuda",
             )
             def op1(x) -> tuple[torch.Tensor, torch.Tensor]:
                 x = x + 1
@@ -7239,7 +7124,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 "mylib::cg_unsafe_op",
                 mutates_args=[],
                 schema="(Tensor x, Tensor y, Tensor x1, Tensor y1) -> Tensor",
-                device_types=self.device_type,
+                device_types="cuda",
                 tags=(torch._C.Tag.cudagraph_unsafe,),
             )
             def cg_unsafe_op(x0, x1, y0, y1) -> torch.Tensor:
@@ -7262,7 +7147,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 res = cg_unsafe_op(z2, z2, y, y)
                 return res
 
-            x = torch.randn(2, 2, device=device)
+            x = torch.randn(2, 2, device="cuda")
             x_cloned = x.clone()
             eager_out = f(x)
 
@@ -7274,7 +7159,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_custom_op_dynamoc_shapes(self, device):
+        def test_graph_partition_custom_op_dynamoc_shapes(self):
             @torch.library.custom_op(
                 "mylib::movement",
                 mutates_args=(),
@@ -7283,7 +7168,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def movement(pic: torch.Tensor) -> torch.Tensor:
                 img = pic.cpu()
                 cropped_img = (img + 1) * 2
-                return cropped_img.to(device) / 255.0
+                return cropped_img.cuda() / 255.0
 
             @movement.register_fake
             def _(pic):
@@ -7301,7 +7186,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
             def run(size):
-                img = torch.randn(3, size, size, device=device)
+                img = torch.randn(3, size, size, device="cuda")
                 eager_out = f(img)
                 for _ in range(3):
                     compiled_out = compiled_f(img)
@@ -7316,7 +7201,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_custom_op_no_split(self, device):
+        def test_graph_partition_custom_op_no_split(self):
             @torch.library.custom_op(
                 "mylib::modify",
                 mutates_args=(),
@@ -7340,7 +7225,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead", fullgraph=True)
 
             def run(size):
-                img = torch.randn(3, size, size, device=device)
+                img = torch.randn(3, size, size, device="cuda")
                 eager_out = f(img)
                 for _ in range(3):
                     compiled_out = compiled_f(img)
@@ -7354,14 +7239,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 3)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_cpu_tensor_symints(self, device):
+        def test_graph_partition_cpu_tensor_symints(self):
             def f(x, y):
                 return x + 1, y + 1
 
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             def run(shape_x, shape_y):
-                x = torch.randn(shape_x, device=device)
+                x = torch.randn(shape_x, device="cuda")
                 y = torch.randn(shape_y, device="cpu")
                 for _ in range(3):
                     compiled_f(x, y)
@@ -7386,7 +7271,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 3)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_reorder_cpu_and_gpu(self, device):
+        def test_graph_partition_reorder_cpu_and_gpu(self):
             def f(x_cuda, y_cpu, z_cuda, weight_cuda, weight_cpu):
                 x_cuda0 = x_cuda + 1
                 x_cuda1 = x_cuda0 @ weight_cuda
@@ -7401,10 +7286,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 return x_cuda2, y_cpu1, z_cuda2
 
-            x_cuda = torch.randn(3, 3, device=device)
+            x_cuda = torch.randn(3, 3, device="cuda")
             y_cpu = torch.randn(3, 3, device="cpu")
-            z_cuda = torch.randn(3, 3, device=device)
-            weight_cuda = torch.randn(3, 3, device=device)
+            z_cuda = torch.randn(3, 3, device="cuda")
+            weight_cuda = torch.randn(3, 3, device="cuda")
             weight_cpu = torch.randn(3, 3, device="cpu")
 
             eager_out = f(x_cuda, y_cpu, z_cuda, weight_cuda, weight_cpu)
@@ -7420,7 +7305,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_reorder_cpu_and_gpu_interleave(self, device):
+        def test_graph_partition_reorder_cpu_and_gpu_interleave(self):
             def f(x_cuda, y_cpu, z_cuda, bias_cuda, weight_cuda, weight_cpu):
                 # partition 1 on cuda, no dependency
                 x_cuda0 = x_cuda + 1
@@ -7448,13 +7333,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 return x_cuda2, y_cpu1, z_cuda2, y_cpu3, u_cuda2
 
-            x_cuda = torch.randn(3, 3, device=device)
+            x_cuda = torch.randn(3, 3, device="cuda")
             y_cpu = torch.randn(3, 3, device="cpu")
-            z_cuda = torch.randn(3, 3, device=device)
+            z_cuda = torch.randn(3, 3, device="cuda")
             # Keep the CUDA adds pointwise so this test continues to exercise
             # graph partition reordering instead of addmm fusion.
-            bias_cuda = torch.randn(1, 3, device=device)
-            weight_cuda = torch.randn(3, 3, device=device)
+            bias_cuda = torch.randn(1, 3, device="cuda")
+            weight_cuda = torch.randn(3, 3, device="cuda")
             weight_cpu = torch.randn(3, 3, device="cpu")
 
             eager_out = f(x_cuda, y_cpu, z_cuda, bias_cuda, weight_cuda, weight_cpu)
@@ -7473,7 +7358,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_reorder_custom_op_with_no_dependency(self, device):
+        def test_graph_partition_reorder_custom_op_with_no_dependency(self):
             # Two reasons for this:
             # 1. We want to reuse the same mask for many masked_fill calls
             # 2. Prevent inductor from fusing this op into other ops (e.g. masked_fill)
@@ -7522,11 +7407,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             def run(padded_size, original_size):
-                padded_tensor = torch.randn(padded_size, device=device)
+                padded_tensor = torch.randn(padded_size, device="cuda")
                 padded_tensor[original_size:] = 0
                 original_tensor = torch.randn(original_size, device="meta")
 
-                weight = torch.randn(padded_size, device=device)
+                weight = torch.randn(padded_size, device="cuda")
                 eager_out = f(padded_tensor, original_tensor, weight)
                 for _ in range(3):
                     compiled_out = compiled_f(padded_tensor, original_tensor, weight)
@@ -7543,7 +7428,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_reorder_custom_op_with_no_dependency1(self, device):
+        def test_graph_partition_reorder_custom_op_with_no_dependency1(self):
             # wrap with custom op so this is not fused into other ops
             @torch.library.custom_op(
                 "mylib::create_size_tensor",
@@ -7583,7 +7468,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 padded_tensor += dot_res
 
                 # min requires padding with inf, so we create mask now
-                original_size_cuda = create_size_tensor(original_tensor, device)
+                original_size_cuda = create_size_tensor(original_tensor, "cuda")
                 padded_tensor = fill(padded_tensor, original_size_cuda, float("inf"))
                 min_res = torch.min(padded_tensor)
 
@@ -7596,10 +7481,10 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             def run(padded_size, original_size):
-                padded_tensor = torch.randn(padded_size, device=device)
+                padded_tensor = torch.randn(padded_size, device="cuda")
                 padded_tensor[original_size:] = 0
                 original_tensor = torch.randn(original_size, device="meta")
-                weight = torch.randn(padded_size, device=device)
+                weight = torch.randn(padded_size, device="cuda")
                 eager_out = f(padded_tensor, original_tensor, weight)
                 for _ in range(3):
                     compiled_out = compiled_f(padded_tensor, original_tensor, weight)
@@ -7619,15 +7504,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 2)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_simple(self, device):
+        def test_graph_partition_simple(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.to("cuda")
 
-            x, y = [torch.ones(2, 2, device=device) for _ in range(2)]
+            x, y = [torch.ones(2, 2, device="cuda") for _ in range(2)]
             x_cloned, y_cloned = [tmp.clone() for tmp in [x, y]]
             eager_out = f(x, y)
 
@@ -7643,21 +7528,21 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 ).run(code[0])
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_foreach_op(self, device):
+        def test_graph_partition_foreach_op(self):
             def fn(a0, a1):
                 c = torch._foreach_abs([a0, a1])
                 return torch.mul(c[0], a0)
 
             compiled_fn = torch.compile(fn)
 
-            a0 = torch.randn(2, 3, device=device)
-            a1 = torch.randn(2, 3, device=device)
+            a0 = torch.randn(2, 3, device="cuda")
+            a1 = torch.randn(2, 3, device="cuda")
             eager_out = fn(a0, a1)
             compiled_out = compiled_fn(a0, a1)
             self.assertEqual(eager_out, compiled_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_condition_op(self, device):
+        def test_graph_partition_condition_op(self):
             def f(p, b):
                 def true_fn(x):
                     return torch.cos(x)
@@ -7670,25 +7555,25 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f)
 
             # static shape
-            p = torch.tensor([True], device=device)
-            a = torch.ones([2, 3], device=device)
+            p = torch.tensor([True], device="cuda")
+            a = torch.ones([2, 3], device="cuda")
             eager_out = f(p, a)
             compiled_out = compiled_f(p, a)
             self.assertEqual(eager_out, compiled_out)
 
             # dynamic shape with backed symint
-            p = torch.tensor([True], device=device)
-            a = torch.ones([4, 5], device=device)
+            p = torch.tensor([True], device="cuda")
+            a = torch.ones([4, 5], device="cuda")
             eager_out = f(p, a)
             compiled_out = compiled_f(p, a)
             self.assertEqual(eager_out, compiled_out)
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._dynamo.config.patch("capture_scalar_outputs", True)
-        def test_graph_partition_unbacked_symint_multi_output_layout(self, device):
+        def test_graph_partition_unbacked_symint_multi_output_layout(self):
             def f(p, size_tensor):
                 size_val = size_tensor.item()
-                b = torch.ones([size_val, 3], device=device)
+                b = torch.ones([size_val, 3], device="cuda")
 
                 def true_fn(x):
                     return torch.cos(x), torch.cos(x) + 1
@@ -7700,38 +7585,38 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return cond_out[0] + cond_out[1]
 
             compiled_f = torch.compile(f)
-            p = torch.tensor([True], device=device)
-            size_tensor = torch.tensor(2, device=device)
+            p = torch.tensor([True], device="cuda")
+            size_tensor = torch.tensor(2, device="cuda")
             eager_out = f(p, size_tensor)
             compiled_out = compiled_f(p, size_tensor)
             self.assertEqual(eager_out, compiled_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_symint(self, device):
+        def test_graph_partition_symint(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.to("cuda")
 
             f_compiled = torch.compile(f)
             x, y = (
-                torch.ones(3, 3, device=device),
-                torch.randn(3, 3, device=device),
+                torch.ones(3, 3, device="cuda"),
+                torch.randn(3, 3, device="cuda"),
             )
             compiled_out = f_compiled(x, y)
             self.assertEqual(compiled_out, f(x, y))
 
             x, y = (
-                torch.ones(4, 4, device=device),
-                torch.randn(4, 4, device=device),
+                torch.ones(4, 4, device="cuda"),
+                torch.randn(4, 4, device="cuda"),
             )
             compiled_out = f_compiled(x, y)
             self.assertEqual(compiled_out, f(x, y))
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_symint_cat_backward(self, device):
+        def test_graph_partition_symint_cat_backward(self):
             def f(x, w):
                 y = torch.cat((x, x), dim=0)
                 z = y @ w
@@ -7741,11 +7626,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             for shape in (2, 3):
                 torch.manual_seed(42)
-                eager_x = torch.randn(shape, 2, device=device)
-                eager_w = torch.randn(2, 2, device=device, requires_grad=True)
+                eager_x = torch.randn(shape, 2, device="cuda")
+                eager_w = torch.randn(2, 2, device="cuda", requires_grad=True)
                 torch.manual_seed(42)
-                compiled_x = torch.randn(shape, 2, device=device)
-                compiled_w = torch.randn(2, 2, device=device, requires_grad=True)
+                compiled_x = torch.randn(shape, 2, device="cuda")
+                compiled_w = torch.randn(2, 2, device="cuda", requires_grad=True)
 
                 f(eager_x, eager_w).sum().backward()
                 compiled_f(compiled_x, compiled_w).sum().backward()
@@ -7754,15 +7639,15 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @dynamo_config.patch("capture_dynamic_output_shape_ops", True)
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_symint_from_nested_indirect_indexing(self, device):
+        def test_graph_partition_symint_from_nested_indirect_indexing(self):
             def nested(x, repeats):
                 rank = torch.arange(repeats.numel(), device=x.device)
                 index = rank.repeat_interleave(repeats, dim=0)
                 return torch.index_select(x, index=index, dim=0)
 
             example_inputs = (
-                torch.randn((32, 64), device=device),
-                repeats := torch.tensor([5, 10, 15], device=device),
+                torch.randn((32, 64), device="cuda"),
+                repeats := torch.tensor([5, 10, 15], device="cuda"),
             )
             torch._dynamo.mark_dynamic(repeats, 0)  # create backed symint
 
@@ -7773,8 +7658,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(expect, actual)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_symint_from_mutation_index(self, device):
-            x = torch.zeros(7, device=device)
+        def test_graph_partition_symint_from_mutation_index(self):
+            x = torch.zeros(7, device="cuda")
 
             def fn(n, a):
                 a[n] = -1
@@ -7792,18 +7677,18 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(x[0], -1)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_unbacked_symint(self, device):
+        def test_graph_partition_unbacked_symint(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.to("cuda")
 
             f_compiled = torch.compile(f)
             x, y = (
-                torch.ones(3, 3, device=device),
-                torch.randn(3, 3, device=device),
+                torch.ones(3, 3, device="cuda"),
+                torch.randn(3, 3, device="cuda"),
             )
 
             torch._dynamo.decorators.mark_unbacked(x, 0)
@@ -7814,19 +7699,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(compiled_out, eager_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_dynamic_scalar_inputs(self, device):
+        def test_graph_partition_dynamic_scalar_inputs(self):
             def f(x, y, integer):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x @ y
                 z += integer
-                return x1 + y1 + z + y_cpu.to(device)
+                return x1 + y1 + z + y_cpu.to("cuda")
 
             f_compiled = torch.compile(f)
             x, y = (
-                torch.ones(3, 3, device=device),
-                torch.randn(3, 3, device=device),
+                torch.ones(3, 3, device="cuda"),
+                torch.randn(3, 3, device="cuda"),
             )
 
             torch._dynamo.decorators.mark_unbacked(x, 0)
@@ -7840,28 +7725,28 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
         @torch._inductor.config.patch("graph_partition", True)
         @torch._dynamo.config.patch("capture_scalar_outputs", True)
-        def test_graph_partition_item(self, device):
+        def test_graph_partition_item(self):
             def f(x):
                 y = x + 1
                 scalar = y.item()
                 return x + y + scalar
 
             compiled_f = torch.compile(f)
-            compiled_out = compiled_f(torch.tensor(1, device=device))
-            self.assertEqual(compiled_out, f(torch.tensor(1, device=device)))
+            compiled_out = compiled_f(torch.tensor(1, device="cuda"))
+            self.assertEqual(compiled_out, f(torch.tensor(1, device="cuda")))
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_buffer_reuse(self, device):
+        def test_graph_partition_buffer_reuse(self):
             def f(x, y):
                 x1 = x + 1
                 y1 = y + 1
                 y_cpu = y1.cpu() + 1
                 z = x1 + y1 + x @ y
-                u = (y_cpu.to(device) + 2) @ y + 3
+                u = (y_cpu.to("cuda") + 2) @ y + 3
                 u_cpu = u.cpu() + 2
-                return z + u_cpu.to(device)
+                return z + u_cpu.to("cuda")
 
-            x, y = [torch.ones(2, 2, device=device) for _ in range(2)]
+            x, y = [torch.ones(2, 2, device="cuda") for _ in range(2)]
             x_cloned, y_cloned = [tmp.clone() for tmp in [x, y]]
             eager_out = f(x, y)
 
@@ -7871,20 +7756,20 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(eager_out, compiled_out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_fused_scheduler_node(self, device):
+        def test_graph_partition_fused_scheduler_node(self):
             def foo(x):
                 x = x * 20
                 x_alias = x[0]
                 y = x * 10
                 y_alias = y[0]
                 torch._dynamo.graph_break()
-                ind = torch.tensor(4, device=device)
+                ind = torch.tensor(4, device="cuda")
                 x_alias2 = x[ind:]
                 y_alias2 = y[ind:]
                 return x, x_alias, x_alias2, y_alias, y_alias2
 
             compiled_foo = torch.compile(foo)
-            x = torch.rand([20, 20], device=device)
+            x = torch.rand([20, 20], device="cuda")
 
             eager_out = foo(x)
             compiled_out = compiled_foo(x)
@@ -7893,7 +7778,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         # Use autotune_at_compile_time=True to test standalone_compile
         @parametrize("autotune_at_compile_time", [True, False])
         @config.patch("graph_partition", True)
-        def test_graph_partition_kernel_reuse(self, device, autotune_at_compile_time):
+        def test_graph_partition_kernel_reuse(self, autotune_at_compile_time):
             def foo(x):
                 # partition 1
                 x1 = x @ x
@@ -7902,7 +7787,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 # partition 2
                 # partition 2 should reuse the fused triton kernel generated
                 # in partition 1
-                x2 = z_cpu.to(device) @ z_cpu.to(device)
+                x2 = z_cpu.to("cuda") @ z_cpu.to("cuda")
                 y2 = x2 + 1
                 return y1, y2
 
@@ -7910,7 +7795,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             cfg = {"triton.autotune_at_compile_time": autotune_at_compile_time}
             with config.patch(cfg), ctx():
                 compiled_foo = torch.compile(foo)
-                x = torch.randn((20, 20), device=device)
+                x = torch.randn((20, 20), device="cuda")
                 eager_out = foo(x)
                 compiled_out, code = run_and_get_code(compiled_foo, x)
                 self.assertEqual(eager_out, compiled_out)
@@ -7942,7 +7827,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         )
         @config.patch("graph_partition", True)
         @skipIfRocm
-        def test_graph_partition_user_defined_triton_kernel_reuse(self, device):
+        def test_graph_partition_user_defined_triton_kernel_reuse(self):
             from torch.testing._internal.triton_utils import add_kernel
 
             def foo(x, y):
@@ -7956,7 +7841,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
                 output1_cpu = output1.cpu() + 1
                 # partition 2 should reuse the user-defined kernel
-                x2 = output1_cpu.to(device)
+                x2 = output1_cpu.to("cuda")
                 output2 = torch.empty_like(x)
                 add_kernel[grid](
                     x2, y, output2, n_elements=n_elements, BLOCK_SIZE=BLOCK_SIZE
@@ -7964,21 +7849,21 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return output1, output2
 
             compiled_foo = torch.compile(foo)
-            x = torch.randn(128, device=device)
-            y = torch.randn(128, device=device)
+            x = torch.randn(128, device="cuda")
+            y = torch.randn(128, device="cuda")
             eager_out = foo(x, y)
             compiled_out, code = run_and_get_code(compiled_foo, x, y)
             self.assertEqual(eager_out, compiled_out)
             defs = re.findall(r"^def add_kernel\w*\(", code[0], re.MULTILINE)
             self.assertEqual(len(defs), 1, code[0])
 
-        def test_meta_tensor(self, device):
+        def test_meta_tensor(self):
             def foobar(x, y):
                 return x * 2, y * 3
 
             foo_c = torch.compile(mode="reduce-overhead")(foobar)
             t = torch.empty((1, 16, 128, 128), device="meta")
-            y = torch.rand([64], device=device)
+            y = torch.rand([64], device="cuda")
 
             eager_out = foobar(t, y)
 
@@ -7990,14 +7875,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 1)
 
         @torch._inductor.config.patch("triton.cudagraph_capture_sizes", (2, 5, 7))
-        def test_cudagraph_capture_sizes(self, device):
+        def test_cudagraph_capture_sizes(self):
             def f(x):
                 return x + 1
 
             f = torch.compile(f, mode="reduce-overhead")
 
             def run(shape):
-                x = torch.randn((shape, 5), device=device)
+                x = torch.randn((shape, 5), device="cuda")
                 torch._dynamo.mark_dynamic(x, 0)
                 for _ in range(3):
                     f(x)
@@ -8016,14 +7901,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 (7, 3),
             ),
         )
-        def test_cudagraph_capture_sizes1(self, device):
+        def test_cudagraph_capture_sizes1(self):
             def f(x):
                 return x + 1
 
             f = torch.compile(f, mode="reduce-overhead")
 
             def run(batch_size, seq_len, d):
-                x = torch.randn((batch_size, seq_len, d), device=device)
+                x = torch.randn((batch_size, seq_len, d), device="cuda")
                 torch._dynamo.mark_dynamic(x, 0)
                 torch._dynamo.mark_dynamic(x, 1)
                 for _ in range(3):
@@ -8044,14 +7929,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 (4, 2, 3),
             ),
         )
-        def test_cudagraph_capture_sizes2(self, device):
+        def test_cudagraph_capture_sizes2(self):
             def f(x):
                 return x + 1
 
             f = torch.compile(f, mode="reduce-overhead")
 
             def run(batch_size, seq_len, d):
-                x = torch.randn((batch_size, seq_len, d), device=device)
+                x = torch.randn((batch_size, seq_len, d), device="cuda")
                 torch._dynamo.mark_dynamic(x, 0)
                 torch._dynamo.mark_dynamic(x, 1)
                 torch._dynamo.mark_dynamic(x, 2)
@@ -8066,7 +7951,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(self.get_manager().new_graph_id().id, 4)
 
         @torch._inductor.config.patch("triton.cudagraph_or_error", True)
-        def test_cudagraph_or_error(self, device):
+        def test_cudagraph_or_error(self):
             def f(x):
                 x.add_(1)
                 return x
@@ -8074,11 +7959,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             f = torch.compile(f, mode="reduce-overhead")
 
             with self.assertRaises(RuntimeError):
-                f(torch.tensor(1, device=device))
+                f(torch.tensor(1, device="cuda"))
 
         @config.patch(implicit_fallbacks=True)
         @torch._inductor.config.patch("graph_partition", True)
-        def test_graph_partition_input_layout_symints(self, device):
+        def test_graph_partition_input_layout_symints(self):
             """
             Test that partition functions receive symint args derived from input
             tensor layouts, even when the op's output shape is static.
@@ -8120,7 +8005,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             compiled_f = torch.compile(f, mode="reduce-overhead")
 
             def run(n):
-                x = torch.randn(n, 16, device=device)
+                x = torch.randn(n, 16, device="cuda")
                 torch._dynamo.mark_dynamic(x, 0)
                 eager_out = f(x)
                 for _ in range(3):
@@ -8131,7 +8016,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             run(10)
             run(25)
 
-        def test_dealloc_handles_tensor_weakrefs_stack_traces_mismatch(self, device):
+        def test_dealloc_handles_tensor_weakrefs_stack_traces_mismatch(self):
             """Verify dealloc_current_path_weakrefs handles tensor_weakrefs /
             stack_traces length mismatch without asserting.
 
@@ -8145,7 +8030,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def foo(x):
                 return x + 1
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
 
             # First call: warmup phase creates and runs a CUDAWarmupNode.
             torch.compiler.cudagraph_mark_step_begin()
@@ -8167,7 +8052,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             foo(inp)
 
         @torch._inductor.config.patch("triton.skip_cudagraph_warmup", True)
-        def test_opaque_value_input_cudagraph(self, device):
+        def test_opaque_value_input_cudagraph(self):
             """Opaque reference-type objects (e.g. DeviceMesh, ProcessGroup)
             passed alongside tensors must be marked "static" so they are
             excluded from the tensor-copy path (non_static_input_idx).
@@ -8182,7 +8067,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 args.clear()
                 return (x * obj.factor,)
 
-            inp = torch.rand([4], device=device)
+            inp = torch.rand([4], device="cuda")
             foo_cg = self.cudagraphify_impl(foo, [sf, inp], ())
             result = foo_cg([sf, inp])
             self.assertEqual(result[0], inp * 3.0)
@@ -8210,7 +8095,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             torch._dynamo.reset()
             self._stack.close()
 
-        def test_policy_cudagraphify_called(self, device):
+        def test_policy_cudagraphify_called(self):
             """Custom policy's cudagraphify is called instead of the default."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
@@ -8231,13 +8116,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with config.patch("cudagraph_policy", RecordingPolicy()):
                 compiled = torch.compile(foo)
-                x = torch.randn(4, device=device)
+                x = torch.randn(4, device="cuda")
                 compiled(x)
                 compiled(x)
 
             self.assertGreater(len(calls), 0)
 
-        def test_should_wrap_false_skips_cudagraph(self, device):
+        def test_should_wrap_false_skips_cudagraph(self):
             """When should_wrap returns False, cudagraph wrapping is skipped."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
@@ -8250,14 +8135,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with config.patch("cudagraph_policy", NoWrapPolicy()):
                 compiled = torch.compile(foo)
-                x = torch.randn(4, device=device)
+                x = torch.randn(4, device="cuda")
                 result = compiled(x)
                 result = compiled(x)
 
             self.assertEqual(result, x + 1)
             self.assertGreater(counters["inductor"]["cudagraph_skips"], 0)
 
-        def test_wrap_output_called(self, device):
+        def test_wrap_output_called(self):
             """Policy's wrap_output is called in BundledOutputCodeLoadable."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
@@ -8273,7 +8158,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with config.patch("cudagraph_policy", WrapPolicy()):
                 compiled = torch.compile(foo)
-                x = torch.randn(4, device=device)
+                x = torch.randn(4, device="cuda")
                 result = compiled(x)
                 result = compiled(x)
 
@@ -8281,14 +8166,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertGreater(len(wrapped), 0)
             self.assertIn("CompiledFxGraph", wrapped)
 
-        def test_default_policy_matches_builtin(self, device):
+        def test_default_policy_matches_builtin(self):
             """Default CUDAGraphPolicy produces same results as no policy."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
             def foo(x):
                 return x * x + x
 
-            x = torch.randn(4, device=device)
+            x = torch.randn(4, device="cuda")
 
             compiled_default = torch.compile(foo)
             ref = compiled_default(x)
@@ -8304,14 +8189,14 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(ref, out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_default_policy_matches_builtin_partition(self, device):
+        def test_default_policy_matches_builtin_partition(self):
             """Default CUDAGraphPolicy matches builtin when graph_partition=True."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
             def foo(x):
                 return x * x + x
 
-            x = torch.randn(4, device=device)
+            x = torch.randn(4, device="cuda")
 
             compiled_default = torch.compile(foo)
             ref = compiled_default(x)
@@ -8327,7 +8212,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(ref, out)
 
         @torch._inductor.config.patch("graph_partition", True)
-        def test_policy_cudagraphify_partition(self, device):
+        def test_policy_cudagraphify_partition(self):
             """Custom policy's cudagraphify is called when graph_partition is enabled."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
@@ -8348,13 +8233,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with config.patch("cudagraph_policy", RecordingPolicy()):
                 compiled = torch.compile(foo)
-                x = torch.randn(4, device=device)
+                x = torch.randn(4, device="cuda")
                 compiled(x)
                 compiled(x)
 
             self.assertGreater(len(calls), 0)
 
-        def test_should_wrap_false_with_wrap_output(self, device):
+        def test_should_wrap_false_with_wrap_output(self):
             """should_wrap=False skips inner wrapping; wrap_output does outer wrapping."""
             from torch._inductor.cudagraph_utils import CUDAGraphPolicy
 
@@ -8373,7 +8258,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             with config.patch("cudagraph_policy", OuterOnlyPolicy()):
                 compiled = torch.compile(foo)
-                x = torch.randn(4, device=device)
+                x = torch.randn(4, device="cuda")
                 result = compiled(x)
                 result = compiled(x)
 
@@ -8400,7 +8285,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
             return ObserverMode
 
-        def test_simple(self, device):
+        def test_simple(self):
+            device = "cuda"
+
             from torch._prims.rng_prims import graphsafe_run_with_rng_state
 
             ObserverMode = self._make_observer_mode()
@@ -8449,21 +8336,21 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 obs.op_outputs[aten.rand.default][2],
             )
 
-        def test_cudagraph_uneven_forward_backward(self, device):
+        def test_cudagraph_uneven_forward_backward(self):
             # torch.compile cudagraphs are difficult to test
             # the rng updating bc is sensitive to duration of pending backwards, etc.
             # this is a short repro to mimic the runtime wrappers integration
             # and show that updating the backward rng state with cudagraphs works:
             def forward():
-                state = torch.get_device_module(device).get_rng_state()
-                perm = torch.randperm(10, device=device)
+                state = torch.cuda.get_rng_state()
+                perm = torch.randperm(10, device="cuda")
                 return state, perm
 
             def backward(rng_state):
-                current_state = torch.get_device_module(device).get_rng_state()
-                torch.get_device_module(device).set_rng_state(rng_state.cpu())
-                perm = torch.randperm(10, device=device)
-                torch.get_device_module(device).set_rng_state(current_state)
+                current_state = torch.cuda.get_rng_state()
+                torch.cuda.set_rng_state(rng_state.cpu())
+                perm = torch.randperm(10, device="cuda")
+                torch.cuda.set_rng_state(current_state)
                 return perm
 
             def normal_test():
@@ -8472,23 +8359,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return perm, repro_perm
 
             def graphsafe_forward():
-                perm = torch.randperm(10, device=device)
+                perm = torch.randperm(10, device="cuda")
                 return perm
 
             def graphsafe_backward(generator, new_state):
                 current_state = generator.graphsafe_get_state()
                 generator.graphsafe_set_state(new_state)
-                perm = torch.randperm(10, device=device)
+                perm = torch.randperm(10, device="cuda")
                 generator.graphsafe_set_state(current_state)
                 return perm
 
             def graph_test(generator, capture_cuda_graph):
                 if capture_cuda_graph:
-                    graph = (
-                        torch.cuda.CUDAGraph()
-                        if self.device_type == "cuda"
-                        else torch.xpu.XPUGraph()
-                    )
+                    graph = torch.cuda.CUDAGraph()
 
                 # state should be cloned before the graph
                 old_state = generator.graphsafe_get_state()
@@ -8496,7 +8379,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 if capture_cuda_graph:
                     # only capturing the backward
-                    with torch.get_device_module(device).graph(graph):
+                    with torch.cuda.graph(graph):
                         repro_perm = graphsafe_backward(generator, new_state)
 
                 # some number of uneven forwards
@@ -8518,11 +8401,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 return perm, repro_perm
 
             self.assertEqual(*normal_test())
-            generator = torch.get_device_module(device).default_generators[0]
+            generator = torch.cuda.default_generators[0]
             self.assertEqual(*graph_test(generator, capture_cuda_graph=False))
             self.assertEqual(*graph_test(generator, capture_cuda_graph=True))
 
-        def test_cpu_and_cuda_rng(self, device):
+        def test_cpu_and_cuda_rng(self):
+            device = "cuda"
+
             ObserverMode = self._make_observer_mode()
             from torch._prims.rng_prims import (
                 graphsafe_run_with_rng_state,
@@ -8569,7 +8454,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 x = torch.utils.checkpoint.checkpoint(gn, x, y, use_reentrant=True)
                 x = torch.sin(x)
                 z = torch.utils.checkpoint.checkpoint(gn2, z, use_reentrant=True)
-                return x * z.to(device)
+                return x * z.cuda()
 
             aot_eager_decomp_partition = functools.partial(
                 aot_eager_decomp_partition_with_mode, mode=obs
@@ -8590,11 +8475,13 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 )
                 self.assertEqual(
                     obs.op_outputs[op][0].device.type,
-                    "cpu" if op == aten.randperm.default else self.device_type,
+                    "cpu" if op == aten.randperm.default else "cuda",
                 )
 
         @parametrize("order", (list(itertools.permutations([0, 1, 2]))))
-        def test_uneven_forward_backward(self, device, order):
+        def test_uneven_forward_backward(self, order):
+            device = "cuda"
+
             ObserverMode = self._make_observer_mode()
             from torch._prims.rng_prims import graphsafe_run_with_rng_state
 
@@ -8684,7 +8571,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     y = torch.randn(4, 4, device=device, requires_grad=True)
 
                     out = compile_fn(fn)(x, y)
-                    torch.get_device_module(device).synchronize()
+                    torch.cuda.synchronize()
                     out.sum().backward()
                     if i == 0:
                         outs.append(out.clone())
@@ -8697,21 +8584,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(grads, grads2)
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
-        def test_cudagraphs_aot_eager_compat_equal(self, device):
-            self._test_cudagraphs_aot_eager_compat_equal(
-                torch.device(f"{torch.device(device).type}:0")
-            )
+        def test_cudagraphs_aot_eager_compat_equal(self):
+            self._test_cudagraphs_aot_eager_compat_equal(torch.device("cuda:0"))
 
         @requires_multigpu()
         def test_cudagraphs_aot_eager_compat_equal_device_one(self):
-            device = torch.device(self.device_type, 1)
-            self._test_cudagraphs_aot_eager_compat_equal(device)
+            self._test_cudagraphs_aot_eager_compat_equal(torch.device("cuda:1"))
 
         @config.patch(graph_partition=True)
-        def test_graph_partition_cudagraphs_aot_eager_compat_equal(self, device):
-            self._test_cudagraphs_aot_eager_compat_equal(
-                torch.device(f"{torch.device(device).type}:0")
-            )
+        def test_graph_partition_cudagraphs_aot_eager_compat_equal(self):
+            self._test_cudagraphs_aot_eager_compat_equal(torch.device("cuda:0"))
 
         @requires_multigpu()
         def test_multi_device(self):
@@ -8727,13 +8609,11 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             def multi_fn(x, y, a, b):
                 return fn(x, y), fn(a, b)
 
-            device0 = torch.device(self.device_type, 0)
-            device1 = torch.device(self.device_type, 1)
-            x = torch.randn(4, 4, device=device0, requires_grad=True)
-            y = torch.randn(4, 4, device=device0, requires_grad=True)
+            x = torch.randn(4, 4, device="cuda:0", requires_grad=True)
+            y = torch.randn(4, 4, device="cuda:0", requires_grad=True)
 
-            a = torch.randn(4, 4, device=device1, requires_grad=True)
-            b = torch.randn(4, 4, device=device1, requires_grad=True)
+            a = torch.randn(4, 4, device="cuda:1", requires_grad=True)
+            b = torch.randn(4, 4, device="cuda:1", requires_grad=True)
 
             # No errors. TODO - get graphs from logging, couldn't figure out how
             multi_fn_c = torch.compile(multi_fn, backend="aot_eager_decomp_partition")
@@ -8741,7 +8621,9 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             out = multi_fn_c(x, y, a, b)
             out[0].sum().backward()
 
-        def test_retain_graph(self, device):
+        def test_retain_graph(self):
+            device = "cuda"
+
             ObserverMode = self._make_observer_mode()
             from torch._prims.rng_prims import graphsafe_run_with_rng_state
 
@@ -8786,18 +8668,16 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 obs.op_outputs[aten.rand.default][2],
             )
 
-    instantiate_device_type_tests(
-        CudaGraphTreeTests, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-    )
-    instantiate_device_type_tests(
-        TestCUDAGraphPolicy, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-    )
-    instantiate_device_type_tests(
-        TestSAC, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-    )
+    instantiate_parametrized_tests(CudaGraphTreeTests)
+    instantiate_parametrized_tests(TestCUDAGraphPolicy)
+    instantiate_parametrized_tests(TestSAC)
 
     # OpInfo-based test for index/scatter ops with cudagraphs
-    from torch.testing._internal.common_device_type import DeviceTypeTestBase, ops
+    from torch.testing._internal.common_device_type import (
+        DeviceTypeTestBase,
+        instantiate_device_type_tests,
+        ops,
+    )
     from torch.testing._internal.common_methods_invocations import op_db
 
     # Ops that involve indexing/scattering that we want to test with cudagraphs
@@ -8858,16 +8738,19 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                 finally:
                     torch.use_deterministic_algorithms(old_deterministic)
 
-    instantiate_device_type_tests(
-        TestCudagraphIndexingOps, globals(), only_for=("cuda", "xpu"), allow_xpu=True
-    )
+    if torch.cuda.is_available():
+        instantiate_device_type_tests(
+            TestCudagraphIndexingOps, globals(), only_for=("cuda",)
+        )
 
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if not TEST_CUDA_GRAPH and not TEST_XPU:
-        sys.exit(0)
+    if not TEST_CUDA_GRAPH:
+        if __name__ == "__main__":
+            sys.exit(0)
+        raise unittest.SkipTest("cuda graph test is skipped")
 
-    if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
+    if HAS_CUDA_AND_TRITON:
         run_tests(needs="filelock")

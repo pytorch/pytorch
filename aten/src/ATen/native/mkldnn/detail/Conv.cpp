@@ -1,6 +1,5 @@
 #include <ATen/native/mkldnn/detail/Conv.h>
-#include <ATen/native/mkldnn/detail/IdeepUtils.h>
-#include <ATen/native/mkldnn/detail/PrimitiveCache.h>
+#include <ATen/native/mkldnn/Utils.h>
 
 #if AT_MKLDNN_ENABLED()
 
@@ -11,276 +10,82 @@
 
 namespace at::native::mkldnn {
 
-// Ported from ideep::conv_deconv_utils::prepare_parameters.
-// Common logic to prepare parameters for conv/deconv
-// quantization version. Also used for fp32 when scales and zero points are
-// empty.
-void prepare_parameters(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    const MkldnnMemory& dst,
-    const dnnl::memory::dims& dilates,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_points,
-    const std::vector<int32_t>& dst_zero_points,
-    const Attr& attr,
-    const lowp_kind alowp_kind,
-    bool with_bias,
-    bool is_deconv,
-    MkldnnMemory& weight_grouped, /* Output */
-    dnnl::memory::dims& dil_compatible, /* Output */
-    Attr& op_attr, /* Output */
-    Attr& src_attr, /* Output */
-    Attr& weights_attr, /* Output */
-    Attr& bias_attr, /* Output */
-    MkldnnMemory::desc& src_desc, /* Output */
-    MkldnnMemory::desc& weights_desc, /* Output */
-    MkldnnMemory::desc& bias_desc, /* Output */
-    MkldnnMemory::desc& dst_desc /* Output */) {
-  std::vector<float> dst_scales_in;
-  dnnl::memory::data_type dst_data_type;
-  op_attr.set_post_ops(attr.get_post_ops());
+namespace {
 
-  // make weights and dilates compatible with DNNL
-  weight_grouped = weights.make_grouped_weights(groups, is_deconv);
-  dil_compatible = utils::get_compatible_dilates(dilates);
+// Ported from ideep::convolution_forward_params.
+struct convolution_forward_params {
+  convolution_forward_params() {}
 
-  auto& weights_scales_in =
-      weight_grouped.has_scale() ? weight_grouped.get_scale() : weights_scales;
-  if (!weights_scales_in.empty()) {
-#ifndef NDEBUG
-    dnnl::error::wrap_c_api(
-        alowp_kind == u8s8 || alowp_kind == s8s8
-            ? dnnl_success
-            : dnnl_invalid_arguments,
-        "Unsupported lowp kind");
-#endif
-    int scale_size = (weights_scales_in.size() > 1) ? dst_dims[1] : 1;
-    auto& src_scales_in = src.has_scale()
-        ? src.get_scale()
-        : (src_scales.empty() ? DEF_SCALE : src_scales);
+  convolution_forward_params(
+      dnnl::convolution_forward::primitive_desc&& pd,
+      dnnl::convolution_forward&& primitive,
+      ideep::attr_t&& op_attr,
+      int groups)
+      : pd(std::move(pd)),
+        primitive(std::move(primitive)),
+        op_attr(op_attr),
+        groups(groups),
+        bias_attr(ideep::attr_t()),
+        pd_use_threads(omp_get_max_threads()) {}
 
-    // determine dst data type
-    if (dst.get_data_type() != dnnl::memory::data_type::undef) {
-      dst_data_type = dst.get_data_type();
-    } else if (dst_scales.empty() || dst_scales == DEF_SCALE) {
-      dst_data_type = dnnl::memory::data_type::f32;
-    } else if (attr.non_negative_output()) {
-      dst_data_type = dnnl::memory::data_type::u8;
-    } else {
-      dst_data_type = dnnl::memory::data_type::s8;
-    }
+  convolution_forward_params(
+      dnnl::convolution_forward::primitive_desc&& pd,
+      dnnl::convolution_forward&& primitive,
+      ideep::attr_t&& op_attr,
+      int groups,
+      ideep::attr_t&& bias_attr)
+      : pd(std::move(pd)),
+        primitive(std::move(primitive)),
+        op_attr(op_attr),
+        groups(groups),
+        bias_attr(std::move(bias_attr)),
+        pd_use_threads(omp_get_max_threads()) {}
 
-    // fill primitive attr
-    dst_scales_in =
-        dst_scales.empty() || dst_data_type == dnnl::memory::data_type::f32
-        ? DEF_SCALE
-        : dst_scales;
-    const auto default_zero_point = std::vector<int32_t>(1);
-    const auto& src_zero_point = src.has_zero_point() ? src.get_zero_point()
-        : src_zero_points.empty()                     ? default_zero_point
-                                                      : src_zero_points;
-    const auto& dst_zero_point = [&]() {
-      if (attr.has_op_kind(dnnl::primitive::kind::sum)) {
-        // Similar logic as dst_scales_in. Since when fused with sum, the dst will be the tensor of sum,
-        // In this case, the output tensor' dst_zero_points and dst_scales_in should be passed in explicitly.
-#ifndef NDEBUG
-        dnnl::error::wrap_c_api(
-            !dst_zero_points.empty() ? dnnl_success : dnnl_invalid_arguments,
-            "When conv fused with sum, dst_zero_points must be passed in.");
-#endif
-        return dst_zero_points;
-      } else {
-        // Keep the original logic for finding dst_zero_point when not fused with sum.
-        return dst.has_zero_point() ? dst.get_zero_point()
-            : dst_zero_points.empty() ? default_zero_point
-                                      : dst_zero_points;
-      }
-    }();
+  dnnl::convolution_forward::primitive_desc pd;
+  dnnl::convolution_forward primitive;
+  ideep::attr_t op_attr;
+  int groups;
+  ideep::attr_t bias_attr;
+  // From IPEX. Set in `do_prepare()`, only used outside ideep.
+  // TO-DO: Use a better name, i.e., num_threads
+  int pd_use_threads;
 
-    const auto src_zero_point_size =
-        static_cast<dnnl::memory::dim>(src_zero_point.size());
-    const auto dst_zero_point_size =
-        static_cast<dnnl::memory::dim>(dst_zero_point.size());
-#ifndef NDEBUG
-    dnnl::error::wrap_c_api(
-        src_zero_point_size == 1 && dst_zero_point_size == 1
-            ? dnnl_success
-            : dnnl_invalid_arguments,
-        "DNNL only support 1-dim zero_point");
-#endif
-
-    if (attr.has_op_kind(dnnl::primitive::kind::sum)) {
-      // Here we need to recalculate the scale of sum.
-      // When fused with sum, dst_scales_in is the final output tensor's scale.
-      // dst.scale is the scale of sum tensor.
-
-      float sum_scale = 1.0 / (dst.has_scale() ? dst.get_scale()[0] : 1.0f);
-
-      // When fused with sum, the dst tensor is same as the sum tensor.
-      // So the sum_zero_point will be fetched from the dst tensor.
-      int32_t sum_zero_point =
-          dst.has_zero_point() ? dst.get_zero_point()[0] : 0;
-      if (attr.has_op_kind(dnnl::primitive::kind::eltwise)) {
-        op_attr = Attr::residual_with_sum_zero_point(
-            sum_scale, sum_zero_point);
-      } else {
-        op_attr = Attr::fuse_sum(sum_scale, sum_zero_point);
-      }
-    }
-    // Set scales to op_attr
-    if (src_scales_in[0] != 1.0f) {
-      int src_scale_mask = 0;
-      op_attr.set_scales(
-          DNNL_ARG_SRC, src_scale_mask, {1.0f / src_scales_in[0]});
-    }
-    // For grouped conv, weight format is `goi...`, where g is groups and o and i are OC/IC per group.
-    // `weight.get_dim(0)` returns g * o and `get_dim(1)` returns i.
-    // For non-grouped conv (groups = 1), weight format is `oi...`.
-    // `weight.get_dim(0)` returns o and `get_dim(1)` returns i.
-    // So, it's always correct to get oc per group by `get_dim(0) / groups`
-    // For deconv, weight format is `gio...` (grouped) or `io...` (non-grouped)
-    // `weight.get_dim(0)` returns g * i or i and `get_dim(1)` always returns o.
-    int oc_per_group = is_deconv ? weight_grouped.get_dim(1)
-                                 : weight_grouped.get_dim(0) / groups;
-    auto wei_scale_mask = utils::conv_weight_scale_mask(
-        weights_scales_in.size(), oc_per_group, groups, is_deconv);
-    auto wei_scales = weights_scales_in;
-    if (!std::all_of(wei_scales.begin(), wei_scales.end(), [](float i) {
-          return i == 1.0f;
-        })) {
-      op_attr.set_scales(DNNL_ARG_WEIGHTS, wei_scale_mask, wei_scales);
-    }
-    if (dst_scales_in[0] != 1.0f) {
-      int dst_scale_mask = 0;
-      op_attr.set_scales(
-          DNNL_ARG_DST, dst_scale_mask, {1.0f / dst_scales_in[0]});
-    }
-    // Set zero points to op_attr (weight zero point is always 0. Do not set.)
-    // Only set non-zero zero points otherwise there is extra oneDNN overhead
-    if (src_zero_point[0] != 0) {
-      auto src_zp_mask = utils::tensor_zp_mask(src_zero_point_size);
-      op_attr.set_zero_points(DNNL_ARG_SRC, src_zp_mask, src_zero_point);
-    }
-    if (dst_zero_point[0] != 0) {
-      auto dst_zp_mask = utils::tensor_zp_mask(dst_zero_point_size);
-      op_attr.set_zero_points(DNNL_ARG_DST, dst_zp_mask, dst_zero_point);
-    }
-
-    src_desc = {
-        src.get_dims(),
-        alowp_kind == u8s8 ? dnnl::memory::data_type::u8
-                                  : dnnl::memory::data_type::s8,
-        dnnl::memory::format_tag::any};
-    if (src.get_data_type() == dnnl::memory::data_type::f32) {
-      src_attr = {0, src_scales_in};
-    }
-
-    weights_desc = MkldnnMemory::desc(
-        weight_grouped.get_dims(),
-        dnnl::memory::data_type::s8,
-        dnnl::memory::format_tag::any);
-    if (groups > 1) {
-      weights_desc = weights_desc.to_grouped(groups);
-    }
-    if (weight_grouped.get_data_type() == dnnl::memory::data_type::f32) {
-      weights_attr = {
-          utils::tensor_scale_mask(scale_size, groups > 1),
-          weights_scales_in};
-    }
-
-    if (with_bias) {
-      bias_desc = {
-          bias.get_dims(),
-          dnnl::memory::data_type::f32,
-          dnnl::memory::format_tag::any}; // Use f32 instead of s32 to improve accuracy
-    }
-  } else {
-    if (src.has_scale()) {
-      auto src_scale = src.get_scale();
-      src_scale[0] = 1.0f / src_scale[0];
-      src_attr = {0, src_scale};
-    }
-
-#ifndef NDEBUG
-    dnnl::error::wrap_c_api(
-        one_of(
-            weight_grouped.get_data_type(),
-            dnnl::memory::data_type::f32,
-            dnnl::memory::data_type::bf16)
-            ? dnnl_success
-            : dnnl_invalid_arguments,
-        "Incorrect data type in weights");
-#endif
-
-    // align weights data type with src
-    dst_data_type = src.get_data_type() == dnnl::memory::data_type::bf16
-        ? dnnl::memory::data_type::bf16
-        : dnnl::memory::data_type::f32;
-    src_desc = src.get_desc().to_type(dst_data_type);
-    weights_desc = MkldnnMemory::desc(
-        weight_grouped.get_dims(), dst_data_type, dnnl::memory::format_tag::any);
-    if (groups > 1) {
-      weights_desc = weights_desc.to_grouped(groups);
-    }
-
-    if (with_bias) {
-#ifndef NDEBUG
-      dnnl::error::wrap_c_api(
-          one_of(
-              bias.get_data_type(),
-              dnnl::memory::data_type::f32,
-              dnnl::memory::data_type::bf16)
-              ? dnnl_success
-              : dnnl_invalid_arguments,
-          "Incorrect data type in bias");
-#endif
-      bias_desc = bias.get_desc();
-    }
-  }
-
-  op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
-
-  dst_desc = attr.has_op_kind(dnnl::primitive::kind::sum)
-      ? dst.get_desc()
-      : MkldnnMemory::desc(dst_dims, dst_data_type);
-}
+  // Keep {dnnl_arg, tensor} pairs of scales and zero points for primitive execution
+  std::shared_ptr<std::unordered_map<int, ideep::tensor>> all_scales = nullptr;
+  std::shared_ptr<std::unordered_map<int, ideep::tensor>> all_zero_points =
+      nullptr;
+};
 
 // Ported from ideep::conv_deconv_utils::prepare_parameters.
 // Common logic to prepare parameters for conv/deconv.
 // non-quantization version
 void prepare_parameters(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    const MkldnnMemory& dst,
+    const ideep::tensor& dst,
     const dnnl::memory::dims& dilates,
     int groups,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     bool with_bias,
     bool is_deconv,
-    MkldnnMemory& weight_grouped, /* Output */
+    ideep::tensor& weight_grouped, /* Output */
     dnnl::memory::dims& dil_compatible, /* Output */
-    Attr& op_attr, /* Output */
-    Attr& src_attr, /* Output */
-    Attr& weights_attr, /* Output */
-    Attr& bias_attr, /* Output */
-    MkldnnMemory::desc& src_desc, /* Output */
-    MkldnnMemory::desc& weights_desc, /* Output */
-    MkldnnMemory::desc& bias_desc, /* Output */
-    MkldnnMemory::desc& dst_desc /* Output */) {
+    ideep::attr_t& op_attr, /* Output */
+    ideep::attr_t& src_attr, /* Output */
+    ideep::attr_t& weights_attr, /* Output */
+    ideep::attr_t& bias_attr, /* Output */
+    ideep::tensor::desc& src_desc, /* Output */
+    ideep::tensor::desc& weights_desc, /* Output */
+    ideep::tensor::desc& bias_desc, /* Output */
+    ideep::tensor::desc& dst_desc /* Output */) {
   dnnl::memory::data_type dst_data_type;
   op_attr = attr;
 
   // make weights and dilates compatible with DNNL
   weight_grouped = weights.make_grouped_weights(groups, is_deconv);
-  dil_compatible = utils::get_compatible_dilates(dilates);
+  dil_compatible = ideep::utils::get_compatible_dilates(dilates);
 
 #ifndef NDEBUG
   dnnl::error::wrap_c_api(
@@ -301,7 +106,7 @@ void prepare_parameters(
              ? dnnl::memory::data_type::f16
              : dnnl::memory::data_type::f32);
   src_desc = src.get_desc().to_type(dst_data_type);
-  weights_desc = MkldnnMemory::desc(
+  weights_desc = ideep::tensor::desc(
       weight_grouped.get_dims(), dst_data_type, dnnl::memory::format_tag::any);
   if (groups > 1) {
     weights_desc = weights_desc.to_grouped(groups);
@@ -326,41 +131,40 @@ void prepare_parameters(
 
   dst_desc = attr.has_op_kind(dnnl::primitive::kind::sum)
       ? dst.get_desc()
-      : MkldnnMemory::desc(dst_dims, dst_data_type);
+      : ideep::tensor::desc(dst_dims, dst_data_type);
 }
 
-namespace {
-
 // Ported from ideep::convolution_forward::get_primitive_desc. On x86 the
-// descriptor comes from the primitive cache in detail/PrimitiveCache.h.
+// descriptor comes from ideep's primitive cache, shared with ideep's own
+// convolution_forward.
 #ifdef __aarch64__
 template <bool with_bias>
 std::pair<
     dnnl::convolution_forward::primitive_desc,
     dnnl::convolution_forward>
 get_primitive_desc(
-    const MkldnnMemory::desc& src_desc,
-    const MkldnnMemory::desc& weights_desc,
-    const MkldnnMemory::desc& bias_desc,
-    const MkldnnMemory::desc& dst_desc,
+    const ideep::tensor::desc& src_desc,
+    const ideep::tensor::desc& weights_desc,
+    const ideep::tensor::desc& bias_desc,
+    const ideep::tensor::desc& dst_desc,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     bool is_channels_last = false,
-    const Attr& attr = Attr(),
+    const ideep::attr_t& attr = ideep::attr_t(),
     dnnl::algorithm aalgorithm = dnnl::algorithm::convolution_direct,
     dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward) {
-  const auto& engine = Engine::cpu_engine();
+  const auto& engine = ideep::engine::cpu_engine();
   auto src_desc_query = src_desc;
   auto weights_desc_query = weights_desc;
-  auto bias_desc_query = with_bias ? bias_desc : MkldnnMemory::desc();
+  auto bias_desc_query = with_bias ? bias_desc : ideep::tensor::desc();
   auto dst_desc_query = dst_desc;
 
   src_desc_query = src_desc.to_format_any();
   weights_desc_query = weights_desc.to_format_any();
   bias_desc_query =
-      with_bias ? bias_desc.to_format_any() : MkldnnMemory::desc();
+      with_bias ? bias_desc.to_format_any() : ideep::tensor::desc();
   dst_desc_query = dst_desc.to_format_any();
 
   // For nhwc path, weight uses format_tag::any,
@@ -411,28 +215,28 @@ get_primitive_desc(
 #else
 template <bool with_bias>
 dnnl::convolution_forward::primitive_desc get_primitive_desc(
-    const MkldnnMemory::desc& src_desc,
-    const MkldnnMemory::desc& weights_desc,
-    const MkldnnMemory::desc& bias_desc,
-    const MkldnnMemory::desc& dst_desc,
+    const ideep::tensor::desc& src_desc,
+    const ideep::tensor::desc& weights_desc,
+    const ideep::tensor::desc& bias_desc,
+    const ideep::tensor::desc& dst_desc,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     bool is_channels_last = false,
-    const Attr& attr = Attr(),
+    const ideep::attr_t& attr = ideep::attr_t(),
     dnnl::algorithm aalgorithm = dnnl::algorithm::convolution_direct,
     dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward) {
-  const auto& engine = Engine::cpu_engine();
+  const auto& engine = ideep::engine::cpu_engine();
   auto src_desc_query = src_desc;
   auto weights_desc_query = weights_desc;
-  auto bias_desc_query = with_bias ? bias_desc : MkldnnMemory::desc();
+  auto bias_desc_query = with_bias ? bias_desc : ideep::tensor::desc();
   auto dst_desc_query = dst_desc;
 
   src_desc_query = src_desc.to_format_any();
   weights_desc_query = weights_desc.to_format_any();
   bias_desc_query =
-      with_bias ? bias_desc.to_format_any() : MkldnnMemory::desc();
+      with_bias ? bias_desc.to_format_any() : ideep::tensor::desc();
   dst_desc_query = dst_desc.to_format_any();
 
   // For nhwc path, weight uses format_tag::any,
@@ -449,7 +253,7 @@ dnnl::convolution_forward::primitive_desc get_primitive_desc(
     dst_desc_query = dst_desc.to_format(memory_format);
   }
 
-  auto key = utils::create_key(
+  auto key = ideep::utils::create_key(
       aprop_kind,
       aalgorithm,
       src_desc_query,
@@ -463,7 +267,7 @@ dnnl::convolution_forward::primitive_desc get_primitive_desc(
       padding_r,
       attr,
       omp_get_max_threads());
-  return utils::computation_cache<
+  return ideep::utils::computation_cache<
       dnnl::convolution_forward::primitive_desc>::
       fetch_or_create(key, [&]() {
         if (with_bias) {
@@ -501,7 +305,7 @@ dnnl::convolution_forward::primitive_desc get_primitive_desc(
 // Ported from ideep::convolution_forward::expected_weights_desc (the
 // template on is_channels_last).
 template <bool is_channels_last = false>
-MkldnnMemory::desc expected_weights_desc(
+ideep::tensor::desc expected_weights_desc(
     const dnnl::memory::dims& weights_dims,
     dnnl::memory::data_type dtype = dnnl::memory::data_type::f32,
     const dnnl::memory::dims& strides = {1, 1},
@@ -513,18 +317,18 @@ MkldnnMemory::desc expected_weights_desc(
     dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward,
     dnnl::memory::data_type x_dtype = dnnl::memory::data_type::f32,
     const dnnl::memory::dims& src_dims = dnnl::memory::dims(),
-    const Attr& attr = Attr()) {
+    const ideep::attr_t& attr = ideep::attr_t()) {
   // weights_dims.size() is 3 for conv1d, 4 for conv2d and 5 for conv3d
   auto src_size = weights_dims.size();
   auto grouped = groups > 1;
   auto weights_dims_g = grouped
-      ? utils::group_dims(weights_dims, groups)
+      ? ideep::utils::group_dims(weights_dims, groups)
       : weights_dims;
-  auto weights_desc = MkldnnMemory::desc(weights_dims_g, dtype);
+  auto weights_desc = ideep::tensor::desc(weights_dims_g, dtype);
 
   auto dims_in = weights_desc.get_dims();
   auto ndims = dims_in.size();
-  auto dilates_ = utils::get_compatible_dilates(dilates, src_size);
+  auto dilates_ = ideep::utils::get_compatible_dilates(dilates, src_size);
 
 #ifndef NDEBUG
   dnnl::error::wrap_c_api(
@@ -586,8 +390,8 @@ MkldnnMemory::desc expected_weights_desc(
   auto y_dtype = dtype != dnnl::memory::data_type::s8
       ? dtype
       : dnnl::memory::data_type::s32;
-  MkldnnMemory::desc src_desc(x_dims, x_dtype);
-  MkldnnMemory::desc dst_desc(y_dims, y_dtype);
+  ideep::tensor::desc src_desc(x_dims, x_dtype);
+  ideep::tensor::desc dst_desc(y_dims, y_dtype);
 
   auto src_query = src_desc;
   auto dst_query = dst_desc;
@@ -616,13 +420,13 @@ MkldnnMemory::desc expected_weights_desc(
       aprop_kind == dnnl::prop_kind::forward_inference) {
     apkind = dnnl::prop_kind::forward;
   }
-  Attr op_attr = attr;
+  ideep::attr_t op_attr = attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
   auto pd = get_primitive_desc</*with_bias=*/false>(
       src_query,
       weights_desc,
-      MkldnnMemory::desc(),
+      ideep::tensor::desc(),
       dst_query,
       strides,
       dilates_,
@@ -635,9 +439,9 @@ MkldnnMemory::desc expected_weights_desc(
 
   // embed group info into weights_desc
 #ifdef __aarch64__
-  return MkldnnMemory::desc(pd.first.weights_desc(), groups);
+  return ideep::tensor::desc(pd.first.weights_desc(), groups);
 #else
-  return MkldnnMemory::desc(pd.weights_desc(), groups);
+  return ideep::tensor::desc(pd.weights_desc(), groups);
 #endif
 }
 
@@ -648,11 +452,11 @@ MkldnnMemory::desc expected_weights_desc(
 template <bool with_bias, bool reorder_src, bool reorder_weight>
 void do_compute(
     const convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    MkldnnMemory& dst) {
-  auto scratchpad = MkldnnMemory(param.pd.scratchpad_desc());
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
+    ideep::tensor& dst) {
+  auto scratchpad = ideep::tensor(param.pd.scratchpad_desc());
 
   auto& expected_src =
       reorder_src ? src.reorder_if_differ_in(param.pd.src_desc()) : src;
@@ -672,14 +476,14 @@ void do_compute(
   if (param.all_scales && !param.all_scales->empty()) {
     for (auto& arg_scale_pair : *param.all_scales) {
       int dnnl_arg = arg_scale_pair.first;
-      MkldnnMemory& scales_m = std::get<1>(arg_scale_pair);
+      ideep::tensor& scales_m = std::get<1>(arg_scale_pair);
       args.insert({DNNL_ARG_ATTR_SCALES | dnnl_arg, scales_m});
     }
   }
   if (param.all_zero_points && !param.all_zero_points->empty()) {
     for (auto& arg_zp_pair : *param.all_zero_points) {
       int dnnl_arg = arg_zp_pair.first;
-      MkldnnMemory& zp_m = std::get<1>(arg_zp_pair);
+      ideep::tensor& zp_m = std::get<1>(arg_zp_pair);
       args.insert({DNNL_ARG_ATTR_ZERO_POINTS | dnnl_arg, zp_m});
     }
   }
@@ -687,7 +491,7 @@ void do_compute(
   // Deal with dst tensor
   if (reorder_src) {
     auto expected_dst_desc = param.pd.dst_desc();
-    MkldnnMemory expected_dst;
+    ideep::tensor expected_dst;
     if (dst.is_empty() || dst.get_desc() != expected_dst_desc) {
       // If dst buffer is not given by user or the given buffer is not in expected format,
       // We need to init a new one
@@ -702,7 +506,7 @@ void do_compute(
       expected_dst = dst;
     }
     args.insert({DNNL_ARG_DST, expected_dst});
-    primitive.execute(IStream::default_stream(), args);
+    primitive.execute(ideep::stream::default_stream(), args);
     // reorder back to dst's buffer if needed
     if (dst.is_empty() || dst.get_desc() == expected_dst.get_desc() ||
         !dst.get_desc().has_same_shape_as(expected_dst.get_desc())) {
@@ -712,7 +516,7 @@ void do_compute(
     }
   } else {
     args.insert({DNNL_ARG_DST, dst});
-    primitive.execute(IStream::default_stream(), args);
+    primitive.execute(ideep::stream::default_stream(), args);
   }
 }
 
@@ -721,14 +525,14 @@ void do_compute(
 template <bool with_bias, bool reorder_src, bool reorder_weight>
 void do_compute_binary(
     const convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& other,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    MkldnnMemory& dst) {
+    const ideep::tensor& src,
+    const ideep::tensor& other,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
+    ideep::tensor& dst) {
   auto& pd = param.pd;
   auto& primitive = param.primitive;
-  auto scratchpad = MkldnnMemory(pd.scratchpad_desc());
+  auto scratchpad = ideep::tensor(pd.scratchpad_desc());
   auto& expected_src =
       reorder_src ? src.reorder_if_differ_in(pd.src_desc()) : src;
   if (reorder_src) {
@@ -761,44 +565,44 @@ void do_compute_binary(
   if (param.all_scales && !param.all_scales->empty()) {
     for (auto& arg_scale_pair : *param.all_scales) {
       int dnnl_arg = arg_scale_pair.first;
-      MkldnnMemory& scales_m = arg_scale_pair.second;
+      ideep::tensor& scales_m = arg_scale_pair.second;
       args.insert({DNNL_ARG_ATTR_SCALES | dnnl_arg, scales_m});
     }
   }
   if (param.all_zero_points && !param.all_zero_points->empty()) {
     for (auto& arg_zp_pair : *param.all_zero_points) {
       int dnnl_arg = arg_zp_pair.first;
-      MkldnnMemory& zp_m = arg_zp_pair.second;
+      ideep::tensor& zp_m = arg_zp_pair.second;
       args.insert({DNNL_ARG_ATTR_ZERO_POINTS | dnnl_arg, zp_m});
     }
   }
   if (with_bias) {
     args.insert({DNNL_ARG_BIAS, bias});
   }
-  primitive.execute(IStream::default_stream(), args);
+  primitive.execute(ideep::stream::default_stream(), args);
 }
 
 // Ported from ideep::convolution_forward::compute_dispatch.
 // For fp32
 template <bool with_bias, bool reorder_src, bool reorder_weight>
 void compute_dispatch(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last = false,
-    const Attr& attr = Attr(),
+    const ideep::attr_t& attr = ideep::attr_t(),
     dnnl::algorithm aalgorithm = dnnl::algorithm::convolution_direct,
     dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward) {
-  MkldnnMemory::desc src_desc, weights_desc, bias_desc, dst_desc;
-  Attr op_attr, src_attr, weights_attr, bias_attr;
-  MkldnnMemory weights_grouped;
+  ideep::tensor::desc src_desc, weights_desc, bias_desc, dst_desc;
+  ideep::attr_t op_attr, src_attr, weights_attr, bias_attr;
+  ideep::tensor weights_grouped;
   dnnl::memory::dims dil_compatible;
 
   prepare_parameters(
@@ -850,144 +654,28 @@ void compute_dispatch(
       params, src, weights, bias, dst);
 }
 
-// Ported from ideep::convolution_forward::compute_dispatch.
-// For int8. Also used for fp32 when scales and zero points are empty.
-template <bool with_bias, bool reorder_src, bool reorder_weight>
-void compute_dispatch(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    bool is_channels_last,
-    const Attr& attr = Attr(),
-    dnnl::algorithm aalgorithm = dnnl::algorithm::convolution_direct,
-    dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward,
-    const lowp_kind alowp_kind = u8s8) {
-  MkldnnMemory::desc src_desc, weights_desc, bias_desc, dst_desc;
-  Attr op_attr, src_attr, weights_attr, bias_attr;
-  MkldnnMemory weights_grouped;
-  dnnl::memory::dims dil_compatible;
-
-  prepare_parameters(
-      src,
-      weights,
-      bias,
-      dst_dims,
-      dst,
-      dilates,
-      groups,
-      src_scales,
-      weights_scales,
-      dst_scales,
-      src_zero_point,
-      dst_zero_point,
-      attr,
-      alowp_kind,
-      with_bias,
-      false,
-      weights_grouped,
-      dil_compatible,
-      op_attr,
-      src_attr,
-      weights_attr,
-      bias_attr,
-      src_desc,
-      weights_desc,
-      bias_desc,
-      dst_desc);
-
-  // Used for to_mkldnn() path
-  auto pd = get_primitive_desc<with_bias>(
-      src_desc,
-      weights_desc,
-      bias_desc,
-      dst_desc,
-      strides,
-      dil_compatible,
-      padding_l,
-      padding_r,
-      is_channels_last,
-      op_attr,
-      aalgorithm,
-      aprop_kind);
-
-#ifdef __aarch64__
-  convolution_forward_params param(
-      std::move(pd.first),
-      std::move(pd.second),
-      std::move(op_attr),
-      groups,
-      std::move(bias_attr));
-#else
-  dnnl::convolution_forward primitive(pd);
-  convolution_forward_params param(
-      std::move(pd),
-      std::move(primitive),
-      std::move(op_attr),
-      groups,
-      std::move(bias_attr));
-#endif
-
-  // Prepare tensors for scales and zero points
-  if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
-    for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
-      int dnnl_arg = arg_scale_pair.first;
-      const std::vector<float>& scale = arg_scale_pair.second.first;
-      MkldnnMemory scales_m = MkldnnMemory(scale);
-      param.all_scales->insert({dnnl_arg, scales_m});
-    }
-  }
-  if (param.op_attr.has_zero_points()) {
-    if (!param.all_zero_points) {
-      param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
-    for (auto& arg_zp_pair : param.op_attr.get_all_zero_points()) {
-      int dnnl_arg = arg_zp_pair.first;
-      const std::vector<int32_t>& zp = arg_zp_pair.second.first;
-      MkldnnMemory zp_m = MkldnnMemory(zp);
-      param.all_zero_points->insert({dnnl_arg, zp_m});
-    }
-  }
-  do_compute<with_bias, reorder_src, reorder_weight>(
-      param, src, weights, bias, dst);
-}
-
 // Ported from ideep::convolution_forward::do_prepare.
 // For fp32
 template <bool with_bias>
 void do_prepare(
     convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     dnnl::algorithm aalgorithm,
     dnnl::prop_kind aprop_kind) {
-  MkldnnMemory::desc src_desc, weights_desc, bias_desc, dst_desc;
-  Attr op_attr, src_attr, weights_attr, bias_attr;
-  MkldnnMemory weights_grouped;
+  ideep::tensor::desc src_desc, weights_desc, bias_desc, dst_desc;
+  ideep::attr_t op_attr, src_attr, weights_attr, bias_attr;
+  ideep::tensor weights_grouped;
   dnnl::memory::dims dil_compatible;
 
   prepare_parameters(
@@ -1036,140 +724,23 @@ void do_prepare(
 #endif
 }
 
-// Ported from ideep::convolution_forward::do_prepare.
-// for int8
-template <bool with_bias>
-void do_prepare(
-    convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    bool is_channels_last,
-    const Attr& attr,
-    dnnl::algorithm aalgorithm,
-    dnnl::prop_kind aprop_kind,
-    const lowp_kind alowp_kind) {
-  MkldnnMemory::desc src_desc, weights_desc, bias_desc, dst_desc;
-  Attr op_attr, src_attr, weights_attr, bias_attr;
-  MkldnnMemory weights_grouped;
-  dnnl::memory::dims dil_compatible;
-
-  prepare_parameters(
-      src,
-      weights,
-      bias,
-      dst_dims,
-      dst,
-      dilates,
-      groups,
-      src_scales,
-      weights_scales,
-      dst_scales,
-      src_zero_point,
-      dst_zero_point,
-      attr,
-      alowp_kind,
-      with_bias,
-      false,
-      weights_grouped,
-      dil_compatible,
-      op_attr,
-      src_attr,
-      weights_attr,
-      bias_attr,
-      src_desc,
-      weights_desc,
-      bias_desc,
-      dst_desc);
-
-  auto pd = get_primitive_desc<with_bias>(
-      src_desc,
-      weights_desc,
-      bias_desc,
-      dst_desc,
-      strides,
-      dil_compatible,
-      padding_l,
-      padding_r,
-      is_channels_last,
-      op_attr,
-      aalgorithm,
-      aprop_kind);
-
-#ifdef __aarch64__
-  param = {
-      std::move(pd.first),
-      std::move(pd.second),
-      std::move(op_attr),
-      groups,
-      std::move(bias_attr)};
-#else
-  dnnl::convolution_forward primitive(pd);
-
-  param = {
-      std::move(pd),
-      std::move(primitive),
-      std::move(op_attr),
-      groups,
-      std::move(bias_attr)};
-#endif
-
-  // Prepare tensors for scales and zero points
-  if (param.op_attr.has_scales()) {
-    if (!param.all_scales) {
-      param.all_scales.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
-    // get_all_scales() returns unordered_map<int, pair of scale and mask>
-    for (auto& arg_scale_pair : param.op_attr.get_all_scales()) {
-      int dnnl_arg = arg_scale_pair.first;
-      const std::vector<float>& scale = std::get<0>(std::get<1>(arg_scale_pair));
-      MkldnnMemory scales_m(scale);
-      param.all_scales->insert({dnnl_arg, scales_m});
-    }
-  }
-  if (param.op_attr.has_zero_points()) {
-    if (!param.all_zero_points) {
-      param.all_zero_points.reset(new std::unordered_map<int, MkldnnMemory>);
-    }
-    // get_all_zero_points() returns unordered_map<int, pair of zp and mask>
-    for (auto& arg_zp_pair : param.op_attr.get_all_zero_points()) {
-      int dnnl_arg = arg_zp_pair.first;
-      const std::vector<int32_t>& zp = std::get<0>(std::get<1>(arg_zp_pair));
-      MkldnnMemory zp_m(zp);
-      param.all_zero_points->insert({dnnl_arg, zp_m});
-    }
-  }
-}
-
 // Ported from ideep::convolution_forward::compute_binary_dispatch.
 // For fp32 with binary post-op
 template <bool with_bias, bool reorder_src, bool reorder_weight>
 void compute_binary_dispatch(
-    const MkldnnMemory& src,
-    const MkldnnMemory& other,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& other,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr = Attr(),
+    const ideep::attr_t& attr = ideep::attr_t(),
     dnnl::algorithm aalgorithm = dnnl::algorithm::convolution_direct,
     dnnl::prop_kind aprop_kind = dnnl::prop_kind::forward) {
   convolution_forward_params params;
@@ -1196,19 +767,19 @@ void compute_binary_dispatch(
 // Ported from ideep::convolution_backward_weights::compute_impl.
 template <bool with_diff_bias>
 void backward_weights_compute_impl(
-    const MkldnnMemory& src,
-    const MkldnnMemory& diff_dst,
+    const ideep::tensor& src,
+    const ideep::tensor& diff_dst,
     const dnnl::memory::dims& diff_weights_dims,
-    MkldnnMemory& diff_weights,
-    MkldnnMemory& diff_bias,
+    ideep::tensor& diff_weights,
+    ideep::tensor& diff_bias,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     const int groups,
     bool is_channels_last,
-    const Attr& attr) {
-  const auto& engine = Engine::cpu_engine();
+    const ideep::attr_t& attr) {
+  const auto& engine = ideep::engine::cpu_engine();
   const auto aalgorithm = dnnl::algorithm::convolution_direct;
   dnnl::memory::data_type diff_dst_type = diff_dst.get_data_type();
   if (is_avx2_vnni_2() &&
@@ -1221,8 +792,8 @@ void backward_weights_compute_impl(
         "DNNL does not support bf16/f16 backward on the platform with avx2_vnni_2");
   }
   // make diff_weights and dilates compatible with DNNL
-  auto dilates_ = utils::get_compatible_dilates(dilates);
-  auto diff_weights_desc = MkldnnMemory::desc(
+  auto dilates_ = ideep::utils::get_compatible_dilates(dilates);
+  auto diff_weights_desc = ideep::tensor::desc(
       diff_weights_dims, diff_dst_type, dnnl::memory::format_tag::any);
   if (groups > 1) {
     diff_weights_desc = diff_weights_desc.to_grouped(groups).to_format_any();
@@ -1242,7 +813,7 @@ void backward_weights_compute_impl(
   auto diff_dst_desc = diff_dst.get_desc().to_format(format_tag);
   auto src_desc = src.get_desc().to_format(format_tag);
 
-  auto diff_bias_desc = MkldnnMemory::desc(
+  auto diff_bias_desc = ideep::tensor::desc(
       {diff_dst.get_dim(1)}, diff_dst_type, dnnl::memory::format_tag::any);
 
   // for forward hint, weights_desc should have same data_type
@@ -1325,8 +896,8 @@ void backward_weights_compute_impl(
   auto expected_src = src.reorder_if_differ_in(pd.src_desc());
   // embed group info into diff_weights_desc
   auto expected_diff_weights_desc =
-      MkldnnMemory::desc(pd.diff_weights_desc(), groups);
-  MkldnnMemory expected_diff_weights;
+      ideep::tensor::desc(pd.diff_weights_desc(), groups);
+  ideep::tensor expected_diff_weights;
   // diff_weights not init in FW or has same desc with expected desc.
   if (diff_weights.is_empty() ||
       diff_weights.get_desc() == expected_diff_weights_desc) {
@@ -1338,14 +909,14 @@ void backward_weights_compute_impl(
     expected_diff_weights.init(expected_diff_weights_desc);
   }
 
-  MkldnnMemory scratchpad(pd.scratchpad_desc());
+  ideep::tensor scratchpad(pd.scratchpad_desc());
 
   if (with_diff_bias) {
     // May replace diff_bias's buffer and layout when they differ from
     // pd.diff_bias_desc().
     diff_bias.reinit_if_possible(pd.diff_bias_desc());
     dnnl::convolution_backward_weights(pd).execute(
-        IStream::default_stream(),
+        ideep::stream::default_stream(),
         {{DNNL_ARG_DIFF_DST, expected_diff_dst},
          {DNNL_ARG_SRC, expected_src},
          {DNNL_ARG_DIFF_WEIGHTS, expected_diff_weights},
@@ -1353,7 +924,7 @@ void backward_weights_compute_impl(
          {DNNL_ARG_SCRATCHPAD, scratchpad}});
   } else {
     dnnl::convolution_backward_weights(pd).execute(
-        IStream::default_stream(),
+        ideep::stream::default_stream(),
         {{DNNL_ARG_DIFF_DST, expected_diff_dst},
          {DNNL_ARG_SRC, expected_src},
          {DNNL_ARG_DIFF_WEIGHTS, expected_diff_weights},
@@ -1374,118 +945,19 @@ void backward_weights_compute_impl(
 
 } // namespace
 
-void convolution_forward_compute_v2(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    const Attr& attr) {
-  bool is_channels_last = src.get_desc().is_channels_last() ||
-      weights.get_desc().is_channels_last();
-  if (bias.is_empty()) {
-    compute_dispatch</*with_bias=*/false, true, true>(
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        is_channels_last,
-        attr);
-  } else {
-    compute_dispatch</*with_bias=*/true, true, true>(
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        is_channels_last,
-        attr);
-  }
-}
-
-void convolution_forward_compute_v2(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    const Attr& attr) {
-  bool is_channels_last = src.get_desc().is_channels_last() ||
-      weights.get_desc().is_channels_last();
-  static MkldnnMemory dummy_bias;
-  compute_dispatch</*with_bias=*/false, true, true>(
-      src,
-      weights,
-      dummy_bias,
-      dst_dims,
-      dst,
-      strides,
-      dilates,
-      padding_l,
-      padding_r,
-      groups,
-      src_scales,
-      weights_scales,
-      dst_scales,
-      src_zero_point,
-      dst_zero_point,
-      is_channels_last,
-      attr);
-}
-
 void convolution_forward_compute_v3(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     dnnl::algorithm aalgorithm,
     dnnl::prop_kind aprop_kind) {
   if (bias.is_empty()) {
@@ -1524,20 +996,20 @@ void convolution_forward_compute_v3(
 }
 
 void convolution_forward_compute_v3(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
+    const ideep::tensor& src,
+    const ideep::tensor& weights,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     dnnl::algorithm aalgorithm,
     dnnl::prop_kind aprop_kind) {
-  static MkldnnMemory dummy_bias;
+  static ideep::tensor dummy_bias;
   compute_dispatch<false, true, true>(
       src,
       weights,
@@ -1557,19 +1029,19 @@ void convolution_forward_compute_v3(
 
 template <bool reorder_src, bool reorder_weight>
 void convolution_forward_compute_binary(
-    const MkldnnMemory& src,
-    const MkldnnMemory& other,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
+    const ideep::tensor& src,
+    const ideep::tensor& other,
+    const ideep::tensor& weights,
+    const ideep::tensor& bias,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     dnnl::algorithm aalgorithm,
     dnnl::prop_kind aprop_kind) {
   if (bias.is_empty()) {
@@ -1611,21 +1083,21 @@ void convolution_forward_compute_binary(
 
 template <bool reorder_src, bool reorder_weight>
 void convolution_forward_compute_binary(
-    const MkldnnMemory& src,
-    const MkldnnMemory& other,
-    const MkldnnMemory& weights,
+    const ideep::tensor& src,
+    const ideep::tensor& other,
+    const ideep::tensor& weights,
     const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
+    ideep::tensor& dst,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     dnnl::algorithm aalgorithm,
     dnnl::prop_kind aprop_kind) {
-  static MkldnnMemory dummy_bias;
+  static ideep::tensor dummy_bias;
   compute_binary_dispatch</*with_bias=*/false, reorder_src, reorder_weight>(
       src,
       other,
@@ -1644,7 +1116,7 @@ void convolution_forward_compute_binary(
       aprop_kind);
 }
 
-MkldnnMemory::desc convolution_forward_expected_weights_desc(
+ideep::tensor::desc convolution_forward_expected_weights_desc(
     const dnnl::memory::dims& weights_dims,
     dnnl::memory::data_type dtype,
     const dnnl::memory::dims& strides,
@@ -1656,7 +1128,7 @@ MkldnnMemory::desc convolution_forward_expected_weights_desc(
     dnnl::prop_kind aprop_kind,
     dnnl::memory::data_type x_dtype,
     const dnnl::memory::dims& src_dims,
-    const Attr& attr,
+    const ideep::attr_t& attr,
     bool is_channels_last) {
   if (is_channels_last) {
     return expected_weights_desc<true>(
@@ -1690,18 +1162,18 @@ MkldnnMemory::desc convolution_forward_expected_weights_desc(
 }
 
 void convolution_backward_data_compute_v2(
-    const MkldnnMemory& diff_dst,
-    const MkldnnMemory& weights,
+    const ideep::tensor& diff_dst,
+    const ideep::tensor& weights,
     const dnnl::memory::dims& diff_src_dims,
-    MkldnnMemory& diff_src,
+    ideep::tensor& diff_src,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     const int groups,
     bool is_channels_last,
-    Attr op_attr) {
-  const auto& engine = Engine::cpu_engine();
+    ideep::attr_t op_attr) {
+  const auto& engine = ideep::engine::cpu_engine();
   const auto aalgorithm = dnnl::algorithm::convolution_direct;
   if (is_avx2_vnni_2() &&
       one_of(
@@ -1714,7 +1186,7 @@ void convolution_backward_data_compute_v2(
   }
   // make weights and dilates compatible with DNNL
   auto weights_ = weights.make_grouped_weights(groups);
-  auto dilates_ = utils::get_compatible_dilates(dilates);
+  auto dilates_ = ideep::utils::get_compatible_dilates(dilates);
   auto format_tag = dnnl::memory::format_tag::any;
   auto ndims = diff_dst.get_desc().get_dims().size();
   if (ndims == 4) {
@@ -1728,7 +1200,7 @@ void convolution_backward_data_compute_v2(
   }
   auto diff_dst_desc = diff_dst.get_desc().to_format(format_tag);
   // align weight data type with diff_dst for bf16 and f16
-  auto weights_desc = MkldnnMemory::desc(
+  auto weights_desc = ideep::tensor::desc(
       weights_.get_dims(),
       diff_dst.get_data_type(),
       dnnl::memory::format_tag::any);
@@ -1736,13 +1208,13 @@ void convolution_backward_data_compute_v2(
     weights_desc = weights_desc.to_grouped(groups);
   }
 
-  auto diff_src_desc = MkldnnMemory::desc(
+  auto diff_src_desc = ideep::tensor::desc(
       diff_src_dims, diff_dst_desc.get_data_type(), format_tag);
 
   auto forward_hints = get_primitive_desc</*with_bias=*/false>(
       diff_src_desc,
       weights_desc,
-      MkldnnMemory::desc(),
+      ideep::tensor::desc(),
       diff_dst_desc,
       strides,
       dilates_,
@@ -1786,10 +1258,10 @@ void convolution_backward_data_compute_v2(
   // pd.diff_src_desc().
   diff_src.reinit_if_possible(pd.diff_src_desc());
 
-  MkldnnMemory scratchpad(pd.scratchpad_desc());
+  ideep::tensor scratchpad(pd.scratchpad_desc());
 
   dnnl::convolution_backward_data(pd).execute(
-      IStream::default_stream(),
+      ideep::stream::default_stream(),
       {{DNNL_ARG_DIFF_DST, expected_diff_dst},
        {DNNL_ARG_WEIGHTS, expected_weights},
        {DNNL_ARG_DIFF_SRC, diff_src},
@@ -1797,18 +1269,18 @@ void convolution_backward_data_compute_v2(
 }
 
 void convolution_backward_weights_compute_v2(
-    const MkldnnMemory& src,
-    const MkldnnMemory& diff_dst,
+    const ideep::tensor& src,
+    const ideep::tensor& diff_dst,
     const dnnl::memory::dims& diff_weights_dims,
-    MkldnnMemory& diff_weights,
-    MkldnnMemory& diff_bias,
+    ideep::tensor& diff_weights,
+    ideep::tensor& diff_bias,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr) {
+    const ideep::attr_t& attr) {
   backward_weights_compute_impl</*with_diff_bias=*/true>(
       src,
       diff_dst,
@@ -1825,18 +1297,18 @@ void convolution_backward_weights_compute_v2(
 }
 
 void convolution_backward_weights_compute_v2(
-    const MkldnnMemory& src,
-    const MkldnnMemory& diff_dst,
+    const ideep::tensor& src,
+    const ideep::tensor& diff_dst,
     const dnnl::memory::dims& diff_weights_dims,
-    MkldnnMemory& diff_weights,
+    ideep::tensor& diff_weights,
     const dnnl::memory::dims& strides,
     const dnnl::memory::dims& dilates,
     const dnnl::memory::dims& padding_l,
     const dnnl::memory::dims& padding_r,
     int groups,
     bool is_channels_last,
-    const Attr& attr) {
-  static MkldnnMemory dummy_diff_bias;
+    const ideep::attr_t& attr) {
+  static ideep::tensor dummy_diff_bias;
   backward_weights_compute_impl</*with_diff_bias=*/false>(
       src,
       diff_dst,
@@ -1852,220 +1324,36 @@ void convolution_backward_weights_compute_v2(
       attr);
 }
 
-void convolution_forward_prepare(
-    convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    const Attr& attr,
-    dnnl::algorithm aalgorithm,
-    dnnl::prop_kind aprop_kind,
-    const lowp_kind alowp_kind) {
-  bool is_channels_last = src.get_desc().is_channels_last() ||
-      weights.get_desc().is_channels_last();
-  if (bias.is_empty()) {
-    do_prepare</*with_bias=*/false>(
-        param,
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        is_channels_last,
-        attr,
-        aalgorithm,
-        aprop_kind,
-        alowp_kind);
-  } else {
-    do_prepare</*with_bias=*/true>(
-        param,
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        is_channels_last,
-        attr,
-        aalgorithm,
-        aprop_kind,
-        alowp_kind);
-  }
-}
-
-template <bool reorder_src, bool reorder_weight>
-void convolution_forward_compute(
-    const convolution_forward_params& param,
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    MkldnnMemory& dst) {
-  if (bias.is_empty()) {
-    do_compute</*with_bias=*/false, reorder_src, reorder_weight>(
-        param, src, weights, bias, dst);
-  } else {
-    do_compute</*with_bias=*/true, reorder_src, reorder_weight>(
-        param, src, weights, bias, dst);
-  }
-}
-
-template <bool reorder_src, bool reorder_weight>
-void convolution_forward_compute(
-    const MkldnnMemory& src,
-    const MkldnnMemory& weights,
-    const MkldnnMemory& bias,
-    const dnnl::memory::dims& dst_dims,
-    MkldnnMemory& dst,
-    const dnnl::memory::dims& strides,
-    const dnnl::memory::dims& dilates,
-    const dnnl::memory::dims& padding_l,
-    const dnnl::memory::dims& padding_r,
-    int groups,
-    const std::vector<float>& src_scales,
-    const std::vector<float>& weights_scales,
-    const std::vector<float>& dst_scales,
-    const std::vector<int32_t>& src_zero_point,
-    const std::vector<int32_t>& dst_zero_point,
-    const Attr& attr,
-    dnnl::algorithm aalgorithm,
-    dnnl::prop_kind aprop_kind,
-    const lowp_kind alowp_kind) {
-  if (bias.is_empty()) {
-    compute_dispatch</*with_bias=*/false, reorder_src, reorder_weight>(
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        true,
-        attr,
-        aalgorithm,
-        aprop_kind,
-        alowp_kind);
-  } else {
-    compute_dispatch</*with_bias=*/true, reorder_src, reorder_weight>(
-        src,
-        weights,
-        bias,
-        dst_dims,
-        dst,
-        strides,
-        dilates,
-        padding_l,
-        padding_r,
-        groups,
-        src_scales,
-        weights_scales,
-        dst_scales,
-        src_zero_point,
-        dst_zero_point,
-        true,
-        attr,
-        aalgorithm,
-        aprop_kind,
-        alowp_kind);
-  }
-}
-
 // The template arguments used by ATen callers.
-template void convolution_forward_compute<false, false>(
-    const convolution_forward_params&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    MkldnnMemory&);
-
-template void convolution_forward_compute<true, true>(
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const dnnl::memory::dims&,
-    MkldnnMemory&,
-    const dnnl::memory::dims&,
-    const dnnl::memory::dims&,
-    const dnnl::memory::dims&,
-    const dnnl::memory::dims&,
-    int,
-    const std::vector<float>&,
-    const std::vector<float>&,
-    const std::vector<float>&,
-    const std::vector<int32_t>&,
-    const std::vector<int32_t>&,
-    const Attr&,
-    dnnl::algorithm,
-    dnnl::prop_kind,
-    const lowp_kind);
-
 template void convolution_forward_compute_binary<true, true>(
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
+    const ideep::tensor&,
+    const ideep::tensor&,
+    const ideep::tensor&,
+    const ideep::tensor&,
     const dnnl::memory::dims&,
-    MkldnnMemory&,
+    ideep::tensor&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     int,
     bool,
-    const Attr&,
+    const ideep::attr_t&,
     dnnl::algorithm,
     dnnl::prop_kind);
 template void convolution_forward_compute_binary<true, true>(
-    const MkldnnMemory&,
-    const MkldnnMemory&,
-    const MkldnnMemory&,
+    const ideep::tensor&,
+    const ideep::tensor&,
+    const ideep::tensor&,
     const dnnl::memory::dims&,
-    MkldnnMemory&,
+    ideep::tensor&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     const dnnl::memory::dims&,
     int,
     bool,
-    const Attr&,
+    const ideep::attr_t&,
     dnnl::algorithm,
     dnnl::prop_kind);
 

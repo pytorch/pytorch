@@ -33,7 +33,6 @@ from torch.testing._internal.common_device_type import (
     onlyOn,
     preserves_device_selection,
     skipCUDAIf,
-    skipMPS,
 )
 from torch.testing._internal.common_quantized import (
     ceil_div,
@@ -88,12 +87,6 @@ def _is_cuda_device(device) -> bool:
     if isinstance(device, str):
         return "cuda" in device
     return False
-
-
-def _skip_if_unsupported_on_mps(dtypes: tuple[torch.dtype, ...], device) -> None:
-    # MPS only implements float8_e4m3fn and float8_e8m0fnu
-    if torch.device(device).type == "mps" and torch.float8_e5m2 in dtypes:
-        raise unittest.SkipTest("float8_e5m2 is not supported on MPS")
 
 
 def _fix_fp8_dtype_for_rocm(
@@ -249,7 +242,6 @@ class TestFP8Types(TestCase):
 
         We should not pick a XBLOCK larger than xnumel
         """
-        _skip_if_unsupported_on_mps((float8_dtype,), device)
         float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=device)
 
         def f(x):
@@ -262,7 +254,6 @@ class TestFP8Types(TestCase):
 
     @skipCUDAIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
     @parametrize("dtype", (torch.float16, torch.bfloat16))
-    @skipMPS
     def test_eager_fallback(self, dtype: torch.dtype, device: torch.device):
         weight_shape = (32, 16)
 
@@ -309,7 +300,6 @@ class TestFP8Types(TestCase):
     def test_valid_cast(
         self, dtype: torch.dtype, shape: str, dst_types: tuple, device: torch.device
     ):
-        _skip_if_unsupported_on_mps(dst_types, device)
         dst_types = _fix_fp8_dtype_for_rocm(dst_types, device=device)
         e4m3, e5m2 = dst_types
 
@@ -363,7 +353,6 @@ class TestFP8Types(TestCase):
     def test_int_to_float8_cast(
         self, src_dtype: torch.dtype, dst_dtype: torch.dtype, device: torch.device
     ):
-        _skip_if_unsupported_on_mps((dst_dtype,), device)
         dst_dtype = _fix_fp8_dtype_for_rocm(dst_dtype, device=device)
 
         def fp8_cast(x):
@@ -410,7 +399,6 @@ class TestFP8Types(TestCase):
         torch.testing.assert_close(actual.float(), expected.float(), rtol=0, atol=0)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
-    @skipMPS
     def test_bad_cast(self, device):
         def fp8_cast(x, dtype):
             return x.to(dtype=dtype)
@@ -453,7 +441,6 @@ class TestFP8Types(TestCase):
         shape: str,
         device: torch.device,
     ):
-        _skip_if_unsupported_on_mps((dst_dtype,), device)
         dst_dtype = _fix_fp8_dtype_for_rocm(dst_dtype, device=device)
 
         def fp8_saturated(x, dtype):
@@ -475,7 +462,6 @@ class TestFP8Types(TestCase):
     def test_amax_fp8_quant(
         self, float8_dtype: torch.dtype, shape: str, device: torch.device
     ):
-        _skip_if_unsupported_on_mps((float8_dtype,), device)
         float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=device)
         shape = [int(dim) for dim in shape.split(",")]
         batch_size, sequence_length, hidden_size = shape
@@ -503,7 +489,6 @@ class TestFP8Types(TestCase):
     def test_amax_along_with_fp8_quant(
         self, float8_dtype: torch.dtype, shape: str, device: torch.device
     ):
-        _skip_if_unsupported_on_mps((float8_dtype,), device)
         float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=device)
         shape = [int(dim) for dim in shape.split(",")]
         batch_size, sequence_length, hidden_size = shape
@@ -541,7 +526,6 @@ class TestFP8Types(TestCase):
         shape: str,
         device: torch.device,
     ):
-        _skip_if_unsupported_on_mps((float8_dtype,), device)
         float8_dtype = _fix_fp8_dtype_for_rocm(float8_dtype, device=device)
         shape = [int(dim) for dim in shape.split(",")]
         batch_size, sequence_length, hidden_size = shape
@@ -1884,7 +1868,6 @@ class TestFP8Lowering(TestCase):
                 "triton.enable_persistent_tma_matmul": True,
                 "test_configs.autotune_choice_name_regex": "triton_scaled_mm_device_tma",
                 "max_autotune_gemm_backends": "TRITON",
-                "max_autotune_gemm_min_sms": 0,
                 "max_autotune": True,
             }
         ):
@@ -2508,7 +2491,7 @@ class TestFP8Lowering(TestCase):
             raise unittest.SkipTest(
                 "MX FP8 block swizzle requires gfx950 or gfx1250 and ROCm 7.14"
             )
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250"]):
             swizzle = SwizzleType.SWIZZLE_128
         elif use_32_8:
             swizzle = SwizzleType.SWIZZLE_32_8
@@ -2528,7 +2511,7 @@ class TestFP8Lowering(TestCase):
         reference = (A.double() * A_scale.double().repeat_interleave(BLOCK_SIZE, 1)) @ (
             B.double() * B_scale.double().repeat_interleave(BLOCK_SIZE, 1)
         ).t()
-        if use_32_8 and evaluate_gfx_arch_within(["gfx1250", "gfx1250-strict"]):
+        if use_32_8 and evaluate_gfx_arch_within(["gfx1250"]):
             A_scale = to_mx_swizzled_gfx1250(A_scale)
             B_scale = to_mx_swizzled_gfx1250(B_scale)
         else:
@@ -2577,9 +2560,7 @@ class TestFP8Lowering(TestCase):
         # using a smaller K would size the MX 1x32 scales for fewer K-blocks
         # than the data has (XPU rejects this; CUDA only masks it via the
         # to_blocked() zero-padding below).
-        if torch.version.hip and evaluate_gfx_arch_within(
-            ["gfx1250", "gfx1250-strict"]
-        ):
+        if torch.version.hip and evaluate_gfx_arch_within(["gfx1250"]):
             raise unittest.SkipTest(
                 "gfx1250 MX scaling requires SWIZZLE_128, which v1 _scaled_mm cannot express"
             )
@@ -2716,10 +2697,8 @@ class TestE8M0ToFloat(TestCase):
         (torch.float64, torch.float32, torch.float16, torch.bfloat16),
     )
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
+    @onlyOn(["cpu", "cuda"])
     def test_conversion(self, device, dtype, direct_input):
-        if torch.device(device).type == "mps" and dtype is torch.float64:
-            raise unittest.SkipTest("MPS does not support float64")
         raw = torch.tensor(
             [0, 1, 126, 127, 128, 129, 254, 255],
             device=device,
@@ -2744,7 +2723,7 @@ class TestE8M0ToFloat(TestCase):
             self.assertEqual(actual.view(torch.int32), expected.view(torch.int32))
 
     @parametrize("direct_input", (False, True))
-    @onlyOn(["cpu", "cuda", "mps"])
+    @onlyOn(["cpu", "cuda"])
     def test_codegen(self, device, direct_input):
         raw = torch.tensor(
             [0, 1, 126, 127, 128, 129, 254, 255],
@@ -2773,8 +2752,6 @@ class TestE8M0ToFloat(TestCase):
         if torch.device(device).type == "cuda":
             self.assertIn("bitcast=True", code_str)
             self.assertNotIn("libdevice.ldexp", code_str)
-        elif torch.device(device).type == "mps":
-            self.assertIn("async_compile.metal", code_str)
         else:
             self.assertIn("async_compile.cpp_pybinding", code_str)
             if direct_input:
@@ -2999,9 +2976,9 @@ class TestE8M0Log2PatternBitManip(TestCase):
         )
 
 
-instantiate_device_type_tests(TestFP8Types, globals(), allow_xpu=True, allow_mps=True)
+instantiate_device_type_tests(TestFP8Types, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestFP8Lowering, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestE8M0ToFloat, globals(), allow_mps=True)
+instantiate_device_type_tests(TestE8M0ToFloat, globals(), only_for=("cpu", "cuda"))
 
 
 if __name__ == "__main__":

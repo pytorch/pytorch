@@ -30,14 +30,9 @@ static const size_t kMaxScalarAlloc = (sizeof(int64_t)); // largest "scalar" all
 
 enum class HeapTier { SMALL, LARGE, XLARGE, OVERSIZE };
 
-// A nonzero oversize_threshold_bytes lowers the OVERSIZE cutoff, so tensors that
-// would share a 1 GiB XLARGE heap get a right-sized heap of their own instead.
-// It is checked before kMinLargeAlloc so thresholds below 10 MB still apply.
-inline HeapTier getHeapTier(size_t size, bool has_memory_pressure, size_t oversize_threshold_bytes = 0) {
+inline HeapTier getHeapTier(size_t size, bool has_memory_pressure) {
   if (size <= kMaxSmallAlloc) {
     return HeapTier::SMALL;
-  } else if (oversize_threshold_bytes > 0 && size >= oversize_threshold_bytes) {
-    return HeapTier::OVERSIZE;
   } else if (size < kMinLargeAlloc) {
     return HeapTier::LARGE;
   } else if (size < kXLargeHeap / 2 && !has_memory_pressure) {
@@ -142,10 +137,6 @@ struct AllocParams {
   // true if we exceed the low watermark limit. In this case
   // we apply strategies to relieve the pressure before allocation.
   bool has_memory_pressure = false;
-  // mps_large_alloc_threshold_mb, for HeapBlock::createHeapBlock()
-  size_t oversize_threshold_bytes = 0;
-  // at or above oversize_threshold_bytes: placed only in heaps sized for such requests
-  bool dedicated = false;
 };
 
 struct HeapBlock {
@@ -161,9 +152,6 @@ struct HeapBlock {
   id_t heap_id;
   // this heap's blocks in offset order
   BufferBlock* first_block = nullptr;
-  // created for a request at or above mps_large_alloc_threshold_mb; only such
-  // requests are placed in it, and they are placed in no other heap
-  bool dedicated = false;
   // counter to assign unique ids to heap blocks
   static uint64_t heap_counter;
 
@@ -195,7 +183,7 @@ struct HeapBlock {
     const size_t size = params.size();
     MTLHeapDescriptor* d = [MTLHeapDescriptor new];
     if (d) {
-      switch (getHeapTier(size, params.has_memory_pressure, params.oversize_threshold_bytes)) {
+      switch (getHeapTier(size, params.has_memory_pressure)) {
         case HeapTier::SMALL:
           d.size = kSmallHeap;
           break;
@@ -223,7 +211,6 @@ struct HeapBlock {
       if (heap) {
         [heap setPurgeableState:MTLPurgeableStateNonVolatile];
         heapBlock = new HeapBlock([heap size], heap, params.pool);
-        heapBlock->dedicated = params.dedicated;
       }
       [d release];
     }

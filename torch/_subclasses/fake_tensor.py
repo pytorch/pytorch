@@ -181,6 +181,9 @@ class IncrementRecursionCount:
 @dataclass
 class UnsupportedFakeTensorException(RuntimeError):
     reason: str
+    quantized_input: bool = dataclasses.field(
+        default=False, kw_only=True, repr=False, compare=False
+    )
 
 
 class FakeTensorDeviceMismatchError(RuntimeError):
@@ -994,12 +997,11 @@ def _enter_fake_mode(
         prev_only_lift_cpu_tensors = torch._C._only_lift_cpu_tensors()
         torch._C._set_only_lift_cpu_tensors(True)
 
-        # In the case of an accelerator build with no device available, we
+        # In the case of a CUDA/XPU build with no device available, we
         # patch the device guard to use FakeGuardImpl. This enables us to
         # trace over device kernels under FakeTensorMode.
-        acc = torch.accelerator.current_accelerator()
-        if acc is not None:
-            torch._C._ensureDeviceGuardSet(acc.type)
+        torch._C._ensureCUDADeviceGuardSet()
+        torch._C._ensureXPUDeviceGuardSet()
 
     if mode is not maybe_prev_fake_mode:
         install()
@@ -1411,7 +1413,9 @@ class FakeTensorConverter:
             return maybe_memo
         # not yet supported in metatensors
         if t.is_quantized:
-            raise UnsupportedFakeTensorException("quantized nyi in meta tensors")
+            raise UnsupportedFakeTensorException(
+                "quantized nyi in meta tensors", quantized_input=True
+            )
         if type(t) is torch.nn.Parameter:
             if make_constant:
                 raise AssertionError("make_constant must be False for nn.Parameter")

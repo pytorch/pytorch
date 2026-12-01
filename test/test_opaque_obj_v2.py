@@ -4484,14 +4484,17 @@ class TestOpaqueGeneratorDevice(TestCase):
         gen = torch.Generator(device)
         gm = make_fx(fn, tracing_mode="real")(torch.randn(4, device=device), gen)
 
-        # The preserved Generator wrapper is tracked as an input placeholder.
+        # Generator is baked in as a get_attr constant (not a placeholder input)
+        # because torch.randn passes it directly to C++ without going through
+        # proxy dispatch. The generator placeholder has 0 users.
         device_type = torch.device(device).type
         self.assertExpectedInline(
             normalize_gm(gm.print_readable(False)),
             f"""\
 class fn(torch.nn.Module):
     def forward(self, a_1: "f32[4]", generator_1):
-        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = generator_1, device = device(type='{device_type}', index=0), pin_memory = False);  generator_1 = None
+        _opaque_obj0 = self._opaque_obj0
+        randn: "f32[20, 20]" = torch.ops.aten.randn.generator([20, 20], generator = _opaque_obj0, device = device(type='{device_type}', index=0), pin_memory = False);  _opaque_obj0 = None
         return randn
 """,
         )

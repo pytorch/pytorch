@@ -40,7 +40,6 @@ from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
-from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
@@ -406,6 +405,13 @@ class TensorVariable(VariableTracker):
         "_is_name_set",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is TensorVariable and isinstance(self.proxy, torch.fx.Proxy):
+            return True
+        return None
 
     def reconstruct_pycode(self, codegen) -> str:
         if id(self.proxy) in codegen.graph_outputs:
@@ -1781,6 +1787,12 @@ class TensorVariable(VariableTracker):
         TODO: Support non-leaf tensors by fixing .grad access on non-leaf in Dynamo.
         """
         if not config.trace_autograd_ops:
+            if (
+                tx.parent is not None
+                and tx.should_compile_partial_graph()
+                and not tx.maybe_has_backedge()
+            ):
+                tx.output._check_requires_grad_intermediate_outputs([self], tx)
             unimplemented(
                 gb_type="Unsupported Tensor.backward() call",
                 context=f"call_method {self} backward {gradient} {retain_graph} {create_graph} {inputs}",
@@ -2846,10 +2858,10 @@ class TensorVariable(VariableTracker):
         input_node = self.as_proxy().node
         if input_node.op == "placeholder":
             ev = input_node.meta.get("example_value")
-            if is_fake_tensor(ev):
+            if ev is not None and hasattr(ev, "fake_mode"):
                 from torch._subclasses.fake_impls import fast_detach
 
-                snapshot = fast_detach(maybe_get_fake_mode(ev), ev)
+                snapshot = fast_detach(ev.fake_mode, ev)
                 tx.output._shallow_copy_placeholder_snapshots.setdefault(
                     input_node, snapshot
                 )
@@ -3238,6 +3250,20 @@ class SymNodeVariable(VariableTracker):
         "sym_num",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct_value(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> bool | None:
+        if type(self) is not SymNodeVariable or not isinstance(
+            self.proxy, torch.fx.Proxy
+        ):
+            return None
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return None
+        return True if type(self.sym_num) in (torch.SymInt, torch.SymBool) else None
 
     def debug_repr(self) -> str:
         return repr(self.sym_num)
