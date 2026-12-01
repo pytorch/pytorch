@@ -1,39 +1,59 @@
 # Owner(s): ["module: inductor"]
 """Tests for strict numerics mode."""
 
+import itertools
+import math
 import os
 import subprocess
 import sys
 import unittest
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any, NamedTuple
 
 
 # Native reductions register during import, so enable the rollout first.
 os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 
+
 import torch
-from torch._inductor import config, metrics
+from torch._dynamo.testing import CompileCounterWithBackend
+from torch._dynamo.utils import counters
+from torch._higher_order_ops import foreach_map
+from torch._inductor import config, ir, metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._native.ops.reductions.inner_tree_plan import (
     compute_inner_tree_params,
     vec_size,
 )
+from torch._native.registry import native_decomp_table
 from torch.testing._internal.common_cuda import IS_SM100, IS_SM89, IS_SM90, SM90OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     ops,
 )
-from torch.testing._internal.common_methods_invocations import op_db
+from torch.testing._internal.common_methods_invocations import (
+    foreach_binary_op_db,
+    op_db,
+)
 from torch.testing._internal.common_utils import (
     decorateIf,
+    dtype_name,
     instantiate_parametrized_tests,
-    IS_FBCODE,
     LazyVal,
     parametrize,
     run_tests,
     skipIfNoCuteDSL,
-    TEST_CUTEDSL,
+    subtest,
+)
+from torch.testing._internal.inductor_strict_numerics import (
+    assert_strict_equal,
+    diff_kind,
+    fallback_ops,
+    native_fallbacks,
+    strict_equal,
 )
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
 from torch.testing._internal.opinfo.core import (
@@ -42,68 +62,416 @@ from torch.testing._internal.opinfo.core import (
     UnaryUfuncInfo,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves, tree_map_only
 from torch.utils._triton import has_triton_reduction_ordering
 
 
-def _singleton_input(device):
-    return torch.as_strided(torch.full((1,), -0.0, device=device), (1, 1), (1, 0))
-
-
-SUM_CASES = (
-    ("persistent_fp16", (64, 256), 1, torch.float16),
-    ("looped_bf16", (8, 12000), 1, torch.bfloat16),
-    ("split_fp32", (8, 65536), 1, torch.float32),
-    ("persistent_fp64", (64, 256), 1, torch.float64),
-    ("looped_fp64", (8, 12000), 1, torch.float64),
-    ("split_fp64", (8, 65536), 1, torch.float64),
-)
-INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
-
-SUM_VARIANTS = (
-    ("autotune", (64, 256), 1, torch.float32, False, {"max_autotune": True}),
-)
-
-PROD_CASES = (
-    ("persistent_fp16", (64, 256), 1, torch.float16),
-    ("looped_fp32", (8, 12000), 1, torch.float32),
-    ("split_fp32", (8, 65536), 1, torch.float32),
-)
-
-DYNAMIC_CASES = (("plan_change", (512, 65537), {}),)
-
-OUT_OF_SCOPE_CASES = (
-    ("multidim", lambda z: torch.sum(z, (0, 1))),
-    ("dtype", lambda z: torch.sum(z, 1, dtype=torch.float64)),
-)
-
-LAYOUT_CASES = (
-    (
-        "outer_strided",
-        lambda d: (torch.randn(128, 300, device=d)[::2], -1),
-        True,
-    ),
-    ("singleton_dim1", lambda d: (_singleton_input(d), 1), True),
-    (
-        "noncollapsible",
-        lambda d: (torch.randn(16, 8, 300, device=d)[::2], -1),
-        False,
-    ),
-)
-
-SIGNED_ZERO_CASES = (
-    ("multirow_fp32", 4, 1, True, torch.float32),
-    ("persistent_fp32", 64, 128, False, torch.float32),
-    ("persistent_fp64", 64, 128, False, torch.float64),
-)
-
-FUSION_CASES = (
-    "nested",
-    "mix",
-    "multi_kernel",
-    "multi_output",
-)
-
+FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+HALF_DTYPES = (torch.float16, torch.bfloat16)
+STRICT_MODES = ("strict_pointwise", "strict")
 NUMERICS_MODES = ("default", "strict_pointwise", "strict_reduction", "strict")
+INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
+REQUIRES_NVIDIA_TRITON = unittest.skipUnless(
+    HAS_CUDA_AND_TRITON and torch.version.hip is None,
+    "requires NVIDIA CUDA and Triton",
+)
+
+
+# Shared input builders.
+
+# Exhaust all 16-bit encodings and sample float32 bit patterns.
+NUM_BITPATTERN_SAMPLES = 65536
+_FINFO32 = torch.finfo(torch.float32)
+# Include exact values that random bit sampling is unlikely to hit.
+_SPECIALS = torch.tensor(
+    [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        2.0,
+        float("inf"),
+        -float("inf"),
+        float("nan"),
+        _FINFO32.smallest_normal,
+        -_FINFO32.smallest_normal,
+        _FINFO32.max,
+        _FINFO32.min,
+        _FINFO32.eps,
+        1.0 + _FINFO32.eps,
+        1.0 - _FINFO32.eps / 2,
+    ]
+)
+_BIT_VIEW = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def specials(dtype, device):
+    """-inf, -1, -0, 0, 1, inf, then four NaN encodings."""
+    x = torch.tensor(
+        [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf")],
+        dtype=dtype,
+        device=device,
+    )
+    int_dtype = _BIT_VIEW[dtype]
+    bits = torch.tensor([float("inf"), float("nan")], dtype=dtype, device=device)
+    bits = bits.view(int_dtype) | torch.tensor([1, 17], dtype=int_dtype, device=device)
+    bits = torch.cat((bits, bits | torch.iinfo(int_dtype).min))
+    return torch.cat((x, bits.view(dtype)))
+
+
+def subnormals(dtype):
+    # Construct on CPU so input generation is independent of CUDA flushing.
+    zero = torch.tensor(0.0, dtype=dtype)
+    tiny = torch.nextafter(zero, torch.tensor(float("inf"), dtype=dtype))
+    normal = torch.tensor(torch.finfo(dtype).tiny, dtype=dtype)
+    positive = torch.stack(
+        (
+            zero,
+            tiny,
+            tiny * 2,
+            torch.nextafter(normal, zero),
+            normal,
+            torch.nextafter(normal, torch.tensor(float("inf"), dtype=dtype)),
+        )
+    )
+    return torch.cat((positive, -positive))
+
+
+def neighbors(points, dtype):
+    """Each finite point with its two adjacent representable values (on CPU)."""
+    centers = torch.as_tensor(points, dtype=dtype)
+    centers = centers[torch.isfinite(centers)]
+    return torch.cat(
+        (
+            torch.nextafter(centers, torch.full_like(centers, -float("inf"))),
+            centers,
+            torch.nextafter(centers, torch.full_like(centers, float("inf"))),
+        )
+    )
+
+
+def boundary_values(points, dtype, device):
+    return torch.cat(
+        (
+            neighbors(points, dtype).to(device),
+            subnormals(dtype).to(device),
+            specials(dtype, device),
+        )
+    )
+
+
+def edge_values(dtype):
+    if dtype == torch.bool:
+        return torch.tensor([False, True])
+    if dtype.is_complex:
+        values = edge_values(dtype.to_real())
+        zeros = torch.zeros_like(values)
+        return torch.cat(
+            (
+                torch.stack((values, zeros), -1).view(dtype).flatten(),
+                torch.stack((zeros, values), -1).view(dtype).flatten(),
+            )
+        )
+    if dtype.is_floating_point:
+        limits = torch.finfo(dtype)
+        return torch.cat(
+            (
+                boundary_values((-2, -1, -0.5, 0, 0.5, 1, 2), dtype, "cpu"),
+                torch.tensor([limits.min, limits.max], dtype=dtype),
+            )
+        )
+    limits = torch.iinfo(dtype)
+    values = {limits.min, limits.min + 1, 0, 1, 2, limits.max - 1, limits.max}
+    if limits.min < 0:
+        values.add(-1)
+    return torch.tensor(sorted(values), dtype=dtype)
+
+
+def exhaustive_16bit(dtype, device):
+    # Narrowing wraps the upper half into negative int16 encodings.
+    return (
+        torch.arange(0, 65536, dtype=torch.int32, device=device)
+        .to(torch.int16)
+        .view(dtype)
+    )
+
+
+def sampled_fp32(n, device, seed=0):
+    # Draw the sign separately because randint cannot span 2**32 in int32.
+    gen = torch.Generator(device=device).manual_seed(seed)
+    bits = torch.randint(
+        0, 2**31, (n,), dtype=torch.int32, device=device, generator=gen
+    )
+    signs = torch.randint(0, 2, (n,), dtype=torch.int32, device=device, generator=gen)
+    return torch.cat([(bits | (signs << 31)).view(torch.float32), _SPECIALS.to(device)])
+
+
+def bit_patterns(dtype, device):
+    """Every 16-bit encoding, or sampled float32 bit patterns plus exact specials."""
+    if dtype in HALF_DTYPES:
+        return exhaustive_16bit(dtype, device)
+    if dtype == torch.float32:
+        return sampled_fp32(NUM_BITPATTERN_SAMPLES, device)
+    raise ValueError(f"no bit-pattern generator for {dtype}")
+
+
+# Operand positions (0 = input, i = i-th positional arg) whose sign bit alone determines
+# these ops' outputs. Zero and NaN signs are outside the strict contract, so their inputs
+# get those sign bits cleared.
+SIGN_BIT_OPERANDS = {"signbit": (0,), "angle": (0,), "copysign": (1,)}
+
+
+def clear_zero_nan_signs(t):
+    """Copy `t` with the sign bit of every zero and NaN cleared, keeping its layout."""
+    if not isinstance(t, torch.Tensor) or not (t.is_floating_point() or t.is_complex()):
+        return t
+    requires_grad = t.requires_grad
+    t = t.detach().resolve_conj().resolve_neg()
+    storage = t.untyped_storage().clone()
+    flat = t.new_empty(0).set_(storage)
+    real = torch.view_as_real(flat) if flat.is_complex() else flat
+    real.copy_(torch.where((real == 0) | real.isnan(), real.abs(), real))
+    cleared = t.new_empty(0).set_(storage, t.storage_offset(), t.size(), t.stride())
+    return cleared.requires_grad_(requires_grad)
+
+
+def clear_sign_bit_operands(op_name, inp, args):
+    """Apply clear_zero_nan_signs to the SIGN_BIT_OPERANDS of one call."""
+    positions = SIGN_BIT_OPERANDS.get(op_name, ())
+    operands = [inp, *args]
+    cleared = {}
+    for i in positions:
+        if i < len(operands) and isinstance(operands[i], torch.Tensor):
+            t = operands[i]
+            operands[i] = cleared.setdefault(id(t), clear_zero_nan_signs(t))
+    return operands[0], tuple(operands[1:])
+
+
+# Compile-and-compare harness.
+
+
+class StrictNumericsTestCase(TestCase):
+    def check_strict(
+        self,
+        fn: Callable[..., Any],
+        *calls: tuple[Any, ...] | Callable[[], tuple[Any, ...]],
+        numerics: str = "strict",
+        upcast: bool | None = None,
+        options: dict[str, Any] | None = None,
+        dynamo: dict[str, Any] | None = None,
+        backend: str | Callable[..., Any] = "inductor",
+        dynamic: bool | None = None,
+        grad_outputs: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        kernel: bool = False,
+        no_fallback: bool = False,
+        fallbacks: list[str] | None = None,
+        copy_fallback: bool | None = None,
+        fallbacks_within_default: bool = False,
+        code: tuple[str, ...] = (),
+        not_code: tuple[str, ...] = (),
+        frames: int | None = None,
+        strides: bool = False,
+        lazy_flags: bool = False,
+    ) -> list[tuple[Any, Any]]:
+        """Compile `fn` once and compare every call against eager with `assert_strict_equal`.
+
+        Each call is a tuple of arguments shared by both sides, or a zero-argument factory
+        invoked (with the same seed) once per side; factory inputs are compared after the
+        call, which checks input mutations. With `grad_outputs`, the gradients of every
+        input tensor that requires grad are compared too, using the upstream gradient
+        `grad_outputs(output)` for each differentiable output; None gradients must match.
+        Generated code (forward and backward, all calls) is checked against
+        `code`/`not_code`. After all calls: `kernel` requires a generated kernel,
+        `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
+        expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
+        generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
+        a subset of those of a default-numerics recompile of the same calls (forward and
+        backward, run last, values not compared), and `frames` is the Dynamo frame
+        count. Returns (actual, expected) for each call.
+        """
+        cfg = {"numerics": numerics, "fx_graph_cache": False, **(options or {})}
+        if upcast is not None:
+            cfg["triton.codegen_upcast_to_fp32"] = upcast
+        counter = CompileCounterWithBackend(backend) if frames is not None else backend
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
+
+        def run_calls(compare):
+            results = []
+            for index, call in enumerate(calls):
+                if callable(call):
+                    torch.manual_seed(index)
+                    eager_args = call()
+                    torch.manual_seed(index)
+                    args = call()
+                else:
+                    eager_args = args = call
+                # Gradients are taken w.r.t. the inputs that required grad on entry;
+                # in-place ops can make other inputs require grad.
+                eager_leaves, leaves = _grad_leaves(eager_args), _grad_leaves(args)
+                expected = fn(*eager_args)
+                torch.compiler.cudagraph_mark_step_begin()
+                actual = compiled(*args)
+                if compare:
+                    assert_strict_equal(actual, expected)
+                    if strides:
+                        self.assertEqual(
+                            tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
+                            tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
+                        )
+                    if lazy_flags:
+                        self.assertEqual(
+                            tree_map_only(torch.Tensor, _lazy_flags, actual),
+                            tree_map_only(torch.Tensor, _lazy_flags, expected),
+                        )
+                    if callable(call):
+                        assert_strict_equal(args, eager_args)
+                if grad_outputs is not None:
+                    outputs = [
+                        t
+                        for t in tree_leaves(expected)
+                        if isinstance(t, torch.Tensor) and t.requires_grad
+                    ]
+                    upstream = [grad_outputs(t.detach()) for t in outputs]
+                    expected_grads = _input_grads(expected, eager_leaves, upstream)
+                    actual_grads = _input_grads(actual, leaves, upstream)
+                    if compare:
+                        assert_strict_equal(actual_grads, expected_grads)
+                results.append((actual, expected))
+            return results
+
+        metrics.reset()
+        with (
+            config.patch(cfg),
+            torch._dynamo.config.patch(dynamo or {}),
+            native_fallbacks() as kernels,
+        ):
+            # Captures forward and backward code; resets Dynamo once, before compiling.
+            results, codes = run_and_get_code(run_calls, True)
+        joined = "\n".join(codes)
+        for pattern in code:
+            self.assertIn(pattern, joined)
+        for pattern in not_code:
+            self.assertNotIn(pattern, joined)
+        if kernel:
+            self.assertGreater(metrics.generated_kernel_count, 0)
+        if no_fallback:
+            self.assertEqual(metrics.generated_fallback_kernel_count, 0)
+        if fallbacks is not None:
+            self.assertEqual(fallback_ops(kernels), fallbacks)
+        if copy_fallback is not None:
+            self.assertEqual(
+                any(isinstance(k, ir.InplaceCopyFallback) for k in kernels),
+                copy_fallback,
+            )
+        if frames is not None:
+            self.assertEqual(counter.frame_count, frames)
+        if fallbacks_within_default:
+            with (
+                config.patch({**cfg, "numerics": "default"}),
+                torch._dynamo.config.patch(dynamo or {}),
+                native_fallbacks() as default_kernels,
+            ):
+                run_and_get_code(run_calls, False)
+            self.assertLessEqual(
+                _fallback_kernel_ops(kernels), _fallback_kernel_ops(default_kernels)
+            )
+        return results
+
+
+def _fallback_kernel_ops(kernels):
+    return {str(k.op_overload) for k in kernels if isinstance(k, ir.FallbackKernel)}
+
+
+def _lazy_flags(t):
+    return t.is_neg(), t.is_conj()
+
+
+def _grad_leaves(args):
+    return [
+        t for t in tree_leaves(args) if isinstance(t, torch.Tensor) and t.requires_grad
+    ]
+
+
+def _input_grads(outputs, leaves, upstream):
+    outputs = [
+        t
+        for t in tree_leaves(outputs)
+        if isinstance(t, torch.Tensor) and t.requires_grad
+    ]
+    return torch.autograd.grad(outputs, leaves, upstream, allow_unused=True)
+
+
+# Declarative cases consumed by StrictCaseTest.test_case.
+
+
+class Case(NamedTuple):
+    """One row of STRICT_CASES, expanded over `grid` x `dtypes`.
+
+    `inputs(p)` returns one call (a tuple, or a zero-argument factory) or a list of calls
+    for `check_strict`; `fn(p, *args)` is compiled once per test. `p` is a namespace with
+    `device`, `dtype` and one attribute per grid axis. Axes named `numerics` and `upcast`
+    are also forwarded to `check_strict`, as is `check` (a dict, or a function of `p`).
+    Grid axes map to a tuple of values, or a dict of {label: value}. Test ids follow
+    @parametrize naming: test_case_<name>_<axis labels>_<dtype>_cuda.
+    `extra(test, results, p)` runs assertions that check_strict cannot express;
+    `decorators` is a tuple.
+    """
+
+    name: str
+    fn: Callable[..., Any]
+    inputs: Callable[[SimpleNamespace], Any]
+    dtypes: tuple[torch.dtype | None, ...] = FLOAT_DTYPES
+    grid: dict[str, Any] = {}
+    check: dict[str, Any] | Callable[[SimpleNamespace], dict[str, Any]] = {}
+    extra: Callable[..., None] | None = None
+    decorators: tuple[Any, ...] = ()
+
+
+STRICT_CASES: list[Case] = []
+
+# Reuse @parametrize's value formatting so table ids match method-style ids.
+_PARAM_NAMES = parametrize("", ())
+
+
+def _expand_cases(cases):
+    names = set()
+    for case in cases:
+        axes = []
+        for axis, values in case.grid.items():
+            if isinstance(values, dict):
+                axes.append(
+                    [(axis, f"{axis}_{label}", v) for label, v in values.items()]
+                )
+            else:
+                axes.append(
+                    [
+                        (axis, _PARAM_NAMES._formatted_str_repr(i, axis, v), v)
+                        for i, v in enumerate(values)
+                    ]
+                )
+        for point in itertools.product(*axes):
+            for dtype in case.dtypes:
+                params = {axis: value for axis, _, value in point}
+                labels = [label for _, label, _ in point]
+                if dtype is not None:
+                    labels.append(dtype_name(dtype))
+                name = "_".join((case.name, *labels))
+                if name in names:
+                    raise AssertionError(f"duplicate strict case id {name}")
+                names.add(name)
+                yield subtest(
+                    (case, {**params, "dtype": dtype}),
+                    name=name,
+                    decorators=list(case.decorators),
+                )
+
+
 EFFECTIVE_NUMERICS = (
     "eager_numerics.division_rounding",
     "eager_numerics.disable_ftz",
@@ -195,28 +563,1038 @@ class StrictNumericsConfigTest(TestCase):
         )
 
 
-@unittest.skipUnless(
-    HAS_CUDA_AND_TRITON and torch.version.hip is None,
-    "requires NVIDIA CUDA and Triton",
+def _compile_without_decompositions(gm, inputs):
+    from torch._inductor.compile_fx import compile_fx
+
+    return compile_fx(gm, inputs, decompositions={})
+
+
+class StrictNumericsFallbackTest(StrictNumericsTestCase):
+    @ops(
+        [op for op in op_db if op.name == "logit"],
+        allowed_dtypes=(torch.bool, torch.int64),
+    )
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_logit_integer_promotion(self, device, dtype, op, numerics):
+        # Default numerics need not match eager exactly, so compare with tolerances.
+        for sample in op.sample_inputs(device, dtype, requires_grad=False):
+
+            def fn(x, sample=sample):
+                return op.op(x, *sample.args, **sample.kwargs)
+
+            actual = torch.compile(fn, fullgraph=True, options={"numerics": numerics})(
+                sample.input
+            )
+            expected = fn(sample.input)
+            self.assertEqual(actual.dtype, expected.dtype)
+            self.assertEqual(actual, expected)
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_log_ndtr_without_decompositions(self, device, dtype, numerics):
+        self.check_strict(
+            torch.special.log_ndtr,
+            (specials(dtype, device),),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+    @dtypes(torch.float32, torch.float64)
+    @parametrize("numerics", ("default", "strict_reduction"))
+    @parametrize("decimals", (-3, 3))
+    def test_round_decimals_without_decompositions(
+        self, device, dtype, numerics, decimals
+    ):
+        x = torch.arange(-1000, 1000, device=device, dtype=dtype) / 777
+        self.check_strict(
+            lambda x: torch.round(x, decimals=decimals),
+            (x,),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("fmin", "fmax")],
+        allowed_dtypes=(torch.float32,),
+    )
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_without_decompositions(self, device, dtype, op, numerics):
+        x = specials(dtype, device)
+        self.check_strict(
+            op.op,
+            (x, x.roll(1)),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+
+instantiate_device_type_tests(
+    StrictNumericsFallbackTest, globals(), only_for=("cpu", "cuda")
 )
-class StrictNumericsCompileTest(TestCase):
+
+
+def _floor_capture_inputs(p):
+    divisor = torch.ones((3, 11), device=p.device, dtype=p.dtype)
+    if p.transposed:
+        divisor = divisor.t()
+    return _cpu_dividend(p.dtype), divisor
+
+
+def _cpu_dividend(dtype):
+    return torch.tensor(
+        1.999 if dtype == torch.bfloat16 else 1.9999, dtype=torch.float64
+    )
+
+
+STRICT_CASES += [
+    Case(
+        "cpu_scalar_floor_capture",
+        lambda p, a, b: torch.div(a, b, rounding_mode="floor"),
+        _floor_capture_inputs,
+        grid={
+            "dynamic": (False, True),
+            "transposed": (False, True),
+            "backend": ("aot_eager", "inductor"),
+        },
+        check=lambda p: {
+            "backend": p.backend,
+            "dynamic": p.dynamic,
+            # aot_eager ignores Inductor numerics; keep the ambient setting for it.
+            "numerics": "strict_pointwise"
+            if p.backend == "inductor"
+            else config.numerics,
+            "kernel": p.backend == "inductor",
+            "no_fallback": p.backend == "inductor",
+        },
+        extra=lambda test, results, p: test.assertEqual(
+            results[0][0].device, results[0][1].device
+        ),
+    ),
+    Case(
+        "symbolic_scalar_mul",
+        lambda p, x: x * x.shape[0],
+        lambda p: (
+            torch.full(
+                (2049 if p.dtype == torch.float16 else 257,),
+                1.5,
+                device=p.device,
+                dtype=p.dtype,
+            ),
+        ),
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True)},
+        check={
+            "numerics": "strict_pointwise",
+            "dynamic": True,
+            "kernel": True,
+            "no_fallback": True,
+        },
+    ),
+    Case(
+        "cube_fused_consumers",
+        lambda p, x: {
+            "cube": lambda c: c.pow(3),
+            "sum": torch.sum,
+            "negative_square": lambda c: c.pow(-2),
+        }[p.consumer](x.pow(3)),
+        lambda p: (torch.linspace(-1.3, 1.3, 1024, device=p.device).to(p.dtype),),
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+            "consumer": ("cube", "sum", "negative_square"),
+        },
+    ),
+    Case(
+        "cpu_scalar_power",
+        lambda p, x, exponent: x.pow(exponent),
+        lambda p: (
+            torch.linspace(-2.0, 2.0, 8192, device=p.device, dtype=p.dtype),
+            torch.tensor(p.exponent),
+        ),
+        grid={
+            "exponent": (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7),
+            "upcast": (False, True),
+        },
+        check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+]
+
+
+# Pointwise special functions, losses and scalar arithmetic.
+
+
+def _special_op(p, x):
+    return getattr(torch.special, p.op_name)(x)
+
+
+def _flipped(x):
+    return x.flip(0), x
+
+
+def _quotient_inputs(p):
+    values = specials(p.dtype, p.device)
+    other = 0.7 if p.scalar else values.repeat(values.numel())
+    return values.repeat_interleave(values.numel()), other
+
+
+def _quotient(p, a, b):
+    result = getattr(torch, p.op_name)(a, b)
+    return result, result.double()
+
+
+def _arithmetic_opmath(p, x, y):
+    if p.op_name in ("sub", "rsub"):
+        result = getattr(torch, p.op_name)(x, y, alpha=0.7)
+    elif p.op_name == "mul":
+        result = x * 0.6931471805599453
+    else:
+        result = getattr(torch, p.op_name)(x, y)
+    return result, result.double()
+
+
+STRICT_CASES += [
+    Case(
+        "softshrink_backward_threshold",
+        lambda p, grad, x: torch.ops.aten.softshrink_backward.default(grad, x, p.lambd),
+        lambda p: _flipped(specials(p.dtype, p.device)),
+        dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        grid={
+            "numerics": STRICT_MODES,
+            "lambd": (-0.5, 0.0, 0.3, float("inf"), float("nan")),
+        },
+    ),
+    Case(
+        "bessel_opmath",
+        _special_op,
+        lambda p: (exhaustive_16bit(p.dtype, p.device),),
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "op_name": ("i0", "i1"),
+            "upcast": (False, True),
+        },
+    ),
+    Case(
+        "logit_backward_bounds",
+        lambda p, grad, x: torch.ops.aten.logit_backward.default(grad, x, p.eps),
+        lambda p: _flipped(
+            torch.tensor(
+                [
+                    -float("inf"),
+                    -1.0,
+                    -0.0,
+                    0.0,
+                    0.1,
+                    0.5,
+                    0.7,
+                    1.0,
+                    float("inf"),
+                    float("nan"),
+                ],
+                device=p.device,
+                dtype=p.dtype,
+            )
+        ),
+        grid={
+            "numerics": STRICT_MODES,
+            "eps": (
+                None,
+                -1.0,
+                -1e-100,
+                -(2.0**-149),
+                -(2.0**-150),
+                2.0**-150,
+                0.0,
+                0.1,
+                0.7,
+            ),
+        },
+    ),
+    Case(
+        "xlogy_scalar_log",
+        lambda p, x: torch.xlogy(x, 2.7296853065490723),
+        lambda p: (torch.linspace(-10, 10, 1024, dtype=p.dtype, device=p.device),),
+        dtypes=(torch.float32,),
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
+        "quotient_specials",
+        _quotient,
+        _quotient_inputs,
+        grid={
+            "op_name": ("floor_divide", "remainder", "true_divide"),
+            "numerics": STRICT_MODES,
+            "scalar": (False, True),
+            "upcast": (False, True),
+        },
+    ),
+    Case(
+        "arithmetic_opmath",
+        _arithmetic_opmath,
+        lambda p: (
+            torch.linspace(-3, 3, 128, device=p.device, dtype=p.dtype),
+            torch.linspace(2, -2, 128, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        grid={
+            "op_name": ("sub", "rsub", "logaddexp2", "ldexp", "mul"),
+            "numerics": STRICT_MODES,
+            "upcast": (False, True),
+        },
+        check={"code": ("@triton.jit",)},
+    ),
+]
+
+
+def _mul_cpu_scalar(p, x, scalar):
+    if p.foreach:
+        if p.scalar_left:
+            return foreach_map(torch.mul, scalar, [x])[0]
+        return foreach_map(torch.mul, [x], scalar)[0]
+    return scalar * x if p.scalar_left else x * scalar
+
+
+def _tanh_backward_scalar_cast_inputs(p):
+    scalar = torch.tensor(
+        1 + torch.finfo(p.dtype).eps / 2 + 2**-45, device=p.device, dtype=torch.float64
+    )
+    fill = 0 if p.scalar_grad else 1
+    vector = torch.full((17,), fill, device=p.device, dtype=p.dtype)
+    return (scalar, vector) if p.scalar_grad else (vector, scalar)
+
+
+def _activation_backward_mixed_dtype(p, grad, x):
+    kwargs = {"approximate": "tanh"} if p.opname == "gelu" else {}
+    return getattr(torch.ops.aten, f"{p.opname}_backward").default(grad, x, **kwargs)
+
+
+def _activation_backward_mixed_dtype_inputs(p):
+    values = [-3.703125, -3.671875, -1.5390625, 0.0, 0.5, 1.5]
+    x = torch.tensor(values, device=p.device, dtype=p.dtype)
+    grad = torch.tensor(-2.7281209403305, device=p.device, dtype=torch.float64)
+    return (grad.expand_as(x).clone() if p.opname == "mish" else grad), x
+
+
+def _clamp_mixed_tensor_dtypes(p, x, lo, hi):
+    if p.op == "clamp":
+        return torch.clamp(x, lo, hi)
+    return getattr(torch, p.op)(x, hi)
+
+
+def _clamp_mixed_tensor_dtypes_calls(p):
+    x = exhaustive_16bit(p.dtype, p.device)
+    lo = torch.tensor(-1.0, dtype=torch.float32, device=p.device)
+    midpoint = torch.tensor(
+        1.0 + torch.finfo(p.dtype).eps / 2, dtype=torch.float64, device=p.device
+    )
+    above_mid = torch.nextafter(midpoint, torch.full_like(midpoint, float("inf")))
+    bounds = (above_mid, torch.full_like(midpoint, float("nan")))
+    if not p.zero_dim:
+        lo, bounds = lo[None], tuple(hi[None] for hi in bounds)
+    return [(x, lo, hi) for hi in bounds]
+
+
+def _clamp_integer_to_bfloat16(p, x, lo, hi):
+    return (
+        torch.clamp(x, lo, hi),
+        torch.clamp(lo, x, hi),
+        torch.clamp(hi, lo, x),
+        torch.clamp_min(x, lo),
+        torch.clamp_min(lo, x),
+        torch.clamp_max(x, hi),
+        torch.clamp_max(hi, x),
+        x.to(torch.bfloat16),
+    )
+
+
+def _clamp_integer_to_bfloat16_inputs(p):
+    limits = torch.iinfo(p.dtype)
+    values = [0, 1, limits.max]
+    for exponent in range(24, limits.bits - int(p.dtype.is_signed)):
+        for offset in (1, 3):
+            midpoint = 2**exponent + offset * 2 ** (exponent - 8)
+            values.extend(midpoint + delta for delta in (-1, 0, 1))
+    if p.dtype.is_signed:
+        values = [*values, *(-v for v in values), limits.min]
+    lo = torch.tensor([-float("inf")], dtype=torch.bfloat16, device=p.device)
+    return torch.tensor(values, dtype=p.dtype, device=p.device), lo, -lo
+
+
+def _clamp_nan_fill_layout(p, x, bound):
+    value = float("nan") if bound is None else bound.item()
+    result = getattr(torch, p.op)(x, value)
+    permutation = (1, 0) if p.layout == "transpose" else (0, 2, 3, 1)
+    return result, result.permute(permutation).view(-1)
+
+
+def _clamp_nan_fill_layout_calls(p):
+    if p.layout == "transpose":
+        x = torch.arange(6, device=p.device, dtype=p.dtype).reshape(2, 3).t()
+    else:
+        x = torch.arange(120, device=p.device, dtype=p.dtype).reshape(2, 3, 4, 5)
+        x = x.contiguous(memory_format=torch.channels_last)
+    bounds = (None, *torch.tensor([0.7, math.nan], dtype=torch.float64))
+    return [(x, bound) for bound in bounds]
+
+
+def _softshrink_calls(p):
+    calls = []
+    # The first value is specialized; later values reuse one graph (f32).
+    for lambd in (0.5, 0.1, 0.3):
+        # lambd is not representable, so its rounding is observable.
+        bound = torch.tensor([lambd, -lambd], dtype=p.dtype, device=p.device)
+        others = torch.tensor(
+            [0.0, -0.0, 0.05, -0.05, float("nan")], dtype=p.dtype, device=p.device
+        )
+        away = torch.nextafter(bound, bound * 2)
+        x = torch.cat((bound, away, torch.nextafter(bound, bound * 0), others))
+        calls.append((x.requires_grad_(), lambd))
+    return calls
+
+
+def _softshrink_grad(t):
+    grad = torch.full_like(t, -0.0)
+    grad[::2] = 1.5
+    return grad
+
+
+def _eager_division_inputs(p):
+    x = torch.full((1024,), 11.0, device=p.device)
+    y = torch.full((1024,), 7.0, device=p.device)
+    tiny = torch.finfo(x.dtype).tiny
+    subnormal = tiny * torch.finfo(x.dtype).eps
+    x[:6] = torch.tensor([1.0, tiny, subnormal, subnormal, -0.0, -subnormal])
+    y[:6] = torch.tensor([tiny, subnormal, 1.0, 2.0, 1.0, 1.0])
+    return x, y
+
+
+STRICT_CASES += [
+    Case(
+        "mul_cpu_scalar_specials",
+        _mul_cpu_scalar,
+        lambda p: [
+            (specials(p.dtype, p.device), scalar)
+            for scalar in specials(p.scalar_dtype, "cpu")[:7]
+        ],
+        dtypes=(torch.float64,),
+        grid={
+            "numerics": STRICT_MODES,
+            "scalar_left": (False, True),
+            "scalar_dtype": (torch.float32, torch.float64),
+            "foreach": (False, True),
+        },
+    ),
+    Case(
+        "tanh_backward_scalar_cast",
+        lambda p, grad, output: torch.ops.aten.tanh_backward.default(grad, output),
+        _tanh_backward_scalar_cast_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "scalar_grad": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "activation_backward_mixed_dtype",
+        _activation_backward_mixed_dtype,
+        _activation_backward_mixed_dtype_inputs,
+        dtypes=HALF_DTYPES,
+        grid={"upcast": (False, True), "opname": ("gelu", "hardswish", "mish", "silu")},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_mixed_tensor_dtypes",
+        _clamp_mixed_tensor_dtypes,
+        _clamp_mixed_tensor_dtypes_calls,
+        dtypes=HALF_DTYPES,
+        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_integer_to_bfloat16",
+        _clamp_integer_to_bfloat16,
+        _clamp_integer_to_bfloat16_inputs,
+        dtypes=(torch.int32, torch.int64, torch.uint32, torch.uint64),
+        grid={"upcast": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "computed_index_to_bfloat16",
+        lambda p, x: getattr(x, p.op)(-1).to(torch.bfloat16),
+        lambda p: (torch.randn((16, 16), device=p.device, dtype=p.dtype),),
+        dtypes=(torch.float32,),
+        grid={"op": ("argmax", "argmin"), "upcast": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_scalar_single_bound",
+        lambda p, x, bound: (
+            getattr(torch, f"clamp_{p.bound_kind}") if p.standalone else torch.clamp
+        )(x, **{p.bound_kind: bound}),
+        lambda p: [
+            (
+                torch.tensor(
+                    [-math.inf, -1.0, -0.0, 0.0, 1.0, math.inf, math.nan],
+                    device=p.device,
+                    dtype=p.dtype,
+                ),
+                bound,
+            )
+            for bound in (-0.0, 0.7, 1e-42, math.nan)
+        ],
+        grid={"bound_kind": ("min", "max"), "standalone": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_nan_fill_layout",
+        _clamp_nan_fill_layout,
+        _clamp_nan_fill_layout_calls,
+        grid={
+            "op": ("clamp_min", "clamp_max"),
+            "layout": ("transpose", "channels_last"),
+        },
+        check={
+            "numerics": "strict_pointwise",
+            "options": {"_use_fp64_for_unbacked_floats": False},
+            "dynamo": {"capture_scalar_outputs": True},
+            "strides": True,
+        },
+    ),
+    Case(
+        "softshrink_strict_symbolic_lambd",
+        lambda p, x, lambd: torch.nn.functional.softshrink(x, lambd),
+        _softshrink_calls,
+        dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        grid={"numerics": STRICT_MODES},
+        # Half-precision inputs round lambd with scalar_tensor, which tensorify
+        # cannot handle, so lambd is specialized there.
+        check=lambda p: {
+            "options": {"force_disable_caches": True},
+            "grad_outputs": _softshrink_grad,
+            "frames": 2 if p.dtype == torch.float32 else None,
+        },
+    ),
+    Case(
+        "compile_options_enable_eager_division",
+        lambda p, a, b: a / b,
+        _eager_division_inputs,
+        dtypes=(None,),
+        grid={"numerics": STRICT_MODES},
+        check={"code": ("div_rn",)},
+    ),
+    Case(
+        "sum_fallback_preserves_eager_input_layout",
+        lambda p, a, b: (a + b).sum(p.axis),
+        lambda p: (
+            torch.randn(301, 64, device=p.device, dtype=p.dtype).t(),
+            torch.randn(64, 301, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"axis": (None, 1)},
+        check={"code": ("@triton.jit",)},
+    ),
+    Case(
+        "empty_reshape_preserves_dtype_view_strides",
+        lambda p, x: (x + 1)
+        .reshape(0, 10, 6)
+        .view(torch.complex64 if p.dtype == torch.float32 else torch.complex128),
+        lambda p: (torch.empty(0, 10, 3, 2, dtype=p.dtype, device=p.device),),
+        dtypes=(torch.float32, torch.float64),
+        check=lambda p: {"numerics": config.numerics, "strides": True},
+    ),
+]
+
+
+@REQUIRES_NVIDIA_TRITON
+class StrictNumericsCompileTest(StrictNumericsTestCase):
+    @parametrize("keyword", (False, True))
+    @parametrize("tensor_std", (False, True))
+    def test_cpu_scalar_out_preflight_rng(self, device, keyword, tensor_std):
+        import torch._refs as refs
+
+        mean = torch.zeros(())
+        std = torch.ones(8, device=device) if tensor_std else 1.0
+        out = torch.empty((8,) if tensor_std else (), device=device)
+        generator = torch.Generator().manual_seed(0)
+        before = generator.get_state()
+        with self.assertRaisesRegex(RuntimeError, "cross-device copies"):
+            if keyword:
+                refs.normal(mean=mean, std=std, out=out, generator=generator)
+            else:
+                refs.normal(mean, std=std, out=out, generator=generator)
+        self.assertEqual(generator.get_state(), before)
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("dynamic", (False, True))
+    @parametrize("alias", (False, True))
+    @parametrize("operation", ("div_none", "div_trunc", "div_floor", "floor_divide"))
+    def test_cpu_scalar_div_out(self, device, dtype, dynamic, alias, operation):
+        def fn(a, b, out):
+            if operation == "floor_divide":
+                return torch.floor_divide(a, b, out=out)
+            rounding = (
+                None if operation == "div_none" else operation.removeprefix("div_")
+            )
+            return torch.div(a, b, rounding_mode=rounding, out=out)
+
+        outs = []
+
+        def inputs():
+            b = torch.linspace(0.5, 2.0, 32, device=device, dtype=dtype).reshape(8, 4)
+            b[:, 0] = 1
+            outs.append(b if alias else torch.empty_like(b))
+            return _cpu_dividend(dtype), b, outs[-1]
+
+        [(actual, _)] = self.check_strict(
+            fn, inputs, dynamic=dynamic, kernel=True, no_fallback=True
+        )
+        # check_strict builds the eager inputs first, then the compiled ones.
+        self.assertIs(actual, outs[1])
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("rounding", (None, "trunc", "floor"))
+    @parametrize("alias", (False, True))
+    @parametrize("keyword", (False, True))
+    def test_cpu_scalar_div_out_metadata(self, device, dtype, rounding, alias, keyword):
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._meta_registrations import meta_div_tensor_mode
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty((), dtype=torch.float64)
+            b = torch.empty((8, 4), device=device, dtype=dtype)
+            out = b if alias else torch.empty_like(b)
+            if keyword:
+                result = meta_div_tensor_mode(a=a, b=b, rounding_mode=rounding, out=out)
+            else:
+                result = meta_div_tensor_mode(a, b, rounding_mode=rounding, out=out)
+            self.assertIs(result, out)
+            self.assertEqual(result.shape, b.shape)
+            self.assertEqual(result.dtype, dtype)
+            self.assertEqual(result.device, b.device)
+
+    @parametrize("keyword", (False, True))
+    @parametrize(
+        "operation", ("neg", "div", "neg_vector", "take_vector", "take_scalar")
+    )
+    def test_cpu_scalar_out_wrapper_devices(self, device, keyword, operation):
+        import torch._refs as refs
+        from torch._dispatch.python import enable_python_dispatcher
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode(), enable_python_dispatcher():
+            a = torch.empty(())
+            vector = torch.empty((8,))
+            out = torch.empty((), device=device)
+            with self.assertRaises(RuntimeError):
+                if operation == "neg":
+                    refs.neg(a=a, out=out) if keyword else refs.neg(a, out=out)
+                elif operation == "div":
+                    if keyword:
+                        refs.div(a=a, b=a, rounding_mode="floor", out=out)
+                    else:
+                        refs.div(a, a, rounding_mode="floor", out=out)
+                elif operation == "neg_vector":
+                    if keyword:
+                        refs.neg(a=vector, out=out)
+                    else:
+                        refs.neg(vector, out=out)
+                else:
+                    from torch._meta_registrations import meta_take
+
+                    index = torch.empty((8,), device=device, dtype=torch.int64)
+                    out = torch.empty((8,), device=device)
+                    if operation == "take_scalar":
+                        if keyword:
+                            meta_take(self=a, index=index, out=out)
+                        else:
+                            meta_take(a, index, out=out)
+                    elif keyword:
+                        torch.take(input=vector, index=index, out=out)
+                    else:
+                        torch.take(vector, index, out=out)
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("kind", ("symbolic", "cpu_float", "cpu_double", "cpu_first"))
+    @parametrize("mode", (None, "floor", "trunc"))
+    @parametrize("upcast", (False, True))
+    def test_scalar_divisor_precision(self, device, dtype, kind, mode, upcast):
+        x = torch.randn((3, 10000), device=device, dtype=dtype)
+        divisor = None
+        if kind == "cpu_first":
+            x[:, 0] = 1.0
+            divisor = _cpu_dividend(dtype)
+        elif kind != "symbolic":
+            cpu_dtype = torch.float32 if kind == "cpu_float" else torch.float64
+            divisor = torch.tensor(0.7, dtype=cpu_dtype)
+
+        def fn(x, divisor):
+            if kind == "cpu_first":
+                return torch.div(divisor, x, rounding_mode=mode)
+            return torch.div(
+                x, x.shape[0] if divisor is None else divisor, rounding_mode=mode
+            )
+
+        try:
+            fn(x, divisor)
+        except RuntimeError:
+            if kind != "cpu_first" or mode != "floor":
+                raise
+            with self.assertRaisesRegex(RuntimeError, "Expected divisor"):
+                torch.compile(fn, fullgraph=True)(x, divisor)
+            return
+        self.check_strict(
+            fn,
+            (x, divisor),
+            numerics="strict_pointwise",
+            upcast=upcast,
+            dynamic=True,
+            kernel=True,
+            no_fallback=True,
+        )
+
+    @ops(
+        [op for op in op_db if op.name == "_native_batch_norm_legit"],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    def test_batch_norm_parameter_gradients(self, device, dtype, op):
+        for sample in op.sample_inputs(device, dtype, requires_grad=True):
+            if len(sample.args) != 7:
+                continue
+
+            def fn(inp, *args):
+                args = tuple(
+                    x.clone() if isinstance(x, torch.Tensor) else x for x in args
+                )
+                return op.op(inp, *args)[0]
+
+            # Request parameter gradients while keeping the input gradient disabled.
+            inp = sample.input.detach()
+            parameters = sample.args[:2]
+            expected = fn(inp, *sample.args)
+            actual = torch.compile(fn, fullgraph=True, options={"numerics": "strict"})(
+                inp, *sample.args
+            )
+            gradient = torch.ones_like(expected)
+            assert_strict_equal(
+                torch.autograd.grad(actual, parameters, gradient),
+                torch.autograd.grad(expected, parameters, gradient),
+            )
+
+    @ops(
+        [op for op in op_db if op.name == "_native_batch_norm_legit"],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("view", ("slice", "expand", "convolution"))
+    def test_batch_norm_computed_view(self, device, dtype, op, view):
+        for sample in op.sample_inputs(device, dtype, requires_grad=False):
+            if sample.input.ndim < 3 or (
+                view == "convolution" and sample.input.ndim != 4
+            ):
+                continue
+
+            def fn(inp, *args):
+                inp = inp + 1
+                if view == "slice":
+                    inp = inp[..., ::2]
+                elif view == "expand":
+                    inp = inp[:, :, :1].expand_as(inp)
+                # Isolate native updates to running statistics between calls.
+                args = tuple(
+                    x.clone() if isinstance(x, torch.Tensor) else x for x in args
+                )
+                result = op.op(inp, *args, **sample.kwargs)
+                if view == "convolution":
+                    # A convolution consumer makes Inductor prefer channels last.
+                    weight = inp.new_ones((inp.shape[1], 1, 1, 1))
+                    result = (
+                        *result,
+                        torch.nn.functional.conv2d(inp, weight, groups=inp.shape[1]),
+                    )
+                return result
+
+            self.check_strict(
+                fn,
+                (sample.input, *sample.args),
+                options={
+                    "force_layout_optimization": True,
+                    "realize_reads_threshold": 0,
+                },
+            )
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_mvlgamma_unbacked_size(self, device, dtype, numerics):
+        def fn(x):
+            return torch.mvlgamma(x[x > 10], 3)
+
+        x = torch.linspace(-30, 30, 257, device=device, dtype=dtype).requires_grad_()
+        expected = fn(x)
+        grad = torch.ones_like(expected)
+        expected_grad = torch.autograd.grad(expected, x, grad)[0]
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True, options={"numerics": numerics}), x
+            )
+            self.assertIn("@triton.jit", "\n".join(codes))
+            actual_grad = torch.autograd.grad(result, x, grad)[0]
+        compare = assert_strict_equal if numerics == "strict" else self.assertEqual
+        compare((result, actual_grad), (expected, expected_grad))
+
+    @skipIfNoCuteDSL
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("p", (1, 3, 5, 9, 15, 16))
+    @parametrize("layout", ("contiguous", "transposed", "strided"))
+    def test_mvlgamma_sum_order(self, device, dtype, numerics, p, layout):
+        from torch._native.registry import (
+            deregister_op_overrides,
+            reenable_op_overrides,
+        )
+
+        if torch.ops.aten.sum.dim_IntList not in native_decomp_table(
+            overrides_only=True
+        ):
+            self.skipTest("requires active native inner-tree sum registration")
+        if layout == "transposed":
+            x = torch.linspace(10, 30, 257 * 3, device=device, dtype=dtype)
+            x = x.reshape(3, 257).t()
+        elif layout == "strided":
+            x = torch.linspace(10, 30, 257 * 2, device=device, dtype=dtype)[::2]
+        else:
+            x = torch.linspace(10, 30, 257, device=device, dtype=dtype)
+        x.requires_grad_()
+        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
+        grad = grad.reshape(x.shape)
+
+        def fn(x):
+            return torch.mvlgamma(x, p)
+
+        with config.patch(force_disable_caches=False, fx_graph_cache=True):
+            for index, inner_tree in enumerate((True, False, True)):
+                if not inner_tree:
+                    deregister_op_overrides(disable_op_symbols="sum.dim_IntList")
+                try:
+                    expected = fn(x)
+                    expected_grad = torch.autograd.grad(expected, x, grad)[0]
+                    hits = counters["aot_autograd"]["autograd_cache_hit"]
+                    misses = counters["aot_autograd"]["autograd_cache_miss"]
+                    compiled = torch.compile(
+                        fn, fullgraph=True, options={"numerics": numerics}
+                    )
+                    result, codes = run_and_get_code(compiled, x)
+                    grads, backward_codes = run_and_get_code(
+                        torch.autograd.grad, result, x, grad
+                    )
+                    if index == 0:
+                        self.assertIn("@triton.jit", "\n".join(codes))
+                        self.assertIn("@triton.jit", "\n".join(backward_codes))
+                    assert_strict_equal((result, grads[0]), (expected, expected_grad))
+                    if index < 2:
+                        self.assertGreater(
+                            counters["aot_autograd"]["autograd_cache_miss"], misses
+                        )
+                    else:
+                        self.assertGreater(
+                            counters["aot_autograd"]["autograd_cache_hit"], hits
+                        )
+                finally:
+                    if not inner_tree:
+                        reenable_op_overrides(enable_op_symbols="sum.dim_IntList")
+                    torch._dynamo.reset()
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    def test_softshrink_backward_overflow(self, device, dtype):
+        x = torch.ones(4, device=device, dtype=dtype)
+        lambd = torch.finfo(dtype).max * 2
+
+        def fn(x):
+            return torch.ops.aten.softshrink_backward.default(x, x, lambd)
+
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            fn(x)
+        compiled = torch.compile(
+            fn, fullgraph=True, options={"numerics": "strict_pointwise"}
+        )
+        with self.assertRaisesRegex(Exception, "overflow"):
+            compiled(x)
+
+    @ops(
+        [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    @parametrize("shared", (False, True))
+    def test_unary_bit_patterns(self, device, dtype, op, numerics, upcast, shared):
+        if dtype == torch.float64:
+            finfo = torch.finfo(dtype)
+            edges = [finfo.tiny * finfo.eps, finfo.tiny, finfo.max]
+            edges = torch.tensor(edges, dtype=dtype, device=device)
+            x = torch.cat((specials(dtype, device), edges, -edges))
+        elif dtype == torch.float32:
+            x = torch.cat((specials(dtype, device), bit_patterns(dtype, device)))
+        else:
+            x = bit_patterns(dtype, device)
+        x, _ = clear_sign_bit_operands(op.name, x, ())
+
+        def fn(x):
+            result = op.op(x)
+            outputs = result if op.name == "frexp" else (result,)
+            return (*outputs, outputs[0].double(), x + 1) if shared else outputs
+
+        self.check_strict(
+            fn, (x,), numerics=numerics, upcast=upcast, code=("@triton.jit",)
+        )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name
+            in ("abs", "neg", "angle", "nn.functional.hardtanh", "special.log_ndtr")
+        ],
+        allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
+    )
+    @parametrize("numerics", STRICT_MODES)
+    def test_unary_integer(self, device, dtype, op, numerics):
+        from torch.testing._internal.common_utils import set_default_dtype
+
+        limits = torch.iinfo(dtype)
+        x = torch.tensor([limits.min, 0, 1, limits.max], dtype=dtype, device=device)
+        if op.name == "nn.functional.hardtanh":
+            if dtype in (torch.uint8, torch.int8):
+                x = torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
+            int64 = torch.iinfo(torch.int64)
+            wide = (max(limits.min - 1, int64.min), min(limits.max + 1, int64.max))
+
+            def fn(x):
+                return op.op(x), op.op(x, -0.7, 0.7), op.op(x, *wide)
+        else:
+            fn = op.op
+            if op.name == "special.log_ndtr":
+                x = edge_values(dtype).to(device)
+        self.check_strict(fn, (x,), numerics=numerics)
+        if op.name == "special.log_ndtr":
+            with set_default_dtype(torch.float64):
+                self.check_strict(fn, (x,), numerics=numerics)
+
+    @ops(
+        [
+            op
+            for op in foreach_binary_op_db
+            if op.name in ("_foreach_minimum", "_foreach_maximum")
+        ],
+        allowed_dtypes=HALF_DTYPES,
+    )
+    def test_foreach_min_max_opmath(self, device, dtype, op):
+        x = specials(dtype, device)
+        self.check_strict(
+            lambda x, y: op.op([x], [y])[0],
+            (x, torch.ones_like(x)),
+            numerics="strict_pointwise",
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_min_max_specials(self, device, dtype, op, numerics, upcast):
+        x = specials(dtype, device)
+        self.check_strict(
+            op.op,
+            (x[:, None], x[None, :]),
+            numerics=numerics,
+            upcast=upcast,
+            code=("@triton.jit",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("mixed", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_cpu_scalar(self, device, dtype, op, upcast, mixed, scalar_input):
+        mixed_dtypes = {
+            torch.float16: torch.float32,
+            torch.bfloat16: torch.float32,
+            torch.float32: torch.float16,
+            torch.float64: torch.float32,
+        }
+        x = specials(dtype, device)
+        if scalar_input:
+            x = x[-4]  # Signaling NaN.
+        bounds = specials(mixed_dtypes[dtype] if mixed else dtype, "cpu")
+        self.check_strict(
+            lambda x, bound: (op.op(x, bound), op.op(bound, x)),
+            *[(x, bound) for bound in (bounds[0], *bounds)],
+            numerics="strict_pointwise",
+            upcast=upcast,
+            # Every Inductor wrapper defines call(); the old test required code.
+            code=("def call(",),
+            not_code=("aten.view.dtype(",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_mixed_dtype(self, device, dtype, op, upcast, scalar_input):
+        b = specials(torch.float64, device)
+        self.check_strict(
+            lambda a, b: (op.op(a, b), op.op(b, a)),
+            (specials(dtype, device)[:, None], b[-4] if scalar_input else b[None, :]),
+            numerics="strict_pointwise",
+            upcast=upcast,
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("compute_dtype", (torch.float32, torch.float64))
+    @parametrize("upcast", (False, True))
+    @parametrize("shared", (False, True))
+    def test_min_max_casts(self, device, dtype, op, compute_dtype, upcast, shared):
+        x = specials(dtype, device)
+
+        def fn(a, b):
+            aa, bb = a.to(compute_dtype), b.to(compute_dtype)
+            high = op.op(aa, bb)
+            result = high.to(dtype)
+            if shared:
+                return result, op.op(a, b), high, aa, bb, aa + 1
+            return (result,)
+
+        options = {
+            "numerics": "strict_pointwise",
+            "triton.codegen_upcast_to_fp32": upcast,
+        }
+        if shared:
+            a, b = x.repeat_interleave(x.numel()), x.repeat(x.numel())
+        else:
+            a, b = x[:, None], x[None, :]
+        result, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True, options=options), a, b
+        )
+        if shared:
+            self.assertEqual(sum(code.count("@triton.jit") for code in codes), 1)
+        assert_strict_equal(result, fn(a, b))
+
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
-        allowed_dtypes=(
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-            torch.int64,
-        ),
+        allowed_dtypes=(*FLOAT_DTYPES, torch.int64),
     )
-    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("numerics", STRICT_MODES)
     @parametrize("upcast", (False, True))
     def test_narrow_integer_cast(self, device, dtype, op, numerics, upcast):
-        if dtype in (torch.float16, torch.bfloat16):
-            x = _exhaustive_16bit(dtype, device)
-        elif dtype == torch.float32:
-            x = _sampled_fp32(NUM_BITPATTERN_SAMPLES, device)
+        if dtype in (torch.float16, torch.bfloat16, torch.float32):
+            x = bit_patterns(dtype, device)
         else:
             values: list[int | float] = [
                 sign * 2**power + delta
@@ -234,70 +1612,117 @@ class StrictNumericsCompileTest(TestCase):
                 ]
                 values += [float("nan"), float("inf"), -float("inf")]
             x = torch.tensor(values, device=device, dtype=dtype)
-        result, codes = run_and_get_code(
-            torch.compile(
-                op.op,
-                fullgraph=True,
-                options={
-                    "numerics": numerics,
-                    "triton.codegen_upcast_to_fp32": upcast,
-                },
-            ),
-            x,
-        )
-        self.assertEqual(result, op.op(x))
         intermediate = "int64" if op.name == "byte" else "int32"
         target = {"byte": "uint8", "char": "int8", "short": "int16"}[op.name]
-        marker = f".to(tl.{intermediate}).to(tl.{target})"
-        self.assertEqual(marker in "\n".join(codes), dtype.is_floating_point)
+        marker = (f".to(tl.{intermediate}).to(tl.{target})",)
+        self.check_strict(
+            op.op,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            **({"code": marker} if dtype.is_floating_point else {"not_code": marker}),
+        )
 
     @ops(
         [op for op in op_db if op.name == "sigmoid"],
         allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
     )
-    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("numerics", STRICT_MODES)
     @parametrize("upcast", (False, True))
     def test_sigmoid(self, device, dtype, op, numerics, upcast):
-        x = (
-            _sampled_fp32(NUM_BITPATTERN_SAMPLES, device)
-            if dtype == torch.float32
-            else _exhaustive_16bit(dtype, device)
+        self.check_strict(
+            op.op,
+            (bit_patterns(dtype, device),),
+            numerics=numerics,
+            upcast=upcast,
+            code=("libdevice.exp", "libdevice.rcp_rn"),
+            not_code=("tl.sigmoid",),
         )
-        result, codes = run_and_get_code(
-            torch.compile(
-                op.op,
-                fullgraph=True,
-                options={
-                    "numerics": numerics,
-                    "triton.codegen_upcast_to_fp32": upcast,
-                },
-            ),
-            x,
-        )
-        code = "\n".join(codes)
-        int_dtype = _BIT_VIEW[dtype]
-        self.assertEqual(result.view(int_dtype), op.op(x).view(int_dtype))
-        self.assertIn("libdevice.exp", code)
-        self.assertIn("libdevice.rcp_rn", code)
-        self.assertNotIn("tl.sigmoid", code)
 
     @ops(
-        [op for op in op_db if op.name == "nn.functional.relu"],
-        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32, torch.float64),
+        [
+            op
+            for op in op_db
+            if op.name
+            in (
+                "nn.functional.gelu",
+                "nn.functional.glu",
+                "nn.functional.hardswish",
+                "nn.functional.mish",
+                "nn.functional.silu",
+                "nn.functional.softplus",
+                "nn.functional.tanhshrink",
+                "sigmoid",
+                "tanh",
+            )
+            and not op.variant_test_name
+        ],
+        allowed_dtypes=FLOAT_DTYPES,
     )
-    @parametrize("numerics", ("strict_pointwise", "strict"))
+    @parametrize("numerics", STRICT_MODES)
     @parametrize("upcast", (False, True))
-    def test_relu_shared_predicate(self, device, dtype, op, numerics, upcast):
-        if IS_FBCODE and upcast and dtype in (torch.float16, torch.bfloat16):
-            # The generated where(x < 0, 0, x) is correct, but fbcode's Triton
-            # 3.8 returns +0.0 for relu(-0.0) after the fp32 upcast; OSS Triton
-            # 3.9 does not. Remove once fbcode moves to Triton 3.9.
-            self.skipTest("fbcode Triton 3.8 drops the sign of relu(-0.0) when upcast")
-        if dtype in (torch.float16, torch.bfloat16):
-            x = _exhaustive_16bit(dtype, device)
-        elif dtype == torch.float32:
-            x = _sampled_fp32(NUM_BITPATTERN_SAMPLES, device)
-        else:
+    def test_activation_backward(self, device, dtype, op, numerics, upcast):
+        bounds = (-3.0, -0.5, -0.0, 0.0, 0.2, 0.5, 3.0, 20.0, 104.0)
+        x = torch.cat(
+            (
+                neighbors(bounds, dtype).to(device),
+                torch.linspace(-20, 20, 257, device=device, dtype=dtype),
+            )
+        ).requires_grad_()
+        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
+        grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+        if op.name == "nn.functional.glu":
+            grad = grad[: x.numel() // 2]
+        kwargs = {}
+        if op.name == "nn.functional.gelu":
+            kwargs = {"approximate": "tanh"}
+        elif op.name == "nn.functional.softplus":
+            kwargs = {"beta": 3, "threshold": 0.2}
+
+        def fn(x):
+            # Share opmath without unused-output tangents changing signed zeros.
+            result = (op.op(x, **kwargs), (x.float() * x.float()).detach())
+            if op.name == "nn.functional.softplus":
+                return (*result, op.op(x, beta=-1).detach())
+            return result
+
+        expected = fn(x)
+        expected_grad = torch.autograd.grad(expected[0], x, grad)
+        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
+        result, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True, options=options), x
+        )
+        self.assertIn("@triton.jit", "\n".join(codes))
+        result_grad, codes = run_and_get_code(torch.autograd.grad, result[0], x, grad)
+        self.assertIn("@triton.jit", "\n".join(codes))
+        assert_strict_equal((result, result_grad), (expected, expected_grad))
+        if dtype == torch.float64 and op.name == "nn.functional.gelu":
+            values = specials(dtype, device)
+            x = values.repeat((1536 + values.numel() - 1) // values.numel())[:1536]
+            self.check_strict(
+                op.op, (x.reshape(2, 768).t(),), numerics=numerics, upcast=upcast
+            )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name
+            in (
+                "clamp",
+                "heaviside",
+                "nn.functional.relu",
+                "nn.functional.relu6",
+                "nn.functional.hardtanh",
+                "nn.functional.threshold",
+            )
+        ],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_clamp_shared_predicate(self, device, dtype, op, numerics, upcast):
+        if dtype == torch.float64:
             bits = torch.tensor(
                 [
                     0,
@@ -307,119 +1732,404 @@ class StrictNumericsCompileTest(TestCase):
                     0x7FEFFFFFFFFFFFFF,
                     0x7FF0000000000000,
                     0x7FF0000000000001,
-                    0x7FF8123456789ABC,
-                    0x7FFFFFFFFFFFFFFF,
                 ],
                 dtype=torch.int64,
                 device=device,
             )
             x = torch.cat((bits, bits | torch.iinfo(torch.int64).min)).view(dtype)
+        else:
+            x = bit_patterns(dtype, device)
+        threshold = op.name == "nn.functional.threshold"
+        points = (-1.0, 0.0, 1.0, 6.0, *((0.7,) if threshold else ()))
+        x = torch.cat((x, neighbors(points, dtype).to(device)))
+        x.requires_grad_(op.supports_autograd)
+        lower = -1 if op.name in ("clamp", "nn.functional.hardtanh") else 0
 
         def fn(x):
-            return op.op(x), x < 0
+            if op.name == "heaviside":
+                return op.op(x, x.flip(0)), x == 0
+            if threshold:
+                return op.op(x, 0.7, -0.0), x <= 0.7
+            result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
+            return result, x < lower
 
-        (result, negative), codes = run_and_get_code(
-            torch.compile(
-                fn,
-                fullgraph=True,
-                options={
-                    "numerics": numerics,
-                    "triton.codegen_upcast_to_fp32": upcast,
-                },
-            ),
-            x,
-        )
-        expected, expected_negative = fn(x)
-        int_dtype = _BIT_VIEW[dtype]
-        self.assertEqual(result.view(int_dtype), expected.view(int_dtype))
-        self.assertEqual(negative, expected_negative)
-        self.assertIn("tl.where", "\n".join(codes))
+        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
+        result = torch.compile(fn, fullgraph=True, options=options)(x)
+        expected = fn(x)
+        assert_strict_equal(result, expected)
+        if op.supports_autograd:
+            ones = torch.ones_like(x)
+            assert_strict_equal(
+                torch.autograd.grad(result[0], x, ones),
+                torch.autograd.grad(expected[0], x, ones),
+            )
+        if op.name == "heaviside":
+            self.check_strict(
+                op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
+            )
+        if threshold:
 
-    @dtypes(torch.float16, torch.bfloat16, torch.float32)
-    @parametrize("numerics", ("strict_pointwise", "strict"))
-    def test_softshrink_strict_symbolic_lambd(self, device, dtype, numerics):
-        from torch._dynamo.testing import CompileCounterWithBackend
+            def nan_fill(x):
+                return op.op(x, 0.7, float("nan")), op.op(x, float("nan"), -0.0)
 
-        bits = _BIT_VIEW[dtype]
+            self.check_strict(nan_fill, (x,), numerics=numerics, upcast=upcast)
 
-        def fn(x, lambd):
-            return torch.nn.functional.softshrink(x, lambd)
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name in ("clamp", "nn.functional.hardtanh", "nn.functional.relu6")
+        ],
+        allowed_dtypes=HALF_DTYPES,
+    )
+    def test_clamp_materialized_opmath(self, device, dtype, op):
+        def fn(x):
+            return op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
 
-        counter = CompileCounterWithBackend("inductor")
-        with config.patch({"numerics": numerics, "force_disable_caches": True}):
-            compiled = torch.compile(fn, fullgraph=True, backend=counter)
-            # The first value is specialized; later values reuse one graph (f32).
-            for lambd in (0.5, 0.1, 0.3):
-                # lambd is not representable, so its rounding is observable.
-                bound = torch.tensor([lambd, -lambd], dtype=dtype, device=device)
-                x = torch.cat(
-                    (
-                        bound,
-                        torch.nextafter(bound, bound * 2),
-                        torch.nextafter(bound, bound * 0),
-                        torch.tensor(
-                            [0.0, -0.0, 0.05, -0.05, float("nan")],
-                            dtype=dtype,
-                            device=device,
-                        ),
-                    )
-                ).requires_grad_(True)
-                grad_output = torch.full_like(x, -0.0)
-                grad_output[::2] = 1.5
-                expected = fn(x, lambd)
-                expected_grad = torch.autograd.grad(expected, x, grad_output)[0]
-                result = compiled(x, lambd)
-                result_grad = torch.autograd.grad(result, x, grad_output)[0]
-                self.assertEqual(result.view(bits), expected.view(bits))
-                self.assertEqual(result_grad.view(bits), expected_grad.view(bits))
-        if dtype == torch.float32:
-            # Half-precision inputs round lambd with scalar_tensor, which
-            # tensorify cannot handle, so lambd is specialized there.
-            self.assertEqual(counter.frame_count, 2)
-
-    @parametrize("numerics", ("strict_pointwise", "strict"))
-    def test_compile_options_enable_eager_division(self, device, numerics):
-        x = torch.full((1024,), 11.0, device=device)
-        y = torch.full((1024,), 7.0, device=device)
-
-        result, codes = run_and_get_code(
-            torch.compile(
-                lambda a, b: a / b,
-                fullgraph=True,
-                options={"numerics": numerics},
-            ),
-            x,
-            y,
+        self.check_strict(
+            fn,
+            (exhaustive_16bit(dtype, device),),
+            numerics="strict_pointwise",
+            options={"max_fusion_size": 1, "realize_opcount_threshold": 0},
         )
 
-        self.assertEqual(result.view(torch.int32), (x / y).view(torch.int32))
-        self.assertIn("div_rn", "\n".join(codes))
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    @config.patch(
+        numerics="strict_pointwise",
+        _use_fp64_for_unbacked_floats=False,
+        force_disable_caches=False,
+    )
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("op", ("clamp_min", "clamp_max"))
+    @parametrize("bound_source", ("python", "cpu", "cuda"))
+    def test_clamp_single_nan_bound(self, device, dtype, op, bound_source):
+        def fn(x, bound):
+            return getattr(torch, op)(
+                x, bound if bound_source == "python" else bound.item()
+            )
+
+        values = [-1.0, -0.0, 0.0, 1.0, math.nan]
+        x = torch.tensor(values, device=device, dtype=dtype)
+        bounds = torch.tensor(
+            [0.7, -0.7, float("nan")],
+            dtype=torch.float64,
+            device=device if bound_source == "cuda" else "cpu",
+        )
+        compiled = torch.compile(fn, fullgraph=True)
+        for bound in bounds:
+            if bound_source == "python":
+                bound = bound.item()
+            assert_strict_equal(compiled(x, bound), fn(x, bound))
+
+        if bound_source == "python":
+            hits = counters["aot_autograd"]["autograd_cache_hit"]
+            torch._dynamo.reset()
+            assert_strict_equal(compiled(x, math.nan), fn(x, math.nan))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits + 1)
+
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize(
+        "bounds",
+        ((-0.7, 0.7), (-0.0, 0.0), (0.0, -0.0), (1e-42, 1.0), (-1.0, -1e-42)),
+    )
+    def test_clamp_bounds(self, device, dtype, op, numerics, bounds):
+        edges = torch.tensor(
+            [-math.inf, -1.0, -0.0, 0.0, 1.0, math.inf, math.nan], dtype=dtype
+        )
+        x = torch.cat((edges, neighbors(bounds, dtype))).to(device)
+        self.check_strict(
+            lambda x: op.op(x, *bounds),
+            (x.requires_grad_(),),
+            numerics=numerics,
+            grad_outputs=torch.ones_like,
+        )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("bound_source", ("python_float", "python_int", "tensor"))
+    @parametrize("bound_kind", ("lower", "upper"))
+    def test_clamp_symbolic_bounds(self, device, dtype, op, bound_source, bound_kind):
+        from_tensor = bound_source == "tensor"
+        # The functional wrapper validates bounds in Python, so it needs concrete
+        # values.
+        fn_op = op.op
+        if from_tensor and op.name == "nn.functional.hardtanh":
+            fn_op = torch.ops.aten.hardtanh.default
+
+        def fn(x, bound):
+            if from_tensor:
+                bound = bound.item()
+            if bound_kind == "lower":
+                return fn_op(x, bound, 6)
+            return fn_op(x, 0, bound)
+
+        x = torch.tensor(
+            [-math.inf, -1.0, -0.0, 0.0, 1.0, 5.0, 6.0, 7.0, math.inf],
+            device=device,
+            dtype=dtype,
+        )
+        x = torch.cat((x, specials(dtype, device)[6:7]))
+        if bound_source == "python_int":
+            bounds = (1, 2, 257, 2049, 16777217, 9007199254740993, 1)
+            if bound_kind == "lower":
+                bounds = tuple(-bound for bound in bounds)
+        else:
+            bounds = (-0.0, -1.0) if bound_kind == "lower" else (6.0, 5.0)
+            bounds = (*bounds, 0.7, 0.1, 1e-42, bounds[0])
+        if from_tensor:
+            bounds = tuple(
+                torch.tensor(b, dtype=torch.float64)
+                for b in (*bounds, float("nan"), bounds[0])
+            )
+        # Python bounds generalize once; tensor bounds recompile once for NaN.
+        self.check_strict(
+            fn,
+            *[(x, bound) for bound in bounds],
+            numerics="strict_pointwise",
+            options={"_use_fp64_for_unbacked_floats": False},
+            frames=2,
+        )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=(torch.float32,),
+    )
+    @parametrize("from_tensor", (False, True))
+    @parametrize("bounds", ((float("nan"), 1e100), (-1e100, float("nan"))))
+    def test_clamp_nan_bound_before_conversion(
+        self, device, dtype, op, from_tensor, bounds
+    ):
+        fn_op = op.op
+        if from_tensor and op.name == "nn.functional.hardtanh":
+            fn_op = torch.ops.aten.hardtanh.default
+
+        def fn(x, lo, hi):
+            if from_tensor:
+                return fn_op(x, lo.item(), hi.item())
+            return fn_op(x, lo, hi)
+
+        values = [-1.0, -0.0, 0.0, 1.0, math.nan]
+        x = torch.tensor(values, device=device, dtype=dtype)
+        if from_tensor:
+            bounds = tuple(torch.tensor(b, dtype=torch.float64) for b in bounds)
+        self.check_strict(fn, (x, *bounds), numerics="strict_pointwise")
+
+
+instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
+
+
+@REQUIRES_NVIDIA_TRITON
+class StrictCaseTest(StrictNumericsTestCase):
+    @parametrize("case,params", list(_expand_cases(STRICT_CASES)))
+    def test_case(self, device, case, params):
+        p = SimpleNamespace(device=device, **params)
+        check = case.check(p) if callable(case.check) else case.check
+        forwarded = {k: params[k] for k in ("numerics", "upcast") if k in params}
+        calls = case.inputs(p)
+
+        def fn(*args):
+            return case.fn(p, *args)
+
+        results = self.check_strict(
+            fn, *(calls if isinstance(calls, list) else [calls]), **forwarded, **check
+        )
+        if case.extra is not None:
+            case.extra(self, results, p)
+
+
+instantiate_device_type_tests(StrictCaseTest, globals(), only_for="cuda")
+
+
+# Exactly rounded on every backend, so eager and compiled results must match.
+def _affine(t):
+    return t * 2 + 1
+
+
+def _plus_one_backend(gm, example_inputs):
+    def run(*args):
+        return [out + 1 for out in gm(*args)]
+
+    return run
+
+
+def _detach_backend(gm, example_inputs):
+    def run(*args):
+        return [out.detach().requires_grad_() for out in gm(*args)]
+
+    return run
+
+
+def _materialize(gm, example_inputs):
+    def run(*args):
+        return [out.resolve_neg().contiguous() for out in gm(*args)]
+
+    return run
+
+
+def _drop_mutations_backend(gm, example_inputs):
+    def run(*args):
+        return gm(*(a.clone() for a in args))
+
+    return run
+
+
+class StrictHarnessTest(StrictNumericsTestCase):
+    def test_comparator(self, device):
+        nan = torch.tensor([0x7FC00001, -0x3FFFEF], dtype=torch.int32, device=device)
+        a, b = nan.view(torch.float32), nan.flip(0).view(torch.float32)
+        z = torch.tensor([-0.0, 0.0], device=device)
+        one = torch.ones(1, device=device)
+        x = torch.tensor([1 + 2j, -0.0 - 3j], device=device)
+        equal = [
+            (a, b),
+            (z, z.flip(0)),
+            (x.conj(), x.conj().resolve_conj()),
+            (torch._neg_view(x), -x),
+            ((None, one), (None, one.clone())),
+        ]
+        different = [
+            (a, torch.zeros_like(a)),
+            (a.view(torch.int32), b.view(torch.int32)),
+            (one, torch.nextafter(one, 2 * one)),
+            (one * float("inf"), one * -float("inf")),
+            (torch.complex(a, one.expand(2)), torch.complex(one.expand(2), a)),
+            (one, one.double()),
+            (one, one.expand(2)),
+            ((None, one), (one, None)),
+            (one, 1.0),
+            (a, torch.tensor([float("nan"), 0], device=device)),
+        ]
+        if torch.device(device).type != "cpu":
+            different.append((one, one.cpu()))
+        for actual, expected in equal:
+            self.assertTrue(strict_equal(actual, expected))
+        for actual, expected in different:
+            self.assertFalse(strict_equal(actual, expected))
+        self.assertEqual(diff_kind(one, one + 1), "value")
+        self.assertEqual(diff_kind(one, one.double()), "shape")
+        self.assertEqual(diff_kind((one, None), (one, one)), "shape")
+        self.assertEqual(diff_kind((one, one), (one + 1, one.double())), "value")
+        for view in (x.conj(), torch._neg_view(x)):
+            self.assertEqual(diff_kind(view, view + 1), "value")
+
+    def test_check_strict(self, device):
+        x = torch.arange(4.0, device=device)
+        y = torch.ones(3, 2, device=device)
+        leaf = torch.arange(4.0, device=device, requires_grad=True)
+
+        def cdist(a, b):
+            return torch.cdist(a, b, p=1)
+
+        self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
+        self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
+        self.check_strict(
+            _affine, (leaf,), (leaf * 1,), grad_outputs=torch.ones_like, frames=1
+        )
+        self.check_strict(cdist, (y, y), fallbacks_within_default=True)
+        failures = {
+            "value": (_affine, (x,), {"backend": _plus_one_backend}),
+            "mutation": (
+                lambda t: t.add_(1),
+                lambda: (x.clone(),),
+                {"backend": _drop_mutations_backend},
+            ),
+            "grads": (
+                _affine,
+                (leaf,),
+                {"grad_outputs": torch.ones_like, "backend": _detach_backend},
+            ),
+            "strides": (torch.t, (y,), {"strides": True, "backend": _materialize}),
+            "lazy_flags": (
+                torch._neg_view,
+                (x,),
+                {"lazy_flags": True, "backend": _materialize},
+            ),
+            "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
+            "not_code": (_affine, (x,), {"not_code": ("call",)}),
+            "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
+            "no_fallback": (cdist, (y, y), {"no_fallback": True}),
+            "fallbacks": (cdist, (y, y), {"fallbacks": []}),
+            "copy_fallback": (_affine, (x,), {"copy_fallback": True}),
+            "frames": (_affine, (x,), {"frames": 2}),
+        }
+        for name, (fn, call, kwargs) in failures.items():
+            with self.subTest(name), self.assertRaises(AssertionError):
+                self.check_strict(fn, call, **kwargs)
+
+
+instantiate_device_type_tests(StrictHarnessTest, globals(), only_for=("cpu", "cuda"))
+
+
+# Strict reductions (inner-tree order).
+
+
+def _singleton_input(device):
+    return torch.as_strided(torch.full((1,), -0.0, device=device), (1, 1), (1, 0))
+
+
+SUM_CASES = (
+    ("persistent_fp16", (64, 256), 1, torch.float16),
+    ("looped_bf16", (8, 12000), 1, torch.bfloat16),
+    ("split_fp32", (8, 65536), 1, torch.float32),
+    ("persistent_fp64", (64, 256), 1, torch.float64),
+    ("looped_fp64", (8, 12000), 1, torch.float64),
+    ("split_fp64", (8, 65536), 1, torch.float64),
+)
+SUM_VARIANTS = (
+    ("autotune", (64, 256), 1, torch.float32, False, {"max_autotune": True}),
+)
+PROD_CASES = (
+    ("persistent_fp16", (64, 256), 1, torch.float16),
+    ("looped_fp32", (8, 12000), 1, torch.float32),
+    ("split_fp32", (8, 65536), 1, torch.float32),
+)
+DYNAMIC_CASES = (("plan_change", (512, 65537), {}),)
+OUT_OF_SCOPE_CASES = (
+    ("multidim", lambda z: torch.sum(z, (0, 1))),
+    ("dtype", lambda z: torch.sum(z, 1, dtype=torch.float64)),
+)
+LAYOUT_CASES = (
+    (
+        "outer_strided",
+        lambda d: (torch.randn(128, 300, device=d)[::2], -1),
+        True,
+    ),
+    ("singleton_dim1", lambda d: (_singleton_input(d), 1), True),
+    (
+        "noncollapsible",
+        lambda d: (torch.randn(16, 8, 300, device=d)[::2], -1),
+        False,
+    ),
+)
+SIGNED_ZERO_CASES = (
+    ("multirow_fp32", 4, 1, True, torch.float32),
+    ("persistent_fp32", 64, 128, False, torch.float32),
+    ("persistent_fp64", 64, 128, False, torch.float64),
+)
+FUSION_CASES = ("nested", "mix", "multi_kernel", "multi_output")
+_NO_CACHES = {"force_disable_caches": True}
 
 
 @unittest.skipUnless(
     HAS_CUDA_AND_TRITON
     and torch.version.hip is None
-    and has_triton_reduction_ordering(),
+    and has_triton_reduction_ordering()
+    and torch.ops.aten.sum.dim_IntList in native_decomp_table(overrides_only=True),
     "requires CUDA, tl.ReductionOrdering, and the eager inner-tree implementation",
 )
-class StrictNumericsTest(TestCase):
-    def setUp(self):
-        super().setUp()
-        torch.manual_seed(0)
-
+class StrictNumericsTest(StrictNumericsTestCase):
     def _run(self, fn, *args, **cfg):
-        with config.patch({"numerics": "strict", "force_disable_caches": True, **cfg}):
-            torch._dynamo.reset()
+        with config.patch({"numerics": "strict", **_NO_CACHES, **cfg}):
             result, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
         return result, "\n".join(codes)
-
-    def _assert_bitwise_equal(self, eager, result):
-        if not TEST_CUTEDSL:
-            return
-        self.assertEqual(
-            eager.contiguous().reshape(-1).view(torch.uint8),
-            result.contiguous().reshape(-1).view(torch.uint8),
-        )
 
     def _check_sum(self, device, shape, dim, dtype, keepdim=False, **cfg):
         x = torch.randn(*shape, device=device, dtype=dtype)
@@ -427,9 +2137,8 @@ class StrictNumericsTest(TestCase):
         def fn(z):
             return torch.sum(z, dim, keepdim=keepdim)
 
-        eager = fn(x)
         result, code = self._run(fn, x, **cfg)
-        self._assert_bitwise_equal(eager, result)
+        assert_strict_equal(result, fn(x))
         self.assertIn(INNER_TREE_CALL, code)
         return code
 
@@ -465,9 +2174,8 @@ class StrictNumericsTest(TestCase):
         def fn(z):
             return torch.prod(z, dim)
 
-        eager = fn(x)
         result, code = self._run(fn, x)
-        self._assert_bitwise_equal(eager, result)
+        assert_strict_equal(result, fn(x))
         self.assertIn(INNER_TREE_CALL, code)
         if name.startswith("split"):
             self.assertEqual(code.count(INNER_TREE_CALL), 2)
@@ -500,28 +2208,20 @@ class StrictNumericsTest(TestCase):
         x[5] = torch.tensor(
             [1e20, 1.0, -1e20, 1.0], device=device, dtype=input_dtype
         ).repeat(75)
-
-        def fn(z):
-            return z.sum(1)
-
-        result, code = self._run(fn, x)
-        self._assert_bitwise_equal(fn(x), result)
-        self.assertIn(INNER_TREE_CALL, code)
+        self.check_strict(
+            lambda z: z.sum(1), (x,), options=_NO_CACHES, code=(INNER_TREE_CALL,)
+        )
 
     @skipIfNoCuteDSL
     @parametrize("case", DYNAMIC_CASES, name_fn=lambda c: c[0])
     def test_dynamic_sum(self, device, case):
         _, sizes, cfg = case
-
-        def fn(z):
-            return torch.sum(z, 1)
-
-        with config.patch({"numerics": "strict", "force_disable_caches": True, **cfg}):
-            torch._dynamo.reset()
-            compiled = torch.compile(fn, fullgraph=True, dynamic=True)
-            for n in sizes:
-                x = torch.randn(8, n, device=device)
-                self._assert_bitwise_equal(fn(x), compiled(x))
+        self.check_strict(
+            lambda z: torch.sum(z, 1),
+            *[(torch.randn(8, n, device=device),) for n in sizes],
+            dynamic=True,
+            options={**_NO_CACHES, **cfg},
+        )
 
     @parametrize("case", OUT_OF_SCOPE_CASES, name_fn=lambda c: c[0])
     def test_out_of_scope_uses_default_order(self, device, case):
@@ -540,7 +2240,7 @@ class StrictNumericsTest(TestCase):
         result, code = self._run(fn, x)
         self.assertEqual(INNER_TREE_CALL in code, eligible)
         if eligible:
-            self._assert_bitwise_equal(fn(x), result)
+            assert_strict_equal(result, fn(x))
 
     def test_unbacked_reduction_size_uses_default_order(self, device):
         def fn(z):
@@ -552,24 +2252,24 @@ class StrictNumericsTest(TestCase):
         self.assertEqual(result, fn(x))
         self.assertNotIn(INNER_TREE_CALL, code)
 
+    # The all -0.0 inputs compare trivially under the strict comparator; this checks R0_BLOCK.
     @parametrize("case", SIGNED_ZERO_CASES, name_fn=lambda c: c[0])
     def test_signed_zero(self, device, case):
         _, rows, n, multirow, dtype = case
         x = torch.full((rows, n), -0.0, device=device, dtype=dtype)
-
-        def fn(z):
-            return torch.sum(z, 1)
-
-        cfg = {"triton.persistent_reductions": False} if multirow else {}
-        result, code = self._run(fn, x, **cfg)
-        self._assert_bitwise_equal(fn(x), result)
         vector_size = vec_size(x.element_size())
         if multirow:
             num_loads = (n + vector_size - 1) // vector_size
             rblock = (1 << (num_loads - 1).bit_length()) * vector_size
         else:
             rblock = compute_inner_tree_params(n, 1, vector_size).batch_total_elements
-        self.assertIn(f"R0_BLOCK: tl.constexpr = {rblock}", code)
+        cfg = {"triton.persistent_reductions": False} if multirow else {}
+        self.check_strict(
+            lambda z: torch.sum(z, 1),
+            (x,),
+            options={**_NO_CACHES, **cfg},
+            code=(f"R0_BLOCK: tl.constexpr = {rblock}",),
+        )
 
     def _make_fusion_case(self, kind, device):
         cfg = {}
@@ -628,7 +2328,7 @@ class StrictNumericsTest(TestCase):
         result, code = self._run(fn, *args, **cfg)
         expected = eager if index is None else eager[index]
         actual = result if index is None else result[index]
-        self._assert_bitwise_equal(expected, actual)
+        assert_strict_equal(actual, expected)
         self.assertEqual(code.count(INNER_TREE_CALL), 1)
         for metric, expected_value in expected_metrics.items():
             self.assertEqual(getattr(metrics, metric), expected_value)
@@ -645,22 +2345,18 @@ class StrictNumericsTest(TestCase):
             torch.randn(8, 12000, device=device),
             torch.randn(8, 12000, device=device),
         )
-
-        def fn(a, b):
-            return a.sum(1), b.sum(1)
-
-        eager = fn(*args)
-        result, code = self._run(
-            fn,
-            *args,
-            combo_kernels=True,
-            combo_kernels_autotune=0,
-            combo_kernel_peak_memory_pct_threshold=None,
+        self.check_strict(
+            lambda a, b: (a.sum(1), b.sum(1)),
+            args,
+            options={
+                **_NO_CACHES,
+                "combo_kernels": True,
+                "combo_kernels_autotune": 0,
+                "combo_kernel_peak_memory_pct_threshold": None,
+            },
+            code=(INNER_TREE_CALL,),
+            not_code=("combo_grid_meta",),
         )
-        for expected, actual in zip(eager, result, strict=True):
-            self._assert_bitwise_equal(expected, actual)
-        self.assertIn(INNER_TREE_CALL, code)
-        self.assertNotIn("combo_grid_meta", code)
 
     @unittest.skipIf(not SM90OrLater, "requires TMA support")
     @parametrize("kind", ("multirow", "split"))
@@ -680,21 +2376,44 @@ class StrictNumericsTest(TestCase):
 
         eager = fn(x)
         if kind == "split":
-            self._assert_bitwise_equal(eager, torch.ones_like(eager))
+            assert_strict_equal(eager, torch.ones_like(eager))
         result, code = self._run(
             fn,
             x,
             assume_aligned_inputs=True,
             **{"triton.use_tensor_descriptor": True},
         )
-        self._assert_bitwise_equal(eager, result)
+        assert_strict_equal(result, eager)
         if kind == "split":
             self.assertEqual(code.count(INNER_TREE_CALL), 2)
         self.assertIn("tensor_descriptor" if kind == "split" else "tl.store", code)
 
 
-instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
 instantiate_device_type_tests(StrictNumericsTest, globals(), only_for="cuda")
+
+
+class LogitBackwardDecompositionTest(TestCase):
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    @parametrize("eps", (None, -1.0, -1e-100, -1e-8, float("nan")))
+    def test_negative_epsilon(self, device, dtype, eps):
+        from torch._decomp.decompositions import logit_backward
+
+        x = torch.tensor([-1.0, 0.25, 1.5], device=device, dtype=dtype).repeat(1024)
+        grad = torch.ones_like(x)
+        expected = torch.ops.aten.logit_backward.default(grad, x, eps)
+        self.assertEqual(logit_backward(grad, x, eps), expected, atol=0, rtol=0)
+
+        def fn(grad, x):
+            return torch.ops.aten.logit_backward.default(grad, x, eps)
+
+        self.assertEqual(
+            torch.compile(fn, fullgraph=True)(grad, x), expected, atol=0, rtol=0
+        )
+
+
+instantiate_device_type_tests(
+    LogitBackwardDecompositionTest, globals(), only_for=("cpu", "cuda")
+)
 
 
 # Compare eager and compiled pointwise OpInfos on reference and raw-bit inputs.
@@ -749,33 +2468,8 @@ def _dtype_label(dtype):
     return str(dtype).split(".")[-1]
 
 
-# Exhaust all 16-bit encodings and sample float32 bit patterns.
-NUM_BITPATTERN_SAMPLES = 65536
 # Opt in to all floating dtypes and reference inputs, including arbitrary strides.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
-
-_FINFO32 = torch.finfo(torch.float32)
-# Include exact values that random bit sampling is unlikely to hit.
-_SPECIALS = torch.tensor(
-    [
-        0.0,
-        -0.0,
-        1.0,
-        -1.0,
-        0.5,
-        2.0,
-        float("inf"),
-        -float("inf"),
-        float("nan"),
-        _FINFO32.smallest_normal,
-        -_FINFO32.smallest_normal,
-        _FINFO32.max,
-        _FINFO32.min,
-        _FINFO32.eps,
-        1.0 + _FINFO32.eps,
-        1.0 - _FINFO32.eps / 2,
-    ]
-)
 
 
 def _exhaustive_16bit(dtype, device):
@@ -809,14 +2503,6 @@ def _sampled_fp32(n, device, seed=0):
     )
     signs = torch.randint(0, 2, (n,), dtype=torch.int32, device=device, generator=gen)
     return torch.cat([(bits | (signs << 31)).view(torch.float32), _SPECIALS.to(device)])
-
-
-_BIT_VIEW = {
-    torch.float16: torch.int16,
-    torch.bfloat16: torch.int16,
-    torch.float32: torch.int32,
-    torch.float64: torch.int64,
-}
 
 
 def _diff_kind(a, b):
@@ -1372,6 +3058,7 @@ class PointwiseStrictNumericsTest(TestCase):
 
 
 instantiate_device_type_tests(PointwiseStrictNumericsTest, globals(), only_for="cuda")
+
 
 if __name__ == "__main__":
     run_tests()
