@@ -1619,8 +1619,10 @@ class MemoryCoalescingTest(MockSchedulerTest):
 
     def tearDown(self):
         # Analysis failures fall back to default tiling silently; surface them here.
-        self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
-        super().tearDown()
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
 
     def _check_memory_metrics(self, node, expected_tiling):
         analysis = node.get_coalesce_analysis()
@@ -2152,8 +2154,10 @@ layouts = ("cont", "NHWC", "T")
 class TestTiling(TestCase):
     def tearDown(self):
         # Analysis failures fall back to default tiling silently; surface them here.
-        self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
-        super().tearDown()
+        try:
+            self.assertEqual(counters["inductor"]["coalesce_analysis_failed"], 0)
+        finally:
+            super().tearDown()
 
     def T(self, layout: str):
         SIZE_A = 128
