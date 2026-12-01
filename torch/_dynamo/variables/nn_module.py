@@ -263,7 +263,16 @@ def guard_to_detect_forward_partial_value(
     elif type(value) is types.FunctionType:
         install_guard(value_source.make_guard(GuardBuilder.CLOSURE_MATCH))
     elif is_safe_constant(value):
-        install_guard(value_source.make_guard(GuardBuilder.CONSTANT_MATCH))
+        install_guard(
+            value_source.make_guard(GuardBuilder.CONSTANT_MATCH),
+            recompile_hint=(
+                "This module's forward was replaced with a functools.partial "
+                "that binds a constant value. Dynamo guards the bound value, so "
+                "a partial that binds a different constant recompiles, even when "
+                "the wrapped function would compute the same result. Reuse the "
+                "same constant to avoid this."
+            ),
+        )
     else:
         install_guard(
             value_source.make_guard(GuardBuilder.ID_MATCH),
