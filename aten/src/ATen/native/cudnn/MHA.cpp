@@ -238,7 +238,8 @@ bool use_ragged_in_dense(
     const Tensor& k,
     const Tensor& v,
     const Tensor& o,
-    bool has_bias) {
+    bool has_bias,
+    double dropout_probability) {
   static bool flag =
       c10::utils::check_env("TORCH_CUDNN_SDPA_AVOID_RECOMPILE") == true;
   if (!flag) {
@@ -247,6 +248,9 @@ bool use_ragged_in_dense(
   TORCH_WARN_ONCE(
       "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
       "Please report any issues to https://github.com/pytorch/pytorch/issues.");
+  if (dropout_probability != 0.0) {
+    return false;
+  }
   if (has_bias) {
     TORCH_WARN_ONCE(
         "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 only works without bias."
@@ -264,7 +268,12 @@ bool use_ragged_in_dense(
         "e.g., Q, K, V must be allocated with torch.randn((B, S, H, D).transpose(1, 2)."
         "Falling back to regular dense case, which may trigger excessive recompilation.");
   }
-  return all_bshd;
+  // Largest sequence length whose power-of-two rounding fits in int32.
+  constexpr int64_t kMaxRoundableSequenceLength = int64_t{1} << 30;
+  return all_bshd && q.numel() <= INT_MAX && k.numel() <= INT_MAX &&
+      v.numel() <= INT_MAX && o.numel() <= INT_MAX &&
+      q.size(2) <= kMaxRoundableSequenceLength &&
+      k.size(2) <= kMaxRoundableSequenceLength;
 }
 
 int roundup_power2(int dim) {
@@ -279,6 +288,19 @@ int roundup_power2(int dim) {
   dim |= dim >> 16;
   dim++;
   return dim;
+}
+
+int roundup_query_length(
+    int length,
+    const Tensor& q,
+    const Tensor& k,
+    bool training) {
+  // cuDNN before 9.27 produces incorrect ragged GQA gradients for a Q bound
+  // of 1. Actual lengths remain unchanged in the device metadata.
+  static const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  return std::max(
+      roundup_power2(length),
+      training && q.size(1) != k.size(1) && version < 92700 ? 2 : 1);
 }
 
 // scaled_dot_product_attention accepts an attn_mask whose dtype differs from
@@ -489,7 +511,8 @@ void setMHAParams(
   setMHAParamLayout(dO, params.do_dim, params.do_stride);
   setMHAParamLayout(
       softmaxstats, params.softmaxstats_dim, params.softmaxstats_stride);
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, params.has_attn_bias);
+  bool use_ragged = use_ragged_in_dense(
+      q, k, v, o, params.has_attn_bias, dropout_probability);
   params.use_ragged = use_ragged;
   if (use_ragged) {
     // ignore B - stride in BSHD (THD) avoid-recompile
@@ -497,9 +520,10 @@ void setMHAParams(
     params.k_stride[0] = INT_MAX;
     params.v_stride[0] = INT_MAX;
     // fix seqlen to rounded value
-    params.s_q = roundup_power2(params.s_q);
+    params.s_q = roundup_query_length(params.s_q, q, k, return_softmaxstats);
     params.s_kv = roundup_power2(params.s_kv);
-    params.q_dim[2] = roundup_power2(params.q_dim[2]);
+    params.q_dim[2] =
+        roundup_query_length(params.q_dim[2], q, k, return_softmaxstats);
     params.k_dim[2] = roundup_power2(params.k_dim[2]);
     params.v_dim[2] = roundup_power2(params.v_dim[2]);
   }
@@ -762,7 +786,8 @@ std::unique_ptr<fe::graph::Graph> build_graph(
 #endif
           .set_causal_mask(is_causal)
           .set_attn_scale(attn_scale);
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     auto SEQ_LEN_Q_ =
         mha_graph->tensor(fe::graph::Tensor_attributes()
                               .set_uid(SEQ_LEN_Q)
@@ -828,7 +853,8 @@ std::unique_ptr<fe::graph::Graph> build_graph(
         .set_data_type(fe::DataType_t::FLOAT)
         .set_stride(softmaxstats.strides().vec());
   }
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     auto RAG_Q_OFF_ =
         mha_graph->tensor(fe::graph::Tensor_attributes()
                               .set_uid(RAG_Q_OFF)
@@ -872,10 +898,10 @@ std::unique_ptr<fe::graph::Graph> build_graph(
     auto ksizevec = k.sizes().vec();
     auto vsizevec = v.sizes().vec();
     auto osizevec = o.sizes().vec();
-    qsizevec[2] = roundup_power2(qsizevec[2]);
+    qsizevec[2] = roundup_query_length(qsizevec[2], q, k, return_softmaxstats);
     ksizevec[2] = roundup_power2(ksizevec[2]);
     vsizevec[2] = roundup_power2(vsizevec[2]);
-    osizevec[2] = roundup_power2(osizevec[2]);
+    osizevec[2] = roundup_query_length(osizevec[2], q, k, return_softmaxstats);
     // we checked for BSHD contig., set fake strides as cuDNN will complain
     // if e.g., a ragged dim is smaller than a non-ragged one:
     // consider HBSD tensor where H is 1
@@ -890,7 +916,8 @@ std::unique_ptr<fe::graph::Graph> build_graph(
     if (Stats) {
       Stats->set_ragged_offset(RAG_STATS_OFF_);
       auto statssizevec = softmaxstats.sizes().vec();
-      statssizevec[2] = roundup_power2(statssizevec[2]);
+      statssizevec[2] =
+          roundup_query_length(statssizevec[2], q, k, return_softmaxstats);
       Stats->set_dim(statssizevec);
     }
   } else {
@@ -1188,7 +1215,8 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
                                    .set_name("CUDNN_SDPA_BACKWARD")
                                    .set_causal_mask(is_causal)
                                    .set_attn_scale(attn_scale);
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     auto SEQ_LEN_Q_ =
         mha_graph->tensor(fe::graph::Tensor_attributes()
                               .set_uid(SEQ_LEN_Q)
@@ -1258,7 +1286,8 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
   Dq->set_uid(DQ).set_output(true);
   Dk->set_uid(DK).set_output(true);
   Dv->set_uid(DV).set_output(true);
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     auto RAG_Q_OFF_ =
         mha_graph->tensor(fe::graph::Tensor_attributes()
                               .set_uid(RAG_Q_OFF)
@@ -1306,10 +1335,10 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
     auto ksizevec = k.sizes().vec();
     auto vsizevec = v.sizes().vec();
     auto osizevec = o.sizes().vec();
-    qsizevec[2] = roundup_power2(qsizevec[2]);
+    qsizevec[2] = roundup_query_length(qsizevec[2], q, k, true);
     ksizevec[2] = roundup_power2(ksizevec[2]);
     vsizevec[2] = roundup_power2(vsizevec[2]);
-    osizevec[2] = roundup_power2(osizevec[2]);
+    osizevec[2] = roundup_query_length(osizevec[2], q, k, true);
     // see corresponding section in the forward about the hardcoding
     // of strides here
     Q_->set_dim(qsizevec).set_stride(
@@ -1332,7 +1361,7 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
 
     Stats->set_ragged_offset(RAG_STATS_OFF_);
     auto statssizevec = softmaxstats.sizes().vec();
-    statssizevec[2] = roundup_power2(statssizevec[2]);
+    statssizevec[2] = roundup_query_length(statssizevec[2], q, k, true);
     Stats->set_dim(statssizevec);
   } else {
     O_->set_dim(o.sizes().vec()).set_stride(o.strides().vec());
@@ -1621,7 +1650,8 @@ void run_cudnn_SDP_fprop(
     // q is passed to us in BHSD dim order
     alloc_with_matching_layout(q, o, {b, h, s_q, d_v});
   }
-  bool use_ragged = use_ragged_in_dense(q, k, v, o, attn_bias.has_value());
+  bool use_ragged = use_ragged_in_dense(
+      q, k, v, o, attn_bias.has_value(), dropout_probability);
   if (return_softmaxstats && !softmaxstats.defined()) {
     // Dense softmaxstats stay BHSD: before cuDNN 9.26, the backward pass read
     // non-BHSD dense stats incorrectly, and BHSD also matches the (B, H, S)
@@ -1645,12 +1675,13 @@ void run_cudnn_SDP_fprop(
         at::full({b + 1, 1, 1, 1}, s_kv, q.options().dtype(kInt))
             .cumsum(0, kInt)
             .add_(-s_kv);
-    rag_off_q = cum_seqlen_q.mul(q.stride(-2));
-    rag_off_k = cum_seqlen_kv.mul(k.stride(-2));
-    rag_off_v = cum_seqlen_kv.mul(v.stride(-2));
-    rag_off_o = cum_seqlen_q.mul(o.stride(-2));
+    rag_off_q = cum_seqlen_q.mul(q.size(1) * q.size(3));
+    rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
+    rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
+    rag_off_o = cum_seqlen_q.mul(o.size(1) * o.size(3));
     if (return_softmaxstats) {
-      rag_off_lse = cum_seqlen_q.mul(softmaxstats.stride(-2));
+      rag_off_lse =
+          cum_seqlen_q.mul(softmaxstats.size(1) * softmaxstats.size(3));
     }
   }
 
@@ -1730,7 +1761,8 @@ void run_cudnn_SDP_fprop(
     variant_pack[SEED] = _dropoutseed.mutable_data_ptr();
     variant_pack[OFFSET] = _dropoutoffset.mutable_data_ptr();
   }
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     variant_pack[SEQ_LEN_Q] = seqlen_q.mutable_data_ptr();
     variant_pack[SEQ_LEN_KV] = seqlen_kv.mutable_data_ptr();
     variant_pack[RAG_Q_OFF] = rag_off_q.mutable_data_ptr();
@@ -2025,7 +2057,8 @@ void run_cudnn_SDP_bprop(
 #else
   const auto innermost_dO_stride = dO.strides()[dO.strides().size() - 1];
   if (innermost_dO_stride != 1 ||
-      use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+      use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     permute_to_matching_layout(o, dO_);
   }
 #endif
@@ -2034,7 +2067,8 @@ void run_cudnn_SDP_bprop(
     dO_ = at::empty_like(o);
     dO_.copy_(dO);
   }
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     seqlen_q = at::full({b, 1, 1, 1}, s_q, q.options().dtype(kInt));
     seqlen_kv = at::full({b, 1, 1, 1}, s_kv, q.options().dtype(kInt));
     auto cum_seqlen_q = at::full({b + 1, 1, 1, 1}, s_q, q.options().dtype(kInt))
@@ -2044,11 +2078,11 @@ void run_cudnn_SDP_bprop(
         at::full({b + 1, 1, 1, 1}, s_kv, q.options().dtype(kInt))
             .cumsum(0, kInt)
             .add_(-s_kv);
-    rag_off_q = cum_seqlen_q.mul(q.stride(-2));
-    rag_off_k = cum_seqlen_kv.mul(k.stride(-2));
-    rag_off_v = cum_seqlen_kv.mul(v.stride(-2));
-    rag_off_o = cum_seqlen_q.mul(o.stride(-2));
-    rag_off_lse = cum_seqlen_q.mul(softmaxstats.stride(-2));
+    rag_off_q = cum_seqlen_q.mul(q.size(1) * q.size(3));
+    rag_off_k = cum_seqlen_kv.mul(k.size(1) * k.size(3));
+    rag_off_v = cum_seqlen_kv.mul(v.size(1) * v.size(3));
+    rag_off_o = cum_seqlen_q.mul(o.size(1) * o.size(3));
+    rag_off_lse = cum_seqlen_q.mul(softmaxstats.size(1) * softmaxstats.size(3));
   }
 
   cudnnHandle_t handle = getCudnnHandle();
@@ -2120,7 +2154,8 @@ void run_cudnn_SDP_bprop(
   if (attn_bias.has_value()) {
     variant_pack[BIAS] = attn_bias.value().mutable_data_ptr();
   }
-  if (use_ragged_in_dense(q, k, v, o, attn_bias.has_value())) {
+  if (use_ragged_in_dense(
+          q, k, v, o, attn_bias.has_value(), dropout_probability)) {
     variant_pack[SEQ_LEN_Q] = seqlen_q.mutable_data_ptr();
     variant_pack[SEQ_LEN_KV] = seqlen_kv.mutable_data_ptr();
     variant_pack[RAG_Q_OFF] = rag_off_q.mutable_data_ptr();
