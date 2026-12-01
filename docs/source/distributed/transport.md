@@ -40,6 +40,8 @@ types are rejected. Tensor contents and native handles are never serialized.
 .. autoclass:: torch.distributed._transport.MutableMemoryView
 .. autoclass:: torch.distributed._transport.RemoteBuffer
    :members:
+.. autoclass:: torch.distributed._transport.Storage
+   :members:
 .. autofunction:: torch.distributed._transport.wait_all
 .. autofunction:: torch.distributed._transport.available_transports
 .. autofunction:: torch.distributed._transport.register_transport
@@ -142,3 +144,20 @@ cannot interrupt a blocked native call, even when it releases the GIL.
 .. autoclass:: torch.distributed._transport.nixl.NIXLTransport
    :members: close_async
 ```
+
+(storage)=
+## Storage
+
+Backends that support storage move registered tensors to and from files,
+objects, or block devices. `register_storage(memory_type, location, length)`
+returns a {class}`~torch.distributed._transport.Storage` whose remote buffer
+addresses byte offsets in that storage, so the same `read` and `write` calls
+work for peers and storage. `location` is a path or open file descriptor for
+`"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Keep a
+file descriptor open until the storage is unregistered.
+
+Storage descriptors are accepted only by the registering transport and become
+invalid after unregistering. They grant access to the storage: do not send them
+to peers or pass descriptors received from peers to `read` or `write`. Storage
+transfers cannot carry notifications or use `read_stream`/`write_stream`.
+Release storage with `unregister_memory`.
