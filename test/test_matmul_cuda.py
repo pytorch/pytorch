@@ -127,9 +127,9 @@ def prefer_cublaslt_grouped_gemm():
 @contextlib.contextmanager
 def cublas_reduction_flags(fp16=None, bf16=None, fp16_accumulation=None):
     matmul = torch.backends.cuda.matmul
-    # The getters also return allow_splitk, which the attribute getters drop
-    old_fp16 = torch._C._get_cublas_allow_fp16_reduced_precision_reduction()
-    old_bf16 = torch._C._get_cublas_allow_bf16_reduced_precision_reduction()
+    # Save (allow_reduced_precision, allow_splitk) so a (False, False) setting is undone completely
+    old_fp16 = (matmul.allow_fp16_reduced_precision_reduction, matmul.allow_fp16_reduced_precision_reduction_split_k)
+    old_bf16 = (matmul.allow_bf16_reduced_precision_reduction, matmul.allow_bf16_reduced_precision_reduction_split_k)
     old_fp16_accumulation = matmul.allow_fp16_accumulation
     try:
         if fp16 is not None:
