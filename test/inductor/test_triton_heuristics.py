@@ -42,10 +42,12 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
+from torch._inductor.heuristics.triton_codegen import reduction_rules
 from torch._inductor.heuristics.triton_codegen.reduction import (
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
+from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import (
     AttrsDescriptorWrapper,
     AutotuneHint,
@@ -82,7 +84,9 @@ from torch._inductor.runtime.triton_heuristics import (
     GridExpr,
     GridND,
     make_matmul_triton_config,
+    persistent_reduction,
     PrecomputedGrid,
+    reduction,
     template,
     triton_config,
     triton_config_reduction,
@@ -1704,6 +1708,110 @@ class TestTritonHeuristics(TestCase):
 
             self.assertEqual(compiled(x), fn(x))
             self.assertEqual(len(benchmark_calls), 1)
+
+    @staticmethod
+    def _cuda_device(cc=100):
+        return DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=148,
+            cc=cc,
+            major=cc // 10,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+
+    @staticmethod
+    def _reduction_rule_meta(**inductor_meta):
+        signature = {
+            "in_ptr0": "*fp32",
+            "out_ptr0": "*fp32",
+            "xnumel": "i32",
+            "r0_numel": "i32",
+            "XBLOCK": "constexpr",
+            "R0_BLOCK": "constexpr",
+        }
+        return {"num_load": 1, "num_store": 1, **inductor_meta}, signature
+
+    def _group_configs(self, size_hints, persistent=False, **meta):
+        inductor_meta, signature = self._reduction_rule_meta(**meta)
+        fn = persistent_reduction if persistent else reduction
+        return fn(
+            dict(size_hints),
+            ReductionHint.OUTER,
+            triton_meta={"device": self._cuda_device(), "signature": signature},
+            inductor_meta=inductor_meta,
+            return_configs=True,
+        )
+
+    @staticmethod
+    def _keys(configs):
+        return [
+            (c.kwargs["XBLOCK"], c.kwargs.get("R0_BLOCK"), c.num_warps) for c in configs
+        ]
+
+    def test_reduction_rule_group_r0_and_starts(self):
+        self.assertEqual(reduction_rules.group_r0(4096, 100000), 4096)
+        self.assertEqual(reduction_rules.group_r0(1 << 20, 100000), 32)
+        self.assertEqual(reduction_rules.group_r0(4096, 100), 128)
+        self.assertEqual(
+            reduction_rules.group_starts(4096, 128, persistent=False),
+            [
+                reduction_rules.RankedConfig(16, 128, 4),
+                reduction_rules.RankedConfig(16, 128, 1),
+                reduction_rules.RankedConfig(16, 128, 16),
+            ],
+        )
+        # A 64-element tile cannot use more than 2 warps.
+        self.assertEqual(
+            [
+                c.num_warps
+                for c in reduction_rules.group_starts(4, 16, persistent=False)
+            ],
+            [1, 2],
+        )
+
+    def test_reduction_rule_group_adds_starts_only_when_enabled(self):
+        hints = {"x": 4096, "r0_": 128}
+        default = self._group_configs(hints)
+        with (
+            patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 0),
+        ):
+            grouped = self._group_configs(hints, reduction_rule_group=True)
+        self.assertTrue(
+            {(16, 128, 4), (16, 128, 1), (16, 128, 16)} <= set(self._keys(grouped))
+        )
+        self.assertEqual(
+            [triton_config_to_hashable(c) for c in grouped[: len(default)]],
+            [triton_config_to_hashable(c) for c in default],
+        )
+
+    def test_reduction_rule_group_one_warp_max_r(self):
+        hints = {"x": 4096, "r0_": 128}
+        keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
+        self.assertIn((16, 128, 16), keys)
+        self.assertNotIn((16, 128, 1), keys)
+        with patch.object(triton_heuristics, "_RULE_GROUP_ONE_WARP_MAX_R", 128):
+            keys = self._keys(self._group_configs(hints, reduction_rule_group=True))
+        self.assertIn((16, 128, 1), keys)
+
+    def test_reduction_rule_group_keeps_batch_invariant_candidates(self):
+        # Codegen sets deterministic along with batch_invariant.
+        invariant = {"batch_invariant": True, "deterministic": True}
+        rule = {"reduction_rule_group": True}
+        for persistent, r in ((True, 64), (True, 1024), (False, 8192)):
+            picks = set()
+            for x in (1, 2, 16, 256, 4096):
+                hints = {"x": x, "r0_": r}
+                meta = {**invariant, **rule}
+                grouped = self._group_configs(hints, persistent, **meta)
+                default = self._group_configs(hints, persistent, **invariant)
+                self.assertEqual(self._keys(grouped), self._keys(default))
+                picks.add(tuple(self._keys(grouped)))
+            if persistent:
+                self.assertEqual(len(picks), 1)
 
 
 _PLUGIN_FACTORY_PATH = (
