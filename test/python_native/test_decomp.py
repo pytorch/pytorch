@@ -90,15 +90,10 @@ class TestNativeDecompTable(TestCase):
         self.registry._filter_state._op_symbols.clear()
         self.registry._filter_state._dispatch_keys.clear()
 
-    def _destroy_live_libs(self):
-        """Tear down every live override + _native IMPL library and clear
-        their dicts. `_override_libs` is keyed by (namespace, op, dispatch
-        key), so this covers all namespaces. The C++ dispatcher has no
-        per-kernel removal, so Library._destroy() is the only way to
-        unregister."""
-        for lib in list(self.registry._override_libs.values()):
-            lib._destroy()
-        self.registry._override_libs.clear()
+    def _destroy_live_libs(self) -> None:
+        r"""Destroy live libraries; teardown rebuilds them from saved graphs."""
+        for key in list(self.registry._override_libs):
+            self.registry._destroy_override(*key)
         for lib in list(self.registry._libs.values()):
             lib._destroy()
         self.registry._libs.clear()
