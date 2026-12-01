@@ -2525,6 +2525,42 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
             failures[0],
         )
 
+    def test_partial_monkeypatched_forward_type_recompile_hint(self):
+        def new_forward(module, *args):
+            return module.lin(args[-1])
+
+        class PartialSubclass(partial):
+            pass
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.lin = torch.nn.Linear(2, 2)
+
+        def run(layer, x):
+            return layer(x)
+
+        failures = []
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: failures.append(failure.reason)
+        )(run)
+        layer = Layer()
+        x = torch.randn(2)
+        layer.forward = partial(new_forward, layer)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(failures, [])
+
+        # A partial subclass keeps the same func/args/keywords layout, so only
+        # the type guard fails.
+        layer.forward = PartialSubclass(new_forward, layer)
+        self.assertEqual(compiled(layer, x), run(layer, x))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("___check_type_id(layer.forward", failures[0])
+        self.assertIn(
+            "(HINT: This module's forward was replaced with a functools.partial. Dynamo guards the type of that replacement, so replacing it with a different callable (including the module's original forward) or with a functools.partial subclass recompiles.)",
+            failures[0],
+        )
+
     @patch.object(torch._dynamo.config, "skip_nnmodule_hook_guards", False)
     def test_hooks_outer(self):
         class TestModule(torch.nn.Module):
