@@ -1010,6 +1010,14 @@ def prepare_aot_config(
             dynamic_shapes = fake_mode.shape_env is not None
             break
 
+    tc = torch._guards.TracingContext.try_get()
+    is_compiled_autograd = (
+        (getattr(tc, "is_compiled_autograd", False) if tc is not None else False)
+        or torch._dynamo.compiled_autograd.compiled_autograd_enabled
+        or torch._dynamo.compiled_autograd.in_compiled_autograd_region
+        or torch._dynamo.config.compiled_autograd
+    )
+
     aot_config = AOTConfig(
         fw_compiler=None,
         bw_compiler=None,
@@ -1031,6 +1039,7 @@ def prepare_aot_config(
         force_non_lazy_backward_lowering=force_non_lazy_backward_lowering,
         disable_functionalization=disable_functionalization,
         _disable_torch_fn_metadata_mode=_disable_torch_fn_metadata_mode,
+        is_compiled_autograd=is_compiled_autograd,
     )
 
     return (
