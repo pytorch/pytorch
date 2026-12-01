@@ -26,6 +26,7 @@
 #ifdef USE_ROCM
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <limits>
@@ -35,6 +36,8 @@
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAMacros.h>
 #include <c10/cuda/CUDAMathCompat.h>
 #include <c10/util/BFloat16.h>
 #include <c10/util/Half.h>
@@ -129,6 +132,7 @@ __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_fwd_kernel(
     static_assert(BLOCK % TPR == 0, "block must hold whole rows");
     using V = memory::aligned_vector<T, VEC>;
 
+    // row_sum cells: [0, WPR) for the first reduction (one sum per wave), [WPR, 3 * WPR) for the second (two sums)
     __shared__ float red[WPR > 1 ? 3 * WPR : 1];
 
     const int tid = threadIdx.x;
@@ -181,8 +185,8 @@ __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_fwd_kernel(
     float mean = 0.f, var = s[0] * inv_n;
     if constexpr (!RMS) {
       // corrected two-pass: mean0 = sum(x)/N, then ONE reduction of (sum d, sum d^2) with d = x - mean0.
-      // mean = mean0 + sum(d)/N repairs the rounding of mean0 (constant rows come out exactly), and
-      // var = E[d^2] - E[d]^2 has no large-mean cancellation because d is already centred.
+      // mean = mean0 + sum(d)/N repairs the rounding of mean0 (a constant row gets its element back or, rarely, the
+      // fp32 value next to it), and var = E[d^2] - E[d]^2 has no large-mean cancellation because d is already centred.
       const float mean0 = s[0] * inv_n;
       float cs[2] = {0.f, 0.f};
 #pragma unroll
@@ -237,8 +241,9 @@ constexpr int kBwdMaxCols = 64;  // columns per thread (NV * VEC): register-resi
 constexpr int kBwdPrefetchMaxCols = 16;
 constexpr int kBwdMaxLds = 48 * 1024;  // bytes of LDS used to merge the row groups of a block
 
-// Always accumulates the dgamma partials and expects gamma (the dX-only cases stay on the existing kernels).
-// The dbeta partials are written only when part_b is not null.
+// Expects gamma and always accumulates the dgamma (and, for LayerNorm, dbeta) partials in registers; the dX-only
+// cases stay on the existing kernels. A gradient's partials are merged and written to the workspace only when
+// its pointer (part_g, part_b) is not null. RMSNorm always has part_g.
 template <int W, typename T, bool RMS, int NV, int G, int WPR, bool FULL>
 __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_bwd_kernel(
     const T* __restrict__ dY, const T* __restrict__ X, const float* __restrict__ mean,
@@ -253,6 +258,7 @@ __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_bwd_kernel(
     static_assert(BLOCK % TPR == 0, "block must hold whole rows");
     using V = memory::aligned_vector<T, VEC>;
 
+    // row_sum cells: up to two sums per wave, in [0, 2 * WPR) on even iterations and [2 * WPR, 4 * WPR) on odd
     __shared__ float red[WPR > 1 ? 4 * WPR : 1];
     __shared__ float lds[ROWS > 1 ? ROWS * TPR * CPT : 1];
 
@@ -396,21 +402,21 @@ __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_bwd_kernel(
       }
     };
     const int64_t ws_row = static_cast<int64_t>(blockIdx.x) * N;
-    write_out(dg, part_g + ws_row);
+    if (RMS || part_g != nullptr) write_out(dg, part_g + ws_row);
     if constexpr (!RMS) {
       if (part_b != nullptr) write_out(db, part_b + ws_row);
     }
   }
 }
 
-// second stage: out[j] = sum_p part[p][j]
+// second stage: out[j] = sum_p part[p][j], for one gradient (part_a -> out_a) or, with BOTH, for two at once
 // block = 8 column groups (4 columns each, float4 loads) x 32 row slices; every thread issues its row loads
 // back to back (unrolled) so the loads of the whole workspace column are in flight together. N % 4 == 0.
-// dW may be null. HAS_B: part_b and dB are present.
-template <typename T, bool HAS_B>
+// No caller passes a null out_a. Its check stays: without it the compiler interleaves the loads with the adds.
+template <typename T, bool BOTH>
 __global__ __launch_bounds__(256) void ln_bwd_reduce_kernel(
-    const float* __restrict__ part_g, const float* __restrict__ part_b, int P, int N, T* __restrict__ dW,
-    T* __restrict__ dB) {
+    const float* __restrict__ part_a, const float* __restrict__ part_b, int P, int N, T* __restrict__ out_a,
+    T* __restrict__ out_b) {
   __shared__ float4 buf[2][32][8];
   const int cx = threadIdx.x & 7, sy = threadIdx.x >> 3;
   const int col = (blockIdx.x * 8 + cx) * 4;
@@ -418,8 +424,8 @@ __global__ __launch_bounds__(256) void ln_bwd_reduce_kernel(
   if (col < N) {
 #pragma unroll 8
     for (int p = sy; p < P; p += 32) {
-      a += *reinterpret_cast<const float4*>(part_g + static_cast<int64_t>(p) * N + col);
-      if constexpr (HAS_B) b += *reinterpret_cast<const float4*>(part_b + static_cast<int64_t>(p) * N + col);
+      a += *reinterpret_cast<const float4*>(part_a + static_cast<int64_t>(p) * N + col);
+      if constexpr (BOTH) b += *reinterpret_cast<const float4*>(part_b + static_cast<int64_t>(p) * N + col);
     }
   }
   buf[0][sy][cx] = a;
@@ -437,27 +443,36 @@ __global__ __launch_bounds__(256) void ln_bwd_reduce_kernel(
 #pragma unroll
       for (int e = 0; e < 4; ++e) out[col + e] = static_cast<T>(v[e]);
     };
-    if (dW != nullptr) store(dW, a);
-    if constexpr (HAS_B) store(dB, b);
+    if (out_a != nullptr) store(out_a, a);
+    if constexpr (BOTH) store(out_b, b);
   }
 }
 
 // ---- host side -----------------------------------------------------------------------------------------
 // Wave size of the kernels to launch on the current device, or 0 to keep the existing kernels. Only
 // architectures the kernels were validated on are listed. isGPUArch matches a substring of the device's target
-// ID, so "gfx1250" also covers IDs with feature flags such as gfx1250:sramecc+:xnack-.
+// ID, so "gfx1250" also covers IDs with feature flags such as gfx1250:sramecc+:xnack-. The answer is cached per
+// device: this runs on every LayerNorm and RMSNorm call on every ROCm device, and isGPUArch builds strings.
 // gfx1250 (MI455, wave32): the wave32 kernels are built for it but stay off until they are validated there.
 constexpr bool kEnableGfx1250 = false;
 
 int wave_size() {
-  const auto& hooks = at::detail::getCUDAHooks();
-  if (hooks.isGPUArch({"gfx950"})) {
-    return 64;
+  static std::array<std::atomic<int8_t>, C10_COMPILE_TIME_MAX_GPUS> cache{};  // 0: not looked up yet, -1: none
+  const c10::DeviceIndex device = c10::cuda::current_device();
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(device >= 0 && device < C10_COMPILE_TIME_MAX_GPUS);
+  int w = cache[device].load(std::memory_order_relaxed);
+  if (w == 0) {
+    const auto& hooks = at::detail::getCUDAHooks();
+    if (hooks.isGPUArch({"gfx950"}, device)) {
+      w = 64;
+    } else if (kEnableGfx1250 && hooks.isGPUArch({"gfx1250"}, device)) {
+      w = 32;
+    } else {
+      w = -1;
+    }
+    cache[device].store(static_cast<int8_t>(w), std::memory_order_relaxed);
   }
-  if (kEnableGfx1250 && hooks.isGPUArch({"gfx1250"})) {
-    return 32;
-  }
-  return 0;
+  return w > 0 ? w : 0;
 }
 
 // Whether a kernel instantiation can be launched on the current device: its body is in the code object loaded
@@ -678,23 +693,25 @@ struct BwdLaunch {
       const int bpc = G == 8 ? 4 : (G == 16 ? (M >= 8192 ? 1 : 2) : (M >= 8192 ? 2 : 1));
       const int64_t cus = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
       const int64_t grid = std::max<int64_t>(1, std::min<int64_t>((M + ROWS - 1) / ROWS, cus * bpc));
-      // fp32 partials, [grid, N] for dgamma and the same again for dbeta when it is requested. The kernels below
-      // run on the current stream before anything that reuses the block once it is back in the allocator.
-      const bool has_b = !RMS && dbeta != nullptr;
-      auto workspace = c10::cuda::CUDACachingAllocator::get()->allocate(sizeof(float) * grid * N * (has_b ? 2 : 1));
-      float* part_g = static_cast<float*>(workspace.get());
-      float* part_b = has_b ? part_g + grid * N : nullptr;
+      // fp32 partials: one [grid, N] block per requested gradient (dgamma, and dbeta for LayerNorm). The kernels
+      // below run on the current stream before anything that reuses the block once it is back in the allocator.
+      const bool has_g = RMS || dgamma != nullptr, has_b = !RMS && dbeta != nullptr;
+      auto workspace =
+          c10::cuda::CUDACachingAllocator::get()->allocate(sizeof(float) * grid * N * (has_g && has_b ? 2 : 1));
+      float* const part = static_cast<float*>(workspace.get());
+      float* const part_g = has_g ? part : nullptr;
+      float* const part_b = has_b ? part + (has_g ? grid * N : 0) : nullptr;
       const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
       ln_bwd_kernel<W, T, RMS, NV, G, WPR, FULL><<<dim3(static_cast<unsigned>(grid)), dim3(BLOCK), 0, stream>>>(
           dY, X, mean, rstd, gamma, dX, part_g, part_b, M, static_cast<int>(N), 1.0f / static_cast<float>(N));
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       const dim3 reduce_grid(static_cast<unsigned>((N + 31) / 32));
-      if (has_b) {
+      if (has_g && has_b) {
         ln_bwd_reduce_kernel<T, true><<<reduce_grid, dim3(256), 0, stream>>>(
             part_g, part_b, static_cast<int>(grid), static_cast<int>(N), dgamma, dbeta);
-      } else {
+      } else {  // one gradient: its partials are the whole workspace
         ln_bwd_reduce_kernel<T, false><<<reduce_grid, dim3(256), 0, stream>>>(
-            part_g, part_b, static_cast<int>(grid), static_cast<int>(N), dgamma, dbeta);
+            part, nullptr, static_cast<int>(grid), static_cast<int>(N), has_g ? dgamma : dbeta, nullptr);
       }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       return true;
@@ -704,7 +721,7 @@ struct BwdLaunch {
 
 }  // namespace
 
-// The cheap checks come first: wave_size() (in dispatch) allocates on every call.
+// Shape and pointer checks first; dispatch() then asks wave_size() whether the device takes these kernels.
 template <typename T>
 bool layer_norm_fwd_rocm(const T* X, const T* gamma, const T* beta, T* Y, float* mean, float* rstd, int64_t M,
                          int64_t N, float eps, bool rms) {
@@ -719,8 +736,9 @@ bool layer_norm_fwd_rocm(const T* X, const T* gamma, const T* beta, T* Y, float*
 template <typename T>
 bool layer_norm_bwd_rocm(const T* dY, const T* X, const float* mean, const float* rstd, const T* gamma, T* dX,
                          T* dgamma, T* dbeta, int64_t M, int64_t N, bool rms) {
-  // the kernel always writes dX and needs gamma for it; N % VEC == 0 also gives the reduce kernel N % 4 == 0
-  if (dX == nullptr || gamma == nullptr || (dgamma == nullptr && dbeta == nullptr) || M <= 0 || N <= 0 ||
+  // the kernel always writes dX and needs gamma for it, and at least one of dgamma and dbeta (RMSNorm has no
+  // dbeta) has to be wanted; N % VEC == 0 also gives the reduce kernel N % 4 == 0
+  if (dX == nullptr || gamma == nullptr || (dgamma == nullptr && (rms || dbeta == nullptr)) || M <= 0 || N <= 0 ||
       N % BwdLaunch<T>::VEC != 0 || !aligned16(dY) || !aligned16(X) || !aligned16(dX) || !aligned16(gamma)) {
     return false;
   }
