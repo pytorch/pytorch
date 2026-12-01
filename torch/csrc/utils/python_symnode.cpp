@@ -2,6 +2,7 @@
 
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
+#include <c10/util/hash.h>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -80,14 +81,8 @@ struct SymNodeCacheKey {
 
 struct SymNodeCacheHash {
   size_t operator()(const SymNodeCacheKey& key) const {
-    size_t h = std::hash<std::string_view>{}(key.op);
-    auto mix = [&h](size_t x) { h ^= x + 0x9e3779b9 + (h << 6) + (h >> 2); };
-    mix(reinterpret_cast<size_t>(key.lhs));
-    mix(reinterpret_cast<size_t>(key.rhs));
-    mix(reinterpret_cast<size_t>(key.lhs_type));
-    mix(std::hash<int64_t>{}(key.lhs_hint));
-    mix(std::hash<int64_t>{}(key.rhs_hint));
-    return h;
+    return c10::get_hash(
+        key.op, key.lhs, key.rhs, key.lhs_type, key.lhs_hint, key.rhs_hint);
   }
 };
 
