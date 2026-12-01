@@ -184,6 +184,13 @@ class _Watchdog:
             if stuck_timeout is not None
             else float(os.environ.get("TORCH_WATCHDOG_STUCK_TIMEOUT_SECS", "480.0"))
         )
+        for name, value in (
+            ("poll_interval", self._poll_interval),
+            ("health_interval", self._health_interval),
+            ("stuck_timeout", self._stuck_timeout),
+        ):
+            if not (value > 0):
+                raise ValueError(f"{name} must be > 0, got {value!r}")
         self._stuck_action = (
             stuck_action or os.environ.get("TORCH_WATCHDOG_STUCK_ACTION", "abort")
         ).lower()
@@ -192,10 +199,17 @@ class _Watchdog:
                 f"stuck_action must be 'log', 'abort' or 'exit', got {self._stuck_action!r}"
             )
         self._backstop = self._stuck_action != "log"
+        self._backstop_gen = 0
         self._last_heartbeat = time.monotonic()
 
         self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
         self._stop_event = threading.Event()
+
+        if self._backstop:
+            global _backstop_gen
+            with _backstop_lock:
+                _backstop_gen += 1
+                self._backstop_gen = _backstop_gen
 
         self._stream_monitors: dict[int, _StreamMonitor] = {}
         self._next_monitor_id: int = 0
@@ -397,11 +411,14 @@ class _Watchdog:
         # Fires only if the health thread could not act first (e.g. the GIL is
         # never released); the margin leaves room for its check interval.
         backstop_timeout = self._stuck_timeout + 2 * self._health_interval
-        try:
-            faulthandler.dump_traceback_later(backstop_timeout, exit=True)
-        except Exception:
-            self._backstop = False
-            logger.warning("Failed to arm the faulthandler backstop", exc_info=True)
+        with _backstop_lock:
+            if self._backstop_gen != _backstop_gen or self._stop_event.is_set():
+                return
+            try:
+                faulthandler.dump_traceback_later(backstop_timeout, exit=True)
+            except Exception:
+                self._backstop = False
+                logger.warning("Failed to arm the faulthandler backstop", exc_info=True)
 
     def _health_watchdog_loop(self) -> None:
         stuck = False
@@ -456,7 +473,12 @@ class _Watchdog:
         self._loop_thread.join(timeout=5.0)
         self._health_thread.join(timeout=5.0)
         if self._backstop:
-            faulthandler.cancel_dump_traceback_later()
+            global _backstop_gen
+            with _backstop_lock:
+                if self._backstop_gen == _backstop_gen:
+                    _backstop_gen += 1
+                    faulthandler.cancel_dump_traceback_later()
+                self._backstop = False
         self._loop.close()
         self._drain_del_queue()
         logger.info("Watchdog shut down")
@@ -464,6 +486,8 @@ class _Watchdog:
 
 _watchdog: _Watchdog | None = None
 _watchdog_lock = threading.Lock()
+_backstop_lock = threading.Lock()
+_backstop_gen: int = 0
 
 
 def _get_watchdog() -> _Watchdog:

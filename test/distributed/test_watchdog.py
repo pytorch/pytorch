@@ -17,6 +17,7 @@ from torch.distributed._watchdog import (
     _StreamMonitor,
     _Watchdog,
     cpu_timeout,
+    init,
     op_timeout,
     shutdown,
 )
@@ -414,6 +415,12 @@ class TestWatchdog(TestCase):
         with self.assertRaisesRegex(ValueError, "stuck_action"):
             _Watchdog(stuck_action="ignore")
 
+    @parametrize("param", ["poll_interval", "health_interval", "stuck_timeout"])
+    @parametrize("value", [0.0, -1.0, float("nan")])
+    def test_invalid_intervals(self, param: str, value: float) -> None:
+        with self.assertRaisesRegex(ValueError, param):
+            _Watchdog(**{param: value})
+
     @parametrize("action", ["abort", "exit", "log"])
     @patch.object(faulthandler, "cancel_dump_traceback_later")
     @patch.object(faulthandler, "dump_traceback_later")
@@ -429,6 +436,27 @@ class TestWatchdog(TestCase):
         else:
             arm.assert_called_once_with(80.0, exit=True)
             cancel.assert_called_once()
+
+    @patch.object(faulthandler, "cancel_dump_traceback_later")
+    @patch.object(faulthandler, "dump_traceback_later")
+    def test_reinit_preserves_new_backstop(
+        self, arm: MagicMock, cancel: MagicMock
+    ) -> None:
+        init(health_interval=10.0, stuck_timeout=60.0, stuck_action="abort")
+        _on_loop(_get_watchdog(), lambda: None)
+        init(health_interval=5.0, stuck_timeout=30.0, stuck_action="abort")
+        _on_loop(_get_watchdog(), lambda: None)
+        cancel.assert_not_called()
+        self.assertEqual(arm.call_count, 2)
+        self.assertEqual(arm.call_args_list[-1].args, (40.0,))
+        self.assertEqual(arm.call_args_list[-1].kwargs, {"exit": True})
+
+        init(health_interval=5.0, stuck_timeout=30.0, stuck_action="log")
+        _on_loop(_get_watchdog(), lambda: None)
+        cancel.assert_called_once()
+
+        shutdown()
+        cancel.assert_called_once()
 
     def test_backstop_exits_when_gil_held(self) -> None:
         cmd = [sys.executable, "-c", _GIL_HELD_CHILD]
