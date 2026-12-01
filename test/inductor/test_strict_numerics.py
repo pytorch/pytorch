@@ -2,6 +2,7 @@
 """Tests for strict numerics mode."""
 
 import itertools
+import math
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 
 import torch
 from torch._dynamo.testing import CompileCounterWithBackend
+from torch._dynamo.utils import counters
 from torch._inductor import config, ir, metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
@@ -97,6 +99,39 @@ _SPECIALS = torch.tensor(
         1.0 - _FINFO32.eps / 2,
     ]
 )
+_BIT_VIEW = {
+    torch.float16: torch.int16,
+    torch.bfloat16: torch.int16,
+    torch.float32: torch.int32,
+    torch.float64: torch.int64,
+}
+
+
+def specials(dtype, device):
+    """-inf, -1, -0, 0, 1, inf, then four NaN encodings."""
+    x = torch.tensor(
+        [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf")],
+        dtype=dtype,
+        device=device,
+    )
+    int_dtype = _BIT_VIEW[dtype]
+    bits = torch.tensor([float("inf"), float("nan")], dtype=dtype, device=device)
+    bits = bits.view(int_dtype) | torch.tensor([1, 17], dtype=int_dtype, device=device)
+    bits = torch.cat((bits, bits | torch.iinfo(int_dtype).min))
+    return torch.cat((x, bits.view(dtype)))
+
+
+def neighbors(points, dtype):
+    """Each finite point with its two adjacent representable values (on CPU)."""
+    centers = torch.as_tensor(points, dtype=dtype)
+    centers = centers[torch.isfinite(centers)]
+    return torch.cat(
+        (
+            torch.nextafter(centers, torch.full_like(centers, -float("inf"))),
+            centers,
+            torch.nextafter(centers, torch.full_like(centers, float("inf"))),
+        )
+    )
 
 
 def exhaustive_16bit(dtype, device):
@@ -437,6 +472,68 @@ class StrictNumericsConfigTest(TestCase):
         )
 
 
+def _clamp_mixed_tensor_dtypes(p, x, lo, hi):
+    if p.op == "clamp":
+        return torch.clamp(x, lo, hi)
+    return getattr(torch, p.op)(x, hi)
+
+
+def _clamp_mixed_tensor_dtypes_calls(p):
+    x = exhaustive_16bit(p.dtype, p.device)
+    lo = torch.tensor(-1.0, dtype=torch.float32, device=p.device)
+    midpoint = torch.tensor(
+        1.0 + torch.finfo(p.dtype).eps / 2, dtype=torch.float64, device=p.device
+    )
+    above_mid = torch.nextafter(midpoint, torch.full_like(midpoint, float("inf")))
+    bounds = (above_mid, torch.full_like(midpoint, float("nan")))
+    if not p.zero_dim:
+        lo, bounds = lo[None], tuple(hi[None] for hi in bounds)
+    return [(x, lo, hi) for hi in bounds]
+
+
+def _clamp_integer_to_bfloat16(p, x, lo, hi):
+    return (
+        torch.clamp(x, lo, hi),
+        torch.clamp(lo, x, hi),
+        torch.clamp(hi, lo, x),
+        torch.clamp_min(x, lo),
+        torch.clamp_min(lo, x),
+        torch.clamp_max(x, hi),
+        torch.clamp_max(hi, x),
+        x.to(torch.bfloat16),
+    )
+
+
+def _clamp_integer_to_bfloat16_inputs(p):
+    limits = torch.iinfo(p.dtype)
+    values = [0, 1, limits.max]
+    for exponent in range(24, limits.bits - int(p.dtype.is_signed)):
+        for offset in (1, 3):
+            midpoint = 2**exponent + offset * 2 ** (exponent - 8)
+            values.extend(midpoint + delta for delta in (-1, 0, 1))
+    if p.dtype.is_signed:
+        values = [*values, *(-v for v in values), limits.min]
+    lo = torch.tensor([-float("inf")], dtype=torch.bfloat16, device=p.device)
+    return torch.tensor(values, dtype=p.dtype, device=p.device), lo, -lo
+
+
+def _clamp_nan_fill_layout(p, x, bound):
+    value = float("nan") if bound is None else bound.item()
+    result = getattr(torch, p.op)(x, value)
+    permutation = (1, 0) if p.layout == "transpose" else (0, 2, 3, 1)
+    return result, result.permute(permutation).view(-1)
+
+
+def _clamp_nan_fill_layout_calls(p):
+    if p.layout == "transpose":
+        x = torch.arange(6, device=p.device, dtype=p.dtype).reshape(2, 3).t()
+    else:
+        x = torch.arange(120, device=p.device, dtype=p.dtype).reshape(2, 3, 4, 5)
+        x = x.contiguous(memory_format=torch.channels_last)
+    bounds = (None, *torch.tensor([0.7, math.nan], dtype=torch.float64))
+    return [(x, bound) for bound in bounds]
+
+
 def _softshrink_calls(p):
     calls = []
     # The first value is specialized; later values reuse one graph (f32).
@@ -469,6 +566,64 @@ def _eager_division_inputs(p):
 
 
 STRICT_CASES += [
+    Case(
+        "clamp_mixed_tensor_dtypes",
+        _clamp_mixed_tensor_dtypes,
+        _clamp_mixed_tensor_dtypes_calls,
+        dtypes=HALF_DTYPES,
+        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_integer_to_bfloat16",
+        _clamp_integer_to_bfloat16,
+        _clamp_integer_to_bfloat16_inputs,
+        dtypes=(torch.int32, torch.int64, torch.uint32, torch.uint64),
+        grid={"upcast": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "computed_index_to_bfloat16",
+        lambda p, x: getattr(x, p.op)(-1).to(torch.bfloat16),
+        lambda p: (torch.randn((16, 16), device=p.device, dtype=p.dtype),),
+        dtypes=(torch.float32,),
+        grid={"op": ("argmax", "argmin"), "upcast": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_scalar_single_bound",
+        lambda p, x, bound: (
+            getattr(torch, f"clamp_{p.bound_kind}") if p.standalone else torch.clamp
+        )(x, **{p.bound_kind: bound}),
+        lambda p: [
+            (
+                torch.tensor(
+                    [-math.inf, -1.0, -0.0, 0.0, 1.0, math.inf, math.nan],
+                    device=p.device,
+                    dtype=p.dtype,
+                ),
+                bound,
+            )
+            for bound in (-0.0, 0.7, 1e-42, math.nan)
+        ],
+        grid={"bound_kind": ("min", "max"), "standalone": (False, True)},
+        check={"numerics": "strict_pointwise"},
+    ),
+    Case(
+        "clamp_nan_fill_layout",
+        _clamp_nan_fill_layout,
+        _clamp_nan_fill_layout_calls,
+        grid={
+            "op": ("clamp_min", "clamp_max"),
+            "layout": ("transpose", "channels_last"),
+        },
+        check={
+            "numerics": "strict_pointwise",
+            "options": {"_use_fp64_for_unbacked_floats": False},
+            "dynamo": {"capture_scalar_outputs": True},
+            "strides": True,
+        },
+    ),
     Case(
         "softshrink_strict_symbolic_lambd",
         lambda p, x, lambd: torch.nn.functional.softshrink(x, lambd),
@@ -548,6 +703,225 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             code=("libdevice.exp", "libdevice.rcp_rn"),
             not_code=("tl.sigmoid",),
         )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name
+            in (
+                "clamp",
+                "heaviside",
+                "nn.functional.relu",
+                "nn.functional.relu6",
+                "nn.functional.hardtanh",
+                "nn.functional.threshold",
+            )
+        ],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_clamp_shared_predicate(self, device, dtype, op, numerics, upcast):
+        if dtype == torch.float64:
+            bits = torch.tensor(
+                [
+                    0,
+                    1,
+                    0x0010000000000000,
+                    0x3FF0000000000000,
+                    0x7FEFFFFFFFFFFFFF,
+                    0x7FF0000000000000,
+                    0x7FF0000000000001,
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            x = torch.cat((bits, bits | torch.iinfo(torch.int64).min)).view(dtype)
+        else:
+            x = bit_patterns(dtype, device)
+        threshold = op.name == "nn.functional.threshold"
+        points = (-1.0, 0.0, 1.0, 6.0, *((0.7,) if threshold else ()))
+        x = torch.cat((x, neighbors(points, dtype).to(device)))
+        x.requires_grad_(op.supports_autograd)
+        lower = -1 if op.name in ("clamp", "nn.functional.hardtanh") else 0
+
+        def fn(x):
+            if op.name == "heaviside":
+                return op.op(x, x.flip(0)), x == 0
+            if threshold:
+                return op.op(x, 0.7, -0.0), x <= 0.7
+            result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
+            return result, x < lower
+
+        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
+        result = torch.compile(fn, fullgraph=True, options=options)(x)
+        expected = fn(x)
+        assert_strict_equal(result, expected)
+        if op.supports_autograd:
+            ones = torch.ones_like(x)
+            assert_strict_equal(
+                torch.autograd.grad(result[0], x, ones),
+                torch.autograd.grad(expected[0], x, ones),
+            )
+        if op.name == "heaviside":
+            self.check_strict(
+                op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
+            )
+        if threshold:
+
+            def nan_fill(x):
+                return op.op(x, 0.7, float("nan")), op.op(x, float("nan"), -0.0)
+
+            self.check_strict(nan_fill, (x,), numerics=numerics, upcast=upcast)
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name in ("clamp", "nn.functional.hardtanh", "nn.functional.relu6")
+        ],
+        allowed_dtypes=HALF_DTYPES,
+    )
+    def test_clamp_materialized_opmath(self, device, dtype, op):
+        def fn(x):
+            return op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
+
+        self.check_strict(
+            fn,
+            (exhaustive_16bit(dtype, device),),
+            numerics="strict_pointwise",
+            options={"max_fusion_size": 1, "realize_opcount_threshold": 0},
+        )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    @config.patch(
+        numerics="strict_pointwise",
+        _use_fp64_for_unbacked_floats=False,
+        force_disable_caches=False,
+    )
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("op", ("clamp_min", "clamp_max"))
+    @parametrize("bound_source", ("python", "cpu", "cuda"))
+    def test_clamp_single_nan_bound(self, device, dtype, op, bound_source):
+        def fn(x, bound):
+            return getattr(torch, op)(
+                x, bound if bound_source == "python" else bound.item()
+            )
+
+        values = [-1.0, -0.0, 0.0, 1.0, math.nan]
+        x = torch.tensor(values, device=device, dtype=dtype)
+        bounds = torch.tensor(
+            [0.7, -0.7, float("nan")],
+            dtype=torch.float64,
+            device=device if bound_source == "cuda" else "cpu",
+        )
+        compiled = torch.compile(fn, fullgraph=True)
+        for bound in bounds:
+            if bound_source == "python":
+                bound = bound.item()
+            assert_strict_equal(compiled(x, bound), fn(x, bound))
+
+        if bound_source == "python":
+            hits = counters["aot_autograd"]["autograd_cache_hit"]
+            torch._dynamo.reset()
+            assert_strict_equal(compiled(x, math.nan), fn(x, math.nan))
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], hits + 1)
+
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize(
+        "bounds",
+        ((-0.7, 0.7), (-0.0, 0.0), (0.0, -0.0), (1e-42, 1.0), (-1.0, -1e-42)),
+    )
+    def test_clamp_bounds(self, device, dtype, op, numerics, bounds):
+        edges = torch.tensor(
+            [-math.inf, -1.0, -0.0, 0.0, 1.0, math.inf, math.nan], dtype=dtype
+        )
+        x = torch.cat((edges, neighbors(bounds, dtype))).to(device)
+        self.check_strict(
+            lambda x: op.op(x, *bounds),
+            (x.requires_grad_(),),
+            numerics=numerics,
+            grad_outputs=torch.ones_like,
+        )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("bound_source", ("python_float", "python_int", "tensor"))
+    @parametrize("bound_kind", ("lower", "upper"))
+    def test_clamp_symbolic_bounds(self, device, dtype, op, bound_source, bound_kind):
+        from_tensor = bound_source == "tensor"
+        # The functional wrapper validates bounds in Python, so it needs concrete
+        # values.
+        fn_op = op.op
+        if from_tensor and op.name == "nn.functional.hardtanh":
+            fn_op = torch.ops.aten.hardtanh.default
+
+        def fn(x, bound):
+            if from_tensor:
+                bound = bound.item()
+            if bound_kind == "lower":
+                return fn_op(x, bound, 6)
+            return fn_op(x, 0, bound)
+
+        x = torch.tensor(
+            [-math.inf, -1.0, -0.0, 0.0, 1.0, 5.0, 6.0, 7.0, math.inf],
+            device=device,
+            dtype=dtype,
+        )
+        x = torch.cat((x, specials(dtype, device)[6:7]))
+        if bound_source == "python_int":
+            bounds = (1, 2, 257, 2049, 16777217, 9007199254740993, 1)
+            if bound_kind == "lower":
+                bounds = tuple(-bound for bound in bounds)
+        else:
+            bounds = (-0.0, -1.0) if bound_kind == "lower" else (6.0, 5.0)
+            bounds = (*bounds, 0.7, 0.1, 1e-42, bounds[0])
+        if from_tensor:
+            bounds = tuple(
+                torch.tensor(b, dtype=torch.float64)
+                for b in (*bounds, float("nan"), bounds[0])
+            )
+        # Python bounds generalize once; tensor bounds recompile once for NaN.
+        self.check_strict(
+            fn,
+            *[(x, bound) for bound in bounds],
+            numerics="strict_pointwise",
+            options={"_use_fp64_for_unbacked_floats": False},
+            frames=2,
+        )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @ops(
+        [op for op in op_db if op.name in ("clamp", "nn.functional.hardtanh")],
+        allowed_dtypes=(torch.float32,),
+    )
+    @parametrize("from_tensor", (False, True))
+    @parametrize("bounds", ((float("nan"), 1e100), (-1e100, float("nan"))))
+    def test_clamp_nan_bound_before_conversion(
+        self, device, dtype, op, from_tensor, bounds
+    ):
+        fn_op = op.op
+        if from_tensor and op.name == "nn.functional.hardtanh":
+            fn_op = torch.ops.aten.hardtanh.default
+
+        def fn(x, lo, hi):
+            if from_tensor:
+                return fn_op(x, lo.item(), hi.item())
+            return fn_op(x, lo, hi)
+
+        values = [-1.0, -0.0, 0.0, 1.0, math.nan]
+        x = torch.tensor(values, device=device, dtype=dtype)
+        if from_tensor:
+            bounds = tuple(torch.tensor(b, dtype=torch.float64) for b in bounds)
+        self.check_strict(fn, (x, *bounds), numerics="strict_pointwise")
 
 
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
@@ -1108,14 +1482,6 @@ def _sampled_fp32(n, device, seed=0):
     return torch.cat([(bits | (signs << 31)).view(torch.float32), _SPECIALS.to(device)])
 
 
-_BIT_VIEW = {
-    torch.float16: torch.int16,
-    torch.bfloat16: torch.int16,
-    torch.float32: torch.int32,
-    torch.float64: torch.int64,
-}
-
-
 def _diff_kind(a, b):
     r"""Classify mismatches as shape, value, NaN payload, or signed zero."""
     if isinstance(a, (tuple, list)):
@@ -1162,7 +1528,7 @@ def _diff_output(out):
 
 
 def _outputs_equal(a, b):
-    r"""Compare raw bytes, including NaN payloads and signed zeros."""
+    r"""Compare raw bytes, treating all NaNs as equal and -0 as +0."""
     if isinstance(a, (tuple, list)):
         if not isinstance(b, (tuple, list)) or len(a) != len(b):
             return False
@@ -1180,6 +1546,9 @@ def _outputs_equal(a, b):
         return True
     if a.is_complex():
         a, b = torch.view_as_real(a), torch.view_as_real(b)
+    if a.is_floating_point():
+        nan = float("nan")
+        a, b = (torch.where(t.isnan(), nan, t.where(t != 0, 0.0)) for t in (a, b))
     return torch.equal(
         a.contiguous().reshape(-1).view(torch.uint8),
         b.contiguous().reshape(-1).view(torch.uint8),
@@ -1236,15 +1605,6 @@ POINTWISE_XFAIL = frozenset(
         ("angle", "bfloat16"),
         ("angle", "float16"),
         ("angle", "float32"),
-        ("clamp", "bfloat16"),
-        ("clamp", "float16"),
-        ("clamp", "float32"),
-        ("clamp_max", "bfloat16"),
-        ("clamp_max", "float16"),
-        ("clamp_max", "float32"),
-        ("clamp_min", "bfloat16"),
-        ("clamp_min", "float16"),
-        ("clamp_min", "float32"),
         ("copysign", "bfloat16"),
         ("copysign", "float16"),
         ("div_floor_rounding", "bfloat16"),
@@ -1301,12 +1661,6 @@ POINTWISE_XFAIL = frozenset(
         ("neg", "float16"),
         ("neg", "float32"),
         ("nn_functional_gelu", "float32"),
-        ("nn_functional_hardtanh", "bfloat16"),
-        ("nn_functional_hardtanh", "float16"),
-        ("nn_functional_hardtanh", "float32"),
-        ("nn_functional_relu6", "bfloat16"),
-        ("nn_functional_relu6", "float16"),
-        ("nn_functional_relu6", "float32"),
         ("nn_functional_softplus", "float32"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),

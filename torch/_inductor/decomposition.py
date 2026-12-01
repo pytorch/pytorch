@@ -43,6 +43,10 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
+from torch._refs.nn.functional import (
+    _aten_hardtanh as decomp_hardtanh,
+    threshold as decomp_threshold,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -54,6 +58,7 @@ from . import config, inductor_prims
 from .utils import (
     is_bf16x9_matmul,
     is_gpu,
+    is_strict_cuda_triton,
     needs_fallback_due_to_atomic_add_limitations,
     use_scatter_fallback,
 )
@@ -125,6 +130,7 @@ decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
+    aten.sinc,
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
@@ -132,8 +138,40 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten._softmax_backward_data,
     aten.clamp_max,
     aten.clamp_min,
+    aten.gelu.default,
+    aten.gelu_backward.default,
+    aten.glu_backward.default,
+    aten.threshold.default,
+    aten.hardtanh.default,
+    aten.hardswish_backward.default,
+    aten.hardswish.default,
+    aten.hardsigmoid.default,
+    aten.hardsigmoid_backward.default,
+    aten.mish_backward.default,
+    aten.huber_loss.default,
+    aten.huber_loss_backward.default,
+    aten.smooth_l1_loss.default,
+    aten.smooth_l1_loss_backward.default,
+    aten.soft_margin_loss.default,
+    aten.soft_margin_loss_backward.default,
+    aten.binary_cross_entropy.default,
+    aten.binary_cross_entropy_backward.default,
+    aten.binary_cross_entropy_with_logits.default,
+    aten.mse_loss.default,
+    aten.mse_loss_backward.default,
+    aten.logaddexp.default,
+    aten.logaddexp2.default,
+    aten.logit.default,
+    aten.sigmoid_backward.default,
+    aten.sgn,
+    aten.silu_backward.default,
+    aten.softplus.default,
+    aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
+    aten.mvlgamma,  # preserve eager rounding and reduction order
+    aten.mv.default,
+    aten.addr.default,
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
     aten.select_scatter,  # need to be in the ATen graph in order for it to work with the re-inplacing pass
@@ -443,18 +481,86 @@ def sym_constrain_range_for_size(
     return
 
 
-@register_decomposition([aten.clamp])
+@register_decomposition(aten.threshold.default)
+def threshold(
+    a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
+) -> torch.Tensor:
+    if not is_strict_cuda_triton(a.device) or a.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        return cast(torch.Tensor, decomp_threshold(a, threshold, value))
+    # Eager compares against the threshold converted to the input dtype.
+    bound = torch.scalar_tensor(threshold, dtype=a.dtype, device=a.device)
+    return torch.where(a <= bound, torch.full_like(a, value), a)
+
+
+@register_decomposition(aten.hardtanh.default)
+def hardtanh(
+    a: torch.Tensor,
+    min_val: torch.types.Number = -1,
+    max_val: torch.types.Number = 1,
+) -> torch.Tensor:
+    if (
+        is_strict_cuda_triton(a.device)
+        and a.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+        and isinstance(min_val, (int, float))
+        and isinstance(max_val, (int, float))
+    ):
+        # Native hardtanh truncates scalar bounds before integral clamp.
+        lo, hi = int(min_val), int(max_val)
+        scalar_limits = torch.iinfo(torch.int64)
+        limits = torch.iinfo(a.dtype)
+        if (
+            scalar_limits.min <= lo <= scalar_limits.max
+            and scalar_limits.min <= hi <= scalar_limits.max
+            and lo <= limits.max
+            and hi >= limits.min
+        ):
+            lower = torch.scalar_tensor(
+                max(lo, limits.min), dtype=a.dtype, device=a.device
+            )
+            upper = torch.scalar_tensor(
+                min(hi, limits.max), dtype=a.dtype, device=a.device
+            )
+            return torch.clamp(a, lower, upper)
+    return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
+
+
 @pw_cast_for_opmath_non_tensor_args
-def clamp(
+def _clamp_opmath(
     x: torch.Tensor,
-    min: torch.types.Number | None = None,
-    max: torch.types.Number | None = None,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
 ) -> torch.Tensor:
     if min is not None:
         x = x.clamp_min(min)
     if max is not None:
         x = x.clamp_max(max)
     return x
+
+
+@register_decomposition([aten.clamp])
+def clamp(
+    x: torch.Tensor,
+    min: torch.types.Number | torch.Tensor | None = None,
+    max: torch.types.Number | torch.Tensor | None = None,
+) -> torch.Tensor:
+    if is_strict_cuda_triton(x.device) and (
+        isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
+    ):
+        # Eager rounds tensor bounds to the result dtype once; going through
+        # opmath first would round a wider bound twice.
+        operands = [v for v in (x, min, max) if v is not None]
+        _, dtype = elementwise_dtypes(
+            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+        )
+        min, max = (
+            v.to(dtype) if isinstance(v, torch.Tensor) else v for v in (min, max)
+        )
+    return _clamp_opmath(x, min, max)
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.

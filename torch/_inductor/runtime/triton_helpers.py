@@ -1206,3 +1206,11 @@ def inline_asm_unpack(x, orig, pack: tl.constexpr):
     for _ in tl.static_range(n_pad):
         result, _ = tl.split(tl.reshape(result, (result.shape[0] // 2, 2)))
     return tl.reshape(result, orig.shape)
+
+
+@triton.jit
+def round_to_odd_float32(x):
+    truncated = libdevice.double2float_rz(x)
+    inexact = truncated.to(tl.float64) != x
+    bits = truncated.to(tl.uint32, bitcast=True) | inexact.to(tl.uint32)
+    return bits.to(tl.float32, bitcast=True)
