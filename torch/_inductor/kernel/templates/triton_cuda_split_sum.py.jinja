@@ -13,14 +13,14 @@
         multiplier = multiplier * {{leaf[0][d]}}
         {% endfor %}
         if inside:
-            source = X + {{leaf[7]}}
+            source = X + {{leaf[6]}}
             incoming = tl.full((), 0, ACC_TYPE)
-            {% for plan in leaf[5] %}
+            {% for plan in leaf[4] %}
             {% if loop.first %}if{% elif not loop.last %}elif{% else %}else:{% endif %}{% if not loop.last or loop.first %} source.to(tl.uint64) % {{plan[0] * ITEMSIZE}} == 0:{% endif %}
                 incoming = triton_helpers.cuda_native_sum(
-                    source, P{{leaf_index}}, local_output, 0, {{leaf[0]}}, ISTRIDES, OSTRIDES,
-                    RDIMS, {{leaf[3]}}, {{leaf[4]}}, {{plan[1]}}, {{plan[2]}}, {{plan[3]}}, {{plan[4]}},
-                    {{plan[5]}}, {{plan[6]}}, {{plan[7]}}, {{leaf[6]}}, True, True, {{plan[8]}})
+                    source, P{{leaf_index}}, local_output, 0, {{leaf[0]}}, ISTRIDES,
+                    RDIMS, {{leaf[3]}}, {{plan[1]}}, {{plan[2]}}, {{plan[3]}}, {{plan[4]}},
+                    {{plan[5]}}, {{plan[6]}}, {{plan[7]}}, {{leaf[5]}}, True, {{plan[8]}})
             {% endfor %}
             {% if leaf[2] %}
             value = value + incoming

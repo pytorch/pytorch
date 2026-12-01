@@ -5847,7 +5847,6 @@ graph():
         self.assertEqual(divisor_arg.target, torch.ops.aten.sym_size.int)
         self.assertIs(divisor_arg.args[0], tensor_ph)
 
-
 @instantiate_parametrized_tests
 class TestFXSymbolicStrideMaterialization(JitTestCase):
     hw_classification = HardwareClassification.GENERIC
