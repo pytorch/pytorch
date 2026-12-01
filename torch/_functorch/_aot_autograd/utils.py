@@ -124,8 +124,6 @@ def normalize_as_list(x: object) -> list[object]:
     return [x]
 
 
-
-
 def _invalid_wrapper_reason(
     replacement: object, compiled: Callable[..., Any]
 ) -> str | None:

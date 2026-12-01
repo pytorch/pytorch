@@ -207,7 +207,6 @@ def _preserve_autocast_state() -> Iterator[None]:
         _restore_autocast_nesting(depth)
 
 
-
 def autocast_decorator(autocast_instance, func):
     @functools.wraps(func)
     def decorate_autocast(*args, **kwargs):
