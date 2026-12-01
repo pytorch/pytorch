@@ -1317,8 +1317,9 @@ class CompilePackage:
                 self._codes[SerializedCode.to_code_object(code.python_code)] = code
             for key, code in self._codes.items():
                 if code.bypassed:
-                    # install() skips a bypassed entry entirely, so its guarded
-                    # codes and backend ids are dead; the fresh compile's record
+                    # install() installs nothing from a bypassed entry beyond its
+                    # import sources and resume functions, so its guarded codes
+                    # and backend ids are dead; the fresh compile's record
                     # replaces them and the next save writes an installable
                     # entry. A copy, not a clear: the caller's entry may be a
                     # store's own object (InMemoryDynamoStore hands out what it
@@ -1743,38 +1744,51 @@ class CompilePackage:
           2. Install the compiled functions to global scopes.
           3. Install the precompiled cache entries to ExtraStates on the code object.
         """
-        from .convert_frame import input_codes
-
         self.uninstall()
         for code, entry in self._codes.items():
-            context = (
-                _compile_frame_context(code)
-                if entry.has_compile_id
-                else contextlib.nullcontext()
-            )
-            with context:
-                module = sys.modules[entry.python_module]
-                self._install_import_sources(module, entry.import_sources)
-                if entry.install_to_global:
-                    self._install_resume_functions(module, code, entry.function_names)
-                target_code = _lookup_code(entry) if entry.code_source else code
+            self._install_entry(code, entry, backends)
 
-                if entry.bypassed:
-                    continue
+    def _install_entry(
+        self,
+        code: types.CodeType,
+        entry: _DynamoCodeCacheEntry,
+        backends: dict[_BackendId, Any],
+    ) -> None:
+        """
+        Install one code object's entry, inside a compile frame context of its
+        own when it has a compile id. A bypassed entry gets only its import
+        sources and resume functions, and is left to be traced fresh.
+        """
+        from .convert_frame import input_codes
 
-                input_codes.add(target_code)
-                self._install_backends(module, entry.backend_ids, backends)
+        context = (
+            _compile_frame_context(code)
+            if entry.has_compile_id
+            else contextlib.nullcontext()
+        )
+        with context:
+            module = sys.modules[entry.python_module]
+            self._install_import_sources(module, entry.import_sources)
+            if entry.install_to_global:
+                self._install_resume_functions(module, code, entry.function_names)
+            target_code = _lookup_code(entry) if entry.code_source else code
 
-                # Dynamo generates empty graph for trivial functions, should just skip them
-                # in these cases.
-                if entry.skip_recursive or not entry.guarded_codes:
-                    _update_skip_hold(target_code, entry.skip_recursive, hold=True)
-                    self._skipped_codes.append((target_code, entry.skip_recursive))
+            if entry.bypassed:
+                return
 
-                for guarded_code in entry.guarded_codes:
-                    self._install_guarded_code(
-                        module, entry.python_module, target_code, guarded_code
-                    )
+            input_codes.add(target_code)
+            self._install_backends(module, entry.backend_ids, backends)
+
+            # Dynamo generates empty graph for trivial functions, should just skip them
+            # in these cases.
+            if entry.skip_recursive or not entry.guarded_codes:
+                _update_skip_hold(target_code, entry.skip_recursive, hold=True)
+                self._skipped_codes.append((target_code, entry.skip_recursive))
+
+            for guarded_code in entry.guarded_codes:
+                self._install_guarded_code(
+                    module, entry.python_module, target_code, guarded_code
+                )
 
     def cache_entry(self) -> _DynamoCacheEntry:
         self.validate()
