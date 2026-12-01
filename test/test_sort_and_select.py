@@ -1428,6 +1428,53 @@ class TestSortAndSelectDevice(TestCase):
 
 
 class TestSortAndSelectCUDA(TestCase):
+    @dtypes(torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+    def test_unique_dim_1d_matches_unique(self, device, dtype):
+        # 1-D unique along dim 0 takes the _unique2 path for integer dtypes.
+        cases = [
+            make_tensor((1000,), dtype=dtype, device=device, low=0, high=50),
+            make_tensor((300,), dtype=dtype, device=device, low=0, high=9)[::3],
+            torch.tensor([3], dtype=dtype, device=device),
+            torch.empty(0, dtype=dtype, device=device),
+        ]
+        for x, dim in product(cases, (0, -1)):
+            for return_inverse, return_counts in product((False, True), repeat=2):
+                expected = torch.ops.aten._unique2(
+                    x, True, return_inverse, return_counts
+                )
+                actual = torch.ops.aten.unique_dim(
+                    x, dim, True, return_inverse, return_counts
+                )
+                for a, e in zip(actual, expected):
+                    self.assertEqual(a, e, exact_dtype=True, exact_device=True)
+                public = torch.unique(
+                    x,
+                    dim=dim,
+                    return_inverse=return_inverse,
+                    return_counts=return_counts,
+                )
+                reference = torch.unique(
+                    x, return_inverse=return_inverse, return_counts=return_counts
+                )
+                self.assertEqual(public, reference)
+        x = make_tensor((10,), dtype=dtype, device=device, low=0, high=5)
+        with self.assertRaises(IndexError):
+            torch.unique(x, dim=1)
+
+    def test_unique_dim_1d_syncs_like_unique(self, device):
+        x = torch.randint(0, 1000, (100000,), device=device)
+
+        def count_syncs(**kwargs):
+            torch.unique(x, return_inverse=True, return_counts=True, **kwargs)
+            torch.cuda.synchronize()
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CPU]
+            ) as prof:
+                torch.unique(x, return_inverse=True, return_counts=True, **kwargs)
+            return sum(e.name == "cudaStreamSynchronize" for e in prof.events())
+
+        self.assertEqual(count_syncs(dim=0), count_syncs())
+
     def test_topk_noncontiguous_gpu(self, device):
         # test different topk paths on cuda
         single_block_t = torch.randn(20, device=device)[::2]
