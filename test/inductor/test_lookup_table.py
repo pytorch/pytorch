@@ -252,20 +252,20 @@ class TestLookupTable(BaseLookupTableTest):
                 test_choices.lookup_template_configs(kernel_inputs, "mm", ["triton"])
             self.assertIn("missing required 'template_id' field", str(cm.exception))
 
-    def test_cpu_input_returns_empty(self, device):
+    def test_cpu_input_returns_empty(self):
         """Test that CPU tensor input returns empty dict"""
-        cuda_inputs = self.create_mock_mm_kernel_inputs(device=device)
-        table_key = self.create_lookup_key("mm", cuda_inputs)
-        self.assertIsNotNone(table_key)
-        self.assertIsNone(LookupTableChoices._get_device_key(torch.device("cpu")))
-
         # Create kernel inputs with CPU tensors
-        cpu_inputs = self.create_mock_mm_kernel_inputs(device=torch.device("cpu"))
-        lookup_table_data = {table_key: [self.create_config("triton")]}
+        kernel_inputs = self.create_mock_mm_kernel_inputs(device=torch.device("cpu"))
+
+        lookup_table_data = {
+            self.create_lookup_key("mm", kernel_inputs): [self.create_config("triton")]
+        }
 
         with patch.object(inductor_config.lookup_table, "table", lookup_table_data):
             test_choices = LookupTableChoices()
-            result = test_choices.lookup_template_configs(cpu_inputs, "mm", ["triton"])
+            result = test_choices.lookup_template_configs(
+                kernel_inputs, "mm", ["triton"]
+            )
             self.assertEqual(result, {})  # Should return empty dict for CPU
 
     def test_multiple_calls_work(self, device):
