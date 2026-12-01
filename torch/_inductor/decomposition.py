@@ -30,6 +30,7 @@ from torch._decomp.decompositions import (
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     mish_backward as decomp_mish_backward,
+    mv as decomp_mv,
     pw_cast_for_int_to_real,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
@@ -305,6 +306,15 @@ def topk_small_k(self, k, dim=-1, largest=True, sorted=True):
         values.append(torch.gather(self, dim, selected))
         key = torch.where(index == selected, torch.iinfo(torch.int32).min, key)
     return torch.cat(values, dim), torch.cat(indices, dim)
+
+
+@register_decomposition(aten.mv.default)
+def mv(self, vec):
+    if is_strict_cuda_triton(self.device) and (
+        self.is_floating_point() or self.is_complex()
+    ):
+        return NotImplemented
+    return decomp_mv(self, vec)
 
 
 @register_decomposition(aten.adaptive_max_pool3d.default)

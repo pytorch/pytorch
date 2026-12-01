@@ -3942,6 +3942,20 @@ def constrain_to_fx_exact_strides(fx_node, *args, **kwargs):
     )
 
 
+fallback_mv = fallback_handler(aten.mv.default)
+_maybe_layout_constraints[aten.mv.default] = constrain_to_fx_exact_strides
+
+
+@register_lowering(aten.mv.default, type_promotion_kind=None)
+def mv(input, vector):
+    return fallback_mv(input, vector)
+
+
+fallback_batch_norm_update_stats = fallback_handler(
+    aten.batch_norm_update_stats.default
+)
+
+
 for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
     make_fallback(
         _batch_norm_op,

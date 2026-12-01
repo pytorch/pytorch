@@ -827,6 +827,17 @@ def _arithmetic_opmath(p, x, y):
 
 STRICT_CASES += [
     Case(
+        "mv_computed_matrix_layout",
+        lambda p, a, b, v: torch.mv(b + a, v),
+        lambda p: (
+            torch.randn(19, 37, device=p.device, dtype=p.dtype),
+            torch.randn(37, 19, device=p.device, dtype=p.dtype).t(),
+            torch.randn(37, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64, *COMPLEX_DTYPES),
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
         "softshrink_backward_threshold",
         lambda p, grad, x: torch.ops.aten.softshrink_backward.default(grad, x, p.lambd),
         lambda p: _flipped(specials(p.dtype, p.device)),
