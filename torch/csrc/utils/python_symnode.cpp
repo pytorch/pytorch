@@ -1,7 +1,5 @@
 #include <torch/csrc/utils/python_symnode.h>
 
-#include <c10/core/impl/LocalDispatchKeySet.h>
-#include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <c10/util/hash.h>
 #include <atomic>
 #include <cstdlib>
@@ -44,24 +42,39 @@ py::handle symnode_class() {
 #endif
 }
 
-bool can_cache_now() {
-  return symnode_cache_enabled.load(std::memory_order_relaxed) &&
-      !c10::impl::TorchDispatchModeTLS::get_mode(
-             c10::impl::TorchDispatchModeKey::PROXY) &&
-      !c10::impl::tls_local_dispatch_key_set().included_.has(
-          c10::DispatchKey::PreDispatch);
+bool can_cache_now(const c10::SafePyObject& shape_env) {
+  if (!symnode_cache_enabled.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  py::gil_scoped_acquire acquire;
+  return symnode_class()
+      .attr("_can_use_native_cache")(
+          py::handle(shape_env.ptr(getPyInterpreter())))
+      .cast<bool>();
 }
 } // namespace
 
 namespace impl {
 
 struct SymNodeCacheData {
-  // The snapshot deliberately excludes ShapeEnv, avoiding a native/Python
-  // cycle.
-  std::shared_ptr<c10::SafePyObject> fields;
-  PyObject* expr = nullptr;
-  PyObject* pytype = nullptr;
-  int64_t hint = 0;
+  SymNodeCacheData(
+      py::object expr,
+      py::object constant,
+      PyObject* pytype,
+      int64_t hint,
+      bool optimized_summation)
+      : expr(expr.release().ptr(), getPyInterpreter()),
+        constant(constant.release().ptr(), getPyInterpreter()),
+        pytype(pytype),
+        hint(hint),
+        optimized_summation(optimized_summation) {}
+
+  // Keep ShapeEnv on the adapter so cache entries cannot retain their owner.
+  c10::SafePyObject expr;
+  c10::SafePyObject constant;
+  PyObject* pytype;
+  int64_t hint;
+  bool optimized_summation;
   uint64_t int_epoch = UINT64_MAX;
   std::optional<int64_t> int_value;
 };
@@ -80,13 +93,23 @@ struct SymNodeCacheEntry {
 
 struct SymNodeCache {
   std::mutex mutex;
-  std::atomic<uint64_t> epoch{0};
+  uint64_t epoch = 0;
   std::unordered_map<
       SymNodeCacheKey,
       SymNodeCacheEntry,
       c10::hash<SymNodeCacheKey>>
       entries;
   std::unordered_map<int64_t, std::shared_ptr<SymNodeCacheData>> integers;
+
+  void invalidate() {
+    decltype(entries) old_entries;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      old_entries.swap(entries);
+      ++epoch;
+    }
+    // SafePyObject destruction can acquire the GIL; never do it under mutex.
+  }
 
   void clear() {
     decltype(entries) old_entries;
@@ -95,7 +118,7 @@ struct SymNodeCache {
       std::lock_guard<std::mutex> lock(mutex);
       old_entries.swap(entries);
       old_integers.swap(integers);
-      epoch.fetch_add(1, std::memory_order_relaxed);
+      ++epoch;
     }
     // SafePyObject destruction can acquire the GIL; never do it under mutex.
   }
@@ -137,24 +160,17 @@ bool PythonSymNodeImpl::init_cache_() {
     return false;
   }
   auto native_cache = env.attr("_native_symnode_cache");
-  if (native_cache.is_none() ||
-      env.attr("_translation_validation_enabled").cast<bool>() ||
-      env.attr("should_record_events").cast<bool>() ||
-      py::module_::import("torch._logging._internal")
-          .attr("GET_DTRACE_STRUCTURED")
-          .cast<bool>()) {
+  if (native_cache.is_none()) {
     return false;
   }
   cache_ = native_cache.cast<std::shared_ptr<SymNodeCache>>();
   shape_env_ = safe_object(env);
-  auto fields =
-      py::reinterpret_steal<py::dict>(PyDict_Copy(obj.attr("__dict__").ptr()));
-  fields.attr("pop")("shape_env");
-  data_ = std::make_shared<SymNodeCacheData>();
-  data_->fields = safe_object(fields);
-  data_->expr = obj.attr("_expr").ptr();
-  data_->pytype = type.ptr();
-  data_->hint = hint_value;
+  data_ = std::make_shared<SymNodeCacheData>(
+      obj.attr("_expr"),
+      obj.attr("constant"),
+      type.ptr(),
+      hint_value,
+      obj.attr("_optimized_summation").cast<bool>());
   metadata_snapshots.fetch_add(1, std::memory_order_relaxed);
   cache_ready_.store(true, std::memory_order_release);
   return true;
@@ -182,21 +198,16 @@ py::handle PythonSymNodeImpl::getPyObj() const {
     if (pyobj_ready_.load(std::memory_order_relaxed)) {
       return py::handle(pyobj_->ptr(getPyInterpreter()));
     }
-    auto* type = reinterpret_cast<PyTypeObject*>(symnode_class().ptr());
-    auto obj = py::reinterpret_steal<py::object>(type->tp_alloc(type, 0));
-    if (!obj) {
-      throw py::error_already_set();
-    }
-    auto fields = py::reinterpret_steal<py::dict>(
-        PyDict_Copy(data_->fields->ptr(getPyInterpreter())));
-    fields["shape_env"] = py::handle(shape_env_->ptr(getPyInterpreter()));
-    // The environment may have advanced since this result was cached.
-    fields["_expr_ver"] = -1;
-    fields["_expr_range_ver"] = -1;
-    fields["_expr_cache"] = py::none();
-    if (PyObject_GenericSetDict(obj.ptr(), fields.ptr(), nullptr) < 0) {
-      throw py::error_already_set();
-    }
+    py::object hint = data_->pytype == reinterpret_cast<PyObject*>(&PyBool_Type)
+        ? py::object(py::bool_(data_->hint != 0))
+        : py::object(py::int_(data_->hint));
+    auto obj = symnode_class().attr("_from_native_cache")(
+        py::handle(data_->expr.ptr(getPyInterpreter())),
+        py::handle(shape_env_->ptr(getPyInterpreter())),
+        py::handle(data_->pytype),
+        hint,
+        py::handle(data_->constant.ptr(getPyInterpreter())),
+        data_->optimized_summation);
     pyobj_ = safe_object(std::move(obj));
     pyobj_ready_.store(true, std::memory_order_release);
     materializations.fetch_add(1, std::memory_order_relaxed);
@@ -230,12 +241,13 @@ bool PythonSymNodeImpl::is_bool() {
 
 std::optional<int64_t> PythonSymNodeImpl::maybe_as_int() {
   uint64_t epoch = 0;
-  // Metadata-only views must not initialize the arithmetic cache.
-  bool eligible =
-      cache_ready_.load(std::memory_order_acquire) && can_cache_now();
+  // This query does not dispatch or trace. Its memo depends only on ShapeEnv
+  // replacements and ranges; metadata-only views must not initialize it.
+  bool eligible = cache_ready_.load(std::memory_order_acquire) &&
+      symnode_cache_enabled.load(std::memory_order_relaxed);
   if (eligible) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
-    epoch = cache_->epoch.load(std::memory_order_relaxed);
+    epoch = cache_->epoch;
     if (data_->int_epoch == epoch) {
       int_hits.fetch_add(1, std::memory_order_relaxed);
       return data_->int_value;
@@ -246,7 +258,7 @@ std::optional<int64_t> PythonSymNodeImpl::maybe_as_int() {
       getPyObj().attr("maybe_as_int")().cast<std::optional<int64_t>>();
   if (eligible) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
-    if (cache_->epoch.load(std::memory_order_relaxed) == epoch) {
+    if (cache_->epoch == epoch) {
       data_->int_value = result;
       data_->int_epoch = epoch;
     }
@@ -255,7 +267,14 @@ std::optional<int64_t> PythonSymNodeImpl::maybe_as_int() {
 }
 
 c10::SymNode PythonSymNodeImpl::wrap_int(int64_t num) {
-  bool eligible = can_cache_now() && init_cache_();
+  py::gil_scoped_acquire acquire;
+  // Wrapping literals does not dispatch or trace, but validation needs their
+  // fx_node and the normal constructor's hint checks.
+  bool eligible = symnode_cache_enabled.load(std::memory_order_relaxed) &&
+      init_cache_() &&
+      !py::handle(shape_env_->ptr(getPyInterpreter()))
+           .attr("_translation_validation_enabled")
+           .cast<bool>();
   if (eligible) {
     std::shared_ptr<SymNodeCacheData> found;
     {
@@ -271,7 +290,6 @@ c10::SymNode PythonSymNodeImpl::wrap_int(int64_t num) {
           cache_, std::move(found), shape_env_);
     }
   }
-  py::gil_scoped_acquire acquire;
   auto result =
       c10::make_intrusive<PythonSymNodeImpl>(getPyObj().attr("wrap_int")(num));
   if (eligible && result->init_cache_()) {
@@ -289,28 +307,29 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
   auto* rhs = dynamic_cast<PythonSymNodeImpl*>(other.get());
   TORCH_CHECK(rhs);
   const std::string_view op(fname);
-  bool eligible = can_cache_now() &&
+  bool eligible = symnode_cache_enabled.load(std::memory_order_relaxed) &&
       (op == "add" || op == "sub" || op == "mul" || op == "int_floordiv" ||
        op == "eq" || op == "ne" || op == "lt" || op == "le" || op == "gt" ||
        op == "ge" || op == "sym_min" || op == "sym_max" || op == "sym_and" ||
        op == "sym_or");
   if (eligible) {
-    eligible = init_cache_() && rhs->init_cache_() && cache_ == rhs->cache_;
+    eligible = init_cache_() && rhs->init_cache_() && cache_ == rhs->cache_ &&
+        can_cache_now(*shape_env_);
   }
   SymNodeCacheKey key{};
   uint64_t epoch = 0;
   if (eligible) {
     key = {
         op,
-        data_->expr,
-        rhs->data_->expr,
+        data_->expr.ptr(getPyInterpreter()),
+        rhs->data_->expr.ptr(getPyInterpreter()),
         data_->pytype,
         data_->hint,
         rhs->data_->hint};
     std::shared_ptr<SymNodeCacheData> found;
     {
       std::lock_guard<std::mutex> lock(cache_->mutex);
-      epoch = cache_->epoch.load(std::memory_order_relaxed);
+      epoch = cache_->epoch;
       auto it = cache_->entries.find(key);
       if (it != cache_->entries.end()) {
         found = it->second.result;
@@ -328,8 +347,7 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
       getPyObj().attr(fname)(rhs->getPyObj()));
   if (eligible && result->init_cache_()) {
     std::lock_guard<std::mutex> lock(cache_->mutex);
-    if (cache_->epoch.load(std::memory_order_relaxed) == epoch &&
-        cache_->entries.size() < 4096) {
+    if (cache_->epoch == epoch && cache_->entries.size() < 4096) {
       cache_->entries.emplace(
           key, SymNodeCacheEntry{data_, rhs->data_, result->data_});
     }
@@ -342,6 +360,7 @@ void initSymNodeCache(py::module_& module) {
   py::class_<impl::SymNodeCache, std::shared_ptr<impl::SymNodeCache>>(
       module, "_SymNodeCache")
       .def(py::init<>())
+      .def("invalidate", &impl::SymNodeCache::invalidate)
       .def("clear", &impl::SymNodeCache::clear)
       .def(
           "__deepcopy__",

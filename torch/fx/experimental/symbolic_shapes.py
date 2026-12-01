@@ -4917,7 +4917,7 @@ class ShapeEnv:
 
     def _bump_replacements_version(self) -> None:
         if self._native_symnode_cache is not None:
-            self._native_symnode_cache.clear()
+            self._native_symnode_cache.invalidate()
         self._replacements_version_counter += 1
         self._update_version_counter()
 
@@ -4944,8 +4944,6 @@ class ShapeEnv:
         cur_key = self._get_key()
 
         if self._prev_cache_key != cur_key:
-            if self._native_symnode_cache is not None:
-                self._native_symnode_cache.clear()
             self._prev_cache_key = cur_key
             self._version_counter += 1
 
@@ -8084,6 +8082,8 @@ class ShapeEnv:
                 self.log.debug("_update_var_to_range %s = %s (update)", symbol, new)
 
         if changed:
+            if self._native_symnode_cache is not None:
+                self._native_symnode_cache.invalidate()
             self._var_to_range_version_counter += 1
             self._update_version_counter()
 

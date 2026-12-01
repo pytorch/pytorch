@@ -6,6 +6,7 @@ import pickle
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import patch
 
 import sympy
 
@@ -14,7 +15,15 @@ from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import _ShapeEnvPickleData, _UnpickleState, GraphPickler
-from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.proxy_tensor import (
+    get_proxy_mode,
+    get_proxy_slot,
+    make_fx,
+    ProxyTorchDispatchMode,
+    PythonKeyTracer,
+    set_proxy_slot,
+    thunkify,
+)
 from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
     DimDynamic,
@@ -95,6 +104,70 @@ class TestSymNodeCache(TestCase):
             result = torch.empty((lhs, rhs), device="meta").numel()
             self.assertEqual(result.node._expr, lhs.node._expr * rhs.node._expr)
             self.assertEqual(result.node.hint, lhs_hint * rhs_hint)
+
+    @parametrize("translation_validation", (False, True))
+    def test_materialization_after_replacement(self, translation_validation):
+        env = ShapeEnv()
+        size = self.symbol(env, "size", 7)
+        other = self.symbol(env, "other", 7)
+        torch.empty((2, size), device="meta").stride(0)
+        tensor = torch.empty((2, size), device="meta")
+        before = torch._C._symnode_cache_stats()["materializations"]
+        env._set_replacement(size.node._expr, other.node._expr, "cache test")
+        with (
+            patch.object(
+                env, "_translation_validation_enabled", translation_validation
+            ),
+            patch.object(
+                env,
+                "_maybe_evaluate_static",
+                side_effect=AssertionError("Cached hints must not be recomputed"),
+            ),
+        ):
+            result = tensor.stride(0)
+        self.assertEqual(
+            torch._C._symnode_cache_stats()["materializations"], before + 1
+        )
+        self.assertEqual(result.node._expr, size.node._expr)
+        self.assertEqual(result.node.expr, other.node.expr)
+        self.assertEqual(result.node.hint, 7)
+        self.assertIsNone(result.node.constant)
+        self.assertIs(result.node.fx_node, False)
+
+    def test_cache_does_not_retain_operand_attributes(self):
+        class Marker:
+            pass
+
+        env = ShapeEnv()
+        size = self.symbol(env, "size", 7)
+        marker = Marker()
+        reference = weakref.ref(marker)
+        size.node.marker = marker
+        tensor = torch.empty_strided((2,), (size,), device="meta")
+        for _ in range(3):
+            tensor.unsqueeze(0).stride(0)
+        del tensor, size, marker
+        gc.collect()
+        self.assertIsNone(reference())
+
+    @parametrize("change", ("replacement", "range"))
+    def test_invalidation_preserves_wrapped_integers(self, change):
+        env = ShapeEnv()
+        size = self.symbol(env, "size", 7)
+        other = self.symbol(env, "other", 7)
+        tensor = torch.empty_strided((2,), (size,), device="meta")
+        for _ in range(3):
+            tensor.unsqueeze(0).stride(0)
+        if change == "replacement":
+            env._set_replacement(size.node._expr, other.node._expr, "cache test")
+        else:
+            env._update_var_to_range(size.node._expr, ValueRanges(2, 20))
+        with patch.object(
+            SymNode, "wrap_int", autospec=True, side_effect=SymNode.wrap_int
+        ) as wrap_int:
+            result = tensor.unsqueeze(0).stride(0)
+        self.assertEqual(wrap_int.call_count, 0)
+        self.assertEqual(result.node.expr, 2 * size.node.expr)
 
     @parametrize("operation", ("permute", "split"))
     def test_views_do_not_snapshot_cache_metadata(self, operation):
@@ -329,6 +402,85 @@ class TestSymNodeCache(TestCase):
         size = env.create_unbacked_symint()
         result = torch.empty((size, 3), device="meta").numel()
         self.assertEqual(result.node.expr, size.node.expr * sympy.Integer(3))
+
+    def test_warm_cache_preserves_provenance(self):
+        import torch._logging._internal as logging_internal
+        import torch.fx.experimental.sym_node as sym_node
+
+        env = ShapeEnv()
+        size = self.symbol(env, "size", 7)
+        tensor = torch.empty_strided((2,), (size,), device="meta")
+        for _ in range(3):
+            tensor.unsqueeze(0).stride(0)
+        before = torch._C._symnode_cache_stats()["hits"]
+        with (
+            patch.object(logging_internal, "GET_DTRACE_STRUCTURED", True),
+            patch.object(logging_internal, "trace_structured"),
+            patch.object(sym_node, "dtrace_structured") as recorded,
+        ):
+            result = tensor.unsqueeze(0).stride(0)
+        self.assertEqual(torch._C._symnode_cache_stats()["hits"], before)
+        self.assertIn(
+            "expression_created", [call.args[0] for call in recorded.call_args_list]
+        )
+        self.assertEqual(result.node.expr, 2 * size.node.expr)
+
+    def test_warm_cache_preserves_literal_validation(self):
+        env = ShapeEnv()
+        size = self.symbol(env, "size", 7)
+        tensor = torch.empty_strided((2,), (size,), device="meta")
+        for _ in range(3):
+            tensor.unsqueeze(0).stride(0)
+        wrap_int = SymNode.wrap_int
+        literals = []
+
+        def checked_wrap(node, value):
+            result = wrap_int(node, value)
+            literals.append(result)
+            return result
+
+        with (
+            patch.object(env, "_translation_validation_enabled", True),
+            patch.object(env, "_create_fx_call_function", return_value=(None, False)),
+            patch.object(SymNode, "wrap_int", checked_wrap),
+        ):
+            result = tensor.unsqueeze(0).stride(0)
+        self.assertTrue(literals)
+        for literal in literals:
+            self.assertEqual(literal.fx_node, literal.constant)
+        self.assertEqual(result.node.expr, 2 * size.node.expr)
+
+    def test_warm_cache_preserves_predispatch_proxy(self):
+        env = ShapeEnv()
+        a = self.symbol(env, "a", 7)
+        b = self.symbol(env, "b", 11)
+        size = env.create_symintnode(a.node._expr * b.node._expr, hint=77)
+        tensor = torch.empty_strided((2,), (size,), device="meta")
+        for _ in range(3):
+            tensor.unsqueeze(0).stride(0)
+
+        tracer = PythonKeyTracer()
+        tracer.graph = torch.fx.Graph()
+        tracer.root = torch.nn.Module()
+        proxy = tracer.create_proxy("placeholder", "stride", (), {})
+        set_proxy_slot(tensor.stride(0), tracer, thunkify(tracer, lambda: proxy))
+        mode = ProxyTorchDispatchMode(tracer, "symbolic", pre_dispatch=True)
+        with mode:
+            # The proxy stays active when a higher-order op masks dispatch keys.
+            key = torch._C.DispatchKey.PreDispatch
+            include = torch._C._dispatch_tls_local_include_set().remove(key)
+            exclude = (
+                torch._C._dispatch_tls_local_exclude_set()
+                | torch._C.DispatchKeySet(key)
+            )
+            before = torch._C._symnode_cache_stats()["hits"]
+            with torch._C._ForceDispatchKeyGuard(include, exclude):
+                self.assertIs(get_proxy_mode(), mode)
+                result = tensor.unsqueeze(0).stride(0)
+                node = get_proxy_slot(result, tracer).force().node
+                self.assertIn(proxy.node, node.all_input_nodes)
+            self.assertEqual(torch._C._symnode_cache_stats()["hits"], before)
+        self.assertEqual(result.node.expr, 2 * size.node.expr)
 
     def test_cache_does_not_retain_environment(self):
         env = ShapeEnv()
