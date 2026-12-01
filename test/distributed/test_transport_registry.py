@@ -587,7 +587,7 @@ class TestTransportBatch(TestCase):
             batch = asyncio.create_task(transport.write_batch_async([_PAIR]))
             await asyncio.sleep(0)
             released.set()
-            await batch
+            await asyncio.wait_for(batch, 5)
 
         with patch.object(transport, "write", blocking_write):
             asyncio.run(run())

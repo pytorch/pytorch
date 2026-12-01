@@ -532,9 +532,9 @@ class Transport(ABC):
         _validate_timeout(timeout)
         timeout = self._default_timeout if timeout is None else timeout
         deadline = None if timeout is None else time.monotonic() + timeout
-        # A batch is not atomic. If dispatch fails partway, the started transfers
-        # finish before the error is reported, so no buffer is still in use when
-        # the caller sees it, but some destinations may already be written.
+        # A batch is not atomic. If dispatch fails partway, the started Works
+        # settle before the error is reported, though some destinations may
+        # already be written and a failed backend Work may still pin buffers.
         # Backends must not promise more, so callers behave the same on all of them.
         works, dispatch_error = self._submit_batch(operation, list(transfers), deadline)
         remaining = _remaining(deadline)
@@ -735,7 +735,9 @@ class Transport(ABC):
         deadline = None if timeout is None else time.monotonic() + timeout
 
         def dispatch() -> int | Work:
-            return transfer_batch(transfers, async_op=True, timeout=_remaining(deadline))
+            return transfer_batch(
+                transfers, async_op=True, timeout=_remaining(deadline)
+            )
 
         # Dispatch may wait on backend locks, so keep it off the event loop.
         work = cast(Work, await asyncio.to_thread(dispatch))

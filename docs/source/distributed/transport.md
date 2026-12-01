@@ -26,11 +26,12 @@ oversized views, and inactive registrations raise with nothing in flight. A
 batch is not atomic: its Work completes once every transfer is terminal and fails if any
 transfer failed, leaving every destination range unspecified. A transfer can
 still fail to start after others have, for example if the backend rejects it or
-memory is concurrently unregistered; the started transfers finish before the
-error is reported. `timeout` bounds the wait for the whole batch, including,
+memory is concurrently unregistered; the Work waits for the started transfers
+to settle before reporting the error (backend failure and buffer-pinning rules
+still apply). `timeout` bounds the wait for the whole batch, including,
 for `read_batch_async`/`write_batch_async`, time spent waiting for an executor
 thread. No transfer starts once the deadline has passed; the batch fails with
-`TimeoutError` after any started transfers finish.
+`TimeoutError` after any started transfers settle.
 
 Ordinary reads and writes are not ordered on CUDA streams. The API does not
 provide tracing. Views and remote buffers support `slice(offset, length)`
