@@ -794,13 +794,20 @@ b = torch.zeros(10, device='cuda')
 ```python
 import torch
 
-# Do an initial memory allocator
+# Do an initial memory allocation
 b = torch.zeros(10, device='cuda')
 # Load the allocator
 new_alloc = torch.cuda.memory.CUDAPluggableAllocator(
     'alloc.so', 'my_malloc', 'my_free')
-# This will error since the current allocator was already instantiated
+# Swap the current allocator after memory has been allocated
 torch.cuda.memory.change_current_allocator(new_alloc)
+```
+
+```{note}
+After swapping, memory from a pluggable allocator is freed through whichever
+allocator is current when it is freed, possibly the native caching allocator.
+Do not swap while a CUDA graph capture or a `use_mem_pool` scope is open. See
+{func}`~torch.cuda.memory.change_current_allocator`.
 ```
 
 <!-- cublas-workspaces -->
