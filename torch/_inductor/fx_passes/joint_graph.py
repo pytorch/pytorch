@@ -628,10 +628,7 @@ def replace_empty_tensor_ops(gm: torch.fx.GraphModule):
             continue
         if target in (aten.empty_strided.default, aten.empty.memory_format):
             continue
-        if torch.Tag.nondeterministic_seeded in target.tags:
-            continue
-        schema = target._schema
-        if schema.is_mutable or any(r.alias_info for r in schema.returns):
+        if node.is_impure() or any(r.alias_info for r in target._schema.returns):
             continue
         val = node.meta.get("val")
         if not isinstance(val, torch.Tensor) or val.layout is not torch.strided:
