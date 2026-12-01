@@ -416,33 +416,34 @@ class NIXLTransport(Transport):
         _live_transports.add(self)
         return NIXLStorage(self, registration)
 
-    def _unregister_storage(self, agent: Any, storage: NIXLStorage) -> None:
-        # Caller holds _operation_lock.
-        registration = storage._registration
-        if not registration.active:
-            return
-        key = registration.memory_type, registration.device_id
-        if any(
-            work._buffers[1].metadata == registration.token
-            for work in self._pending.values()
-        ):
-            raise RuntimeError(
-                "storage has pending transfers; wait before unregistering"
-            )
-        agent.deregister_memory(registration.descs, backends=[self._plugin])
-        registration.release()
-        del self._storage[key]
-        if not self._registrations and not self._storage and not self._transfers:
-            _live_transports.discard(self)
-
-    def unregister_memory(
-        self, memory: Memory | Storage, *, timeout: float | None = None
+    def unregister_storage(
+        self, storage: Storage, *, timeout: float | None = None
     ) -> None:
         with self._locked(timeout):
             agent = self._ensure_open()
-            if isinstance(memory, NIXLStorage) and memory._transport is self:
-                self._unregister_storage(agent, memory)
+            if not isinstance(storage, NIXLStorage) or storage._transport is not self:
+                raise TypeError("storage was not registered by this transport")
+            registration = storage._registration
+            if not registration.active:
                 return
+            if any(
+                work._buffers[1].metadata == registration.token
+                for work in self._pending.values()
+            ):
+                raise RuntimeError(
+                    "storage has pending transfers; wait before unregistering"
+                )
+            agent.deregister_memory(registration.descs, backends=[self._plugin])
+            registration.release()
+            del self._storage[registration.memory_type, registration.device_id]
+            if not self._registrations and not self._storage and not self._transfers:
+                _live_transports.discard(self)
+
+    def unregister_memory(
+        self, memory: Memory, *, timeout: float | None = None
+    ) -> None:
+        with self._locked(timeout):
+            agent = self._ensure_open()
             if not isinstance(memory, NIXLMemory) or memory._transport is not self:
                 raise TypeError("memory was not registered by this transport")
             registration = memory._registration

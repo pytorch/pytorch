@@ -316,14 +316,14 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         ):
             work = first.write(memory.to_view(), remote.slice(32), async_op=True)
             with self.assertRaisesRegex(RuntimeError, "pending transfers"):
-                first.unregister_memory(storage)
+                first.unregister_storage(storage)
         add_remote_agent.assert_not_called()
         _, local, remote_descs, remote_agent = init.call_args.args
         self.assertEqual(remote_agent, "first")
         self.assertEqual(remote_descs, _Descriptors("FILE", [(32, 32, 7)]))
         work.wait()
         with patch.object(agent, "deregister_memory") as deregister:
-            first.unregister_memory(storage)
+            first.unregister_storage(storage)
         deregister.assert_called_once_with("descs", backends=["UCX"])
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
             storage.to_remote_buffer()
@@ -332,7 +332,11 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         with self.assertRaisesRegex(ValueError, "not registered by this transport"):
             first.write(memory.to_view(), remote)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
-            second.unregister_memory(renewed)
+            second.unregister_storage(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_memory(renewed)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            first.unregister_storage(memory)
         with patch.object(agent, "deregister_memory") as deregister:
             first.close()
         deregister.assert_any_call("descs", backends=["UCX"])
@@ -354,7 +358,7 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             with self.assertRaises(FileNotFoundError):
                 first.register_storage("FILE", file.name + ".missing", 64)
             for storage in (by_path, *objects):
-                first.unregister_memory(storage)
+                first.unregister_storage(storage)
             with self.assertRaises(OSError):
                 os.fstat(fd)
         self.assertEqual(register.call_args_list[0].args[0], [(0, 64, fd, "")])

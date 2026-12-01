@@ -631,10 +631,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         # Targets stay unique after unregistering: Mooncake caches a file
         # handle per target for the engine's lifetime.
         old_path = by_fd._registration.path
-        transport.unregister_memory(by_fd)
+        transport.unregister_storage(by_fd)
         renewed = transport.register_storage("FILE", file.name, half)
         self.assertNotEqual(renewed._registration.path, old_path)
-        transport.unregister_memory(renewed)
+        transport.unregister_storage(renewed)
 
         with self.assertRaisesRegex(ValueError, "registered storage"):
             transport.write(source_view[:8], replace(remote, address=size - 4))
@@ -646,8 +646,12 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.read(destination_view, replace(remote, device_id=0))
         with self.assertRaisesRegex(ValueError, "stream"):
             transport.write_stream(source_view, remote)
-        transport.unregister_memory(storage)
-        transport.unregister_memory(storage)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            transport.unregister_memory(storage)
+        with self.assertRaisesRegex(TypeError, "not registered by this transport"):
+            self._tent_transport().unregister_storage(storage)
+        transport.unregister_storage(storage)
+        transport.unregister_storage(storage)
         with self.assertRaisesRegex(ValueError, "not registered"):
             transport.read(destination_view, remote)
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
@@ -688,9 +692,9 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         with patch.object(_Engine, "transfer_check_status", return_value=0):
             work = transport.write(view, storage.to_remote_buffer(), async_op=True)
             with self.assertRaisesRegex(RuntimeError, "pending"):
-                transport.unregister_memory(storage)
+                transport.unregister_storage(storage)
         work.wait()
-        transport.unregister_memory(storage)
+        transport.unregister_storage(storage)
 
     def test_timed_out_storage_transfer_pins_storage(self):
         transport = self._tent_transport()
@@ -701,7 +705,7 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             with self.assertRaisesRegex(RuntimeError, "pinned"):
                 transport.write(view, storage.to_remote_buffer())
         with self.assertRaisesRegex(RuntimeError, "pinned"):
-            transport.unregister_memory(storage)
+            transport.unregister_storage(storage)
 
     def test_close_releases_storage(self):
         transport = self._tent_transport()
@@ -807,7 +811,7 @@ class TestMooncakeTransportIntegration(TransportTestMixin, TestCase):
             self.assertEqual(
                 os.pread(file.fileno(), 16, half), source[:4].numpy().tobytes()
             )
-            transport.unregister_memory(storage)
+            transport.unregister_storage(storage)
 
 
 if __name__ == "__main__":

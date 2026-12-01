@@ -468,13 +468,10 @@ class MooncakeTransport(Transport):
         return MooncakeStorage(self, registration)
 
     def unregister_memory(
-        self, memory: Memory | Storage, *, timeout: float | None = None
+        self, memory: Memory, *, timeout: float | None = None
     ) -> None:
         with self._locked(timeout):
             engine = self._ensure_open()
-            if isinstance(memory, MooncakeStorage) and memory._transport is self:
-                self._unregister_storage(memory._registration)
-                return
             if not isinstance(memory, MooncakeMemory) or memory._transport is not self:
                 raise TypeError("memory was not registered by this transport")
             registration = memory._registration
@@ -507,25 +504,34 @@ class MooncakeTransport(Transport):
             if not self._registrations:
                 _live_transports.discard(self)
 
-    def _unregister_storage(self, registration: _StorageRegistration) -> None:
-        # Caller holds _operation_lock.
-        if not registration.active:
-            return
-        if any(
-            self._storage_of(work._buffers[1]) is registration
-            for work in self._pending.values()
-            if not work.is_completed()
-        ):
-            raise RuntimeError(
-                "storage has pending transfers; wait before unregistering"
-            )
-        if registration.pinned:
-            raise RuntimeError(
-                "storage is pinned after a timed-out transfer; Mooncake may still "
-                "be accessing it"
-            )
-        registration.active = False
-        del self._storage[registration.storage_id]
+    def unregister_storage(
+        self, storage: Storage, *, timeout: float | None = None
+    ) -> None:
+        with self._locked(timeout):
+            self._ensure_open()
+            if (
+                not isinstance(storage, MooncakeStorage)
+                or storage._transport is not self
+            ):
+                raise TypeError("storage was not registered by this transport")
+            registration = storage._registration
+            if not registration.active:
+                return
+            if any(
+                self._storage_of(work._buffers[1]) is registration
+                for work in self._pending.values()
+                if not work.is_completed()
+            ):
+                raise RuntimeError(
+                    "storage has pending transfers; wait before unregistering"
+                )
+            if registration.pinned:
+                raise RuntimeError(
+                    "storage is pinned after a timed-out transfer; Mooncake may "
+                    "still be accessing it"
+                )
+            registration.active = False
+            del self._storage[registration.storage_id]
 
     def _storage_of(self, remote_buffer: RemoteBuffer) -> _StorageRegistration | None:
         if not self._is_storage(remote_buffer):
