@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import math
 import operator
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._inductor.runtime.tiling import block_to_prefix, is_z_prefix
 from torch._logging import warning_once
 from torch.utils._ordered_set import OrderedSet
 
@@ -19,11 +21,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# The axes a supplied config can name a block size for.
-BLOCK_AXES = ("x", "y", "z0_", "r0_")
+# The axes a supplied config can name a block size for, along with every Z axis.
+BLOCK_AXES = ("x", "y", "r0_")
 
-# The config constructors' argument for each block size.
-BLOCK_ARGS = {"XBLOCK": "x", "YBLOCK": "y", "Z0_BLOCK": "z", "R0_BLOCK": "r"}
+# The config constructors' argument for each block size other than the Z ones.
+BLOCK_ARGS = {"XBLOCK": "x", "YBLOCK": "y", "R0_BLOCK": "r"}
 
 # Everything else a supplied entry may carry. These reach the constructor as keywords, so
 # the set is deliberately narrow: an unknown key is a caller mistake, not a stale config.
@@ -96,11 +98,6 @@ def check(
         skipped = "its R0_BLOCK is planned, and every candidate must match it"
     elif "r1_" in size_hints:
         skipped = "it is tiled over two reduction axes"
-    elif "z1_" in size_hints:
-        # The constructors take one Z budget for all Z axes, not a block for each.
-        skipped = "it is tiled over more than one Z axis"
-    elif "z0_" in size_hints and heuristic != "pointwise":
-        skipped = "it is a reduction tiled over a Z axis"
     else:
         skipped = ""
     if skipped:
@@ -138,13 +135,17 @@ def supplied_configs(
 ) -> tuple[list[Config], bool]:
     """Build the configs codegen carried for this kernel, and say whether they replace
     the heuristic's candidates. build is the heuristic's own constructor; it gets the
-    block sizes as x, y, z and r, and knobs by name."""
+    block sizes as x, y and r, the product of the Z blocks as z, and knobs by name."""
     entry = inductor_meta.get("tuning_list")
     if entry is None:
         return [], False
     supplied = []
     for one in entry["configs"]:
         kwargs = {BLOCK_ARGS.get(name, name): value for name, value in one.items()}
+        # The constructors take one budget for all Z axes and fill the inner ones first.
+        z_blocks = [kwargs.pop(n) for n in one if is_z_prefix(block_to_prefix(n))]
+        if z_blocks:
+            kwargs["z"] = math.prod(z_blocks)
         try:
             supplied.append(build(**kwargs))
         except Exception as exc:
@@ -156,7 +157,7 @@ def supplied_configs(
 
 def _block_names(category: str, size_hints: dict[str, int]) -> list[str]:
     """Block sizes an entry must name."""
-    axes = [a for a in BLOCK_AXES if a in size_hints]
+    axes = [a for a in size_hints if a in BLOCK_AXES or is_z_prefix(a)]
     if category == "persistent_reduction":
         axes = [a for a in axes if a != "r0_"]
     return [f"{a.upper()}BLOCK" for a in axes]
