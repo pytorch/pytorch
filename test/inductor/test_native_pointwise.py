@@ -15,6 +15,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.testing._internal.inductor_strict_numerics import assert_strict_equal
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map
 
@@ -51,8 +52,60 @@ class NativeCalls(TorchDispatchMode):
         return func(*args, **kwargs)
 
 
+def compile_recording_native_calls(fn, calls, compilations=None):
+    """Compile `fn` with Inductor and append its runtime native calls to `calls`."""
+
+    def backend(gm, inputs):
+        if compilations is not None:
+            compilations.append(gm)
+        compiled = lookup_backend("inductor")(gm, inputs)
+
+        def execute(*args):
+            native = NativeCalls()
+            with native:
+                result = compiled(*args)
+            calls.extend(native.calls)
+            return result
+
+        return execute
+
+    torch._dynamo.reset()
+    return torch.compile(fn, backend=backend, fullgraph=True)
+
+
 class TestNativePointwise(TestCase):
     hw_classification = HardwareClassification.CUDA
+
+    def check_native_calls(self, fn, calls, numerics, *, replay=True):
+        """Compile `fn` and compare every call in `calls` with eager; reused calls
+        must not recompile.
+
+        With `replay`, the compiled code must also issue eager's single native call with
+        identical operands (dtype, layout, storage and data pointers) and match it
+        bitwise. Default numerics copies misaligned operands to aligned storage, which
+        can change the native kernel's vectorization and summation order, so it is
+        only compared with default tolerances.
+        """
+        calls = list(calls)
+        compiled_calls, compilations = [], []
+        with config.patch(
+            numerics=numerics, fx_graph_cache=False, fx_graph_remote_cache=False
+        ):
+            compiled = compile_recording_native_calls(fn, compiled_calls, compilations)
+            for args in calls:
+                eager = NativeCalls()
+                with eager:
+                    expected = fn(*args)
+                actual = compiled(*args)
+                if replay:
+                    assert_strict_equal(actual, expected)
+                    self.assertEqual(len(eager.calls), 1)
+                    self.assertEqual(compiled_calls, eager.calls)
+                else:
+                    self.assertEqual(actual, expected)
+                compiled_calls.clear()
+        if len(calls) > 1:
+            self.assertEqual(len(compilations), 1)
 
     @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
     @parametrize("layout", ("contiguous", "transposed"))
@@ -67,45 +120,18 @@ class TestNativePointwise(TestCase):
         torch.manual_seed(0)
         values = torch.randn(9, 1031, dtype=dtype, device=device)
         values *= 2.0 ** torch.randint(-10, 10, values.shape, device=device)
-        calls = []
-        compilations = []
 
         def fn(x):
             return x.sum(dim=dim, dtype=output_dtype)
 
-        def backend(gm, inputs):
-            compilations.append(gm)
-            compiled = lookup_backend("inductor")(gm, inputs)
-
-            def execute(*args):
-                native = NativeCalls()
-                with native:
-                    result = compiled(*args)
-                calls.extend(native.calls)
-                return result
-
-            return execute
-
-        torch._dynamo.reset()
-        with config.patch(
-            numerics=numerics, fx_graph_cache=False, fx_graph_remote_cache=False
-        ):
-            compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        def calls():
             for offset in (0, 1, 2):
                 base = torch.empty(values.numel() + 2, dtype=dtype, device=device)
                 x = base[offset : offset + values.numel()].view(values.shape)
                 x.copy_(values)
-                if layout == "transposed":
-                    x = x.t()
-                eager = NativeCalls()
-                with eager:
-                    expected = fn(x)
-                actual = compiled(x)
-                self.assertEqual(actual, expected, atol=0, rtol=0)
-                self.assertEqual(len(eager.calls), 1)
-                self.assertEqual(calls, eager.calls)
-                calls.clear()
-        self.assertEqual(len(compilations), 1)
+                yield (x.t() if layout == "transposed" else x,)
+
+        self.check_native_calls(fn, calls(), numerics, replay=numerics == "strict")
 
     @dtypes(torch.float32, torch.float64)
     @parametrize("op_name", ("laguerre_polynomial_l", "legendre_polynomial_p"))
@@ -115,48 +141,20 @@ class TestNativePointwise(TestCase):
     def test_reused_native_arguments(
         self, device, dtype, op_name, layout, numerics, mixed
     ):
-        compiled_calls = []
-        compilations = []
-
         def fn(x, degree):
             result = getattr(torch.special, op_name)(x, degree)
             return (result, x + 1) if mixed else result
 
-        def backend(gm, inputs):
-            compilations.append(gm)
-            compiled = lookup_backend("inductor")(gm, inputs)
-
-            def execute(*args):
-                calls = NativeCalls()
-                with calls:
-                    output = compiled(*args)
-                compiled_calls.extend(calls.calls)
-                return output
-
-            return execute
-
-        torch._dynamo.reset()
-        with config.patch(
-            numerics=numerics, fx_graph_cache=False, fx_graph_remote_cache=False
-        ):
-            compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        def calls():
             for offset in (0, 1, 2):
-                base = torch.arange(16, dtype=dtype, device=device)
-                x = base[offset : offset + 6]
+                x = torch.arange(16, dtype=dtype, device=device)[offset : offset + 6]
                 if layout == "strided":
                     x = x[::2]
                 elif layout == "scalar":
                     x = x[0]
-                degree = torch.full_like(x, 2.75)
-                eager_calls = NativeCalls()
-                with eager_calls:
-                    expected = fn(x, degree)
-                actual = compiled(x, degree)
-                self.assertEqual(actual, expected, atol=0, rtol=0)
-                self.assertEqual(len(eager_calls.calls), 1)
-                self.assertEqual(compiled_calls, eager_calls.calls)
-                compiled_calls.clear()
-        self.assertEqual(len(compilations), 1)
+                yield x, torch.full_like(x, 2.75)
+
+        self.check_native_calls(fn, calls(), numerics, replay=numerics == "strict")
 
     @dtypes(torch.bool, torch.float32, torch.float64, torch.int64, torch.uint64)
     @parametrize("op_name", ("laguerre_polynomial_l", "legendre_polynomial_p"))
@@ -185,31 +183,7 @@ class TestNativePointwise(TestCase):
         def fn(x, degree):
             return getattr(torch.special, op_name)(x, degree)
 
-        eager_calls = NativeCalls()
-        with eager_calls:
-            expected = fn(x, degree)
-        compiled_calls = []
-
-        def backend(gm, inputs):
-            compiled = lookup_backend("inductor")(gm, inputs)
-
-            def execute(*args):
-                calls = NativeCalls()
-                with calls:
-                    output = compiled(*args)
-                compiled_calls.extend(calls.calls)
-                return output
-
-            return execute
-
-        torch._dynamo.reset()
-        with config.patch(
-            numerics=numerics, fx_graph_cache=False, fx_graph_remote_cache=False
-        ):
-            actual = torch.compile(fn, backend=backend, fullgraph=True)(x, degree)
-        self.assertEqual(actual, expected, atol=0, rtol=0)
-        self.assertEqual(len(eager_calls.calls), 1)
-        self.assertEqual(compiled_calls, eager_calls.calls)
+        self.check_native_calls(fn, [(x, degree)], numerics)
 
     def test_custom_callback_receives_promoted_arguments(self, device):
         x = torch.tensor([[0, 1, 2], [3, 4, 5]], device=device, dtype=torch.int64)
@@ -234,7 +208,7 @@ class TestNativePointwise(TestCase):
         torch._dynamo.reset()
         with config.patch(fx_graph_cache=False, fx_graph_remote_cache=False):
             actual = torch.compile(op, backend=backend, fullgraph=True)(x, degree)
-        self.assertEqual(actual, op(x, degree), atol=0, rtol=0)
+        assert_strict_equal(actual, op(x, degree))
         self.assertEqual(received, [(torch.float32, (2, 3)), (torch.float32, (2, 3))])
 
 
@@ -247,30 +221,17 @@ class TestNativePointwiseNumerics(TestCase):
     def test_pointwise_numerics(self, device, dtype, op_name, numerics):
         x = torch.tensor([[0, 1, 2], [3, 4, 5]], device=device, dtype=dtype).t()
         degree = torch.tensor([1, 2], device=device, dtype=torch.float32)
-        calls = NativeCalls()
+        calls = []
 
         def fn(x, degree):
             return getattr(torch.special, op_name)(x, degree)
 
-        def backend(gm, inputs):
-            compiled = lookup_backend("inductor")(gm, inputs)
-
-            def execute(*args):
-                with calls:
-                    return compiled(*args)
-
-            return execute
-
-        torch._dynamo.reset()
         with config.patch(
             numerics=numerics, fx_graph_cache=False, fx_graph_remote_cache=False
         ):
-            actual = torch.compile(fn, backend=backend, fullgraph=True)(x, degree)
-        self.assertEqual(actual, fn(x, degree), atol=0, rtol=0)
-        if torch.device(device).type == "cpu":
-            self.assertEqual(calls.calls, [])
-        else:
-            self.assertEqual(len(calls.calls), 1)
+            actual = compile_recording_native_calls(fn, calls)(x, degree)
+        assert_strict_equal(actual, fn(x, degree))
+        self.assertEqual(len(calls), 0 if torch.device(device).type == "cpu" else 1)
 
 
 instantiate_device_type_tests(TestNativePointwise, globals(), only_for=("cuda",))

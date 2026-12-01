@@ -94,9 +94,9 @@
                 {% for case in CASES %}
     {% macro reduce_leaf(finalize) -%}
 if sy:
-    incoming = triton_helpers.cuda_native_sum(pointer, partial, local_output, cta, shape, istrides, (0,), reduced, count, 1, {{case[0]}}, {{case[1]}}, {{case[2]}}, IV, {{case[3]}}, True, ctas, partial_stride, {{finalize}}, True, {% if case[3] %}{{case[0] * case[1]}}{% else %}{{case[1]}}{% endif %}, -1, None, True)
+    incoming = triton_helpers.cuda_native_sum(pointer, partial, local_output, cta, shape, istrides, reduced, count, {{case[0]}}, {{case[1]}}, {{case[2]}}, IV, {{case[3]}}, True, ctas, partial_stride, {{finalize}}, {% if case[3] %}{{case[0] * case[1]}}{% else %}{{case[1]}}{% endif %}, -1, True)
 else:
-    incoming = triton_helpers.cuda_native_sum(pointer, partial, local_output, cta, shape, istrides, (0,), reduced, count, 1, {{case[0]}}, {{case[1]}}, {{case[2]}}, IV, {{case[3]}}, False, ctas, partial_stride, {{finalize}}, True, {% if case[3] %}{{case[0]}}{% else %}1{% endif %}, -1, None, True)
+    incoming = triton_helpers.cuda_native_sum(pointer, partial, local_output, cta, shape, istrides, reduced, count, {{case[0]}}, {{case[1]}}, {{case[2]}}, IV, {{case[3]}}, False, ctas, partial_stride, {{finalize}}, {% if case[3] %}{{case[0]}}{% else %}1{% endif %}, -1, True)
     {%- endmacro %}
                 {% if loop.first %}if{% else %}elif{% endif %} bw == {{case[0]}} and bh == {{case[1]}} and vi == {{case[2]}} and fast == {{case[3]}}:
                     sy = tl.cdiv(count, {% if case[3] %}{{case[0]}}{% else %}1{% endif %}) >= {{[case[1] * 16, 256]|min}}
