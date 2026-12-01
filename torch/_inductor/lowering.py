@@ -9778,6 +9778,11 @@ def triton_kernel_wrap_(
     from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 
     constant_args = kernel_side_table.get_constant_args(constant_args_idx)
+    # 0-d tensor constants are lowered to ir.Constant, but the kernel takes a pointer
+    kwargs = {
+        k: ir.ExternKernel.realize_input(v) if isinstance(v, ir.Constant) else v
+        for k, v in kwargs.items()
+    }
     ir.UserDefinedTritonKernel(
         kernel_idx=kernel_idx,
         grid=grid,
