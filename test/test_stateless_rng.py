@@ -495,6 +495,15 @@ class TestStatelessRNGDistribution(TestCase):
             self._gen(gen_fn_name, key, (100,))
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
+    def test_error_wrong_self_dtype(self, device, gen_fn_name):
+        gen_ = getattr(random, f"{gen_fn_name}_")
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                out = torch.empty(4, dtype=torch.int64, device=device)
+                with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+                    gen_(random.key(42, device=device), out)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
     def test_error_key_shape(self, device, gen_fn_name):
         key = random.key(42, device=device)
         # Last dim must be 2.
@@ -862,9 +871,14 @@ class TestStatelessRNGDistribution(TestCase):
                 int_out = torch.empty(4, 3, dtype=torch.int64, device=device)
                 with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
                     gen_(key, int_out, **{name0: p0})
+                # Bounds are validated before the key.
+                out = torch.zeros(4, 3, device=device)
+                with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                    gen_(key.to(torch.int64), out, **{name0: p0.to(torch.int64)})
                 if torch.device(device).type == "cuda":
                     with self.assertRaisesRegex(RuntimeError, "on the same device"):
                         gen(key, (4, 3), **{name0: torch.zeros(4, 1)})
+        # Meta does not mirror eager's pairwise overlap check.
         out = torch.zeros(4, 3, device=device)
         with self.assertRaisesRegex(RuntimeError, "refer to a single memory location"):
             gen_(random.key(42, device=device), out, **{name0: out})
@@ -895,19 +909,29 @@ class TestStatelessRNGDistribution(TestCase):
         misaligned = keys.view(-1)[1:3]
         expected = gen(misaligned.clone(), (33,), **kwargs)
         self.assertEqual(gen(misaligned, (33,), **kwargs), expected, atol=0, rtol=0)
+        # Batched keys with a unit last-dim stride are read in place.
+        flat = random.split(random.key(7, device=device), 5).view(-1)
+        for batched in (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2)):
+            k = batched.unsqueeze(1)
+            shape = (k.shape[0], 33)
+            expected = gen(k.clone(), shape, **kwargs)
+            self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal", "randint"])
-    def test_internal_overlap_output(self, device, op):
-        # Eager and fake must both reject an output whose elements share memory.
+    def test_overlapping_output(self, device, op):
         gen_ = getattr(random, f"{op}_")
         kwargs = {"low": 0, "high": 100} if op == "randint" else {}
-        dtype = torch.int64 if op == "randint" else torch.float32
+        dtype = torch.int64 if op == "randint" else torch.float64
+        # Eager and fake both reject an output whose elements share memory.
         for mode in (contextlib.nullcontext(), FakeTensorMode()):
             with mode:
-                key = random.key(42, device=device)
                 out = torch.zeros(1, 3, dtype=dtype, device=device).expand(4, 3)
                 with self.assertRaisesRegex(RuntimeError, "single memory location"):
-                    gen_(key, out, **kwargs)
+                    gen_(random.key(42, device=device), out, **kwargs)
+        # Only eager rejects an output sharing memory with the key.
+        buf = random.split(random.key(42, device=device), 4)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            gen_(buf[:2].unsqueeze(1), buf.view(dtype).view(2, 4), **kwargs)
 
     @dtypes(*all_floating_dtypes)
     @parametrize("batched", [False, True])
@@ -1559,10 +1583,17 @@ class TestStatelessRNGInteger(TestCase):
     def test_error_op_empty_range(self, device):
         # low == high is empty, not the full range, even though it would give a
         # zero-width range in the kernel's unsigned arithmetic.
-        key = random.key(42, device=device)
-        result = torch.empty(100, dtype=torch.int64, device=device)
-        with self.assertRaisesRegex(RuntimeError, r"\[low, high\) must be non-empty"):
-            torch.ops.aten._philox_randint_(result, key, 5, 5)
+        msg = r"\[low, high\) must be non-empty"
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                result = torch.empty(100, dtype=torch.int64, device=device)
+                int32_result = torch.empty(100, dtype=torch.int32, device=device)
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(result, key, 5, 5)
+                # The explicit full int32 range wraps to empty; high=None means full.
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(int32_result, key, -(2**31), 2**31)
 
     def test_op_resolves_partial_bounds(self, device):
         # The op resolves an absent bound to the dtype's limit, matching what
