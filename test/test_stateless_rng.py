@@ -829,14 +829,16 @@ class TestStatelessRNGDistribution(TestCase):
         strided = torch.stack([keys, keys], -1)[..., 0].unsqueeze(1)
         expected = gen(keys.unsqueeze(1), (4, 33), **kwargs)
         self.assertEqual(gen(strided, (4, 33), **kwargs), expected, atol=0, rtol=0)
-        misaligned = keys.view(-1)[1:3]
-        expected = gen(misaligned.clone(), (33,), **kwargs)
-        self.assertEqual(gen(misaligned, (33,), **kwargs), expected, atol=0, rtol=0)
+        for single in (keys.view(-1)[1:3], strided[0, 0]):
+            expected = gen(single.clone(), (33,), **kwargs)
+            self.assertEqual(gen(single, (33,), **kwargs), expected, atol=0, rtol=0)
         # Batched keys with a unit last-dim stride are read in place.
-        flat = random.split(random.key(7, device=device), 5).view(-1)
-        for batched in (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2)):
-            k = batched.unsqueeze(1)
-            shape = (k.shape[0], 33)
+        flat = random.split(random.key(7, device=device), 12).view(-1)
+        perm = flat.view(3, 4, 2).transpose(0, 1)
+        batches = (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2), perm)
+        for batched in batches:
+            k = batched.unsqueeze(-2)
+            shape = (*k.shape[:-2], 33)
             expected = gen(k.clone(), shape, **kwargs)
             self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
 
@@ -855,6 +857,15 @@ class TestStatelessRNGDistribution(TestCase):
         buf = random.split(random.key(42, device=device), 4)
         with self.assertRaisesRegex(RuntimeError, "single memory location"):
             gen_(buf[:2].unsqueeze(1), buf.view(dtype).view(2, 4), **kwargs)
+        # Overlap with a non-dense key goes undetected, so it must still match a separate key.
+        # Key i lies in key i // 16's output, so CUDA threads would race across blocks.
+        buf = random.split(random.key(42, device=device), 4096 * 32)
+        key = buf[::2][:4096].unsqueeze(1)
+        expected = torch.empty(4096, 64, dtype=dtype, device=device)
+        gen_(key.clone(), expected, **kwargs)
+        out = buf.view(dtype).view(4096, 64)
+        gen_(key, out, **kwargs)
+        self.assertEqual(out, expected)
 
     @dtypes(*all_floating_dtypes)
     @parametrize("batched", [False, True])
