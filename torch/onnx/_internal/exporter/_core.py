@@ -1615,6 +1615,11 @@ def export(
         onnx_program.model = onnxscript_apis.convert_version(
             onnx_program.model, opset_version
         )
+        # The version converter keeps `noop_with_empty_axes` on Reduce nodes
+        # even though opsets below 18 do not define it, which leaves a file
+        # the ONNX checker rejects (pytorch/pytorch#206988). Drop it when
+        # doing so preserves semantics.
+        _ir_passes.drop_noop_with_empty_axes_below_opset_18(onnx_program.model)
 
     if optimize:
         verbose_print("Optimize the ONNX graph...")

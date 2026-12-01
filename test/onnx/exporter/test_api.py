@@ -113,6 +113,41 @@ class TestExportAPIDynamo(common_utils.TestCase):
         )
         self.assertEqual(onnx_program.model.opset_imports[""], 16)
 
+    def test_lower_opset_reduce_nodes_have_no_noop_with_empty_axes(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/206988:
+        # down-converting a model built at opset 18 kept `noop_with_empty_axes`
+        # on Reduce nodes, which opsets below 18 do not define, so the exported
+        # file failed the ONNX checker and could not be loaded.
+        class SumModel(torch.nn.Module):
+            def forward(self, x):
+                return torch.sum(x, dim=0)
+
+        class ProdModel(torch.nn.Module):
+            def forward(self, x):
+                return torch.prod(x, dim=0)
+
+        class LogSumExpModel(torch.nn.Module):
+            def forward(self, x):
+                return torch.logsumexp(x, dim=0)
+
+        class FullMeanModel(torch.nn.Module):
+            def forward(self, x):
+                return torch.mean(x)
+
+        for model, opset_version in [
+            (SumModel(), 12),
+            (ProdModel(), 13),
+            (LogSumExpModel(), 13),
+            (FullMeanModel(), 17),
+        ]:
+            onnx_program = self.assert_export(
+                model, (torch.randn(3, 4),), opset_version=opset_version
+            )
+            self.assertEqual(onnx_program.model.opset_imports[""], opset_version)
+            for node in onnx_program.model.graph:
+                if node.op_type.startswith("Reduce"):
+                    self.assertNotIn("noop_with_empty_axes", node.attributes)
+
     def test_symbolic_argument_user_input_is_supported_by_report_and_call(self):
         class constant_plus_tensor_inputs(torch.nn.Module):
             def forward(self, a, x):
