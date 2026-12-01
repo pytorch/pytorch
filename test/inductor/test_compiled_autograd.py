@@ -46,6 +46,7 @@ from torch.testing._internal.common_utils import (
     noncontiguous_like,
     parametrize,
     scoped_load_inline,
+    skipIfCppFakeTensor,
     skipIfWindows,
     skipIfXpu,
     TEST_WITH_ROCM,
@@ -1122,12 +1123,8 @@ main()
 
         def bytecode_hook(code, out_code):
             import dis
-            import sys
 
-            if sys.version_info < (3, 11):
-                call_op = "CALL_FUNCTION"
-            else:
-                call_op = "CALL"
+            call_op = "CALL"
 
             insts = list(dis.get_instructions(out_code))
             # Find the CALL that invokes the compiled graph function
@@ -1181,6 +1178,67 @@ main()
             handle.remove()
         self.assertEqual(param.grad, active * 2)
 
+    @parametrize("container", ["tensor", "dict", "object"])
+    def test_inputs_aliasing_nested_graph_break(self, container):
+        observed = []
+        input_lists = []
+
+        class SavedTensor:
+            pass
+
+        def get_tensor(payload):
+            if container == "tensor":
+                return payload
+            if container == "dict":
+                return payload["tensor"]
+            return payload.tensor
+
+        @torch._dynamo.disable
+        def record_payload(payload):
+            observed.append(get_tensor(payload))
+
+        def backward_helper(payload, grad):
+            record_payload(payload)
+            return 2 * grad * get_tensor(payload)
+
+        class MySquare(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x.square()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (x,) = ctx.saved_tensors
+                if container == "tensor":
+                    payload = x
+                elif container == "dict":
+                    payload = {"tensor": x}
+                else:
+                    payload = SavedTensor()
+                    payload.tensor = x
+                return backward_helper(payload, grad)
+
+        def compile_backward(gm):
+            opt_fn = make_compiler_fn(fullgraph=False)(gm)
+
+            def invoke(inputs, *args):
+                input_lists.append(inputs)
+                return opt_fn(inputs, *args)
+
+            return invoke
+
+        with compiled_autograd._enable(compile_backward):
+            for i in range(2):
+                x = (torch.arange(4.0) + i).requires_grad_()
+                (grad,) = torch.autograd.grad(MySquare.apply(x).sum(), x)
+                self.assertEqual(grad, 2 * x)
+                self.assertEqual(len(observed), i + 1)
+                self.assertIs(observed[-1], x)
+
+        self.assertEqual(input_lists, [[], []])
+        self.assertEqual(counters["compiled_autograd"]["captures"], 1)
+
     def test_inputs_aliasing_bytecode_stack_restore(self):
         logging.getLogger().setLevel(logging.WARNING)
         from torch.testing._internal.logging_tensor import LoggingTensor
@@ -1204,7 +1262,6 @@ main()
 
         def bytecode_hook(code, out_code):
             import dis
-            import sys
 
             nonlocal match_done
 
@@ -1212,10 +1269,7 @@ main()
             # graph is tested, we skip the bytecode hook checks for future
             # frames.
             if not match_done:
-                if sys.version_info < (3, 11):
-                    call_op = "CALL_FUNCTION"
-                else:
-                    call_op = "CALL"
+                call_op = "CALL"
 
                 insts = list(dis.get_instructions(out_code))
                 # Find the CALL that invokes the compiled graph function
@@ -3105,6 +3159,7 @@ main()
         """
         self.run_as_subprocess(script)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_free_activation_memory_subclass(self):
         # cover the case when aot inputs have subclasses, resulting in a different runtime wrapper
@@ -4115,12 +4170,12 @@ class CompiledAutograd0(torch.nn.Module):
         getitem_27 = cos_backward0[0];  cos_backward0 = None
         validate_outputs_3 = torch__dynamo_compiled_autograd_ops_validate_outputs([getitem_27], [((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_8, unwrap_maybe_dynamic_int_9], False, 6)]);  getitem_27 = unwrap_maybe_dynamic_int_8 = unwrap_maybe_dynamic_int_9 = None
         getitem_28 = validate_outputs_3[0];  validate_outputs_3 = None
-        add = torch.add(getitem_23, getitem_28);  getitem_23 = getitem_28 = None
+        _accumulate_gradients = torch__dynamo_compiled_autograd__accumulate_gradients(getitem_23, getitem_28);  getitem_23 = getitem_28 = None
 
         getitem_29 = hooks[3];  hooks = None
         getitem_30 = packed_data[3];  packed_data = None
         call_hook_3 = torch__dynamo_external_utils_call_hook(getitem_29, getitem_30, hook_type = 'unpack_hook');  getitem_29 = getitem_30 = None
-        sin_backward0 = torch__dynamo_compiled_autograd_ops_SinBackward0([add], [True], call_hook_3);  add = call_hook_3 = None
+        sin_backward0 = torch__dynamo_compiled_autograd_ops_SinBackward0([_accumulate_gradients], [True], call_hook_3);  _accumulate_gradients = call_hook_3 = None
         getitem_31 = sin_backward0[0];  sin_backward0 = None
         validate_outputs_4 = torch__dynamo_compiled_autograd_ops_validate_outputs([getitem_31], [((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_10, unwrap_maybe_dynamic_int_11], False, 6)]);  getitem_31 = unwrap_maybe_dynamic_int_10 = unwrap_maybe_dynamic_int_11 = None
         getitem_32 = validate_outputs_4[0];  validate_outputs_4 = None
@@ -4533,6 +4588,16 @@ class CompiledAutograd1(torch.nn.Module):
         ):
             fn()
 
+    def test_disallow_implicit_grad_accumulation_not_supported(self):
+        a = torch.randn(3, requires_grad=True)
+        loss = a.sin().sum()
+        with torch._dynamo.compiled_autograd._enable(lambda gm: gm):
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                "disallow_implicit_grad_accumulation=True is not supported with Compiled Autograd",
+            ):
+                loss.backward(disallow_implicit_grad_accumulation=True)
+
     def test_anomaly_mode_backward(self):
         def fn():
             class MyFn(torch.autograd.Function):
@@ -4632,6 +4697,23 @@ class CompiledAutograd1(torch.nn.Module):
 
         first, second, third, fourth = fn(eager(), aot_eager())
         self.assertIsNone(third)
+
+    def test_undefined_grad_accumulation(self):
+        class TestFn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return None
+
+        def fn():
+            x = torch.arange(0.0, 10, requires_grad=True)
+            (TestFn.apply(x) + x * 2).sum().backward()
+            return (x.grad,)
+
+        self.check_output_and_recompiles(fn)
 
     @unittest.skipIf(
         not torch.distributed.is_available(),
@@ -5373,6 +5455,10 @@ def wrap_test_class(orig_cls):
             ]
             dct[name] = make_wrapped(fn, ctx_fns)
 
+    # Without a GPU the inductor-backend tests are left unwrapped (see above), so
+    # only GPU jobs run them under compiled autograd. Inheriting a GENERIC label
+    # would make those jobs skip them too.
+    dct["hw_classification"] = None
     cls = type(
         orig_cls.__name__ + "WithCompiledAutograd",
         (orig_cls,),
@@ -5513,6 +5599,12 @@ known_graph_breaks_tests = {
     "test_checkpointing_without_reentrant_memory_savings",  # reentrant .backward
     "test_dtensor_basic",  # torch._dynamo.exc.Unsupported: Failed to convert args/kwargs to proxy
     "test_dtensor_contiguous_dtensor_noncontiguous_local_as_tangent",  # subclass constructor
+    # DTensor backward calls torch._C helpers that dynamo skips
+    # (_is_contiguous_or_false, _DTensor_compute_global_tensor_info), so these
+    # graph break once compiled autograd traces the backward.
+    "test_tp_linear_3d_input_dynamic_backward_style_colwise",
+    "test_tp_linear_3d_input_dynamic_backward_style_rowwise",
+    "test_dtensor_unbacked_rebuilt_sym_max_inductor",
     "test_retain_grad",  # retains_grad_hooks
     "test_retain_grad_cycle",  # retains_grad_hooks
     "test_retain_grad_inplace",  # retains_grad_hooks
@@ -5575,7 +5667,6 @@ xfail_by_backend = {
         "test_reentrant_with_callbacks_both_depths",  # queue_callback
         "test_reentrant_with_callbacks_depth_0",  # queue_callback
         "test_reentrant_with_callbacks_depth_1",  # queue_callback
-        "test_checkpoint_graph_execution_group",  # Attempted to call function marked as skipped
         "test_current_graph_task_execution_order",  # nodes are already freed by the time dynamo traces the lifted hook
         "test_autograd_inplace_views_cross_dtype",  # view_fn not supported by compiled autograd
         "test_post_accumulate_grad_hook_ordering",  # accuracy error
@@ -5678,10 +5769,6 @@ xfail_divergence_from_eager = {
 
 skipped_tests = set()
 skipped_tests.add("test_graph_queue_callback")
-
-if not HAS_GPU_AND_TRITON:
-    # Found Tesla M60 which is too old to be supported by the triton GPU compiler
-    skipped_tests.add("test_type_conversions")
 
 if IS_S390X:
     skipped_tests.add("test_deep_reentrant")
