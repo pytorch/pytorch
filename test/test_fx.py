@@ -5868,7 +5868,7 @@ def run_getitem_target():
         _wrapped_methods_to_patch.pop()
 
 
-class TestFXProfiler(JitTestCase):
+class TestFXProfilerDevice(JitTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
@@ -6138,7 +6138,12 @@ event={kernel_event} node=add stack_trace=a = s + self.c""",
         )
 
 
-instantiate_device_type_tests(TestFXProfiler, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFXProfilerDevice,
+    globals(),
+    except_for=("cpu", "privateuse1"),
+    allow_xpu=True,
+)
 
 
 class TestFXDevice(JitTestCase):
