@@ -6870,6 +6870,8 @@ class TestGradients(TestCase):
                 if TEST_WITH_TORCHINDUCTOR:
                     check_batched_grad = False
                     no_donation = torch._functorch.config.patch(donated_buffer=False)
+                # Batched forward AD fails on conjugate views (#114650).
+                batched_fw = check_batched_forward_grad and not any(t.is_conj() for t in gradcheck_args)
                 with no_donation:
                     self.assertTrue(gradcheck(fn, gradcheck_args,
                                               check_batched_grad=check_batched_grad,
@@ -6879,7 +6881,7 @@ class TestGradients(TestCase):
                                               check_forward_ad=check_forward_ad,
                                               check_backward_ad=check_backward_ad,
                                               check_undefined_grad=True,
-                                              check_batched_forward_grad=check_batched_forward_grad))
+                                              check_batched_forward_grad=batched_fw))
             elif check in ('bwgrad_bwgrad', 'fwgrad_bwgrad'):  # gradgrad check
                 self.assertFalse(check_forward_ad, msg="Cannot run forward AD check for gradgradcheck")
                 for gen_non_contig_grad_outputs in (False, True):

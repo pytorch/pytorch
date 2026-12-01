@@ -4715,6 +4715,14 @@ class TestOpInfoSampleFunctions(TestCase):
         samples = op.error_inputs(device)
         self.assertIsInstance(samples, Iterator)
 
+    @ops([op for op in op_db if op.name in ("sin", "linalg.vector_norm", "hstack")], allowed_dtypes=(torch.cfloat,))
+    def test_opinfo_conjugate_generators(self, device, dtype, op):
+        samples = list(op.conjugate_sample_inputs(device, dtype))
+        self.assertGreater(len(samples), 0)
+        for sample in samples:
+            first = sample.input if isinstance(sample.input, torch.Tensor) else sample.input[0]
+            self.assertTrue(first.is_conj())
+
 # Tests test classification.
 class TestHardwareClassifications(TestCase):
     hw_classification = HardwareClassification.GENERIC
