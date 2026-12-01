@@ -239,8 +239,9 @@ Adafactor.__doc__ = (
         eps (Tuple[float, float], optional): epsilon1 is the term added to the denominator
             of the update calculation to improve numerical stability. This use of epsilon1
             deviates from the algorithm written in the paper! See note below for more details.
-            epsilon2 is the term used to avoid having too small a weight update when applying
-            parameter scaling. (default: (None, 1e-3))
+            If epsilon1 is None, it defaults to ``torch.finfo(param.dtype).eps``
+            for each param. epsilon2 is the term used to avoid having too small a
+            weight update when applying parameter scaling. (default: (None, 1e-3))
         d (float, optional): the clipping threshold, used to avoid larger-than-desired
             updates.
         weight_decay (float, optional): weight decay coefficient (default: 1e-2)
@@ -506,8 +507,12 @@ def _multi_tensor_adafactor(
         device_grads = cast(list[Tensor], device_grads_)
         device_state_steps = cast(list[Tensor], device_state_steps_)
         if eps1 is None:
-            eps_dtype = dtype if dtype is not None else device_params[0].dtype
-            group_eps1 = torch.finfo(eps_dtype).eps
+            # Use a per-tensor eps list: when compiled, every param lands in
+            # a single bucket whose dtype is None, so one scalar eps would be
+            # taken from the first param's dtype and applied to all of them.
+            group_eps1: float | list[float] = [
+                torch.finfo(p.dtype).eps for p in device_params
+            ]
         else:
             group_eps1 = eps1
 
@@ -594,7 +599,12 @@ def _multi_tensor_adafactor(
             var_estimates = [v.clone() for v in device_variances]
 
         # square the eps1 as we sqrt after to keep eps1's magnitude
-        torch._foreach_clamp_min_(var_estimates, group_eps1 * group_eps1)
+        torch._foreach_clamp_min_(
+            var_estimates,
+            [e * e for e in group_eps1]
+            if isinstance(group_eps1, list)
+            else group_eps1 * group_eps1,
+        )
         torch._foreach_rsqrt_(var_estimates)
         torch._foreach_mul_(var_estimates, device_grads)
         updates = var_estimates
@@ -626,7 +636,7 @@ def adafactor(
     lr: float | Tensor,
     beta2_decay: float,
     weight_decay: float,
-    eps1: float,
+    eps1: float | None,
     eps2: float,
     maximize: bool,
 ) -> None:
