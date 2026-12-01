@@ -183,7 +183,7 @@ Before reviewing, build understanding of what the PR touches and why:
 2. Group changes by type (new code, tests, config, docs)
 3. Note the scope of changes (files affected, lines changed)
 4. Spawn sub-agents to read the unchanged code surrounding each significantly changed file to understand existing patterns and infrastructure
-5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above); leave reading them to sub-agents unless you review or fact-check a file yourself
+5. List the `REVIEW.md` files that apply to each changed file (see "Directory Review Guides" above), and read them yourself: apply their rules when you brief the reviewers, consolidate findings (Step 4) and write the review, not only through the sub-agents
 6. For a PR, list the maintainer comments that ask the author for something and whether each is addressed (see "Maintainer Comments" above)
 7. On a re-review, read the earlier automated findings and what was said about them, and follow "Re-reviews converge" (see "Earlier Automated Findings" above)
 
@@ -197,6 +197,7 @@ When you have the Agent tool, whatever the PR's size, and unless the Time Budget
 - **Tests:** how the PR's tests are written: tests that cannot fail or do not check what they claim, flakiness, and the checklist's Testing items. Whether the PR needs more tests is not a finding unless the checklist or an applicable `REVIEW.md` requires the test. A test the PR deletes without explaining why is a finding.
 - **API and compatibility** (also give it [bc-guidelines.md](bc-guidelines.md)): public names, backward compatibility, docstrings, error messages, documentation.
 - **Conventions and PyTorch infrastructure:** existing utilities and idioms the PR should use, the checklist's PyTorch Infrastructure items, performance.
+- **Directory rules**, only when a `REVIEW.md` applies: give it the diff and the applicable `REVIEW.md` files with the changed files each one covers, but not your questions or the other reviewers' briefs. For every rule, and every changed file the rule covers, it lists the code paths the change reaches: the changed lines, and what they make newly reachable (callers that now take a different branch, values that now get a different path or tracker, fallbacks the change now selects). On each path it decides whether the rule applies and, where it does, whether the code satisfies it, by reading that code, not by trusting the PR description or comments. It reports every violation as a candidate with its `file:line` and scenario, and lists in one line each rule it found applicable and satisfied.
 
 On a re-review, also tell each reviewer which code changed since the last review (see "Re-reviews converge", rule 2) and have it mark each candidate as on changed or unchanged code. Each still covers the full diff.
 
@@ -218,13 +219,15 @@ Flatten every candidate — yours and every sub-agent's — into a list of `(fil
 - **Same fix → one finding.** If a single edit resolves several bullets, that is one finding with several consequences.
 - **Same `file:line` twice → merge**, unless you can name two independent defects.
 
+Collapsing never loses a candidate: decide each one explicitly. Every candidate becomes a finding, joins one, or is dropped because it is wrong (you checked) or out of the diff's reach. Do not drop a candidate because it is rare, could be a follow-up, matches neighboring code, or already happened before the PR on code the PR changes or makes reachable: make it non-blocking instead. A test a reviewer asks for to cover a defect goes into that defect's finding.
+
 Only then assign each survivor to exactly one section (see "One finding, one section" under Output Format) and write it up. Every finding must be traceable to a specific line in the diff. On a re-review, apply "Re-reviews converge" to every survivor first: sub-agents do not apply it, so a new point on covered code is non-blocking unless it meets rule 3.
 
 ### Step 5: Fact-Check
 
 Fact-check the **consolidated** list, never the raw candidates. Scale the number of agents to the task: group findings that touch the same code or subsystem into one agent, and give a finding its own agent only when verifying it needs deep investigation. When Step 4 leaves findings and you have the Agent tool, spawn at least one agent, even for a small PR, unless the convergence or posting window is open (see "Time Budget"); otherwise fact-check them yourself. Rarely spawn more than 5.
 
-Spawn the agents in parallel. Each independently verifies its findings by re-reading the relevant code and surrounding context (give each agent the paths of any `REVIEW.md` covering its findings' files), and returns **valid**, **invalid**, or **needs rewording** for each. On a re-review, a new blocking finding on covered code also needs rule 3's concrete failure (see "Re-reviews converge"); without one, it is non-blocking. Drop invalid issues, reword the rest. If unsure, leave the issue with a comment for the author that this is low confidence.
+Spawn the agents in parallel. Each independently verifies its findings by re-reading the relevant code and surrounding context (give each agent the paths of any `REVIEW.md` covering its findings' files), and returns **valid**, **invalid**, or **needs rewording** for each. The question is whether the finding's scenario happens at the PR's head on code the PR changes or makes reachable, not whether the PR introduced it: a real problem there that predates the PR is **valid** and non-blocking. A claim about several cases (branches, value kinds, call sites) is checked case by case; a claim wrong for some cases needs rewording to the cases where it holds, not **invalid**. On a re-review, a new blocking finding on covered code also needs rule 3's concrete failure (see "Re-reviews converge"); without one, it is non-blocking. Drop invalid issues, reword the rest. If unsure, leave the issue with a comment for the author that this is low confidence.
 
 ## Time Budget
 
