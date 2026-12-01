@@ -1779,9 +1779,10 @@ bool gemm_and_bias(
     // is no A @ B to round, and with alpha == 0, beta == 1 and distinct C and D
     // cuBLASLt may skip writing D (see the distinct-C/D path in addmm).
     // The algo is queried last.
-    if (found_algo && bias != nullptr && alpha_val != opmath_t(0) &&
-        beta == opmath_t(1) && computeType != CUBLAS_COMPUTE_16F &&
+    if (found_algo && bias != nullptr && alpha_val != static_cast<opmath_t>(0) &&
+        beta == static_cast<opmath_t>(1) && computeType != CUBLAS_COMPUTE_16F &&
         is_splitk_algo()) {
+      const auto epilogue_result = heuristicResult;
       computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::cublasLtEpilogue(activation, nullptr));
       computeDesc.setAttribute<const Dtype*>(CUBLASLT_MATMUL_DESC_BIAS_POINTER, nullptr);
       BiasCdesc.emplace(abType, m, n, 0);
@@ -1816,8 +1817,14 @@ bool gemm_and_bias(
               &heuristicResult.algo,
               &algoCheckResult) == CUBLAS_STATUS_SUCCESS &&
           algoCheckResult.workspaceSize <= ltworkspace.size;
-      if (!reusable) {
-        found_algo = query_heuristic();
+      if (!reusable && !query_heuristic()) {
+        // Keep the bias epilogue rather than fail a call that works without the workaround.
+        computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
+        computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
+        Cdesc_raw = Cdesc.descriptor();
+        c_operand = result_ptr;
+        beta_val = static_cast<opmath_t>(0);
+        heuristicResult = epilogue_result;
       }
     }
   }

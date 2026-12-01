@@ -837,21 +837,25 @@ class TestMatmulCuda(InductorTestCase):
     @dtypes(torch.float16, torch.bfloat16)
     # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
     # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
-    # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct C and D.
+    # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct
+    # C and D; with alpha == 1 they still write it.
     @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15), (1, 5, 1 << 15)])
     @parametrize("misaligned_bias", [False, True])
     def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
-        # A Split-K bias epilogue must not round A @ B to the output dtype before
-        # adding the bias. The data is built so that only this intermediate rounding can
-        # show up:
+        # https://github.com/pytorch/pytorch/pull/206908 works around a cuBLASLt behavior:
+        # with Split-K algorithms, the bias epilogue rounds A @ B to the output dtype
+        # before adding the bias. The data is built so that only this intermediate
+        # rounding can show up:
         # - fp16: A @ B = 81920 overflows to inf, while A @ B + bias = 16416 is finite;
-        # - bf16: A @ B = 16416 rounds to 16384, so the result would be 0 instead of 32.
+        # - bf16: A @ B = 32896 rounds to 32768, so the result would be 0 instead of 128.
         # The two nonzero weights are placed at the first and the last k index so that
         # they land in different splits, whatever the number of splits is. Each split
         # then produces a partial sum that is a single exact value. If both were in
-        # the same split, that partial (81920 or 16416) would not be representable
+        # the same split, that partial (81920 or 32896) would not be representable
         # and, with a reduced precision workspace (allowed by default), would be
         # rounded or overflow before the bias is involved, with or without the fix.
+        # The bias plus either partial is exact too, so an in-place reduction in the
+        # output dtype gives the exact result in whichever order it adds them.
         m, n, k = shape
         x = torch.ones(m, k, device="cuda", dtype=dtype)
         w = torch.zeros(n, k, device="cuda", dtype=dtype)
@@ -859,8 +863,8 @@ class TestMatmulCuda(InductorTestCase):
             w[:, 0], w[:, -1] = 40960.0, 40960.0
             bias_val = -65504.0
         else:
-            w[:, 0], w[:, -1] = 16384.0, 32.0
-            bias_val = -16384.0
+            w[:, 0], w[:, -1] = 16384.0, 16512.0
+            bias_val = -32768.0
         # A bias at an odd element offset is only 2-byte aligned, and the workaround
         # passes it as the C operand to an algorithm selected for an aligned C.
         offset = 1 if misaligned_bias else 0
