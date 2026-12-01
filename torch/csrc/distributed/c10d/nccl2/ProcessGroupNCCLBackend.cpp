@@ -342,7 +342,6 @@ float ProcessGroupNCCL::endTimeEstimate() {
   const auto result = nccl_api_->groupSimulateEnd(&simInfo);
   time_estimate_active_ = false;
   finishCoalescedGroup(result);
-  time_estimate_configs_.clear();
   group.finish();
   return simInfo.estimatedTime;
 #else
@@ -352,12 +351,8 @@ float ProcessGroupNCCL::endTimeEstimate() {
 
 MaterializedCollectiveConfig ProcessGroupNCCL::materializeConfig(
     const OptionalCollectiveConfig& config) {
-  auto operation_lock = acquireOperationLock();
+  checkCoalescingThread();
   auto materialized = materializeCollConfig(config);
-  if (time_estimate_active_ && materialized.owner) {
-    // NCCL reads deferred configs when the estimate group ends.
-    time_estimate_configs_.push_back(materialized.owner);
-  }
   if (isCoalescingThread() && materialized.owner) {
     coalescing_configs_.push_back(materialized.owner);
   }
@@ -1191,7 +1186,6 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::endCoalescing() {
   // is not made to wait, and waits for every op issued on another stream, so
   // it completes after every op in the window. It is enqueued so the watchdog
   // completes its result future.
-  auto operation_lock = acquireOperationLock();
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t current = at::cuda::getCurrentCUDAStream(device_.index());
   bool off_current =

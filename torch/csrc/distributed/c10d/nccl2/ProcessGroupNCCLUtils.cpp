@@ -420,13 +420,7 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
 }
 
 void ProcessGroupNCCL::checkInitialized() {
-  TORCH_CHECK(
-      !coalescing_claimed_.test(std::memory_order_acquire) ||
-          isCoalescingThread(),
-      "Cannot issue operations while another thread is coalescing this process group");
-  TORCH_CHECK(
-      coalescing_thread_.owner == nullptr || isCoalescingThread(),
-      "Cannot issue operations on another process group inside a coalescing group");
+  checkCoalescingThread();
   if (options_c10d_->lazy_init &&
       init_state_ == InitializationState::UNINITIALIZED &&
       getBoundDeviceId().has_value()) {
@@ -582,57 +576,36 @@ bool ProcessGroupNCCL::isCoalescingThread() const {
   return coalescing_thread_.owner.get() == this;
 }
 
-thread_local ProcessGroupNCCL::OperationGuard*
-    ProcessGroupNCCL::OperationGuard::current_ = nullptr;
-
-ProcessGroupNCCL::OperationGuard::OperationGuard(
-    ProcessGroupNCCL& pg,
-    bool deferIfCoalescing)
-    : pg_(pg),
-      previous_(current_),
-      lock_(pg.operation_mutex_, std::defer_lock) {
-  // Shared mutexes cannot be locked recursively by the same thread.
-  bool nested = pg.isCoalescingThread();
-  for (auto* guard = current_; guard && !nested; guard = guard->previous_) {
-    nested = &guard->pg_ == &pg;
-  }
-  if (!nested) {
-    do {
-      if (pg.coalescing_claimed_.test(std::memory_order_acquire)) {
-        TORCH_CHECK(
-            deferIfCoalescing,
-            "Cannot issue operations while another thread is coalescing this process group");
-        return;
-      }
-    } while (!lock_.try_lock_for(std::chrono::milliseconds(1)));
-  }
-  active_ = true;
-  current_ = this;
+void ProcessGroupNCCL::checkCoalescingThread() const {
+  TORCH_CHECK(
+      !coalescing_claimed_.test(std::memory_order_acquire) ||
+          isCoalescingThread(),
+      "Cannot issue operations while another thread is coalescing this process group");
+  TORCH_CHECK(
+      coalescing_thread_.owner == nullptr || isCoalescingThread(),
+      "Cannot issue operations on another process group inside a coalescing group");
 }
 
-ProcessGroupNCCL::OperationGuard::~OperationGuard() {
-  if (active_) {
-    current_ = previous_;
-  }
-}
-
-ProcessGroupNCCL::OperationGuard ProcessGroupNCCL::acquireOperationLock(
-    bool deferIfCoalescing) {
-  return OperationGuard(*this, deferIfCoalescing);
+std::unique_lock<std::recursive_timed_mutex> ProcessGroupNCCL::
+    acquireCoalescingLock(bool deferIfCoalescing) {
+  std::unique_lock<std::recursive_timed_mutex> lock(
+      coalescing_mutex_, std::defer_lock);
+  do {
+    if (coalescing_claimed_.test(std::memory_order_acquire) &&
+        !isCoalescingThread()) {
+      TORCH_CHECK(
+          deferIfCoalescing,
+          "Cannot issue operations while another thread is coalescing this process group");
+      return lock;
+    }
+  } while (!lock.try_lock_for(std::chrono::milliseconds(1)));
+  return lock;
 }
 
 void ProcessGroupNCCL::beginCoalescedGroup() {
-  TORCH_CHECK(
-      coalescing_thread_.owner == nullptr || isCoalescingThread(),
-      "Cannot nest coalescing groups from different process groups");
+  checkCoalescingThread();
   if (!isCoalescingThread()) {
-    std::unique_lock<std::shared_timed_mutex> lock(
-        operation_mutex_, std::defer_lock);
-    do {
-      TORCH_CHECK(
-          !coalescing_claimed_.test(std::memory_order_acquire),
-          "Cannot issue operations while another thread is coalescing this process group");
-    } while (!lock.try_lock_for(std::chrono::milliseconds(1)));
+    auto lock = acquireCoalescingLock();
     TORCH_CHECK(
         !coalescing_claimed_.test_and_set(),
         "Cannot coalesce the same process group concurrently on multiple threads");
@@ -643,7 +616,7 @@ void ProcessGroupNCCL::beginCoalescedGroup() {
     coalescing_thread_.owner =
         c10::intrusive_ptr<ProcessGroupNCCL>::unsafe_reclaim_from_nonowning(
             this);
-    coalescing_thread_.operation_lock = std::move(lock);
+    coalescing_thread_.lock = std::move(lock);
   }
   ++coalescing_depth_;
 }
@@ -659,21 +632,20 @@ void ProcessGroupNCCL::endCoalescedGroup() {
   } catch (...) {
     error = std::current_exception();
   }
-  auto failed = std::move(failed_works_);
-  failed_works_.clear();
-  auto futures = std::move(coalescing_future_works_);
-  coalescing_future_works_.clear();
+  auto finalized = std::move(finalized_works_);
+  finalized_works_.clear();
   coalescing_configs_.clear();
-  time_estimate_configs_.clear();
   auto owner = std::move(coalescing_thread_.owner);
-  auto operation_lock = std::move(coalescing_thread_.operation_lock);
+  auto lock = std::move(coalescing_thread_.lock);
   coalescing_claimed_.clear(std::memory_order_release);
-  operation_lock.unlock();
-  for (const auto& work : failed) {
-    work->state_->releaseEphemeralTimeout();
-    work->state_->publishResult();
-  }
-  for (const auto& work : futures) {
+  lock.unlock();
+  for (const auto& work : finalized) {
+    const auto status = work->status();
+    if (status == WorkNCCL::WorkStatus::ERROR ||
+        status == WorkNCCL::WorkStatus::TIMEDOUT) {
+      work->state_->releaseEphemeralTimeout();
+      work->state_->publishResult();
+    }
     work->completeFuture();
   }
   if (error) {
@@ -724,6 +696,8 @@ void ProcessGroupNCCL::finishCoalescedGroup(ncclResult_t result) {
   nccl_group_active_ = false;
   auto participants = std::move(group_works_);
   group_works_.clear();
+  finalized_works_.insert(
+      finalized_works_.end(), participants.begin(), participants.end());
   auto works = std::move(deferred_works_);
   deferred_works_.clear();
   auto configs = std::move(coalescing_configs_);
@@ -733,14 +707,10 @@ void ProcessGroupNCCL::finishCoalescedGroup(ncclResult_t result) {
   for (const auto& work : participants) {
     work->state_->workStartTime = issued_at;
     timeout = std::min(timeout, work->getTimeout());
-    if (work->future_) {
-      coalescing_future_works_.push_back(work);
-    }
   }
   const auto fail = [&](WorkNCCL::WorkStatus status) {
     for (const auto& work : participants) {
       work->state_->setTerminalStatus(status);
-      failed_works_.push_back(work);
     }
   };
   if (getError() != ::c10d::ErrorType::SUCCESS) {
@@ -875,9 +845,7 @@ void ProcessGroupNCCL::drainRetiredGraphWork() {
 }
 
 cudaStream_t ProcessGroupNCCL::getOperationStream(bool async_op) {
-  TORCH_CHECK(
-      coalescing_thread_.owner == nullptr || isCoalescingThread(),
-      "Cannot issue operations on another process group inside a coalescing group");
+  checkCoalescingThread();
   c10::cuda::CUDAGuard gpuGuard(device_);
   if (isCoalescingThread() && !nccl_group_active_) {
     NCCL_CHECK(
