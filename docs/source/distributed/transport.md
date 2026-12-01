@@ -160,4 +160,4 @@ Storage descriptors are accepted only by the registering transport and become
 invalid after unregistering. They grant access to the storage: do not send them
 to peers or pass descriptors received from peers to `read` or `write`. Storage
 transfers cannot carry notifications or use `read_stream`/`write_stream`.
-Release storage with `unregister_memory`.
+Release storage with `unregister_storage`.

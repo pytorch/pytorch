@@ -333,6 +333,8 @@ class TestTransportWork(TestCase):
         with _TestTransport() as transport:
             with self.assertRaisesRegex(NotImplementedError, "storage"):
                 transport.register_storage("FILE", "/tmp/x", 1)
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.unregister_storage(None)
 
     def test_storage_rejects_stream_transfers(self):
         with _TestTransport() as transport:

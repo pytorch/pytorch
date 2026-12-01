@@ -452,16 +452,27 @@ class Transport(ABC):
         ``write`` stores a registered local view at the storage descriptor's
         byte offset and ``read`` loads from it. Storage transfers reject
         notifications and stream transfers. Keep a file descriptor open until
-        the storage is released with ``unregister_memory``. Backends raise
+        the storage is released with ``unregister_storage``. Backends raise
         ``ValueError`` for unsupported memory types and ``NotImplementedError``
         without storage support.
         """
         raise NotImplementedError("transport does not support storage")
 
-    def unregister_memory(
-        self, memory: Memory | Storage, *, timeout: float | None = None
+    def unregister_storage(
+        self, storage: Storage, *, timeout: float | None = None
     ) -> None:
-        """Unregister memory or storage after peers stop remote access.
+        """Unregister storage returned by ``register_storage``.
+
+        Wait for locally submitted transfers using this storage first. The
+        storage and its descriptors become invalid. Repeating unregistration
+        on the same handle is a no-op while open.
+        """
+        raise NotImplementedError("transport does not support storage")
+
+    def unregister_memory(
+        self, memory: Memory, *, timeout: float | None = None
+    ) -> None:
+        """Unregister memory after coordinating with peers to stop remote access.
 
         Wait for locally submitted transfers using this registration first.
         Reused registrations share one lifetime: unregistering any handle
