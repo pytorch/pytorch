@@ -14,9 +14,9 @@
             active = cta < {{plan[7]}}
             if active:
                 value = triton_helpers.cuda_native_sum(
-                    X, PARTIAL, output, cta, SHAPE, ISTRIDES, OSTRIDES,
-                    RDIMS, N, M, {{plan[1]}}, {{plan[2]}}, {{plan[3]}}, {{plan[4]}},
-                    {{plan[5]}}, {{plan[6]}}, {{plan[7]}}, MAX_CTAS, FINAL, True, {{plan[8]}})
+                    X, PARTIAL, output, cta, SHAPE, ISTRIDES,
+                    RDIMS, N, {{plan[1]}}, {{plan[2]}}, {{plan[3]}}, {{plan[4]}},
+                    {{plan[5]}}, {{plan[6]}}, {{plan[7]}}, MAX_CTAS, FINAL, {{plan[8]}})
         {% endfor %}
         value = value[None]
         {% if FINAL %}
