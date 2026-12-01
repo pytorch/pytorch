@@ -1733,7 +1733,10 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("two_level", [False, True])
     @parametrize("output_dtype", [torch.bfloat16, torch.float16, torch.float32])
-    @decorateIf(xfailIfNoAcceleratorTriton, lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16)
+    @decorateIf(
+        xfailIfNoAcceleratorTriton,
+        lambda p: p['two_level'] and p['output_dtype'] == torch.bfloat16 and 'mps' not in p['device'],
+    )
     def test_scaled_addmm_nvfp4(self, device, two_level, output_dtype):
         m = n = k = 128
         alpha, beta = 4.0, -0.5
@@ -3822,7 +3825,9 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
                 self.skipTest("requires grouped support for this scaling recipe")
         elif not PLATFORM_SUPPORTS_FP8:
             self.skipTest(f8_msg)
-        elif recipe == ScalingType.RowWise and IS_WINDOWS:
+        # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead
+        cublaslt_rowwise = IS_SM90 and _get_torch_cuda_version() >= (12, 9)
+        if recipe == ScalingType.RowWise and IS_WINDOWS and (grouped or not cublaslt_rowwise):
             self.skipTest("Windows doesn't support row-wise scaling")
         shape = (2, 16, 32) if grouped else (16, 32)
         a = torch.ones(shape, device=device, dtype=torch.float8_e4m3fn)
