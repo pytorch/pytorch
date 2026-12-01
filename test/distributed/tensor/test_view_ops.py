@@ -613,6 +613,73 @@ class TestViewOps(DTensorContinuousTestBase):
                 )
                 self.assertEqual(got, expected, (in_size, out_size, mesh_sizes))
 
+    def test_view_rule_flattens_strided_shard_only_if_it_lines_up(self):
+        """A flattened _StridedShard dim keeps its split factor only if it lines up.
+
+        Each case is (input shape, output shape, mesh sizes, placements, kept). The
+        plan is kept when the pieces and chunks of the _StridedShard dim, scaled by
+        the dims flattened after it, are those of the flattened dim for every local
+        shape that earlier mesh dims leave: even splits, uneven ones that line up
+        anyway, and any split on a mesh dim of size 1. Otherwise strict view raises
+        and copying views replicate every shard of the reshaped dims.
+        """
+        r, ss2 = Replicate(), _StridedShard(0, split_factor=2)
+        ss3, ss4 = _StridedShard(0, split_factor=3), _StridedShard(0, split_factor=4)
+        cases = [
+            ((4, 6, 5), (120,), (2, 2), [r, ss3], False),
+            ((4, 6, 5), (24, 5), (2, 2), [r, ss3], False),
+            ((10, 6), (60,), (2,), [ss3], False),
+            ((6, 6), (36,), (2,), [ss4], False),
+            ((6, 6, 5), (180,), (2, 2), [r, ss3], True),
+            ((4, 6, 5), (4, 30), (2, 2), [r, ss3], True),
+            ((8, 2), (16,), (3,), [ss3], True),
+            ((2, 1, 2), (4,), (2,), [_StridedShard(0, split_factor=6)], True),
+            ((8, 2), (16,), (3, 2), [ss4, ss2], True),
+            ((4, 6, 0), (24, 0), (2, 2), [r, ss3], True),
+            ((4, 6, 5), (120,), (2, 1), [r, ss3], True),
+            ((10, 6), (60,), (1,), [ss3], True),
+            ((5, 2), (10,), (2,), [ss3], False),
+            # A Shard on an earlier mesh dim leaves local shapes that do not line
+            # up, and a second _StridedShard on a later mesh dim is checked too,
+            # also for local sizes past rank 0 and for the last, shorter piece.
+            ((4, 2), (8,), (2, 2), [Shard(0), ss2], False),
+            ((2, 2), (4,), (1, 2), [ss2, ss2], False),
+            ((10, 2), (20,), (3, 2), [ss2, ss2], False),
+            ((3, 2), (6,), (1, 2), [ss2, ss4], False),
+        ]
+        for in_shape, out_shape, mesh_sizes, placements, kept in cases:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape, mesh=mesh_sizes):
+                rule = view_groups(in_shape, out_shape)
+                if kept:
+                    for strict in (True, False):
+                        input_tgt, output = propagate_shape_and_sharding(
+                            placements,
+                            in_shape,
+                            rule,
+                            mesh_sizes,
+                            strict,
+                            allow_copy=True,
+                        )
+                        self.assertEqual(list(input_tgt), placements)
+                        self.assertEqual(list(output), placements)
+                    continue
+                with self.assertRaisesRegex(RuntimeError, "Cannot flatten unevenly"):
+                    propagate_shape_and_sharding(
+                        placements, in_shape, rule, mesh_sizes, strict_view=True
+                    )
+                input_tgt, output = propagate_shape_and_sharding(
+                    placements, in_shape, rule, mesh_sizes, allow_copy=True
+                )
+                self.assertEqual(list(input_tgt), [r] * len(placements))
+                self.assertEqual(list(output), [r] * len(placements))
+        # The check models the shards the rule keeps: Shard(1) is redistributed
+        # before the flatten, so _StridedShard(0, 3) alone decides, and it does
+        # not line up. Strict view of this layout raises an unrelated KeyError.
+        _, output = propagate_shape_and_sharding(
+            [Shard(1), ss3], (2, 2), view_groups((2, 2), (4,)), (2, 2), allow_copy=True
+        )
+        self.assertEqual(list(output), [r, r])
+
     def test_view_ops(self):
         mesh_shape = (dist.get_world_size() // 2, 2)
         self.device_mesh = init_device_mesh(
@@ -1019,6 +1086,57 @@ class TestViewOps(DTensorContinuousTestBase):
         dt = distribute_tensor(torch.randn(2 * n, n + 1), mesh, [Shard(0)])
         with self.assertRaisesRegex(RuntimeError, "Cannot unflatten unevenly"):
             dt.view(n + 1, -1)
+
+    def test_flatten_strided_shard(self):
+        """Flattening a _StridedShard dim keeps it only if it lines up.
+
+        Each case is (mesh, input shape, placements, shape of a strict view applied
+        first or None, view shape, whether view raises). Rows 0 and 2 of a 4-row
+        dim split into 3 pieces on 2 ranks sit on rank 0, so the flattened dim
+        cannot keep the split factor: view raises, while view_copy replicates with
+        one all_gather and inference-mode reshape too, with correct grads. The last
+        case is a control that also passes without the check: a mesh dim of size 1
+        holds everything, so its strided input flattens without communication.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        mesh_2d = init_device_mesh(self.device_type, (n // 2, 2))
+        mesh_2d_t = init_device_mesh(self.device_type, (2, n // 2))
+        mesh_3d = init_device_mesh(self.device_type, (n // 2, 2, 1))
+        r, s1, ss3 = Replicate(), Shard(1), _StridedShard(0, split_factor=3)
+        cases = [
+            (mesh_2d, (4, 6, 5), [r, ss3], None, [-1], True),
+            (mesh_2d, (4, 6, 5), [r, ss3], None, [24, 5], True),
+            (mesh_2d_t, (10, 6), [ss3, r], None, [-1], True),
+            (mesh_3d, (2, 2, 2), [r, s1, s1], [4, 2], [-1], False),
+        ]
+        for case_mesh, shape, placements, pre_shape, target, raises in cases:
+            with self.subTest(shape=shape, placements=placements, target=target):
+                x = torch.arange(math.prod(shape), dtype=torch.float).reshape(shape)
+                x.requires_grad_()
+                dt = distribute_tensor(x, case_mesh, placements)
+                self.assertEqual(dt.full_tensor(), x)
+                src = dt if pre_shape is None else dt.view(pre_shape)
+                expected = x.reshape(target)
+                if raises:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "Cannot flatten unevenly"
+                    ):
+                        src.view(target)
+                    with CommDebugMode() as comm_mode:
+                        result = aten.view_copy.default(src, target)
+                    self.assertEqual(list(result.placements), [r] * len(placements))
+                    self.assertEqual(comm_mode.get_total_counts(), 1)
+                else:
+                    with CommDebugMode() as comm_mode:
+                        result = src.view(target)
+                    self.assertEqual(comm_mode.get_total_counts(), 0)
+                self.assertEqual(result.full_tensor(), expected)
+                grad = torch.randn(expected.shape)
+                result.backward(distribute_tensor(grad, case_mesh, result.placements))
+                self.assertEqual(dt.grad.full_tensor(), grad.reshape(shape))
+                with torch.inference_mode():
+                    self.assertEqual(src.reshape(target).full_tensor(), expected)
 
     def test_compiled_view_copy_with_dynamic_shapes(self):
         """With dynamic shapes, compiled view_copy keeps the plans eager had before.
@@ -3283,6 +3401,29 @@ class TestViewOps(DTensorContinuousTestBase):
         expected = tensor[2:, :]
         self.assertEqual(sliced_dtensor.full_tensor(), expected)
 
+    def test_strided_flatten_check_skips_symbolic_sizes(self):
+        """With symbolic sizes the flatten check is skipped and the plan is kept.
+
+        (6, 6, 5) [R, _StridedShard(0, 3)] on 2x2 lines up, so the plan is the
+        same as with concrete sizes; the check must not hash the symbolic size.
+        """
+        from torch._dynamo.source import LocalSource
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        s0 = shape_env.create_symintnode(
+            shape_env.create_symbol(6, source=LocalSource("s0")), hint=6
+        )
+        shape = (s0, 6, 5)
+        rule = view_groups(shape, (s0 * 30,))
+        placements = [Replicate(), _StridedShard(0, split_factor=3)]
+        for kwargs in ({"strict_view": True}, {"allow_copy": True}):
+            with self.subTest(**kwargs):
+                _, output = propagate_shape_and_sharding(
+                    placements, shape, rule, (2, 2), **kwargs
+                )
+                self.assertEqual(list(output), placements)
+
     def test_view_groups_unbacked_symint(self):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -3637,6 +3778,7 @@ TestViewOpsWithLocalTensor = create_local_tensor_test_class(
         # Comparing data pointers is not supported for local tensor
         "test_dtensor_view_op_uneven",
         # These tests use ShapeEnv directly, not local tensor tests
+        "test_strided_flatten_check_skips_symbolic_sizes",
         "test_view_groups_unbacked_symint",
         "test_view_groups_unbacked_sharding_propagation",
         # Too many test cases for LocalTensorMode dispatch overhead
