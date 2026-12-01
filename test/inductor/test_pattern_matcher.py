@@ -36,7 +36,7 @@ from torch._inductor.pattern_matcher import (
     stable_topological_sort,
 )
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import is_big_gpu, run_and_get_code
 from torch._inductor.virtualized import V
 from torch._library.opaque_object import (
     CustomClassBase,
@@ -48,17 +48,21 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM80OrLater, xfailIfSM89
-from torch.testing._internal.common_device_type import skipCUDAIf
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    skipCUDAIf,
+)
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
+    HardwareClassification,
     IS_LINUX,
+    instantiate_parametrized_tests,
     parametrize,
     subtest,
     TEST_MPS,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
 from torch.utils import _pytree as pytree
+from torch.utils._triton import has_triton
 
 
 aten = torch.ops.aten
@@ -144,28 +148,27 @@ def _test_mixed_impl(
         ).run(code)
 
 
-@instantiate_parametrized_tests
 class TestPatternMatcher(TestCase):
-    device_type = GPU_TYPE
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @inductor_config.patch(max_autotune_gemm=True)
-    def test_mm_plus_mm(self):
+    def test_mm_plus_mm(self, device):
         def fn(a, b, c, d):
             return torch.add(torch.mm(a, b), torch.mm(c, d))
 
         # when m1 == n1 and m2 == n2, mm_plus_mm can be matched to fused op
         fusible_args_list = [
             (
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
             ),
             (
-                torch.randn(1, 4, device=GPU_TYPE),
-                torch.randn(4, 2, device=GPU_TYPE),
-                torch.randn(1, 5, device=GPU_TYPE),
-                torch.randn(5, 2, device=GPU_TYPE),
+                torch.randn(1, 4, device=device),
+                torch.randn(4, 2, device=device),
+                torch.randn(1, 5, device=device),
+                torch.randn(5, 2, device=device),
             ),
         ]
         for args in fusible_args_list:
@@ -175,16 +178,16 @@ class TestPatternMatcher(TestCase):
         unfusible_args_list = [
             # https://github.com/pytorch/pytorch/issues/100670.
             (
-                torch.randn(1, 4, device=GPU_TYPE),
-                torch.randn(4, 2, device=GPU_TYPE),
-                torch.randn(1, 2, device=GPU_TYPE),
-                torch.randn(2, 1, device=GPU_TYPE),
+                torch.randn(1, 4, device=device),
+                torch.randn(4, 2, device=device),
+                torch.randn(1, 2, device=device),
+                torch.randn(2, 1, device=device),
             ),
             (
-                torch.randn(1, 2, device=GPU_TYPE),
-                torch.randn(2, 1, device=GPU_TYPE),
-                torch.randn(1, 4, device=GPU_TYPE),
-                torch.randn(4, 2, device=GPU_TYPE),
+                torch.randn(1, 2, device=device),
+                torch.randn(2, 1, device=device),
+                torch.randn(1, 4, device=device),
+                torch.randn(4, 2, device=device),
             ),
         ]
         for args in unfusible_args_list:
@@ -210,8 +213,11 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_fused_int_mm_mul(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_fused_int_mm_mul(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn1(a, b, c):
             return out_dtype(torch.ops.aten.mm.default, torch.int32, a, b) * c
 
@@ -222,19 +228,19 @@ class TestPatternMatcher(TestCase):
 
         args_list = [
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((32, 1), dtype=torch.float16, device=GPU_TYPE) * 0 + 0.5,
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((32, 1), dtype=torch.float16, device=device) * 0 + 0.5,
             ),
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((1, 8), dtype=torch.bfloat16, device=GPU_TYPE),
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((1, 8), dtype=torch.bfloat16, device=device),
             ),
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((1, 8), dtype=torch.float32, device=GPU_TYPE),
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((1, 8), dtype=torch.float32, device=device),
             ),
         ]
 
@@ -242,7 +248,7 @@ class TestPatternMatcher(TestCase):
             self._test_fused_int_mm_mul_impl(fn1, args, True)
             self._test_fused_int_mm_mul_impl(fn2, args, True)
 
-    def test_duplicate_search(self):
+    def test_duplicate_search(self, device):
         from collections.abc import Callable, Iterable
 
         import torch
@@ -265,7 +271,7 @@ class TestPatternMatcher(TestCase):
             return x - 2
 
         patterns = PatternMatcherPass()
-        inputs = [torch.empty(4, 5, dtype=torch.float32, device=GPU_TYPE)]
+        inputs = [torch.empty(4, 5, dtype=torch.float32, device=device)]
         register_replacement(pattern1, replacement1, inputs, fwd_only, patterns)
         register_replacement(pattern2, replacement2, inputs, fwd_only, patterns)
 
@@ -297,7 +303,7 @@ class TestPatternMatcher(TestCase):
             y2 = y.relu() - 2
             return y2
 
-        inp = torch.rand(3, 5, device=GPU_TYPE)
+        inp = torch.rand(3, 5, device=device)
         self.assertEqual(f(inp), f_replaced(inp))
         self.assertEqual(count, 2)
 
@@ -309,10 +315,13 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
+    @unittest.skipUnless(has_triton(), "Triton not available")
     @inductor_config.patch(force_fuse_int_mm_with_mul=True)
     @inductor_config.patch("test_configs.runtime_triton_dtype_assert", True)
-    def test_fused_int_mm_mul_epilogue(self):
+    def test_fused_int_mm_mul_epilogue(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn1(a, b, c):
             return (
                 (out_dtype(torch.ops.aten.mm.default, torch.int32, a, b) * c) * 0.5
@@ -328,19 +337,19 @@ class TestPatternMatcher(TestCase):
 
         args_list = [
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((32, 1), dtype=torch.float16, device=GPU_TYPE) * 0 + 0.5,
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((32, 1), dtype=torch.float16, device=device) * 0 + 0.5,
             ),
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((1, 8), dtype=torch.bfloat16, device=GPU_TYPE),
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((1, 8), dtype=torch.bfloat16, device=device),
             ),
             (
-                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn((1, 8), dtype=torch.float32, device=GPU_TYPE),
+                torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+                torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+                torch.randn((1, 8), dtype=torch.float32, device=device),
             ),
         ]
 
@@ -356,15 +365,18 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_fused_int_mm_mul_gating(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_fused_int_mm_mul_gating(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn1(a, b, c):
             return out_dtype(torch.ops.aten.mm.default, torch.int32, a, b) * c
 
         args1 = (
-            torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=GPU_TYPE),
-            torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=GPU_TYPE),
-            torch.randn((8), dtype=torch.float32, device=GPU_TYPE),
+            torch.randint(-128, 127, (32, 32), dtype=torch.int8, device=device),
+            torch.randint(-128, 127, (32, 8), dtype=torch.int8, device=device),
+            torch.randn((8), dtype=torch.float32, device=device),
         )
         self._test_fused_int_mm_mul_impl(fn1, args1, True)
 
@@ -377,27 +389,30 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_mixed_mm(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_mixed_mm(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
 
         args_list = [
             (
-                torch.randn(8, 8, device=GPU_TYPE),
-                torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=GPU_TYPE),
+                torch.randn(8, 8, device=device),
+                torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=device),
             ),
             (
-                torch.randn(8, 2, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randint(-128, 127, (2, 8), dtype=torch.int8, device=GPU_TYPE),
+                torch.randn(8, 2, device=device, dtype=torch.bfloat16),
+                torch.randint(-128, 127, (2, 8), dtype=torch.int8, device=device),
             ),
             (
-                torch.randn(8, 5, device=GPU_TYPE, dtype=torch.float16),
-                torch.randint(0, 255, (5, 2), dtype=torch.uint8, device=GPU_TYPE),
+                torch.randn(8, 5, device=device, dtype=torch.float16),
+                torch.randint(0, 255, (5, 2), dtype=torch.uint8, device=device),
             ),
             (
-                torch.randn(8, 8, device=GPU_TYPE, dtype=torch.float32),
-                torch.randn(8, 8, device=GPU_TYPE, dtype=torch.bfloat16),
+                torch.randn(8, 8, device=device, dtype=torch.float32),
+                torch.randn(8, 8, device=device, dtype=torch.bfloat16),
             ),
         ]
 
@@ -413,18 +428,21 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
+    @unittest.skipUnless(has_triton(), "Triton not available")
     @parametrize("dtype_left", (torch.float16, torch.float32, torch.bfloat16))
     @parametrize("dtype_right", (torch.int8, torch.uint8))
-    def test_mixed_mm_exhaustive(self, dtype_left, dtype_right):
+    def test_mixed_mm_exhaustive(self, device, dtype_left, dtype_right):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
 
         dtype_ranges = {torch.uint8: (0, 255), torch.int8: (-128, 127)}
         low, high = dtype_ranges[dtype_right]
         args = (
-            torch.randn(256, 256, dtype=dtype_left, device=GPU_TYPE),
-            torch.randint(low, high, (256, 256), dtype=dtype_right, device=GPU_TYPE),
+            torch.randn(256, 256, dtype=dtype_left, device=device),
+            torch.randint(low, high, (256, 256), dtype=dtype_right, device=device),
         )
         _test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
@@ -437,21 +455,24 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_mixed_mm_bad_cases(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_mixed_mm_bad_cases(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
 
         args_list = [
             (
-                torch.randn(8, 8, device=GPU_TYPE, dtype=torch.float16),
-                torch.randint(-128, 127, (4, 8), dtype=torch.int8, device=GPU_TYPE).t()[
+                torch.randn(8, 8, device=device, dtype=torch.float16),
+                torch.randint(-128, 127, (4, 8), dtype=torch.int8, device=device).t()[
                     :, ::2
                 ],
             ),
             (
-                torch.randn(8, 8, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randint(0, 255, (4, 8), dtype=torch.uint8, device=GPU_TYPE).t()[
+                torch.randn(8, 8, device=device, dtype=torch.bfloat16),
+                torch.randint(0, 255, (4, 8), dtype=torch.uint8, device=device).t()[
                     :, ::2
                 ],
             ),
@@ -469,29 +490,32 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm": True,
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_mixed_mm_epi_works(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_mixed_mm_epi_works(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn(a, b, c, d):
             return torch.mm(a, b.to(a.dtype)) * c + d
 
         args_list = [
             (
-                torch.randn(8, 8, device=GPU_TYPE),
-                torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn(8, device=GPU_TYPE),
-                torch.randn(8, device=GPU_TYPE),
+                torch.randn(8, 8, device=device),
+                torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=device),
+                torch.randn(8, device=device),
+                torch.randn(8, device=device),
             ),
             (
-                torch.randn(8, 2, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randint(-128, 127, (2, 8), dtype=torch.int8, device=GPU_TYPE),
-                torch.randn(8, device=GPU_TYPE, dtype=torch.bfloat16),
-                torch.randn(8, device=GPU_TYPE, dtype=torch.bfloat16),
+                torch.randn(8, 2, device=device, dtype=torch.bfloat16),
+                torch.randint(-128, 127, (2, 8), dtype=torch.int8, device=device),
+                torch.randn(8, device=device, dtype=torch.bfloat16),
+                torch.randn(8, device=device, dtype=torch.bfloat16),
             ),
             (
-                torch.randn(8, 5, device=GPU_TYPE, dtype=torch.float16),
-                torch.randint(0, 255, (5, 2), dtype=torch.uint8, device=GPU_TYPE),
-                torch.randn(2, device=GPU_TYPE, dtype=torch.float16),
-                torch.randn(2, device=GPU_TYPE, dtype=torch.float16),
+                torch.randn(8, 5, device=device, dtype=torch.float16),
+                torch.randint(0, 255, (5, 2), dtype=torch.uint8, device=device),
+                torch.randn(2, device=device, dtype=torch.float16),
+                torch.randn(2, device=device, dtype=torch.float16),
             ),
         ]
 
@@ -499,14 +523,17 @@ class TestPatternMatcher(TestCase):
             _test_mixed_impl(fn, args, True, False)
 
     @skipCUDAIf(not SM80OrLater, "need sm_80")
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_mixed_mm_gating(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_mixed_mm_gating(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         def fn(a, b):
             return torch.mm(a, b.to(a.dtype))
 
         args = (
-            torch.randn(8, 8, device=GPU_TYPE),
-            torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=GPU_TYPE),
+            torch.randn(8, 8, device=device),
+            torch.randint(-128, 127, (8, 8), dtype=torch.int8, device=device),
         )
         # will no max autotune, will not generate fused template
         _test_mixed_impl(fn, args, False, True)
@@ -524,12 +551,12 @@ class TestPatternMatcher(TestCase):
     @parametrize(
         "case",
         [
-            ((4, 8), GPU_TYPE),
-            ("dynamic", GPU_TYPE),
+            (4, 8),
+            "dynamic",
         ],
     )
-    def test_unsuccessful_partial_reuse(self, case):
-        shape, device = case
+    def test_unsuccessful_partial_reuse(self, device, case):
+        shape = case
 
         def test_fn(x):
             partial = torch.amax(x, [0], True)
@@ -537,7 +564,7 @@ class TestPatternMatcher(TestCase):
             return partial, full
 
         if shape == "dynamic":
-            x = torch.rand([2048, 64], device=GPU_TYPE)
+            x = torch.rand([2048, 64], device=device)
             torch._dynamo.mark_dynamic(x, 0)
         else:
             x = torch.randn(*shape, device=device)
@@ -555,7 +582,7 @@ class TestPatternMatcher(TestCase):
             ((4096, 512), (torch.amax, torch.max)),
         ],
     )
-    def test_successful_partial_reuse(self, case):
+    def test_successful_partial_reuse(self, device, case):
         shape, (partial_fn, full_fn) = case
 
         def test_fn(x):
@@ -563,46 +590,46 @@ class TestPatternMatcher(TestCase):
             full = full_fn(x)
             return partial, full
 
-        x = torch.randn(*shape, device=GPU_TYPE)
+        x = torch.randn(*shape, device=device)
 
         compiled_fn = torch.compile(test_fn)
 
         self.assertEqual(compiled_fn(x), test_fn(x))
         self.assertEqual(counters["inductor"]["partial_reduction_reuse"], 1)
 
-    def test_addmm(self):
+    def test_addmm(self, device):
         def fn(a, b, c):
             return torch.add(a, torch.mm(b, c)), torch.mm(b, c) + a
 
         args_list = [
             (
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
                 True,
             ),
             (
-                torch.randn(8, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 8, device=GPU_TYPE),
+                torch.randn(8, device=device),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 8, device=device),
                 True,
             ),
             (
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(1, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
+                torch.randn(16, 16, device=device),
+                torch.randn(1, 16, device=device),
+                torch.randn(16, 16, device=device),
                 False,
             ),
             (
-                torch.randn(1, 16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
+                torch.randn(1, 16, 16, device=device),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
                 False,
             ),
             (
                 4,
-                torch.randn(16, 16, device=GPU_TYPE),
-                torch.randn(16, 16, device=GPU_TYPE),
+                torch.randn(16, 16, device=device),
+                torch.randn(16, 16, device=device),
                 False,
             ),
         ]
@@ -618,7 +645,7 @@ class TestPatternMatcher(TestCase):
             self.assertEqual(counters["inductor"]["pattern_matcher_count"], count)
             self.assertEqual(counters["inductor"]["pattern_matcher_nodes"], nodes)
 
-    def test_addmm_add_alpha(self):
+    def test_addmm_add_alpha(self, device):
         # https://github.com/pytorch/pytorch/issues/199698
         def fn(a, b, c):
             return (
@@ -626,7 +653,7 @@ class TestPatternMatcher(TestCase):
                 torch.add(torch.mm(b, c), a, alpha=0.5),
             )
 
-        args = [torch.randn(16, 16, device=GPU_TYPE) for _ in range(3)]
+        args = [torch.randn(16, 16, device=device) for _ in range(3)]
         e1, e2 = fn(*args)
         a1, a2 = torch.compile(fn)(*args)
         torch.testing.assert_close(a1, e1)
@@ -634,9 +661,9 @@ class TestPatternMatcher(TestCase):
         # the addmm patterns don't declare alpha, so they must not match
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
 
-    def test_addcdiv_fma_keeps_add_alpha(self):
+    def test_addcdiv_fma_keeps_add_alpha(self, device):
         # https://github.com/pytorch/pytorch/issues/199839
-        args = [torch.randn(8, device=GPU_TYPE) for _ in range(3)]
+        args = [torch.randn(8, device=device) for _ in range(3)]
         for alpha, fuses in ((1, True), (0.1, False)):
 
             def fn(m, t1, t2):
@@ -647,13 +674,13 @@ class TestPatternMatcher(TestCase):
             torch.testing.assert_close(torch.compile(fn)(*args), fn(*args))
             self.assertEqual(counters["inductor"]["addcdiv_fma_fused"], int(fuses))
 
-    def test_addmm_symbolic_scalar(self):
+    def test_addmm_symbolic_scalar(self, device):
         def fn(m1, m2):
             bias = m1.size(0)
             return torch.add(bias, torch.mm(m1, m2)), torch.mm(m1, m2) + bias
 
-        m1 = torch.randn(16, 16, device=GPU_TYPE)
-        m2 = torch.randn(16, 16, device=GPU_TYPE)
+        m1 = torch.randn(16, 16, device=device)
+        m2 = torch.randn(16, 16, device=device)
 
         counters.clear()
         expect = fn(m1, m2)
@@ -661,21 +688,21 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(expect, actual)
         self.assertEqual(counters["inductor"]["pattern_matcher_count"], 0)
 
-    def test_addmm_broadcasting_bias(self):
+    def test_addmm_broadcasting_bias(self, device):
         class Model(torch.nn.Module):
             def __init__(self) -> None:
                 super().__init__()
                 self.linear = torch.nn.functional.linear
-                self.linear_weight = torch.randn(4, 4).to(GPU_TYPE)
-                self.bias = torch.randn(1, 4).to(GPU_TYPE)
+                self.linear_weight = torch.randn(4, 4).to(device)
+                self.bias = torch.randn(1, 4).to(device)
 
             def forward(self, x):
                 x = self.linear(x, self.linear_weight, self.bias)
                 return x
 
-        input_tensor = torch.randn(1, 3, 4).to(GPU_TYPE)
+        input_tensor = torch.randn(1, 3, 4).to(device)
 
-        func = Model().to(GPU_TYPE)
+        func = Model().to(device)
 
         res1 = func(input_tensor)
         jit_func = torch.compile(func)
@@ -688,12 +715,12 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm_backends": "ATEN",
         }
     )
-    def test_bmm_to_mm(self):
+    def test_bmm_to_mm(self, device):
         def fn(a, b):
             return torch.bmm(a, b)
 
-        a = torch.randn(1, 16, 8, device=GPU_TYPE)
-        b = torch.randn(1, 8, 32, device=GPU_TYPE)
+        a = torch.randn(1, 16, 8, device=device)
+        b = torch.randn(1, 8, 32, device=device)
 
         result, (code,) = run_and_get_code(torch.compile(fn), a, b)
 
@@ -702,15 +729,12 @@ class TestPatternMatcher(TestCase):
 
         # The mm kernel should use ATen (because we set max_autotune_gemm_backends = ATEN).
         # Its name should contain `aten.bmm` since this is the original aten op where the bmm came from.
-        if HAS_GPU:
-            FileCheck().check("extern_kernels.mm(").check_not(
-                "extern_kernels.bmm("
-            ).run(code)
-        else:
-            FileCheck().check("extern_kernels.bmm(")
+        FileCheck().check("extern_kernels.mm(").check_not(
+            "extern_kernels.bmm("
+        ).run(code)
 
-        a_multi = torch.randn(3, 16, 8, device=GPU_TYPE)
-        b_multi = torch.randn(3, 8, 32, device=GPU_TYPE)
+        a_multi = torch.randn(3, 16, 8, device=device)
+        b_multi = torch.randn(3, 8, 32, device=device)
 
         result_multi, (code_multi,) = run_and_get_code(
             torch.compile(fn), a_multi, b_multi
@@ -721,7 +745,7 @@ class TestPatternMatcher(TestCase):
 
         FileCheck().check("extern_kernels.bmm(").run(code_multi)
 
-    def test_cat_mm(self):
+    def test_cat_mm(self, device):
         def fn(a, b, c):
             return torch.cat(
                 [
@@ -733,15 +757,15 @@ class TestPatternMatcher(TestCase):
             )
 
         args = [
-            torch.randn(16, 16, device=GPU_TYPE),
-            torch.randn(16, 16, device=GPU_TYPE),
-            torch.randn(16, 16, device=GPU_TYPE),
+            torch.randn(16, 16, device=device),
+            torch.randn(16, 16, device=device),
+            torch.randn(16, 16, device=device),
         ]
         out, code = run_and_get_code(torch.compile(fn), *args)
         self.assertEqual(out, fn(*args))
         FileCheck().check("call").check_not(".run").run(code[0])
 
-    def test_cat_addmm(self):
+    def test_cat_addmm(self, device):
         def fn(a, b, c):
             return torch.cat(
                 [
@@ -753,15 +777,15 @@ class TestPatternMatcher(TestCase):
             )
 
         args = [
-            torch.randn(16, 16, device=GPU_TYPE),
-            torch.randn(16, 16, device=GPU_TYPE),
-            torch.randn(16, 16, device=GPU_TYPE),
+            torch.randn(16, 16, device=device),
+            torch.randn(16, 16, device=device),
+            torch.randn(16, 16, device=device),
         ]
         out, code = run_and_get_code(torch.compile(fn), *args)
         self.assertEqual(out, fn(*args))
         FileCheck().check("call").check_not(".run").run(code[0])
 
-    def test_cat_slice_cat_cuda(self):
+    def test_cat_slice_cat_cuda(self, device):
         def fn(a, b):
             cat_1 = torch.ops.aten.cat.default([a, b], 1)
             slice_1 = torch.ops.aten.slice.Tensor(cat_1, 0, 0, 9223372036854775807)
@@ -769,14 +793,14 @@ class TestPatternMatcher(TestCase):
             return torch.ops.aten.cat.default([cat_1, slice_2], 1)
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
-            torch.randn(2, 16, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
+            torch.randn(2, 16, device=device),
         ]
         common(self, fn, args, 1, 3)
 
         args = [
-            torch.randn(2, 8, device=GPU_TYPE),
-            torch.randn(2, 16, device=GPU_TYPE),
+            torch.randn(2, 8, device=device),
+            torch.randn(2, 16, device=device),
         ]
         torch._dynamo.reset()
         counters.clear()
@@ -796,21 +820,18 @@ class TestPatternMatcher(TestCase):
             return torch.ops.aten.cat.default([cat_1, slice_2], 1)
 
         args = [
-            torch.randn(2, 8, device=GPU_TYPE),
-            torch.randn(2, 16, device=GPU_TYPE),
+            torch.randn(2, 8, device=device),
+            torch.randn(2, 16, device=device),
         ]
         common(self, fn, args, 1, 3)
 
-    # called in test_gpu_cpp_wrapper
-    test_cat_slice_cat_xpu = test_cat_slice_cat_cuda
-
-    def test_pointless_view_pair(self):
+    def test_pointless_view_pair(self, device):
         def f(x):
             x = aten.view.default(x, [3, 5, 7])
             x = aten.view.default(x, [15, 7])
             return x
 
-        x = torch.randn(15, 7, device=GPU_TYPE)
+        x = torch.randn(15, 7, device=device)
         gm = make_fx(f)(x)
         self.assertEqual(count_calls(gm.graph), 2)
         joint_graph.joint_graph_passes(gm)
@@ -837,14 +858,14 @@ class TestPatternMatcher(TestCase):
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 0)
 
-    def test_pointless_view_pair_dynamic_shapes(self):
+    def test_pointless_view_pair_dynamic_shapes(self, device):
         def f(x):
             s1, s2 = x.shape
             x = aten.view.default(x, [-1])
             x = aten.view.default(x, [s1, s2])
             return x
 
-        x = torch.randn(15, 7, device=GPU_TYPE)
+        x = torch.randn(15, 7, device=device)
         torch._dynamo.decorators.mark_unbacked(x, 0)
 
         out = torch.compile(f, dynamic=True)(x)
@@ -852,13 +873,13 @@ class TestPatternMatcher(TestCase):
 
         self.assertEqual(counters["inductor"]["removed_pointless_view_pair"], 1)
 
-    def test_pointless_permute_pair(self):
+    def test_pointless_permute_pair(self, device):
         def f(x):
             x = aten.permute.default(x, [1, 0])
             x = aten.permute.default(x, [1, 0])
             return x
 
-        x = torch.randn(15, 7, device=GPU_TYPE)
+        x = torch.randn(15, 7, device=device)
         gm = make_fx(f)(x)
         self.assertEqual(count_calls(gm.graph), 2)
         joint_graph.joint_graph_passes(gm)
@@ -874,13 +895,13 @@ class TestPatternMatcher(TestCase):
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
 
-    def test_pointless_permute_pair_3d(self):
+    def test_pointless_permute_pair_3d(self, device):
         def f(x):
             x = aten.permute.default(x, [1, 0, 2])
             x = aten.permute.default(x, [1, 0, 2])
             return x
 
-        x = torch.randn(3, 5, 7, device=GPU_TYPE)
+        x = torch.randn(3, 5, 7, device=device)
         gm = make_fx(f)(x)
         self.assertEqual(count_calls(gm.graph), 2)
         joint_graph.joint_graph_passes(gm)
@@ -907,14 +928,19 @@ class TestPatternMatcher(TestCase):
         ],
     )
     def test_pointless_convert(
-        self, input_dtype, intermediate_dtype, emulate_precision_casts, expected_calls
+        self,
+        device,
+        input_dtype,
+        intermediate_dtype,
+        emulate_precision_casts,
+        expected_calls
     ):
         def fn(x):
             x = convert(x, intermediate_dtype)
             x = convert(x, input_dtype)
             return x
 
-        x = torch.randn(8, device=GPU_TYPE, dtype=input_dtype)
+        x = torch.randn(8, device=device, dtype=input_dtype)
         gm = make_fx(fn)(x)
         self.assertEqual(count_calls(gm.graph), 2)
         with inductor_config.patch(emulate_precision_casts=emulate_precision_casts):
@@ -926,7 +952,7 @@ class TestPatternMatcher(TestCase):
             x = convert(x, torch.float32)
             return x
 
-        x = torch.randn(8, device=GPU_TYPE, dtype=torch.float32)
+        x = torch.randn(8, device=device, dtype=torch.float32)
         gm = make_fx(fn_int)(x)
         self.assertEqual(count_calls(gm.graph), 2)
         joint_graph.joint_graph_passes(gm)
@@ -952,7 +978,7 @@ class TestPatternMatcher(TestCase):
             expected_rewrites,
         )
 
-    def test_reuse_conversion_across_views(self):
+    def test_reuse_conversion_across_views(self, device):
         def fn(x, lhs, lhs_t):
             x_bf16 = convert(x, torch.bfloat16)
             x_t_bf16 = convert(aten.permute.default(x, [0, 2, 1]), torch.bfloat16)
@@ -967,9 +993,9 @@ class TestPatternMatcher(TestCase):
             return out, out_t
 
         args = (
-            torch.randn(4, 5, 7, device=GPU_TYPE),
-            torch.randn(4, 3, 5, device=GPU_TYPE, dtype=torch.bfloat16),
-            torch.randn(4, 3, 7, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(4, 5, 7, device=device),
+            torch.randn(4, 3, 5, device=device, dtype=torch.bfloat16),
+            torch.randn(4, 3, 7, device=device, dtype=torch.bfloat16),
         )
         expected = fn(*args)
         gm = make_fx(fn, tracing_mode="fake")(*args)
@@ -986,7 +1012,7 @@ class TestPatternMatcher(TestCase):
         torch.testing.assert_close(gm(*args), expected)
 
     @inductor_config.patch(fallback_random=True)
-    def test_reuse_conversion_after_fallback_random_ordering(self):
+    def test_reuse_conversion_after_fallback_random_ordering(self, device):
         def fn(x):
             base = x.to(torch.bfloat16)
             first_random = torch.rand_like(x)
@@ -994,7 +1020,7 @@ class TestPatternMatcher(TestCase):
             second_random = torch.rand_like(x)
             return base.sum(), first_random, viewed.sum(), second_random
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         torch.manual_seed(0)
         expected = fn(x)
         counters.clear()
@@ -1006,13 +1032,13 @@ class TestPatternMatcher(TestCase):
 
     # Reuse is safe when at most one conversion storage reaches a graph output,
     # but must be skipped when both do to preserve output-output aliasing.
-    def test_reuse_conversion_allows_output_candidate_with_internal_base(self):
+    def test_reuse_conversion_allows_output_candidate_with_internal_base(self, device):
         def fn(x):
             base = convert(x, torch.bfloat16)
             viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             return aten.sum.default(base), viewed
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         expected = fn(x)
         gm = make_fx(fn, tracing_mode="fake")(x)
         self._run_reuse_dtype_conversions(
@@ -1020,13 +1046,13 @@ class TestPatternMatcher(TestCase):
         )
         torch.testing.assert_close(gm(x), expected)
 
-    def test_reuse_conversion_allows_output_base_with_internal_candidate(self):
+    def test_reuse_conversion_allows_output_base_with_internal_candidate(self, device):
         def fn(x):
             base = convert(x, torch.bfloat16)
             viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             return base, aten.sum.default(viewed)
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         expected = fn(x)
         gm = make_fx(fn, tracing_mode="fake")(x)
         self._run_reuse_dtype_conversions(
@@ -1034,39 +1060,39 @@ class TestPatternMatcher(TestCase):
         )
         torch.testing.assert_close(gm(x), expected)
 
-    def test_reuse_conversion_across_views_preserves_output_aliasing(self):
+    def test_reuse_conversion_across_views_preserves_output_aliasing(self, device):
         def fn(x):
             base = convert(x, torch.bfloat16)
             viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             return base, viewed
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         gm = make_fx(fn, tracing_mode="fake")(x)
         self._run_reuse_dtype_conversions(
             gm, expected_conversions=2, expected_rewrites=0
         )
 
-    def test_reuse_conversion_across_views_bails_on_set(self):
+    def test_reuse_conversion_across_views_bails_on_set(self, device):
         def fn(x):
             base = convert(x, torch.bfloat16)
             viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             aten.set_.default(x)
             return aten.sum.default(base), aten.sum.default(viewed)
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         gm = make_fx(fn, tracing_mode="fake")(x)
         self._run_reuse_dtype_conversions(
             gm, expected_conversions=2, expected_rewrites=0
         )
 
-    def test_reuse_conversion_across_views_invalid_view_replay(self):
+    def test_reuse_conversion_across_views_invalid_view_replay(self, device):
         def fn(x):
             base = convert(x, torch.bfloat16)
             viewed = convert(aten.view.default(x, [2, 4]), torch.bfloat16)
             return aten.sum.default(base), aten.sum.default(viewed)
 
         x = torch.empty_strided(
-            (2, 2, 2), (1, 2, 1), device=GPU_TYPE, dtype=torch.float32
+            (2, 2, 2), (1, 2, 1), device=device, dtype=torch.float32
         )
         expected = fn(x)
         gm = make_fx(fn, tracing_mode="fake")(x)
@@ -1075,13 +1101,13 @@ class TestPatternMatcher(TestCase):
         )
         torch.testing.assert_close(gm(x), expected)
 
-    def test_reuse_conversion_allows_different_intermediate_strides(self):
+    def test_reuse_conversion_allows_different_intermediate_strides(self, device):
         def fn(x):
             x_bf16 = convert(x, torch.bfloat16)
             x_t_bf16 = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             return aten.sum.default(x_bf16), aten.sum.default(x_t_bf16)
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         expected = fn(x)
         gm = make_fx(fn, tracing_mode="fake")(x)
         permuted_convert = next(
@@ -1097,7 +1123,7 @@ class TestPatternMatcher(TestCase):
             (7, 5),
             (5, 1),
             dtype=torch.bfloat16,
-            device=GPU_TYPE,
+            device=device,
         )
         self._run_reuse_dtype_conversions(
             gm, expected_conversions=1, expected_rewrites=1
@@ -1142,13 +1168,13 @@ class TestPatternMatcher(TestCase):
             ),
         ],
     )
-    def test_reuse_conversion_across_supported_views(self, view, input_shape):
+    def test_reuse_conversion_across_supported_views(self, device, view, input_shape):
         def fn(x):
             x_bf16 = convert(x, torch.bfloat16)
             viewed_bf16 = convert(view(x), torch.bfloat16)
             return aten.sum.default(x_bf16), aten.sum.default(viewed_bf16)
 
-        x = torch.randn(*input_shape, device=GPU_TYPE)
+        x = torch.randn(*input_shape, device=device)
         expected = fn(x)
         gm = make_fx(fn, tracing_mode="fake")(x)
         self._run_reuse_dtype_conversions(
@@ -1156,13 +1182,13 @@ class TestPatternMatcher(TestCase):
         )
         torch.testing.assert_close(gm(x), expected)
 
-    def test_reuse_conversion_across_views_symbolic_shapes(self):
+    def test_reuse_conversion_across_views_symbolic_shapes(self, device):
         def fn(x):
             x_bf16 = convert(x, torch.bfloat16)
             x_t_bf16 = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
             return aten.sum.default(x_bf16), aten.sum.default(x_t_bf16)
 
-        x = torch.randn(5, 7, device=GPU_TYPE)
+        x = torch.randn(5, 7, device=device)
         gm = make_fx(fn, tracing_mode="symbolic")(x)
         converted_permute = next(
             node
@@ -1183,7 +1209,7 @@ class TestPatternMatcher(TestCase):
 
     # Constant folding was explicitly turned off due to issue #108388
     # Turn it back on for test
-    def test_splitwithsizes_cat(self):
+    def test_splitwithsizes_cat(self, device):
         # Good case
         def fn(a):
             split_with_sizes = torch.ops.aten.split_with_sizes.default(a, [8, 24], 1)
@@ -1193,7 +1219,7 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
         ]
         common(self, fn, args, 1, 4)
 
@@ -1207,7 +1233,7 @@ class TestPatternMatcher(TestCase):
             return cat**2 + getitem_2
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1220,7 +1246,7 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1231,11 +1257,11 @@ class TestPatternMatcher(TestCase):
             return cat
 
         args = [
-            torch.randn(1, 8, device=GPU_TYPE),
+            torch.randn(1, 8, device=device),
         ]
         common(self, fn, args, 0, 0)
 
-    def test_cat_splitwithsizes(self):
+    def test_cat_splitwithsizes(self, device):
         # good case
         def fn(a, b, c):
             cat = torch.ops.aten.cat.default([a, b, c], 1)
@@ -1245,9 +1271,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
+            torch.randn(2, 2, device=device),
+            torch.randn(2, 3, device=device),
+            torch.randn(2, 5, device=device),
         ]
         common(self, fn, args, 1, 2)
 
@@ -1260,9 +1286,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes] + [cat**3]
 
         args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
+            torch.randn(2, 2, device=device),
+            torch.randn(2, 3, device=device),
+            torch.randn(2, 5, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1275,9 +1301,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(10, 2, device=GPU_TYPE),
-            torch.randn(10, 3, device=GPU_TYPE),
-            torch.randn(10, 5, device=GPU_TYPE),
+            torch.randn(10, 2, device=device),
+            torch.randn(10, 3, device=device),
+            torch.randn(10, 5, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1288,9 +1314,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
+            torch.randn(2, 2, device=device),
+            torch.randn(2, 3, device=device),
+            torch.randn(2, 5, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1303,13 +1329,13 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
+            torch.randn(2, 2, device=device),
+            torch.randn(2, 3, device=device),
+            torch.randn(2, 5, device=device),
         ]
         common(self, fn, args, 0, 0)
 
-    def test_cat_splitwithsizes_negative_dim(self):
+    def test_cat_splitwithsizes_negative_dim(self, device):
         # cat on dim=1, split on dim=-1 name the same axis on a 2D input:
         # the pair must be eliminated exactly as with positive dims (#196905).
         def fn(a, b, c):
@@ -1320,9 +1346,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(2, 2, device=GPU_TYPE),
-            torch.randn(2, 3, device=GPU_TYPE),
-            torch.randn(2, 5, device=GPU_TYPE),
+            torch.randn(2, 2, device=device),
+            torch.randn(2, 3, device=device),
+            torch.randn(2, 5, device=device),
         ]
         common(self, fn, args, 1, 2)
 
@@ -1346,9 +1372,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(2, 2, 4, device=GPU_TYPE),
-            torch.randn(2, 3, 4, device=GPU_TYPE),
-            torch.randn(2, 5, 4, device=GPU_TYPE),
+            torch.randn(2, 2, 4, device=device),
+            torch.randn(2, 3, 4, device=device),
+            torch.randn(2, 5, 4, device=device),
         ]
         common(self, fn, args, 1, 2)
 
@@ -1363,9 +1389,9 @@ class TestPatternMatcher(TestCase):
             return [s**2 for s in split_with_sizes]
 
         args = [
-            torch.randn(4, 0, 2, device=GPU_TYPE),
-            torch.randn(4, 0, 3, device=GPU_TYPE),
-            torch.randn(4, 0, 5, device=GPU_TYPE),
+            torch.randn(4, 0, 2, device=device),
+            torch.randn(4, 0, 3, device=device),
+            torch.randn(4, 0, 5, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1376,8 +1402,8 @@ class TestPatternMatcher(TestCase):
             return torch.ops.aten.split_with_sizes.default(cat, [0, 0], 0)
 
         args = [
-            torch.empty(0, device=GPU_TYPE),
-            torch.empty(0, device=GPU_TYPE),
+            torch.empty(0, device=device),
+            torch.empty(0, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1388,9 +1414,9 @@ class TestPatternMatcher(TestCase):
             return torch.split_with_sizes(cat, [2, 3, 5])
 
         args = [
-            torch.randn(2, device=GPU_TYPE),
-            torch.randn(3, device=GPU_TYPE),
-            torch.randn(5, device=GPU_TYPE),
+            torch.randn(2, device=device),
+            torch.randn(3, device=device),
+            torch.randn(5, device=device),
         ]
         common(self, fn, args, 1, 2)
 
@@ -1402,12 +1428,12 @@ class TestPatternMatcher(TestCase):
             return torch.ops.aten.split_with_sizes.default(cat, [0, 0], -1)
 
         args = [
-            torch.empty(0, device=GPU_TYPE),
-            torch.empty(2, 0, device=GPU_TYPE),
+            torch.empty(0, device=device),
+            torch.empty(2, 0, device=device),
         ]
         common(self, fn, args, 0, 0)
 
-    def test_splitwithsizes_cat_negative_dim(self):
+    def test_splitwithsizes_cat_negative_dim(self, device):
         # the sibling direction: split on dim=1, cat on dim=-1 is the same
         # axis and must pass through the same as positive dims (#196905).
         def fn(a):
@@ -1418,7 +1444,7 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
         ]
         common(self, fn, args, 1, 4)
 
@@ -1441,7 +1467,7 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(2, 32, device=GPU_TYPE),
+            torch.randn(2, 32, device=device),
         ]
         common(self, fn, args, 0, 0)
 
@@ -1455,11 +1481,11 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.empty(0, device=GPU_TYPE),
+            torch.empty(0, device=device),
         ]
         common(self, fn, args, 0, 0)
 
-    def test_splitwithsizes_cat_omitted_dim(self):
+    def test_splitwithsizes_cat_omitted_dim(self, device):
         # dim defaults to 0 for both ops and aot autograd does not fill in
         # defaults, so an omitted dim traces to a different arity. Both sides
         # omitted must collapse exactly like the explicit case.
@@ -1471,7 +1497,7 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(32, 2, device=GPU_TYPE),
+            torch.randn(32, 2, device=device),
         ]
         common(self, fn, args, 1, 4)
 
@@ -1506,12 +1532,12 @@ class TestPatternMatcher(TestCase):
             return cat**2
 
         args = [
-            torch.randn(32, 32, device=GPU_TYPE),
+            torch.randn(32, 32, device=device),
         ]
         common(self, fn, args, 0, 0)
 
     @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_with_mutation(self):
+    def test_match_with_mutation(self, device):
         counter = 0
         test_pass = PatternMatcherPass(pass_name="test")
 
@@ -1544,7 +1570,7 @@ class TestPatternMatcher(TestCase):
 
         def fn3(x, y):
             a = torch.sin(x)
-            with torch.autocast(GPU_TYPE):
+            with torch.autocast(torch.device(device).type):
                 b = torch.add(x, a)
             return b
 
@@ -1561,8 +1587,8 @@ class TestPatternMatcher(TestCase):
             return b
 
         args = [
-            torch.randn(5, 5, device=GPU_TYPE),
-            torch.randn(5, 5, device=GPU_TYPE),
+            torch.randn(5, 5, device=device),
+            torch.randn(5, 5, device=device),
         ]
 
         with (
@@ -1587,11 +1613,11 @@ class TestPatternMatcher(TestCase):
                 self.assertEqual(counter, int(fn is fn0))
                 torch.testing.assert_close(actual, expected)
 
-    def test_unfuse_bias_addmm(self):
+    def test_unfuse_bias_addmm(self, device):
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         @torch.compile()
@@ -1619,9 +1645,8 @@ class TestPatternMatcher(TestCase):
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
     @parametrize("op", (torch.addmm, torch.baddbmm))
-    @parametrize("device", ("cuda", "xpu", "mps"))
     @parametrize("beta", (0, 1))
-    def test_unfuse_bias_zero_beta(self, op, device, beta):
+    def test_unfuse_bias_zero_beta(self, device, op, beta):
         def fn(inp, a, b):
             return op(inp, a, b, beta=beta).relu()
 
@@ -1637,11 +1662,11 @@ class TestPatternMatcher(TestCase):
             # beta == 0 stays fused so the lowering drops the ignored input.
             self.assertEqual(patterns.apply(gm), int(beta != 0))
 
-    def test_unfuse_broadcast_bias_baddbmm(self):
+    def test_unfuse_broadcast_bias_baddbmm(self, device):
         args = [
-            torch.randn(4, 1, 8, device=GPU_TYPE),
-            torch.randn(4, 6, 5, device=GPU_TYPE),
-            torch.randn(4, 5, 8, device=GPU_TYPE),
+            torch.randn(4, 1, 8, device=device),
+            torch.randn(4, 6, 5, device=device),
+            torch.randn(4, 5, 8, device=device),
         ]
 
         @torch.compile()
@@ -1675,11 +1700,11 @@ class TestPatternMatcher(TestCase):
             "extern_kernels.bmm("
         ).run(code[0])
 
-    def test_unfuse_broadcast_bias_baddbmm_alpha_beta(self):
+    def test_unfuse_broadcast_bias_baddbmm_alpha_beta(self, device):
         args = [
-            torch.randn(4, 1, 8, device=GPU_TYPE),
-            torch.randn(4, 6, 5, device=GPU_TYPE),
-            torch.randn(4, 5, 8, device=GPU_TYPE),
+            torch.randn(4, 1, 8, device=device),
+            torch.randn(4, 6, 5, device=device),
+            torch.randn(4, 5, 8, device=device),
         ]
 
         @torch.compile()
@@ -1697,11 +1722,11 @@ class TestPatternMatcher(TestCase):
             "extern_kernels.bmm("
         ).run(code[0])
 
-    def test_preserve_accumulator_addmm_with_pointwise(self):
+    def test_preserve_accumulator_addmm_with_pointwise(self, device):
         args = [
-            torch.randn(10, 20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(10, 20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         @torch.compile()
@@ -1715,30 +1740,30 @@ class TestPatternMatcher(TestCase):
         )
         FileCheck().check("extern_kernels.addmm(").run(code[0])
 
-    def test_unfuse_same_shape_leaf_bias_addmm(self):
+    def test_unfuse_same_shape_leaf_bias_addmm(self, device):
         class Mod(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.bias = torch.nn.Parameter(torch.randn(10, 20, device=GPU_TYPE))
+                self.bias = torch.nn.Parameter(torch.randn(10, 20, device=device))
 
             def forward(self, a, b):
                 return (torch.mm(a, b) + self.bias).relu()
 
         mod = Mod()
         args = [
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         actual, (code) = run_and_get_code(torch.compile(mod), args[0], args[1])
         self.assertEqual(actual, mod(*args))
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
-    def test_unfuse_expanded_bias_addmm(self):
+    def test_unfuse_expanded_bias_addmm(self, device):
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         @torch.compile()
@@ -1753,7 +1778,7 @@ class TestPatternMatcher(TestCase):
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
     @parametrize("inplace", [False, True])
-    def test_accumulator_addmm_loop_does_not_delay_pointwise(self, inplace):
+    def test_accumulator_addmm_loop_does_not_delay_pointwise(self, device, inplace):
         def fn(x, ws):
             buf = torch.zeros_like(x)
             for w in ws:
@@ -1765,8 +1790,8 @@ class TestPatternMatcher(TestCase):
             return buf
 
         args = [
-            torch.randn(32, 32, device=GPU_TYPE),
-            [torch.randn(32, 32, device=GPU_TYPE) for _ in range(3)],
+            torch.randn(32, 32, device=device),
+            [torch.randn(32, 32, device=device) for _ in range(3)],
         ]
 
         actual, (code) = run_and_get_code(torch.compile(fn), args[0], args[1])
@@ -1781,11 +1806,11 @@ class TestPatternMatcher(TestCase):
             "keep_addmm_fused_for_half_dtypes": True,
         }
     )
-    def test_unfuse_bias_addmm_half_dtypes(self, dtype):
+    def test_unfuse_bias_addmm_half_dtypes(self, device, dtype):
         args = [
-            torch.randn(20, device=GPU_TYPE, dtype=dtype),
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
+            torch.randn(20, device=device, dtype=dtype),
+            torch.randn(10, 15, device=device, dtype=dtype),
+            torch.randn(15, 20, device=device, dtype=dtype),
         ]
 
         # addmm with pointwise consumer should not be unfused for half dtypes
@@ -1804,11 +1829,11 @@ class TestPatternMatcher(TestCase):
             "keep_addmm_fused_for_half_dtypes": False,
         }
     )
-    def test_unfuse_bias_addmm_half_dtypes_when_flag_disabled(self, dtype):
+    def test_unfuse_bias_addmm_half_dtypes_when_flag_disabled(self, device, dtype):
         args = [
-            torch.randn(20, device=GPU_TYPE, dtype=dtype),
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
+            torch.randn(20, device=device, dtype=dtype),
+            torch.randn(10, 15, device=device, dtype=dtype),
+            torch.randn(15, 20, device=device, dtype=dtype),
         ]
 
         @torch.compile()
@@ -1825,7 +1850,7 @@ class TestPatternMatcher(TestCase):
             "keep_addmm_fused_for_half_dtypes": True,
         }
     )
-    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast_numerics(self, dtype):
+    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast_numerics(self, device, dtype):
         # Verify that unfusing a narrowing-cast bias produces results whose
         # RMSE vs fp64 stays within 3x of eager's RMSE (the torchbench
         # accuracy check threshold for half dtypes).
@@ -1838,7 +1863,7 @@ class TestPatternMatcher(TestCase):
                     [torch.nn.Linear(256, 256) for _ in range(8)]
                 )
                 for l in self.linears:
-                    l.bias.data = torch.randn(256, device=GPU_TYPE) * 0.01 + 1.0
+                    l.bias.data = torch.randn(256, device=device) * 0.01 + 1.0
                     l.weight.data *= 0.1
 
             def forward(self, x):
@@ -1846,14 +1871,14 @@ class TestPatternMatcher(TestCase):
                     x = l(x) + x  # residual add is pointwise use
                 return x
 
-        model = Model().to(GPU_TYPE)
-        x = torch.randn(32, 256, device=GPU_TYPE)
+        model = Model().to(device)
+        x = torch.randn(32, 256, device=device)
 
         def rmse(a, b):
             return torch.sqrt(torch.mean((a.float() - b.float()) ** 2)).item()
 
         # fp64 ground truth
-        model_fp64 = Model().double().to(GPU_TYPE)
+        model_fp64 = Model().double().to(device)
         model_fp64.load_state_dict(
             {k: v.double() for k, v in model.state_dict().items()}
         )
@@ -1861,13 +1886,13 @@ class TestPatternMatcher(TestCase):
             fp64_ref = model_fp64(x.double())
 
         # Eager under AMP
-        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
+        with torch.no_grad(), torch.autocast(torch.device(device).type, dtype=dtype):
             eager_out = model(x)
 
         # Compiled under AMP
         torch._dynamo.reset()
         compiled = torch.compile(model)
-        with torch.no_grad(), torch.autocast(GPU_TYPE, dtype=dtype):
+        with torch.no_grad(), torch.autocast(torch.device(device).type, dtype=dtype):
             compiled_out = compiled(x)
 
         eager_err = rmse(fp64_ref, eager_out)
@@ -1875,12 +1900,12 @@ class TestPatternMatcher(TestCase):
         # compiled should not be significantly worse than eager
         self.assertLessEqual(compiled_err, 3.0 * eager_err + 1e-4)
 
-    def test_addmm_alpha_beta_with_pointwise(self):
+    def test_addmm_alpha_beta_with_pointwise(self, device):
         # Test that addmm with alpha/beta != 1 is unfused correctly with pointwise ops
         # See https://github.com/pytorch/pytorch/issues/167313
-        x = torch.rand(2, device=GPU_TYPE)
-        a = torch.rand(2, 3, device=GPU_TYPE)
-        b = torch.rand(3, 2, device=GPU_TYPE)
+        x = torch.rand(2, device=device)
+        a = torch.rand(2, 3, device=device)
+        b = torch.rand(3, 2, device=device)
 
         def f(x, a, b):
             return torch.nn.functional.relu(torch.addmm(x, a, b, alpha=0.8, beta=0.2))
@@ -1920,17 +1945,20 @@ class TestPatternMatcher(TestCase):
             "max_autotune_gemm_backends": "TRITON",
         }
     )
-    @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
-    def test_original_aten_preserved_split_addmm(self):
+    @unittest.skipUnless(has_triton(), "Triton not available")
+    def test_original_aten_preserved_split_addmm(self, device):
+        if not is_big_gpu(torch.device(device)):
+            self.skipTest("templates require big gpu")
+
         # bias addmm -> elementwise should be decomposed into
         # mm -> add -> elementwise.
         def fn(x, y, z):
             return torch.addmm(z, x, y).sin()
 
         args = [
-            torch.randn(16, 24, device=GPU_TYPE),
-            torch.randn(24, 32, device=GPU_TYPE),
-            torch.randn(32, device=GPU_TYPE),
+            torch.randn(16, 24, device=device),
+            torch.randn(24, 32, device=device),
+            torch.randn(32, device=device),
         ]
 
         counters.clear()
@@ -1946,14 +1974,14 @@ class TestPatternMatcher(TestCase):
         ).run(code[0])
 
     @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations1(self):
+    def test_match_equivalent_function_invocations1(self, device):
         counter = 0
         test_pass = PatternMatcherPass()
 
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         def f0(inp, a, b):
@@ -2003,14 +2031,14 @@ class TestPatternMatcher(TestCase):
                 FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
     @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_replace_by_example_in_pre_grad(self):
+    def test_replace_by_example_in_pre_grad(self, device):
         counter = 0
         test_pass = PatternMatcherPass()
 
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         def fn(inp, a, b):
@@ -2049,14 +2077,14 @@ class TestPatternMatcher(TestCase):
             self.assertEqual(counter, 1)
             self.assertEqual(actual, expected)
 
-    def test_addmm_dtype_mismatch(self):
-        a = torch.nn.Linear(1024, 1024, bias=False).to(GPU_TYPE)
+    def test_addmm_dtype_mismatch(self, device):
+        a = torch.nn.Linear(1024, 1024, bias=False).to(device)
         a = a.to(dtype=torch.float16)
 
-        w = torch.randn(1024, 1024, device=GPU_TYPE)
+        w = torch.randn(1024, 1024, device=device)
 
         def func():
-            x = torch.ones(1024, 1024, device=GPU_TYPE, dtype=torch.float16)
+            x = torch.ones(1024, 1024, device=device, dtype=torch.float16)
             x = a(x)
             x = x + w
             return x
@@ -2065,38 +2093,38 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(actual, func())
         FileCheck().check_not("addmm").run(code[0])
 
-    def test_replace_mul_zero(self):
+    def test_replace_mul_zero(self, device):
         def test(x, y):
             return x + (y * 0)
 
         # For integer dtypes, x * 0 is uniformly 0, so the multiply is folded
         # away entirely and no kernel needs to run.
-        xi = torch.randint(0, 10, [256], device=GPU_TYPE)
-        yi = torch.randint(0, 10, [256], device=GPU_TYPE)
+        xi = torch.randint(0, 10, [256], device=device)
+        yi = torch.randint(0, 10, [256], device=device)
         out, code = run_and_get_code(torch.compile(test), xi, yi)
         FileCheck().check_not(".run").run(code[0])
         self.assertEqual(out, test(xi, yi))
 
         # For floating point dtypes, x * 0 must NOT be folded to 0: nan * 0 == nan
         # and (+/-inf) * 0 == nan, so the multiply has to run to match eager.
-        xf = torch.rand([8], device=GPU_TYPE)
+        xf = torch.rand([8], device=device)
         yf = torch.tensor(
             [float("nan"), float("inf"), float("-inf"), 0.0, 1.0, -1.0, 2.0, -3.0],
-            device=GPU_TYPE,
+            device=device,
         )
         out, code = run_and_get_code(torch.compile(test), xf, yf)
         FileCheck().check(".run").run(code[0])
         self.assertEqual(out, test(xf, yf))
 
     @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations2(self):
+    def test_match_equivalent_function_invocations2(self, device):
         counter = 0
         test_pass = PatternMatcherPass()
 
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         def f0(inp, a, b):
@@ -2135,14 +2163,14 @@ class TestPatternMatcher(TestCase):
                 torch.testing.assert_close(actual, expected)
 
     @inductor_config.patch(fx_graph_remote_cache=False)
-    def test_match_equivalent_function_invocations3(self):
+    def test_match_equivalent_function_invocations3(self, device):
         counter = 0
         test_pass = PatternMatcherPass()
 
         args = [
-            torch.randn(20, device=GPU_TYPE),
-            torch.randn(10, 15, device=GPU_TYPE),
-            torch.randn(15, 20, device=GPU_TYPE),
+            torch.randn(20, device=device),
+            torch.randn(10, 15, device=device),
+            torch.randn(15, 20, device=device),
         ]
 
         def f0(inp, a, b):
@@ -2182,7 +2210,7 @@ class TestPatternMatcher(TestCase):
                 self.assertEqual(counter, 1)
                 torch.testing.assert_close(actual, expected)
 
-    def test_mutation_op_matching(self):
+    def test_mutation_op_matching(self, device):
         def check(type, func_name, args, kwargs, expect=True):
             if type not in ["call_function", "call_method"]:
                 raise AssertionError
@@ -2203,7 +2231,7 @@ class TestPatternMatcher(TestCase):
         check(
             "call_function",
             torch.amp.autocast_mode._enter_autocast,
-            (GPU_TYPE, None, True, None),
+            (torch.device(device).type, None, True, None),
             {},
         )
         check("call_function", torch.amp.autocast_mode._exit_autocast, (None,), {})
@@ -2250,11 +2278,11 @@ class TestPatternMatcher(TestCase):
             expect=False,
         )
 
-    def test_fwd_only_generate_original_aten_meta(self):
+    def test_fwd_only_generate_original_aten_meta(self, device):
         def f(x):
             return torch.ops.aten.sigmoid(x)
 
-        sample_input = torch.randn(3, 5, device=GPU_TYPE)
+        sample_input = torch.randn(3, 5, device=device)
         gm_with_meta = fwd_only(f, args=[sample_input])
         sigmoid_nodes = gm_with_meta.graph.find_nodes(
             op="call_function", target=torch.ops.aten.sigmoid.default
@@ -2262,13 +2290,13 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(len(sigmoid_nodes), 1)
         self.assertTrue("original_aten" in sigmoid_nodes[0].meta)
 
-    def test_fwd_only_uses_get_decomp_fn(self):
+    def test_fwd_only_uses_get_decomp_fn(self, device):
         """fwd_only traces the pattern graph using the table from get_decomp_fn."""
 
         def fn(x):
             return F.gelu(x)
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
 
         # Default: gelu decomposes into erf/mul/add primitives.
         gm = fwd_only(fn, args=[x])
@@ -2284,7 +2312,7 @@ class TestPatternMatcher(TestCase):
         self.assertIn(aten.gelu.default, targets_nodec)
         self.assertNotIn(aten.erf.default, targets_nodec)
 
-    def test_register_replacement_get_decomp_fn(self):
+    def test_register_replacement_get_decomp_fn(self, device):
         """A pattern registered with get_decomp_fn matches graphs traced with
         the same decomposition table, and does not match graphs traced with a
         different one."""
@@ -2295,7 +2323,7 @@ class TestPatternMatcher(TestCase):
         def gelu_double(x):
             return F.gelu(x) * 2.0
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
 
         # Pattern traced without decompositions: stored as aten.gelu.default.
         my_patterns = PatternMatcherPass()
@@ -2317,7 +2345,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(my_patterns.apply(gm_decomposed.graph), 0)
 
     @inductor_config.patch(is_predispatch=True)
-    def test_remove_noop_pass_with_remove_passes(self):
+    def test_remove_noop_pass_with_remove_passes(self, device):
         def fn_with_noop(x):
             batch_size, dim = x.shape
             y = x.view(batch_size, dim)
@@ -2333,7 +2361,6 @@ class TestPatternMatcher(TestCase):
                     count += 1
             return count
 
-        device = GPU_TYPE if HAS_GPU else "cpu"
         input_tensor = torch.randn(8, 16, device=device)
 
         with inductor_config.patch(remove_pre_grad_passes=None):
@@ -2383,7 +2410,7 @@ class TestPatternMatcher(TestCase):
             ),
         )
 
-    def test_empty_like_pattern_matching(self):
+    def test_empty_like_pattern_matching(self, device):
         def pattern(x):
             y = torch.empty(x.shape, device=x.device, dtype=x.dtype)
             z = y * 2
@@ -2393,7 +2420,7 @@ class TestPatternMatcher(TestCase):
             return x * 3
 
         my_patterns = PatternMatcherPass()
-        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
+        inputs = [torch.randn(4, 4, device=device)]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
         count = 0
@@ -2407,7 +2434,7 @@ class TestPatternMatcher(TestCase):
             return x * 3
 
         my_patterns = PatternMatcherPass()
-        inputs = [torch.randn(4, 4, device=GPU_TYPE)]
+        inputs = [torch.randn(4, 4, device=device)]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
         def fn(x):
@@ -2415,7 +2442,7 @@ class TestPatternMatcher(TestCase):
             z = y * 2
             return x + z
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, fullgraph=True, options={"post_grad_custom_post_pass": custom_pass}
@@ -2425,7 +2452,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(result, x * 3)
         self.assertEqual(count, 1)
 
-    def test_register_replacement_single_tensor_input(self):
+    def test_register_replacement_single_tensor_input(self, device):
         def pattern(x):
             return x + 1
 
@@ -2435,7 +2462,7 @@ class TestPatternMatcher(TestCase):
         my_patterns = PatternMatcherPass()
 
         # Single tensor should fail fast instead of reaching tracing logic.
-        example_input = torch.randn(4, 4, device=GPU_TYPE, requires_grad=True)
+        example_input = torch.randn(4, 4, device=device, requires_grad=True)
         with self.assertRaisesRegex(
             TypeError,
             f"example_inputs must be a list or tuple, got {type(example_input)}",
@@ -2453,7 +2480,7 @@ class TestPatternMatcher(TestCase):
                 node.meta["_numeric_debug_handle"] = 42
                 node.meta["custom"] = {"test_key": "test_value"}
 
-    def test_metadata_propagation_register_replacement(self):
+    def test_metadata_propagation_register_replacement(self, device):
         """Verify metadata from matched nodes transfers to replacement nodes."""
 
         def pattern(x, y):
@@ -2464,8 +2491,8 @@ class TestPatternMatcher(TestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
@@ -2478,15 +2505,15 @@ class TestPatternMatcher(TestCase):
         def fn(x, y):
             return x + y
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
         )
         compiled_fn(x, y)
 
-    def test_metadata_propagation_register_replacement_multinode(self):
+    def test_metadata_propagation_register_replacement_multinode(self, device):
         """Verify metadata propagation for multi-node patterns."""
 
         def pattern(x, y):
@@ -2498,8 +2525,8 @@ class TestPatternMatcher(TestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
@@ -2511,15 +2538,15 @@ class TestPatternMatcher(TestCase):
             tmp = x + y
             return tmp * 2
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
         )
         compiled_fn(x, y)
 
-    def test_metadata_propagation_graph_pattern_replace_by_example(self):
+    def test_metadata_propagation_graph_pattern_replace_by_example(self, device):
         """Verify metadata propagation for replace_by_example (single-node match)."""
 
         test_pass = PatternMatcherPass()
@@ -2542,15 +2569,15 @@ class TestPatternMatcher(TestCase):
         def fn(x, y):
             return x + y
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
         )
         compiled_fn(x, y)
 
-    def test_replace_by_example_returns_inserted_nodes(self):
+    def test_replace_by_example_returns_inserted_nodes(self, device):
         test_pass = PatternMatcherPass()
         replacement_targets = []
 
@@ -2576,8 +2603,8 @@ class TestPatternMatcher(TestCase):
         def fn(x, y):
             return x + y
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
@@ -2585,7 +2612,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(compiled_fn(x, y), x * y + y)
         self.assertEqual(replacement_targets, [aten.mul.Tensor, aten.add.Tensor])
 
-    def test_metadata_propagation_replace_by_example_multinode(self):
+    def test_metadata_propagation_replace_by_example_multinode(self, device):
         """Verify metadata propagation for replace_by_example with a multi-node
         match.  The output node should inherit metadata from the matched output
         node via replace_with_graph's replace() inner function."""
@@ -2614,16 +2641,16 @@ class TestPatternMatcher(TestCase):
         def fn(x, y, z):
             return (x + y) * z
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
-        z = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
+        z = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
         )
         compiled_fn(x, y, z)
 
-    def test_metadata_propagation_lowering_pattern(self):
+    def test_metadata_propagation_lowering_pattern(self, device):
         """Verify metadata propagation for LoweringPatternEntry.apply.
 
         LoweringPatternEntry uses _transfer_meta to copy _COPY_META_FIELDS
@@ -2659,8 +2686,8 @@ class TestPatternMatcher(TestCase):
         def fn(x, y):
             return x + y
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         compiled_fn = torch.compile(
             fn, options={"post_grad_custom_post_pass": custom_pass}
@@ -2671,6 +2698,7 @@ class TestPatternMatcher(TestCase):
 
 @instantiate_parametrized_tests
 class TestPatternMatcherGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_mixed_mm_cpu(self):
         def fn(a, b):
@@ -3990,6 +4018,7 @@ class TestPatternMatcherGeneric(TestCase):
 
 @unittest.skipUnless(TEST_MPS, "requires MPS")
 class TestPatternMatcherOnlyMPS(TestCase):
+    hw_classification = HardwareClassification.MPS
 
     def test_addmm_fusion_extra_check_without_beta_kwarg(self):
         graph = torch.fx.Graph()
@@ -4024,6 +4053,7 @@ class TestPatternMatcherOnlyMPS(TestCase):
 @instantiate_parametrized_tests
 @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
 class TestPatternMatcherOnlyXPU(TestCase):
+    hw_classification = HardwareClassification.XPU
 
     @parametrize("dtype", [torch.bfloat16, torch.float16])
     @inductor_config.patch(
@@ -4054,10 +4084,10 @@ class TestPatternMatcherOnlyXPU(TestCase):
 
 @inductor_config.patch(fx_graph_cache=False)
 class TestPatternMatcherLogging(LoggingTestCase):
-    device_type = GPU_TYPE
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @make_logging_test()
-    def test_pattern_match_debug_output(self, records):
+    def test_pattern_match_debug_output(self, device, records):
         def pattern(x, y):
             return x + y
 
@@ -4066,8 +4096,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
@@ -4077,8 +4107,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
         def fn(x, y):
             return x + y
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         with unittest.mock.patch.dict(
             os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "add"}
@@ -4096,7 +4126,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         self.assertIn("add(arg0_1, arg1_1)", specific_record.getMessage())
 
     @make_logging_test()
-    def test_failed_match_constant_args_format_string(self, records):
+    def test_failed_match_constant_args_format_string(self, device, records):
         def pattern(x):
             return x + 1
 
@@ -4105,7 +4135,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(pattern, replacement, inputs, fwd_only, my_patterns)
 
@@ -4115,7 +4145,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         def fn(x):
             return x + 2
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
 
         with unittest.mock.patch.dict(
             os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "add"}
@@ -4133,7 +4163,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         )
 
     @make_logging_test()
-    def test_pattern_match_debug_multiple_nodes(self, records):
+    def test_pattern_match_debug_multiple_nodes(self, device, records):
         def pattern_add(x, y):
             return x + y
 
@@ -4148,8 +4178,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(
             pattern_add, replacement_add, inputs, fwd_only, my_patterns
@@ -4164,8 +4194,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
         def fn(x, y):
             return (x + y) + (x - y)
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         # Debug both "add" and "sub" nodes
         with unittest.mock.patch.dict(
@@ -4180,7 +4210,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         self.assertTrue(self.hasRecord(records, "Specific pattern match: sub"))
 
     @make_logging_test()
-    def test_pattern_match_debug_all_nodes(self, records):
+    def test_pattern_match_debug_all_nodes(self, device, records):
         def pattern_add(x, y):
             return x + y
 
@@ -4195,8 +4225,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         my_patterns = PatternMatcherPass()
         inputs = [
-            torch.randn(4, 4, device=GPU_TYPE),
-            torch.randn(4, 4, device=GPU_TYPE),
+            torch.randn(4, 4, device=device),
+            torch.randn(4, 4, device=device),
         ]
         register_replacement(
             pattern_add, replacement_add, inputs, fwd_only, my_patterns
@@ -4211,8 +4241,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
         def fn(x, y):
             return (x + y) + (x - y)
 
-        x = torch.randn(4, 4, device=GPU_TYPE)
-        y = torch.randn(4, 4, device=GPU_TYPE)
+        x = torch.randn(4, 4, device=device)
+        y = torch.randn(4, 4, device=device)
 
         with unittest.mock.patch.dict(
             os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "all"}
@@ -4224,7 +4254,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         self.assertTrue(self.hasRecord(records, "Specific pattern match: add"))
         self.assertTrue(self.hasRecord(records, "Specific pattern match: sub"))
 
-    def test_gumbel_max_trick(self):
+    def test_gumbel_max_trick(self, device):
         counters.clear()
 
         @torch.compile
@@ -4237,7 +4267,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
         N = 10
         temperature = 0.8
         row = (
-            torch.arange(1, N + 1, dtype=torch.float, device=GPU_TYPE).log()
+            torch.arange(1, N + 1, dtype=torch.float, device=device).log()
             * temperature
         )
         expected_distribution = []
@@ -4263,7 +4293,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
         self.assertTrue(counters["inductor"]["apply_gumbel_max_trick"] == 1)
 
-    def test_per_pattern_counter(self):
+    def test_per_pattern_counter(self, device):
         """Test that per-pattern counters track individual pattern matches"""
         with unittest.mock.patch.dict(
             os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "1"}
@@ -4273,8 +4303,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
             def fn(x, y):
                 return torch.bmm(x, y)
 
-            x = torch.randn(4, 10, 10, device=GPU_TYPE)
-            y = torch.randn(4, 10, 10, device=GPU_TYPE)
+            x = torch.randn(4, 10, 10, device=device)
+            y = torch.randn(4, 10, 10, device=device)
 
             compiled = torch.compile(fn)
             compiled(x, y)
@@ -4287,7 +4317,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
             self.assertIn("CallFunction_aten.bmm.default", per_pattern)
             self.assertEqual(per_pattern["CallFunction_aten.bmm.default"], 1)
 
-    def test_per_pattern_counter_accumulation(self):
+    def test_per_pattern_counter_accumulation(self, device):
         """Test that per-pattern counters accumulate across compilations"""
         with unittest.mock.patch.dict(
             os.environ, {"TORCHINDUCTOR_PATTERN_MATCH_DEBUG": "1"}
@@ -4296,8 +4326,8 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
             counters.clear()
 
-            x = torch.randn(2, 10, 10, device=GPU_TYPE)
-            y = torch.randn(2, 10, 10, device=GPU_TYPE)
+            x = torch.randn(2, 10, 10, device=device)
+            y = torch.randn(2, 10, 10, device=device)
 
             def fn1(a, b):
                 return torch.bmm(a, b)
@@ -4326,6 +4356,7 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
 @inductor_config.patch(fx_graph_cache=False)
 class TestPatternMatcherLoggingGeneric(LoggingTestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_list_tensor_pattern_replacement(self):
         with torch.library._scoped_library("_test_pm_list", "FRAGMENT") as lib:
@@ -4504,6 +4535,18 @@ class TestPatternMatcherLoggingGeneric(LoggingTestCase):
             self.assertIn(torch.ops._test_pm.replacement_op.default, op_targets)
 
 
+instantiate_device_type_tests(
+    TestPatternMatcher, globals(), except_for="cpu", allow_xpu=True, allow_mps=True,
+)
+instantiate_device_type_tests(
+    TestPatternMatcherLogging,
+    globals(),
+    except_for="cpu",
+    allow_xpu=True,
+    allow_mps=True,
+)
+
+
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU:
+    if IS_LINUX and has_triton():
         run_tests()
