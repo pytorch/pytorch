@@ -236,6 +236,34 @@ def find_coalesced_var(
     return None
 
 
+def find_unmergeable_vars(
+    norm_read_writes: "FusedNormalizedReadsWrites",
+) -> OrderedSet[sympy.Symbol]:
+    """
+    Find index vars that some address can't iterate as one dim with the next outer
+    index var, i.e. the address is not affine in `outer * range(var) + var`. A tiling
+    that merges them has to recover both vars with a div/mod by range(var).
+    """
+    var_ranges = norm_read_writes.var_ranges
+    addrs = [*norm_read_writes.reads, *norm_read_writes.writes]
+    zeros = dict.fromkeys(var_ranges, 0)
+    # size-1 vars are always 0, so they don't separate their neighbours
+    index_vars = [v for v in norm_read_writes.index_vars if var_ranges[v] != 1]
+    out: OrderedSet[sympy.Symbol] = OrderedSet()
+    for outer, var in itertools.pairwise(index_vars):
+        outer_step = {**zeros, outer: 1}
+        inner_end = {**zeros, var: var_ranges[var]}
+        try:
+            if any(
+                sympy_subs(addr, outer_step) != sympy_subs(addr, inner_end)
+                for addr in addrs
+            ):
+                out.add(var)
+        except (ZeroDivisionError, TypeError):
+            out.add(var)
+    return out
+
+
 def has_indirect_access(memory_expr: sympy.Expr) -> bool:
     """
     Check if this memory expression has any indirect indexing.
@@ -748,7 +776,8 @@ def _analyze_memory_coalescing(
             log,
             "Coalesce tiling analysis failed, using default tiling: %s: %s",
             type(e).__name__,
-            str(e),
+            # warning_once caches its args; keep the key bounded
+            str(e)[:200],
             exc_info=True,
         )
         torch._logging.trace_structured(
