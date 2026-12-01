@@ -18,6 +18,16 @@ from ..virtualized import V
 from .mm_common import load_kernel_template
 
 
+def _generate(template, num_warps=4, **kwargs):
+    # select_algorithm only disables fp fusion when emulate_precision_casts is off.
+    return template.generate(
+        num_stages=1,
+        num_warps=num_warps,
+        triton_meta={"enable_fp_fusion": False},
+        **kwargs,
+    ).output_node()
+
+
 @SymbolicGridFn
 def cuda_native_sum_grid(*args, min):
     meta = args[-1]
@@ -93,29 +103,24 @@ def cuda_dynamic_sum(x, keepdims, dtype):
         BRANCHES=branches,
         ACC_TYPE="tl.float64" if acc_dtype == torch.float64 else "tl.float32",
     )
-    first = cuda_dynamic_sum_template.generate(
+    partial = _generate(
+        cuda_dynamic_sum_template,
         input_nodes=(x,),
         layout=ir.FixedLayout(device, acc_dtype, [leaves, partials]),
         call_sizes=[leaves, partials],
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=False,
         **options,
     )
-    partial = first.output_node()
     V.graph.no_fuse_buffer_names.add(partial.get_name())
-    final = cuda_dynamic_sum_template.generate(
+    final = _generate(
+        cuda_dynamic_sum_template,
         input_nodes=(x, partial),
         layout=ir.FixedLayout(device, output_dtype, [1]),
         call_sizes=[leaves, partials],
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
-    return L.view(final.output_node(), [1] if keepdims else [])
+    return L.view(final, [1] if keepdims else [])
 
 
 @SymbolicGridFn
@@ -286,9 +291,7 @@ def cuda_symbolic_sum(x, dims, keepdims, dtype):
             for fast_plan in fast_plans:
                 for stride in (1, 2) if fast_plan else (1,):
                     dummy_ins = (stride, stride * max(nv, 2)) if fast_plan else (mv, 1)
-                    for plan in _plans(
-                        (nv, mv), dummy_ins, (0, 1), 1, nv, mv, itemsize, props
-                    ):
+                    for plan in _plans((nv, mv), dummy_ins, 1, nv, mv, itemsize, props):
                         cases.add((plan[1], plan[2], plan[3], plan[5]))
     acc_dtype = torch.float64 if x.get_dtype() == torch.float64 else torch.float32
     options = dict(
@@ -306,25 +309,20 @@ def cuda_symbolic_sum(x, dims, keepdims, dtype):
         SINGLE_CTA=V.graph.sizevars.statically_known_equals(partials, 1),
         SINGLE_LEAF=single_leaf,
     )
-    first = cuda_symbolic_sum_template.generate(
+    partial = _generate(
+        cuda_symbolic_sum_template,
         input_nodes=(x,),
         layout=ir.FixedLayout(device, acc_dtype, [leaves, capacity, partials]),
         call_sizes=[m, leaves, capacity, partials],
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=False,
         **options,
     )
-    partial = first.output_node()
     V.graph.no_fuse_buffer_names.add(partial.get_name())
-    final = cuda_symbolic_sum_template.generate(
+    final = _generate(
+        cuda_symbolic_sum_template,
         input_nodes=(x, partial),
         layout=ir.FixedLayout(device, output_dtype, [m]),
         call_sizes=[m, leaves, capacity, partials],
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
@@ -333,7 +331,7 @@ def cuda_symbolic_sum(x, dims, keepdims, dtype):
         if keepdims
         else [value for d, value in enumerate(size) if d not in dims]
     )
-    return L.view(final.output_node(), result_size)
+    return L.view(final, result_size)
 
 
 def _coalesce_dimensions(shape, ins, outs):
@@ -359,7 +357,7 @@ def _coalesce_dimensions(shape, ins, outs):
 
 
 def _plans(
-    shape, ins, outs, rdims, n, m, itemsize, props, input_vec_size=None, max_threads=512
+    shape, ins, rdims, n, m, itemsize, props, input_vec_size=None, max_threads=512
 ):
     fast = not shape or rdims == len(shape) or ins[0] < ins[rdims]
     d0, d1 = (n, m) if fast else (m, n)
@@ -449,7 +447,6 @@ def _cuda_split_sum(
         plans = _plans(
             size,
             ins,
-            outs,
             rdims,
             n,
             m,
@@ -458,12 +455,10 @@ def _cuda_split_sum(
         )
         max_ctas = max(plan[7] for plan in plans)
         offset = sum(start * stride for start, stride in zip(starts, ins))
-        first = cuda_native_sum_template.generate(
+        first = _generate(
+            cuda_native_sum_template,
             input_nodes=(x,),
             layout=ir.FixedLayout(x.get_device(), partial_dtype, [m, max_ctas]),
-            num_stages=1,
-            num_warps=4,
-            triton_meta={"enable_fp_fusion": False},
             SHAPE=size,
             ISTRIDES=ins,
             OSTRIDES=outs,
@@ -477,15 +472,13 @@ def _cuda_split_sum(
             ACC_TYPE="tl.float64" if partial_dtype == torch.float64 else "tl.float32",
             FINAL=False,
         )
-        partials.append(first.output_node())
-        configurations.append((size, starts, accumulate, n, m, plans, max_ctas, offset))
+        partials.append(first)
+        configurations.append((size, starts, accumulate, n, plans, max_ctas, offset))
     m = math.prod(shape[rdims:])
-    final = cuda_split_sum_template.generate(
+    final = _generate(
+        cuda_split_sum_template,
         input_nodes=(x, *partials),
         layout=ir.FixedLayout(x.get_device(), output_dtype, [m]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         SHAPE=shape,
         ISTRIDES=ins,
         OSTRIDES=outs,
@@ -498,7 +491,7 @@ def _cuda_split_sum(
         ITEMSIZE=torch.empty((), dtype=x.get_dtype()).element_size(),
         ACC_TYPE="tl.float64" if partial_dtype == torch.float64 else "tl.float32",
     )
-    return L.view(final.output_node(), result_size)
+    return L.view(final, result_size)
 
 
 def cuda_native_sum(x, axis, keepdims, dtype):
@@ -558,7 +551,7 @@ def cuda_native_sum(x, axis, keepdims, dtype):
         return _cuda_split_sum(
             x, shape, ins, outs, rdims, leaves, output_dtype, result_size, props
         )
-    plans = _plans(shape, ins, outs, rdims, n, m, source.element_size(), props)
+    plans = _plans(shape, ins, rdims, n, m, source.element_size(), props)
     max_ctas = max(plan[7] for plan in plans)
     partial_dtype = torch.float64 if source.dtype == torch.float64 else torch.float32
     options = dict(
@@ -574,23 +567,18 @@ def cuda_native_sum(x, axis, keepdims, dtype):
         ITEMSIZE=source.element_size(),
         ACC_TYPE="tl.float64" if source.dtype == torch.float64 else "tl.float32",
     )
-    first = cuda_native_sum_template.generate(
+    partial = _generate(
+        cuda_native_sum_template,
         input_nodes=(x,),
         layout=ir.FixedLayout(x.get_device(), partial_dtype, [m, max_ctas]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=False,
         **options,
     )
-    partial = first.output_node()
-    final = cuda_native_sum_template.generate(
+    final = _generate(
+        cuda_native_sum_template,
         input_nodes=(x, partial),
         layout=ir.FixedLayout(x.get_device(), output_dtype, [m]),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
-    return L.view(final.output_node(), result_size)
+    return L.view(final, result_size)

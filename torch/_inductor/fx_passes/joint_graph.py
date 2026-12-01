@@ -2,7 +2,6 @@
 import functools
 import itertools
 import logging
-import math
 import operator
 import typing
 from collections import Counter
@@ -221,9 +220,9 @@ def remove_no_ops(
             if (
                 config.strict_pointwise
                 and isinstance(value, torch.Tensor)
-                and (value.is_floating_point() or value.is_complex())
+                and value.is_complex()
             ):
-                # Floating identities can change signed zeros or quiet NaNs.
+                # Complex x * 1 turns an infinite component's partner into NaN.
                 return
             replacement = node.args[replace_input_index]
 
@@ -742,14 +741,6 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
 
             fake_tensor = node.meta["val"]
             if not fake_tensor.is_contiguous(memory_format=torch.contiguous_format):
-                continue
-
-            # Preserve NaN bit patterns; codegen canonicalizes floating NaN constants.
-            if (
-                is_strict_cuda_triton(fake_tensor.device)
-                and isinstance(value, float)
-                and math.isnan(value)
-            ):
                 continue
 
             # TODO - not sure about lossy uint->python value->uint conversions
