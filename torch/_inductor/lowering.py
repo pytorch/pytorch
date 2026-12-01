@@ -658,8 +658,6 @@ def promote_constants(
     round_scalar_constants (e.g. remainder); on CPU and MPS only for ops
     passing round_scalars_to_tensor_dtype, unless preserve_scalar_precision
     opts into the backend's OPMATH_SCALAR_CASTING contract.
-    Strict CUDA add/sub/mul use float32 Constants for narrow tensor dtypes
-    so precision barriers retain that scalar opmath precision.
     """
     if not (override_return_dtype is None or type_promotion_kind is None):
         raise AssertionError(
@@ -689,13 +687,6 @@ def promote_constants(
         return [const_func(x) for x in inputs]
     ex = next(x for x in inputs if isinstance(x, (TensorBox, ExpandView, ir.Constant)))
     tensor_dtype = ex.get_dtype()
-    scalar_dtype = tensor_dtype
-    if (
-        round_scalars_to_tensor_dtype
-        and tensor_dtype in (torch.float16, torch.bfloat16)
-        and is_strict_cuda_triton(ex.get_device())
-    ):
-        scalar_dtype = torch.float32
 
     # Round scalars to the tensor's dtype where eager does; see docstring.
     should_round_scalar = tensor_dtype in (
@@ -723,7 +714,7 @@ def promote_constants(
                         value=round_scalar_to_dtype(x, tensor_dtype)
                         if should_round_scalar
                         else x,
-                        dtype=scalar_dtype,
+                        dtype=tensor_dtype,
                         device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
@@ -733,7 +724,7 @@ def promote_constants(
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=scalar_dtype, device=ex.get_device_or_error()
+                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
                     ),
                     list(ex.get_size()),
                 )
@@ -846,7 +837,6 @@ def make_pointwise(
     override_fn_when_input_bool: Callable[..., Any] | None = None,
     allow_alpha: bool = False,
     use_fma_for_alpha: bool = False,
-    strict_sub_alpha: bool = False,
     triton_fallback: Callable[..., _T] | None = None,
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
@@ -888,9 +878,6 @@ def make_pointwise(
         current_node = (
             getattr(V.graph, "current_node", None) if V.graph is not None else None
         )
-        input_dtype = next(
-            (x.get_dtype() for x in inputs if isinstance(x, IRNode)), None
-        )
         # pyrefly: ignore [bad-assignment]
         inputs = promote_constants(
             inputs,
@@ -898,47 +885,8 @@ def make_pointwise(
             round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
             preserve_scalar_precision=preserve_scalar_precision,
         )
-        dtype = override_return_dtype or input_dtype or inputs[0].get_dtype()
-        if (
-            round_scalars_to_tensor_dtype
-            and dtype in (torch.float16, torch.bfloat16)
-            and any(inp.get_dtype() == torch.float32 for inp in inputs)
-            and any(is_strict_cuda_triton(inp.get_device()) for inp in inputs)
-        ):
-            # CUDA scalar arithmetic computes in opmath before the narrow cast.
-            result = make_pointwise(
-                fn,
-                override_device=override_device,
-                allow_alpha=allow_alpha,
-                use_fma_for_alpha=use_fma_for_alpha,
-                strict_sub_alpha=strict_sub_alpha,
-            )(*(to_dtype(inp, torch.float32) for inp in inputs), alpha=alpha)
-            return to_dtype(result, dtype)
         if allow_alpha:
             if alpha is not None and alpha != 1:
-                if strict_sub_alpha and any(
-                    is_strict_cuda_triton(inp.get_device()) for inp in inputs
-                ):
-                    if dtype.is_floating_point:
-                        compute_dtype = (
-                            torch.float32
-                            if dtype in (torch.float16, torch.bfloat16)
-                            else dtype
-                        )
-
-                        def sub_fma(a, b):
-                            scale = (
-                                ops.index_expr(-alpha, compute_dtype)
-                                if isinstance(alpha, sympy.Basic)
-                                else ops.constant(-alpha, compute_dtype)
-                            )
-                            return ops.fma(
-                                ops.to_dtype(b, compute_dtype),
-                                scale,
-                                ops.to_dtype(a, compute_dtype),
-                            )
-
-                        return to_dtype(make_pointwise(sub_fma)(*inputs), dtype)
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -957,9 +905,7 @@ def make_pointwise(
                                 lambda a, b, scale: ops.fma(b, scale, a),
                                 preserve_scalar_precision=True,
                             )(*original_inputs, alpha)
-                        return to_dtype(
-                            _add_with_alpha_fma(inputs[0], inputs[1], alpha), dtype
-                        )
+                        return _add_with_alpha_fma(inputs[0], inputs[1], alpha)
 
                 # pyrefly: ignore [bad-assignment]
                 inputs = list(inputs)
@@ -972,6 +918,7 @@ def make_pointwise(
                 raise AssertionError("expected: alpha is None")
         loaders = [x.make_loader() for x in inputs]
         ranges = inputs[0].get_size()
+        dtype = override_return_dtype or inputs[0].get_dtype()
 
         for other in inputs[1:]:
             if not (
@@ -1359,7 +1306,6 @@ def register_pointwise(
     override_fn_when_input_bool=None,
     allow_alpha=False,
     use_fma_for_alpha=False,
-    strict_sub_alpha=False,
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
@@ -1382,7 +1328,6 @@ def register_pointwise(
         override_fn_when_input_bool=override_fn_when_input_bool,
         allow_alpha=allow_alpha,
         use_fma_for_alpha=use_fma_for_alpha,
-        strict_sub_alpha=strict_sub_alpha,
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
         preserve_scalar_precision=preserve_scalar_precision,
@@ -1417,12 +1362,10 @@ def ldexp_lowering(x: TensorBox, n: TensorBox):
     x_dtype = x.get_dtype()
     n_dtype = n.get_dtype()
 
-    if (
-        is_strict_cuda_triton(x.get_device())
-        and x_dtype in (torch.float16, torch.bfloat16)
-        and n_dtype == x_dtype
-    ):
-        return mul(x, pow(full_like(n, 2), n))
+    if is_strict_cuda_triton(x.get_device()) and n_dtype.is_floating_point:
+        # Eager computes mul(x, pow(2, n)); the base is a scalar or 0-d tensor, so
+        # pow takes n's dtype and mul promotes against x.
+        return mul(x, pow(2.0, n))
 
     x_is_float = x_dtype.is_floating_point
     n_is_int = not n_dtype.is_floating_point and n_dtype != torch.bool
@@ -8406,11 +8349,15 @@ def _div_rn(a, b):
     return ops.div_rn(a, b)
 
 
-def _strict_div_dtype(a, b) -> torch.dtype | None:
+def _strict_div_dtype(a, b, promotion=None) -> torch.dtype | None:
     tensors = [x for x in (a, b) if isinstance(x, (TensorBox, ExpandView))]
     if not tensors or not any(is_strict_cuda_triton(x.get_device()) for x in tensors):
         return None
-    dtype = tensors[0].get_dtype()
+    dtype = (
+        tensors[0].get_dtype()
+        if promotion is None
+        else get_promoted_dtype(a, b, type_promotion_kind=promotion)
+    )
     return (
         dtype
         if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -8452,8 +8399,6 @@ def _strict_floor_div_floating(a, b, dtype):
     scalar_divisor = _strict_scalar_divisor(b)
     constant_divisor = isinstance(b, (int, float))
     narrow = dtype in (torch.float16, torch.bfloat16)
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[dtype.itemsize]
-    nan_bits = (1 << (dtype.itemsize * 8 - 1)) - 1
 
     scalar_value = b
     opmath = get_computation_dtype(dtype)
@@ -8485,20 +8430,11 @@ def _strict_floor_div_floating(a, b, dtype):
         rounded = ops.where(
             ops.gt(ops.sub(quotient, floored), half), ops.add(floored, one), floored
         )
-        signed_zero = ops.copysign(zero, direct)
-        result = ops.where(ops.eq(quotient, zero), signed_zero, rounded)
-        result = ops.where(ops.eq(b, zero), direct, result)
-        if dtype == torch.float64:
-            return result
-        nan = ops.to_dtype_bitcast(
-            ops.constant(nan_bits, int_dtype), dtype, src_dtype=int_dtype
-        )
-        return ops.where(ops.isnan(result), nan, result)
+        return ops.where(ops.eq(b, zero), direct, rounded)
 
     if constant_divisor:
         return make_pointwise(fn)(a)
     if scalar_divisor:
-        opmath = get_computation_dtype(dtype)
         return make_pointwise(fn, override_return_dtype=dtype, force_output_cast=True)(
             to_dtype(a, opmath), b
         )
@@ -8602,15 +8538,11 @@ def mul(a, b):
             and is_strict_cuda_triton(tensor.get_device())
             and tensor.get_dtype() in (torch.float16, torch.bfloat16)
         ):
-            return make_pointwise(ops.mul, round_scalars_to_tensor_dtype=True)(
+            return make_pointwise(ops.mul, preserve_scalar_precision=True)(
                 tensor, scalar
             )
-    both_bool = is_boolean_type(a) and is_boolean_type(b)
-    if both_bool:
         return logical_and(a, b)
-    else:
-        fn = ops_wrapper(aten.mul.__name__)
-        return make_pointwise(fn)(a, b)
+    return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
 
 
 register_pointwise_op("mul")
@@ -8693,7 +8625,11 @@ def div(a, b):
         True,
         ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         False,
-        preserve_cpu_scalar_dtype=_strict_div_dtype(a, b) is not None,
+        # Eager reads a CPU scalar divisor in its own dtype, even for integer dividends.
+        preserve_cpu_scalar_dtype=_strict_div_dtype(
+            a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        )
+        is not None,
     )
     dtype = _strict_div_dtype(a, b)
     if dtype is not None and isinstance(b, (int, float)):
@@ -8705,7 +8641,7 @@ def div(a, b):
     a, b = promote_constants(
         (a, b), type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
     )
-    if dtype is not None and dtype in (torch.float16, torch.bfloat16):
+    if dtype in (torch.float16, torch.bfloat16):
 
         def narrow_div(a, b):
             return ops.div_rn(
@@ -9321,7 +9257,6 @@ sub = register_pointwise(
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
-    strict_sub_alpha=True,
 )
 
 
@@ -9534,58 +9469,8 @@ logical_xor = register_pointwise(
     convert_input_to_bool=True,
     override_return_dtype=torch.bool,
 )
-
-
-def _register_minmax(aten_fn):
-    pointwise = register_pointwise(aten_fn)
-    prim = getattr(prims, aten_fn.__name__)
-    fn = ops_wrapper(aten_fn.__name__)
-    selects_nan = aten_fn in (aten.minimum, aten.maximum)
-
-    @register_lowering(
-        [aten_fn, *aten_fn.op_overloads(), prim, *prim.op_overloads()],
-        type_promotion_kind=None,
-    )
-    def inner(a, b):
-        if not any(
-            isinstance(x, TensorBox) and is_strict_cuda_triton(x.get_device())
-            for x in (a, b)
-        ):
-            if not selects_nan:
-                return fallback_handler(aten_fn.default, add_to_fallback_set=False)(
-                    a, b
-                )
-            return pointwise(a, b)
-        dtype = get_promoted_dtype(
-            a, b, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
-        )
-        if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
-            return pointwise(a, b)
-        for scalar, tensor in ((a, b), (b, a)):
-            if not (
-                isinstance(scalar, TensorBox)
-                and isinstance(tensor, TensorBox)
-                and scalar.get_device_or_error().type == "cpu"
-                and not scalar.get_size()
-            ):
-                continue
-            scalar = to_dtype(scalar, dtype)
-            scalar.realize()
-            a, b = scalar, tensor
-            break
-        args, _ = transform_args(
-            [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
-        )
-        return make_pointwise(fn)(*args)
-
-    # Keep the existing helper semantics for foreach and clamp callers.
-    return pointwise
-
-
-maximum = _register_minmax(aten.maximum)
-minimum = _register_minmax(aten.minimum)
-fmax = _register_minmax(aten.fmax)
-fmin = _register_minmax(aten.fmin)
+maximum = register_pointwise(aten.maximum)
+minimum = register_pointwise(aten.minimum)
 register_lowering(aten.clamp_min)(maximum)
 register_lowering(aten.clamp_max)(minimum)
 register_op_dtype_propagation_rules(
@@ -9637,14 +9522,6 @@ def signbit(x):
         torch.uint64,
     ):
         return full_like(x, False, dtype=torch.bool)
-    if is_strict_cuda_triton(x.get_device()) and x.get_dtype() in (
-        torch.float16,
-        torch.bfloat16,
-    ):
-        return make_pointwise(
-            lambda bits: ops.lt(bits, ops.constant(0, torch.int16)),
-            override_return_dtype=torch.bool,
-        )(to_dtype_bitcast(x, torch.int16))
     fn = ops_wrapper("signbit")
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
