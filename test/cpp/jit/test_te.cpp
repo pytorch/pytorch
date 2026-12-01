@@ -69,11 +69,9 @@ TEST(TETest, SimplifyConditionalWithEqualExpandedBranches) {
   using namespace tensorexpr;
   const VarHandle condition("condition", kInt);
   const VarHandle x("x", kInt);
-  PolynomialTransformer polynomial;
-  const auto term =
-      alloc<Term>(polynomial.hasher(), alloc<IntImm>(1), x.node());
-  const auto expr = IfThenElse::make(condition, ExprHandle(term), x);
-
+  const auto minus_one = IntImm::make(-1);
+  const auto expr = IfThenElse::make(
+      condition, Mul::make(minus_one, Mul::make(minus_one, x)), x);
   auto simplified = IRSimplifier::simplify(expr);
   EXPECT_EQ(simplified.node(), x.node());
 }
