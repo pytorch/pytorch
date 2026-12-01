@@ -1766,15 +1766,16 @@ bool gemm_and_bias(
   if constexpr (
       std::is_same_v<Dtype, C_Dtype> &&
       (std::is_same_v<Dtype, at::Half> || std::is_same_v<Dtype, at::BFloat16>)) {
+    // A failed query skips the workaround rather than fail the call.
     const auto is_splitk_algo = [&]() -> bool {
       int splitk_num = 0;
-      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoConfigGetAttribute(
-          &heuristicResult.algo,
-          CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-          &splitk_num,
-          sizeof(splitk_num),
-          nullptr));
-      return splitk_num > 1;
+      return cublasLtMatmulAlgoConfigGetAttribute(
+                 &heuristicResult.algo,
+                 CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                 &splitk_num,
+                 sizeof(splitk_num),
+                 nullptr) == CUBLAS_STATUS_SUCCESS &&
+          splitk_num > 1;
     };
     // The bias is added unscaled by the epilogue and as beta * C otherwise, so
     // the two are equivalent only for beta == 1. alpha == 0 is excluded: there
@@ -1798,16 +1799,16 @@ bool gemm_and_bias(
       // cannot be reused or its workspace requirement no longer fits.
       // cublasLtMatmulAlgoCheck does not see pointers, and the algorithm was
       // selected for C == D, so its C alignment requirement is checked against
-      // the bias separately.
+      // the bias separately. A failed query counts as not reusable.
       uint32_t required_c_alignment = 0;
-      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoCapGetAttribute(
-          &heuristicResult.algo,
-          CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES,
-          &required_c_alignment,
-          sizeof(required_c_alignment),
-          nullptr));
       cublasLtMatmulHeuristicResult_t algoCheckResult = {};
       const bool reusable =
+          cublasLtMatmulAlgoCapGetAttribute(
+              &heuristicResult.algo,
+              CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES,
+              &required_c_alignment,
+              sizeof(required_c_alignment),
+              nullptr) == CUBLAS_STATUS_SUCCESS &&
           required_c_alignment <= bias_alignment &&
           cublasLtMatmulAlgoCheck(
               ltHandle,

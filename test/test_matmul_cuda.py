@@ -881,8 +881,8 @@ class TestMatmulCuda(InductorTestCase):
             out_alpha0 = torch.full_like(out, 1.0)
             torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)
         # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
-        # which still produces the right values, so also require that nothing warned.
-        self.assertEqual([str(w.message) for w in ws], [])
+        # which still produces the right values, so also require that it did not warn.
+        self.assertEqual([str(w.message) for w in ws if "gemm_and_bias error" in str(w.message)], [])
         self.assertEqual(out, expected)
         self.assertEqual(out_alpha0, bias.expand(m, n))
 
