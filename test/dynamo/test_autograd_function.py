@@ -300,6 +300,25 @@ class AutogradFunctionTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(op.meta["custom"], original_meta["custom"])
         self.assertNotIn("partitioner_tag", sibling.meta)
 
+        # Replay the same subgraph again without an outer tag. A previous
+        # backward replay must not leave a tag on the graph or in global metadata.
+        observed.clear()
+        with fx_traceback.preserve_node_meta():
+            fx_traceback.get_current_meta().pop("partitioner_tag", None)
+            y = autograd_function_apply(
+                torch.fx.GraphModule({}, fwd),
+                torch.fx.GraphModule({}, bwd),
+                x,
+                non_differentiable_idx=[],
+                saved_for_backward_idx=[],
+            )
+            (dx,) = torch.autograd.grad(y.sum(), x)
+            self.assertNotIn("partitioner_tag", fx_traceback.get_current_meta())
+        self.assertEqual(dx, torch.full_like(x, 2))
+        self.assertEqual(observed[0].get("partitioner_tag"), subgraph_tag)
+        self.assertNotIn("partitioner_tag", observed[1])
+        self.assertNotIn("custom", observed[1])
+
     @parametrize("device", ["cpu", "cuda"])
     def test_compiled_backward_partitioner_tag(self, device):
         if device == "cuda" and not torch.cuda.is_available():
