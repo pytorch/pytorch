@@ -205,6 +205,41 @@ class SymNode:
         )
         self.fx_node = tx_validation_en and fx_node
 
+    @staticmethod
+    def _can_use_native_cache(shape_env: ShapeEnv) -> bool:
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+        return (
+            not shape_env._translation_validation_enabled
+            and not shape_env.should_record_events
+            and not torch._logging._internal.GET_DTRACE_STRUCTURED
+            and get_proxy_mode() is None
+        )
+
+    @classmethod
+    def _from_native_cache(
+        cls,
+        expr: object,
+        shape_env: ShapeEnv,
+        pytype: type,
+        hint: int | bool | None,
+        constant: int | float | bool | None,
+        optimized_summation: bool,
+    ) -> SymNode:
+        # The operation already ran outside validation. Restoring its node must
+        # not recompute or validate its hint against a possibly changed ShapeEnv.
+        node = cls(
+            expr,
+            None,
+            pytype,
+            _NO_HINT if hint is None else hint,
+            constant,
+            optimized_summation=optimized_summation,
+        )
+        node.shape_env = shape_env
+        node.fx_node = False
+        return node
+
     def with_shape_env(self, shape_env: ShapeEnv) -> SymNode:
         return SymNode(
             self._expr, shape_env, self.pytype, self._hint, self.constant, self.fx_node
