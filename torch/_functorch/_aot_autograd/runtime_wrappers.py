@@ -2960,11 +2960,9 @@ class _AutogradBackwardCompiler:
     _context_prepared: bool = False
 
     def get_or_compile(
-        self, *, saved_tensors_use_once: bool, all_args: list[Any] | None = None
+        self, *, saved_tensors_use_once: bool, all_args: list[Any]
     ) -> Callable[..., Any]:
         if self.aot_config.preserve_tangent_layout:
-            if all_args is None:
-                raise AssertionError("layout-preserving backward needs runtime inputs")
             from torch._dynamo.convert_frame import compile_lock
 
             # Different backward graphs can share their saved FakeTensorMode and
