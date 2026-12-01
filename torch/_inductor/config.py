@@ -2681,6 +2681,22 @@ class triton:
     # can be satisfied, along with any existing requirements for index expressions
     use_tensor_descriptor = False
 
+    # Benchmarks TMA against pointer loads for pointwise and reduction kernels above 2**23
+    # elements on NVIDIA sm90+ CUDA (with use_tensor_descriptor, assume_aligned_inputs, and
+    # max_autotune(_pointwise)). "auto" races host-preferred TMA against pointer loads; "all"
+    # adds device-side TMA. MultiKernel caches the fastest choice (keeping pointer loads under
+    # 20 us), only the baseline is autotuned, and failing or duplicate TMA variants are dropped.
+    # Default "off" keeps existing behavior.
+    # pyrefly: ignore [bad-assignment]
+    autotune_tensor_descriptor: Literal["off", "auto", "all"] = os.environ.get(
+        "TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR", "off"
+    )  # type: ignore[assignment]
+    if autotune_tensor_descriptor not in ("off", "auto", "all"):
+        raise ValueError(
+            f"TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR={autotune_tensor_descriptor!r} "
+            "must be one of ('off', 'auto', 'all')"
+        )
+
     # Whether FlexAttention forward/decode may select AMD TDM descriptors on
     # gfx1250/gfx1250-strict. Defaults on: selection is capability-driven, so
     # this is a kill switch for callers that do not own the flex_attention()
