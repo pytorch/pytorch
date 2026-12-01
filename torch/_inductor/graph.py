@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import itertools
 import logging
@@ -199,6 +200,17 @@ def getattr_recursive(
             )
         attr_itr = getattr(attr_itr, atom)
     return attr_itr
+
+
+@dataclasses.dataclass(frozen=True)
+class UserVisibleAliases:
+    """Storage aliasing among user-visible graph inputs and outputs, as in eager."""
+
+    # (input_idx, output_idx) pairs that share a storage
+    input_output: tuple[tuple[int, int], ...]
+    # (i, j) output pairs, i < j, that share a storage
+    output_output: tuple[tuple[int, int], ...]
+    visible_outputs: tuple[int, ...] = ()
 
 
 def get_user_visible_output_strides(g: Graph) -> dict[Node, tuple[int, ...]]:
@@ -1999,6 +2011,92 @@ class GraphLowering(torch.fx.Interpreter):
             if isinstance(ir_value, ir.TensorBox):
                 ir_value.realize()
 
+    def _fix_user_visible_aliases(self, output_node: torch.fx.Node) -> None:
+        """Copy user-visible outputs that alias an input or another output after
+        lowering (e.g. `x + 0` was removed) but did not alias it in eager."""
+        old_aliases = output_node.meta.get("original_user_visible_aliases")
+        if old_aliases is None or not old_aliases.visible_outputs:
+            return
+        old_input_output = OrderedSet(old_aliases.input_output)
+        old_output_output = OrderedSet(old_aliases.output_output)
+
+        # Tensors alias after lowering iff they share a buffer, so group by name.
+        new_inputs_by_buffer: dict[str, list[int]] = defaultdict(list)
+        for input_idx, name in enumerate(self.graph_input_names):
+            if name in self.graph_inputs_original:
+                buffer = self.graph_inputs_original[name].get_name()
+                new_inputs_by_buffer[buffer].append(input_idx)
+        new_outputs_by_buffer: dict[str, list[int]] = defaultdict(list)
+        for output_idx in old_aliases.visible_outputs:
+            output = self.graph_outputs[output_idx]
+            if isinstance(output, ir.IRNode) and output.has_tensor_output():
+                if (buffer := output.maybe_get_name()) is not None:
+                    new_outputs_by_buffer[buffer].append(output_idx)
+
+        fx_outputs = output_node.args[0]
+        if not isinstance(fx_outputs, (tuple, list)):
+            fx_outputs = (fx_outputs,)
+        for buffer, output_idxs in new_outputs_by_buffer.items():
+            input_idxs = new_inputs_by_buffer.get(buffer, ())
+            # Eager aliasing is storage equality, so it splits the outputs into
+            # classes whose members must keep sharing one storage.
+            classes: list[list[int]] = []
+            for output_idx in output_idxs:
+                for cls in classes:
+                    if (cls[0], output_idx) in old_output_output:
+                        cls.append(output_idx)
+                        break
+                else:
+                    classes.append([output_idx])
+            # The class that shared a storage with the inputs in eager keeps the
+            # buffer; if no input uses the buffer, the first class keeps it.
+            kept: list[int] = []
+            for cls in classes:
+                if all((i, cls[0]) in old_input_output for i in input_idxs):
+                    kept = cls
+                    break
+            for cls in classes:
+                if cls is kept:
+                    continue
+                if len(cls) == 1:
+                    # A single output copies just itself, with the eager strides.
+                    # Copying the buffer as below would, for `return x[:, ::2] + 0`
+                    # with x of shape (4, 6), copy all 24 elements and return
+                    #     reinterpret_tensor(buf0, (4, 3), (6, 2), 0)
+                    # instead of a dense (4, 3) buffer with the eager strides (3, 1).
+                    output_idx = cls[0]
+                    copy = ir.ExternKernel.copy_input(self.graph_outputs[output_idx])
+                    # Keep the eager strides, which the copy would otherwise lose.
+                    fx_output = fx_outputs[output_idx]
+                    strides = (
+                        self.user_visible_output_strides.get(fx_output)
+                        if isinstance(fx_output, torch.fx.Node)
+                        else None
+                    )
+                    if strides and not free_unbacked_symbols(strides):
+                        copy = ir.ExternKernel.require_exact_strides(
+                            copy, strides, allow_padding=config.pad_outputs
+                        )
+                    self.graph_outputs[output_idx] = copy
+                else:
+                    # Copy the buffer once and view every output of the class into
+                    # the copy. For `y = x + 0; return y, y.view(-1)`, where y is
+                    # arg0_1 after joint graph passes, a copy per output gives
+                    #     return (buf0, buf1, )
+                    # and breaks the eager aliasing, while this gives
+                    #     return (buf0, reinterpret_tensor(buf0, (8, ), (1, ), 0), )
+                    storage, _ = ir.as_storage_and_layout(self.graph_outputs[cls[0]])
+                    copy = ir.ExternKernel.require_exact_strides(
+                        ir.ExternKernel.copy_input(storage), storage.get_stride()
+                    )
+                    copy_storage, _ = ir.as_storage_and_layout(copy)
+                    for output_idx in cls:
+                        output = self.graph_outputs[output_idx]
+                        _, layout = ir.as_storage_and_layout(output)
+                        self.graph_outputs[output_idx] = ir.ReinterpretView(
+                            data=copy_storage, layout=layout
+                        )
+
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
 
@@ -2134,6 +2232,9 @@ class GraphLowering(torch.fx.Interpreter):
             else:
                 debug("")
                 result = super().run_node(n)
+
+            if n.op == "output":
+                self._fix_user_visible_aliases(n)
 
             # require the same stride order for dense outputs,
             # 1. user-land view() will not throw because inductor
