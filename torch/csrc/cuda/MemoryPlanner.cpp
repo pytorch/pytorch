@@ -79,12 +79,6 @@ class PlanningProblem {
   // 32 threads).
   explicit PlanningProblem(ProblemInput input);
 
-  int64_t numAllocations() const {
-    return n;
-  }
-  // whether allocations i and j may be in use at the same time
-  bool conflict(int64_t i, int64_t j) const;
-
   // Runs the strategies in parallel and keeps the plan with the smallest
   // arena, ties going to the earlier strategy. Validates the plan returned
   // (throws if it is invalid).
@@ -93,7 +87,7 @@ class PlanningProblem {
   // allocations overlap); throws with the first violation found. Returns the
   // arena size.
   int64_t validate(const std::vector<int64_t>& offsets) const {
-    return validateWith(offsets, threads, "invalid memory plan");
+    return validateWith(offsets, "invalid memory plan");
   }
 
  private:
@@ -135,7 +129,6 @@ class PlanningProblem {
       std::vector<int64_t>& offsets) const;
   int64_t validateWith(
       const std::vector<int64_t>& offsets,
-      int64_t num_threads,
       const std::string& what) const;
 };
 
@@ -639,7 +632,6 @@ int64_t PlanningProblem::place(
 
 int64_t PlanningProblem::validateWith(
     const std::vector<int64_t>& offsets,
-    int64_t num_threads,
     const std::string& what) const {
   TORCH_CHECK(
       static_cast<int64_t>(offsets.size()) == n,
@@ -672,7 +664,7 @@ int64_t PlanningProblem::validateWith(
   std::atomic<bool> failed{false};
   std::mutex mutex;
   std::pair<int64_t, int64_t> bad{-1, -1};
-  parallelTasks((n + 63) / 64, num_threads, [&](int64_t block) {
+  parallelTasks((n + 63) / 64, threads, [&](int64_t block) {
     for (int64_t p = block * 64; p < std::min(n, (block + 1) * 64); p++) {
       if (failed.load(std::memory_order_relaxed)) {
         return;
@@ -724,11 +716,6 @@ PlanningProblem::PlanningProblem(ProblemInput input) : in(std::move(input)) {
   computeConflicts();
 }
 
-bool PlanningProblem::conflict(int64_t i, int64_t j) const {
-  TORCH_CHECK(i >= 0 && i < n && j >= 0 && j < n);
-  return testBit(row(i), j);
-}
-
 Plan PlanningProblem::plan() const {
   constexpr auto num = static_cast<int64_t>(std::size(kStrategies));
   std::vector<Plan> results(num);
@@ -741,7 +728,6 @@ Plan PlanningProblem::plan() const {
   // only the plan used is validated
   validateWith(
       best->offsets,
-      threads,
       "invalid memory plan from strategy '" + best->strategy + "'");
   return std::move(*best);
 }
@@ -801,10 +787,7 @@ void initMemoryPlannerBindings(PyObject* module) {
             py::gil_scoped_release no_gil;
             return p.validate(offsets);
           },
-          py::arg("offsets"))
-      .def("conflict", &PlanningProblem::conflict)
-      .def_property_readonly(
-          "num_allocations", &PlanningProblem::numAllocations);
+          py::arg("offsets"));
 }
 
 } // namespace torch::cuda::memory_planner
