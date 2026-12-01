@@ -20,10 +20,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # The axes a supplied config can name a block size for.
-BLOCK_AXES = ("x", "y", "z", "r0_")
+BLOCK_AXES = ("x", "y", "z0_", "r0_")
 
 # The config constructors' argument for each block size.
-BLOCK_ARGS = {"XBLOCK": "x", "YBLOCK": "y", "ZBLOCK": "z", "R0_BLOCK": "r"}
+BLOCK_ARGS = {"XBLOCK": "x", "YBLOCK": "y", "Z0_BLOCK": "z", "R0_BLOCK": "r"}
 
 # Everything else a supplied entry may carry. These reach the constructor as keywords, so
 # the set is deliberately narrow: an unknown key is a caller mistake, not a stale config.
@@ -96,6 +96,11 @@ def check(
         skipped = "its R0_BLOCK is planned, and every candidate must match it"
     elif "r1_" in size_hints:
         skipped = "it is tiled over two reduction axes"
+    elif "z1_" in size_hints:
+        # The constructors take one Z budget for all Z axes, not a block for each.
+        skipped = "it is tiled over more than one Z axis"
+    elif "z0_" in size_hints and heuristic != "pointwise":
+        skipped = "it is a reduction tiled over a Z axis"
     else:
         skipped = ""
     if skipped:

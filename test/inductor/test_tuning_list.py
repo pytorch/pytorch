@@ -48,7 +48,8 @@ except ImportError:
 KERNELS = {
     "pointwise": (pointwise, {"x": 1048576}, None),
     "tiled_pointwise": (pointwise, {"y": 1024, "x": 1024}, None),
-    "pointwise_3d": (pointwise, {"z": 64, "y": 64, "x": 256}, None),
+    "pointwise_3d": (pointwise, {"z0_": 64, "y": 64, "x": 256}, None),
+    "pointwise_4d": (pointwise, {"z1_": 8, "z0_": 8, "y": 64, "x": 256}, None),
     "reduction": (reduction, {"x": 8192, "r0_": 512}, ReductionHint.INNER),
     "outer_reduction": (reduction, {"x": 8192, "r0_": 512}, ReductionHint.OUTER),
     "tiny_reduction": (reduction, {"x": 8192, "r0_": 512}, ReductionHint.OUTER_TINY),
@@ -72,6 +73,11 @@ KERNELS = {
     "tiled_reduction": (
         reduction,
         {"x": 512, "y": 128, "r0_": 256},
+        ReductionHint.INNER,
+    ),
+    "z_tiled_reduction": (
+        reduction,
+        {"x": 512, "y": 64, "z0_": 8, "r0_": 256},
         ReductionHint.INNER,
     ),
     "two_axis_reduction": (
@@ -107,7 +113,7 @@ DEVICES = {
 BLOCKS = {
     "pointwise": {"XBLOCK": 64},
     "tiled_pointwise": {"XBLOCK": 64, "YBLOCK": 32},
-    "pointwise_3d": {"XBLOCK": 32, "YBLOCK": 8, "ZBLOCK": 4},
+    "pointwise_3d": {"XBLOCK": 32, "YBLOCK": 8, "Z0_BLOCK": 4},
     "reduction": {"XBLOCK": 8, "R0_BLOCK": 128},
     "persistent_reduction": {"XBLOCK": 16},
     "tiled_persistent_reduction": {"XBLOCK": 16, "YBLOCK": 8},
@@ -429,6 +435,8 @@ class TestTuningList(TestCase):
             ("tiled_reduction", {"native_matmul": True}, {}, "native matmul"),
             ("reduction", {}, {"strict_reduction_rblock": 512}, "is planned"),
             ("two_axis_reduction", {}, {}, "two reduction axes"),
+            ("pointwise_4d", {}, {}, "more than one Z axis"),
+            ("z_tiled_reduction", {}, {}, "reduction tiled over a Z axis"),
         ],
     )
     def test_skipping_a_matching_entry_is_logged(
@@ -436,8 +444,10 @@ class TestTuningList(TestCase):
     ):
         # A cooperative reduction is looked up under the reduction it splits.
         table = {
+            "pointwise/4": {"configs": [BLOCKS["pointwise_3d"]]},
             "reduction/2": {"configs": [BLOCKS["reduction"]]},
             "reduction/3": {"configs": [BLOCKS["tiled_reduction"]]},
+            "reduction/4": {"configs": [BLOCKS["tiled_reduction"]]},
         }
         with self.assertLogs("torch._inductor.tuning_list.table", "DEBUG") as logged:
             self.assertIsNone(self.lookup(label, table, triton_meta, inductor_meta))
