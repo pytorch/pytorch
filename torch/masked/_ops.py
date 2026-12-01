@@ -808,11 +808,12 @@ def _sparse_csr_segment_reduction_helper(
             new_crow_indices = torch.cat(
                 (crow_indices.new_zeros(1), torch.cumsum(nonempty_rows, 0)), 0
             )
-            new_nnz = new_crow_indices[-1]
-            new_col_indices = col_indices.new_zeros(new_nnz)  # type: ignore[call-overload]
+            new_nnz = int(new_crow_indices[-1])
+            new_col_indices = col_indices.new_zeros(new_nnz)
             # _segment_reduce yields one value per row, including empty rows
             row_values = torch._segment_reduce(values, reduce, offsets=crow_indices)  # type: ignore[attr-defined]
-            new_values = row_values[nonempty_rows]
+            nonempty_row_ids = torch.nonzero_static(nonempty_rows, size=new_nnz)
+            new_values = row_values.index_select(0, nonempty_row_ids.squeeze(1))
             new_shape = [mask_input.size(0), 1]
     else:
         if len(dims) != 2:
