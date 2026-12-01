@@ -1207,10 +1207,34 @@ MAX_POOL_OPS = [
 ]
 
 
+def _pool_full_mesh_strategy_filter(
+    mesh: DeviceMesh,
+    op_schema: OpSchema,
+    input_specs: list[DTensorSpec],
+    output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
+) -> bool:
+    """Reject strategies that leave some rank an empty shard of a non-batch input dim.
+
+    Most pooling, max_unpool and upsampling kernels reject an empty dim other
+    than the batch dim (ATen's PoolingChecks.h and UpSample.h), and channel
+    shards can be empty: 4 channels on 3 ranks are split 2, 2, 0. One rule covers
+    every op of these families, so the few kernels that would accept an empty
+    channel gather it too. Whether the call is batched is decided from the first
+    tensor input (``self`` or ``grad_output``), and the other inputs follow that
+    decision: fractional pooling's ``_random_samples`` is 3-D either way.
+    Upsampling inputs, which are not in POOL_SPATIAL_RANK, are always batched.
+    """
+    spatial_rank = POOL_SPATIAL_RANK.get(op_schema.op)
+    unbatched = spatial_rank is not None and input_specs[0].ndim == spatial_rank + 1
+    first = 0 if unbatched else 1
+    return not any(has_empty_shard(s, range(first, s.ndim)) for s in input_specs)
+
+
 @register_single_dim_strategy(
     AVG_POOL_OPS + MAX_POOL_OPS,
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def pooling_single_dim_strategy(
     op: torch._ops.OpOverload,
@@ -2177,6 +2201,7 @@ def linalg_cross_strategy(
         aten.upsample_trilinear3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def interp_upsample_1out_1in_strategy(
     op: torch._ops.OpOverload,
@@ -2208,6 +2233,7 @@ def interp_upsample_1out_1in_strategy(
         aten.avg_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def interp_pool_1out_2in_strategy(
     op: torch._ops.OpOverload,
@@ -2244,6 +2270,7 @@ def interp_pool_1out_2in_strategy(
         aten.fractional_max_pool3d_backward.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
+    full_mesh_strategy_filter=_pool_full_mesh_strategy_filter,
 )
 def pool_backward_strategy(
     op: torch._ops.OpOverload,
