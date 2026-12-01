@@ -399,18 +399,8 @@ createCustomAllocator(
   return allocator;
 }
 
-// Also after memory has been allocated, but not while a CUDA graph capture or
-// a use_mem_pool scope is open. A CUDAPluggableAllocator's memory is freed
-// through whichever allocator is current when it is freed
-// (custom_raw_deleter), which may be the native caching allocator (it cannot
-// free that memory). So:
-// - A pluggable allocator may receive frees of memory allocated before it
-//   became current.
-// - Memory it allocates may be freed after it is swapped away. To work around
-//   this, return a deleter that frees to itself instead of the current
-//   allocator.
-// - An allocator should not be deleted while storages it made are alive; they
-//   keep a pointer to it.
+// See change_current_allocator's docstring for the hazards of swapping after
+// initialization.
 void changeCurrentAllocator(
     const std::shared_ptr<c10::cuda::CUDACachingAllocator::CUDAAllocator>&
         allocator) {
