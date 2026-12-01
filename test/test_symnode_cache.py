@@ -15,6 +15,7 @@ from torch._dynamo.source import LocalSource
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import _ShapeEnvPickleData, _UnpickleState, GraphPickler
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import (
     DimDynamic,
     ShapeEnv,
@@ -55,6 +56,45 @@ class TestSymNodeCache(TestCase):
             [value.node.expr for value in results], [size.node.expr * 3] * 8
         )
         self.assertEqual(len({id(value.node) for value in results}), 8)
+
+    @parametrize("optimized", (False, True))
+    @parametrize("operand", ("offset", "stride"))
+    def test_summation_flags_share_cache(self, optimized, operand):
+        env = ShapeEnv()
+        a = self.symbol(env, "a", 3)
+        b = self.symbol(env, "b", 5)
+        c = self.symbol(env, "c", 7)
+        other = self.symbol(env, "other", 11)
+        expr = a.node._expr + b.node._expr + c.node._expr
+        for flag in (optimized, not optimized):
+            node = SymNode(expr, env, int, 15, optimized_summation=flag)
+            size = torch.SymInt(node)
+            offset, stride = (size, other) if operand == "offset" else (other, size)
+            tensor = torch.empty_strided((2,), (stride,), device="meta")
+            tensor = tensor.as_strided((2,), (stride,), offset)
+            before = torch._C._symnode_cache_stats()
+            result = tensor.select(0, 1).storage_offset()
+            after = torch._C._symnode_cache_stats()
+            self.assertEqual(result.node._expr, expr + other.node._expr)
+            self.assertEqual(result.node.hint, 26)
+            if flag != optimized:
+                self.assertEqual(after["misses"], before["misses"])
+                self.assertGreater(after["hits"], before["hits"])
+
+    @parametrize("lhs_hint", (7, 13))
+    @parametrize("rhs_hint", (11, 17))
+    def test_cached_result_preserves_operand_hints(self, lhs_hint, rhs_hint):
+        env = ShapeEnv()
+        lhs = self.symbol(env, "lhs", 7)
+        rhs = self.symbol(env, "rhs", 11)
+        for _ in range(3):
+            torch.empty((lhs, rhs), device="meta").numel()
+        lhs = env.create_symintnode(lhs.node._expr, hint=lhs_hint)
+        rhs = env.create_symintnode(rhs.node._expr, hint=rhs_hint)
+        for _ in range(3):
+            result = torch.empty((lhs, rhs), device="meta").numel()
+            self.assertEqual(result.node._expr, lhs.node._expr * rhs.node._expr)
+            self.assertEqual(result.node.hint, lhs_hint * rhs_hint)
 
     @parametrize("operation", ("permute", "split"))
     def test_views_do_not_snapshot_cache_metadata(self, operation):

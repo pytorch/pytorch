@@ -60,24 +60,20 @@ struct SymNodeCacheData {
   PyObject* expr = nullptr;
   PyObject* pytype = nullptr;
   int64_t hint = 0;
-  bool optimized = false;
-  bool constant = false;
   uint64_t int_epoch = UINT64_MAX;
   std::optional<int64_t> int_value;
 };
 
 struct SymNodeCacheKey {
+  // ShapeEnv state is covered by invalidation. Only int/bool operands are
+  // eligible, so rhs type cannot promote the result. Constant markers and valid
+  // summation flags do not change arithmetic semantics.
   std::string_view op;
   PyObject* lhs;
   PyObject* rhs;
   PyObject* lhs_type;
-  PyObject* rhs_type;
   int64_t lhs_hint;
   int64_t rhs_hint;
-  bool lhs_optimized;
-  bool rhs_optimized;
-  bool lhs_constant;
-  bool rhs_constant;
 
   bool operator==(const SymNodeCacheKey& other) const = default;
 };
@@ -89,11 +85,8 @@ struct SymNodeCacheHash {
     mix(reinterpret_cast<size_t>(key.lhs));
     mix(reinterpret_cast<size_t>(key.rhs));
     mix(reinterpret_cast<size_t>(key.lhs_type));
-    mix(reinterpret_cast<size_t>(key.rhs_type));
     mix(std::hash<int64_t>{}(key.lhs_hint));
     mix(std::hash<int64_t>{}(key.rhs_hint));
-    mix(key.lhs_optimized | (key.rhs_optimized << 1) | (key.lhs_constant << 2) |
-        (key.rhs_constant << 3));
     return h;
   }
 };
@@ -177,8 +170,6 @@ bool PythonSymNodeImpl::init_cache_() {
   data_->expr = obj.attr("_expr").ptr();
   data_->pytype = type.ptr();
   data_->hint = hint_value;
-  data_->optimized = obj.attr("_optimized_summation").cast<bool>();
-  data_->constant = !obj.attr("constant").is_none();
   metadata_snapshots.fetch_add(1, std::memory_order_relaxed);
   cache_ready_.store(true, std::memory_order_release);
   return true;
@@ -329,13 +320,8 @@ c10::SymNode PythonSymNodeImpl::dispatch_common_(
         data_->expr,
         rhs->data_->expr,
         data_->pytype,
-        rhs->data_->pytype,
         data_->hint,
-        rhs->data_->hint,
-        data_->optimized,
-        rhs->data_->optimized,
-        data_->constant,
-        rhs->data_->constant};
+        rhs->data_->hint};
     std::shared_ptr<SymNodeCacheData> found;
     {
       std::lock_guard<std::mutex> lock(cache_->mutex);
