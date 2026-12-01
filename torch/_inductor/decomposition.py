@@ -6,6 +6,7 @@ import operator
 import struct
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from types import NotImplementedType
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
@@ -35,8 +36,6 @@ from torch._decomp.decompositions import (
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
     huber_loss_backward as decomp_huber_loss_backward,
-    log_sigmoid_backward as decomp_log_sigmoid_backward,
-    logit_backward as decomp_logit_backward,
     mish_backward as decomp_mish_backward,
     mse_loss as decomp_mse_loss,
     mse_loss_backward as decomp_mse_loss_backward,
@@ -69,7 +68,6 @@ from torch._prims_common import (
 from torch._prims_common.wrappers import out_wrapper
 from torch._refs import (
     addr as decomp_addr,
-    heaviside as decomp_heaviside,
     logaddexp as decomp_logaddexp,
     logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
@@ -95,10 +93,10 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
     sym_eq,
 )
-from torch.fx.traceback import annotate
 
 from . import config, inductor_prims
 from .utils import (
+    cudnn_batch_norm_use_single_read,
     is_bf16x9_matmul,
     is_gpu,
     is_strict_cuda_triton,
@@ -185,14 +183,12 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.gelu_backward.default,
     aten.glu_backward.default,
     aten.threshold.default,
-    aten.heaviside.default,
-    aten.hardtanh.default,  # strict numerics preserves input NaNs and signed zeros
+    aten.hardtanh.default,
     aten.hardswish_backward.default,
     aten.hardswish.default,
     aten.hardsigmoid.default,
     aten.hardsigmoid_backward.default,
     aten.mish_backward.default,
-    aten.log_sigmoid_backward.default,
     aten.huber_loss.default,
     aten.huber_loss_backward.default,
     aten.smooth_l1_loss.default,
@@ -206,7 +202,6 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.mse_loss_backward.default,
     aten.logaddexp.default,
     aten.logaddexp2.default,
-    aten.logit_backward.default,
     aten.logit.default,
     aten.sigmoid_backward.default,
     aten.sgn,
@@ -417,8 +412,8 @@ def _cuda_trailing_sum(
     """Match ATen's CUDA fold order for the callers' 1-16 trailing terms.
 
     gpu_reduce_kernel (Reduce.cuh) uses last_pow2(n) lanes. Each lane visits at most
-    two terms, seeds each accumulator with zero, then adds the accumulators. The
-    lane-halving fold differs from tl.sum's adjacent pairing.
+    two terms, then adds the accumulators. The lane-halving fold differs from
+    tl.sum's adjacent pairing.
     """
     from torch._native.registry import native_decomp_table
 
@@ -442,10 +437,9 @@ def _cuda_trailing_sum(
     width = 1 << (n.bit_length() - 1)
     lanes = []
     for lane in range(width):
-        total = torch.zeros_like(terms[lane]) + terms[lane]
+        total = terms[lane]
         if lane + width < n:
-            second = terms[lane + width]
-            total = total + (torch.zeros_like(second) + second)
+            total = total + terms[lane + width]
         lanes.append(total)
     while len(lanes) > 1:
         half = len(lanes) // 2
@@ -658,31 +652,20 @@ def sym_constrain_range_for_size(
     return
 
 
-def _use_strict_clamp(a: torch.Tensor, dtype: torch.dtype | None = None) -> bool:
-    return is_strict_cuda_triton(a.device) and (
-        a.dtype if dtype is None else dtype
-    ) in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-
-
 @register_decomposition(aten.threshold.default)
 def threshold(
     a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
 ) -> torch.Tensor:
-    if not _use_strict_clamp(a):
+    if not is_strict_cuda_triton(a.device) or a.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
         return cast(torch.Tensor, decomp_threshold(a, threshold, value))
+    # Eager compares against the threshold converted to the input dtype.
     bound = torch.scalar_tensor(threshold, dtype=a.dtype, device=a.device)
     return torch.where(a <= bound, torch.full_like(a, value), a)
-
-
-@register_decomposition(aten.heaviside.default)
-def heaviside(a: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    if not _use_strict_clamp(a) or values.dtype != a.dtype:
-        return cast(torch.Tensor, decomp_heaviside(a, values))
-    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
-    positive = (a > 0).to(a.dtype)
-    return torch.where(a == 0, values.view(int_dtype), positive.view(int_dtype)).view(
-        a.dtype
-    )
 
 
 @register_decomposition(aten.hardtanh.default)
@@ -714,14 +697,11 @@ def hardtanh(
                 min(hi, limits.max), dtype=a.dtype, device=a.device
             )
             return torch.clamp(a, lower, upper)
-    if _use_strict_clamp(a):
-        # Preserve the original input bits before the reference's opmath casts.
-        return clamp(a, min_val, max_val)
     return cast(torch.Tensor, decomp_hardtanh(a, min_val=min_val, max_val=max_val))
 
 
 @pw_cast_for_opmath_non_tensor_args
-def _clamp_default(
+def _clamp_opmath(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
@@ -733,97 +713,25 @@ def _clamp_default(
     return x
 
 
-def _cuda_tensor_iterator_cast(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    return x.to(dtype)
-
-
-def _strict_clamp(
-    x: torch.Tensor,
-    min: torch.types.Number | torch.Tensor | None = None,
-    max: torch.types.Number | torch.Tensor | None = None,
-) -> torch.Tensor:
-    tensor_bounds = isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
-    dtype = x.dtype
-    if config.strict_pointwise and tensor_bounds:
-        _, dtype = elementwise_dtypes(
-            x, min, max, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
-        )
-    if not _use_strict_clamp(x, dtype) or (min is None and max is None):
-        return NotImplemented
-
-    compute_dtype = dtype if tensor_bounds else utils.get_computation_dtype(dtype)
-    nan_bounds = None
-    if tensor_bounds:
-        # TensorIterator converts all operands to their joint result dtype.
-        x = _cuda_tensor_iterator_cast(x, dtype)
-        lo = (
-            _cuda_tensor_iterator_cast(min, dtype)
-            if isinstance(min, torch.Tensor)
-            else None
-        )
-        hi = (
-            _cuda_tensor_iterator_cast(max, dtype)
-            if isinstance(max, torch.Tensor)
-            else None
-        )
-    else:
-        # Eager checks NaN bounds before converting either to opmath precision.
-        if (isinstance(min, (int, float)) and math.isnan(min)) or (
-            isinstance(max, (int, float)) and math.isnan(max)
-        ):
-            return torch.full_like(x, float("nan"))
-        min = -float("inf") if min is None else min
-        max = float("inf") if max is None else max
-        if any(isinstance(v, torch.SymFloat) for v in (min, max)):
-            # Tensorification avoids scalar specialization and lost negative zero.
-            one = torch.scalar_tensor(1.0, dtype=compute_dtype, device=x.device)
-            lo, hi = one * min, one * max
-            nan_bounds = torch.isnan(lo) | torch.isnan(hi)
-        else:
-            lo = torch.scalar_tensor(min, dtype=compute_dtype, device=x.device)
-            hi = torch.scalar_tensor(max, dtype=compute_dtype, device=x.device)
-    result = x.to(compute_dtype)
-    if lo is not None:
-        result = (
-            torch.maximum(result, lo)
-            if hi is None
-            else torch.where(result < lo, lo, result)
-        )
-    if hi is not None:
-        result = (
-            torch.minimum(result, hi)
-            if lo is None
-            else torch.where(hi < result, hi, result)
-        )
-    result = result.to(dtype)
-    nan = torch.isnan(x)
-    if tensor_bounds:
-        for bound in (lo, hi):
-            if bound is not None:
-                nan = nan | torch.isnan(bound)
-    if nan_bounds is not None:
-        nan = nan | nan_bounds
-    return torch.where(nan, float("nan"), result)
-
-
-@register_decomposition(aten.clamp)
+@register_decomposition([aten.clamp])
 def clamp(
     x: torch.Tensor,
     min: torch.types.Number | torch.Tensor | None = None,
     max: torch.types.Number | torch.Tensor | None = None,
 ) -> torch.Tensor:
-    result = _strict_clamp(x, min, max)
-    return _clamp_default(x, min, max) if result is NotImplemented else result
-
-
-@register_decomposition(aten.clamp_min)
-def clamp_min(x: torch.Tensor, min: torch.types.Number | torch.Tensor) -> torch.Tensor:
-    return _strict_clamp(x, min=min)
-
-
-@register_decomposition(aten.clamp_max)
-def clamp_max(x: torch.Tensor, max: torch.types.Number | torch.Tensor) -> torch.Tensor:
-    return _strict_clamp(x, max=max)
+    if is_strict_cuda_triton(x.device) and (
+        isinstance(min, torch.Tensor) or isinstance(max, torch.Tensor)
+    ):
+        # Eager rounds tensor bounds to the result dtype once; going through
+        # opmath first would round a wider bound twice.
+        operands = [v for v in (x, min, max) if v is not None]
+        _, dtype = elementwise_dtypes(
+            *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH
+        )
+        min, max = (
+            v.to(dtype) if isinstance(v, torch.Tensor) else v for v in (min, max)
+        )
+    return _clamp_opmath(x, min, max)
 
 
 # Inductor-specific SiLU decomposition for exact eager matching.
@@ -865,28 +773,19 @@ def _cuda_complex_exp_neg_parts(x):
     scale2 = ((bias + shift - half) << mantissa).to(int_dtype).view(xr.dtype)
     er = torch.where(scale_region, cos_y * scaled * scale1 * scale2, exp_x * cos_y)
     ei = torch.where(scale_region, sin_y * scaled * scale1 * scale2, exp_x * sin_y)
-    # nvcc cancels the input negation in Thrust's y - y expression.
-    ynan = x.imag - x.imag
     nonfinite_y = ~torch.isfinite(yi)
     er = torch.where(
         nonfinite_y,
-        torch.where(torch.isinf(xr), torch.where(xr < 0, 0.0, xr), ynan),
+        torch.where(torch.isinf(xr), torch.where(xr < 0, 0.0, xr), math.nan),
         er,
     )
-    ei = torch.where(nonfinite_y, torch.where(torch.isneginf(xr), 0.0, ynan), ei)
-    er, ei = torch.where(xr == 0, cos_y, er), torch.where(xr == 0, sin_y, ei)
+    ei = torch.where(nonfinite_y, torch.where(torch.isneginf(xr), 0.0, math.nan), ei)
     return torch.where(yi == 0, exp_x, er), torch.where(yi == 0, yi, ei)
 
 
 @register_decomposition(aten.gelu.default)
 @pw_cast_for_opmath
 def gelu(a: torch.Tensor, approximate: str = "none") -> torch.Tensor:
-    if (
-        is_strict_cuda_triton(a.device)
-        and a.dtype == torch.float64
-        and approximate == "none"
-    ):
-        return (1 + torch.erf(a * math.sqrt(0.5))) * (a * 0.5)
     if (
         not is_strict_cuda_triton(a.device)
         or a.dtype not in (torch.float32, torch.float64)
@@ -911,8 +810,8 @@ def softplus(
         return cast(torch.Tensor, decomp_softplus(a, beta, threshold))
     divisor = torch.ones((), dtype=a.dtype, device=a.device) * beta
     scaled = a * divisor
-    # addcdiv preserves true division; -0 preserves the quotient's zero sign.
-    zero = torch.full((), -0.0, dtype=a.dtype, device=a.device)
+    # addcdiv preserves true division.
+    zero = torch.zeros((), dtype=a.dtype, device=a.device)
     result = torch.addcdiv(zero, torch.log1p(torch.exp(scaled)), divisor)
     return torch.where(scaled > threshold, a, result)
 
@@ -928,33 +827,16 @@ def _strict_pointwise_inputs(
     compute_dtype = utils.get_computation_dtype(dtype)
     # CUDA loads operands in the kernel dtype before converting to opmath.
     return (
-        _cuda_tensor_iterator_cast(a, dtype).to(compute_dtype),
-        _cuda_tensor_iterator_cast(b, dtype).to(compute_dtype),
+        a.to(dtype).to(compute_dtype),
+        b.to(dtype).to(compute_dtype),
         dtype,
     )
 
 
-def _round_pointwise_intermediate(
-    value: torch.Tensor, dtype: torch.dtype
-) -> torch.Tensor:
-    return value.to(dtype).to(utils.get_computation_dtype(dtype))
-
-
-@register_decomposition(aten.log_sigmoid_backward.default)
-def log_sigmoid_backward(
-    grad_output: torch.Tensor, self: torch.Tensor, buffer: torch.Tensor
-) -> torch.Tensor:
-    if not (
-        is_strict_cuda_triton(self.device)
-        and self.dtype == grad_output.dtype == torch.float64
-    ):
-        return decomp_log_sigmoid_backward(grad_output, self, buffer)
-    negative = self < 0
-    maximum = torch.where(negative, 1, 0)
-    sign = torch.where(negative, 1, -1)
-    z = torch.exp(-torch.abs(self))
-    derivative = maximum - sign * (z / (1 + z))
-    return grad_output * derivative
+def _scalar_t_arithmetic() -> AbstractContextManager[None]:
+    # fp16/bf16 nodes traced here round their inputs and output, like c10::Half and
+    # c10::BFloat16 arithmetic in a native kernel. Composite ops must stay outside.
+    return torch.fx.traceback.annotate({"low_precision_pointwise_barrier": True})
 
 
 @register_decomposition(aten.huber_loss.default)
@@ -969,20 +851,13 @@ def huber_loss(
         and delta > 0
     ):
         return decomp_huber_loss(self, target, reduction, delta)
-    dtype = self.dtype
-    difference = _round_pointwise_intermediate(
-        self.float() - target.float(), dtype
-    ).abs()
-    delta_value = _round_pointwise_intermediate(
-        torch.scalar_tensor(delta, dtype=torch.float64, device=self.device).float(),
-        dtype,
-    )
-    half_delta = _round_pointwise_intermediate(0.5 * delta_value, dtype)
-    return torch.where(
-        difference < delta_value,
-        (0.5 * difference) * difference,
-        delta_value * (difference - half_delta),
-    ).to(dtype)
+    delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
+    with _scalar_t_arithmetic():
+        # Native abs promotes narrow inputs after the subtraction has rounded.
+        z = (self - target).abs().float()
+        delta_value = delta_value.float().to(self.dtype)
+        linear = delta_value * (z - 0.5 * delta_value)
+        return torch.where(z < delta_value, 0.5 * z * z, linear).to(self.dtype)
 
 
 @register_decomposition(aten.huber_loss_backward.default)
@@ -1001,26 +876,14 @@ def huber_loss_backward(
         and delta > 0
     ):
         return decomp_huber_loss_backward(grad_output, self, target, reduction, delta)
-    dtype = self.dtype
-    difference = _round_pointwise_intermediate(self.float() - target.float(), dtype)
-    grad = grad_output.float()
-    delta_value = _round_pointwise_intermediate(
-        torch.scalar_tensor(delta, dtype=torch.float64, device=self.device).float(),
-        dtype,
-    )
-    negative = _round_pointwise_intermediate(grad * -1.0, dtype)
-    positive = _round_pointwise_intermediate(grad * 1.0, dtype)
-    inner = _round_pointwise_intermediate(difference * 1.0, dtype)
-    inner = _round_pointwise_intermediate(inner * grad, dtype)
-    return torch.where(
-        difference < -delta_value,
-        _round_pointwise_intermediate(negative * delta_value, dtype),
-        torch.where(
-            difference > delta_value,
-            _round_pointwise_intermediate(positive * delta_value, dtype),
-            inner,
-        ),
-    ).to(dtype)
+    delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
+    with _scalar_t_arithmetic():
+        x = self - target
+        delta_value = delta_value.float().to(self.dtype)
+        negative = -1.0 * grad_output * delta_value
+        positive = 1.0 * grad_output * delta_value
+        inner = torch.where(x > delta_value, positive, 1.0 * x * grad_output)
+        return torch.where(x < -delta_value, negative, inner)
 
 
 @register_decomposition(aten.smooth_l1_loss.default)
@@ -1035,24 +898,14 @@ def smooth_l1_loss(
         and beta > 0
     ):
         return decomp_smooth_l1_loss(self, target, reduction, beta)
-    dtype = self.dtype
-    compute_dtype = utils.get_computation_dtype(dtype)
-    x, target = (v.to(compute_dtype) for v in (self, target))
-    difference = _round_pointwise_intermediate(x - target, dtype).abs()
-    beta_value = _round_pointwise_intermediate(
-        torch.scalar_tensor(beta, dtype=torch.float64, device=self.device).to(
-            compute_dtype
-        ),
-        dtype,
-    )
-    half_beta = _round_pointwise_intermediate(0.5 * beta_value, dtype)
-    # Native abs promotes narrow inputs after the subtraction has rounded.
-    result = torch.where(
-        difference < beta_value,
-        (0.5 * difference) * difference / beta_value,
-        difference - half_beta,
-    )
-    return result.to(dtype)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
+    with _scalar_t_arithmetic():
+        z = (self - target).abs().to(compute_dtype)
+        beta_value = beta_value.to(compute_dtype).to(self.dtype)
+        quadratic = 0.5 * z * z / beta_value
+        loss = torch.where(z < beta_value, quadratic, z - 0.5 * beta_value)
+        return loss.to(self.dtype)
 
 
 @register_decomposition(aten.smooth_l1_loss_backward.default)
@@ -1073,29 +926,14 @@ def smooth_l1_loss_backward(
         return decomp_smooth_l1_loss_backward(
             grad_output, self, target, reduction, beta
         )
-    dtype = self.dtype
-    compute_dtype = utils.get_computation_dtype(dtype)
-    x, target, grad = (v.to(compute_dtype) for v in (self, target, grad_output))
-    difference = _round_pointwise_intermediate(x - target, dtype)
-    beta_value = _round_pointwise_intermediate(
-        torch.scalar_tensor(beta, dtype=torch.float64, device=self.device).to(
-            compute_dtype
-        ),
-        dtype,
-    )
-    if dtype == torch.float64:
-        inner = difference * grad
-    else:
-        inner = _round_pointwise_intermediate(difference * 1.0, dtype)
-        inner = _round_pointwise_intermediate(inner * grad, dtype)
-    inner = _round_pointwise_intermediate(inner / beta_value, dtype)
-    negative = _round_pointwise_intermediate(grad * -1.0, dtype)
-    positive = _round_pointwise_intermediate(grad * 1.0, dtype)
-    return torch.where(
-        difference < -beta_value,
-        negative,
-        torch.where(difference > beta_value, positive, inner),
-    ).to(dtype)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
+    with _scalar_t_arithmetic():
+        x = self - target
+        beta_value = beta_value.to(compute_dtype).to(self.dtype)
+        inner = 1.0 * x * grad_output / beta_value
+        inner = torch.where(x > beta_value, 1.0 * grad_output, inner)
+        return torch.where(x < -beta_value, -1.0 * grad_output, inner)
 
 
 @register_decomposition(aten.soft_margin_loss.default)
@@ -1109,12 +947,8 @@ def soft_margin_loss(
         and self.dtype == target.dtype
     ):
         return decomp_soft_margin_loss(self, target, reduction)
-    dtype = self.dtype
-    x, target = self.float(), target.float()
-    result = _round_pointwise_intermediate(-x, dtype)
-    result = _round_pointwise_intermediate(result * target, dtype)
-    result = _round_pointwise_intermediate(torch.exp(result), dtype)
-    return torch.log1p(result).to(dtype)
+    with _scalar_t_arithmetic():
+        return torch.log1p(torch.exp(-self * target))
 
 
 @register_decomposition(aten.soft_margin_loss_backward.default)
@@ -1131,18 +965,9 @@ def soft_margin_loss_backward(
         and grad_output.dtype == self.dtype == target.dtype
     ):
         return decomp_soft_margin_loss_backward(grad_output, self, target, reduction)
-    dtype = self.dtype
-    compute_dtype = utils.get_computation_dtype(dtype)
-    x, target, grad_output = (v.to(compute_dtype) for v in (self, target, grad_output))
-    with annotate({"native_tensor_iterator": True}):
-        scaled = _round_pointwise_intermediate(-target, dtype)
-        scaled = _round_pointwise_intermediate(scaled * x, dtype)
-        z = _round_pointwise_intermediate(torch.exp(scaled), dtype)
-        result = _round_pointwise_intermediate(target * z, dtype)
-        result = _round_pointwise_intermediate(result * -1.0, dtype)
-        denominator = _round_pointwise_intermediate(z + 1.0, dtype)
-        result = _round_pointwise_intermediate(result / denominator, dtype)
-        return (result * grad_output).to(dtype)
+    with _scalar_t_arithmetic():
+        z = torch.exp(-target * self)
+        return target * z * -1.0 / (z + 1.0) * grad_output
 
 
 @register_decomposition(aten.binary_cross_entropy_with_logits.default)
@@ -1165,19 +990,12 @@ def binary_cross_entropy_with_logits(
         return decomp_binary_cross_entropy_with_logits(
             self, target, weight, pos_weight, reduction
         )
-    dtype = self.dtype
-    log_sigmoid = torch.ops.aten.log_sigmoid.default(self).float()
-    if pos_weight is not None:
-        log_weight = _round_pointwise_intermediate(pos_weight.float() - 1.0, dtype)
-        log_weight = _round_pointwise_intermediate(log_weight * target.float(), dtype)
-        log_weight = _round_pointwise_intermediate(log_weight + 1.0, dtype)
-        log_sigmoid = _round_pointwise_intermediate(log_sigmoid * log_weight, dtype)
-    result = _round_pointwise_intermediate(1.0 - target.float(), dtype)
-    result = _round_pointwise_intermediate(result * self.float(), dtype)
-    result = _round_pointwise_intermediate(result - log_sigmoid, dtype)
-    if weight is not None:
-        result = _round_pointwise_intermediate(result * weight.float(), dtype)
-    return result.to(dtype)
+    log_sigmoid = torch.ops.aten.log_sigmoid.default(self)
+    with _scalar_t_arithmetic():
+        if pos_weight is not None:
+            log_sigmoid = log_sigmoid * ((pos_weight - 1.0) * target + 1.0)
+        loss = (1.0 - target) * self - log_sigmoid
+        return loss if weight is None else loss * weight
 
 
 _CUDA_BCE_EPSILON = struct.unpack("f", struct.pack("f", 1e-12))[0]
@@ -1199,24 +1017,15 @@ def binary_cross_entropy(
     ):
         return decomp_binary_cross_entropy(self, target, weight, reduction)
     _assert_binary_cross_entropy_inputs(self, target)
-    dtype = self.dtype
-    compute_dtype = utils.get_computation_dtype(dtype)
-    x, target = (v.to(compute_dtype) for v in (self, target))
-    log_input = torch.clamp_min(
-        _round_pointwise_intermediate(torch.log(x), dtype), -100
-    )
-    log_complement = torch.clamp_min(
-        _round_pointwise_intermediate(torch.log1p(-x), dtype), -100
-    )
-    complement = _round_pointwise_intermediate(target - 1.0, dtype)
-    if dtype in (torch.float16, torch.bfloat16):
-        left = _round_pointwise_intermediate(complement * log_complement, dtype)
-        right = _round_pointwise_intermediate(target * log_input, dtype)
-        result = _round_pointwise_intermediate(left - right, dtype)
-    else:
-        result = inductor_prims.fma(complement, log_complement, -(target * log_input))
-    result = result.to(dtype)
-    return result if weight is None else result * weight
+    with _scalar_t_arithmetic():
+        log_input = torch.clamp_min(torch.log(self), -100)
+        log_complement = torch.clamp_min(torch.log1p(-self), -100)
+        complement = target - 1.0
+        if self.dtype in (torch.float16, torch.bfloat16):
+            loss = complement * log_complement - target * log_input
+        else:
+            loss = inductor_prims.fma(complement, log_complement, -(target * log_input))
+        return loss if weight is None else loss * weight
 
 
 @register_decomposition(aten.binary_cross_entropy_backward.default)
@@ -1237,24 +1046,14 @@ def binary_cross_entropy_backward(
         return decomp_binary_cross_entropy_backward(
             grad_output, self, target, weight, reduction
         )
-    dtype = self.dtype
-    compute_dtype = utils.get_computation_dtype(dtype)
-    x, t, grad = (v.to(compute_dtype) for v in (self, target, grad_output))
-    # Each native scalar_t arithmetic result rounds before the next operation.
-    difference = (x - t).to(dtype).to(compute_dtype)
-    complement = (1.0 - x).to(dtype).to(compute_dtype)
-    product = (complement * x).to(dtype).to(compute_dtype)
-    epsilon = (
-        torch.scalar_tensor(_CUDA_BCE_EPSILON, dtype=compute_dtype, device=self.device)
-        .to(dtype)
-        .to(compute_dtype)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    epsilon = torch.scalar_tensor(
+        _CUDA_BCE_EPSILON, dtype=compute_dtype, device=self.device
     )
-    denominator = torch.clamp_min(product, epsilon)
-    numerator = (grad * difference).to(dtype).to(compute_dtype)
-    result = (numerator / denominator).to(dtype)
-    if weight is not None:
-        result = result * weight
-    return result
+    with _scalar_t_arithmetic():
+        denominator = torch.clamp_min((1.0 - self) * self, epsilon.to(self.dtype))
+        result = grad_output * (self - target) / denominator
+        return result if weight is None else result * weight
 
 
 @register_decomposition(aten.mse_loss.default)
@@ -1282,7 +1081,7 @@ def mse_loss_backward(
     if (
         reduction == 0
         and is_strict_cuda_triton(self.device)
-        and self.dtype in (torch.float16, torch.bfloat16, torch.float64)
+        and self.dtype in (torch.float16, torch.bfloat16)
         and grad_output.dtype == self.dtype == target.dtype
     ):
         return (2.0 * (self - target)) * grad_output
@@ -1324,14 +1123,8 @@ def logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         # Complex64 and float64 have the same eight-byte TensorIterator layout.
         # Reuse the existing masks for full blocks, tails and pointer alignment.
         _, vectorized = inductor_prims.cuda_pointwise_iteration(
-            [a.view(torch.float64), b.view(torch.float64)], False
+            [a.view(torch.float64), b.view(torch.float64)]
         )
-    # Jiterator's NAN is a float32 NaN promoted to the component dtype.
-    cuda_nan = (
-        torch.tensor(0x7FFFFFFF, dtype=torch.int32, device=a.device)
-        .view(torch.float32)
-        .to(ar.dtype)
-    )
 
     def log1p_parts(x, y):
         theta = torch.atan2(y, x + 1)
@@ -1354,7 +1147,7 @@ def logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         real = torch.where(infinite & (cosine == 0), 0, real)
         imag = torch.where(infinite & (sine == 0), 0, imag)
         real = torch.where(infinite & ~torch.isfinite(i), float("inf"), real)
-        imag = torch.where(infinite & ~torch.isfinite(i), cuda_nan, imag)
+        imag = torch.where(infinite & ~torch.isfinite(i), float("nan"), imag)
         return real, imag
 
     choose = ar >= br
@@ -1378,7 +1171,7 @@ def logaddexp(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     imag = torch.where(sameinf, torch.where(minr < 0, mini, pi), imag)
     nan = torch.isnan(ar) | torch.isnan(ai) | torch.isnan(br) | torch.isnan(bi)
     return torch.complex(
-        torch.where(nan, cuda_nan, real), torch.where(nan, cuda_nan, imag)
+        torch.where(nan, float("nan"), real), torch.where(nan, float("nan"), imag)
     ).to(dtype)
 
 
@@ -1412,55 +1205,16 @@ def logit(self: torch.Tensor, eps: float | None = None) -> torch.Tensor:
     return torch.log(value / (1.0 - value))
 
 
-@register_decomposition(aten.logit_backward.default)
-def logit_backward(
-    grad_output: torch.Tensor, self: torch.Tensor, eps: float | None = None
-) -> torch.Tensor:
-    inputs = _strict_pointwise_inputs(grad_output, self)
-    if inputs is None:
-        return decomp_logit_backward(grad_output, self, eps)
-    grad_output, self, dtype = inputs
-    formula = grad_output / (self * (1.0 - self))
-    # CUDA tests the sign after rounding epsilon to opmath precision.
-    lo = torch.ones((), dtype=self.dtype, device=self.device) * (
-        -1.0 if eps is None else eps
-    )
-    unclipped = lo < 0
-    outside = torch.where(
-        unclipped,
-        (self < 0) | (self > 1),
-        (self < lo) | (self > 1.0 - lo),
-    )
-    bits = 0x7FF8000000000000 if dtype == torch.float64 else 0x7FC00000
-    nan = torch.full(
-        (),
-        bits,
-        dtype=torch.int64 if dtype == torch.float64 else torch.int32,
-        device=self.device,
-    ).view(self.dtype)
-    fill = torch.where(unclipped, nan, 0.0)
-    return torch.where(outside, fill, formula).to(dtype)
-
-
 @register_decomposition(aten.gelu_backward.default)
 def gelu_backward(
     grad_output: torch.Tensor, self: torch.Tensor, approximate: str = "none"
 ) -> torch.Tensor:
     inputs = (
-        _strict_pointwise_inputs(grad_output, self)
-        if approximate == "tanh" or grad_output.dtype == self.dtype == torch.float64
-        else None
+        _strict_pointwise_inputs(grad_output, self) if approximate == "tanh" else None
     )
     if inputs is None:
         return decomp_gelu_backward(grad_output, self, approximate)
     grad_output, self, dtype = inputs
-    if approximate != "tanh":
-        k_alpha = math.sqrt(0.5)
-        k_beta = (2 / math.sqrt(math.pi)) * k_alpha * 0.5
-        cdf = 0.5 * (1 + torch.erf(self * k_alpha))
-        pdf = k_beta * torch.exp(self * self * -0.5)
-        derivative = self * pdf + cdf
-        return (grad_output * derivative).to(dtype)
     k_beta = math.sqrt(2) * (2 / math.sqrt(math.pi)) * 0.5
     x_sq = self * self
     t = torch.tanh(k_beta * torch.add(self, x_sq * self, alpha=0.044715))
@@ -1640,12 +1394,8 @@ def sinc(x):
     special = (torch.isinf(product_imag) | (product_imag == 0)) & ~torch.isfinite(
         product_real
     )
-    # ATen's NAN macro is float32 0x7fffffff, widened for complex128.
-    integer_dtype = torch.int64 if real.dtype == torch.float64 else torch.int32
-    nan_bits = 0x7FFFFFFFE0000000 if real.dtype == torch.float64 else 0x7FFFFFFF
-    native_nan = torch.full_like(real, nan_bits, dtype=integer_dtype).view(real.dtype)
     sinh_real = torch.where(special, -product_imag, sinh_real)
-    sinh_imag = torch.where(special, native_nan, sinh_imag)
+    sinh_imag = torch.where(special, float("nan"), sinh_imag)
     preserve_zero = (product_real == 0) & ~torch.isfinite(product_imag) & ~special
     sinh_real = torch.where(preserve_zero, -product_imag, sinh_real)
     sinh_imag = torch.where(preserve_zero, product_real, sinh_imag)
@@ -1688,7 +1438,7 @@ def _cuda_complex_activation_backward_math(
         sr, si = multiply(yr, yi, yr, yi, derivative_fused)
         dr, di = 1 - sr, 0 - si
     real, imag = multiply(gr, gi, dr, -di, fused, gradient=True)
-    return torch.complex(real, imag)
+    return torch.complex(real, imag).to(output.dtype)
 
 
 def _strict_complex_activation_backward(grad, output, *, sigmoid):
@@ -1696,7 +1446,7 @@ def _strict_complex_activation_backward(grad, output, *, sigmoid):
         is_strict_cuda_triton(output.device)
         and grad.device == output.device
         and grad.dtype == output.dtype
-        and output.dtype in (torch.complex64, torch.complex128)
+        and output.dtype in (torch.complex32, torch.complex64, torch.complex128)
     ):
         return None
     if has_free_unbacked_symbols(
@@ -1706,12 +1456,12 @@ def _strict_complex_activation_backward(grad, output, *, sigmoid):
     grad = grad.resolve_conj().resolve_neg()
     output = output.resolve_conj().resolve_neg()
     fused, _ = inductor_prims.cuda_pointwise_iteration(
-        [grad, output], False, vectorized_tail=True, unroll_prefix=128
+        [grad, output], vectorized_tail=True, unroll_prefix=128
     )
     derivative_fused = fused
     if output.dtype == torch.complex64:
         derivative_fused, _ = inductor_prims.cuda_pointwise_iteration(
-            [grad, output], False, vectorized_tail=True, unroll_prefix=256
+            [grad, output], vectorized_tail=True, unroll_prefix=256
         )
     return _cuda_complex_activation_backward_math(
         grad, output, fused, derivative_fused, sigmoid=sigmoid
@@ -2034,9 +1784,6 @@ def mm(
             and guard_or_false((torch.numel(self) + torch.numel(input2)) <= 32)
         ):
             counters["inductor"]["decompose_mm"] += 1
-            if is_strict_cuda_triton(self.device) and self.dtype == torch.float32:
-                # cuBLAS starts the dot product with a positive-zero accumulator.
-                return self * input2 + 0.0
             if is_strict_cuda_triton(self.device) and self.is_complex():
                 ar, ai = self.real, self.imag
                 br, bi = input2.real, input2.imag
@@ -2128,10 +1875,9 @@ def cat(
 @register_decomposition([aten.angle])
 def angle(x: torch.Tensor) -> torch.Tensor:
     if x.is_complex():
-        result = torch.atan2(x.imag, x.real)
-        if is_strict_cuda_triton(x.device):
-            return result
-        return torch.where(torch.isnan(x.real), float("nan"), result)
+        return torch.where(
+            torch.isnan(x.real), float("nan"), torch.atan2(x.imag, x.real)
+        )
 
     # when x is real number
     #   if x >= 0, return 0
@@ -2145,8 +1891,6 @@ def angle(x: torch.Tensor) -> torch.Tensor:
     # mps has no integer signbit and integers have no -0
     is_neg = torch.signbit(x) if x.is_floating_point() else x < 0
     ret = torch.where(is_neg, pi, 0.0)
-    if is_strict_cuda_triton(x.device):
-        return torch.where(torch.isnan(x), x.to(dtype), ret)
     return torch.where(torch.isnan(x), float("nan"), ret)
 
 
@@ -2179,7 +1923,7 @@ def add(
             and not meta.get("grad_fn_names")
         ):
             # Keep the native engine addition so absent cotangents can bypass
-            # it before complex arithmetic resolves lazy bits and signed zeros.
+            # it before complex arithmetic resolves lazy conjugation.
             return NotImplemented
     output_strides = (
         utils.compute_elementwise_output_strides(
@@ -2195,15 +1939,11 @@ def add(
         # CUDA uses complex64 opmath for complex32 alpha arithmetic.
         x = x.to(compute_type)
         y = y.to(compute_type)
-    z = y
     if strict_complex or alpha is not None:
         # CUDA multiplies by complex alpha even when it is one.
         z = (1 if alpha is None else alpha) * y
-    if not strict_complex and any(t.ndim and t.stride(-1) != 1 for t in (x, z)):
-        return NotImplemented
     # Resolve conjugated values before viewing their real storage.
     if strict_complex:
-        # Cloning resolves conjugation without changing signed zeros.
         x = x.clone()
         z = z.clone()
     else:
@@ -2253,15 +1993,11 @@ def lift(self: torch.Tensor) -> torch.Tensor:
 
 @register_decomposition([aten.fmin, prims.fmin])
 def fmin(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    if is_strict_cuda_triton(self.device) or is_strict_cuda_triton(other.device):
-        return NotImplemented
     return torch.where(torch.isnan(other) | (other > self), self, other)
 
 
 @register_decomposition([aten.fmax, prims.fmax])
 def fmax(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
-    if is_strict_cuda_triton(self.device) or is_strict_cuda_triton(other.device):
-        return NotImplemented
     return torch.where(torch.isnan(other) | (other < self), self, other)
 
 
@@ -2687,7 +2423,7 @@ NATIVE_BATCH_NORM_OPS = tuple(
 )
 
 
-def _strict_native_batch_norm(decomp_fn, op):
+def _strict_native_batch_norm(decomp_fn, op, *, force_cudnn=False):
     @functools.wraps(decomp_fn)
     def decomposition(*args, **kwargs):
         if config.strict_reduction and any(
@@ -2696,7 +2432,7 @@ def _strict_native_batch_norm(decomp_fn, op):
         ):
             values = dict(zip((arg.name for arg in op._schema.arguments), args))
             values.update(kwargs)
-            input = values.get("input")
+            input = values["input"]
             training = values.get(
                 "training",
                 op._schema.name
@@ -2705,16 +2441,43 @@ def _strict_native_batch_norm(decomp_fn, op):
                     "aten::_batch_norm_no_update",
                 ),
             )
-            if input is None or "grad_out" in values:
+            if "grad_out" in values:
                 return NotImplemented
             if input.is_neg():
                 input = input.clone()
+            cudnn = force_cudnn
+            if not force_cudnn and op._schema.name in (
+                "aten::_batch_norm_with_update",
+                "aten::_batch_norm_with_update_functional",
+                "aten::_batch_norm_no_update",
+            ):
+                backend = torch._C._select_batch_norm_backend(
+                    input,
+                    values.get("weight"),
+                    values.get("bias"),
+                    values.get("running_mean"),
+                    values.get("running_var"),
+                    training,
+                    values["eps"],
+                )
+                cudnn = backend == torch._C._BatchNormBackend.Cudnn
             dtype = utils.get_computation_dtype(input.dtype)
             shape = [1, input.shape[1], *([1] * (input.ndim - 2))]
             new_running_mean = new_running_var = None
-            save_mean = None
+            save_mean = saved_invstd = var = None
             if training:
-                if input.numel() == 0:
+                if cudnn:
+                    save_mean, saved_invstd, new_running_mean, new_running_var = (
+                        inductor_prims.cudnn_batch_norm_statistics(
+                            input,
+                            values.get("running_mean"),
+                            values.get("running_var"),
+                            values["momentum"],
+                            values["eps"],
+                        )
+                    )
+                    variance = None
+                elif input.numel() == 0:
                     save_mean = torch.zeros(
                         input.shape[1], dtype=dtype, device=input.device
                     )
@@ -2723,19 +2486,23 @@ def _strict_native_batch_norm(decomp_fn, op):
                     save_mean, variance = aten.batch_norm_update_stats.default(
                         input, None, None, 0.0
                     )
-                if save_mean is None or variance is None:
-                    raise AssertionError(
-                        f"Expected non-None values, got {save_mean=}, {variance=}"
-                    )
-                mean, var = save_mean.reshape(shape), variance.reshape(shape)
+                if save_mean is None:
+                    raise AssertionError(f"Expected non-None values, got {save_mean=}")
+                mean = save_mean.reshape(shape)
+                if not cudnn:
+                    if variance is None:
+                        raise AssertionError(
+                            f"Expected non-None values, got {variance=}"
+                        )
+                    var = variance.reshape(shape)
                 running_mean, running_var = (
                     values.get("running_mean"),
                     values.get("running_var"),
                 )
-                if running_mean is not None:
-                    if running_var is None:
+                if running_mean is not None and not cudnn:
+                    if running_var is None or variance is None:
                         raise AssertionError(
-                            f"Expected non-None values, got {running_var=}"
+                            f"Expected non-None values, got {running_var=}, {variance=}"
                         )
                     momentum = torch.scalar_tensor(
                         values["momentum"], dtype=dtype, device=input.device
@@ -2767,7 +2534,22 @@ def _strict_native_batch_norm(decomp_fn, op):
                     )
                 mean = running_mean.to(dtype).reshape(shape)
                 var = running_var.to(dtype).reshape(shape)
-            invstd = torch.rsqrt(var + values["eps"])
+            if training and cudnn:
+                if saved_invstd is None:
+                    raise AssertionError(
+                        f"Expected non-None values, got {saved_invstd=}"
+                    )
+                invstd = saved_invstd.reshape(shape)
+                if (
+                    "functional" not in op._schema.name
+                    and values.get("running_mean") is not None
+                ):
+                    values["running_mean"].copy_(new_running_mean)
+                    values["running_var"].copy_(new_running_var)
+            else:
+                if var is None:
+                    raise AssertionError(f"Expected non-None values, got {var=}")
+                invstd = torch.rsqrt(var + values["eps"])
             weight = values.get("weight")
             bias = values.get("bias")
             weight = (
@@ -2780,8 +2562,40 @@ def _strict_native_batch_norm(decomp_fn, op):
                 if bias is None
                 else bias.to(dtype).reshape(shape)
             )
-            scaled = (input.to(dtype) - mean) * weight
-            output = inductor_prims.fma(scaled, invstd, bias).to(input.dtype)
+            from torch._prims_common import suggest_memory_format
+
+            channels_last = (
+                input.dtype != torch.float64 or not training
+            ) and suggest_memory_format(input) in (
+                torch.channels_last,
+                torch.channels_last_3d,
+            )
+            if cudnn and channels_last:
+                factor = invstd * weight
+                offset = (
+                    bias
+                    if training
+                    else inductor_prims.fma(-(weight * mean), invstd, bias)
+                )
+                centered = input.to(dtype) - mean if training else input.to(dtype)
+                output = inductor_prims.fma(centered, factor, offset).to(input.dtype)
+            elif (
+                cudnn
+                and training
+                and cudnn_batch_norm_use_single_read(
+                    input.dtype,
+                    input.shape[0],
+                    math.prod(input.shape[2:]),
+                    input.device,
+                )
+            ):
+                factor = invstd * weight
+                output = inductor_prims.fma(
+                    input.to(dtype), factor, bias - mean * factor
+                ).to(input.dtype)
+            else:
+                scaled = (input.to(dtype) - mean) * weight
+                output = inductor_prims.fma(scaled, invstd, bias).to(input.dtype)
             if training:
                 if save_mean is None:
                     raise AssertionError(f"Expected non-None values, got {save_mean=}")
@@ -2807,6 +2621,24 @@ def _strict_native_batch_norm(decomp_fn, op):
                     )
                 if "functional" in op._schema.name:
                     result += (new_running_mean, new_running_var)
+            elif cudnn:
+                from torch._decomp.decompositions import _get_batch_norm_reserve_tensor
+
+                empty_stats = torch.empty(0, dtype=dtype, device=input.device)
+                result = (
+                    output,
+                    empty_stats,
+                    empty_stats.clone(),
+                    _get_batch_norm_reserve_tensor(
+                        input,
+                        values.get("weight"),
+                        values.get("bias"),
+                        values["running_mean"],
+                        values["running_var"],
+                        values["eps"],
+                        False,
+                    ),
+                )
             else:
                 original = decomp_fn(*args, **kwargs)
                 result = (output, *original[1:])
