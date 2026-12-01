@@ -2736,6 +2736,34 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         self.assertTrue(result1.placements[0].is_shard(1))
 
     @with_comms
+    def test_linalg_cross_broadcast(self):
+        # A size-1 dim is broadcast, so it must stay whole instead of being sharded.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        a = torch.randn(ws, 1, 3, device=dev)
+        b = torch.randn(1, ws, 3, device=dev)
+        expected = torch.linalg.cross(a, b)
+        placements = [Replicate(), Shard(0), Shard(1), Shard(2)]
+        for pa, pb in itertools.product(placements, repeat=2):
+            dt_a = distribute_tensor(a, device_mesh, [pa])
+            dt_b = distribute_tensor(b, device_mesh, [pb])
+            self.assertEqual(torch.linalg.cross(dt_a, dt_b).full_tensor(), expected)
+
+    @with_comms
+    def test_linalg_cross_dim_kwarg(self):
+        # dim is part of the sharding cache key: same inputs, different cross dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        a = torch.randn(3, 3, device=self.device_type)
+        b = torch.randn(3, 3, device=self.device_type)
+        dt_a = distribute_tensor(a, device_mesh, [Shard(1)])
+        dt_b = distribute_tensor(b, device_mesh, [Shard(1)])
+        for dim in (0, 1):
+            result = torch.linalg.cross(dt_a, dt_b, dim=dim)
+            self.assertEqual(result.full_tensor(), torch.linalg.cross(a, b, dim=dim))
+
+    @with_comms
     @skip_unless_torch_gpu
     def test_linalg_solve_partial(self):
         device_mesh = DeviceMesh(self.device_type, list(range(self.world_size)))
@@ -2759,6 +2787,7 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             "triangular_solve",
             "ldl_solve",
             "lu_solve",
+            "solve",
         ],
     )
     @parametrize(
@@ -2791,6 +2820,9 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         elif op_name == "ldl_solve":
             LD, pivots, _ = torch.linalg.ldl_factor_ex(a + a.mT + 2 * n * eye)
             fn, inputs = torch.linalg.ldl_solve, (LD, pivots, rhs)
+        elif op_name == "solve":
+            # (result, LU, pivots, info): LU, pivots and info only carry A's batch dims
+            fn, inputs = torch.ops.aten._linalg_solve_ex, (a + 4 * eye, rhs)
         else:
             LU, pivots = torch.linalg.lu_factor(a + a.mT + 2 * n * eye)
             fn, inputs = torch.linalg.lu_solve, (LU, pivots, rhs)
@@ -2819,6 +2851,22 @@ class DistMathOpsTest(DTensorContinuousTestBase):
         expected = torch.linalg.solve_triangular(A, B, upper=True)
         self.assertEqual(result.full_tensor(), expected)
         self.assertEqual(result.placements, (Shard(0),))
+
+    @with_comms
+    @skip_unless_torch_gpu
+    def test_linalg_solve_vector_rhs(self):
+        # B is a batch of vectors if it is 1-D or has A's shape without the last dim.
+        device_mesh = self.build_device_mesh()
+        torch.manual_seed(0)
+        ws, dev = self.world_size, self.device_type
+        A = torch.randn(ws, 3, 3, device=dev) + 4 * torch.eye(3, device=dev)
+        dt_A = distribute_tensor(A, device_mesh, [Shard(0)])
+        for b in (torch.randn(ws, 3, device=dev), torch.randn(3, device=dev)):
+            result = torch.linalg.solve(
+                dt_A, distribute_tensor(b, device_mesh, [Shard(0)])
+            )
+            self.assertEqual(result.full_tensor(), torch.linalg.solve(A, b))
+            self.assertEqual(result.placements, (Shard(0),))
 
     @with_comms
     def test_inter_area_uint8_partial(self):

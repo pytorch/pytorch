@@ -1875,23 +1875,50 @@ _LINALG_BROADCAST_TRAILING_NDIMS = {
 
 
 def _linalg_broadcast_batch_dim_strategies(
-    input_metas: list[TensorMeta], trailing: tuple[int, ...], n_outputs: int
+    input_metas: list[TensorMeta],
+    trailing: tuple[int, ...],
+    output_from: tuple[int | None, ...],
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     batch_shapes = [m.shape[: len(m.shape) - n] for m, n in zip(input_metas, trailing)]
     common_shape = torch.broadcast_shapes(*batch_shapes)
     dims_maps = [
         infer_broadcast_dims_map(common_shape, torch.Size(s)) for s in batch_shapes
     ]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
     for dim in range(len(common_shape)):
-        strategy: list[Placement | _ShardingPlaceholder] = []
-        strategy += [_ShardingPlaceholder(dim)] * n_outputs
-        for dims_map in dims_maps:
-            d = dims_map[dim]
-            # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
-            strategy.append(_ShardingPlaceholder(d) if d >= 0 else Replicate())
-        strategies.append(strategy)
+        # An output carries the broadcast batch dims, or only those of one input.
+        outs = [dim if src is None else dims_maps[src][dim] for src in output_from]
+        ins = [dims_map[dim] for dims_map in dims_maps]
+        strategies.append([place(d) for d in outs + ins])
     return strategies
+
+
+def _solve_rhs_is_vector(a: TensorMeta, b: TensorMeta) -> bool | None:
+    """Whether linalg.solve reads B as (a batch of) vectors; None if the shapes can't tell."""
+    if len(b.shape) == 1:
+        return True
+    if len(b.shape) != len(a.shape) - 1:
+        return False
+    pairs = list(zip(b.shape, a.shape[:-1]))
+    if all(guard_or_false(x == y) for x, y in pairs):
+        return True
+    return None if not any(guard_or_false(x != y) for x, y in pairs) else False
+
+
+def _solve_ex_batch_dim_strategies(
+    a: TensorMeta, b: TensorMeta
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    vector = _solve_rhs_is_vector(a, b)
+    if vector is None:
+        return []
+    trailing = (2, 1) if vector else (2, 2)
+    # Outputs are (result, LU, pivots, info); LU, pivots and info only carry A's batch dims.
+    return _linalg_broadcast_batch_dim_strategies([a, b], trailing, (None, 0, 0, 0))
 
 
 def _get_ndim(tensor_meta: Any) -> int:
@@ -1901,7 +1928,7 @@ def _get_ndim(tensor_meta: Any) -> int:
 
 
 @register_single_dim_strategy(
-    list(_LINALG_BROADCAST_TRAILING_NDIMS),
+    [*_LINALG_BROADCAST_TRAILING_NDIMS, aten._linalg_solve_ex.default],
     schema_info=RuntimeSchemaInfo(1),
     allow_uneven_sharding=True,
     allow_unbacked_sharding=False,
@@ -1922,7 +1949,6 @@ def _get_ndim(tensor_meta: Any) -> int:
         aten.linalg_lu_factor_ex.default,
         aten.lu_unpack.default,
         aten._linalg_slogdet.default,
-        aten._linalg_solve_ex.default,
         aten._linalg_check_errors.default,
     ],
     schema_info=RuntimeSchemaInfo(1),
@@ -1938,12 +1964,14 @@ def linalg_batch_dim_strategy(
         raise AssertionError(f"Expected op in _LINALG_NUM_PLACEMENTS, got {op}")
 
     n_placements = _LINALG_NUM_PLACEMENTS[op]
-    if op in _LINALG_BROADCAST_TRAILING_NDIMS:
-        trailing_ndims = _LINALG_BROADCAST_TRAILING_NDIMS[op]
+    metas = [arg for arg in args_schema if isinstance(arg, TensorMeta)]
+    if op == aten._linalg_solve_ex.default:
+        strategies = _solve_ex_batch_dim_strategies(*metas)
+    elif op in _LINALG_BROADCAST_TRAILING_NDIMS:
+        trailing = _LINALG_BROADCAST_TRAILING_NDIMS[op]
+        output_from = (None,) * (n_placements - len(trailing))
         strategies = _linalg_broadcast_batch_dim_strategies(
-            [arg for arg in args_schema if isinstance(arg, TensorMeta)],
-            trailing_ndims,
-            n_outputs=n_placements - len(trailing_ndims),
+            metas, trailing, output_from
         )
     else:
         strategies = _linalg_batch_dim_strategies(ndim, n_placements=n_placements)
@@ -2007,7 +2035,7 @@ def linalg_pinv_strategy(
 # must be size 3).  Shard on any other dim.
 @register_single_dim_strategy(
     [aten.linalg_cross.default],
-    schema_info=RuntimeSchemaInfo(1),
+    schema_info=RuntimeSchemaInfo(1, ["dim"]),
     allow_uneven_sharding=True,
 )
 def linalg_cross_strategy(
@@ -2017,11 +2045,18 @@ def linalg_cross_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     ndim = _get_ndim(args_schema[0])
     cross_dim = kwargs_schema.get("dim", -1) % ndim
+    shapes = [arg.shape for arg in args_schema if isinstance(arg, TensorMeta)]
+    common_shape = torch.broadcast_shapes(*shapes)
+    dims_maps = [infer_broadcast_dims_map(common_shape, shape) for shape in shapes]
+
+    def place(d: int) -> Placement | _ShardingPlaceholder:
+        # d == -1 means broadcast along this axis, so every rank needs it whole => Replicate.
+        return _ShardingPlaceholder(d) if d >= 0 else Replicate()
+
     strategies: list[list[Placement | _ShardingPlaceholder]] = []
     for dim in range(ndim):
-        if dim == cross_dim:
-            continue
-        strategies.append([_ShardingPlaceholder(dim)] * 3)
+        if dim != cross_dim:
+            strategies.append([place(dim), *(place(m[dim]) for m in dims_maps)])
     return strategies
 
 
