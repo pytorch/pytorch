@@ -185,9 +185,14 @@ __global__ __launch_bounds__((block_size<W, G, WPR>())) void ln_fwd_kernel(
     float mean = 0.f, var = s[0] * inv_n;
     if constexpr (!RMS) {
       // corrected two-pass: mean0 = sum(x)/N, then ONE reduction of (sum d, sum d^2) with d = x - mean0.
-      // mean = mean0 + sum(d)/N repairs the rounding of mean0 (a constant row gets its element back or, rarely, the
-      // fp32 value next to it), and var = E[d^2] - E[d]^2 has no large-mean cancellation because d is already centred.
-      const float mean0 = s[0] * inv_n;
+      // mean = mean0 + sum(d)/N repairs the rounding of mean0 (constant rows come out exactly), and
+      // var = E[d^2] - E[d]^2 has no large-mean cancellation because d is already centred.
+      // mean0 has to be rounded on its own: contracted into d = fma(-sum, inv_n, x), d is not 0 on a constant row
+      // whose mean0 rounds to x, and the mean moves off x.
+      const float mean0 = [&] {
+#pragma clang fp contract(off)
+        return s[0] * inv_n;
+      }();
       float cs[2] = {0.f, 0.f};
 #pragma unroll
       for (int v = 0; v < NV; ++v) {

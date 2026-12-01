@@ -8117,8 +8117,7 @@ class TestNNDeviceType(NNTestCase):
 
         # Inputs on which a one-pass E[x^2] - E[x]^2 variance loses everything (a large mean against a small spread,
         # constant rows, which have to save rstd == 1 / sqrt(eps)), and values near the fp16 maximum. Cached-row
-        # kernels only: the existing kernels round the mean of a constant row, and rstd == 1 / sqrt(eps) magnifies
-        # that beyond these tolerances.
+        # kernels only: the tolerances are set for them, and the kernels of other devices are not held to them.
         for N, rms in product((64, 1000, 4096, 8192), (False, True)):
             weight, bias = self._norm_input((N,), dtype, device), None if rms else self._norm_input((N,), dtype, device)
             cases = {"large_mean": 1.0e3 + torch.randn(300, N, device=device),
