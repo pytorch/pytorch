@@ -9148,6 +9148,7 @@ def mul(a, b):
                 for i in (False, True)
             ]
             return _complex_from_parts(parts[0], parts[1], require)
+    if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
 
