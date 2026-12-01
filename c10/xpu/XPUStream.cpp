@@ -139,7 +139,9 @@ void initSingleStreamOnce(
     StreamIdIndex si) {
   // Priority pool index; only LOW/NORMAL/HIGH reach here.
   const auto p = static_cast<uint8_t>(st);
-  c10::call_once(stream_flags[device_index][p][si], [device_index, p, si]() {
+  auto& stream = streams[device_index][p][si];
+  bool created = false;
+  c10::call_once(stream_flags[device_index][p][si], [&]() {
     using namespace sycl::ext::oneapi::property;
     using sycl::property::queue::in_order;
     // Indexed by priority type (LOW/NORMAL/HIGH).
@@ -150,18 +152,22 @@ void initSingleStreamOnce(
     static_assert(
         std::tuple_size_v<decltype(properties)> ==
         max_compile_time_stream_priorities);
-    auto& stream = streams[device_index][p][si];
     stream = std::make_unique<sycl::queue>(
         c10::xpu::get_device_context(),
         c10::xpu::get_raw_device(device_index),
         c10::xpu::asyncHandler,
         properties[p]);
-    const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (interp) [[unlikely]] {
-      (*interp)->trace_gpu_stream_creation(
-          c10::kXPU, reinterpret_cast<uintptr_t>(stream.get()));
-    }
+    created = true;
   });
+  if (!created) {
+    return;
+  }
+  // The hook takes the GIL, so call it after the once_flag mutex is released.
+  const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
+  if (interp) [[unlikely]] {
+    (*interp)->trace_gpu_stream_creation(
+        c10::kXPU, reinterpret_cast<uintptr_t>(stream.get()));
+  }
 }
 
 void initXPUStreamsOnce() {
