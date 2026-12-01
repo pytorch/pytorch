@@ -17083,11 +17083,23 @@ class TestMemoryPlannedGraph(TestCase):
         torch.cuda.synchronize()
 
     @staticmethod
+    def _capture(fn, g=None, **kwargs):
+        # the same step in each block (the first drops its outputs); returns
+        # the graph and the outputs of the second
+        if g is None:
+            g = torch.cuda.MemoryPlannedGraph(**kwargs)
+        with g.plan_memory():
+            fn()
+        with g.capture():
+            out = fn()
+        return g, out
+
+    @staticmethod
     def _arena(step):
         p = step._placer
         return max((o + a.size for o, a in zip(p.offsets, p.allocations)), default=0)
 
-    def _check_plan(self, step):
+    def _check_plan(self, step, outputs=()):
         # the plan: allocations live at the same time (host order) do not
         # overlap in the arena, which is at most the sum of the sizes; the
         # outputs lie in the arena
@@ -17107,7 +17119,7 @@ class TestMemoryPlannedGraph(TestCase):
         )
         self.assertGreaterEqual(step._placer._arena.nbytes, arena)
         base = step._placer.base
-        for t in torch.utils._pytree.tree_leaves(step._outputs):
+        for t in torch.utils._pytree.tree_leaves(outputs):
             if isinstance(t, torch.Tensor):
                 self.assertTrue(base <= t.data_ptr() < base + arena)
 
@@ -17137,12 +17149,18 @@ class TestMemoryPlannedGraph(TestCase):
 
         model.load_state_dict(start[0])
         opt.load_state_dict(start[1])
-        planned = torch.cuda.MemoryPlannedGraph(step)
-        # the first call captures and replays; later calls replay
-        losses = [planned().clone() for _ in range(3)]
+        planned = torch.cuda.MemoryPlannedGraph()
+        with planned.plan_memory():  # runs no step
+            step()
+        with planned.capture():  # runs no step
+            static_loss = step()
+        losses = []
+        for _ in range(3):
+            planned.replay()  # overwrites static_loss
+            losses.append(static_loss.clone())
         self.assertEqual(losses, ref_losses, atol=0, rtol=0)
         self.assertEqual(list(model.parameters()), ref_params, atol=0, rtol=0)
-        self._check_plan(planned)
+        self._check_plan(planned, static_loss)
         self.assertGreater(len(planned._placer.allocations), 10)
 
     def test_temporaries_share_memory(self):
@@ -17155,26 +17173,88 @@ class TestMemoryPlannedGraph(TestCase):
             return y
 
         self._warmup(fn)
-        step = torch.cuda.MemoryPlannedGraph(fn)
-        out = step()
+        step = torch.cuda.MemoryPlannedGraph()
+        with self.assertRaisesRegex(RuntimeError, "not captured"):
+            step.replay()
+        with self.assertRaisesRegex(RuntimeError, "not planned"):
+            with step.capture():
+                pass
+        out = self._capture(fn, step)[1]
+        step.replay()
         torch.cuda.synchronize()
         self.assertEqual(out, fn())
-        self._check_plan(step)
+        self._check_plan(step, out)
         # 16 temporaries of 4 MiB, of which few are live at once
         self.assertGreater(len(step._placer.allocations), 8)
         self.assertLessEqual(self._arena(step), 4 * x.nbytes)
-        # replays see new values of the static input
+        # replays see new values of the static input, in the same outputs
         x.fill_(3)
-        self.assertIs(step(), out)
+        self.assertIsNone(step.replay())
         torch.cuda.synchronize()
         self.assertEqual(out, fn())
-        # after release(), the next call captures again (re-plans)
+        for block in (step.plan_memory, step.capture):
+            with self.assertRaisesRegex(RuntimeError, "already captured"):
+                with block():
+                    pass
+        # after release(), the graph can be planned and captured again
         step.release()
-        out2 = step()
+        with self.assertRaisesRegex(RuntimeError, "not captured"):
+            step.replay()
+        out2 = self._capture(fn, step)[1]
         self.assertIsNot(out2, out)
-        self.assertIs(step(), out2)
+        step.replay()
         torch.cuda.synchronize()
         self.assertEqual(out2, fn())
+
+    def test_plan_block_may_drop_outputs(self):
+        # frees after the recording's last allocation are planned as live to
+        # the end: the plan is the same whether the plan_memory() block keeps
+        # the outputs or drops them
+        x = torch.ones(1 << 20, device="cuda")
+        side = torch.cuda.Stream()
+
+        def fn():
+            cur = torch.cuda.current_stream()
+            t = x + 4
+            y = t * 2
+            del t  # freed before later allocations: may be reused
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                u = y + 1
+            v = x * 3
+            cur.wait_stream(side)
+            w = (u + v) * 2  # u, v and u + v are freed after w is allocated
+            return w, y
+
+        self._warmup(fn)
+        ref = [t.clone() for t in fn()]
+        plans = []
+        for keep in (True, False):
+            g = torch.cuda.MemoryPlannedGraph()
+            with g.plan_memory():
+                if keep:
+                    out = fn()
+                else:
+                    fn()
+            with g.capture():
+                out = fn()
+            g.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(list(out), ref)
+            self._check_plan(g, out)
+            p = g._placer
+            plans.append(
+                (
+                    list(p.offsets),
+                    self._arena(g),
+                    [(a.free_time, a.free_nodes) for a in p.allocations],
+                )
+            )
+            del out, p
+            g.release()
+        self.assertEqual(plans[0], plans[1])
+        # only t's free is kept: every other allocation is freed after w's
+        self.assertEqual([f is None for f, _ in plans[0][2]], [False] + [True] * 5)
 
     def test_cross_stream_sharing(self):
         x = torch.ones(1 << 20, device="cuda")
@@ -17205,8 +17285,8 @@ class TestMemoryPlannedGraph(TestCase):
         for fn, buffers in ((after_join, 2), (before_join, 3)):
             self._warmup(fn)
             ref = [t.clone() for t in fn()]
-            step = torch.cuda.MemoryPlannedGraph(fn)
-            outs = step()
+            step, outs = self._capture(fn)
+            step.replay()
             torch.cuda.synchronize()
             self.assertEqual(list(outs), ref)
             self.assertEqual(self._arena(step), buffers * x.nbytes, fn.__name__)
@@ -17218,13 +17298,14 @@ class TestMemoryPlannedGraph(TestCase):
             return (x * 2 + 1) * 3
 
         self._warmup(fn)
-        step = torch.cuda.MemoryPlannedGraph(fn)
-        out = step()
+        step, out = self._capture(fn)
+        step.replay()
         placer = step._placer
         self.assertIsNotNone(placer._arena)
         # capturing again re-plans; the old arena lives while out does
         step.release()
-        out2 = step()
+        out2 = self._capture(fn, step)[1]
+        step.replay()
         self.assertIsNot(step._placer, placer)
         self.assertIsNotNone(placer._arena)
         torch.cuda.synchronize()
@@ -17239,7 +17320,8 @@ class TestMemoryPlannedGraph(TestCase):
         self.assertIsNotNone(placer._arena)
         del out2
         self.assertIsNone(placer._arena)
-        out3 = step()
+        out3 = self._capture(fn, step)[1]
+        step.replay()
         torch.cuda.synchronize()
         self.assertEqual(out3, fn())
         # a tensor kept across a re-capture keeps its arena alive
@@ -17257,7 +17339,7 @@ class TestMemoryPlannedGraph(TestCase):
             return torch.empty(next(sizes), device="cuda").fill_(1)
 
         with self.assertRaisesRegex(RuntimeError, "different allocation"):
-            torch.cuda.MemoryPlannedGraph(different_size)()
+            self._capture(different_size)
         keep = []
         calls = [0]
 
@@ -17273,7 +17355,7 @@ class TestMemoryPlannedGraph(TestCase):
         with self.assertRaisesRegex(
             RuntimeError, "freed before allocation 2 when recorded"
         ):
-            torch.cuda.MemoryPlannedGraph(later_free)()
+            self._capture(later_free)
         keep.clear()
 
     def test_exception_in_fn(self):
@@ -17309,13 +17391,15 @@ class TestMemoryPlannedGraph(TestCase):
             patch.object(mp, "_Placer", Placer),
         ):
             for capture in (1, 2):
-                step = torch.cuda.MemoryPlannedGraph(fn)
+                step = torch.cuda.MemoryPlannedGraph()
                 fail[0] = calls[0] + capture
                 with self.assertRaisesRegex(ValueError, "boom"):
-                    step()
+                    self._capture(fn, step)
                 self.assertIsNone(step._graph)
                 self.assertIsNone(step._placer)
-                out = step()
+                self.assertIsNone(step._planned)
+                out = self._capture(fn, step)[1]
+                step.replay()
                 torch.cuda.synchronize()
                 self.assertEqual(out, fn())
                 del out, step
@@ -17341,12 +17425,11 @@ class TestMemoryPlannedGraph(TestCase):
             with torch.cuda.stream(s1):
                 fn()
                 torch.cuda.synchronize()
-                step = torch.cuda.MemoryPlannedGraph(fn)
-                step._capture()  # the arena is allocated on s1
+                step = self._capture(fn)[0]  # the arena is allocated on s1
                 nbytes = self._arena(step)
             torch.cuda.synchronize()
             with torch.cuda.stream(s2):
-                step()
+                step.replay()
             if drop == "release":
                 step.release()
             else:
@@ -17359,9 +17442,9 @@ class TestMemoryPlannedGraph(TestCase):
 
     def test_captures_without_kernels(self):
         for fn in (lambda: None, lambda: torch.empty(1024, device="cuda")):
-            step = torch.cuda.MemoryPlannedGraph(fn)
-            step()
-            step()
+            step, _ = self._capture(fn)
+            step.replay()
+            step.replay()
             self.assertEqual(
                 len(step._placer.allocations), 1 if fn() is not None else 0
             )
@@ -17392,8 +17475,8 @@ class TestMemoryPlannedGraph(TestCase):
 
         for fn, expected in ((alternating, 3), (created_inside, 4)):
             self._warmup(fn)
-            g = torch.cuda.MemoryPlannedGraph(fn)
-            out = g()
+            g, out = self._capture(fn)
+            g.replay()
             torch.cuda.synchronize()
             self.assertEqual(out, torch.full_like(x, expected))
             g.release()
@@ -17413,7 +17496,7 @@ class TestMemoryPlannedGraph(TestCase):
         self._warmup(switching)
         calls[0] = 0
         with self.assertRaisesRegex(RuntimeError, "different allocation.*on stream #0"):
-            torch.cuda.MemoryPlannedGraph(switching)()
+            self._capture(switching)
 
     def test_dependencies_checked(self):
         # a second capture whose stream synchronization differs from the
@@ -17449,7 +17532,7 @@ class TestMemoryPlannedGraph(TestCase):
         self._warmup(fn)
         calls[0] = 0
         with self.assertRaisesRegex(RuntimeError, "dependencies differ"):
-            torch.cuda.MemoryPlannedGraph(fn)()
+            self._capture(fn)
 
     def test_recording_tensor_kept_raises(self):
         # fn stores the tensors it creates in Python state (here a list): the
@@ -17465,9 +17548,9 @@ class TestMemoryPlannedGraph(TestCase):
 
         self._warmup(fn)
         history.clear()
-        step = torch.cuda.MemoryPlannedGraph(fn)
-        with self.assertRaisesRegex(RuntimeError, "still referenced after the second"):
-            step()
+        step = torch.cuda.MemoryPlannedGraph()
+        with self.assertRaisesRegex(RuntimeError, "still referenced after the capture"):
+            self._capture(fn, step)
         self.assertIsNone(step._graph)
         history.clear()
 
@@ -17477,10 +17560,10 @@ class TestMemoryPlannedGraph(TestCase):
         # stream on the arena; record_stream on a placed tensor after the
         # capture (here with another device's stream) is ignored
         x = torch.ones(1 << 20, device="cuda:0")
-        g = torch.cuda.MemoryPlannedGraph(lambda: x * 2)
-        out = g()
+        g, out = self._capture(lambda: x * 2)
+        g.replay()
         with torch.cuda.device(1):
-            g()
+            g.replay()
         self.assertEqual(g._replay_stream.device, torch.device("cuda", 0))
         s1 = torch.cuda.Stream(device=1)
         y = torch.empty(1 << 20, device="cuda:1")
@@ -17533,8 +17616,8 @@ class TestMemoryPlannedGraph(TestCase):
         thread.start()
         try:
             for _ in range(3):
-                g = torch.cuda.MemoryPlannedGraph(fn, capture_error_mode="thread_local")
-                out = g()
+                g, out = self._capture(fn, capture_error_mode="thread_local")
+                g.replay()
                 torch.cuda.synchronize()
                 self.assertEqual(out, ref, atol=0, rtol=0)
                 g.release()
@@ -17563,10 +17646,30 @@ class TestMemoryPlannedGraph(TestCase):
 
         self._warmup(fn)
         with patch.object(mp._Recorder, "_CHUNK", 2 << 20):
-            step = torch.cuda.MemoryPlannedGraph(fn)
-            out = step()
+            step, out = self._capture(fn)
+        step.replay()
         self.assertEqual(out, fn(), atol=0, rtol=0)
         self.assertEqual(out[1].item(), n)
+
+    def test_random_numbers_match_eager(self):
+        # each replay draws new random numbers, the same as eager from the same
+        # seed (the two captures leave the generator as one capture does)
+        x = torch.ones(1 << 16, device="cuda")
+
+        def fn():
+            return torch.nn.functional.dropout(x, p=0.5) * 2
+
+        self._warmup(fn)
+        torch.cuda.manual_seed(1)
+        ref = [fn().clone() for _ in range(3)]
+        torch.cuda.manual_seed(1)
+        step, out = self._capture(fn)
+        got = []
+        for _ in range(3):
+            step.replay()
+            got.append(out.clone())
+        self.assertEqual(got, ref, atol=0, rtol=0)
+        self.assertNotEqual(got[0], got[1])
 
     @unittest.skipIf(not has_triton(), "test needs triton")
     def test_triton_kernel(self):
@@ -17584,10 +17687,11 @@ class TestMemoryPlannedGraph(TestCase):
             return y
 
         self._warmup(fn)
-        step = torch.cuda.MemoryPlannedGraph(fn)
+        step, out = self._capture(fn)
         for _ in range(2):
             x.copy_(torch.randn_like(x))
-            self.assertEqual(step(), x * 4, atol=0, rtol=0)
+            step.replay()
+            self.assertEqual(out, x * 4, atol=0, rtol=0)
 
 
 @unittest.skipIf(not TEST_CUDA, "CUDA not available, skipping tests")
