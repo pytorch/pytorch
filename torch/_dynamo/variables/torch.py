@@ -2158,6 +2158,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             **kwargs: VariableTracker,
         ) -> VariableTracker | None:
             if len(args) == 3 and "value" in kwargs and len(kwargs) == 1:
+                # Keep native Autograd for ordinary and symbolic Python scales.
+                if not kwargs["value"].is_tensor():
+                    return None
                 # decompose addcdiv into constituent ops, prevents a graph break due to converting
                 # value to a scalar
                 result = _create_internal_torch_function(torch.div).call_function(

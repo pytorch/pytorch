@@ -297,9 +297,24 @@ def out_wrapper(
                     if k not in kwargs:
                         kwargs[k] = out_attr
 
+            first_arg = args[0] if args else kwargs.get(next(iter(sig.parameters), ""))
+            defer_copy_devices = (
+                not is_factory_fn
+                and isinstance(first_arg, TensorLike)
+                and is_cpu_scalar(first_arg)
+                and any(
+                    isinstance(arg, TensorLike) and arg.device.type != "cpu"
+                    for arg in (*args[1:], *kwargs.values())
+                )
+            )
+
             def maybe_check_copy_devices(out):
-                if isinstance(out, TensorLike) and isinstance(args[0], TensorLike):
-                    check_copy_devices(copy_from=args[0], copy_to=out)
+                if (
+                    isinstance(out, TensorLike)
+                    and isinstance(first_arg, TensorLike)
+                    and not defer_copy_devices
+                ):
+                    check_copy_devices(copy_from=first_arg, copy_to=out)
 
             if isinstance(out, (tuple, list)):
                 for o in out:
@@ -350,6 +365,10 @@ def out_wrapper(
                         raise AssertionError(
                             f"out must be TensorLike, got {type(out)}"
                         )  # mypy
+                    if defer_copy_devices:
+                        check_copy_devices(
+                            copy_from=typing.cast(TensorLikeType, result), copy_to=out
+                        )
                     # These two operations are done in-place
                     _maybe_resize_out(
                         out,
@@ -375,6 +394,8 @@ def out_wrapper(
                         lambda: f"expected tuple of {len(result)} elements but got {len(out)}",  # type: ignore[arg-type]
                     )
                     for r, o in zip(result, out):  # type: ignore[arg-type]
+                        if defer_copy_devices:
+                            check_copy_devices(copy_from=r, copy_to=o)
                         # These two operations are done in-place
                         _maybe_resize_out(o, r.shape, maybe_compute_memory_format(r))
                         _safe_copy_out(copy_from=r, copy_to=o, exact_dtype=exact_dtype)  # type: ignore[arg-type]

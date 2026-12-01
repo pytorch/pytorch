@@ -426,6 +426,8 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
+    *,
+    preserve_cpu_scalar_dtype: bool = False,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -465,15 +467,24 @@ def transform_args(
             kwargs[k] = maybe_copy_cpu_scalar(kwargs[k], device)
 
         # sometimes args are an immutable list so we can't mutate them
-        def promote(arg: Any) -> Any:
+        def promote(arg: Any, preserve_cpu_scalar: bool = False) -> Any:
             if isinstance(arg, TensorBox):
+                if (
+                    preserve_cpu_scalar
+                    and device.type == "cuda"
+                    and arg.get_device() == torch.device("cpu")
+                    and not arg.get_size()
+                ):
+                    return arg
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
             else:
                 return arg
 
-        args = [promote(a) for a in args]
+        args = [
+            promote(a, preserve_cpu_scalar_dtype and i == 1) for i, a in enumerate(args)
+        ]
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
@@ -1565,6 +1576,33 @@ def round(x):
     else:
         fn = ops_wrapper("round")
         return make_pointwise(fn)(x)
+
+
+@register_lowering(aten.round.decimals)
+def round_decimals(x, decimals=0):
+    if not is_strict_cuda_triton(x.get_device()):
+        return fallback_handler(aten.round.decimals, add_to_fallback_set=False)(
+            x, decimals=decimals
+        )
+    dtype = x.get_dtype()
+    try:
+        scale = 10.0 ** (-decimals if decimals < 0 else decimals)
+    except OverflowError:
+        scale = float("inf")
+    scale = torch.tensor(scale, dtype=dtype).item()
+    narrow = dtype in (torch.float16, torch.bfloat16)
+
+    def fn(value):
+        factor = ops.constant(scale, get_computation_dtype(dtype))
+        scaled = ops.div_rn(value, factor) if decimals < 0 else ops.mul(value, factor)
+        if narrow:
+            # CUDA rounds the scalar_t product/quotient before nearbyint promotes it.
+            scaled = ops.to_dtype(scaled, dtype, use_compute_types=False)
+            scaled = ops.to_dtype(scaled, torch.float32)
+        rounded = ops.round(scaled)
+        return ops.mul(rounded, factor) if decimals < 0 else ops.div_rn(rounded, factor)
+
+    return make_pointwise(fn)(x)
 
 
 @register_lowering(aten.trunc)
@@ -8311,11 +8349,106 @@ def _div_rn(a, b):
     return ops.div_rn(a, b)
 
 
+def _strict_div_dtype(a, b, promotion=None) -> torch.dtype | None:
+    tensors = [x for x in (a, b) if isinstance(x, (TensorBox, ExpandView))]
+    if not tensors or not any(is_strict_cuda_triton(x.get_device()) for x in tensors):
+        return None
+    dtype = (
+        tensors[0].get_dtype()
+        if promotion is None
+        else get_promoted_dtype(a, b, type_promotion_kind=promotion)
+    )
+    return (
+        dtype
+        if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        else None
+    )
+
+
+def _strict_scalar_divisor(b):
+    # Broadcasting preserves the device of accepted zero-dimensional CPU operands.
+    return isinstance(b, (int, float, sympy.Basic)) or (
+        isinstance(b, IRNode) and b.get_device() == torch.device("cpu")
+    )
+
+
+def _strict_dynamic_scalar_div(a, b, dtype, *, truncate=False):
+    opmath = get_computation_dtype(dtype)
+
+    def fn(value, divisor):
+        if truncate:
+            divisor = ops.to_dtype(divisor, opmath)
+            inverse = ops.div_rn(ops.constant(1.0, opmath), divisor)
+        else:
+            # True division reads the host scalar in double before its reciprocal.
+            inverse = ops.div_rn(
+                ops.constant(1.0, torch.float64), ops.to_dtype(divisor, torch.float64)
+            )
+            inverse = ops.to_dtype(inverse, opmath)
+        product = ops.mul(ops.to_dtype(value, opmath), inverse)
+        return ops.trunc(product) if truncate else product
+
+    # Promoting symbolic scalars against a double input retains their host precision.
+    return make_pointwise(fn, override_return_dtype=dtype, force_output_cast=True)(
+        to_dtype(a, torch.float64), b
+    )
+
+
+def _strict_floor_div_floating(a, b, dtype):
+    # Match c10::div_floor_floating and CUDA's separate CPU-scalar divisor path.
+    scalar_divisor = _strict_scalar_divisor(b)
+    constant_divisor = isinstance(b, (int, float))
+    narrow = dtype in (torch.float16, torch.bfloat16)
+
+    scalar_value = b
+    opmath = get_computation_dtype(dtype)
+
+    def fn(a, b=None):
+        if constant_divisor:
+            b = ops.constant(scalar_value, opmath)
+        a = ops.to_dtype(a, opmath)
+        b = ops.to_dtype(b, opmath)
+        zero = ops.constant(0.0, opmath)
+        one = ops.constant(1.0, opmath)
+        half = ops.constant(0.5, opmath)
+        mod = ops.fmod(a, b)
+        if scalar_divisor:
+            inv_b = ops.div_rn(one, b)
+            quotient = ops.mul(ops.sub(a, mod), inv_b)
+            direct = ops.mul(a, inv_b)
+        else:
+            quotient = ops.div_rn(ops.sub(a, mod), b)
+            direct = ops.div_rn(a, b)
+        correction = ops.logical_and(
+            ops.ne(mod, zero), ops.ne(ops.lt(b, zero), ops.lt(mod, zero))
+        )
+        quotient = ops.where(correction, ops.sub(quotient, one), quotient)
+        floored = ops.floor(quotient)
+        if narrow:
+            floored = ops.to_dtype(floored, dtype, use_compute_types=False)
+            floored = ops.to_dtype(floored, torch.float32)
+        rounded = ops.where(
+            ops.gt(ops.sub(quotient, floored), half), ops.add(floored, one), floored
+        )
+        return ops.where(ops.eq(b, zero), direct, rounded)
+
+    if constant_divisor:
+        return make_pointwise(fn)(a)
+    if scalar_divisor:
+        return make_pointwise(fn, override_return_dtype=dtype, force_output_cast=True)(
+            to_dtype(a, opmath), b
+        )
+    return make_pointwise(fn)(a, b)
+
+
 def _floor_div_floating(a, b):
     # Either operand may be a python scalar (e.g. torch.floor_divide(scalar,
     # tensor)); constant_like needs a tensor for dtype/device/size, so seed the
     # constants from whichever operand is a tensor.
     ref = a if isinstance(a, (TensorBox, IRNode)) else b
+    dtype = _strict_div_dtype(a, b)
+    if dtype is not None:
+        return _strict_floor_div_floating(a, b, dtype)
     nan = constant_like(float("nan"))(ref)
     neg_one = constant_like(-1.0)(ref)
     zero = constant_like(0.0)(ref)
@@ -8345,8 +8478,18 @@ def _floor_div_floating(a, b):
     return make_pointwise(fn)(a, b, nan, neg_one, zero)
 
 
-@register_lowering(aten.div, broadcast=True)
+@register_lowering(aten.div, type_promotion_kind=None)
 def div_mode(a, b, rounding_mode=None):
+    if rounding_mode is None:
+        return div(a, b)
+    (a, b), _ = transform_args(
+        [a, b],
+        {},
+        True,
+        ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+        False,
+        preserve_cpu_scalar_dtype=_strict_div_dtype(a, b) is not None,
+    )
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
 
@@ -8367,6 +8510,21 @@ def div_mode(a, b, rounding_mode=None):
             raise AssertionError(
                 "truncdiv operands can not be boolean at the same time"
             )
+        dtype = _strict_div_dtype(a, b)
+        if dtype is not None and _strict_scalar_divisor(b):
+            if not isinstance(b, (int, float)):
+                return _strict_dynamic_scalar_div(a, b, dtype, truncate=True)
+            opmath = torch.float64 if dtype == torch.float64 else torch.float32
+            divisor = torch.tensor(b, dtype=opmath).item()
+            inv = (
+                math.copysign(float("inf"), divisor) if divisor == 0 else 1.0 / divisor
+            )
+            inv = torch.tensor(inv, dtype=opmath).item()
+
+            def fn(a):
+                return ops.trunc(ops.mul(a, ops.constant(inv, opmath)))
+
+            return make_pointwise(fn)(a)
         return truncdiv(a, b) if both_integer else trunc(div(a, b))
     return div(a, b)
 
@@ -8435,7 +8593,11 @@ def div_prim(a, b):
 
     # Disable CPU optimization to avoid precision issues.
     # see https://github.com/pytorch/pytorch/issues/157959
-    if (divisor := get_constant_value(b)) is not None and a.get_device().type != "cpu":
+    if (
+        (divisor := get_constant_value(b)) is not None
+        and a.get_device().type != "cpu"
+        and _strict_div_dtype(a, b) is None
+    ):
         # Replace divide by constant with multiply by reciprocal
 
         if divisor.value == 0:
@@ -8455,13 +8617,39 @@ register_pointwise_op("truediv")
 
 @register_lowering(
     [aten.true_divide, aten.div.Tensor],
-    broadcast=True,
-    type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+    type_promotion_kind=None,
 )
 def div(a, b):
+    (a, b), _ = transform_args(
+        [a, b],
+        {},
+        True,
+        ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
+        False,
+        # Eager reads a CPU scalar divisor in its own dtype, even for integer dividends.
+        preserve_cpu_scalar_dtype=_strict_div_dtype(
+            a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        )
+        is not None,
+    )
+    dtype = _strict_div_dtype(a, b)
+    if dtype is not None and isinstance(b, (int, float)):
+        # Eager computes the reciprocal on the host in double, then casts to opmath.
+        reciprocal = math.copysign(float("inf"), b) if b == 0 else 1.0 / b
+        return mul(a, reciprocal)
+    if dtype is not None and _strict_scalar_divisor(b):
+        return _strict_dynamic_scalar_div(a, b, dtype)
     a, b = promote_constants(
         (a, b), type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
     )
+    if dtype in (torch.float16, torch.bfloat16):
+
+        def narrow_div(a, b):
+            return ops.div_rn(
+                ops.to_dtype(a, torch.float32), ops.to_dtype(b, torch.float32)
+            )
+
+        return make_pointwise(narrow_div, force_output_cast=True)(a, b)
     return div_prim(a, b)
 
 
@@ -9305,6 +9493,18 @@ register_op_dtype_propagation_rules(
 @register_lowering(aten.remainder, broadcast=True)
 def remainder(a, b):
     a, b = promote_constants((a, b), round_scalar_constants=True)
+    if _strict_div_dtype(a, b) is not None:
+
+        def fn(a, b):
+            result = ops.fmod(a, b)
+            nonzero = ops.ne(result, ops.constant(0, torch.int32))
+            zero = ops.constant(0, torch.int32)
+            opposite_signs = ops.ne(ops.lt(result, zero), ops.lt(b, zero))
+            return ops.where(
+                ops.logical_and(nonzero, opposite_signs), ops.add(result, b), result
+            )
+
+        return make_pointwise(fn)(a, b)
     fn = ops_wrapper("remainder")
     return make_pointwise(fn)(a, b)
 
