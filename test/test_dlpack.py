@@ -830,8 +830,7 @@ class TestTorchDlPackDevice(TestCase):
         # Load and compile the inline C++ test
         from torch.utils import cpp_extension
 
-        # No with_sycl: the source has no device code, and a SYCL build would
-        # need the DPC++ compiler, which an XPU wheel install does not ship.
+        # No with_sycl: the source has no device code, g++ is enough.
         module = cpp_extension.load_inline(
             name="test_dlpack_exchange_api",
             cpp_sources=[source],
