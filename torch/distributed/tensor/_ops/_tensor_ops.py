@@ -85,13 +85,18 @@ def _partial_needs_reduce_for_dtype_cast(
     src_dtype: torch.dtype,
     target_dtype: torch.dtype | None,
 ) -> bool:
-    """Return True when reduce_op does not commute with the dtype cast."""
+    """Return True when the pending reduce_op must run before the dtype cast.
+
+    That is for any cast to bool, for max/min when a real dtype becomes
+    complex (complex numbers are unordered, so c10d cannot reduce them), and
+    for sum/avg when a floating-point dtype becomes a non-floating-point one.
+    """
     if target_dtype is None or src_dtype == target_dtype:
         return False
     if target_dtype == torch.bool:
         return True
     if reduce_op in ("max", "min"):
-        return False
+        return target_dtype.is_complex and not src_dtype.is_complex
     return src_dtype.is_floating_point and not target_dtype.is_floating_point
 
 
@@ -115,6 +120,23 @@ def _to_copy_single_dim_strategy(
         if not _partial_needs_reduce_for_dtype_cast(reduce_op, src_dtype, target_dtype):
             strategies.append([Partial(reduce_op), Partial(reduce_op)])
     return strategies
+
+
+@register_single_dim_strategy(
+    aten.to.dtype,
+    schema_info=RuntimeSchemaInfo(1),
+    allow_unbacked_sharding=True,
+    allow_uneven_sharding=True,
+)
+def to_dtype_single_dim_strategy(
+    op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
+) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Use _to_copy's rules for aten.to.dtype.
+
+    aten.to.dtype reaches DTensor only where it does not decompose to _to_copy
+    (e.g. under inference_mode), and must place its result the same way.
+    """
+    return _to_copy_single_dim_strategy(op, args_schema[:1], {"dtype": args_schema[1]})
 
 
 @register_single_dim_strategy(
@@ -1332,9 +1354,11 @@ def eye_out_single_dim_strategy(
 
 def _pass_through_partials(
     num_inputs: int = 1,
+    *,
+    reduce_ops: tuple[str, ...] = _PARTIAL_PASS_THROUGH_REDUCE_OPS,
 ) -> list[list[Placement | _ShardingPlaceholder]]:
-    """Pass-through strategies for all supported reduce ops."""
-    return [[Partial(op)] * (1 + num_inputs) for op in ("sum", "avg", "max", "min")]
+    """Pass-through strategies for reduce_ops (default: sum, avg, min and max)."""
+    return [[Partial(op)] * (1 + num_inputs) for op in reduce_ops]
 
 
 def _shard_inactive_dims(
@@ -1384,10 +1408,17 @@ def flip_single_dim_strategy(
 def fft_single_dim_strategy(
     op: OpOverload, args_schema: ArgsType, kwargs_schema: KwargsType
 ) -> list[list[Placement | _ShardingPlaceholder]]:
+    """Shard dims the FFT does not transform; pass Partial("sum"/"avg") through.
+
+    The DFT is linear, so it commutes with a pending sum or average but not
+    with a pending max or min: the DC bin sums its input, and the sum of
+    elementwise maxima is not the maximum of the per-rank sums.
+    """
     input_meta = args_schema[0]
     if not isinstance(input_meta, TensorMeta):
         raise AssertionError(f"Expected TensorMeta, got {type(input_meta)}")
     ndim = len(input_meta.shape)
     raw_dims = cast(list[int], args_schema[1])
     active_dims = {normalize_dim(d, ndim) for d in raw_dims}
-    return _shard_inactive_dims(ndim, active_dims) + _pass_through_partials()
+    linear_partials = _pass_through_partials(reduce_ops=Partial.LINEAR_REDUCE_OPS)
+    return _shard_inactive_dims(ndim, active_dims) + linear_partials

@@ -2,6 +2,7 @@
 # Owner(s): ["oncall: distributed"]
 
 import unittest
+from unittest import mock
 
 import torch
 from torch.distributed._local_tensor import LocalTensorMode
@@ -16,7 +17,7 @@ from torch.distributed.tensor import (
 )
 from torch.distributed.tensor._dtensor_spec import TensorMeta
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
-from torch.distributed.tensor.debug import CommDebugMode
+from torch.distributed.tensor.debug import _clear_sharding_prop_cache, CommDebugMode
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -1597,6 +1598,56 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
         self.assertTrue(result.placements[0].is_shard(0))
 
+    @with_comms
+    @parametrize("reduce_op", ["sum", "avg", "max", "min"])
+    @parametrize("inference", [False, True])
+    def test_fft_partial_input(self, reduce_op, inference):
+        # The DFT is linear, so a pending Partial("sum"/"avg") passes through
+        # _fft_r2c, _fft_c2c and _fft_c2r without communication, while
+        # Partial("max"/"min") is reduced first. irfft and fft2 of a real input
+        # cast it to complex first, with _to_copy or, under inference_mode,
+        # aten.to.dtype; their sum/avg placements depend on that cast and are
+        # not checked. roll and flip only move elements and keep all four.
+        mesh = self.build_device_mesh()
+        reduce = {
+            "sum": torch.sum,
+            "avg": torch.mean,
+            "max": torch.amax,
+            "min": torch.amin,
+        }[reduce_op]
+
+        def pending(*shape):
+            rows = torch.arange(8 * self.world_size, device=self.device_type) % 5
+            sharded = distribute_tensor(rows.view(-1, *shape) - 2.0, mesh, [Shard(0)])
+            out = reduce(sharded, 0)
+            self.assertEqual(out.placements, (Partial(reduce_op),))
+            return out
+
+        vec, mat = pending(8), pending(2, 4)
+        kept, reduced = (Partial(reduce_op),), (Replicate(),)
+        linear = reduce_op in ("sum", "avg")
+        fft_out = kept if linear else reduced
+        cases = {
+            "rfft": (vec, torch.fft.rfft, fft_out),
+            "fft": (vec, torch.fft.fft, fft_out),
+            "ifft(fft)": (vec, lambda x: torch.fft.ifft(torch.fft.fft(x)), fft_out),
+            "irfft(rfft)": (vec, lambda x: torch.fft.irfft(torch.fft.rfft(x)), fft_out),
+            "irfft": (vec, torch.fft.irfft, None if linear else reduced),
+            "fft2": (mat, torch.fft.fft2, None if linear else reduced),
+            "roll": (vec, lambda x: torch.roll(x, 1), kept),
+            "flip": (vec, lambda x: torch.flip(x, [0]), kept),
+        }
+        for name, (d_input, op, placements) in cases.items():
+            with torch.inference_mode(inference):
+                with CommDebugMode() as comm_mode:
+                    out = op(d_input)
+                if placements is not None:
+                    self.assertEqual(out.placements, placements, msg=name)
+                if placements == kept:
+                    self.assertEqual(comm_mode.get_total_counts(), 0, msg=name)
+                expected = op(d_input.full_tensor())
+                self.assertEqual(out.full_tensor(), expected, msg=name)
+
 
 class DistBucketizeTest(LocalDTensorTestBase):
     @with_comms
@@ -1680,21 +1731,28 @@ class DistBucketizeTest(LocalDTensorTestBase):
 
 class DistToCopyTest(LocalDTensorTestBase):
     @with_comms
-    def test_to_copy_partial_reduces_for_nonlinear_cast(self):
+    @parametrize("inference", [False, True])
+    def test_to_copy_partial_reduces_for_nonlinear_cast(self, inference):
+        # Under inference_mode, x.to(dtype) reaches DTensor as aten.to.dtype
+        # instead of _to_copy, so every case runs with inference_mode off and
+        # on: both ops must place the result the same way.
         # (reduce_op, target_dtype, expect_partial)
         cases = [
             ("sum", torch.int32, False),  # truncation breaks additivity
             ("sum", torch.bool, False),  # thresholding
             ("sum", torch.float64, True),  # float→float is safe
+            ("sum", torch.complex64, False),  # conservative: the cast is linear
             ("max", torch.int32, True),  # monotonic
             ("max", torch.bool, False),  # thresholding
+            ("max", torch.complex64, False),  # complex numbers are unordered
         ]
         with LocalTensorMode(ranks=self.world_size):
             mesh = self.build_device_mesh()
             input_tensor = torch.randn(4, 4, device=self.device_type)
             for reduce_op, target_dtype, expect_partial in cases:
                 dt = DTensor.from_local(input_tensor, mesh, [Partial(reduce_op)])
-                result = dt.to(target_dtype)
+                with torch.inference_mode(inference):
+                    result = dt.to(target_dtype)
                 p = result.placements[0]
                 if expect_partial:
                     self.assertTrue(
@@ -1707,6 +1765,28 @@ class DistToCopyTest(LocalDTensorTestBase):
                         p.is_replicate(),
                         lambda msg: f"{msg}\n{reduce_op}→{target_dtype}: {p}",
                     )
+
+    @with_comms
+    def test_to_dtype_complex_to_complex_keeps_partial(self):
+        # A complex Partial("max") (e.g. from view(dtype)) cast to another
+        # complex dtype keeps its placement, via _to_copy and, under
+        # inference_mode, via aten.to.dtype's own strategy (not a fallback).
+        prop = DTensor._op_dispatcher.sharding_propagator
+        to_dtype = prop.op_single_dim_strategy_funcs[torch.ops.aten.to.dtype]
+        with LocalTensorMode(ranks=self.world_size):
+            mesh = self.build_device_mesh()
+            local = torch.randn(4, 4, dtype=torch.complex64, device=self.device_type)
+            dt = DTensor.from_local(local, mesh, [Partial("max")])
+            for inference in (False, True):
+                _clear_sharding_prop_cache()
+                with (
+                    mock.patch.object(to_dtype, "func", wraps=to_dtype.func) as spy,
+                    torch.inference_mode(inference),
+                ):
+                    result = dt.to(torch.complex128)
+                msg = f"inference_mode={inference}"
+                self.assertEqual(result.placements, (Partial("max"),), msg=msg)
+                self.assertEqual(spy.called, inference, msg=msg)
 
 
 class DistArgMaxArgMinTest(DTensorContinuousTestBase):
@@ -1767,6 +1847,7 @@ DistArgMaxArgMinTestWithLocalTensor = create_local_tensor_test_class(
 )
 
 instantiate_parametrized_tests(DistTensorOpsTest)
+instantiate_parametrized_tests(DistToCopyTest)
 DistTensorOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistTensorOpsTest,
     base_class=LocalDTensorContinuousTestBase,
