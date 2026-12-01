@@ -724,42 +724,28 @@ def _get_stable_obj_key(obj: object) -> str | None:
     Used by FxGraphCachePickler.reducer_override as a fallback for objects
     whose types don't support default pickling (e.g. pybind11 enums).
 
-    The key is derived from the object's fully-qualified type name plus
+    Registered opaque objects are keyed by their USE_REAL member values (see
+    Note [Opaque Objects] in torch/_library/opaque_object.py); other objects by
     values obtained via known accessor patterns (pybind11 enum, Python enum,
-    etc.).  Returns ``None`` if no accessor succeeds, letting the caller
-    decide how to handle the failure.
+    etc.).  Returns ``None`` if no stable key can be produced, letting the
+    caller decide how to handle the failure.
     """
     t = type(obj)
     type_id = f"{t.__module__}.{t.__qualname__}"
 
-    # Opaque objects registered via
-    # torch._library.opaque_object.register_custom_class are handled first.
-    # Dynamo bakes the values of members registered as MemberType.USE_REAL into
-    # the graph as constants (see CustomClassObjectVariable), so those values
-    # are exactly what the cache key must capture.  Callable members are
-    # skipped: Dynamo traces those as runtime calls rather than constants, and
-    # their str() contains the object's address (e.g. ProcessGroup.name), which
-    # differs in every process and made the cache key unstable for graphs that
-    # take a ProcessGroup as an input.
-    info = opaque_object.get_opaque_obj_info(t)
-    if info is not None and info.members:
-        members: list[tuple[str, object]] | None = []
-        for name in sorted(info.members):
-            if info.members[name] is not opaque_object.MemberType.USE_REAL:
-                continue
-            try:
-                value = getattr(obj, name)
-            except Exception:
-                continue
-            if callable(value):
-                continue
-            if not isinstance(value, (str, int, float, bool, bytes, type(None))):
-                # Not safely serializable: fall back to the accessor probes.
-                members = None
-                break
-            members.append((name, value))
-        if members:
-            return f"{type_id}:{repr(members)}"
+    # Dynamo evaluates USE_REAL members on the real object at trace time and
+    # bakes the results into the graph as constants, so those values are what
+    # the key must capture.  If they cannot be serialized deterministically,
+    # bypass the cache instead of falling back to the accessor probes below:
+    # for objects like ProcessGroup the ``.name`` probe embeds a bound method's
+    # address, which differs in every process and defeats the cache.
+    if opaque_object.is_custom_class(t):
+        info = opaque_object.get_opaque_obj_info(t)
+        if info is not None and info.members:
+            members = opaque_object.get_opaque_obj_cache_key_members(obj)
+            if members:
+                return f"{type_id}:{repr(members)}"
+            return None
 
     parts = []
     for accessor in (

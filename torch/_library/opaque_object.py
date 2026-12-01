@@ -33,8 +33,18 @@ implemented before registering it as a constant-typed opaque object class:
 
 You can register a custom class as being a constant-typed opaque object class
 through `register_custom_class(MyClass, typ="constant")`.
+
+USE_REAL MEMBERS:
+
+Members registered with MemberType.USE_REAL are evaluated with the real
+object at trace time and the result is baked into the graph as a constant.
+These values are also part of the FX graph / AOTAutograd cache key, so two
+objects with equal USE_REAL member values share compiled graphs. Methods
+registered as USE_REAL are called without arguments when computing the key;
+methods that require arguments (e.g. __eq__) are skipped.
 """
 
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -185,7 +195,9 @@ def register_custom_class(
             (attributes, properties, or methods) to their MemberType, which controls
             how they are handled during torch.compile tracing:
             - MemberType.USE_REAL: Evaluates with the real object at compile time and
-              bakes the result as a constant
+              bakes the result as a constant. The values are also part of the FX
+              graph / AOTAutograd cache key (methods are called without arguments
+              for this; methods requiring arguments are skipped).
             - MemberType.INLINED: Inlines the method call into the trace
     """
     import torch.utils._pytree as pytree
@@ -484,6 +496,57 @@ def get_member_type(cls: Any, member_name: str) -> MemberType | None:
     if info is None:
         return None
     return info.members.get(member_name)
+
+
+_OPAQUE_KEY_PRIMITIVES = (str, int, float, bool, bytes, type(None))
+
+
+def _can_call_without_args(fn: Callable[..., Any]) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        # No introspectable signature (e.g. pybind11 methods): try the call.
+        return True
+    try:
+        signature.bind()
+    except TypeError:
+        return False
+    return True
+
+
+def get_opaque_obj_cache_key_members(obj: Any) -> list[tuple[str, Any]] | None:
+    """Return the USE_REAL member values of ``obj`` that torch.compile bakes.
+
+    Dynamo evaluates USE_REAL members on the real object at trace time and
+    bakes the result into the graph, so the FX graph / AOTAutograd cache key
+    must capture them.  Callable members are called without arguments; members
+    that require arguments (for example ``__eq__``) are skipped because the
+    baked result depends on the arguments, which are themselves part of the
+    graph.
+
+    Returns ``None`` if ``obj`` is not a registered opaque object, if a member
+    cannot be evaluated, or if a member value is not a primitive that can be
+    serialized deterministically.
+    """
+    info = get_opaque_obj_info(type(obj))
+    if info is None or not info.members:
+        return None
+    members: list[tuple[str, Any]] = []
+    for name in sorted(info.members):
+        if info.members[name] is not MemberType.USE_REAL:
+            continue
+        try:
+            value = getattr(obj, name)
+            if callable(value):
+                if not _can_call_without_args(value):
+                    continue
+                value = value()
+        except Exception:
+            return None
+        if not isinstance(value, _OPAQUE_KEY_PRIMITIVES):
+            return None
+        members.append((name, value))
+    return members
 
 
 class OpaqueStr(str, CustomClassBase):
