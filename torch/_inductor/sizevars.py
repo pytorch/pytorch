@@ -419,9 +419,10 @@ class SizeVarAllocator:
             vs = [v for v in base.free_symbols if v in var_ranges]
             if not vs or not base.is_polynomial(*vs):
                 return False
-            if sympy.Poly(base, *vs).total_degree() > 1:
+            poly = sympy.Poly(base, *vs)
+            if poly.total_degree() > 1:
                 return False
-            if not all(statically_known(base.coeff(v) >= 0) for v in vs):
+            if not all(statically_known(poly.coeff_monomial(v) >= 0) for v in vs):
                 return False
             top = sympy_subs(base, {v: var_ranges[v] - 1 for v in vs})
             return statically_known(top < bound)
