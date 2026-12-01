@@ -53,9 +53,10 @@ class ExecOrderTestBase(FSDPTestContinuous):
         return dt
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device=None) -> str:
         try:
-            return dist.get_default_backend_for_device(cls._resolved_device_type())
+            resolved = device or cls._resolved_device_type()
+            return dist.get_default_backend_for_device(resolved)
         except ValueError:
             # Devices without a registered default backend (e.g. ``hpu`` unless
             # the vendor extension registers ``hccl`` via ``register_backend``):
