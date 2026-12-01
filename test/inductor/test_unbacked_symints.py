@@ -272,9 +272,9 @@ class TestUnbackedSymints(InductorTestCase):
             u0 = repeats.item()
             unbacked = y.expand(u0, *y.shape)  # [u0, 1, 16]
 
-            # Note: We add x to both pointwise and reduction. Otherwise, the
-            # scheduler will refuse to fuse ops whose only common buffer has
-            # unbacked symints.
+            # x is added to both pointwise and reduction so they also share a
+            # backed-size buffer; test_fusion_through_unbacked_sized_buffers
+            # covers ops whose only common buffers have unbacked sizes.
             pointwise = unbacked + x
             reduction = torch.sum(pointwise + x)
             return pointwise, reduction

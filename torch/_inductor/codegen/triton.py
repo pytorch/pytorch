@@ -9138,7 +9138,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if (
                 x == "x"
                 and entry.grid_dim == 0
-                and self.num_reduction_dims > 0
+                and self.inside_reduction
                 and not self.is_combo_kernel
                 and self._get_grid_type()
                 in (
