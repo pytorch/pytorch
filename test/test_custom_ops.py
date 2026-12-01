@@ -3175,6 +3175,28 @@ class MiniOpTest(CustomOpTestCaseBase):
 
 
 class TestCustomOpAPI(TestCase):
+    def test_op_overload_bound_and_unbound_call(self):
+        op = torch.ops.aten.alias.default
+        x = torch.ones(2)
+        bound = op.__call__
+        self.assertEqual(type(op).__call__(op, self=x), x)
+        with patch.object(op, "_op", lambda *, self: self + 1):
+            self.assertEqual(bound(self=x), x + 1)
+            self.assertEqual(op(self=x), x + 1)
+
+        with (
+            patch.object(op, "_pyobj_dispatcher", object()),
+            patch.object(op, "_op", lambda value: None),
+        ):
+            self.assertIsNone(bound(x))
+            previous = torch._C._peek_should_skip_torch_function()
+            try:
+                torch._C._set_skip_next_torch_function(True)
+                result = bound(x)
+            finally:
+                torch._C._set_skip_next_torch_function(previous)
+            self.assertTrue(result.is_set_to(x))
+
     @parametrize(
         "tags, opname",
         [
