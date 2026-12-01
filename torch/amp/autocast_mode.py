@@ -408,6 +408,13 @@ def _exit_autocast(mode):
     mode.__exit__(None, None, None)
 
 
+def _autocast_state() -> tuple[tuple[bool, _dtype], ...]:
+    return tuple(
+        (torch.is_autocast_enabled(device), torch.get_autocast_dtype(device))
+        for device in torch._C._autocast_supported_devices()
+    )
+
+
 # Casts Tensors and containers of Tensors.  Special-cases passthroughs for strings and np.ndarrays, which
 # may be falsely detected as "Iterables."
 def _cast(value, device_type: str, dtype: _dtype):
