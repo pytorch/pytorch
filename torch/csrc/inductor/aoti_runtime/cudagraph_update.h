@@ -112,6 +112,8 @@ class CudaGraphUpdater {
   CudaGraphUpdater() = default;
   CudaGraphUpdater(const CudaGraphUpdater&) = delete;
   CudaGraphUpdater& operator=(const CudaGraphUpdater&) = delete;
+  CudaGraphUpdater(CudaGraphUpdater&&) = default;
+  CudaGraphUpdater& operator=(CudaGraphUpdater&&) = default;
 
   // Called by _update_input_addresses.
   bool input_moved(size_t input) const {

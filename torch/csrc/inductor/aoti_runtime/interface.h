@@ -178,9 +178,11 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerRunSingleThreaded(
 // AOTI_RUNTIME_CUDA_GRAPH_MAX_GRAPHS graphs (default 8); past that, new
 // layouts run eagerly. A failed capture fails the call. Replayed outputs are
 // copies; eager calls return the model's own outputs. Once a graph is
-// captured, the container's active constants can't change. That check
-// doesn't cover an active update racing the first capture, so don't update
-// the active constants while calls run. The stream must not be capturing.
+// captured, the container's active constants can't be updated, refolded or
+// reloaded, but AOTInductorModelContainerSwapConstantBuffer moves the graphs
+// to the inactive ones. That check doesn't cover an active update racing the
+// first capture, so don't update the active constants while calls run. The
+// stream must not be capturing.
 // Requires a CUDA model compiled with aot_inductor.cudagraphs=True, which
 // ROCm doesn't support yet, see
 // https://github.com/ROCm/rocm-systems/issues/12677, and PyTorch's native
@@ -454,7 +456,17 @@ AOTI_API AOTIRuntimeError AOTInductorModelContainerRunConstantFolding(
     AOTIProxyExecutorHandle proxy_executor_handle);
 
 // Swap the constant buffer being used to the inactive one.
-// Fails once CUDA graphs were captured.
+// CUDA graphs that model instances captured, in any CUDA graph I/O mode, move
+// to the swapped-in constants without a capture from scratch on the serving
+// path or more GPU memory: each instance in turn waits for its last call and
+// leaves serving while its graphs are captured again with the inactive
+// constants, which are folded first if they need it; then, under the lock that
+// the swap takes anyway, each graph's executable is updated in place, or
+// replaced by its new capture if CUDA refuses the update. Replays already
+// enqueued keep the old constants. If a capture fails, the swap fails, and the
+// old constants and graphs stay in use. The captures run on the calling thread
+// with no eager warm-up, so the libraries that the model calls must be set up
+// on it, except cuBLAS, which the swap sets up.
 AOTI_API AOTIRuntimeError AOTInductorModelContainerSwapConstantBuffer(
     AOTInductorModelContainerHandle container_handle);
 
