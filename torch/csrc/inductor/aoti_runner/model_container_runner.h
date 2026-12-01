@@ -42,6 +42,18 @@ class TORCH_API AOTIModelContainerRunner {
       const std::vector<at::Tensor>& inputs,
       void* stream_handle = nullptr);
 
+  // Selects the static-inputs CUDA graph I/O mode, in which the model's CUDA
+  // graphs are captured and replayed on the caller's own inputs; see
+  // AOTI_CUDA_GRAPH_IO_STATIC_INPUTS for the contract. Must be called before
+  // any graph is captured.
+  void set_static_inputs(bool static_inputs);
+  // Captures model instance `instance`'s CUDA graph on these inputs; see
+  // AOTInductorModelContainerCaptureCudaGraphsOnInstance.
+  void capture_cuda_graphs_on_instance(
+      size_t instance,
+      const std::vector<at::Tensor>& inputs,
+      void* stream_handle = nullptr);
+
   std::unordered_map<std::string, std::string> getConstantNamesToOriginalFQNs()
       const;
   std::unordered_map<std::string, int32_t> getConstantNamesToDtypes() const;
@@ -150,6 +162,11 @@ class TORCH_API AOTIModelContainerRunner {
       std::vector<AtenTensorHandle>& input_handles,
       void* stream_handle);
 
+  virtual void capture_cuda_graphs_on_instance_impl(
+      size_t instance,
+      std::vector<AtenTensorHandle>& input_handles,
+      void* stream_handle);
+
   std::unique_ptr<at::DynamicLibrary> model_so_;
   decltype(&AOTInductorModelContainerCreateWithDevice) create_func_{nullptr};
   decltype(&AOTInductorModelContainerDelete) delete_func_{nullptr};
@@ -160,6 +177,12 @@ class TORCH_API AOTIModelContainerRunner {
   // AOTInductorModelContainerRunWithLazyCudaGraphs.
   decltype(&AOTInductorModelContainerRunWithLazyCudaGraphs)
       run_with_lazy_cuda_graphs_func_{nullptr};
+  // Null for models built before the static-inputs CUDA graph I/O mode, and
+  // for models compiled without aot_inductor.cudagraphs.
+  decltype(&AOTInductorModelContainerSetCudaGraphIOMode)
+      set_cuda_graph_io_mode_func_{nullptr};
+  decltype(&AOTInductorModelContainerCaptureCudaGraphsOnInstance)
+      capture_cuda_graphs_on_instance_func_{nullptr};
   decltype(&AOTInductorModelContainerGetNumConstants) get_num_constants_func_{
       nullptr};
   decltype(&AOTInductorModelContainerGetConstantName) get_constant_name_func_{
