@@ -508,6 +508,31 @@ def _has_new_user_visible_alias(gm: GraphModule) -> bool:
     )
 
 
+def _calling_convention_changed(
+    num_example_inputs: int,
+    example_inputs: Sequence[InputType],
+    num_orig_model_outputs: int,
+) -> bool:
+    # The recorded aliases index the inputs and outputs of the Dynamo graph. The
+    # forward graph keeps those indices unless AOTAutograd changes the calling
+    # convention: a tensor subclass becomes its inner tensors, and mutated inputs
+    # that alias each other merge into one synthetic base.
+    #
+    #   def f(a): return a.sin(), a.cos(), a.exp()  # a: jagged NestedTensor
+    #   # Dynamo graph: 2 inputs, 3 outputs. Forward graph: 8 inputs, 21 outputs.
+    #
+    # Visible outputs 0..2 would then be inner tensors of out0, and the repair
+    # would copy its offsets, so `out0 + a` fails on mismatched nested ints.
+    context = torch._guards.TracingContext.try_get()
+    if context is None or context.fw_metadata is None:
+        return True
+    num_extra_inputs = torch._inductor.utils.num_fw_fixed_arguments(
+        num_example_inputs, len(example_inputs)
+    )
+    num_outputs = len(context.fw_metadata.output_info)
+    return num_extra_inputs != 0 or num_outputs != num_orig_model_outputs
+
+
 def _recursive_record_original_output_strides(gm: GraphModule) -> None:
     # invoke_subgraph HOP requires output strides to be respected
     for node in gm.graph.find_nodes(
@@ -2778,17 +2803,18 @@ def partition_fn(
     )
 
     if partitioner_fn_override is not None:
-        partition_result = partitioner_fn_override(
+        return partitioner_fn_override(
             gm,
             joint_inputs,
             static_lifetime_input_indices=static_lifetime_input_indices,
             **kwargs,
         )
-    elif config.custom_partitioner_fn is None:
+
+    if config.custom_partitioner_fn is None:
         with dynamo_utils.dynamo_timed(
             "min_cut_rematerialization_partition", log_pt2_compile_event=True
         ):
-            partition_result = min_cut_rematerialization_partition(
+            return min_cut_rematerialization_partition(
                 gm,
                 joint_inputs,
                 compiler="inductor",
@@ -2806,16 +2832,13 @@ def partition_fn(
             config.custom_partitioner_fn.__class__.__name__,
             log_pt2_compile_event=True,
         ):
-            partition_result = config.custom_partitioner_fn(
+            return config.custom_partitioner_fn(
                 gm,
                 joint_inputs,
                 compiler="inductor",
                 static_lifetime_input_indices=static_lifetime_input_indices,
                 **kwargs,
             )
-
-    fw_module, bw_module = partition_result
-    return fw_module, bw_module
 
 
 def get_num_model_outputs(model: GraphModule) -> int:
@@ -2987,6 +3010,10 @@ def compile_fx_forward(
     clone_live_user_outputs = _cudagraph_trees_clone_live_user_outputs()
     context = torch._guards.TracingContext.try_get()
     original_aliases = compiler_config_extra.original_user_visible_aliases
+    if original_aliases is not None and _calling_convention_changed(
+        num_example_inputs, example_inputs, num_orig_model_outputs
+    ):
+        original_aliases = None
     keep_aliases = original_aliases is not None
     model_outputs = None
     user_visible_output_idxs: list[int] = []

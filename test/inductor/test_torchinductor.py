@@ -21068,7 +21068,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(output, fn(x))
         self.assertFalse(torch._C._is_alias_of(x, output))
 
-    @parametrize("case", ("channels_last", "transpose"))
+    @parametrize("case", ("channels_last", "transpose", "strided_slice"))
     @config.patch(keep_output_stride=True)
     def test_preserve_output_strides_after_alias_repair(self, case):
         if case == "channels_last":
@@ -21079,7 +21079,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             x = torch.randn(4, 6, device=self.device)
 
         def fn(x):
-            return x + 0 if case == "channels_last" else x.t() * 1
+            if case == "channels_last":
+                return x + 0
+            return x.t() * 1 if case == "transpose" else x[:, ::2] + 0
 
         eager_output = fn(x)
         compiled_output = torch.compile(fn, fullgraph=True)(x)
@@ -21087,7 +21089,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.assertEqual(compiled_output.stride(), eager_output.stride())
 
     @parametrize("requires_grad", (False, True))
-    @parametrize("case", ("add_zero", "same", "view", "unbind", "input", "input_view"))
+    @parametrize(
+        "case",
+        ("add_zero", "same", "view", "unbind", "input", "input_view")
+        + ("add_zero_view", "add_zero_unbind", "add_zero_unsafe_chunk"),
+    )
     def test_preserve_output_output_aliasing_noop_optimization(
         self, case, requires_grad
     ):
@@ -21099,6 +21105,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "unbind": lambda x, y: (*y.unbind(0), y * 1),
             "input": lambda x, y: (x, x + 0),
             "input_view": lambda x, y: (x.view(-1), y, y * 1),
+            # x + 0 is x after joint graph passes, so these outputs alias x and
+            # are copied, but must still share one storage with each other.
+            "add_zero_view": lambda x, y: ((z := x + 0), z.view(-1)),
+            "add_zero_unbind": lambda x, y: (x + 0).unbind(0),
+            "add_zero_unsafe_chunk": lambda x, y: torch.unsafe_chunk(x + 0, 2),
         }
 
         def fn(x):
@@ -21139,6 +21150,84 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         for outputs in (eager_outputs, compiled_outputs):
             for left, right in itertools.combinations(outputs, 2):
                 self.assertTrue(torch._C._is_alias_of(left, right))
+
+    # view.dtype to a dtype of another size lowers to a fallback kernel: a new
+    # buffer that aliases arg0_1 at runtime but has its own name, so grouping by
+    # buffer name misses it. y.view then still aliases x after the repair, while y
+    # no longer aliases y.view.
+    @unittest.expectedFailure
+    def test_preserve_output_aliasing_dtype_view_other_size(self):
+        def fn(x):
+            y = x + 0
+            return y, y.view(torch.int16)
+
+        def aliasing(x, outputs):
+            pairs = itertools.combinations((x, *outputs), 2)
+            return [torch._C._is_alias_of(a, b) for a, b in pairs]
+
+        eager_input = torch.randn(2, 4, device=self.device)
+        compiled_input = eager_input.clone()
+        eager_outputs = fn(eager_input)
+        compiled_outputs = torch.compile(fn, fullgraph=True)(compiled_input)
+
+        self.assertEqual(compiled_outputs, eager_outputs)
+        expected = aliasing(eager_input, eager_outputs)
+        self.assertEqual(aliasing(compiled_input, compiled_outputs), expected)
+
+    # AOTAutograd flattens a jagged NestedTensor into its inner tensors, so the
+    # aliases recorded on the Dynamo graph don't index the forward graph.
+    def test_preserve_output_aliasing_nested_tensor(self):
+        def fn(a):
+            return a.sin(), a.cos(), a.exp()
+
+        a = torch.nested.nested_tensor(
+            [torch.randn(2, 3), torch.randn(3, 3)],
+            layout=torch.jagged,
+            device=self.device,
+        )
+        compiled_outputs = torch.compile(fn, fullgraph=True)(a)
+        for eager, compiled in zip(fn(a), compiled_outputs):
+            # Fails on mismatched nested ints if the offsets were copied.
+            self.assertEqual((compiled + a).values(), (eager + a).values())
+
+    # AOTAutograd flattens a TwoTensor into its two inner tensors.
+    def test_preserve_output_aliasing_two_tensor(self):
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        def fn(a):
+            y = a.sin()
+            return y, y.view(-1), a.cos()
+
+        a = TwoTensor(
+            torch.randn(2, 4, device=self.device), torch.randn(2, 4, device=self.device)
+        )
+        with torch.no_grad():
+            eager_outputs = fn(a)
+            compiled_outputs = torch.compile(fn, fullgraph=True)(a)
+        for eager, compiled in zip(eager_outputs, compiled_outputs):
+            self.assertEqual(compiled.a, eager.a)
+            self.assertEqual(compiled.b, eager.b)
+        for outputs in (eager_outputs, compiled_outputs):
+            self.assertTrue(torch._C._is_alias_of(outputs[0].a, outputs[1].a))
+
+    # a and b alias and a is mutated, so AOTAutograd merges them into one
+    # synthetic base input. The aliases are dropped for such graphs, so b + 0,
+    # which is b after joint graph passes, still aliases b.
+    @unittest.expectedFailure
+    def test_preserve_output_aliasing_synthetic_base(self):
+        def fn(a, b):
+            a.add_(1)
+            return b + 0
+
+        eager_base = torch.arange(4.0, device=self.device)
+        compiled_base = eager_base.clone()
+        b = compiled_base[1:3]
+        eager_output = fn(eager_base[:2], eager_base[1:3])
+        compiled_output = torch.compile(fn, fullgraph=True)(compiled_base[:2], b)
+
+        self.assertEqual(compiled_base, eager_base)
+        self.assertEqual(compiled_output, eager_output)
+        self.assertFalse(torch._C._is_alias_of(b, compiled_output))
 
     # https://github.com/pytorch/pytorch/issues/195451
     def test_preserve_output_aliasing_reinplace(self):
