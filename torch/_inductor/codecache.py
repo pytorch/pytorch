@@ -84,6 +84,7 @@ from torch._inductor.codegen.rocm.compile_command import (
 )
 from torch._inductor.compile_worker.utils import in_toplevel_process
 from torch._inductor.cpp_builder import (
+    _is_windows_arm64,
     _LINKER_SCRIPT,
     _set_gpu_runtime_env,
     _TORCH_PATH,
@@ -3081,8 +3082,17 @@ ATTRIBUTE_NO_SANITIZE_ADDRESS\t\n"""
                     Windows: MSVC naturally rejects zero-sized arrays by default
                 """
                 if _IS_WINDOWS:
-                    # Windows ml64 is max support align to 16, but it is no effect to zero size data.
-                    asm_code = """
+                    if _is_windows_arm64():
+                        asm_code = f"""
+    AREA |.data|, DATA, READWRITE, ALIGN={align_bytes.bit_length() - 1}
+    EXPORT |?_binary_constants_bin_start@@3PAEA|
+    EXPORT |?_binary_constants_bin_end@@3PAEA|
+|?_binary_constants_bin_start@@3PAEA|
+|?_binary_constants_bin_end@@3PAEA|
+    END
+"""
+                    else:
+                        asm_code = """
 option casemap:none
 .data
 ?_binary_constants_bin_start@@3PAEA:
