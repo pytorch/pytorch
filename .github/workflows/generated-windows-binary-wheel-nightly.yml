@@ -683,8 +683,6 @@ jobs:
         run: |
           .github\scripts\kill_active_ssh_sessions.ps1
 
-  # Same as the Linux uploads: no !cancelled(), so a failed wheel-test (or
-  # get-label-type) skips the upload, on nightly and release candidate tags alike.
   wheel-upload:
     name: ${{ matrix.build_name }}-upload
     if: ${{ github.repository_owner == 'pytorch' }}

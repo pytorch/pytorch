@@ -293,8 +293,6 @@ jobs:
 
 {%- if branches == "nightly" %}
 
-  # Same as the Linux uploads: no !cancelled(), so a failed wheel-test (or
-  # get-label-type) skips the upload, on nightly and release candidate tags alike.
   wheel-upload:
     name: ${{ matrix.build_name }}-upload
     if: ${{ github.repository_owner == 'pytorch' }}
