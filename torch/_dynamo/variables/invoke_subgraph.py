@@ -40,6 +40,7 @@ from torch._guards import (
     Source,
 )
 from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
+from torch.amp.autocast_mode import _autocast_state
 from torch.fx.graph_module import GraphModule
 from torch.fx.proxy import Proxy
 from torch.utils import _pytree as pytree
@@ -878,7 +879,10 @@ def has_reuse_entries(
     if not isinstance(invoke_subgraph_cache, InvokeSubgraphCache):
         return False
     fn_code = get_fn_code(fn_var)
-    return fn_code is not None and fn_code in invoke_subgraph_cache.subgraph_reuse_cache
+    return (
+        fn_code is not None
+        and (fn_code, _autocast_state()) in invoke_subgraph_cache.subgraph_reuse_cache
+    )
 
 
 def find_reuse_match(
@@ -905,7 +909,7 @@ def find_reuse_match(
     ) -> bool:
         return is_reusable(tx, cond, fingerprint, entry)
 
-    return invoke_subgraph_cache.find_reuse_entry(fn_code, evaluator)
+    return invoke_subgraph_cache.find_reuse_entry(fn_code, _autocast_state(), evaluator)
 
 
 def save_reuse_entry(
@@ -992,13 +996,13 @@ def save_reuse_entry(
     )
     if condition is not None:
         invoke_subgraph_cache.add_reuse_entry(
-            fn_code, condition, entry, max_reuse_entries
+            fn_code, _autocast_state(), condition, entry, max_reuse_entries
         )
     else:
         if hash_key is None:
             raise AssertionError("hash_key must not be None when condition is None")
         invoke_subgraph_cache.add_reuse_entry_by_key(
-            fn_code, hash_key, entry, max_reuse_entries
+            fn_code, hash_key, _autocast_state(), entry, max_reuse_entries
         )
 
 
@@ -1046,7 +1050,9 @@ def find_reuse_entry_by_key(
     fn_code = get_fn_code(fn_var)
     if fn_code is None:
         return None
-    return invoke_subgraph_cache.find_reuse_entry_by_key(fn_code, hash_key)
+    return invoke_subgraph_cache.find_reuse_entry_by_key(
+        fn_code, hash_key, _autocast_state()
+    )
 
 
 def stamp_out_subgraph(
@@ -1288,11 +1294,14 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 )
             fn_code = fn_vt.value.forward.__func__.__code__  # type: ignore[attr-defined]
             fn_name = fn_vt.value.forward.__name__  # type: ignore[attr-defined]
+        autocast_state = _autocast_state()
         # pyrefly: ignore [implicit-any]
         previously_installed_submodules = []
         if invoke_subgraph_cache:
             previously_installed_submodules = (
-                invoke_subgraph_cache.get_dynamo_installed_submodules(fn_code)
+                invoke_subgraph_cache.get_dynamo_installed_submodules(
+                    fn_code, autocast_state
+                )
             )
             current_mod = body_gmod
             # NB - reverse is more likely to cause a hit sooner because first
@@ -1327,7 +1336,9 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
             len(previously_installed_submodules) + 1,
         )
         if invoke_subgraph_cache:
-            invoke_subgraph_cache.add_dynamo_installed_submodule(fn_code, body_name)
+            invoke_subgraph_cache.add_dynamo_installed_submodule(
+                fn_code, autocast_state, body_name
+            )
 
         return body_name
 
