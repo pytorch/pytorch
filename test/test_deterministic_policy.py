@@ -3,6 +3,7 @@
 
 import threading
 import unittest
+from contextlib import nullcontext
 
 import torch
 import torch._dynamo
@@ -22,6 +23,10 @@ def _state():
         torch.are_deterministic_algorithms_enabled(),
         torch.is_deterministic_algorithms_warn_only_enabled(),
     )
+
+
+def _policy_scope(mode: str | None):
+    return nullcontext() if mode is None else torch.deterministic_policy(mode)
 
 
 def _max_unpool(x):
@@ -53,7 +58,7 @@ class _PolicyTestCase(TestCase):
         torch.use_deterministic_algorithms(False)
         torch._dynamo.reset()
 
-    def _check_backward_policy(self, device):
+    def _check_backward_policy(self, device, *, on_main_thread):
         seen = []
 
         class Record(torch.autograd.Function):
@@ -69,20 +74,24 @@ class _PolicyTestCase(TestCase):
                 return grad * 2
 
         x = torch.randn(4, device=device, requires_grad=True)
-        # Forward in a scope, backward outside: the forward's scope applies.
-        with torch.deterministic_policy("error"):
-            y = Record.apply(x).sum()
-        y.backward()
-        # Forward outside any scope: the backward call site's policy applies.
-        y = Record.apply(x).sum()
-        with torch.deterministic_policy("warn"):
-            y.backward()
-        # The forward's scope wins over the backward call site's.
-        with torch.deterministic_policy("default"):
-            y = Record.apply(x).sum()
-        with torch.deterministic_policy("error"):
-            y.backward()
-        return seen
+        # None means no thread-local override, not an explicit "default" scope.
+        for process, forward, backward, expected in [
+            ("default", "error", None, (True, False)),
+            ("default", None, "warn", (True, True)),
+            ("default", "warn", "error", (True, False)),
+            ("default", "error", "warn", (True, False)),
+            ("default", "warn", "default", (True, True)),
+            ("error", "default", None, (True, False)),
+            ("error", "default", "warn", (True, True)),
+        ]:
+            with self.subTest(process=process, forward=forward, backward=backward):
+                seen.clear()
+                torch.set_deterministic_debug_mode(process)
+                with _policy_scope(forward):
+                    y = Record.apply(x).sum()
+                with _policy_scope(backward):
+                    y.backward()
+                self.assertEqual(seen, [(on_main_thread, expected)])
 
 
 class TestDeterministicPolicy(_PolicyTestCase):
@@ -287,10 +296,15 @@ class TestDeterministicPolicy(_PolicyTestCase):
         # Backward compiled without determinism rejects a deterministic call.
         fn = torch.compile(lambda x: (x.sin() * 2).sum(), backend="aot_eager")
         x = torch.randn(4, requires_grad=True)
-        y = fn(x)
-        with torch.deterministic_policy("error"):
-            with self.assertRaisesRegex(RuntimeError, "compiled backward function"):
-                y.backward()
+        for forward, backward in [(None, "error"), ("default", "warn")]:
+            with self.subTest(forward=forward, backward=backward):
+                with _policy_scope(forward):
+                    y = fn(x)
+                with (
+                    torch.deterministic_policy(backward),
+                    self.assertRaisesRegex(RuntimeError, "compiled backward function"),
+                ):
+                    y.backward()
         # Compiled under the scope, backward outside it: allowed.
         with torch.deterministic_policy("error"):
             y = fn(x)
@@ -314,26 +328,16 @@ class TestDeterministicPolicy(_PolicyTestCase):
 class TestDeterministicPolicyCPU(_PolicyTestCase):
     hw_classification = HardwareClassification.CPU
 
-    def test_backward_follows_forward_scope(self):
-        seen = self._check_backward_policy("cpu")
-        # The CPU backward runs on the thread that calls backward().
-        self.assertEqual(
-            seen, [(True, (True, False)), (True, (True, True)), (True, (False, False))]
-        )
+    def test_backward_uses_stricter_of_forward_and_call_site(self):
+        self._check_backward_policy("cpu", on_main_thread=True)
 
 
 @unittest.skipIf(not TEST_CUDA, "requires CUDA")
 class TestDeterministicPolicyCUDA(_PolicyTestCase):
     hw_classification = HardwareClassification.CUDA
 
-    def test_backward_follows_forward_scope(self):
-        seen = self._check_backward_policy("cuda")
-        # The CUDA backward runs on an autograd device thread, which inherits
-        # the calling thread's policy through ThreadLocalState.
-        self.assertEqual(
-            seen,
-            [(False, (True, False)), (False, (True, True)), (False, (False, False))],
-        )
+    def test_backward_uses_stricter_of_forward_and_call_site(self):
+        self._check_backward_policy("cuda", on_main_thread=False)
 
 
 if __name__ == "__main__":

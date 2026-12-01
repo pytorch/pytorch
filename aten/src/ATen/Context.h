@@ -49,13 +49,13 @@ TORCH_API void register_backend();
 // an active override. Overrides are per OS thread and propagate through
 // ThreadLocalState: autograd engine threads inherit the override of the thread
 // calling backward(), and at::launch tasks inherit the launching thread's
-// override. Each autograd Node also records the override active when its
-// forward op ran, and the engine runs the node under it, so backward follows
-// the forward op's scope; nodes created without an override, and leaf
-// gradient accumulators (shared across forwards), use the policy of the
-// thread calling backward(). New Python threads and at::parallel_for
-// workers do not inherit overrides; read the setting before entering a
-// parallel region.
+// override. If a node recorded a forward override, the eager engine runs it
+// under the stricter of that override and the backward caller's effective
+// policy: error takes precedence over warn-only, then disabled. Nodes created
+// without an override, and leaf gradient accumulators (shared across
+// forwards), use the policy of the thread calling backward(). New Python
+// threads and at::parallel_for workers do not inherit overrides; read the
+// setting before entering a parallel region.
 struct DeterministicAlgorithmsSetting {
   bool enabled;
   bool warn_only;

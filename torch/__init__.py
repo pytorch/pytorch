@@ -2050,11 +2050,18 @@ def deterministic_policy(
     :func:`torch.use_deterministic_algorithms` change the process-wide default
     without changing an active override.
 
-    Backward ops run under the override that was active when their forward op
-    ran. Ops recorded outside any scope, and gradient accumulation into leaf
-    tensors (including post-accumulate-grad hooks), use the policy of the
-    thread calling backward(). ``at::launch`` tasks inherit the launching thread's override.
-    New Python threads and ``at::parallel_for`` workers do not inherit overrides.
+    In eager autograd, a backward op uses the stricter of its forward override
+    and the backward caller's effective mode: ``"error"`` takes precedence over
+    ``"warn"``, which takes precedence over ``"default"``. Ops recorded without
+    an override and leaf gradient accumulation (including post-accumulate-grad
+    hooks) use the caller's mode alone.
+
+    A backward graph compiled with deterministic algorithms disabled cannot run
+    with them enabled, even in warn-only mode. Compiled Autograd does not apply
+    per-node forward overrides.
+
+    ``at::launch`` tasks inherit the launching thread's override. New Python
+    threads and ``at::parallel_for`` workers do not inherit overrides.
 
     Compiled functions guard on the resolved policy.
 

@@ -1112,6 +1112,20 @@ void validate_outputs(
   validate_outputs_impl(input_metadata, grads, format_error);
 }
 
+// The stricter of two deterministic algorithms settings: enabled if either is
+// enabled, and warn-only only if every enabled setting is warn-only.
+static at::DeterministicAlgorithmsSetting stricter_deterministic_setting(
+    at::DeterministicAlgorithmsSetting a,
+    at::DeterministicAlgorithmsSetting b) {
+  if (!a.enabled) {
+    return b;
+  }
+  if (!b.enabled) {
+    return a;
+  }
+  return {true, a.warn_only && b.warn_only};
+}
+
 static variable_list call_function(
     std::shared_ptr<GraphTask>& graph_task,
     Node* func,
@@ -1124,14 +1138,16 @@ static variable_list call_function(
       });
   CheckpointValidGuard cpvguard(graph_task);
   auto& fn = *func;
-  // Run the node, including its hooks, under the deterministic algorithms
-  // override of its forward op, if it had one; otherwise keep the policy of
-  // the thread that called backward(). See
-  // Note [Scoped deterministic algorithms].
+  // A forward override can strengthen the backward caller's policy for this
+  // node, but never weaken it. See Note [Scoped deterministic algorithms].
   const auto node_override = fn.deterministic_algorithms_override();
   const auto previous_override = at::getDeterministicAlgorithmsOverride();
   if (node_override) {
-    at::setDeterministicAlgorithmsOverride(node_override);
+    const auto& ctx = at::globalContext();
+    at::setDeterministicAlgorithmsOverride(stricter_deterministic_setting(
+        *node_override,
+        {ctx.deterministicAlgorithms(),
+         ctx.deterministicAlgorithmsWarnOnly()}));
   }
   auto restore_override =
       c10::make_scope_exit([&node_override, &previous_override]() {
