@@ -1775,23 +1775,37 @@ bool gemm_and_bias(
       return splitk_num > 1;
     };
     // The bias is added unscaled by the epilogue and as beta * C otherwise, so
-    // the two are equivalent only for beta == 1. The algo is queried last.
-    if (found_algo && bias != nullptr && beta == opmath_t(1) &&
-        computeType != CUBLAS_COMPUTE_16F && is_splitk_algo()) {
+    // the two are equivalent only for beta == 1. alpha == 0 is excluded: there
+    // is no A @ B to round, and with alpha == 0, beta == 1 and distinct C and D
+    // cuBLASLt may skip writing D (see the distinct-C/D path in addmm).
+    // The algo is queried last.
+    if (found_algo && bias != nullptr && alpha_val != opmath_t(0) &&
+        beta == opmath_t(1) && computeType != CUBLAS_COMPUTE_16F &&
+        is_splitk_algo()) {
       computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, detail::cublasLtEpilogue(activation, nullptr));
       computeDesc.setAttribute<const Dtype*>(CUBLASLT_MATMUL_DESC_BIAS_POINTER, nullptr);
       BiasCdesc.emplace(abType, m, n, 0);
       Cdesc_raw = BiasCdesc->descriptor();
       c_operand = bias;
       beta_val = beta;
-      preference.setAttribute(
-          CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES,
-          detail::getAlignment(reinterpret_cast<uintptr_t>(bias)));
+      const uint32_t bias_alignment = detail::getAlignment(reinterpret_cast<uintptr_t>(bias));
+      preference.setAttribute(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, bias_alignment);
 
       // Try to reuse the selected algorithm, and re-query the heuristic if it
       // cannot be reused or its workspace requirement no longer fits.
+      // cublasLtMatmulAlgoCheck does not see pointers, and the algorithm was
+      // selected for C == D, so its C alignment requirement is checked against
+      // the bias separately.
+      uint32_t required_c_alignment = 0;
+      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoCapGetAttribute(
+          &heuristicResult.algo,
+          CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES,
+          &required_c_alignment,
+          sizeof(required_c_alignment),
+          nullptr));
       cublasLtMatmulHeuristicResult_t algoCheckResult = {};
       const bool reusable =
+          required_c_alignment <= bias_alignment &&
           cublasLtMatmulAlgoCheck(
               ltHandle,
               computeDesc.descriptor(),

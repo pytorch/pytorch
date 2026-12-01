@@ -836,9 +836,11 @@ class TestMatmulCuda(InductorTestCase):
     @skipIfRocm
     @dtypes(torch.float16, torch.bfloat16)
     # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
-    # affected, and selects pre-sm90 Split-K kernels instead.
-    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15)])
-    def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape):
+    # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
+    # some cuBLASLt algorithms skip writing D for alpha == 0, beta == 1 and distinct C and D.
+    @parametrize("shape", [(16, 16, 1 << 16), (8, 8, 1 << 17), (64, 64, 1 << 15), (2, 12, 10000), (4, 5, 1 << 15), (1, 5, 1 << 15)])
+    @parametrize("misaligned_bias", [False, True])
+    def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
         # A Split-K bias epilogue must not round A @ B to the output dtype before
         # adding the bias. The data is built so that only this intermediate rounding can
         # show up:
@@ -859,12 +861,24 @@ class TestMatmulCuda(InductorTestCase):
         else:
             w[:, 0], w[:, -1] = 16384.0, 32.0
             bias_val = -16384.0
-        bias = torch.full((n,), bias_val, device="cuda", dtype=dtype)
-        with blas_library_context("cublaslt"):
+        # A bias at an odd element offset is only 2-byte aligned, and the workaround
+        # passes it as the C operand to an algorithm selected for an aligned C.
+        offset = 1 if misaligned_bias else 0
+        bias = torch.full((n + offset,), bias_val, device="cuda", dtype=dtype)[offset:]
+        with blas_library_context("cublaslt"), warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
             out = torch.nn.functional.linear(x, w, bias)
             # All inputs and the result are exact in fp32, so this is the exact answer.
             expected = torch.nn.functional.linear(x.float(), w.float(), bias.float()).to(dtype)
+            # With alpha == 0 the output must still be written, so start from a sentinel.
+            # mat2 is zeroed so that an overflowing fp16 A @ B cannot become 0 * inf = nan.
+            out_alpha0 = torch.full_like(out, 1.0)
+            torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)
+        # A cuBLASLt launch that rejects its operands warns and falls back to cuBLAS,
+        # which still produces the right values, so also require that nothing warned.
+        self.assertEqual([str(w.message) for w in ws], [])
         self.assertEqual(out, expected)
+        self.assertEqual(out_alpha0, bias.expand(m, n))
 
     @onlyCUDA
     # imported 'tol' as 'xtol' to avoid aliasing in code above
