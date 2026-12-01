@@ -707,7 +707,7 @@ def _mesh_free_schema_key(
     """Hashable cache key for an OpSchema holding no DeviceMesh and no DTensorSpec.
 
     Each spec becomes (mesh-free hash key, slot index) and distinct meshes
-    contribute fingureprints. Slots keep the key sensitive to how arguments
+    contribute fingerprints. Slots keep the key sensitive to how arguments
     alias meshes, and let a caller resolve a cached value against live meshes.
     Returns None when the schema has no comparison key to derive from.
     """

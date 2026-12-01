@@ -339,6 +339,15 @@ class MeshFreeShardingCache(threading.local):
         self.hits = self.misses = 0
 
 
+class _TensorMetaCache(threading.local):
+    """Per-thread store for propagated tensor metadata. The keys hold no DeviceMesh."""
+
+    def __init__(self) -> None:
+        self.entries: OrderedDict[
+            tuple[object, ...], TensorMeta | Sequence[TensorMeta | None] | None
+        ] = OrderedDict()
+
+
 def _format_unbacked_hinting_log(
     op_schema: OpSchema,
     strategies: list[OpSpec],
@@ -522,9 +531,7 @@ class ShardingPropagator:
         self.op_to_schema_info_for_single_dim_strategy: dict[
             OpOverload, RuntimeSchemaInfo
         ] = {}
-        self._tensor_meta_cache: OrderedDict[
-            tuple[object, ...], TensorMeta | Sequence[TensorMeta | None] | None
-        ] = OrderedDict()
+        self._tensor_meta_cache = _TensorMetaCache()
         self.propagate_op_sharding = MeshFreeShardingCache(
             self.propagate_op_sharding_non_cached
         )
@@ -730,17 +737,17 @@ class ShardingPropagator:
         if keyed is None:
             return self._propagate_tensor_meta_non_cached(op_schema)
         key, _ = keyed
-        if key in self._tensor_meta_cache:
-            self._tensor_meta_cache.move_to_end(key)
-            return self._tensor_meta_cache[key]
+        if key in self._tensor_meta_cache.entries:
+            self._tensor_meta_cache.entries.move_to_end(key)
+            return self._tensor_meta_cache.entries[key]
         result = self._propagate_tensor_meta_non_cached(op_schema)
-        self._tensor_meta_cache[key] = result
-        if len(self._tensor_meta_cache) > _TENSOR_META_CACHE_MAXSIZE:
-            self._tensor_meta_cache.popitem(last=False)
+        self._tensor_meta_cache.entries[key] = result
+        if len(self._tensor_meta_cache.entries) > _TENSOR_META_CACHE_MAXSIZE:
+            self._tensor_meta_cache.entries.popitem(last=False)
         return result
 
     def tensor_meta_cache_clear(self) -> None:
-        self._tensor_meta_cache.clear()
+        self._tensor_meta_cache.entries.clear()
 
     def _propagate_tensor_meta(
         self, op_schema: OpSchema
