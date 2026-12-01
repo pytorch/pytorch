@@ -3474,7 +3474,7 @@ class CudaMemoryLeakCheck:
 
     # cuBLAS workspaces are a CUDA-only allocation that must not be counted as
     #   a leak; no other accelerator has an equivalent.
-    def _clear_cublas_workspaces(self):
+    def _clear_workspaces(self):
         if self.device_type == "cuda":
             torch._C._cuda_clearCublasWorkspaces()
 
