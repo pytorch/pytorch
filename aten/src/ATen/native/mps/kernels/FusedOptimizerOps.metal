@@ -73,46 +73,56 @@ inline void adam_math_amsgrad(
     const float eps,
     const uint8_t maximize,
     device const float* grad_scale) {
+  // All loads precede all stores, so the device stores, which may alias,
+  // don't serialize the loads behind the pow calls.
   const float casted_state_steps = static_cast<float>(state_steps);
+  float param_ = param;
+  float grad_ = grad;
+  float exp_avg_ = exp_avg;
+  float exp_avg_sq_ = exp_avg_sq;
+  float max_exp_avg_sq_ = max_exp_avg_sq;
   const auto bias_correction1 =
       1 - metal::precise::pow(beta1, casted_state_steps);
   const auto step_size = lr / bias_correction1;
   const auto bias_correction2 =
       1 - metal::precise::pow(beta2, casted_state_steps);
   const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
-  T grad_ = grad;
+
   if (grad_scale) {
-    grad_ = T(static_cast<float>(grad_) / *grad_scale);
-    grad = grad_;
+    grad_ /= *grad_scale;
   }
+  const float grad_to_store = grad_;
 
   if (maximize) {
-    grad = -grad;
+    grad_ = -grad_;
   }
 
   // Update param, grad, 1st and 2nd order momentum.
   if (weight_decay != 0) {
     switch (adam_mode) {
       case ADAM_MODE::ORIGINAL:
-        grad += T(param * weight_decay);
+        grad_ += param_ * weight_decay;
         break;
       case ADAM_MODE::ADAMW:
-        param -= T(lr * weight_decay * param);
+        param_ -= lr * weight_decay * param_;
         break;
     }
   }
 
-  exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  const float exp_avg_sq_ = beta2 * exp_avg_sq + (1 - beta2) * grad * grad;
-  exp_avg_sq = T(exp_avg_sq_);
-  const float max_exp_avg_sq_ =
-      c10::metal::max(static_cast<float>(max_exp_avg_sq), exp_avg_sq_);
-  max_exp_avg_sq = T(max_exp_avg_sq_);
-
+  exp_avg_ = beta1 * exp_avg_ + (1 - beta1) * grad_;
+  exp_avg_sq_ = beta2 * exp_avg_sq_ + (1 - beta2) * grad_ * grad_;
+  max_exp_avg_sq_ = c10::metal::max(max_exp_avg_sq_, exp_avg_sq_);
   const auto denom =
       (metal::precise::sqrt(max_exp_avg_sq_) / bias_correction2_sqrt) + eps;
-  param -= T(step_size * exp_avg / denom);
-  grad = grad_;
+  param_ -= step_size * exp_avg_ / denom;
+
+  param = T(param_);
+  if (grad_scale) {
+    grad = T(grad_to_store);
+  }
+  exp_avg = T(exp_avg_);
+  exp_avg_sq = T(exp_avg_sq_);
+  max_exp_avg_sq = T(max_exp_avg_sq_);
 }
 
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
