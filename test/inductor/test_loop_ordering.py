@@ -620,6 +620,24 @@ class LoopOrderingTest(TestCase):
         expected_num_bytes *= x.itemsize
         self.assertEqual(expected_num_bytes, metrics.num_bytes_accessed)
 
+    def test_reorder_with_symbolic_stride(self):
+        # Under dynamic shapes the reduction's output is read transposed through an
+        # index that contains the size symbol (d0 + s0*d1). That must not look like
+        # a broadcast, or the reorder that allows the epilogue fusion is skipped.
+        def f(x, w):
+            s = x.shape[1] // 32
+            y = x.view(2, s, 32, 128).permute(1, 2, 0, 3).reshape(s, 64, 128)
+            y = y.contiguous()
+            yf = y.float()
+            rms = yf * torch.rsqrt(yf.pow(2).mean(2, keepdim=True) + 1e-6) * w
+            return y.mean(2), rms.half()
+
+        x = torch.randn(2, 37 * 32, 128, device=GPU_TYPE, dtype=torch.float16)
+        w = torch.randn(64, 128, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 1)
+        self.do_acc_test(f, x, w)
+        self.assertEqual(1, metrics.generated_kernel_count)
+
     def test_apbt_realize(self):
         M = 1024
         N = 2048
