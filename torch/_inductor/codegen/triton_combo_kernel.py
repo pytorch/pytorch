@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     import triton
 
 from .. import config, metrics
-from ..runtime.hints import TritonMeta
+from ..runtime.hints import DeviceProperties, TritonMeta
 from ..runtime.runtime_utils import next_power_of_2
 from ..runtime.tiling import is_z_prefix
 from ..runtime.triton_heuristics import (
@@ -38,6 +38,7 @@ from ..utils import (
     _IntLike,
     clear_on_fresh_cache,
     DeferredLineBase,
+    is_gfx1250_arch,
     Placeholder,
     triton_version_uses_attrs_dict,
 )
@@ -141,6 +142,13 @@ def _log_partition_separation_once(
     )
 
 
+def _on_gfx1250(node: BaseSchedulerNode) -> bool:
+    device = node.get_device()
+    if device is None or device.type != "cuda" or torch.version.hip is None:
+        return False
+    return is_gfx1250_arch(str(DeviceProperties.create(device).cc))
+
+
 def _default_custom_combo_kernel_horizontal_partition(
     nodes: list[BaseSchedulerNode],
     triton_scheduling: SIMDScheduling,
@@ -165,6 +173,8 @@ def _default_custom_combo_kernel_horizontal_partition(
            With benchmark_combo_kernel, only long ones (rnumel > 2048) are.
         4) without benchmark_combo_kernel or per-subkernel blocks, persistent and
            non-persistent reduce nodes are separated from each other.
+        5) on gfx1250 (wave32), without benchmark_combo_kernel or per-subkernel blocks,
+           short reduce nodes with rnumel >= 512 are separated from shorter ones.
     """
 
     if len(nodes) < 1:
@@ -240,9 +250,21 @@ def _default_custom_combo_kernel_horizontal_partition(
             nodes_per_ndim.extend([node] for node in large_pointwise)
 
         reduction_partitions = [short_reduction, long_reduction]
-        if not (
+        shared_blocks = not (
             config.benchmark_combo_kernel or config.combo_kernel_per_subkernel_blocks
-        ):
+        )
+        if shared_blocks and short_reduction and _on_gfx1250(short_reduction[0]):
+            # The shared XBLOCK/num_warps suits the many short rows, which puts 100+
+            # elements per wave32 lane on rows of 512+ (register spills).
+            wide = [
+                n
+                for n in short_reduction
+                if V.graph.sizevars.optimization_hint(n.group[-1][-1], fallback=1)  # type: ignore[arg-type]
+                >= 512
+            ]
+            narrow = [n for n in short_reduction if n not in wide]
+            reduction_partitions = [narrow, wide, long_reduction]
+        if shared_blocks:
             # Without benchmarking or per-subkernel blocks, sub-kernels share XBLOCK and
             # num_warps, and persistent and looped reductions may want very different ones.
             reduction_partitions = [
