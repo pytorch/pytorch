@@ -1010,36 +1010,44 @@ class SystemInfo:
                 f"Compile package was created with a different PyTorch version: {self.torch_version}"
             )
         if device_type in self.CHECK_GPUS:
-            if not getattr(torch, device_type).is_available():
-                raise RuntimeError(f"{device_type} is not available")
+            self._check_accelerator(current, device_type)
 
-            if self.toolkit_version != current.toolkit_version:
-                raise RuntimeError(
-                    f"Compile package was created with a different toolkit version: {self.toolkit_version}"
-                )
+    def _check_accelerator(self, current: "SystemInfo", device_type: str) -> None:
+        """
+        The part of check_compatibility for a package recorded on one of
+        CHECK_GPUS: the device must be available, and the toolkit, Triton and
+        GPU must match.
+        """
+        if not getattr(torch, device_type).is_available():
+            raise RuntimeError(f"{device_type} is not available")
 
-            if (
-                self.triton_version != (0, 0)
-                and self.triton_version != current.triton_version
-            ):
-                raise RuntimeError(
-                    f"Compile package was created with a different Triton version: {self.triton_version}"
-                )
+        if self.toolkit_version != current.toolkit_version:
+            raise RuntimeError(
+                f"Compile package was created with a different toolkit version: {self.toolkit_version}"
+            )
 
-            if self.gpu_arch is not None and current.gpu_arch is not None:
-                saved = (self.gpu_arch, self.gpu_sm_count)
-                if saved != (current.gpu_arch, current.gpu_sm_count):
-                    raise RuntimeError(
-                        f"Compile package was created for a different GPU: "
-                        f"cached={self.gpu_name} (arch {self.gpu_arch}, "
-                        f"{self.gpu_sm_count} SMs), current={current.gpu_name} "
-                        f"(arch {current.gpu_arch}, {current.gpu_sm_count} SMs)"
-                    )
-            elif self.gpu_name is not None and self.gpu_name != current.gpu_name:
+        if (
+            self.triton_version != (0, 0)
+            and self.triton_version != current.triton_version
+        ):
+            raise RuntimeError(
+                f"Compile package was created with a different Triton version: {self.triton_version}"
+            )
+
+        if self.gpu_arch is not None and current.gpu_arch is not None:
+            saved = (self.gpu_arch, self.gpu_sm_count)
+            if saved != (current.gpu_arch, current.gpu_sm_count):
                 raise RuntimeError(
-                    f"Compile package was created with different GPU: "
-                    f"cached={self.gpu_name}, current={current.gpu_name}"
+                    f"Compile package was created for a different GPU: "
+                    f"cached={self.gpu_name} (arch {self.gpu_arch}, "
+                    f"{self.gpu_sm_count} SMs), current={current.gpu_name} "
+                    f"(arch {current.gpu_arch}, {current.gpu_sm_count} SMs)"
                 )
+        elif self.gpu_name is not None and self.gpu_name != current.gpu_name:
+            raise RuntimeError(
+                f"Compile package was created with different GPU: "
+                f"cached={self.gpu_name}, current={current.gpu_name}"
+            )
 
 
 def _bytecode_version(python_version: str) -> str:
