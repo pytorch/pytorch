@@ -308,6 +308,39 @@ def is_tensor_partial(spec: DTensorSpec) -> bool:
     return any(p.is_partial() for p in spec.placements)
 
 
+def partial_needs_reduce_for_dtype_cast(
+    reduce_op: str,
+    src_dtype: torch.dtype,
+    target_dtype: torch.dtype | None,
+) -> bool:
+    """Return True when reduce_op does not commute with the dtype cast."""
+    if target_dtype is None or src_dtype == target_dtype:
+        return False
+    if target_dtype == torch.bool:
+        return True
+    if reduce_op in ("max", "min"):
+        return False
+    if src_dtype.is_floating_point:
+        return not target_dtype.is_floating_point
+    if reduce_op != "sum" or src_dtype.is_complex:
+        return False
+    # Integer pieces wrap in src_dtype; only a not-wider integer target wraps alike.
+    return (
+        target_dtype.is_floating_point
+        or target_dtype.is_complex
+        or target_dtype.itemsize > src_dtype.itemsize
+    )
+
+
+def partial_sum_needs_reduce(src_dtype: torch.dtype, dtype: torch.dtype | None) -> bool:
+    """Return True when sum/cumsum(dtype=dtype) must reduce a Partial("sum") input first."""
+    if dtype is None:
+        # Integral inputs are promoted to int64.
+        is_float = src_dtype.is_floating_point or src_dtype.is_complex
+        dtype = src_dtype if is_float else torch.int64
+    return partial_needs_reduce_for_dtype_cast("sum", src_dtype, dtype)
+
+
 def infer_broadcast_dims_map(
     common_shape: torch.Size, input_shape: torch.Size
 ) -> list[int]:
