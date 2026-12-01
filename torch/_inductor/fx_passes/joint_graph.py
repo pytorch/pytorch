@@ -308,7 +308,12 @@ def remove_redundant_views(gm: torch.fx.GraphModule):
                 if alias:
                     is_needed = False
                     node.replace_all_uses_with(alias)
-                    alias.meta.update(node.meta)
+                    # Reusing a view does not change the alias producer's native op.
+                    alias.meta.update(
+                        (k, v)
+                        for k, v in node.meta.items()
+                        if k not in ("original_aten", "original_aten_mutation")
+                    )
                     graph.erase_node(node)
             else:
                 from_type = src.meta["val"].dtype
@@ -899,6 +904,7 @@ def joint_graph_passes(
         stable_topological_sort(graph.graph)
         graph.graph.lint()
         graph.recompile()
+
     return graph
 
 

@@ -1838,6 +1838,29 @@ def _clamp_slice_end_to_start(end, start):
     return Max(end, start)
 
 
+def _dynamic_view_storage_offset(x, dim, index, symbol, *, clamp):
+    # A graph binding describes captured reference metadata, even if lowering
+    # restored a producer's native layout. Bind that offset in its own geometry;
+    # the physical view address uses the lowered base's geometry separately.
+    from torch.fx.experimental.proxy_tensor import _normalize_original_aten_index
+
+    dim = int(dim)
+    reference = _original_aten_reference_value(V.graph.current_node.args[0])
+    buffer = ir.DynamicSelectStorageOffset(
+        symbol,
+        index,
+        convert_symint_to_expr(reference.storage_offset()),
+        convert_symint_to_expr(reference.stride(dim)),
+        convert_symint_to_expr(reference.size(dim)),
+        clamp=clamp,
+    )
+    buffer.name = V.graph.register_buffer(buffer)
+    V.graph.register_operation(buffer)
+    size = x.get_size()[dim]
+    normalized = _normalize_original_aten_index(index, size, clamp=clamp)
+    return x.get_layout().offset + x.get_stride()[dim] * normalized
+
+
 @register_lowering(aten.slice, type_promotion_kind=None)
 def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
     """
@@ -1934,17 +1957,9 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
     else:
         if stride is None:
             raise AssertionError("expected: stride is not None")
-        b_storage = ir.DynamicSelectStorageOffset(
-            sym_storage,
-            start,
-            x.get_layout().offset,
-            stride[dim],
-            x.get_size()[dim],
-            clamp=True,
+        new_storage_offset = _dynamic_view_storage_offset(
+            x, dim, start, sym_storage, clamp=True
         )
-        b_storage.name = V.graph.register_buffer(b_storage)
-        V.graph.register_operation(b_storage)
-        new_storage_offset = sym_storage
 
     new_sizes = list(x.get_size())
     new_strides = list(stride)
@@ -2897,17 +2912,9 @@ def select(x, dim, idx):
     x.realize()
     new_size = x.get_size()
     new_stride = x.get_stride()
-    new_storage_offset = unbacked_offset_sym
-    buffer = ir.DynamicSelectStorageOffset(
-        unbacked_offset_sym,
-        idx,
-        x.get_layout().offset,
-        new_stride[dim],
-        x.get_size()[dim],
-        clamp=False,
+    new_storage_offset = _dynamic_view_storage_offset(
+        x, dim, idx, unbacked_offset_sym, clamp=False
     )
-    buffer.name = V.graph.register_buffer(buffer)
-    V.graph.register_operation(buffer)
 
     del new_size[dim]
     del new_stride[dim]
@@ -8639,6 +8646,464 @@ def div_mode(a, b, rounding_mode=None):
             return make_pointwise(fn)(a)
         return truncdiv(a, b) if both_integer else trunc(div(a, b))
     return div(a, b)
+
+
+def _original_aten_reference_value(node):
+    mutation = node.meta.get("original_aten_mutation")
+    return mutation[1] if isinstance(mutation, tuple) else node.meta.get("val")
+
+
+def _cuda_native_typed_destinations(native, source_value, view_path=()):
+    from torch.fx.experimental.proxy_tensor import (
+        _replay_original_aten_view,
+        disable_proxy_modes_tracing,
+    )
+    from torch.fx.experimental.symbolic_shapes import (
+        _ignore_fresh_unbacked_symbols_tls_context,
+        statically_known_true,
+        sym_eq,
+    )
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .fx_utils import get_storage
+
+    # A native dtype view can outlive its FX value in the interpreter env.
+    typed_sources = (
+        (buffer.fx_node, TensorBox.create(buffer))
+        for buffer in V.graph.buffers
+        if isinstance(buffer, ir.ExternKernel)
+        and buffer.fx_node is not None
+        and isinstance(buffer.layout, ir.Layout)
+    )
+    exact = []
+    for source, destination in itertools.chain(V.graph.env.items(), typed_sources):
+        value = _original_aten_reference_value(source)
+        if not (
+            isinstance(value, torch.Tensor)
+            and isinstance(destination, TensorBox)
+            and value.dtype == native.dtype == destination.get_dtype()
+            and value.device == native.device
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), source_value.size()))
+        ):
+            continue
+        with (
+            disable_proxy_modes_tracing(),
+            _disable_current_modes(),
+            _ignore_fresh_unbacked_symbols_tls_context(),
+        ):
+            for view_op, args, kwargs in view_path:
+                value = _replay_original_aten_view(value, view_op, args, kwargs, None)
+        if (
+            value.dtype == native.dtype
+            and value.device == native.device
+            and value.is_neg() == native.is_neg()
+            and value.is_conj() == native.is_conj()
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), native.size()))
+            and statically_known_true(sym_eq(value.stride(), native.stride()))
+            and statically_known_true(value.storage_offset() == native.storage_offset())
+        ):
+            destination.realize()
+            exact.append(destination)
+    return exact
+
+
+def _cuda_consistent_alias_destination(destinations):
+    def alias_root(destination):
+        name = destination.get_name()
+        seen = OrderedSet()
+        while name not in seen:
+            seen.add(name)
+            buffer = V.graph.try_get_buffer(name)
+            if buffer is None:
+                return None
+            if not isinstance(buffer, ir.Buffer):
+                return name
+            aliases = buffer.get_inputs_that_alias_output()
+            if not aliases:
+                return name
+            if len(aliases) != 1:
+                return None
+            name = aliases[0]
+        return None
+
+    if not destinations:
+        return None
+    first = destinations[0]
+    root = alias_root(first)
+    if root is None or any(
+        alias_root(destination) != root
+        or destination.get_layout() != first.get_layout()
+        for destination in destinations[1:]
+    ):
+        return None
+    return first
+
+
+def _cuda_native_mutation_destination(node, native_destination):
+    from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+
+    from .fx_utils import get_storage
+
+    if not statically_known_true(
+        sym_eq(native_destination.size(), node.meta["val"].size())
+    ):
+        # Resizing an out= tensor is not a write into its existing layout.
+        return None
+    if V.graph.sizevars.statically_known_equals(
+        sympy.prod(convert_symint_to_expr(s) for s in native_destination.size()), 0
+    ):
+        return None
+    destinations = []
+    for source, destination in V.graph.env.items():
+        value = _original_aten_reference_value(source)
+        if isinstance(value, torch.Tensor) and get_storage(value) == get_storage(
+            native_destination
+        ):
+            destination.realize()
+            storage, layout = ir.as_storage_and_layout(destination, freeze=False)
+            offset_bytes = (
+                layout.offset * value.element_size()
+                + convert_symint_to_expr(native_destination.storage_offset())
+                * native_destination.element_size()
+                - convert_symint_to_expr(value.storage_offset()) * value.element_size()
+            )
+            native_layout = ir.FixedLayout(
+                native_destination.device,
+                native_destination.dtype,
+                [convert_symint_to_expr(s) for s in native_destination.size()],
+                [convert_symint_to_expr(s) for s in native_destination.stride()],
+                sympy.expand(offset_bytes / native_destination.element_size()),
+            )
+            destinations.append(
+                TensorBox(ir.ReinterpretView(data=storage, layout=native_layout))
+            )
+    if not destinations or any(
+        destination.get_name() != destinations[0].get_name()
+        or destination.get_layout() != destinations[0].get_layout()
+        for destination in destinations[1:]
+    ):
+        return None
+    destination = destinations[0]
+    storage, layout = ir.as_storage_and_layout(destination, freeze=False)
+    if storage.dtype != native_destination.dtype:
+        # A write needs a tensor pointer with the native dtype. A bitcast view
+        # only changes loaded values and cannot change the destination pointer.
+        offset_bytes = layout.offset * native_destination.element_size()
+        base_offset = sympy.floor(offset_bytes / storage.dtype.itemsize)
+        base = as_strided(
+            TensorBox(storage),
+            [math.ceil(native_destination.element_size() / storage.dtype.itemsize)],
+            [1],
+            base_offset,
+            storage_offset_relative_to_input_storage=False,
+        )
+        typed = TensorBox.create(
+            ir.ComplexView.create(aten.view.dtype, base, native_destination.dtype)
+        )
+        typed.realize()
+        typed_storage, typed_layout = ir.as_storage_and_layout(typed, freeze=False)
+        destination = TensorBox(
+            ir.ReinterpretView(
+                data=typed_storage,
+                layout=ir.FixedLayout(
+                    layout.device,
+                    layout.dtype,
+                    layout.size,
+                    layout.stride,
+                    typed_layout.offset
+                    + (offset_bytes - base_offset * storage.dtype.itemsize)
+                    / native_destination.element_size(),
+                ),
+            )
+        )
+    return destination
+
+
+def _cuda_pointwise_execution(inputs, values, *, native_output, with_chunks=False):
+    from torch._tensor_iterator import TensorIterator
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    chunks = None
+    geometry = []
+    for inp, value in zip(inputs, values):
+        data = inp
+        while isinstance(data, (MutableBox, BaseView)):
+            data = data.data
+        if isinstance(data, ir.Buffer) and not isinstance(data, ir.ComputedBuffer):
+            _, layout = ir.as_storage_and_layout(inp, freeze=False)
+            geometry.append((inp.get_size(), layout.stride))
+        else:
+            geometry.append((value.shape, value.stride()))
+    if with_chunks:
+        # Native's recursive split decisions require concrete byte extents.
+        # Guard backed symbolic geometry so a different shape recompiles.
+        geometry = [
+            (
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in size]
+                ),
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in stride]
+                ),
+            )
+            for size, stride in geometry
+        ]
+    if any(
+        isinstance(s, torch.SymInt)
+        or (isinstance(s, sympy.Expr) and bool(s.free_symbols))
+        for size, stride in geometry
+        for s in (*size, *stride)
+    ):
+        # For symbolic geometry, match TensorIterator's byte strides to the fresh
+        # dense output. Singleton dimensions do not constrain coalescing.
+        strides = tuple(convert_symint_to_expr(s) for s in native_output.stride())
+        shape = tuple(convert_symint_to_expr(s) for s in native_output.shape)
+        conditions = []
+        for size, stride in geometry:
+            pad = len(shape) - len(size)
+            in_shape = (sympy.Integer(1),) * pad + tuple(
+                convert_symint_to_expr(s) for s in size
+            )
+            in_stride = (sympy.Integer(0),) * pad + tuple(
+                convert_symint_to_expr(s) for s in stride
+            )
+            conditions.extend(
+                sympy.Or(
+                    sympy.Eq(size, 1),
+                    sympy.And(sympy.Eq(size, inp_size), sympy.Eq(stride, inp_stride)),
+                )
+                for size, inp_size, stride, inp_stride in zip(
+                    shape, in_shape, strides, in_stride
+                )
+            )
+        contiguous = sympy.And(*conditions)
+    else:
+        with _disable_current_modes():
+            meta_inputs = [
+                torch.empty_strided(
+                    tuple(int(s) for s in size),
+                    tuple(int(s) for s in stride),
+                    dtype=value.dtype,
+                    device="meta",
+                )
+                for value, (size, stride) in zip(values, geometry)
+            ]
+            output = torch.empty_strided(
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.shape]
+                )
+                if with_chunks
+                else native_output.shape,
+                V.graph.sizevars.guard_int_seq(
+                    [convert_symint_to_expr(s) for s in native_output.stride()]
+                )
+                if with_chunks
+                else native_output.stride(),
+                dtype=values[0].dtype,
+                device="meta",
+            )
+            iterator = TensorIterator(
+                outputs=[output],
+                const_inputs=meta_inputs,
+                promote_inputs_to_common_dtype=True,
+                cast_common_dtype_to_outputs=True,
+                enforce_safe_casting_to_output=True,
+            )
+        if not iterator.is_contiguous and not with_chunks:
+            return None
+        strides = tuple(iterator.output().stride())
+        contiguous = sympy.true if iterator.is_contiguous else sympy.false
+        if with_chunks:
+            chunks = inductor_prims._cuda_pointwise_chunks(
+                tuple(iterator.shape),
+                [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
+            )
+    alignments: list[tuple[str | None, sympy.Expr]] = []
+    for inp, value in zip(inputs, values):
+        data = inp
+        while isinstance(data, (MutableBox, BaseView)):
+            data = data.data
+        if isinstance(data, (ir.Loops, ir.ComputedBuffer)):
+            # A fused native pointwise result has a fresh allocator-aligned base.
+            alignments.append((None, convert_symint_to_expr(value.storage_offset())))
+        elif isinstance(data, ir.Buffer):
+            # IR input pointers already include their own runtime storage offset.
+            storage, layout = ir.as_storage_and_layout(inp, freeze=False)
+            alignments.append((storage.get_name(), layout.offset))
+        else:
+            raise NotImplementedError(
+                "strict CUDA pointwise execution requires original operand pointer provenance"
+            )
+    V.graph.preserve_input_alignment(name for name, _ in alignments if name is not None)
+    if with_chunks:
+        if chunks is None:
+            raise AssertionError("native pointwise chunks require concrete geometry")
+        return strides, alignments, contiguous, chunks
+    return strides, alignments, contiguous
+
+
+def _cuda_pointwise_iteration(index, ranges, execution):
+    strides, alignments, contiguous = execution
+
+    def native_contiguous(expr):
+        if expr in (sympy.true, sympy.false):
+            return ops.constant(bool(expr), torch.bool)
+        if isinstance(expr, sympy.Equality):
+            return ops.eq(*(ops.index_expr(arg, torch.int64) for arg in expr.args))
+        operation = ops.logical_and if isinstance(expr, sympy.And) else ops.logical_or
+        result = native_contiguous(expr.args[0])
+        for arg in expr.args[1:]:
+            result = operation(result, native_contiguous(arg))
+        return result
+
+    for name, _ in alignments:
+        if name is not None:
+            # Alignment observes the backing pointer even when values come from
+            # a clone. Retain its lifetime before scheduling.
+            ops.load(name, sympy.Integer(0))
+    return (
+        ops.index_expr(sum(i * s for i, s in zip(index, strides)), torch.int64),
+        ops.index_expr(sympy_product(ranges), torch.int64),
+        tuple(
+            (name, ops.index_expr(offset, torch.int64)) for name, offset in alignments
+        ),
+        native_contiguous(contiguous),
+    )
+
+
+@register_lowering(inductor_prims.cuda_pointwise_iteration, type_promotion_kind=None)
+def cuda_pointwise_iteration(inputs, *, vectorized_tail=False, unroll_prefix=0):
+    if not all(
+        inp.get_dtype() == inputs[0].get_dtype()
+        and inp.get_dtype()
+        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
+        and is_strict_cuda_triton(inp.get_device())
+        for inp in inputs
+    ):
+        raise NotImplementedError(
+            "native CUDA pointwise geometry requires matching strict float64 or complex inputs"
+        )
+    node = V.graph.current_node
+    values = [arg.meta["val"] for arg in cast(list[torch.fx.Node], node.args[0])]
+    output = node.meta["val"][0]
+    if vectorized_tail or unroll_prefix or inputs[0].get_dtype().is_complex:
+        return _cuda_pointwise_prefix_masks(
+            inputs, values, output, vectorized_tail, unroll_prefix
+        )
+    execution = _cuda_pointwise_execution(inputs, values, native_output=output)
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            if execution is None:
+                return ops.constant(False, torch.bool)
+            native_index, numel, alignments, contiguous = _cuda_pointwise_iteration(
+                index, ranges, execution
+            )
+            return ops.cuda_pointwise(
+                native_index,
+                numel,
+                contiguous,
+                vectorized=vectorized,
+                alignments=alignments,
+            )
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
+
+
+def _cuda_pointwise_prefix_masks(
+    inputs, values, output, vectorized_tail, unroll_prefix
+):
+    strides, alignments, contiguous, chunks = _cuda_pointwise_execution(
+        inputs, values, native_output=output, with_chunks=True
+    )
+    itemsize = inputs[0].get_dtype().itemsize
+    # A complex pointer cannot be loaded by Triton. Bind the same storage through
+    # a supported real view while keeping geometry in original complex bytes.
+    if inputs[0].get_dtype().is_complex:
+        for i, (name, offset) in enumerate(alignments):
+            if name is not None:
+                components = TensorBox.create(
+                    ir.ComplexView.create(aten.view_as_real.default, inputs[i])
+                )
+                storage, _ = ir.as_storage_and_layout(components, freeze=False)
+                alignments[i] = (storage.get_name(), sympy.Integer(0))
+    ranges = [convert_symint_to_expr(size) for size in output.shape]
+
+    def mask(vectorized):
+        def inner_fn(index):
+            result = ops.constant(False, torch.bool)
+            physical = sum(i * s for i, s in zip(index, strides)) * itemsize
+            for chunk in chunks:
+                coordinates, remainder, local, count = (
+                    inductor_prims._cuda_pointwise_chunk_index(
+                        physical, chunk, floor_div=FloorDiv, mod=sympy.Mod
+                    )
+                )
+                active = ops.ge(
+                    ops.index_expr(physical, torch.int64),
+                    ops.constant(chunk.offsets[0], torch.int64),
+                )
+                active = ops.logical_and(
+                    active,
+                    ops.eq(
+                        ops.index_expr(remainder, torch.int64),
+                        ops.constant(0, torch.int64),
+                    ),
+                )
+                for coord, size in zip(coordinates, chunk.shape):
+                    active = ops.logical_and(
+                        active,
+                        ops.lt(
+                            ops.index_expr(coord, torch.int64),
+                            ops.constant(size, torch.int64),
+                        ),
+                    )
+                dense = (
+                    count == 1
+                    or len(chunk.shape) == 1
+                    and all(s[0] == itemsize for s in chunk.strides)
+                )
+                chunk_alignments = [
+                    (name, ops.index_expr(offset + advance // itemsize, torch.int64))
+                    for (name, offset), advance in zip(alignments, chunk.offsets[1:])
+                ]
+                chunk_alignments.append(
+                    (None, ops.constant(chunk.offsets[0] // itemsize, torch.int64))
+                )
+                for name, _ in alignments:
+                    if name is not None:
+                        ops.load(name, sympy.Integer(0))
+                selected = ops.cuda_pointwise(
+                    ops.index_expr(local, torch.int64),
+                    ops.constant(count, torch.int64),
+                    ops.constant(dense, torch.bool),
+                    vectorized=vectorized,
+                    alignments=tuple(chunk_alignments),
+                    itemsize=itemsize,
+                    vectorized_tail=vectorized_tail,
+                    unroll_prefix=unroll_prefix,
+                )
+                result = ops.logical_or(result, ops.logical_and(active, selected))
+            return result
+
+        return Pointwise.create(
+            device=inputs[0].get_device(),
+            dtype=torch.bool,
+            ranges=ranges,
+            inner_fn=inner_fn,
+        )
+
+    return mask(False), mask(True)
 
 
 @register_lowering([aten.mul], broadcast=True)

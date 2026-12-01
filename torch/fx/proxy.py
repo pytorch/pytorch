@@ -156,6 +156,7 @@ _COPY_META_FIELDS = [
     "torch_fn",
     "source_fn_stack",
     "original_aten",
+    "original_aten_mutation",
     "recompute",
     "ac_graph_id",
     "has_backward_hook",
@@ -164,6 +165,8 @@ _COPY_META_FIELDS = [
     "_numeric_debug_handle",  # TODO deprecated
     "custom",
     "partitioner_tag",
+    "grad_fn_names",
+    "tensor_subclass_dispatch",
 ]
 
 

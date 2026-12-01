@@ -447,6 +447,7 @@ class GraphLowering(torch.fx.Interpreter):
         self.const_module = const_module
         self.inputs_to_check = inputs_to_check
         self._defers_input_alignment = False
+        self.input_alignment_to_preserve = OrderedSet[str]()
 
         self.extra_traceback = False  # we do our own error wrapping
         if shape_env is None:
@@ -464,6 +465,8 @@ class GraphLowering(torch.fx.Interpreter):
         self.sizevars = SizeVarAllocator(shape_env)
         self.graph_input_names: list[str] = []
         self.graph_inputs: dict[str, TensorBox | TorchBindObject | sympy.Expr] = {}
+        self.negative_buffers: OrderedSet[str] = OrderedSet()
+        self.conjugate_buffers: OrderedSet[str] = OrderedSet()
         self.graph_inputs_original: dict[str, InputBuffer] = {}
         # InputBuffer offsets are relative to input.data_ptr(); explicit FX
         # as_strided storage offsets are relative to the input's storage.
@@ -1004,6 +1007,83 @@ class GraphLowering(torch.fx.Interpreter):
             return f"{self.name}_{name}"
         return name
 
+    def preserve_input_alignment(
+        self,
+        storage_names: Iterable[str],
+        reason: str = "strict CUDA kernels require original input pointer alignment",
+    ) -> None:
+        storage_names = OrderedSet(storage_names)
+        input_names = OrderedSet[str]()
+        # Dtype-changing views can be aliasing fallback buffers.
+        pending = list(storage_names)
+        while pending:
+            name = pending.pop()
+            if name in self.graph_inputs:
+                input_names.add(name)
+            else:
+                buffer = self.get_buffer(name)
+                if isinstance(buffer, ir.Buffer):
+                    for alias in buffer.get_inputs_that_alias_output():
+                        if alias not in storage_names:
+                            storage_names.add(alias)
+                            pending.append(alias)
+        if input_names:
+            self.input_alignment_to_preserve.update(input_names)
+            # Neither codegen nor runtime may realign these backing input pointers.
+            self.unaligned_buffers.update(storage_names)
+            if self.inputs_to_check:
+                self.inputs_to_check = [
+                    idx
+                    for idx in self.inputs_to_check
+                    # Later placeholders may not have registered their names yet.
+                    if idx >= len(self.graph_input_names)
+                    or self.graph_input_names[idx] not in input_names
+                ]
+            # CUDA graph input copies would move these inputs to new storage.
+            self.disable_cudagraphs_reason = reason
+
+    def register_lazy_buffer(self, name: str, example: torch.Tensor) -> None:
+        if (
+            example.device.type == "cuda"
+            and torch.version.hip is None
+            and example.is_conj()
+        ):
+            self.conjugate_buffers.add(name)
+            self.never_reuse_but_free_buffers.add(name)
+        if (
+            example.device.type == "cuda"
+            and torch.version.hip is None
+            and example.is_neg()
+        ):
+            self.negative_buffers.add(name)
+            # Reusing this Tensor object retains its flag on an ordinary output.
+            self.never_reuse_but_free_buffers.add(name)
+
+    def is_negative_buffer(self, name: str) -> bool:
+        if self.scheduler is not None:
+            name = self.scheduler.mutation_real_name.get(name, name)
+        return name in self.negative_buffers
+
+    def is_conjugate_buffer(self, name: str) -> bool:
+        if self.scheduler is not None:
+            name = self.scheduler.mutation_real_name.get(name, name)
+        return name in self.conjugate_buffers
+
+    def preserve_subgraph_input_alignment(
+        self, subgraph: GraphLowering, operands: Sequence[ir.IRNode]
+    ) -> OrderedSet[str]:
+        if not subgraph.input_alignment_to_preserve:
+            return OrderedSet()
+        placeholders = subgraph.graph.find_nodes(op="placeholder")
+        storage_names = OrderedSet(
+            operand.get_name()
+            for node, operand in zip(placeholders, operands)
+            if subgraph.qualify_name(node.target)
+            in subgraph.input_alignment_to_preserve
+        )
+        self.preserve_input_alignment(storage_names)
+        return storage_names
+
     def make_subgraph(
         self,
         gm: torch.fx.GraphModule,
@@ -1446,6 +1526,17 @@ class GraphLowering(torch.fx.Interpreter):
             self.is_backward
             and self.bw_donated_idxs
             and self.placeholder_idx in self.bw_donated_idxs
+            # Selected native mutation values alias their original destination,
+            # although AOT's traced FakeTensor storage still looks fresh.
+            and not (
+                config.strict_pointwise
+                and isinstance(
+                    mutation := self.current_node.meta.get("original_aten_mutation"),
+                    tuple,
+                )
+                and len(mutation) == 3
+                and mutation[2]
+            )
         ):
             tensor = TensorBox.create(
                 DonatedBuffer(
@@ -2105,9 +2196,10 @@ class GraphLowering(torch.fx.Interpreter):
                 )
             ):
                 debug("fallback_handler")
-                result = fallback_handler(n.target, add_to_fallback_set=False)(
-                    *args,  # type: ignore[possibly-undefined]
-                    **kwargs,  # type: ignore[possibly-undefined]
+                target = n.target
+                fallback_args, fallback_kwargs = self.fetch_args_kwargs_from_env(n)
+                result = fallback_handler(target, add_to_fallback_set=False)(
+                    *fallback_args, **fallback_kwargs
                 )
             elif (
                 n.op == "call_function"

@@ -969,6 +969,58 @@ def _eager_division_inputs(p):
     return x, y
 
 
+def _nan_every_4th(x, *, requires_grad):
+    """NaN in every 4th column of x, and y = 0.5 with the same NaN pattern."""
+    x[..., ::4] = float("nan")
+    y = torch.full((2048,), 0.5, device=x.device, dtype=x.dtype)
+    y[::4] = float("nan")
+    return x, y.requires_grad_(requires_grad)
+
+
+def _mul_local_mutation(p, z, x, y):
+    z.add_(3)
+    return x.clone().mul_(y)
+
+
+def _mul_local_mutation_calls(p):
+    def make(offset):
+        def inputs():
+            x = torch.arange(2048 + offset, device=p.device, dtype=p.dtype)[offset:]
+            z = torch.arange(8, device=p.device, dtype=p.dtype)
+            return z, *_nan_every_4th(x, requires_grad=p.requires_grad)
+
+        return inputs
+
+    return [make(0), make(1)]
+
+
+def _mul_view_mutation_backward(p, z, x, y):
+    z.add_(3)
+    x.add_(1)
+    selected = x[p.index]
+    selected.mul_(y)
+    return selected
+
+
+def _mul_view_mutation_backward_calls(p):
+    def make(offset):
+        def inputs():
+            x = torch.arange(
+                2 * 4097 + 2048 + offset, device=p.device, dtype=p.dtype
+            ).as_strided((3, 2048), (4097, 1), offset)
+            # An earlier unrelated mutation must not supply x's provenance.
+            z = torch.arange(8, device=p.device, dtype=p.dtype)
+            return z, *_nan_every_4th(x, requires_grad=True)
+
+        return inputs
+
+    return [make(1), make(0)]
+
+
+def _arange_by_8(t):
+    return torch.arange(t.numel(), device=t.device, dtype=t.dtype) / 8
+
+
 STRICT_CASES += [
     Case(
         "mul_cpu_scalar_specials",
@@ -1080,6 +1132,25 @@ STRICT_CASES += [
         dtypes=(None,),
         grid={"numerics": STRICT_MODES},
         check={"code": ("div_rn",)},
+    ),
+    Case(
+        "mul_local_mutation",
+        _mul_local_mutation,
+        _mul_local_mutation_calls,
+        dtypes=(torch.float64,),
+        grid={"numerics": STRICT_MODES, "requires_grad": (False, True)},
+        check=lambda p: {
+            "options": {"triton.cudagraphs": False},
+            "grad_outputs": _arange_by_8 if p.requires_grad else None,
+        },
+    ),
+    Case(
+        "mul_view_mutation_backward",
+        _mul_view_mutation_backward,
+        _mul_view_mutation_backward_calls,
+        dtypes=(torch.float64,),
+        grid={"numerics": STRICT_MODES, "index": (-1, 1)},
+        check={"options": {"triton.cudagraphs": False}, "grad_outputs": _arange_by_8},
     ),
     Case(
         "sum_fallback_preserves_eager_input_layout",
@@ -1417,6 +1488,39 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         )
         with self.assertRaisesRegex(Exception, "overflow"):
             compiled(x)
+
+    @dtypes(torch.float64)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("unbacked", (False, True))
+    @parametrize("layout", ((2048, 1), (4096, 2), (4097, 1)))
+    @parametrize("view", ("select", "slice"))
+    def test_mul_unbacked_mutation(
+        self, device, dtype, numerics, unbacked, layout, view
+    ):
+        def fn(x, idx, y, index):
+            x.add_(1)
+            i = idx.item() if unbacked else index
+            selected = x[i] if view == "select" else x[i:]
+            selected.add_(2)
+            return (selected if view == "select" else x) * y
+
+        def factory(index, offset):
+            def inputs():
+                size = 2 * layout[0] + 2047 * layout[1] + 1 + offset
+                x = torch.arange(size, dtype=dtype, device=device)
+                x = x.as_strided((3, 2048), layout, offset)
+                x, y = _nan_every_4th(x, requires_grad=False)
+                return x, torch.tensor(index), y, index
+
+            return inputs
+
+        indices = (-1, 1) if view == "select" else (-1, 1, -4, 3)
+        self.check_strict(
+            fn,
+            *[factory(index, offset) for index in indices for offset in (1, 0)],
+            numerics=numerics,
+            dynamo={"capture_scalar_outputs": True},
+        )
 
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
@@ -2616,14 +2720,7 @@ POINTWISE_XFAIL = frozenset(
     }
 )
 
-BACKWARD_XFAIL = frozenset(
-    {
-        ("addcdiv", "bfloat16"),
-        ("addcdiv", "float16"),
-        ("addcdiv", "float32"),
-        ("float_power", "float32"),
-    }
-)
+BACKWARD_XFAIL = frozenset()
 
 NONFLOAT_XFAIL = frozenset(
     {
