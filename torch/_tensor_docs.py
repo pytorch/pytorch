@@ -5156,7 +5156,8 @@ Here are the ways to call ``to``:
         {memory_format}
 
         round (str, optional): if given, the direction in which to round
-        values that :attr:`dtype` cannot represent; see the note below.
+        values that :attr:`dtype` cannot represent; see the note on
+        :attr:`round` below.
 
 .. note::
 
@@ -5182,7 +5183,8 @@ Here are the ways to call ``to``:
         {memory_format}
 
         round (str, optional): if given, the direction in which to round
-        values that :attr:`dtype` cannot represent; see the note below.
+        values that :attr:`dtype` cannot represent; see the note on
+        :attr:`round` below.
 
 .. method:: to(other, non_blocking=False, copy=False, *, memory_format=torch.preserve_format, round=None) -> Tensor
    :noindex:
@@ -5202,7 +5204,7 @@ Here are the ways to call ``to``:
 
         round (str, optional): if given, the direction in which to round
         values that the dtype of :attr:`other` cannot represent; see the
-        note below.
+        note on :attr:`round` below.
 
 .. note::
 
@@ -5213,45 +5215,30 @@ Here are the ways to call ``to``:
 
 .. note::
 
-    :attr:`round` converts to a narrower floating-point dtype, rounding the
-    values that it cannot represent in the given direction. It is only allowed
-    when converting a strided, non-nested ``float64``, ``float32``, ``float16``
-    or ``bfloat16`` tensor to a dtype that cannot represent all its values
-    exactly (``float32``, ``float16``, ``bfloat16`` or a float8 dtype), and
-    raises an error otherwise. The conversion runs on the CPU or a CUDA device:
-    tensors on other devices can only be converted while moved to or from one
-    of them. It is only available in Python (not in TorchScript). The modes are
-    the IEEE 754 rounding directions:
+    :attr:`round` rounds the values that the dtype cannot represent, in an
+    IEEE 754 direction: ``"to_nearest_even"`` (as without :attr:`round`),
+    ``"toward_zero"``, ``"toward_positive"`` or ``"toward_negative"``. The exact
+    value is rounded once, also from ``float64``. It needs a strided, non-nested
+    floating-point tensor and a dtype that cannot represent every value of the
+    tensor's dtype, runs on the CPU or a CUDA device (tensors on other devices
+    only while moving to or from one), and is only available in Python.
 
-    * ``"to_nearest_even"``: to the nearest value, ties to the one with an
-      even last digit. This is how conversions round without :attr:`round`.
-    * ``"toward_zero"``: to the nearest value whose magnitude is not larger.
-    * ``"toward_positive"``: to the nearest value that is not smaller.
-    * ``"toward_negative"``: to the nearest value that is not larger.
+    Values whose magnitude is rounded down saturate at the largest finite
+    value; other overflows give infinity or, for dtypes without infinity, what a
+    conversion without :attr:`round` gives (the largest finite value for
+    ``torch.float8_e4m3fn`` and ``torch.float8_e5m3fnu``, NaN otherwise). The
+    unsigned ``torch.float8_e8m0fnu`` and ``torch.float8_e5m3fnu`` round the
+    magnitude, so ``"toward_negative"`` behaves like ``"toward_zero"``;
+    ``torch.float8_e8m0fnu`` clamps below :math:`2^{{-127}}` and rounds ties up.
+    Infinities and NaN convert as without :attr:`round`, in every mode (NaN's
+    sign and payload may differ).
 
-    The exact value is rounded once, even for ``float64`` inputs. On overflow,
-    values whose magnitude is rounded down (toward zero) become the largest
-    finite value of their sign, e.g. ``"toward_negative"`` turns ``1e6`` into
-    ``65504`` in ``torch.float16``; the others become infinity, or, for dtypes
-    without infinity, the value that a conversion without :attr:`round`
-    produces (the largest finite value for ``torch.float8_e4m3fn`` and
-    ``torch.float8_e5m3fnu``, NaN for the ``fnuz`` dtypes and
-    ``torch.float8_e8m0fnu``). The unsigned dtypes ``torch.float8_e8m0fnu`` and
-    ``torch.float8_e5m3fnu`` round the magnitude of the input, so
-    ``"toward_negative"`` behaves like ``"toward_zero"``.
-    ``torch.float8_e8m0fnu`` only has powers of two: values below
-    :math:`2^{{-127}}` become :math:`2^{{-127}}`, and ties of
-    ``"to_nearest_even"`` round up. Infinities and NaN convert as without
-    :attr:`round`, in every mode (NaN's sign and payload may differ).
-
-    A device change, if any, is a separate transfer, and the result is never
-    ``self``. A transfer to the CPU before converting there (from a device that
-    cannot convert) is blocking, even with :attr:`non_blocking`. Like a plain
-    dtype conversion, its gradient is the identity (cast back to the original
-    dtype), unlike that of :func:`torch.round`, which is zero. On a DTensor
-    with a ``Partial`` sum or average placement, the input is reduced before it
-    is rounded, whereas a conversion without :attr:`round` keeps the placement,
-    so their results can differ.
+    A device change is a separate transfer, blocking (even with
+    :attr:`non_blocking`) when the conversion then runs on the CPU, and the
+    result is never ``self``. The gradient is the identity, as for a plain
+    conversion. On a DTensor with a ``Partial`` sum or average placement (or
+    max or min, when converting to a float8 dtype), the input is reduced before
+    it is rounded (a conversion without :attr:`round` keeps the placement).
 
 Example::
 

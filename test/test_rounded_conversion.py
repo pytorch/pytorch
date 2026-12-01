@@ -18,8 +18,8 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
-    skipIfTorchDynamo,
     TestCase,
+    xfailIfTorchDynamo,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -36,6 +36,15 @@ NARROWING = {
     torch.float32: (torch.float16, torch.bfloat16, *FLOAT8_DTYPES),
     torch.float16: (torch.bfloat16, *FLOAT8_DTYPES),
     torch.bfloat16: (torch.float16, *FLOAT8_DTYPES),
+    # Each float8 dtype has values that the others cannot represent, and the
+    # largest values of float8_e8m0fnu and float8_e5m3fnu exceed float16's.
+    **{
+        src: (
+            *(dst for dst in FLOAT8_DTYPES if dst != src),
+            *((torch.float16,) if src in UNSIGNED_DTYPES else ()),
+        )
+        for src in FLOAT8_DTYPES
+    },
 }
 PAIRS = [(src, dst) for src, dsts in NARROWING.items() for dst in dsts]
 
@@ -127,26 +136,29 @@ def _expected_narrow(x, dst, mode):
 def _expected_float32(x, mode):
     """Reference rounding of float64 values to float32."""
     x = x.numpy()
+    # np.where evaluates nextafter everywhere, also past the largest float32.
     with np.errstate(over="ignore", invalid="ignore"):
         rn = x.astype(np.float32)
-    if mode == "to_nearest_even":
-        return torch.from_numpy(rn).double()
-    neg = np.signbit(x)
-    finite_max = np.float32(np.finfo(np.float32).max)
-    down = np.where(
-        np.isinf(rn) & np.isfinite(x), np.copysign(finite_max, x).astype(np.float32), rn
-    )
-    down = np.where(
-        np.abs(down.astype(np.float64)) > np.abs(x),
-        np.nextafter(down, np.float32(0)),
-        down,
-    )
-    toward_inf = np.where(neg, np.float32(-np.inf), np.float32(np.inf))
-    up = np.where(
-        np.abs(down.astype(np.float64)) < np.abs(x),
-        np.nextafter(down, toward_inf),
-        down,
-    )
+        if mode == "to_nearest_even":
+            return torch.from_numpy(rn).double()
+        neg = np.signbit(x)
+        finite_max = np.float32(np.finfo(np.float32).max)
+        down = np.where(
+            np.isinf(rn) & np.isfinite(x),
+            np.copysign(finite_max, x).astype(np.float32),
+            rn,
+        )
+        down = np.where(
+            np.abs(down.astype(np.float64)) > np.abs(x),
+            np.nextafter(down, np.float32(0)),
+            down,
+        )
+        toward_inf = np.where(neg, np.float32(-np.inf), np.float32(np.inf))
+        up = np.where(
+            np.abs(down.astype(np.float64)) < np.abs(x),
+            np.nextafter(down, toward_inf),
+            down,
+        )
     to_zero = {
         "toward_zero": np.ones_like(neg),
         "toward_positive": neg,
@@ -221,6 +233,8 @@ def _random_inputs(src, n=1 << 18):
 
 
 def _all_inputs(src, dst):
+    if src.itemsize == 1:
+        return torch.arange(256, dtype=torch.int32).to(torch.uint8).view(src)
     if src in (torch.float16, torch.bfloat16):
         return (
             torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16).view(src)
@@ -522,7 +536,11 @@ class TestRoundedConversion(TestCase):
             (torch.float32, torch.bool),
             (torch.complex64, torch.complex32),
             (torch.float32, torch.float4_e2m1fn_x2),
-            (torch.float8_e4m3fn, torch.float8_e5m2),
+            # Exact: float8 values fit in float16 and bfloat16, and float8_e8m0fnu
+            # values in bfloat16.
+            (torch.float8_e5m2, torch.float16),
+            (torch.float8_e4m3fn, torch.bfloat16),
+            (torch.float8_e8m0fnu, torch.bfloat16),
         ]:
             with (
                 self.subTest(src=src, dst=dst),
@@ -573,7 +591,8 @@ class TestRoundedConversion(TestCase):
             actual, x.to(torch.float16, round="toward_negative"), atol=0, rtol=0
         )
 
-    @skipIfTorchDynamo("inspects the graph of a nested torch.compile")
+    # Inspects the graph of a nested torch.compile.
+    @xfailIfTorchDynamo
     def test_compile(self, device):
         def fn(x):
             return (x * 3).to(torch.bfloat16, round="toward_positive") + 1
@@ -640,6 +659,28 @@ class TestRoundedConversionPython(TestCase):
         self.assertEqual(
             actual, x.to(torch.float16, round="toward_negative"), atol=0, rtol=0
         )
+
+    def test_allowed_conversions(self):
+        # The kernel's check and the Python one of meta, FakeTensor and compile
+        # (torch._refs._check_to_dtype_rounded) allow the same pairs.
+        floating = (torch.float64, torch.float32, torch.float16, torch.bfloat16)
+        dtypes = (*floating, *FLOAT8_DTYPES)
+
+        def allowed(device, src, dst):
+            # The op itself, as Tensor.to runs the kernel's check first.
+            x = torch.zeros(2, dtype=src, device=device)
+            try:
+                torch._to_dtype_rounded(x, dst, "toward_zero")
+            except RuntimeError as e:
+                self.assertIn("rounding is only supported", str(e))
+                return False
+            return True
+
+        for src in dtypes:
+            for dst in dtypes:
+                with self.subTest(src=src, dst=dst):
+                    self.assertEqual(allowed("cpu", src, dst), (src, dst) in PAIRS)
+                    self.assertEqual(allowed("meta", src, dst), (src, dst) in PAIRS)
 
     def test_meta(self):
         x = torch.empty(4, 3, device="meta").t()

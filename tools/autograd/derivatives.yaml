@@ -467,7 +467,6 @@
 - name: _to_dtype_rounded(Tensor self, ScalarType dtype, str round, *, MemoryFormat? memory_format=None) -> Tensor
   self: grad.to(self.scalar_type())
   result: self_t.to(dtype, /*non_blocking=*/false, /*copy=*/false, memory_format)
-  output_differentiability: ["isDifferentiableType(dtype)"]
 
 - name: _coalesce(Tensor self) -> Tensor
   self: grad

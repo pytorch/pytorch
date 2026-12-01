@@ -8,55 +8,48 @@
 namespace torch {
 namespace aot_inductor {
 
-TEST(TestFloatRounding, TestConvertWithRounding) {
-  using torch::headeronly::convert_with_rounding;
-  using torch::headeronly::Float8_e8m0fnu;
-  using torch::headeronly::Half;
-  using torch::headeronly::RoundingMode;
+using namespace torch::headeronly;
 
+constexpr auto kNearest = RoundingMode::ToNearestEven;
+constexpr auto kZero = RoundingMode::TowardZero;
+constexpr auto kUp = RoundingMode::TowardPositive;
+constexpr auto kDown = RoundingMode::TowardNegative;
+constexpr float kInfinity = std::numeric_limits<float>::infinity();
+constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+template <typename T>
+float value(T v) {
+  return static_cast<float>(v);
+}
+
+TEST(TestFloatRounding, TestConvertWithRounding) {
   // 1 + 2^-11 + 2^-40 is just above the midpoint between 1 and the next
   // float16, 1 + 2^-10.
   const double x = 1.0 + 0x1p-11 + 0x1p-40;
-  EXPECT_EQ(
-      static_cast<float>(
-          convert_with_rounding<Half>(x, RoundingMode::ToNearestEven)),
-      1.0f + 0x1p-10f);
-  EXPECT_EQ(
-      static_cast<float>(
-          convert_with_rounding<Half>(x, RoundingMode::TowardZero)),
-      1.0f);
-  EXPECT_EQ(
-      static_cast<float>(
-          convert_with_rounding<Half>(-x, RoundingMode::TowardPositive)),
-      -1.0f);
-  EXPECT_EQ(
-      static_cast<float>(
-          convert_with_rounding<Half>(-x, RoundingMode::TowardNegative)),
-      -1.0f - 0x1p-10f);
-  EXPECT_EQ(
-      static_cast<float>(convert_with_rounding<Float8_e8m0fnu>(
-          2.5f, RoundingMode::ToNearestEven)),
-      2.0f);
-  EXPECT_EQ(
-      static_cast<float>(convert_with_rounding<Float8_e8m0fnu>(
-          2.5f, RoundingMode::TowardPositive)),
-      4.0f);
+  EXPECT_EQ(value(convert_with_rounding<Half>(x, kNearest)), 1.0f + 0x1p-10f);
+  EXPECT_EQ(value(convert_with_rounding<Half>(x, kZero)), 1.0f);
+  EXPECT_EQ(value(convert_with_rounding<Half>(-x, kUp)), -1.0f);
+  EXPECT_EQ(value(convert_with_rounding<Half>(-x, kDown)), -1.0f - 0x1p-10f);
+  EXPECT_EQ(value(convert_with_rounding<Float8_e8m0fnu>(2.5f, kNearest)), 2.0f);
+  EXPECT_EQ(value(convert_with_rounding<Float8_e8m0fnu>(2.5f, kUp)), 4.0f);
 }
 
-// Every other destination: one rounding, then overflow, infinity and NaN, which
-// depend on the format.
+// The other destinations: rounding just above midpoints (from double and float
+// for float32 and bfloat16), then overflow, infinity and NaN, which depend on
+// the format.
 TEST(TestFloatRounding, TestConvertWithRoundingFormats) {
-  using namespace torch::headeronly;
-  constexpr auto kNearest = RoundingMode::ToNearestEven;
-  constexpr auto kZero = RoundingMode::TowardZero;
-  constexpr float kInfinity = std::numeric_limits<float>::infinity();
-  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
-  const auto value = [](auto v) { return static_cast<float>(v); };
-
   // Just above midpoints.
   const double d = 1.0 + 0x1p-24 + 0x1p-40;
   EXPECT_EQ(convert_with_rounding<float>(d, kNearest), 1.0f + 0x1p-23f);
   EXPECT_EQ(convert_with_rounding<float>(d, kZero), 1.0f);
+  // float's format.
+  constexpr float kMax = std::numeric_limits<float>::max();
+  EXPECT_EQ(convert_with_rounding<float>(1e300, kNearest), kInfinity);
+  EXPECT_EQ(convert_with_rounding<float>(1e300, kZero), kMax);
+  EXPECT_EQ(convert_with_rounding<float>(-1e300, kZero), -kMax);
+  // The quiet NaN.
+  const float nan = convert_with_rounding<float>(double(kNaN), kZero);
+  EXPECT_EQ(detail::cast_bits<uint32_t>(nan), 0x7FC00000u);
   const float f = 1.0f + 0x1p-8f + 0x1p-20f;
   EXPECT_EQ(
       value(convert_with_rounding<BFloat16>(f, kNearest)), 1.0f + 0x1p-7f);
@@ -88,15 +81,44 @@ TEST(TestFloatRounding, TestConvertWithRoundingFormats) {
   EXPECT_EQ(convert_with_rounding<Float8_e5m2fnuz>(-0.0f, kNearest).x, 0);
   EXPECT_EQ(convert_with_rounding<Float8_e5m2fnuz>(-0x1p-19f, kNearest).x, 0);
   // Unsigned: the magnitude is rounded, and saturates.
-  EXPECT_EQ(
-      value(convert_with_rounding<Float8_e5m3fnu>(
-          -2.1f, RoundingMode::TowardNegative)),
-      2.0f);
+  EXPECT_EQ(value(convert_with_rounding<Float8_e5m3fnu>(-2.1f, kDown)), 2.0f);
   EXPECT_EQ(
       value(convert_with_rounding<Float8_e5m3fnu>(kInfinity, kNearest)),
       114688.0f);
   EXPECT_TRUE(
       std::isnan(value(convert_with_rounding<Float8_e5m3fnu>(kNaN, kZero))));
+}
+
+TEST(TestFloatRounding, TestConvertToFormat) {
+  // The destination as a runtime value, e.g. a kernel argument (read through
+  // volatile, so that the compiler cannot fold it in), at exact ties and on
+  // overflow.
+  using detail::convert_to_format;
+  using detail::FloatFormatOf;
+
+  const detail::FloatFormat formats[] = {
+      FloatFormatOf<BFloat16>::value,
+      FloatFormatOf<Float8_e4m3fn>::value,
+      FloatFormatOf<Float8_e8m0fnu>::value};
+  volatile int index = 0;
+  const auto format = [&](int i) {
+    index = i;
+    return formats[index];
+  };
+  // 1 + 2^-8 is halfway between the bfloat16 values 1 and 1 + 2^-7.
+  const float bf16_tie = 1.0f + 0x1p-8f;
+  EXPECT_EQ(convert_to_format(bf16_tie, format(0), kNearest), 0x3F80u);
+  EXPECT_EQ(convert_to_format(bf16_tie, format(0), kUp), 0x3F81u);
+  // 400 is halfway between the float8_e4m3fn values 384 and 416, and 432
+  // between 416 and 448: ties go to the even one, below or above.
+  EXPECT_EQ(convert_to_format(400.0f, format(1), kNearest), 0x7Cu);
+  EXPECT_EQ(convert_to_format(400.0f, format(1), kUp), 0x7Du);
+  EXPECT_EQ(convert_to_format(432.0f, format(1), kNearest), 0x7Eu);
+  // Past its largest value, 448, float8_e4m3fn saturates.
+  EXPECT_EQ(convert_to_format(-464.0f, format(1), kDown), 0xFEu);
+  // 3 is halfway between the float8_e8m0fnu values 2 and 4: ties round up.
+  EXPECT_EQ(convert_to_format(3.0f, format(2), kNearest), 0x81u);
+  EXPECT_EQ(convert_to_format(3.0f, format(2), kZero), 0x80u);
 }
 
 } // namespace aot_inductor
