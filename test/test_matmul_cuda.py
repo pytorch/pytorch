@@ -871,10 +871,12 @@ class TestMatmulCuda(InductorTestCase):
         bias = torch.full((n + offset,), bias_val, device="cuda", dtype=dtype)[offset:]
         with blas_library_context("cublaslt"), warnings.catch_warnings(record=True) as ws:
             warnings.simplefilter("always")
-            out = torch.nn.functional.linear(x, w, bias)
+            # Both outputs start from a sentinel, so an unwritten D cannot pass. addmm with
+            # a 1-D bias and a distinct output takes the same cuBLASLt bias path as linear.
+            out = torch.full((m, n), 1.0, device="cuda", dtype=dtype)
+            torch.addmm(bias, x, w.t(), out=out)
             # All inputs and the result are exact in fp32, so this is the exact answer.
             expected = torch.nn.functional.linear(x.float(), w.float(), bias.float()).to(dtype)
-            # With alpha == 0 the output must still be written, so start from a sentinel.
             # mat2 is zeroed so that an overflowing fp16 A @ B cannot become 0 * inf = nan.
             out_alpha0 = torch.full_like(out, 1.0)
             torch.addmm(bias, x, torch.zeros_like(w).t(), alpha=0, out=out_alpha0)

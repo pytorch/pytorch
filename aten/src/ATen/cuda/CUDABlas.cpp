@@ -1614,8 +1614,9 @@ bool gemm_and_bias(
   }
 
   using opmath_t = at::opmath_type<Dtype>;
-  // bias is added in the epilogue, which accumulates with beta == 0
-  opmath_t beta_val = bias ? opmath_t(0) : beta;
+  // bias is added in the epilogue, which accumulates with beta == 0, except in
+  // the fp16/bf16 Split-K workaround below, which adds it as C scaled by beta.
+  opmath_t beta_val = bias ? static_cast<opmath_t>(0) : beta;
 
   const auto type_info = detail::getCublasLtTypeInfo<Dtype, C_Dtype>();
   const cudaDataType_t abType = type_info.ab_type;
@@ -1730,9 +1731,10 @@ bool gemm_and_bias(
   const void* c_operand = c_ptr ? c_ptr : result_ptr;
   std::optional<CuBlasLtMatrixLayout> BiasCdesc;
 
-  const auto query_heuristic = [&]() -> bool {
-    int returnedResult = 0;
-    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+  int algoCount = 0;
+  const auto query_heuristic = [&]() {
+    algoCount = 0;
+    return cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         computeDesc.descriptor(),
         Adesc.descriptor(),
@@ -1742,11 +1744,11 @@ bool gemm_and_bias(
         preference.descriptor(),
         1,
         &heuristicResult,
-        &returnedResult));
-    return returnedResult > 0;
+        &algoCount);
   };
 
-  bool found_algo = query_heuristic();
+  TORCH_CUDABLAS_CHECK(query_heuristic());
+  bool found_algo = algoCount > 0;
 #if !defined(USE_ROCM) && CUDA_VERSION < 13040
   // With Split-K algorithms, the bias epilogue is applied after the reduced
   // A @ B is rounded to the output dtype. For fp16 (same for bf16) this computes
@@ -1817,8 +1819,10 @@ bool gemm_and_bias(
               &heuristicResult.algo,
               &algoCheckResult) == CUBLAS_STATUS_SUCCESS &&
           algoCheckResult.workspaceSize <= ltworkspace.size;
-      if (!reusable && !query_heuristic()) {
-        // Keep the bias epilogue rather than fail a call that works without the workaround.
+      // Unlike the first query, an error status here does not throw: the bias
+      // epilogue is kept rather than fail a call that works without the workaround.
+      if (!reusable &&
+          (query_heuristic() != CUBLAS_STATUS_SUCCESS || algoCount == 0)) {
         computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue);
         computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias);
         Cdesc_raw = Cdesc.descriptor();
