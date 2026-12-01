@@ -8,6 +8,7 @@ from ..select_algorithm import SymbolicGridFn, TritonTemplate
 from ..utils import cudnn_batch_norm_use_single_read
 from ..virtualized import V
 from .cuda_batch_norm import cuda_bn_statistics_grid
+from .cuda_native_sum import _generate
 from .mm_common import load_kernel_template
 
 
@@ -79,34 +80,30 @@ def cudnn_bn_statistics(input, running_mean, running_var, momentum, eps):
         options = dict(
             RANK=len(shape), C=c, TILE=tile, VEC=vec, SAMPLES=samples, PARTS=parts
         )
-        partial = cudnn_bn_nhwc_template.generate(
+        partial = _generate(
+            cudnn_bn_nhwc_template,
             input_nodes=(input,),
             layout=ir.FixedLayout(device, dtype, [3, parts, c]),
-            num_stages=1,
             num_warps=16,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=False,
             **options,
         )
-        choice = cudnn_bn_nhwc_template.generate(
-            input_nodes=(input, partial.output_node(), running_mean, running_var),
+        output = _generate(
+            cudnn_bn_nhwc_template,
+            input_nodes=(input, partial, running_mean, running_var),
             layout=ir.FixedLayout(device, dtype, [4, c]),
-            num_stages=1,
             num_warps=16,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=True,
             EPS=eps,
             MOMENTUM=momentum,
             **options,
         )
-        output = choice.output_node()
         return tuple(L.clone(L.select(output, 0, row)) for row in range(4))
-    choice = cudnn_bn_statistics_template.generate(
+    output = _generate(
+        cudnn_bn_statistics_template,
         input_nodes=(input, running_mean, running_var),
         layout=ir.FixedLayout(device, dtype, [4, c]),
-        num_stages=1,
         num_warps=16,
-        triton_meta={"enable_fp_fusion": False},
         RANK=len(shape),
         C=c,
         WELFORD=welford,
@@ -115,7 +112,6 @@ def cudnn_bn_statistics(input, running_mean, running_var, momentum, eps):
         EPS=eps,
         MOMENTUM=momentum,
     )
-    output = choice.output_node()
     return tuple(L.clone(L.select(output, 0, row)) for row in range(4))
 
 
@@ -220,39 +216,34 @@ def cudnn_bn_backward(grad, input, weight, save_mean, save_invstd):
             EXTRA=extra,
             STREAMED=streamed,
         )
-        partial = cudnn_bn_backward_statistics_template.generate(
+        partial = _generate(
+            cudnn_bn_backward_statistics_template,
             input_nodes=(input, grad, save_mean),
             layout=ir.FixedLayout(device, dtype, [2, parts, c]),
-            num_stages=1,
             num_warps=16,
-            triton_meta={"enable_fp_fusion": False},
             FINAL=False,
             **options,
         )
-        inputs = (partial.output_node(),)
+        inputs = (partial,)
     else:
         inputs = (input, grad, save_mean)
-    final = cudnn_bn_backward_statistics_template.generate(
+    statistics = _generate(
+        cudnn_bn_backward_statistics_template,
         input_nodes=inputs,
         layout=ir.FixedLayout(device, dtype, [2, c]),
-        num_stages=1,
         num_warps=16,
-        triton_meta={"enable_fp_fusion": False},
         FINAL=True,
         **options,
     )
-    statistics = final.output_node()
     strides = (
         make_channels_last_strides_for(input.get_size())
         if memory_format in (torch.channels_last, torch.channels_last_3d)
         else make_contiguous_strides_for(shape)
     )
-    output = cudnn_bn_backward_input_template.generate(
+    output = _generate(
+        cudnn_bn_backward_input_template,
         input_nodes=(input, grad, weight, save_mean, save_invstd, statistics),
         layout=ir.FixedLayout(device, input.get_dtype(), shape, strides),
-        num_stages=1,
-        num_warps=4,
-        triton_meta={"enable_fp_fusion": False},
         BLOCK=512,
         ACC_TYPE="tl.float64" if dtype == torch.float64 else "tl.float32",
         OUTPUT_INDICES=("n", "channel", *(f"i{dim}" for dim in range(2, len(shape)))),
@@ -260,4 +251,4 @@ def cudnn_bn_backward(grad, input, weight, save_mean, save_invstd):
     )
     grad_weight = L.mul(L.select(statistics, 0, 1), save_invstd)
     grad_bias = L.clone(L.select(statistics, 0, 0))
-    return output.output_node(), grad_weight, grad_bias
+    return output, grad_weight, grad_bias
