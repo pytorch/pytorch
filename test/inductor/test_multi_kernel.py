@@ -11,7 +11,10 @@ from torch import nn
 from torch._dynamo.testing import reset_rng_state
 from torch._dynamo.utils import counters
 from torch._inductor import config, metrics, test_operators
-from torch._inductor.codegen.multi_kernel import MultiKernelCall
+from torch._inductor.codegen.multi_kernel import (
+    MultiKernelCall,
+    SizeHintMultiKernelCall,
+)
 from torch._inductor.runtime.benchmarking import set_gpu_benchmark_lock_context
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
@@ -328,22 +331,37 @@ class MultiKernelTest(TestCase):
                 return (x.relu() + 1).sum(-1)
             return x.view(-1).relu() + 1
 
-        compiled_fn = torch.compile(f)
-        x = torch.randn(4096, 1024, device=GPU_TYPE)
-        torch._dynamo.mark_dynamic(x, 0)
-        metrics.reset()
-        act, (wrapper_code,) = run_and_get_code(compiled_fn, x)
-        self.assertEqual(f(x), act)
-        self.assertEqual(metrics.generated_kernel_count, len(config.multi_kernel_hints))
-        small = torch.randn(64, 1024, device=GPU_TYPE)
-        self.assertEqual(f(small), compiled_fn(small))
+        picked: list[int | None] = []
+        orig_run = SizeHintMultiKernelCall.run
 
-        # A warm start rebuilds the dispatch from the FX graph cache.
-        torch._dynamo.reset()
-        counters.clear()
-        torch._dynamo.mark_dynamic(small, 0)
-        self.assertEqual(f(small), torch.compile(f)(small))
-        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+        def recording_run(mk, *args, **kwargs):
+            out = orig_run(mk, *args, **kwargs)
+            picked.append(mk.picked_kernel)
+            return out
+
+        with unittest.mock.patch.object(SizeHintMultiKernelCall, "run", recording_run):
+            compiled_fn = torch.compile(f)
+            x = torch.randn(4096, 1024, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            metrics.reset()
+            act, (wrapper_code,) = run_and_get_code(compiled_fn, x)
+            self.assertEqual(f(x), act)
+            self.assertEqual(
+                metrics.generated_kernel_count, len(config.multi_kernel_hints)
+            )
+            mid = torch.randn(256, 1024, device=GPU_TYPE)
+            self.assertEqual(f(mid), compiled_fn(mid))
+            small = torch.randn(64, 1024, device=GPU_TYPE)
+            self.assertEqual(f(small), compiled_fn(small))
+
+            # A warm start rebuilds the dispatch from the FX graph cache.
+            torch._dynamo.reset()
+            counters.clear()
+            torch._dynamo.mark_dynamic(small, 0)
+            self.assertEqual(f(small), torch.compile(f)(small))
+            self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+        self.assertEqual(picked, [2, 1, 0, 0])
 
         # Each hint's kernel is tuned and keyed at the shapes with that many rows.
         tuned, keyed = FileCheck(), FileCheck().check("size_hint_multi_kernel(")
@@ -356,6 +374,44 @@ class MultiKernelTest(TestCase):
             keyed.check(f"{((rows, 1024), out_shape)!r}:")
         tuned.run(wrapper_code)
         keyed.run(wrapper_code)
+
+    @requires_triton()
+    @config.patch("triton.multi_kernel", 0)
+    def test_size_hint_multi_kernel_unspec_cpu_scalar(self):
+        def f(s, x):
+            return (s * x).sum(0)
+
+        picked: list[int | None] = []
+        orig_run = SizeHintMultiKernelCall.run
+
+        def recording_run(mk, *args, **kwargs):
+            out = orig_run(mk, *args, **kwargs)
+            picked.append(mk.picked_kernel)
+            return out
+
+        s = torch.tensor(2.0, device="cpu")
+        with unittest.mock.patch.object(SizeHintMultiKernelCall, "run", recording_run):
+            compiled_fn = torch.compile(f)
+            for n in config.multi_kernel_hints:
+                x = torch.randn(1024, n, device=GPU_TYPE)
+                if n == config.multi_kernel_hints[0]:
+                    torch._dynamo.mark_dynamic(x, 1)
+                self.assertEqual(f(s, x), compiled_fn(s, x), atol=1e-3, rtol=1e-4)
+
+        self.assertEqual(picked, [0, 1, 2])
+
+    @requires_triton()
+    @config.patch({"triton.multi_kernel": 0, "batch_invariant": True})
+    def test_size_hint_multi_kernel_skips_batch_invariant(self):
+        def f(x):
+            return x.sum(1)
+
+        compiled_fn = torch.compile(f)
+        x = torch.randn(64, 100, 64, device=GPU_TYPE)
+        torch._dynamo.mark_dynamic(x, 0)
+        full, (wrapper_code,) = run_and_get_code(compiled_fn, x)
+        self.assertFalse(_contains_size_hint_multi_kernel_code(wrapper_code))
+        self.assertEqual(full[:16], compiled_fn(x[:16]), atol=0, rtol=0)
 
     @requires_triton()
     @config.patch("triton.multi_kernel", 0)

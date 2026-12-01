@@ -707,7 +707,7 @@ max_autotune_allow_flexible_layouts: bool = False
 
 # Size hints for multi-kernel dispatch, used by Triton templates and by Triton
 # pointwise/reduction kernels with one dynamic symbol (not under cpp_wrapper,
-# fx_wrapper, or triton.autotune_at_compile_time).
+# fx_wrapper, triton.autotune_at_compile_time, or batch_invariant).
 # A reasonable default value of this config would be [64, 256, 4096]
 # TODO: @bobrenjc93 to roll this out to a few internal models to ensure this works
 # as expected before turning it on for everyone.
