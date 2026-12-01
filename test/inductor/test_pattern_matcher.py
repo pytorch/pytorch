@@ -54,6 +54,7 @@ from torch.testing._internal.common_utils import (
     IS_LINUX,
     parametrize,
     subtest,
+    TEST_MPS,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
@@ -1733,35 +1734,6 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(actual, mod(*args))
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
-    def test_addmm_fusion_extra_check_without_beta_kwarg(self):
-        graph = torch.fx.Graph()
-        inp = graph.placeholder("inp")
-        mat1 = graph.placeholder("mat1")
-        mat2 = graph.placeholder("mat2")
-        mm = graph.call_function(torch.ops.aten.mm.default, (mat1, mat2))
-        mm_plus_inp = graph.call_function(torch.ops.aten.add.Tensor, (mm, inp))
-        graph.call_function(torch.ops.aten.relu.default, (mm_plus_inp,))
-        inp_plus_mm = graph.call_function(torch.ops.aten.add.Tensor, (inp, mm))
-        graph.call_function(torch.ops.aten.relu.default, (inp_plus_mm,))
-
-        mps_device = torch.device("mps")
-        with torch._subclasses.FakeTensorMode():
-            inp.meta["val"] = torch.empty(10, 20, device=mps_device)
-            mat1.meta["val"] = torch.empty(10, 15, device=mps_device)
-            mat2.meta["val"] = torch.empty(15, 20, device=mps_device)
-            mm_plus_inp.meta["val"] = torch.empty(10, 20, device=mps_device)
-            inp_plus_mm.meta["val"] = torch.empty(10, 20, device=mps_device)
-
-        for output in (mm_plus_inp, inp_plus_mm):
-            match = types.SimpleNamespace(
-                args=[mat1, mat2],
-                kwargs={"inp": inp},
-                output_node=lambda output=output: output,
-            )
-            self.assertTrue(
-                torch._inductor.fx_passes.post_grad.should_prefer_unfused_addmm(match)
-            )
-
     def test_unfuse_expanded_bias_addmm(self):
         args = [
             torch.randn(20, device=GPU_TYPE),
@@ -1844,36 +1816,6 @@ class TestPatternMatcher(TestCase):
             return torch.nn.functional.gelu(torch.ops.aten.addmm(inp, a, b))
 
         _, (code) = run_and_get_code(fn, args[0], args[1], args[2])
-        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
-
-    @parametrize("dtype", [torch.bfloat16, torch.float16])
-    @inductor_config.patch(
-        {
-            "fx_graph_remote_cache": False,
-            "keep_addmm_fused_for_half_dtypes": True,
-        }
-    )
-    @unittest.skipIf(
-        GPU_TYPE != "xpu",
-        "narrowing-cast unfuse is XPU-only; CUDA/ROCm keep addmm fused",
-    )
-    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast(self, dtype):
-        # When bias is fp32 and cast to a half dtype (e.g. AMP), unfusing
-        # lets the Triton pointwise kernel load the fp32 bias directly,
-        # preserving precision instead of truncating before fused addmm.
-        bias_fp32 = torch.randn(20, device=GPU_TYPE, dtype=torch.float32)
-        args = [
-            torch.randn(10, 15, device=GPU_TYPE, dtype=dtype),
-            torch.randn(15, 20, device=GPU_TYPE, dtype=dtype),
-        ]
-
-        @torch.compile()
-        def fn(bias, a, b):
-            bias_half = bias.to(dtype)
-            return torch.nn.functional.gelu(torch.ops.aten.addmm(bias_half, a, b))
-
-        _, (code) = run_and_get_code(fn, bias_fp32, args[0], args[1])
-        # Should be unfused (mm, not addmm) because bias is a narrowing cast
         FileCheck().check_not("extern_kernels.addmm(").run(code[0])
 
     @parametrize("dtype", [torch.bfloat16, torch.float16])
@@ -4044,6 +3986,71 @@ class TestPatternMatcherGeneric(TestCase):
         matched, guards = meta_matches(shape_env, u0, u1 + 1)
         self.assertFalse(matched)
         self.assertEqual(guards, [])
+
+
+@unittest.skipUnless(TEST_MPS, "requires MPS")
+class TestPatternMatcherOnlyMPS(TestCase):
+
+    def test_addmm_fusion_extra_check_without_beta_kwarg(self):
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("inp")
+        mat1 = graph.placeholder("mat1")
+        mat2 = graph.placeholder("mat2")
+        mm = graph.call_function(torch.ops.aten.mm.default, (mat1, mat2))
+        mm_plus_inp = graph.call_function(torch.ops.aten.add.Tensor, (mm, inp))
+        graph.call_function(torch.ops.aten.relu.default, (mm_plus_inp,))
+        inp_plus_mm = graph.call_function(torch.ops.aten.add.Tensor, (inp, mm))
+        graph.call_function(torch.ops.aten.relu.default, (inp_plus_mm,))
+
+        mps_device = torch.device("mps")
+        with torch._subclasses.FakeTensorMode():
+            inp.meta["val"] = torch.empty(10, 20, device=mps_device)
+            mat1.meta["val"] = torch.empty(10, 15, device=mps_device)
+            mat2.meta["val"] = torch.empty(15, 20, device=mps_device)
+            mm_plus_inp.meta["val"] = torch.empty(10, 20, device=mps_device)
+            inp_plus_mm.meta["val"] = torch.empty(10, 20, device=mps_device)
+
+        for output in (mm_plus_inp, inp_plus_mm):
+            match = types.SimpleNamespace(
+                args=[mat1, mat2],
+                kwargs={"inp": inp},
+                output_node=lambda output=output: output,
+            )
+            self.assertTrue(
+                torch._inductor.fx_passes.post_grad.should_prefer_unfused_addmm(match)
+            )
+
+
+@instantiate_parametrized_tests
+@unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
+class TestPatternMatcherOnlyXPU(TestCase):
+
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @inductor_config.patch(
+        {
+            "fx_graph_remote_cache": False,
+            "keep_addmm_fused_for_half_dtypes": True,
+        }
+    )
+    def test_unfuse_bias_addmm_half_dtypes_narrowing_cast(self, dtype):
+        # When bias is fp32 and cast to a half dtype (e.g. AMP), unfusing
+        # lets the Triton pointwise kernel load the fp32 bias directly,
+        # preserving precision instead of truncating before fused addmm.
+        bias_fp32 = torch.randn(20, device="xpu", dtype=torch.float32)
+        args = [
+            torch.randn(10, 15, device="xpu", dtype=dtype),
+            torch.randn(15, 20, device="xpu", dtype=dtype),
+        ]
+
+        @torch.compile()
+        def fn(bias, a, b):
+            bias_half = bias.to(dtype)
+            return torch.nn.functional.gelu(torch.ops.aten.addmm(bias_half, a, b))
+
+        _, (code) = run_and_get_code(fn, bias_fp32, args[0], args[1])
+        # Should be unfused (mm, not addmm) because bias is a narrowing cast
+        FileCheck().check_not("extern_kernels.addmm(").run(code[0])
+
 
 @inductor_config.patch(fx_graph_cache=False)
 class TestPatternMatcherLogging(LoggingTestCase):
