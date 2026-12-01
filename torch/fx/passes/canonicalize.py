@@ -59,6 +59,7 @@ _TRAINING_RNG_FUNCTIONS = frozenset(
         torch.alpha_dropout,
         torch.feature_alpha_dropout,
         torch.rrelu,
+        torch._C._nn.rrelu_with_noise,  # pyrefly: ignore[missing-attribute]
     }
 )
 _RUNNING_STAT_FUNCTIONS = frozenset(
