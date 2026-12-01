@@ -23,7 +23,7 @@ std::shared_ptr<c10::SafePyObject> safe_object(py::object value) {
       value.release().ptr(), getPyInterpreter());
 }
 
-py::handle symnode_class() {
+const py::object& symnode_class() {
 #if IS_PYBIND_2_13_PLUS
   PYBIND11_CONSTINIT static py::gil_safe_call_once_and_store<py::object>
       storage;
@@ -34,11 +34,10 @@ py::handle symnode_class() {
       })
       .get_stored();
 #else
-  static py::handle cls =
-      py::object(
-          py::module_::import("torch.fx.experimental.sym_node").attr("SymNode"))
-          .release();
-  return cls;
+  // Keep the class alive without running a destructor after Python shutdown.
+  static auto* cls = new py::object(
+      py::module_::import("torch.fx.experimental.sym_node").attr("SymNode"));
+  return *cls;
 #endif
 }
 
