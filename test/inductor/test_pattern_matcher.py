@@ -95,9 +95,12 @@ class TestPatternMatcher(TestCase):
         import ast
         import inspect
         import textwrap
+
         from torch._inductor.fx_passes import reinplace
 
-        src = textwrap.dedent(inspect.getsource(reinplace.reinplace_inplaceable_ops_core))
+        src = textwrap.dedent(
+            inspect.getsource(reinplace.reinplace_inplaceable_ops_core)
+        )
         tree = ast.parse(src)
         for node in ast.walk(tree):
             if (
