@@ -275,6 +275,11 @@ class AOTICudaGraph {
     return exec_;
   }
 
+  // After instantiate(): the exec that replay() launches.
+  cudaGraphExec_t exec() const {
+    return exec_;
+  }
+
   void replay() {
     if (exec_ == nullptr) {
       AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_cuda_graph_replay(graph_.get()));

@@ -166,7 +166,10 @@ void initAOTIRunnerBindings(PyObject* module) {
           py::arg("use_inactive"))
       .def(
           "swap_constant_buffer",
-          &AOTIModelContainerRunnerCuda::swap_constant_buffer)
+          &AOTIModelContainerRunnerCuda::swap_constant_buffer,
+          // With CUDA graphs, a swap captures them again while other threads
+          // keep running the model.
+          py::call_guard<py::gil_scoped_release>())
       .def(
           "free_inactive_constant_buffer",
           &AOTIModelContainerRunnerCuda::free_inactive_constant_buffer)

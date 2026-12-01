@@ -1859,6 +1859,30 @@ class AOTInductorModelBase {
     return cudagraph_manager_ && cudagraph_manager_->num_graphs() > 0;
   }
 
+  // Captures this instance's CUDA graphs again with the constants it points
+  // at now, without changing the graphs that replay; see
+  // CudaGraphManager::prepare_rerecord().
+  void prepare_cuda_graph_rerecord(AOTIProxyExecutorHandle proxy_executor) {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->prepare_rerecord(
+          cuda_graph_region(proxy_executor), num_outputs());
+    }
+  }
+
+  // See CudaGraphManager::apply_rerecord().
+  void apply_cuda_graph_rerecord(
+      std::vector<RAIIAtenTensorHandle>& old_outputs) {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->apply_rerecord(old_outputs);
+    }
+  }
+
+  void discard_cuda_graph_rerecord() {
+    if (cudagraph_manager_) {
+      cudagraph_manager_->discard_rerecord();
+    }
+  }
+
 #endif // USE_CUDA
 
   std::unordered_map<std::string, AtenTensorHandle> run_const_fold(
