@@ -88,11 +88,13 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
 )
 from torch.utils._sympy.symbol import SymT
+from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
 
 from . import config, dependencies
 from .codegen.common import (
     BackendFeature,
     CodegenSymbol,
+    get_aten_c_shim_ops,
     get_scheduling_for_device,
     index_prevent_reordering,
     Kernel,
@@ -129,6 +131,7 @@ from .utils import (
     is_affine_indexing,
     is_dynamic,
     is_gpu,
+    ModularIndexingUse,
     sympy_dot,
     sympy_index_symbol,
     sympy_index_symbol_with_prefix,
@@ -1502,6 +1505,11 @@ class AlignedSplit(NamedTuple):
         return wrapper_fn
 
 
+def grid_split_chunk(extent: _IntLike, split: _IntLike) -> Expr:
+    """Compute ceil(extent / split) without overflowing for positive extents."""
+    return FloorDiv(extent - 1, split) + 1
+
+
 @ir_dataclass
 class Reduction(Loops):
     r"""IR node representing a reduction over one or more iteration dimensions."""
@@ -2137,6 +2145,11 @@ class Reduction(Loops):
                     return buf
 
                 split_reduction = _find_split_reduction(out)
+                if (
+                    split_reduction is not None
+                    and split_reduction._grid_split_factor is not None
+                ):
+                    split_reduction = None
 
             if split_reduction:
                 # If a reduction is split to more than 2 layers,
@@ -2340,9 +2353,40 @@ class Reduction(Loops):
         return None if pos == len(reduction_sizes) - 1 else pos
 
     @classmethod
+    def _flat_reduction_reads(
+        cls,
+        inner_fns: Sequence[Callable[..., Any]],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        input_node: IRNode | None,
+    ) -> tuple[bool, list[str]]:
+        """
+        Whether inner_fns load with affine indices through the flattened
+        reduction index (the reduced dims are row-major contiguous in every
+        operand, so the flat split leaves at most the modulus of its masked
+        tail in the kernel), and the buffers they read.
+        """
+        numel = sympy_product(reduction_ranges)
+        dense = cls.check_for_split_dense_dim_reindexing(numel, input_node)
+        reindex = View.dynamic_reshape_indexer(reduction_ranges, [numel], dense)
+
+        def flat(index: Sequence[Expr], reduction_index: Sequence[Expr]) -> None:
+            for fn in inner_fns:
+                fn(index, reindex(reduction_index))
+
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(flat, ranges, [numel])
+        var_ranges = rw.var_ranges or {}
+        simplify = V.graph.sizevars.simplify_with_ranges
+        reads = [dep for dep in rw.reads if isinstance(dep, dependencies.MemoryDep)]
+        affine = all(is_affine_indexing(simplify(d.index, var_ranges)) for d in reads)
+        return affine, list(dict.fromkeys(dep.name for dep in reads))
+
+    @classmethod
     def _split_reduction_ranges(
         cls,
         device: torch.device,
+        inner_fns: Sequence[Callable[..., Any]],
         ranges: Sequence[_IntLike],
         reduction_ranges: Sequence[_IntLike],
         split: _IntLike,
@@ -2356,21 +2400,38 @@ class Reduction(Loops):
         uneven one needs a mask). Like the flat split, a full reduction over
         an input whose dense dim is not the last one reduces the dense dim
         innermost. Returns None when the flat split stays: the backend keeps
-        it, a range is symbolic or there is one reduction dim, whose flat
-        split is affine as it is.
+        it, a range is symbolic, there is one reduction dim, whose flat split
+        is affine as it is, or the backend keeps it for reduced dims that are
+        row-major contiguous in every operand. Reductions over the same ranges
+        that read a common buffer take the decision of the first one lowered.
         """
-        if V.choices.use_modular_indexing(
+        use_modular_indexing = functools.partial(
+            V.choices.use_modular_indexing,
             device,
             numel=sympy_product([*ranges, *reduction_ranges]),
             reduction_numel=sympy_product(reduction_ranges),
-            kind="reduction",
-        ):
+        )
+        if use_modular_indexing(kind="reduction"):
             return None
         if not all(_is_static(r) for r in [*reduction_ranges, split]):
             return None
         sizes = [int(r) for r in reduction_ranges]
         if sum(s != 1 for s in sizes) <= 1:
             return None
+        if use_modular_indexing(kind="reduction_linear"):
+            args = (inner_fns, ranges, reduction_ranges, input_node)
+            keeps_flat, reads = cls._flat_reduction_reads(*args)
+            # Reductions over the same ranges that read a common buffer split
+            # alike, so that their first stages still fuse with each other and
+            # join one mix-order kernel: the first one lowered decides.
+            shape = (device, tuple(ranges), tuple(reduction_ranges))
+            decided = V.graph.reductions_keeping_flat_split
+            earlier = [decided[shape, r] for r in reads if (shape, r) in decided]
+            keeps_flat = earlier[0] if earlier else keeps_flat
+            for name in reads:
+                decided[shape, name] = keeps_flat
+            if keeps_flat:
+                return None
         perm = None
         dense = cls._dense_reduction_dim(sizes, input_node)
         if dense is not None:
@@ -2454,10 +2515,12 @@ class Reduction(Loops):
         strict_reduction: bool = False,
         *,
         split_first_stage: bool = True,
+        grid_split: _IntLike | None = None,
     ) -> TensorBox:
         """
         Break a large reduction up into multiple smaller reductions
-        recursively
+        recursively. With `grid_split`, stage 1 is built as is and tagged with
+        the split factor (see create_multilayer_split_as_grid).
         """
         # triton will automatically compute reductions in fp32 if reducing over fp16/bf16
         # within the kernel. keep the intermediate in fp32 so as to keep the whole reduction
@@ -2467,19 +2530,41 @@ class Reduction(Loops):
             if dst_dtype not in (torch.float16, torch.bfloat16)
             else torch.float
         )
-        intermediate = Reduction.create(
-            device,
-            intermediate_dtype,
-            src_dtype,
-            wrapper_fn,
-            new_ranges,
-            new_reduction_ranges,
-            reduction_type,
-            reduction_hint,
-            strict_reduction=strict_reduction,
-            allow_split=split_first_stage,
-        )
+        if grid_split is None:
+            intermediate = Reduction.create(
+                device,
+                intermediate_dtype,
+                src_dtype,
+                wrapper_fn,
+                new_ranges,
+                new_reduction_ranges,
+                reduction_type,
+                reduction_hint,
+                strict_reduction=strict_reduction,
+                allow_split=split_first_stage,
+            )
+        else:
+            intermediate = TensorBox.create(
+                Reduction(
+                    device=device,
+                    dtype=intermediate_dtype,
+                    inner_fn=wrapper_fn,
+                    ranges=new_ranges,
+                    reduction_ranges=new_reduction_ranges,
+                    reduction_type=reduction_type,
+                    src_dtype=src_dtype,
+                    reduction_hint=reduction_hint,
+                )
+            )
         intermediate.realize()
+        if grid_split is not None:
+            stage1_buf = V.graph.name_to_buffer.get(intermediate.get_name())
+            if not isinstance(stage1_buf, ComputedBuffer):
+                raise AssertionError(
+                    "split-as-grid stage-1 must realize to a ComputedBuffer, got "
+                    f"{type(stage1_buf).__name__}"
+                )
+            stage1_buf._grid_split_factor = grid_split
         intermediate_loader = intermediate.make_loader()
 
         def intermediate_fn(
@@ -2534,7 +2619,7 @@ class Reduction(Loops):
             None
             if strict_reduction
             else cls._split_reduction_ranges(
-                device, ranges, reduction_ranges, split, input_node
+                device, [inner_fn], ranges, reduction_ranges, split, input_node
             )
         )
         if aligned is not None:
@@ -2559,6 +2644,29 @@ class Reduction(Loops):
                 # again would only add a kernel. An outer reduction over few
                 # outputs is split recursively by design.
                 split_first_stage=reduction_hint != ReductionHint.INNER,
+            )
+
+        # strict_reduction needs the classic lowering's fixed summation order.
+        if (
+            config.triton.split_reductions_as_grid
+            and is_triton(device)
+            and not strict_reduction
+            and sum(
+                not V.graph.sizevars.statically_known_equals(rng, 1)
+                for rng in reduction_ranges
+            )
+            == 1
+        ):
+            return cls.create_multilayer_split_as_grid(
+                device,
+                dst_dtype,
+                src_dtype,
+                inner_fn,
+                ranges,
+                reduction_ranges,
+                reduction_type,
+                split,
+                reduction_hint,
             )
 
         # TODO(jansel): realize the reduction so we can do dynamic indexing
@@ -2588,6 +2696,77 @@ class Reduction(Loops):
             split,
             reduction_hint,
             strict_reduction,
+        )
+
+    @classmethod
+    def create_multilayer_split_as_grid(
+        cls,
+        device: torch.device,
+        dst_dtype: torch.dtype,
+        src_dtype: torch.dtype,
+        inner_fn: Callable[..., Any],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        reduction_type: ReductionType,
+        split: _IntLike,
+        reduction_hint: ReductionHint,
+    ) -> TensorBox:
+        """
+        Split a reduction using an extra grid dimension for the split factor.
+
+        Stage-1 keeps the reduction axis at its true extent, with a mask selecting
+        one contiguous chunk for each split slot. Loads retain their real extent
+        for block pointers. Codegen can narrow the loop to the selected chunk;
+        stage-2 combines over the appended split axis.
+        """
+        reduction_numel = sympy_product(reduction_ranges)
+        chunk = grid_split_chunk(reduction_numel, split)
+        reduction_strides = [
+            sympy_product(reduction_ranges[i + 1 :])
+            for i in range(len(reduction_ranges))
+        ]
+        index_dtype = dtype_from_size(split * chunk)
+        default = cls.default_value(reduction_type, src_dtype)
+        if not isinstance(default, (int, float)):
+            raise AssertionError(
+                f"split-as-grid needs a scalar identity for {reduction_type}, "
+                f"got {default!r}"
+            )
+
+        def wrapper_fn(
+            index: Sequence[Symbol], reduction_index: Sequence[Symbol]
+        ) -> OpsValue:
+            *new_index, split_block = index
+            # One index_expr over both r and the split slot: an expression in the
+            # grid-only split dim alone has no tensor dim, which codegen's shape
+            # tracking treats as a scalar while the kernel holds it as a [1] block.
+            chunk_offset = ops.index_expr(
+                sympy_dot(reduction_index, reduction_strides) - split_block * chunk,
+                index_dtype,
+            )
+            mask = ops.logical_and(
+                ops.ge(chunk_offset, ops.constant(0, index_dtype)),
+                ops.lt(chunk_offset, ops.index_expr(chunk, index_dtype)),
+            )
+            return ops.where(
+                mask,
+                inner_fn(new_index, reduction_index),
+                ops.constant(default, src_dtype),
+            )
+
+        return cls.create_multilayer_helper(
+            device,
+            dst_dtype,
+            src_dtype,
+            wrapper_fn,
+            ranges,
+            reduction_ranges,
+            [*ranges, split],
+            [*reduction_ranges],
+            reduction_type,
+            split,
+            reduction_hint,
+            grid_split=split,
         )
 
     @classmethod
@@ -2932,7 +3111,7 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
     ) -> Sequence[TensorBox]:
         reduction_numel = sympy_product(reduction_ranges)
         aligned = cls._split_reduction_ranges(
-            device, ranges, reduction_ranges, split, input_node
+            device, [inner_fn], ranges, reduction_ranges, split, input_node
         )
         if aligned is not None:
             aligned_split = aligned
@@ -3197,7 +3376,9 @@ class WelfordReduction(MultiOutputReduction):
         recursively
         """
         reduction_numel = sympy_product(reduction_ranges)
-        aligned = cls._split_reduction_ranges(device, ranges, reduction_ranges, split)
+        aligned = cls._split_reduction_ranges(
+            device, inner_fns, ranges, reduction_ranges, split
+        )
         if aligned is not None:
             need_mask = aligned.need_mask
         else:
@@ -4264,7 +4445,9 @@ class View(GenericView):
             if reindex is not None and (
                 all(map(is_affine_indexing, reindex(cls._view_symbols(new_size))))
                 or V.choices.use_modular_indexing(
-                    x.get_device(), numel=sympy_product(new_size), kind="view"
+                    x.get_device(),
+                    numel=sympy_product(new_size),
+                    kind=lambda: cls._merge_kind(x, new_size, reindex),
                 )
             ):
                 return cls(data=x, size=list(new_size), reindex=reindex)
@@ -4354,6 +4537,140 @@ class View(GenericView):
 
         V.graph.sizevars.check_equals(sympy_product(old_size), sympy_product(new_size))
         return old_size, new_size
+
+    _COPY_LIKE_OPS = OrderedSet(["load", "to_dtype", "constant", "index_expr"])
+
+    @classmethod
+    def _merge_kind(
+        cls,
+        x: IRNode,
+        new_size: Sequence[Expr],
+        reindex: Callable[[Sequence[Expr]], Sequence[Expr]],
+    ) -> ModularIndexingUse:
+        """
+        Classify a view that merges dims of x for
+        InductorChoices.use_modular_indexing:
+        "view_linear" when the loads are affine once the view is inlined (a
+        row-major merge of row-major loads) or the only non-affine loads touch
+        far fewer elements than the view (labels or position tables broadcast
+        over the merged dims, whose index arithmetic is negligible next to the
+        affine traffic), "view_copy" when realizing x only copies an existing
+        buffer (x is realized, or a load/cast of one), and, for fresh compute
+        whose inlined loads need ModularIndexing, "view" when realizing x
+        costs no extra pass (_realized_view_fuses) and "view_pass" when it
+        does.
+        """
+        if is_storage_and_layout(x):
+            return "view_copy"
+        loader = x.make_loader()
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(
+                lambda index: loader(reindex(index)), new_size
+            )
+        # the raw loads carry the reindex's FloorDiv/ModularIndexing; a
+        # row-major merge of row-major loads simplifies back to affine, which
+        # is what the kernel will see
+        var_ranges = rw.var_ranges or {}
+        sizevars = V.graph.sizevars
+
+        def spans_modulus(e: Expr) -> bool:
+            # A merged dim whose size is its own symbol (x.view(y.shape))
+            # equals the product of the dims it merges only through the
+            # view's size guard, which the range simplification does not
+            # use: the modulus is left over, the load is still row-major.
+            return (
+                isinstance(e, ModularIndexing)
+                and e.args[1] == 1
+                and e.args[0] in var_ranges
+                and sizevars.statically_known_leq(var_ranges[e.args[0]], e.args[2])
+            )
+
+        modular = [
+            index
+            for dep in rw.reads
+            if isinstance(dep, dependencies.MemoryDep)
+            and not is_affine_indexing(
+                index := sizevars.simplify_with_ranges(dep.index, var_ranges).replace(
+                    spans_modulus, lambda e: e.args[0]
+                )
+            )
+        ]
+        if not modular:
+            return "view_linear"
+        # the value range of an index bounds the elements the load touches
+        # (a table indexed by d0 % 8 spans 8 rows, not the merged range);
+        # symbolic sizes and indirect indices count as large
+        if all(isinstance(s, (int, sympy.Integer)) for s in var_ranges.values()):
+            bounds = {v: ValueRanges(0, int(s) - 1) for v, s in var_ranges.items()}
+            spans: list[int] = []
+            for index in modular:
+                if not index.free_symbols <= bounds.keys():
+                    break
+                b = bound_sympy(index, bounds)
+                span = b.upper - b.lower + 1
+                if not isinstance(span, sympy.Integer):
+                    break  # int_oo is not an Integer
+                spans.append(int(span))
+            else:
+                hint = V.graph.sizevars.optimization_hint
+                if 4 * sum(spans) <= hint(sympy_product(new_size)):
+                    return "view_linear"
+        inner = x
+        while isinstance(inner, (MutableBox, BaseView)) and not isinstance(
+            inner, ReinterpretView
+        ):
+            inner = inner.data
+        # a view chain over a realized buffer, or a load/cast of one
+        if isinstance(inner, (ReinterpretView, Buffer)) or (
+            isinstance(inner, Pointwise)
+            and inner.inner_fn_opcount().used_ops <= cls._COPY_LIKE_OPS
+        ):
+            return "view_copy"
+        return "view" if cls._realized_view_fuses(x, new_size) else "view_pass"
+
+    @staticmethod
+    def _realized_view_fuses(x: IRNode, new_size: Sequence[Expr]) -> bool:
+        """
+        Whether realizing x, the fresh compute under a dim-merging view of
+        new_size, is expected to cost no pass of its own. Realizing cuts the
+        kernel at the view. The cut is free when x reads its large inputs in
+        row-major order, so that it shares their loop order, and either the
+        view has several users (those of the FX node being lowered: x is
+        computed once instead of once per user) or x reads the result of a
+        reduction that iterates over as many elements as x has (that
+        reduction's kernel can store x). Otherwise the realized buffer needs
+        its own kernel, a transposing one when x permutes its inputs, and its
+        users read it in one more pass.
+        """
+        node = V.graph.current_node
+        fuses = node is not None and len(node.users) > 1
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(x.make_loader(), x.get_size())
+        var_ranges = rw.var_ranges or {}
+        sizevars = V.graph.sizevars
+        hint = sizevars.optimization_hint
+        numel = sympy_product(new_size)
+        reads_large_input = False
+        for dep in rw.reads:
+            buf = V.graph.try_get_buffer(dep.name)
+            if not isinstance(dep, dependencies.MemoryDep) or buf is None:
+                continue
+            if isinstance(buf, ComputedBuffer) and isinstance(buf.data, Reduction):
+                loops = [*buf.data.ranges, *buf.data.reduction_ranges]
+                if sizevars.statically_known_equals(sympy_product(loops), numel):
+                    fuses = True
+            if 4 * hint(buf.get_numel()) < hint(numel):
+                continue  # a table or per-row operand broadcast over the view
+            index = sizevars.simplify_with_ranges(dep.index, var_ranges)
+            if dep.is_indirect() or not is_affine_indexing(index):
+                return False
+            strides = sizevars.stride_vars(index, list(var_ranges))
+            # a stride without a hint (unbacked) cannot be ordered
+            hints = [abs(hint(s, fallback=0)) for s in strides if s != 0]
+            if 0 in hints or hints != sorted(hints, reverse=True):
+                return False
+            reads_large_input = True
+        return fuses and reads_large_input
 
     @staticmethod
     def _view_symbols(new_size: Sequence[_IntLike]) -> list[sympy.Symbol]:
@@ -5942,6 +6259,8 @@ class ComputedBuffer(OperationBuffer):
     _original_inner_fn: Callable[..., Any] | None = None
     _original_ranges: Sequence[_IntLike] | None = None
     _original_reduction_ranges: Sequence[_IntLike] | None = None
+    # See Reduction.create_multilayer_split_as_grid.
+    _grid_split_factor: int | None = None
 
     @contextlib.contextmanager
     def with_original_inner_fn(self) -> Iterator[None]:
@@ -7773,9 +8092,9 @@ class ExternKernel(InputsKernel):
                 # variant so new AOTI artifacts match the current op schema. The
                 # unversioned shim is retained solely for BC with existing
                 # already-compiled artifacts.
-                from torchgen.aoti.fallback_ops import inductor_fallback_ops
-
-                version_info = inductor_fallback_ops.get(f"aten.{kernel.__name__}", {})
+                version_info = get_aten_c_shim_ops(self.get_device()).get(
+                    f"aten.{kernel.__name__}", {}
+                )
                 latest_version = max(
                     (int(v[1:]) for v in version_info if v.startswith("v")),
                     default=1,
@@ -10406,16 +10725,18 @@ class FallbackKernel(ExternKernelAlloc):
             if not isinstance(kernel, torch._ops.OpOverload):
                 raise AssertionError(type(kernel))
             if V.graph.cpp_wrapper:
-                from torchgen.aoti.fallback_ops import inductor_fallback_ops
-
-                if str(kernel) not in inductor_fallback_ops:
-                    # C shim v2 is torchgen-ed, which should cover all aten ops.
-                    # If you do hit a missed op, please update fallback_ops.py.
-                    log.warning(
-                        "%s is missing a c-shim implementation, using proxy executor as fallback",
-                        kernel,
-                    )
+                device = self.get_device()
+                if self._uses_aot_proxy_executor(kernel, device):
                     self.use_runtime_dispatch = True
+                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+
+                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                        # C shim v2 is torchgen-ed, which should cover all aten ops.
+                        # If you do hit a missed op, please update fallback_ops.py.
+                        log.warning(
+                            "%s is missing a c-shim implementation, using proxy executor as fallback",
+                            kernel,
+                        )
         elif kernel.namespace == "_quantized":
             # Internal Quantized Fallback Ops
             if not isinstance(kernel, torch._ops.OpOverload):
@@ -10538,8 +10859,10 @@ class FallbackKernel(ExternKernelAlloc):
                     )
 
     @staticmethod
-    def _uses_aot_proxy_executor(kernel: torch._ops.OpOverload) -> bool:
-        # Mirror FallbackKernel.codegen's c-shim availability check: an op with no c-shim
+    def _uses_aot_proxy_executor(
+        kernel: torch._ops.OpOverload, device: torch.device | None
+    ) -> bool:
+        # Share codegen's c-shim availability check: an op with no c-shim
         # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
         # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
         # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
@@ -10548,9 +10871,7 @@ class FallbackKernel(ExternKernelAlloc):
         if not V.graph.cpp_wrapper:
             return False
         if kernel.namespace == "aten":
-            from torchgen.aoti.fallback_ops import inductor_fallback_ops
-
-            return str(kernel) not in inductor_fallback_ops
+            return str(kernel) not in get_aten_c_shim_ops(device)
         if kernel.namespace == "_quantized":
             return False
         return kernel not in config.aot_inductor.custom_ops_to_c_shims
@@ -10626,14 +10947,7 @@ class FallbackKernel(ExternKernelAlloc):
         # Returns the rewritten (args, kwargs) plus whether anything was materialized;
         # the caller needs to know because process_kernel feeds graph constants back in
         # as *real* tensors (see the V.graph.constants branch there).
-        if not isinstance(kernel, torch._ops.OpOverload):
-            return args, kwargs, False
-        # Materialize for anything codegen() will send to the proxy executor: no C-shim,
-        # or a scalar the C-shim's double ABI cannot represent.
-        if not (
-            cls._uses_aot_proxy_executor(kernel)
-            or cls._cshim_scalar_abi_forces_proxy(kernel, args, kwargs)
-        ):
+        if not V.graph.cpp_wrapper or not isinstance(kernel, torch._ops.OpOverload):
             return args, kwargs, False
 
         tensor_dtypes: list[torch.dtype] = []
@@ -10656,6 +10970,12 @@ class FallbackKernel(ExternKernelAlloc):
                     device = None
         if device is None:
             device = torch.device("cpu")
+
+        if not (
+            cls._uses_aot_proxy_executor(kernel, device)
+            or cls._cshim_scalar_abi_forces_proxy(kernel, args, kwargs)
+        ):
+            return args, kwargs, False
 
         def scalar_dtype(value: int | float | complex) -> torch.dtype:
             if tensor_dtypes:
