@@ -4908,7 +4908,16 @@ class PyTreeGetNodeTypeFunctionVariable(UserFunctionVariable):
             )
         type_source = None
         if args[0].source:
-            install_guard(args[0].source.make_guard(GuardBuilder.TYPE_MATCH))
+            install_guard(
+                args[0].source.make_guard(GuardBuilder.TYPE_MATCH),
+                recompile_hint=(
+                    "Dynamo guards this input's type because "
+                    "torch.utils._pytree._get_node_type chooses a node type "
+                    "during tracing, and a different type could need a different "
+                    "result. Even two leaf types can recompile when tree_is_leaf "
+                    "returns the same answer."
+                ),
+            )
             type_source = TypeSource(args[0].source)
         python_type = args[0].python_type()
         if is_namedtuple_class(python_type):
