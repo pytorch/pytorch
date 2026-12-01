@@ -52,6 +52,7 @@ from torch._inductor.ir import (
     ChoiceCaller,
     fixed_layout_snapshot,
     FixedLayout,
+    FlexibleLayout,
     Layout,
     PermuteView,
     TensorBox,
@@ -653,8 +654,10 @@ class NVUniversalGemmCaller(ChoiceCaller):
                 and node.get_name() in V.graph.unaligned_buffers
             ):
                 raise ValueError("NVGEMM operand base pointer violates alignment")
-            # The layout output_node freezes this input to.
-            layout = self.input_layout_snapshot[idx]
+            # output_node freezes a still-flexible input to its snapshot
+            layout = node.get_layout()
+            if isinstance(layout, FlexibleLayout):
+                layout = self.input_layout_snapshot[idx]
             size, stride = list(layout.size), list(layout.stride)
             if transpose:
                 size[-2:] = reversed(size[-2:])
@@ -883,6 +886,16 @@ class NVUniversalGemmCaller(ChoiceCaller):
                 raise
             return False
         return True
+
+    def is_layout_compatible(self) -> bool:
+        # The kernel takes strides at launch, so inputs frozen differently from
+        # the snapshot (e.g. padded in another node's context) still work if they
+        # meet its requirements.
+        considered_frozen = self._considered_frozen
+        try:
+            return self._check_guarded_requirements(install_guards=False)
+        finally:
+            self._considered_frozen = considered_frozen
 
     def output_node(self, *, install_guards: bool = True) -> TensorBox:
         from torch._inductor.ir import NVUniversalGemmBuffer

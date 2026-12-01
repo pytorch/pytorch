@@ -37,6 +37,7 @@ class TestLayoutFreezing(TestCase):
         )
         return ir.Buffer(name="buf_test", layout=layout)
 
+    @inductor_config.patch(strict_flexible_layout_strides=True)
     def test_reinterpret_view_requires_frozen_base(self):
         buf = self._flexible_buffer()
         view_layout = ir.FixedLayout(
@@ -342,8 +343,10 @@ class TestLayoutFreezingDevice(TestCase):
         with inductor_config.patch(
             comprehensive_padding=True, padding_stride_threshold=0
         ):
+            metrics.reset()
             expected = fn(x, idx_t)
             actual = torch.compile(fn)(x, idx_t)
+        self.assertTrue(metrics.num_comprehensive_padding > 0)
         self.assertEqual(actual, expected)
 
     @onlyAccelerator
@@ -359,8 +362,10 @@ class TestLayoutFreezingDevice(TestCase):
         with inductor_config.patch(
             comprehensive_padding=True, padding_stride_threshold=0
         ):
+            metrics.reset()
             expected = fn(x, start_t)
             actual = torch.compile(fn)(x, start_t)
+        self.assertTrue(metrics.num_comprehensive_padding > 0)
         self.assertEqual(actual, expected)
 
     @onlyAccelerator
