@@ -7329,16 +7329,19 @@ for dtype in (torch.int32, torch.int64):
 
         op = aten.adaptive_max_pool2d.default
         saved = decompositions.pop(op, None)
+        self.assertIsNotNone(saved)
         fast_random_decomps.cache_clear()
         try:
 
             def fn(x):
                 return aten.adaptive_max_pool2d(x, (2, 2))
 
+            torch._inductor.metrics.generated_kernel_count = 0
             self.common(
                 fn,
                 (torch.randn(2, 4, 4, 4),),
             )
+            assertGeneratedKernelCountEqual(self, 0)
         finally:
             if saved is not None:
                 decompositions[op] = saved
