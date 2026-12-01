@@ -8541,6 +8541,7 @@ def mul(a, b):
             return make_pointwise(ops.mul, preserve_scalar_precision=True)(
                 tensor, scalar
             )
+    if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     return make_pointwise(ops_wrapper(aten.mul.__name__))(a, b)
 
