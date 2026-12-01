@@ -587,10 +587,9 @@ if not torch._library.opaque_object.is_custom_class(_CyclicOpaque):
 class _OpaqueWithMembers(torch._custom_class_base.CustomClassBase):
     """Test helper: opaque type modelling an object like ProcessGroup.
 
-    ``tag`` and ``ident`` are non-callable USE_REAL members, ``level`` is a
-    USE_REAL method that Dynamo evaluates with the real object at trace time,
-    and ``merge`` requires an argument, so it is skipped when building the
-    cache key.  ``name`` is a bound method that is not registered, matching
+    ``tag`` and ``ident`` are non-callable USE_REAL members and ``level`` is a
+    USE_REAL method that Dynamo evaluates with the real object at trace time.
+    ``name`` is a bound method that is not registered, matching
     ProcessGroup.name, whose repr used to leak the address into the key.
     """
 
@@ -605,9 +604,6 @@ class _OpaqueWithMembers(torch._custom_class_base.CustomClassBase):
     def level(self) -> int:
         return self._level
 
-    def merge(self, other: "_OpaqueWithMembers") -> int:
-        return self.ident + other.ident
-
     def __reduce_ex__(self, protocol):
         raise TypeError("cannot pickle")
 
@@ -620,8 +616,43 @@ if not torch._library.opaque_object.is_custom_class(_OpaqueWithMembers):
             "tag": torch._library.opaque_object.MemberType.USE_REAL,
             "ident": torch._library.opaque_object.MemberType.USE_REAL,
             "level": torch._library.opaque_object.MemberType.USE_REAL,
-            "merge": torch._library.opaque_object.MemberType.USE_REAL,
         },
+    )
+
+
+class _OpaqueWithArgs(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL method that takes a parameter (with a default)."""
+
+    def merge(self, other=None):
+        return other
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithArgs):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithArgs,
+        typ="symbolic",
+        members={"merge": torch._library.opaque_object.MemberType.USE_REAL},
+    )
+
+
+class _OpaqueWithNonPrimitive(torch._custom_class_base.CustomClassBase):
+    """Test helper: USE_REAL member that returns a non-primitive value."""
+
+    def pair(self):
+        return (1, 2)
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle")
+
+
+if not torch._library.opaque_object.is_custom_class(_OpaqueWithNonPrimitive):
+    torch._library.opaque_object.register_custom_class(
+        _OpaqueWithNonPrimitive,
+        typ="symbolic",
+        members={"pair": torch._library.opaque_object.MemberType.USE_REAL},
     )
 
 
@@ -5378,9 +5409,7 @@ class TestFxGraphCacheHashing(TestCase):
         self.assertEqual(
             key, f"{type_id}:{repr([('ident', 1), ('level', 5), ('tag', 'a')])}"
         )
-        # ``merge`` requires an argument and ``name`` is not a registered
-        # member; neither may leak into the key.
-        self.assertNotIn("merge", key)
+        # ``name`` is not a registered member, so it must not leak into the key.
         self.assertNotIn("name", key)
         self.assertNotIn("0x", key)
 
@@ -5400,6 +5429,9 @@ class TestFxGraphCacheHashing(TestCase):
         )
 
     def test_opaque_object_key_is_used_by_fx_graph_cache_pickler(self):
+        self.addCleanup(
+            FxGraphCachePickler._pickleable_type_cache.pop, _OpaqueWithMembers, None
+        )
         gm = torch.fx.GraphModule({}, torch.fx.Graph())
         pickler = FxGraphCachePickler(gm)
         # Keep both objects alive: with an address-based key, reusing a freed
@@ -5410,33 +5442,19 @@ class TestFxGraphCacheHashing(TestCase):
         self.assertEqual(pickler.dumps(a), pickler.dumps(b))
         self.assertNotEqual(pickler.dumps(a), pickler.dumps(c))
 
-    def test_opaque_object_cache_key_requires_all_members(self):
-        # A USE_REAL method that takes an argument is skipped: its result is
-        # not baked into the graph.  But if no usable member remains we must
-        # not fall back to the address-bearing accessor probes.
-        class ArgsOnly(torch._custom_class_base.CustomClassBase):
-            def name(self):
-                return f"{id(self)}"
-
-            def merge(self, other):
-                return other
-
-            def __reduce_ex__(self, protocol):
-                raise TypeError("cannot pickle")
-
-        torch._library.opaque_object.register_custom_class(
-            ArgsOnly,
-            typ="symbolic",
-            members={"merge": torch._library.opaque_object.MemberType.USE_REAL},
-        )
-        try:
-            key = _get_stable_obj_key(ArgsOnly())
-            self.assertIsNone(key)
-            gm = torch.fx.GraphModule({}, torch.fx.Graph())
-            with self.assertRaises(BypassFxGraphCache):
-                FxGraphCachePickler(gm).dumps(ArgsOnly())
-        finally:
-            torch._library.opaque_object.unregister_custom_class(ArgsOnly)
+    def test_opaque_object_cache_key_bypasses_for_unevaluable_members(self):
+        # A USE_REAL method that takes a parameter, and a member that returns a
+        # non-primitive, cannot be captured in the key: the cache is bypassed
+        # instead of falling back to the address-bearing accessor probes.
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        for cls in (_OpaqueWithArgs, _OpaqueWithNonPrimitive):
+            self.addCleanup(FxGraphCachePickler._pickleable_type_cache.pop, cls, None)
+            with self.subTest(cls=cls.__name__):
+                self.assertIsNone(_get_stable_obj_key(cls()))
+                with self.assertRaisesRegex(
+                    BypassFxGraphCache, "Cannot produce stable cache key"
+                ):
+                    FxGraphCachePickler(gm).dumps(cls())
 
 
 class TestCudaCompileCommand(TestCase):
