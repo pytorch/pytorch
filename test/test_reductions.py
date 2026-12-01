@@ -13,6 +13,7 @@ import warnings
 
 from torch import inf, nan
 from torch.testing import make_tensor
+from torch.testing._comparison import default_tolerances
 from torch.testing._internal.common_dtype import (
     all_types_and_complex_and, get_all_math_dtypes, highest_precision_float,
     integral_types, complex_types, floating_types_and,
@@ -3341,8 +3342,8 @@ class TestReductionsDevice(TestCase):
         for f in [torch.std, torch.var, torch.var_mean, torch.std_mean]:
             _assert_warning(f, tensor, correction)
 
-    # The *_lastdim tests cover CPU var/std over a dim that is contiguous in memory, with more
-    # than one output. Rows are summed in vector steps of 8 floats, 4 doubles or 16
+    # The *_lastdim tests cover var/std over a dim that is contiguous in memory, with more
+    # than one output. On CPU, rows are summed in vector steps of 8 floats, 4 doubles or 16
     # bfloat16/half, chunks of 16 steps, then a cascade; these sizes cover tail-only rows,
     # exact steps, chunk boundaries and cascade depth >= 4.
     _LASTDIM_SIZES = (2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 127, 128, 129, 383, 385, 1153, 4097, 2**17 + 3)
@@ -3351,26 +3352,30 @@ class TestReductionsDevice(TestCase):
     def _fsum_mean_m2(x):
         # Per-row mean and sum of squared deviations, from correctly rounded float64 sums.
         means, m2s = [], []
-        for row in x.double().tolist():
+        for row in x.cpu().double().tolist():
             mean = math.fsum(row) / len(row)
             means.append(mean)
             m2s.append(math.fsum((v - mean) ** 2 for v in row))
         return torch.tensor(means, dtype=torch.double), torch.tensor(m2s, dtype=torch.double)
 
-    @onlyCPU
     @dtypes(torch.float, torch.double, torch.bfloat16, torch.half)
     @parametrize("op", ["var", "std", "var_mean", "std_mean"])
     def test_var_std_lastdim_matches_float64(self, device, dtype, op):
         fn = getattr(torch, op)
-        # 0.5 ulp of output rounding; accumulation error (in double, or float for bfloat16/half)
-        # is far below the other 0.5 ulp.
-        rtol = 1e-13 if dtype == torch.double else torch.finfo(dtype).eps
-        acc_eps = torch.finfo(torch.float if dtype in (torch.bfloat16, torch.half) else torch.double).eps
-        gen = torch.Generator(device=device).manual_seed(0)
+        on_cpu = self.device_type == "cpu"
+        if on_cpu:
+            # 0.5 ulp of output rounding; accumulation error (in double, or float for bfloat16/half)
+            # is far below the other 0.5 ulp.
+            rtol = 1e-13 if dtype == torch.double else torch.finfo(dtype).eps
+            atol = 0
+            acc_eps = torch.finfo(torch.float if dtype in (torch.bfloat16, torch.half) else torch.double).eps
+        else:
+            rtol, atol = default_tolerances(dtype)
+        gen = torch.Generator().manual_seed(0)
         for n in self._LASTDIM_SIZES:
-            x = torch.randn(3, n, generator=gen, dtype=torch.double, device=device).to(dtype)
+            x = torch.randn(3, n, generator=gen, dtype=torch.double).to(device, dtype)
             ref_mean, ref_m2 = self._fsum_mean_m2(x)
-            mean_atol = 2 * math.log2(n) * acc_eps * x.abs().max().item()
+            mean_atol = 2 * math.log2(n) * acc_eps * x.abs().max().item() if on_cpu else atol
             for correction in (0, 1, 2.5):
                 if n <= correction:
                     continue
@@ -3379,9 +3384,9 @@ class TestReductionsDevice(TestCase):
                 ref = ref.sqrt() if op.startswith("std") else ref
                 msg = f"n={n} correction={correction}"
                 if op.endswith("_mean"):
-                    self.assertEqual(res[1].double(), ref_mean, rtol=rtol, atol=mean_atol, msg=msg)
+                    self.assertEqual(res[1].cpu().double(), ref_mean, rtol=rtol, atol=mean_atol, msg=msg)
                     res = res[0]
-                self.assertEqual(res.double(), ref, rtol=rtol, atol=0, msg=msg)
+                self.assertEqual(res.cpu().double(), ref, rtol=rtol, atol=atol, msg=msg)
 
     # Each case fails with float accumulators: (a) loses ~1e-4 relative, (b) overflows
     # m2 = 2**132 and (c) underflows the squares 2**-280.
@@ -3449,11 +3454,10 @@ class TestReductionsDevice(TestCase):
             self.assertEqual(var, torch.zeros(2, dtype=dtype, device=device), atol=0, rtol=0, msg=f"n={n}")
             self.assertEqual(mean, big[:, 0], atol=0, rtol=0, msg=f"n={n}")
 
-    @onlyCPU
     @dtypes(torch.float, torch.double)
     def test_var_std_lastdim_correction(self, device, dtype):
         x = make_tensor((4, 33), dtype=dtype, device=device)
-        array = x.double().cpu().numpy()
+        array = x.cpu().double().numpy()
         for correction, name in product((0, 1, 2.5, 32, 33, 40, -1), ("var", "std")):
             ref = torch.from_numpy(np.asarray(getattr(np, name)(array, axis=-1, ddof=correction))).to(dtype)
             res = getattr(torch, name)(x, dim=-1, correction=correction)
@@ -3469,12 +3473,13 @@ class TestReductionsDevice(TestCase):
             self.assertEqual(torch.var(rows, dim=-1, correction=correction), expected)
             self.assertEqual(torch.std(rows, dim=-1, correction=correction), expected)
 
-    # Every layout reduces the same contiguous rows, so results are bit-identical.
-    @onlyCPU
+    # On CPU every layout reduces the same contiguous rows, so results are bit-identical.
     @dtypes(torch.float, torch.bfloat16)
     def test_var_std_lastdim_layouts(self, device, dtype):
+        exact = self.device_type == "cpu"
+
         def check(a, b):
-            self.assertEqual(a, b, atol=0, rtol=0)
+            self.assertEqual(a, b, atol=0 if exact else None, rtol=0 if exact else None)
 
         x = make_tensor((12, 100), dtype=dtype, device=device)
         check(x[::2].var(-1), x[::2].contiguous().var(-1))
@@ -3488,9 +3493,11 @@ class TestReductionsDevice(TestCase):
 
         check(x.var(-1, keepdim=True).squeeze(-1), x.var(-1))
 
-        out = torch.empty(24, dtype=dtype, device=device)[::2]
-        torch.var(x, -1, out=out)
-        check(out, x.var(-1))
+        # MPS has no var.correction_out.
+        if self.device_type != "mps":
+            out = torch.empty(24, dtype=dtype, device=device)[::2]
+            torch.var(x, -1, out=out)
+            check(out, x.var(-1))
 
         check(torch.var_mean(x, -1)[0], x.var(-1))
         check(torch.std_mean(x, -1)[0], x.std(-1))
