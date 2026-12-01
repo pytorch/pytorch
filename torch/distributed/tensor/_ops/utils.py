@@ -453,21 +453,6 @@ def expand_to_full_mesh_op_strategy(
             _input_use_strided = input_spec.use_strided_shard_as_shard_order
             break
 
-    existing_layouts = [
-        (inp.strategies[0].output_spec.placements, inp.shape)
-        for inp in input_args_strategy
-    ]
-
-    def _has_existing_layout(shape: Sequence[int], spec: DTensorSpec) -> bool:
-        from torch.fx.experimental.symbolic_shapes import guard_or_false
-
-        return any(
-            placements == spec.placements
-            and len(shape) == len(existing_shape)
-            and all(guard_or_false(a == b) for a, b in zip(shape, existing_shape))
-            for placements, existing_shape in existing_layouts
-        )
-
     all_strategies = []
     # Track input placements if we skip strategies due to inplace placement mismatch
     blocking_inplace_input_placements: tuple[Placement, ...] | None = None
@@ -660,15 +645,15 @@ def expand_to_full_mesh_op_strategy(
             else:
                 raise RuntimeError("output spec is None")
 
-        # check all inputs are shardable. Ops that allow uneven sharding also
-        # accept a layout that an input already has, or that a same-shaped
-        # input already has (so redistributing copies an existing layout, e.g.
-        # a Replicate RHS joining a self with empty shards in an in-place op).
+        # check all inputs are shardable
         if not all(
             is_tensor_shardable(
                 inp.shape, s, allow_unbacked_sharding=allow_unbacked_sharding
             )
-            or (allow_uneven_sharding and _has_existing_layout(inp.shape, s))
+            or (
+                allow_uneven_sharding
+                and inp.strategies[0].output_spec.placements == s.placements
+            )
             for inp, s in zip(input_args_strategy, input_specs)
         ):
             continue
