@@ -22,9 +22,20 @@ from torch.testing._internal.common_utils import (
 )
 
 
-def force_ragged_in_subprocess(fn=None, *, cache_debug=False):
+AUTOMATIC_POLICY_SUPPORTED = (
+    PLATFORM_SUPPORTS_CUDNN_ATTENTION
+    and torch.cuda.get_device_capability()[0] == 9
+    and torch.backends.cudnn.version() >= 92500
+)
+
+
+def cudnn_sdpa_subprocess(fn=None, *, avoid_recompile="1", cache_debug=False):
     if fn is None:
-        return functools.partial(force_ragged_in_subprocess, cache_debug=cache_debug)
+        return functools.partial(
+            cudnn_sdpa_subprocess,
+            avoid_recompile=avoid_recompile,
+            cache_debug=cache_debug,
+        )
 
     @functools.wraps(fn)
     def wrapped(self, *args, **kwargs):
@@ -32,9 +43,12 @@ def force_ragged_in_subprocess(fn=None, *, cache_debug=False):
             return fn(self, *args, **kwargs)
         env = dict(
             os.environ,
-            TORCH_CUDNN_SDPA_AVOID_RECOMPILE="1",
             PYTORCH_CUDNN_SDPA_TEST_CHILD="1",
         )
+        if avoid_recompile is None:
+            env.pop("TORCH_CUDNN_SDPA_AVOID_RECOMPILE", None)
+        else:
+            env["TORCH_CUDNN_SDPA_AVOID_RECOMPILE"] = avoid_recompile
         if cache_debug:
             env["TORCH_CUDNN_SDPA_CACHE_DEBUG"] = "1"
         result = subprocess.run(
@@ -69,11 +83,12 @@ class TestCudnnSDPA(TestCase):
                 "cuDNN decode is disabled on this Blackwell/runtime combination"
             )
 
+    @parametrize("causal", [False, True])
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("gqa", [False, True])
     @parametrize("sq", [1, 129])
-    @force_ragged_in_subprocess
-    def test_packed_forward_backward(self, device, dtype, gqa, sq):
+    @cudnn_sdpa_subprocess
+    def test_packed_forward_backward(self, device, dtype, gqa, sq, causal):
         if sq == 1:
             self.check_decode_support(device)
         import torch.nn.functional as F
@@ -97,8 +112,12 @@ class TestCudnnSDPA(TestCase):
             ]
             refs = [t.detach().float().cpu().requires_grad_() for t in tensors]
             with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
-                actual = F.scaled_dot_product_attention(*tensors, enable_gqa=gqa)
-            expected = F.scaled_dot_product_attention(*refs, enable_gqa=gqa)
+                actual = F.scaled_dot_product_attention(
+                    *tensors, enable_gqa=gqa, is_causal=causal
+                )
+            expected = F.scaled_dot_product_attention(
+                *refs, enable_gqa=gqa, is_causal=causal
+            )
             self.assertEqual(
                 actual.float().cpu(), expected, atol=forward_tol, rtol=forward_tol
             )
@@ -113,7 +132,7 @@ class TestCudnnSDPA(TestCase):
                     rtol=backward_tol,
                 )
 
-    @force_ragged_in_subprocess
+    @cudnn_sdpa_subprocess
     def test_dropout_uses_dense_contract(self, device):
         from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -139,7 +158,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("heads", [1, 4])
     @parametrize("sq", [1, 129])
-    @force_ragged_in_subprocess
+    @cudnn_sdpa_subprocess
     def test_lse_meta_layout(self, device, heads, sq):
         if sq == 1:
             self.check_decode_support(device)
@@ -166,7 +185,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("layout", ["packed", "capacity"])
     @parametrize("backend", ["aot_eager", "inductor"])
-    @force_ragged_in_subprocess
+    @cudnn_sdpa_subprocess
     def test_compiled_training(self, device, backend, layout):
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -208,7 +227,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("gqa", [False, True])
     @parametrize("training", [False, True])
-    @force_ragged_in_subprocess(cache_debug=True)
+    @cudnn_sdpa_subprocess(cache_debug=True)
     def test_bucket_cache_reuse(self, device, training, gqa):
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -243,7 +262,7 @@ class TestCudnnSDPA(TestCase):
             self.assertNotIn("size=2", messages)
 
     @parametrize("value_dim", [64, 128])
-    @force_ragged_in_subprocess
+    @cudnn_sdpa_subprocess
     def test_gqa_decode_inference(self, device, value_dim):
         self.check_decode_support(device)
         import torch.nn.functional as F
@@ -266,7 +285,7 @@ class TestCudnnSDPA(TestCase):
     @parametrize("layout", ["packed", "bhsd", "capacity"])
     @parametrize("kind", ["bias", "fp32", "boolean", "key_padding", "fully_masked"])
     @parametrize("gqa", [False, True])
-    @force_ragged_in_subprocess
+    @cudnn_sdpa_subprocess
     def test_masked_forward_backward(self, device, kind, gqa, layout):
         dtype = torch.float16
         import torch.nn.functional as F
@@ -382,7 +401,7 @@ class TestCudnnSDPA(TestCase):
 
     @parametrize("layout", ["bhsd", "capacity", "mixed"])
     @parametrize("gqa", [False, True])
-    @force_ragged_in_subprocess(cache_debug=True)
+    @cudnn_sdpa_subprocess(cache_debug=True)
     def test_layout_cache_reuse(self, device, layout, gqa):
         import torch.nn.functional as F
         from torch.nn.attention import sdpa_kernel, SDPBackend
@@ -413,8 +432,85 @@ class TestCudnnSDPA(TestCase):
             self.assertIn("size=1 hits=2 misses=1", messages)
             self.assertNotIn("size=2", messages)
 
+    def run_automatic_policy(self, device, dynamic, layout, mask, gqa, training):
+        import torch.nn.functional as F
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            for i in range(6):
+                sq, sk = (129 + i, 257 + i) if dynamic else (129, 257)
+                tensors = []
+                for length, heads in (
+                    (sq, 4),
+                    (sk, 2 if gqa else 4),
+                    (sk, 2 if gqa else 4),
+                ):
+                    t = torch.randn(
+                        2, length, heads, 64, device=device, dtype=torch.float16
+                    ).transpose(1, 2)
+                    t = t if layout == "packed" else t.contiguous()
+                    tensors.append(t.detach().requires_grad_(training))
+                bias = None
+                if mask == "boolean":
+                    bias = torch.rand(2, 1, 1, sk, device=device) > 0.25
+                    bias[..., 0] = True
+                elif mask == "fp32":
+                    bias = torch.randn(1, 4, sq, sk, device=device) * 0.2
+                with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                    actual = F.scaled_dot_product_attention(
+                        *tensors, attn_mask=bias, enable_gqa=gqa
+                    )
+                refs = [
+                    t.detach().float().cpu().requires_grad_(training) for t in tensors
+                ]
+                with sdpa_kernel(SDPBackend.MATH):
+                    expected = F.scaled_dot_product_attention(
+                        *refs,
+                        attn_mask=None if bias is None else bias.cpu(),
+                        enable_gqa=gqa,
+                    )
+                self.assertEqual(actual.float().cpu(), expected, atol=0.005, rtol=0.005)
+                if training:
+                    grad = torch.randn_like(actual)
+                    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                        actual.backward(grad)
+                    expected.backward(grad.float().cpu())
+                    for t, ref in zip(tensors, refs):
+                        self.assertEqual(
+                            t.grad.float().cpu(), ref.grad, atol=0.01, rtol=0.01
+                        )
+            torch.cuda.synchronize(device)
+        return "\n".join(str(w.message) for w in recorded)
+
+    @parametrize("layout", ["packed", "bhsd"])
+    @parametrize("mask", ["none", "boolean", "fp32"])
+    @parametrize("gqa", [False, True])
+    @parametrize("training", [False, True])
+    @unittest.skipUnless(
+        AUTOMATIC_POLICY_SUPPORTED, "Automatic policy is scoped to SM90 and cuDNN 9.25+"
+    )
+    @cudnn_sdpa_subprocess(avoid_recompile=None, cache_debug=True)
+    def test_automatic_bucket_policy(self, device, layout, mask, gqa, training):
+        messages = self.run_automatic_policy(device, True, layout, mask, gqa, training)
+        if layout == "bhsd" and gqa:
+            self.assertIn("size=5 hits=0 misses=6", messages)
+        else:
+            self.assertIn("size=4 hits=2 misses=7", messages)
+
+    @parametrize("training", [False, True])
+    @unittest.skipUnless(
+        AUTOMATIC_POLICY_SUPPORTED, "Automatic policy is scoped to SM90 and cuDNN 9.25+"
+    )
+    @cudnn_sdpa_subprocess(avoid_recompile=None, cache_debug=True)
+    def test_automatic_keeps_exact_plans(self, device, training):
+        messages = self.run_automatic_policy(
+            device, False, "packed", "none", False, training
+        )
+        self.assertIn("size=1 hits=5 misses=1", messages)
+
     @parametrize("kind", ["bias", "key_padding"])
-    @force_ragged_in_subprocess(cache_debug=True)
+    @cudnn_sdpa_subprocess(cache_debug=True)
     def test_mask_layout_cache_reuse(self, device, kind):
         import torch.nn.functional as F
 
