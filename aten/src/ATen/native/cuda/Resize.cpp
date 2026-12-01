@@ -88,8 +88,7 @@ void resize_bytes_cuda_with_addr(
       addr != nullptr,
       "_resize_with_addr_ expects a non-null addr when size is non-zero");
   TORCH_CHECK(
-      current_cuda_allocator_for(storage) ==
-          c10::cuda::CUDACachingAllocator::get(),
+      allocator == c10::cuda::CUDACachingAllocator::get(),
       "_resize_with_addr_ only supports storages allocated by the current CUDA caching allocator");
 
   c10::Device device = storage->device();
