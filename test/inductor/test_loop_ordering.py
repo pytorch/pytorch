@@ -2440,6 +2440,45 @@ class TestTiling(TestCase):
         self.assertEqual(res, foo(x, y))
         self.assertGreater(counters["inductor"].pop("coalesce_analysis_failed"), 0)
 
+    @parametrize("transpose", (False, True))
+    def test_reduction_tiles_pointwise_var_coalesced_against_r(self, transpose):
+        # The sum loads along d2, which merges with d0 into x as `x % 313`. With the
+        # transpose fused, the kernel also stores along r, so d2 gets its own tile.
+        def f(x):
+            out = x.sum(1)
+            return (out, x.permute(2, 0, 1).contiguous()) if transpose else out
+
+        x = torch.randn(16, 64, 313, device=GPU_TYPE)
+        out, (code,) = run_and_get_code(torch.compile(f), x)
+        self.assertEqual(out, f(x))
+        self.assertEqual(code.count("@triton.jit"), 1)
+        if transpose:
+            FileCheck().check("ynumel = 16").check("xnumel = 313").run(code)
+        else:
+            FileCheck().check_not("ynumel").run(code)
+
+    def test_unmergeable_vars_skip_size_one(self):
+        from torch._inductor.tiling_utils import (
+            find_unmergeable_vars,
+            FusedNormalizedReadsWrites,
+        )
+
+        a, b, c, s0, s1 = sympy.symbols("a b c s0 s1", integer=True, positive=True)
+
+        def unmergeable(addr):
+            rw = FusedNormalizedReadsWrites(
+                index_vars=OrderedSet([a, b, c]),
+                reduce_vars=OrderedSet(),
+                reads={addr: OrderedSet(["buf0"])},
+                writes={},
+                var_ranges={a: s0, b: 1, c: s1},
+            )
+            return find_unmergeable_vars(rw)
+
+        # b is always 0, so a and c merge despite b's coefficient
+        self.assertEqual(unmergeable(s1 * a + 7 * b + c), OrderedSet())
+        self.assertEqual(unmergeable(2 * s1 * a + c), OrderedSet([c]))
+
 
 class TestSplitIterationRanges(MockSchedulerTest):
     """Unit tests for SIMDKernel._split_iteration_ranges."""
