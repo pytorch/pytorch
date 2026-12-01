@@ -56,14 +56,20 @@ class MultiKernelState:
 
         kernels = multi_kernel.kernels
         kernel_names = tuple(k.kernel_name for k in kernels)
-        key = (type(multi_kernel), kernel_names)
-        if key in self.subkernel_to_kernel_name:
-            return self.subkernel_to_kernel_name[key]
+        # The same sub-kernels can serve call sites with different shape keys.
+        shape_keys = (
+            tuple(multi_kernel.kernel_shape_keys)
+            if isinstance(multi_kernel, SizeHintMultiKernel)
+            else None
+        )
+        dedup_key = (type(multi_kernel), kernel_names, shape_keys)
+        if dedup_key in self.subkernel_to_kernel_name:
+            return self.subkernel_to_kernel_name[dedup_key]
 
         # name the multi kernel based on the first kernel
         multi_kernel_name = f"multi_kernel_{self._root._num_names}"
         self._root._num_names += 1
-        self.subkernel_to_kernel_name[key] = multi_kernel_name
+        self.subkernel_to_kernel_name[dedup_key] = multi_kernel_name
 
         if V.graph.cpp_wrapper and not config.triton.autotune_at_compile_time:
             # we should not generate any python code for multi-kernel during
@@ -588,6 +594,9 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
 
     e.g. matmul([s0, s1], [s1, s2]) with size-hints [64, 256] only generates 2 kernels,
     based on tuning shapes ([64, 64], [64, 64]) and ([256, 256], [256, 256])
+
+    Triton pointwise and reduction kernels with one dynamic symbol use it too, keyed by
+    their tensor argument shapes with that symbol set to each hint.
     """
 
     def __init__(self, kernels):
@@ -602,11 +611,6 @@ class SizeHintMultiKernel(DispatchedMultiKernel):
     def write_dispatcher(
         self, buf: IndentedBuffer, name: str, kernel_names: tuple[str, ...]
     ) -> None:
-        # Prevent circular import
-        from ..select_algorithm import TritonTemplateKernel
-
-        if not isinstance(self.kernels[0], TritonTemplateKernel):
-            raise AssertionError("expected kernels[0] to be a TritonTemplateKernel")
         buf.writeline(f"{name} = async_compile.size_hint_multi_kernel({name!r}, {{")
         with buf.indent():
             for shape_key, kernel_name in zip(self.kernel_shape_keys, kernel_names):
@@ -625,84 +629,81 @@ class SizeHintMultiKernelCall(MultiKernelCall):
     def __init__(self, multi_kernel_name, kernels, arg_index):
         super().__init__(multi_kernel_name, list(kernels.values()), arg_index)
         self._kernel_hints = list(kernels.keys())
+        non_none = [h for h in self._kernel_hints if h is not None]
+        self._varying_coords = tuple(
+            (t, d)
+            for t in range(min((len(h) for h in non_none), default=0))
+            for d in range(min((len(h[t]) for h in non_none), default=0))
+            if len(non_none) >= 2
+            and any(h[t][d] != non_none[0][t][d] for h in non_none[1:])
+        )
+        hint_logs = tuple(
+            None
+            if key is None
+            else tuple(
+                math.log2(key[t][d]) if key[t][d] > 0 else -1.0
+                for t, d in self._varying_coords
+            )
+            for key in self._kernel_hints
+        )
+        default_kernel = next(
+            (i for i, k in enumerate(self._kernel_hints) if k is not None), 0
+        )
 
-        # Caches results for unique shapes.
-        self._shape_cache = {}
+        # Bounded cache keyed only on dims that vary across hints; closure avoids a self cycle.
+        @functools.lru_cache(maxsize=1024)
+        def pick(key: tuple[int, ...]) -> int:
+            rlogs = [math.log2(x) if x > 0 else -1.0 for x in key]
+            return min(
+                (
+                    (sum(abs(lx - ly) for lx, ly in zip(rlogs, hlogs)), i)
+                    for i, hlogs in enumerate(hint_logs)
+                    if hlogs is not None
+                ),
+                default=(0.0, default_kernel),
+            )[1]
 
-    def _get_shape_cache_key(self, *args, **kwargs):
-        """
-        Generate a cache key based on tensor shapes for shape-specialized dispatch.
-        """
-        shapes = []
-        for arg in args:
-            if hasattr(arg, "shape"):
-                shapes.append(tuple(arg.shape))
-        return tuple(shapes)
+        self._pick = pick
+        self._runs: tuple[Any, ...] | None = None
+        self._varying_arg_dims: tuple[tuple[int, int], ...] = ()
+        self._identity_args = False
 
-    def _get_cached_shape_choice(self, cache_key):
-        """
-        Get cached kernel choice for a specific shape.
-        """
-        return self._shape_cache.get(cache_key)
-
-    def _cache_shape_choice(self, cache_key, kernel_idx):
-        """
-        Cache kernel choice for a specific shape.
-        """
-        self._shape_cache[cache_key] = kernel_idx
-
-    def _dist_heuristic(self, k1, k2):
-        """
-        log2 L1 distance heuristic for kernel selection.
-        """
-
-        def dist(x, y):
-            lx = math.log2(x) if x > 0 else -1
-            ly = math.log2(y) if y > 0 else -1
-            return abs(lx - ly)
-
-        out = 0
-        for s1, s2 in zip(k1, k2):
-            out += sum(dist(x, y) for x, y in zip(s1, s2))
-        return out
+    def load_cache(self):
+        # The pick is made per shape in run(). Hashing the sub-kernels here also fails
+        # for kernels loaded from the FX graph cache, whose JITFunction has no hash lock.
+        pass
 
     def run(self, *args, **kwargs):
-        cache_key = self._get_shape_cache_key(*args, **kwargs)
-        cached_choice = self._get_cached_shape_choice(cache_key)
-        if cached_choice is not None:
-            self.picked_kernel = cached_choice
-            log.debug(
-                "using cached shape-specialized choice %dth sub-kernel in %s. Cache key: %s",
-                self.picked_kernel,
-                [k.inductor_meta.get("kernel_name") for k in self.kernels],
-                cache_key,
+        runs = self._runs
+        if runs is None:
+            runs = self._runs = tuple(k.run for k in self.kernels)
+            tensor_pos = [i for i, a in enumerate(args) if hasattr(a, "shape")]
+            self._varying_arg_dims = tuple(
+                (tensor_pos[t], d)
+                for t, d in self._varying_coords
+                if t < len(tensor_pos)
             )
-        else:
-            self._select_kernel_by_shape(*args, **kwargs)
+            n = len(args)
+            self._identity_args = (
+                hasattr(V.graph, "cpp_wrapper") and V.graph.cpp_wrapper
+            ) or all(
+                len(slices) == 1 and slices[0] == slice(0, n)
+                for slices in self.arg_index.values()
+            )
 
+        picked = self._pick(
+            tuple([args[p].shape[d] for p, d in self._varying_arg_dims])
+        )
+        # pyrefly: ignore [bad-assignment]
+        self.picked_kernel = picked
         if not self._recorded:
             self._recorded = True
-            picked_kernel_name = self.kernels[self.picked_kernel].inductor_meta.get(
-                "kernel_name"
-            )
+            picked_kernel_name = self.kernels[picked].inductor_meta.get("kernel_name")
             if picked_kernel_name is None:
                 raise AssertionError("expected picked_kernel_name to not be None")
             self.record_choice(self.multi_kernel_name, picked_kernel_name)
 
-        run = self.kernels[self.picked_kernel].run  # type: ignore[method-assign]
-        filtered_args = self._get_filtered_args(args, self.picked_kernel)
-        run(*filtered_args, **kwargs)
-
-    def _select_kernel_by_shape(self, *args, **kwargs):
-        """
-        Benchmark kernels for a particular shape and return the
-        best kernel for this shape.
-        """
-        shape_key = self._get_shape_cache_key(*args, **kwargs)
-        dists = [
-            self._dist_heuristic(shape_key, key) if key is not None else 2**62
-            for key in self._kernel_hints
-        ]
-        # pyrefly: ignore [bad-assignment]
-        self.picked_kernel = dists.index(min(dists))
-        self._cache_shape_choice(shape_key, self.picked_kernel)
+        if self._identity_args:
+            runs[picked](*args, **kwargs)
+        else:
+            runs[picked](*self._get_filtered_args(args, picked), **kwargs)
