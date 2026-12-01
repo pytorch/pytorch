@@ -1738,13 +1738,30 @@ class CachingAutotuner(KernelInterface):
         # Clone (or CPU-snapshot) the mutated args once, outside the timed call.
         # Doing it per call timed the copies too, and for an in-place kernel the
         # copies can dwarf the kernel, making the config ranking noise. Repeated
-        # launches on one clone time the same; snapshots are restored once, below.
-        cloned_args, cloned_kwargs = self.maybe_clone_args(cpu_copies, *args, **kwargs)
+        # launches on one clone see drifting values, which is harmless for float
+        # data. A mutated integer buffer may also be used as an index and drift out
+        # of bounds, so then we keep a fresh clone (and restore) per launch.
+        clone_per_launch = any(
+            isinstance(arg, torch.Tensor)
+            and not (arg.is_floating_point() or arg.is_complex())
+            for name, arg in itertools.chain(
+                zip(self.fn.arg_names, args), kwargs.items()
+            )
+            if name in self.mutated_arg_names
+        )
+        bench_clone = (
+            None
+            if clone_per_launch
+            else self.maybe_clone_args(cpu_copies, *args, **kwargs)
+        )
 
         def kernel_call():
             # Resolve the raw stream at call time rather than at closure-creation
             # time so that CUDA graph capture on a different stream works correctly.
             stream = device_interface.get_raw_stream(device_interface.current_device())
+            cloned_args, cloned_kwargs = bench_clone or self.maybe_clone_args(
+                cpu_copies, *args, **kwargs
+            )
             kernel_name = self.inductor_meta.get("kernel_name", "triton kernel")
             # reset to zero before evaluating any config
             self.reset_to_zero_args(*args, **kwargs)
@@ -1793,6 +1810,8 @@ class CachingAutotuner(KernelInterface):
                         launcher.config.kwargs,
                     )
                     raise
+            if clone_per_launch:
+                self.restore_args_from_cpu(cpu_copies)
 
         try:
             # only use profiler when not already in a profiler instance

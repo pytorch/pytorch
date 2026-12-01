@@ -1988,11 +1988,14 @@ class TestArgumentCloneAndRestore(TestCase):
 
         self._do_test(arg)
 
+    @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
     @config.patch(force_disable_caches=True)
     def test_bench_clones_mutated_args_once(self):
         """
-        Benchmarking an in-place kernel clones its mutated args once per config,
-        outside the timed call, and still leaves the real args untouched.
+        Benchmarking an in-place kernel clones its mutated float args once per
+        config, outside the timed call. Mutated integer args, which may be used
+        as indices, are still cloned per launch. Either way the real args are
+        mutated exactly once.
         """
         clones_per_bench = []
         counting = []
@@ -2017,16 +2020,21 @@ class TestArgumentCloneAndRestore(TestCase):
             x.mul_(2)
             return x
 
-        x = torch.randn(1 << 20, device=GPU_TYPE)
-        expected = x * 2
-        with (
-            patch.object(CachingAutotuner, "bench", bench),
-            patch.object(CachingAutotuner, "maybe_clone_args", maybe_clone_args),
-        ):
-            torch.compile(f)(x)
-        self.assertTrue(clones_per_bench)
-        self.assertEqual(clones_per_bench, [1] * len(clones_per_bench))
-        self.assertEqual(x, expected)
+        for dtype in (torch.float32, torch.int64):
+            clones_per_bench.clear()
+            x = torch.randint(-8, 8, (1 << 20,), device=GPU_TYPE).to(dtype)
+            expected = x * 2
+            with (
+                patch.object(CachingAutotuner, "bench", bench),
+                patch.object(CachingAutotuner, "maybe_clone_args", maybe_clone_args),
+            ):
+                torch.compile(f)(x)
+            self.assertTrue(clones_per_bench)
+            if dtype.is_floating_point:
+                self.assertEqual(clones_per_bench, [1] * len(clones_per_bench))
+            else:
+                self.assertTrue(all(n > 1 for n in clones_per_bench))
+            self.assertEqual(x, expected)
 
 
 class TestDumpLaunchTensors(TestCase):
