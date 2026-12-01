@@ -33,7 +33,10 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     ops,
 )
-from torch.testing._internal.common_methods_invocations import op_db
+from torch.testing._internal.common_methods_invocations import (
+    foreach_binary_op_db,
+    op_db,
+)
 from torch.testing._internal.common_utils import (
     decorateIf,
     dtype_name,
@@ -472,6 +475,33 @@ class StrictNumericsConfigTest(TestCase):
         )
 
 
+def _compile_without_decompositions(gm, inputs):
+    from torch._inductor.compile_fx import compile_fx
+
+    return compile_fx(gm, inputs, decompositions={})
+
+
+class StrictNumericsFallbackTest(StrictNumericsTestCase):
+    @ops(
+        [op for op in op_db if op.name in ("fmin", "fmax")],
+        allowed_dtypes=(torch.float32,),
+    )
+    @parametrize("numerics", NUMERICS_MODES)
+    def test_without_decompositions(self, device, dtype, op, numerics):
+        x = specials(dtype, device)
+        self.check_strict(
+            op.op,
+            (x, x.roll(1)),
+            numerics=numerics,
+            backend=_compile_without_decompositions,
+        )
+
+
+instantiate_device_type_tests(
+    StrictNumericsFallbackTest, globals(), only_for=("cpu", "cuda")
+)
+
+
 def _clamp_mixed_tensor_dtypes(p, x, lo, hi):
     if p.op == "clamp":
         return torch.clamp(x, lo, hi)
@@ -651,6 +681,114 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
+    @ops(
+        [
+            op
+            for op in foreach_binary_op_db
+            if op.name in ("_foreach_minimum", "_foreach_maximum")
+        ],
+        allowed_dtypes=HALF_DTYPES,
+    )
+    def test_foreach_min_max_opmath(self, device, dtype, op):
+        x = specials(dtype, device)
+        self.check_strict(
+            lambda x, y: op.op([x], [y])[0],
+            (x, torch.ones_like(x)),
+            numerics="strict_pointwise",
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_min_max_specials(self, device, dtype, op, numerics, upcast):
+        x = specials(dtype, device)
+        self.check_strict(
+            op.op,
+            (x[:, None], x[None, :]),
+            numerics=numerics,
+            upcast=upcast,
+            code=("@triton.jit",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("mixed", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_cpu_scalar(self, device, dtype, op, upcast, mixed, scalar_input):
+        mixed_dtypes = {
+            torch.float16: torch.float32,
+            torch.bfloat16: torch.float32,
+            torch.float32: torch.float16,
+            torch.float64: torch.float32,
+        }
+        x = specials(dtype, device)
+        if scalar_input:
+            x = x[-4]  # Signaling NaN.
+        bounds = specials(mixed_dtypes[dtype] if mixed else dtype, "cpu")
+        self.check_strict(
+            lambda x, bound: (op.op(x, bound), op.op(bound, x)),
+            *[(x, bound) for bound in (bounds[0], *bounds)],
+            numerics="strict_pointwise",
+            upcast=upcast,
+            # Every Inductor wrapper defines call(); the old test required code.
+            code=("def call(",),
+            not_code=("aten.view.dtype(",),
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("upcast", (False, True))
+    @parametrize("scalar_input", (False, True))
+    def test_min_max_mixed_dtype(self, device, dtype, op, upcast, scalar_input):
+        b = specials(torch.float64, device)
+        self.check_strict(
+            lambda a, b: (op.op(a, b), op.op(b, a)),
+            (specials(dtype, device)[:, None], b[-4] if scalar_input else b[None, :]),
+            numerics="strict_pointwise",
+            upcast=upcast,
+        )
+
+    @ops(
+        [op for op in op_db if op.name in ("minimum", "maximum", "fmin", "fmax")],
+        allowed_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+    )
+    @parametrize("compute_dtype", (torch.float32, torch.float64))
+    @parametrize("upcast", (False, True))
+    @parametrize("shared", (False, True))
+    def test_min_max_casts(self, device, dtype, op, compute_dtype, upcast, shared):
+        x = specials(dtype, device)
+
+        def fn(a, b):
+            aa, bb = a.to(compute_dtype), b.to(compute_dtype)
+            high = op.op(aa, bb)
+            result = high.to(dtype)
+            if shared:
+                return result, op.op(a, b), high, aa, bb, aa + 1
+            return (result,)
+
+        options = {
+            "numerics": "strict_pointwise",
+            "triton.codegen_upcast_to_fp32": upcast,
+        }
+        if shared:
+            a, b = x.repeat_interleave(x.numel()), x.repeat(x.numel())
+        else:
+            a, b = x[:, None], x[None, :]
+        result, codes = run_and_get_code(
+            torch.compile(fn, fullgraph=True, options=options), a, b
+        )
+        if shared:
+            self.assertEqual(sum(code.count("@triton.jit") for code in codes), 1)
+        assert_strict_equal(result, fn(a, b))
+
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
         allowed_dtypes=(*FLOAT_DTYPES, torch.int64),
@@ -1610,19 +1748,12 @@ POINTWISE_XFAIL = frozenset(
         ("div_floor_rounding", "bfloat16"),
         ("div_floor_rounding", "float16"),
         ("div_floor_rounding", "float32"),
-        ("double", "float16"),
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
         ("floor_divide", "bfloat16"),
         ("floor_divide", "float16"),
         ("floor_divide", "float32"),
-        ("fmax", "bfloat16"),
-        ("fmax", "float16"),
-        ("fmax", "float32"),
-        ("fmin", "bfloat16"),
-        ("fmin", "float16"),
-        ("fmin", "float32"),
         ("frexp", "bfloat16"),
         ("frexp", "float16"),
         ("frexp", "float32"),
@@ -1636,18 +1767,6 @@ POINTWISE_XFAIL = frozenset(
         ("logaddexp2", "bfloat16"),
         ("logaddexp2", "float16"),
         ("logaddexp2", "float32"),
-        ("max_binary", "bfloat16"),
-        ("max_binary", "float16"),
-        ("max_binary", "float32"),
-        ("maximum", "bfloat16"),
-        ("maximum", "float16"),
-        ("maximum", "float32"),
-        ("min_binary", "bfloat16"),
-        ("min_binary", "float16"),
-        ("min_binary", "float32"),
-        ("minimum", "bfloat16"),
-        ("minimum", "float16"),
-        ("minimum", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -1681,8 +1800,6 @@ POINTWISE_XFAIL = frozenset(
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
-        ("special_entr", "bfloat16"),
-        ("special_entr", "float16"),
         ("special_erfcx", "float32"),
         ("special_i1", "bfloat16"),
         ("special_i1", "float16"),
@@ -1690,13 +1807,9 @@ POINTWISE_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("special_xlog1py", "bfloat16"),
-        ("special_xlog1py", "float16"),
         ("sub", "bfloat16"),
         ("sub", "float16"),
         ("sub", "float32"),
-        ("xlogy", "bfloat16"),
-        ("xlogy", "float16"),
     }
 )
 
