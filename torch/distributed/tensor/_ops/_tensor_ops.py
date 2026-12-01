@@ -88,7 +88,13 @@ def fill_single_dim_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     """Every rank writes the same value, so only idempotent reductions pass through.
 
-    A pending Partial("sum") would reduce to world_size * value.
+    Valid single-dim strategies (input -> output):
+      S(d)    -> S(d)     for every dim d
+      P(avg)  -> P(avg)
+      P(min)  -> P(min)
+      P(max)  -> P(max)
+
+    P(sum) is excluded: it would reduce to world_size * value.
     """
     input_meta = cast(TensorMeta, args_schema[0])
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
@@ -111,7 +117,9 @@ def view_dtype_single_dim_strategy(
 ) -> list[list[Placement | _ShardingPlaceholder]]:
     """Reinterpreting bits does not commute with any reduction.
 
-    Partial placements pass through only when the dtype is unchanged.
+    Valid single-dim strategies (input -> output):
+      S(d) -> S(d)        for every dim d
+      P(x) -> P(x)        for x in sum/avg/min/max, only if dtype is unchanged
     """
     input_meta = cast(TensorMeta, args_schema[0])
     strategies: list[list[Placement | _ShardingPlaceholder]] = [
