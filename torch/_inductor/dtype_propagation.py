@@ -297,24 +297,12 @@ class DtypePropagationOpsHandler:
         return promote_types([x])
 
     @staticmethod
-    def cuda_pointwise_unrolled(
+    def cuda_pointwise(
         index,
         numel,
         contiguous,
         *,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ) -> torch.dtype:
-        return torch.bool
-
-    @staticmethod
-    def cuda_pointwise_vectorized(
-        index,
-        numel,
-        contiguous,
-        *,
+        vectorized,
         alignments,
         itemsize=8,
         vectorized_tail=False,
