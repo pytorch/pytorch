@@ -27,7 +27,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     xfailIf,
 )
-from torch.testing._internal.inductor_utils import HAS_CPU, HAS_GPU, requires_triton
+from torch.testing._internal.inductor_utils import HAS_CPU, HAS_CUDA_AND_TRITON, HAS_GPU
 from torch.utils._triton import (
     has_triton_stable_tma_api,
     has_triton_tensor_descriptor_host_tma,
@@ -181,7 +181,7 @@ class BaseLookupTableTest(TestCase):
         return config
 
 
-@unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
+@unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA + Triton not available")
 @instantiate_parametrized_tests
 class TestLookupTable(BaseLookupTableTest):
     """Consolidated tests for lookup table functionality"""
@@ -865,8 +865,7 @@ class BaseE2ELookupTableTest(BaseLookupTableTest):
         return SimpleMatmul()
 
 
-@unittest.skipIf(not torch.cuda.is_available(), "CUDA not available")
-@requires_triton()
+@unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA + Triton not available")
 @instantiate_parametrized_tests
 class TestLookupTableE2E(BaseE2ELookupTableTest):
     """E2E tests for lookup table functionality"""
