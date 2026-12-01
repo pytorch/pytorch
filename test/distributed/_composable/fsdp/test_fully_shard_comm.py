@@ -32,6 +32,7 @@ from torch.distributed.fsdp import (
     fully_shard,
     MixedPrecisionPolicy,
     OffloadPolicy,
+    share_comm_ctx,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
@@ -2032,6 +2033,36 @@ class TestFullyShardPrefetch(FSDPTest):
             with patch_unshard(unshard_with_record):
                 loss.backward()
             self.assertEqual(sharded_unshards, [])
+
+    @skip_if_lt_x_gpu(2)
+    def test_backward_prefetch_shared_comm_ctx_interleaved_roots(self):
+        # Two FSDP roots sharing a comm_ctx (e.g. interleaved pipeline stages):
+        # finishing one root's backward must not clear the shared
+        # post_forward_order while the other root still has pending backwards.
+        dim = 8
+        roots = []
+        for _ in range(2):
+            root = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
+            for layer in root:
+                fully_shard(layer, reshard_after_forward=False)
+            fully_shard(root, reshard_after_forward=False)
+            roots.append(root)
+        share_comm_ctx(roots)
+        for root in roots:
+            root._get_fsdp_state()._lazy_init()
+        comm_ctx = roots[0]._get_fsdp_state()._comm_ctx
+
+        inp = torch.randn((4, dim), device=device.type)
+        for root in roots:
+            root.set_is_last_backward(False)
+        out_a = roots[0](inp)
+        out_b = roots[1](inp)
+
+        out_b.sum().backward()
+        self.assertGreater(len(comm_ctx.post_forward_order), 0)
+
+        out_a.sum().backward()
+        self.assertEqual(len(comm_ctx.post_forward_order), 0)
 
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_backward_prefetch(self):
