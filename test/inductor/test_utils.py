@@ -2096,7 +2096,7 @@ class TestHasTriton(TestCase):
             self._run_for_device("hpu:1", _ZeroArg)
 
     def test_has_triton_cache_clear_reprobes_every_interface(self):
-        # has_triton() holds the only cache on its path: clearing it alone
+        # _devices_supporting_triton() holds the only cache on its path: clearing it alone
         # re-evaluates every interface through the uncached per-interface rule.
         class _Toggling(DeviceInterface):
             answers = {"capable": True}

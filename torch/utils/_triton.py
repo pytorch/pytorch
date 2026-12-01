@@ -296,7 +296,7 @@ def _interface_has_triton(
     only TritonUnavailableError is caught, so unexpected probe errors rise.
     ``is_available()`` takes no device; probes take none process-wide and the
     device positionally, so contract-breaking overrides fail loudly. Nothing
-    here is cached: has_triton.cache_clear() re-probes every interface.
+    here is cached: _devices_supporting_triton.cache_clear() re-probes every interface.
     """
     if not device_interface.is_available():
         return False
@@ -406,6 +406,9 @@ def has_triton(*, include_cpu: bool = False) -> bool:
     explicitly include CPU.
     """
     return len(devices_supporting_triton(include_cpu=include_cpu)) > 0
+
+
+has_triton.cache_clear = _devices_supporting_triton.cache_clear  # type: ignore[attr-defined]
 
 
 @functools.cache
