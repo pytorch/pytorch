@@ -309,6 +309,8 @@ register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
+    eager_guard: _OpCondFn | None = None,
+    installation: DeferredInstallation | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None
@@ -320,6 +322,8 @@ Register a given implementation to a library.
 * `dispatch_key`: typically `"CPU"` or `"CUDA"` (or any other backend key).
 * `cond`: predicate choosing when `impl` applies. May be `None` if `unconditional_override=True`, in which case a trivially-true predicate is substituted.
 * `impl`: implementation callable; its signature matches the aten op.
+* `eager_guard`: optional check; see [Eager compatibility checks](#eager-compatibility-checks-eager_guard).
+* `installation`: shared readiness policy; see [Deferred Installation](#deferred-installation).
 * `unconditional_override`: apply `impl` to every call, bypassing the cond check.
 
 For full argument details see the docstring for `register_op_override` in [registry.py](registry.py).
