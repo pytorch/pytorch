@@ -24,6 +24,10 @@ using namespace libkineto;
   (PTI_VERSION_MAJOR > MAJOR ||            \
    (PTI_VERSION_MAJOR == MAJOR && PTI_VERSION_MINOR >= MINOR))
 
+static_assert(
+    PTI_VERSION_AT_LEAST(1, 1),
+    "The XPU profiler plugin needs PTI 1.1 or newer");
+
 void XPUPTI_CALL(
     pti_result errCode,
     std::string_view message = "",
