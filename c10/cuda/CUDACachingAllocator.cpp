@@ -3518,15 +3518,16 @@ class DeviceCachingAllocator {
     return pp->use_count;
   }
 
-  // The pool get_pool would place an allocation on `stream` in, or {0, 0}.
-  MempoolId_t getAllocationPool(cudaStream_t stream) {
+  // Whether get_pool would place an allocation on `stream` in the private
+  // pool `mempool_id`.
+  bool wouldAllocateToPool(cudaStream_t stream, MempoolId_t mempool_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     for (auto& [pool_id, scope] : std::views::reverse(allocation_scopes_)) {
       if (scope(stream)) {
-        return pool_id;
+        return pool_id == mempool_id;
       }
     }
-    return {0, 0};
+    return false;
   }
 
   void addPeerAccess(c10::DeviceIndex dev_to_access) {
@@ -5689,10 +5690,13 @@ class NativeCachingAllocator : public CUDAAllocator {
     return device_allocator[device]->getPoolUseCount(std::move(mempool_id));
   }
 
-  MempoolId_t getAllocationPool(c10::DeviceIndex device, cudaStream_t stream)
-      override {
+  bool wouldAllocateToPool(
+      c10::DeviceIndex device,
+      cudaStream_t stream,
+      MempoolId_t mempool_id) override {
     assertValidDevice(device);
-    return device_allocator[device]->getAllocationPool(stream);
+    return device_allocator[device]->wouldAllocateToPool(
+        stream, std::move(mempool_id));
   }
 
   void* raw_alloc(size_t nbytes) override {

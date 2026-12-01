@@ -401,9 +401,11 @@ createCustomAllocator(
   return allocator;
 }
 
-// Any time, including after memory has been allocated. A
-// CUDAPluggableAllocator's memory is freed through whichever pluggable
-// allocator is current (custom_raw_deleter). So:
+// Also after memory has been allocated, but not while a CUDA graph capture or
+// a use_mem_pool scope is open. A CUDAPluggableAllocator's memory is freed
+// through whichever allocator is current when it is freed
+// (custom_raw_deleter), which may be the native caching allocator (it cannot
+// free that memory). So:
 // - A pluggable allocator may receive frees of memory allocated before it
 //   became current.
 // - Memory it allocates may be freed after it is swapped away. To work around
@@ -554,8 +556,8 @@ class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
     // capture_begin registers it on its capturing stream, which is current.
     // (Not under mutex_: the query takes the caching allocator's mutex.)
     const bool routed = pool &&
-        native()->getAllocationPool(
-            device, c10::cuda::getCurrentCUDAStream(device).stream()) == *pool;
+        native()->wouldAllocateToPool(
+            device, c10::cuda::getCurrentCUDAStream(device).stream(), *pool);
     std::lock_guard<std::mutex> lock(mutex_);
     if (route_ && !route_->ended) {
       if (routed && !route_->capture) {
@@ -704,7 +706,7 @@ class CaptureRoutingAllocator final : public CUDAPluggableAllocator {
       return nullptr;
     }
     // (not under mutex_: the query takes the caching allocator's mutex)
-    if (native()->getAllocationPool(device, stream) != pool) {
+    if (!native()->wouldAllocateToPool(device, stream, pool)) {
       return nullptr;
     }
     return allocator;
