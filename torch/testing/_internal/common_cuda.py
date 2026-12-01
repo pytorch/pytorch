@@ -321,9 +321,9 @@ def evaluate_platform_supports_cudnn_attention():
     return (not TEST_WITH_ROCM) and SM80OrLater and (TEST_CUDNN_VERSION >= 90000)
 
 def evaluate_platform_supports_green_context():
-    from torch.cuda.green_contexts import _ensure_supported
+    from torch.cuda._utils import _ensure_green_context_supported
     try:
-        _ensure_supported()
+        _ensure_green_context_supported()
         return True
     except RuntimeError:
         return False
@@ -373,10 +373,10 @@ PLATFORM_SUPPORTS_HALF_ATOMICS: bool = LazyVal(lambda: evaluate_platform_support
 PLATFORM_SUPPORTS_GREEN_CONTEXT: bool = LazyVal(lambda: evaluate_platform_supports_green_context())
 
 def evaluate_platform_supports_workqueue_config():
-    from torch.cuda.green_contexts import _ensure_supported, _ensure_workqueue_supported
+    from torch.cuda._utils import _ensure_green_context_supported, _ensure_resource_partitioning_supported
     try:
-        _ensure_supported()
-        _ensure_workqueue_supported()
+        _ensure_green_context_supported()
+        _ensure_resource_partitioning_supported()
         return True
     except RuntimeError:
         return False

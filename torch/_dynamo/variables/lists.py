@@ -2429,10 +2429,16 @@ class ByteArrayVariable(VariableTracker):
                     args=list(e.args),
                 )
         except AsPythonConstantNotImplementedError:
+            # Unlike list.index, bytearray.index treats None bounds as omitted.
+            bounds = list(args[1:])
+            if len(bounds) == 2 and bounds[1].is_constant_none():
+                bounds.pop()
+            if bounds and bounds[0].is_constant_none():
+                bounds[0] = ConstantVariable.create(0)
             not_found_msg = ConstantVariable.create(self._index_not_found_msg)
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
-                [self] + list(args),
+                [self, args[0], *bounds],
                 {**kwargs, "not_found_msg": not_found_msg},
             )
 
