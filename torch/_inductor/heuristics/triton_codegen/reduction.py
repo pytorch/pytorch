@@ -279,6 +279,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             dynamic_scale_rblock=True,
             waves_per_eu=None,
             y=None,
+            z=None,
         ):
             if y is not None:
                 # A tile named in full is built as named, not spread by tiling scores.
@@ -291,6 +292,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     register_intensive=register_intensive,
                     waves_per_eu=waves_per_eu,
                     warp_size=warp_size,
+                    z=z,
                 )
             if "y" in size_hints:
                 tiling_scores = _get_tiling_scores(inductor_meta, size_hints)

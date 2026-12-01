@@ -80,6 +80,11 @@ KERNELS = {
         {"x": 512, "y": 64, "z0_": 8, "r0_": 256},
         ReductionHint.INNER,
     ),
+    "z_tiled_persistent_reduction": (
+        persistent_reduction,
+        {"x": 512, "y": 64, "z0_": 8, "r0_": 128},
+        ReductionHint.INNER,
+    ),
     "two_axis_reduction": (
         reduction,
         {"x": 8192, "r0_": 64, "r1_": 64},
@@ -114,10 +119,13 @@ BLOCKS = {
     "pointwise": {"XBLOCK": 64},
     "tiled_pointwise": {"XBLOCK": 64, "YBLOCK": 32},
     "pointwise_3d": {"XBLOCK": 32, "YBLOCK": 8, "Z0_BLOCK": 4},
+    "pointwise_4d": {"XBLOCK": 32, "YBLOCK": 8, "Z0_BLOCK": 8, "Z1_BLOCK": 2},
     "reduction": {"XBLOCK": 8, "R0_BLOCK": 128},
     "persistent_reduction": {"XBLOCK": 16},
     "tiled_persistent_reduction": {"XBLOCK": 16, "YBLOCK": 8},
+    "z_tiled_persistent_reduction": {"XBLOCK": 16, "YBLOCK": 8, "Z0_BLOCK": 2},
     "tiled_reduction": {"XBLOCK": 8, "YBLOCK": 8, "R0_BLOCK": 64},
+    "z_tiled_reduction": {"XBLOCK": 8, "YBLOCK": 8, "Z0_BLOCK": 4, "R0_BLOCK": 64},
 }
 
 # A second candidate for the kernels that start with one. Its blocks differ from both the
@@ -270,15 +278,27 @@ class TestTuningList(TestCase):
             "pointwise",
             "tiled_pointwise",
             "pointwise_3d",
+            "pointwise_4d",
             "reduction",
             "tiled_reduction",
+            "z_tiled_reduction",
             "persistent_reduction",
             "tiled_persistent_reduction",
+            "z_tiled_persistent_reduction",
         ],
     )
     def test_replace_drops_the_generated_candidates(self, label):
         replaced = self.candidates(label, self.table(label, mode="replace"))
         self.assertEqual([c.kwargs for c in replaced], [BLOCKS[label]])
+
+    def test_z_blocks_are_built_from_their_product(self):
+        # The constructors take one budget for all Z axes and fill the inner ones first.
+        named = {"XBLOCK": 32, "YBLOCK": 8, "Z0_BLOCK": 2, "Z1_BLOCK": 8}
+        table = self.table("pointwise_4d", named, mode="replace")
+        built = self.candidates("pointwise_4d", table)
+        self.assertEqual(
+            [c.kwargs for c in built], [{**named, "Z0_BLOCK": 8, "Z1_BLOCK": 2}]
+        )
 
     # Each hint returns from a different place in the heuristic.
     @parametrize(
@@ -351,6 +371,7 @@ class TestTuningList(TestCase):
             "persistent_reduction",
             "inner_persistent_reduction",
             "tiled_reduction",
+            "z_tiled_reduction",
         ],
     )
     def test_naming_the_heuristics_own_blocks_reproduces_its_configs(
@@ -435,8 +456,6 @@ class TestTuningList(TestCase):
             ("tiled_reduction", {"native_matmul": True}, {}, "native matmul"),
             ("reduction", {}, {"strict_reduction_rblock": 512}, "is planned"),
             ("two_axis_reduction", {}, {}, "two reduction axes"),
-            ("pointwise_4d", {}, {}, "more than one Z axis"),
-            ("z_tiled_reduction", {}, {}, "reduction tiled over a Z axis"),
         ],
     )
     def test_skipping_a_matching_entry_is_logged(
@@ -444,10 +463,8 @@ class TestTuningList(TestCase):
     ):
         # A cooperative reduction is looked up under the reduction it splits.
         table = {
-            "pointwise/4": {"configs": [BLOCKS["pointwise_3d"]]},
             "reduction/2": {"configs": [BLOCKS["reduction"]]},
             "reduction/3": {"configs": [BLOCKS["tiled_reduction"]]},
-            "reduction/4": {"configs": [BLOCKS["tiled_reduction"]]},
         }
         with self.assertLogs("torch._inductor.tuning_list.table", "DEBUG") as logged:
             self.assertIsNone(self.lookup(label, table, triton_meta, inductor_meta))
