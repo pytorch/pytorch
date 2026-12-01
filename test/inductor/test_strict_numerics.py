@@ -68,6 +68,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 HALF_DTYPES = (torch.float16, torch.bfloat16)
+COMPLEX_DTYPES = (torch.complex64, torch.complex128)
 STRICT_MODES = ("strict_pointwise", "strict")
 NUMERICS_MODES = ("default", "strict_pointwise", "strict_reduction", "strict")
 INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
@@ -728,6 +729,66 @@ STRICT_CASES += [
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+]
+ALL_COMPLEX_DTYPES = (torch.complex32, *COMPLEX_DTYPES)
+
+
+def _complex_add_alpha_inputs(p):
+    real_dtype = p.dtype.to_real()
+    values = specials(real_dtype, p.device)
+    zeros = torch.tensor(
+        [[-0.0, -0.0], [-0.0, 0.0], [0.0, -0.0], [0.0, 0.0]],
+        dtype=real_dtype,
+        device=p.device,
+    )
+    components = torch.cat((torch.stack((values, values.flip(0)), dim=-1), zeros))
+    if p.dtype == torch.complex32:
+        # Scaling followed by cancellation exposes premature half rounding.
+        finite = torch.tensor(
+            [[-1.869140625, 0.1026611328125], [0.6533203125, -0.51953125]],
+            dtype=real_dtype,
+            device=p.device,
+        )
+        components = torch.cat((components, finite))
+    values = torch.view_as_complex(components)
+    x, y = values.repeat_interleave(values.numel()), values.repeat(values.numel())
+    return (x.conj(), y.conj()) if p.conjugated else (x, y)
+
+
+def _complex_add_mixed_dtype_inputs(p):
+    x = torch.tensor([complex(0.0, float("nan"))], dtype=p.dtype, device=p.device)
+    y = torch.tensor(
+        [complex(float("inf"), 0)], dtype=torch.complex128, device=p.device
+    )
+    return x, y
+
+
+STRICT_CASES += [
+    Case(
+        "complex_add_alpha",
+        lambda p, x, y: x + y if p.alpha is None else torch.add(x, y, alpha=p.alpha),
+        _complex_add_alpha_inputs,
+        dtypes=ALL_COMPLEX_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "conjugated": (False, True),
+            "alpha": (None, 3.14),
+        },
+        check={"code": ("@triton.jit",), "not_code": ("= torch.ops.aten.add.",)},
+    ),
+    Case(
+        "complex_add_mixed_dtype",
+        lambda p, x, y: (
+            x + y,
+            y + x,
+            torch.add(x, y, alpha=3.14),
+            torch.add(y, x, alpha=3.14),
+        ),
+        _complex_add_mixed_dtype_inputs,
+        dtypes=(torch.complex64,),
+        grid={"numerics": STRICT_MODES},
+        check={"code": ("@triton.jit",), "not_code": ("= torch.ops.aten.add.",)},
     ),
 ]
 

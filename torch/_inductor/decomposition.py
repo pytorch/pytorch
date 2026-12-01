@@ -1457,58 +1457,56 @@ def add(
     if not x_is_complex_tensor or not y_is_complex_tensor:
         return NotImplemented
 
-    def _requires_fallback(tensor: torch.Tensor) -> bool:
-        if tensor.ndim == 0:
-            return False
-        # Viewing complex tensors as their real dtype requires the last stride to be 1.
-        return tensor.stride()[-1] != 1
-
-    output_size_zero = False
-    if x.ndim == 0 and y.ndim == 0:
-        output_size_zero = True
-
-    if x.ndim == 0:
-        x = x.reshape(1)
-    if y.ndim == 0:
-        y = y.reshape(1)
-
-    z = y
-    if alpha is not None:
-        z = alpha * y
     complex_type = torch.promote_types(x.dtype, y.dtype)
+    strict_complex = is_strict_cuda_triton(x.device)
+    if strict_complex and (alpha is None or alpha == 1):
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+        from torch.fx.traceback import get_current_meta, GRADIENT_ACC_SPECIAL_STACK
 
-    if _requires_fallback(x) or _requires_fallback(z):
-        return NotImplemented
+        proxy_mode = get_proxy_mode()
+        meta = get_current_meta()
+        if (
+            proxy_mode is not None
+            and proxy_mode.decomp_layers == 1
+            and meta.get("original_aten") == aten.add.Tensor
+            and GRADIENT_ACC_SPECIAL_STACK in meta.get("stack_trace", "")
+            and not meta.get("grad_fn_names")
+        ):
+            # Keep the native engine addition so absent cotangents can bypass
+            # it before complex arithmetic resolves lazy conjugation.
+            return NotImplemented
+    output_strides = (
+        utils.compute_elementwise_output_strides(
+            *torch.broadcast_tensors(x, y), allow_fast_path=False
+        )
+        if strict_complex
+        else ()
+    )
+    compute_type = (
+        utils.get_computation_dtype(complex_type) if strict_complex else complex_type
+    )
+    if strict_complex:
+        # CUDA uses complex64 opmath for complex32 alpha arithmetic.
+        x = x.to(compute_type)
+        y = y.to(compute_type)
+    z = y
+    if strict_complex or alpha is not None:
+        # CUDA multiplies by complex alpha even when it is one.
+        z = (1 if alpha is None else alpha) * y
+    # Resolve conjugated values before viewing their real storage.
+    if strict_complex:
+        x = x.clone()
+        z = z.clone()
+    else:
+        x = x + 0
+        z = z + 0
 
-    # For complex typed `x`, `x.view(x.real.dtype)` doubles the last dimension and can cause problem
-    # when broadcasting the add.
-    def reshape_tensor_complex(tensor: torch.Tensor) -> torch.Tensor:
-        """Reshape tensor from [*initial_dims, last_dim] to *initial_dims, last_dim/2, 2]"""
-        # Get the current shape of the tensor
-        *initial_dims, last_dim = tensor.shape
+    result = torch.view_as_complex(torch.view_as_real(x) + torch.view_as_real(z))
+    result = result.to(complex_type)
+    if strict_complex:
+        # Native consumers such as mv observe the complex addition's layout.
+        result = inductor_prims.force_stride_order(result, output_strides)
 
-        # Check if the last dimension is even. We should never reach here since `x.view(x.real.dtype)`
-        # doubles the last dimension for complex numbers.
-        if last_dim % 2 != 0:
-            raise AssertionError(
-                "The size of the last dimension must be even to reshape it to [..., last_dim/2, 2]"
-            )
-
-        # Reshape the tensor
-        new_shape = (*initial_dims, last_dim // 2, 2)
-        reshaped_tensor = tensor.view(new_shape)
-        return reshaped_tensor
-
-    # Manually resolve complex tensors, as .is_conj() is unreliable after cloning during compilation.
-    x = x + 0
-    z = z + 0
-
-    x_reshaped = reshape_tensor_complex(x.view(x.real.dtype))
-    z_reshaped = reshape_tensor_complex(z.view(y.real.dtype))
-    result = torch.flatten(x_reshaped + z_reshaped, start_dim=-2).view(complex_type)
-
-    if output_size_zero:
-        return result[0]
     return result
 
 
