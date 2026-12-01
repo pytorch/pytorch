@@ -13854,13 +13854,19 @@ class TestCppWrapperFallbackProfiling(TestCase):
         """Test profiling for GPU non-Triton kernel call path (CUTLASS/ROCm templates).
 
         Non-Triton GPU kernels use kernels.{name}() direct calls. This path requires
-        max_autotune with CUTLASS backend availability (SM90+).
+        max_autotune with CUTLASS C++ on SM90, SM100, or SM103 with the default SM-count threshold.
         """
-        # Dense mm only uses CUTLASS 3.x kernels, which need SM90+; on SM80 the
-        # CUTLASS backend has no choices and autotuning raises NoValidChoicesError.
-        if not SM90OrLater:
-            raise unittest.SkipTest("CUTLASS mm templates require SM90+")
-        from torch._inductor.codegen.cutlass.utils import try_import_cutlass
+        from torch._inductor.codegen.cutlass.utils import (
+            is_cutlass_arch_supported,
+            try_import_cutlass,
+        )
+
+        if not is_cutlass_arch_supported(GPU_TYPE):
+            raise unittest.SkipTest(
+                "Inductor's CUTLASS C++ backend does not support this architecture"
+            )
+        if not is_big_gpu():
+            raise unittest.SkipTest("CUTLASS autotuning requires more SMs")
 
         if not try_import_cutlass():
             raise unittest.SkipTest("CUTLASS lib not available")
