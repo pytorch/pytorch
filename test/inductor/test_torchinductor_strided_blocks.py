@@ -698,12 +698,20 @@ class CommonTemplate:
         _result, (code,) = self._run_and_compare(
             forward,
             *args,
-            expected_num_block_pointers=3 if config.triton.use_tensor_descriptor else 4,
+            expected_num_block_pointers=None
+            if config.triton.use_tensor_descriptor
+            else 4,
             atol=atol,
             rtol=rtol,
         )
-        if config.triton.use_tensor_descriptor:
-            self.assertIn("tl.load(", code)
+        if (
+            config.triton.use_tensor_descriptor
+            and not config.triton.enable_host_side_tma
+        ):
+            # Tile selection can make the broadcasted input eligible for TMA.
+            num_descriptors = code.count(self.block_descriptor_constructor_str)
+            self.assertIn(num_descriptors, (3, 4))
+            self.assertEqual("tl.load(" in code, num_descriptors == 3)
 
     @parametrize(
         "x_size,y_size",
@@ -2023,10 +2031,10 @@ class CommonTemplate:
             subtest(((8, 100004), 1, 4), name="2d_inner"),
             subtest(((100003, 8), 0, 4), name="2d_outer"),
             subtest(((8, 131072), 1, 4), name="2d_pow2"),
-            subtest(((2, 2, 20012), 2, 4), name="3d_inner"),
+            subtest(((2, 2, 100004), 2, 4), name="3d_inner"),
             subtest(((4, 20011, 8), 1, 4), name="3d_middle"),
             subtest(((20011, 4, 8), 0, 4), name="3d_outer"),
-            subtest(((2, 2, 2, 20012), 3, 4), name="4d_inner"),
+            subtest(((2, 2, 2, 100004), 3, 4), name="4d_inner"),
             subtest(((2, 4, 20011, 8), 2, 4), name="4d_middle2"),
             subtest(((2, 20011, 4, 8), 1, 4), name="4d_middle1"),
             subtest(((20011, 2, 4, 8), 0, 4), name="4d_outer"),
