@@ -5520,7 +5520,18 @@ def empty_like(
             memory_format=memory_format,
         )
 
-    # memory_format == torch.preserve_format
+    # Like eager, copy a dense input's strides exactly, including those of size-1 dims.
+    if utils.is_non_overlapping_and_dense_or_false(a):
+        return torch.empty_strided(
+            a.shape,
+            a.stride(),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            pin_memory=pin_memory,
+            requires_grad=requires_grad,
+        )
+
     logical_to_physical_perm, _ = (
         utils.compute_elementwise_output_logical_to_physical_perm(a)
     )
