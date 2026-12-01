@@ -7376,6 +7376,47 @@ class TestSDPAXpuOnly(NNTestCase):
             f"expected {expected.name} backend",
         )
 
+    @skipIfTorchDynamo()
+    @parametrize("dropout", [0.0, 0.7])
+    @parametrize("is_causal", [False, True])
+    def test_fused_sdp_choice_nested_xpu(self, device, dropout: float, is_causal: bool):
+        # Strided nested inputs run on the XPU nested flash fallback only for
+        # forward-only, non-causal, dropout-free inputs; anything else must
+        # stay on math, as it did before the nested registrations existed.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        if dropout == 0.0 and not is_causal and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
+            expected = SDPBackend.FLASH_ATTENTION
+        else:
+            expected = SDPBackend.MATH
+        self.assertEqual(
+            torch._fused_sdp_choice(q, k, v, dropout_p=dropout, is_causal=is_causal),
+            expected.value,
+            f"expected {expected.name} backend",
+        )
+
+    @skipIfTorchDynamo()
+    def test_nested_fallback_rejects_causal_and_dropout_xpu(self, device):
+        # The XPU nested flash and mem-efficient fallbacks reject causal and
+        # dropout inputs: the gates must steer them to math, or raise when
+        # math is disabled, never into the per-constituent fallbacks.
+        make_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.half)
+        size = SdpaShape(2, 8, [64, 96], 64)
+        q = make_tensor(size).transpose(1, 2)
+        k = make_tensor(size).transpose(1, 2)
+        v = make_tensor(size).transpose(1, 2)
+        with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
+            with self.assertRaises(RuntimeError):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+        with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
+            with self.assertRaises(RuntimeError):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertRaises(RuntimeError):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+
     def test_fused_inputs_dim_3_xpu(self, device):
         size = (2, 3, 8)
         q = torch.randn(size, device=device)
