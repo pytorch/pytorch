@@ -70,8 +70,6 @@ from torch.testing._internal.common_device_type import (
     flex_attention_supported_platform as supported_platform,
     instantiate_device_type_tests,
     IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED,
-    IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED as TEST_ON_CPU,
-    IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED as TEST_ON_CUDA,
     IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED as TEST_ON_XPU,
     largeTensorTest,
     preserves_device_selection,
@@ -96,11 +94,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
     TEST_WITH_SLOW,
 )
-from torch.testing._internal.inductor_utils import (
-    HAS_GPU,
-    HAS_MPS,
-    running_on_tdm_device,
-)
+from torch.testing._internal.inductor_utils import running_on_tdm_device
 from torch.utils._triton import has_triton, has_triton_tma_device
 
 
@@ -113,6 +107,7 @@ running_on_a100_only = skipUnless(
     or (torch.xpu.is_available() and has_triton()),
     "Requires Triton + A100 or Triton + ROCm or Triton + Intel GPU",
 )
+
 
 Tolerances = namedtuple("Tolerances", ["atol", "rtol"])
 
@@ -197,6 +192,13 @@ def skip_on_rocm(test_func):
     IS_ROCM = torch.cuda.is_available() and torch.version.hip
     decorated_func = skipCUDAIf(IS_ROCM, "Not supported on ROCM")(test_func)
     return decorated_func
+
+
+def _rocm_arch_and_xcc_count(device):
+    if torch.version.hip is None or torch.device(device).type != "cuda":
+        return False, None
+    props = torch.cuda.get_device_properties(device)
+    return props.gcnArchName.split(":")[0] in ("gfx942", "gfx950"), props.xcc_count
 
 
 def skip_on_xpu(test_func):
@@ -301,22 +303,20 @@ class DeviceConfig:
 
 
 device_configs = {}
-# Tests are skipped when no device is supported, so CPU as default is safe
-test_device = ("cpu",)
-if HAS_GPU:
-    if TEST_ON_CUDA:
-        if TEST_ON_CPU:
-            test_device = (
-                "cuda",
-                "cpu",
-            )
-        else:
-            test_device = ("cuda",)
-    elif TEST_ON_XPU:
-        torch._C._set_onednn_allow_tf32(True)
-        test_device = ("xpu",)
-elif HAS_MPS:
-    test_device = ("mps",)
+_except_for_cpu = (
+    None
+    if (
+        not torch.accelerator.is_available()
+        or (
+            torch.accelerator.current_accelerator().type == "cuda"
+            and IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED
+        )
+    )
+    else "cpu"
+)
+
+if TEST_ON_XPU:
+    torch._C._set_onednn_allow_tf32(True)
 
 
 class SubstringSet:
@@ -638,6 +638,8 @@ def _tdm_operand(name, stride, size=(2, 4, 128, 64), offset=0, dtype=torch.float
 # Host-side gate logic. Device capability is mocked, so these are not ROCm-only:
 # running them on CUDA and XPU builds is what keeps the gate honest there too.
 class TestFlexAttentionTDMOptions(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     _PREREQS = "torch._inductor.utils._gfx1250_device_prereqs"
 
     def test_flex_tdm_gate_checks_layout_and_offset(self):
@@ -949,6 +951,8 @@ def _check_int64_decode_narrows_coordinates(
     "requires gfx1250 with ROCm 7.14+ and TDM-capable Triton",
 )
 class TestFlexAttentionTDMEndToEnd(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
     # Neither length divides any default tile, so every descriptor block has a
     # masked tail and the bounds handling is always exercised.
     Q_LEN = 509
@@ -1321,8 +1325,10 @@ class TestFlexAttentionTDMEndToEnd(InductorTestCase):
             torch.testing.assert_close(actual.grad, expected.grad, atol=5e-2, rtol=5e-2)
 
 
-@large_tensor_test_class("2GB", device=test_device[0])
+@large_tensor_test_class("2GB")
 class TestFlexAttention(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     setUp = preserves_device_selection(InductorTestCase.setUp)
     setUpClass = classmethod(
         preserves_device_selection(InductorTestCase.setUpClass.__func__)
@@ -2461,10 +2467,8 @@ class TestFlexAttention(InductorTestCase):
     @supported_platform
     @skip_on_cpu
     @skip_on_mps  # hardcodes kernel_options={"BACKEND": "TRITON"}
+    @requires_capabilities(Capability.dtype.bf16)
     def test_kv_order_invariance_padded_causal(self, device):
-        if device == "cuda" and not PLATFORM_SUPPORTS_BF16:
-            self.skipTest("bf16 is required for this regression test")
-
         batch_size = 1
         q_heads = 16
         kv_heads = 4
@@ -2909,13 +2913,11 @@ class TestFlexAttention(InductorTestCase):
     @supported_platform
     @skip_on_cpu
     @expected_not_implemented_on_mps
+    @requires_capabilities(Capability.dtype.bf16)
     def test_bf16_score_mod_captured_grad_dtype(self, device):
         """
         Tests with tensors that require gradients with bf16 dtype in the score_mod
         """
-        if not PLATFORM_SUPPORTS_BF16:
-            self.skipTest("Platform does not support bf16")
-
         B_local, H_local, S_local, D_local = 2, 4, 32, 64
         dtype = torch.bfloat16
         x = torch.randn(
@@ -3246,12 +3248,18 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         run()
         torch._dynamo.reset()
         gc.collect()
-        if torch.cuda.is_available():
+        if (
+            torch.accelerator.is_available()
+            and torch.accelerator.current_accelerator().type == "cuda"
+        ):
             torch._C._cuda_clearCublasWorkspaces()
         torch.accelerator.empty_cache()
         torch._dynamo.reset()
         gc.collect()
-        if torch.cuda.is_available():
+        if (
+            torch.accelerator.is_available()
+            and torch.accelerator.current_accelerator().type == "cuda"
+        ):
             torch._C._cuda_clearCublasWorkspaces()
         torch.accelerator.empty_cache()
 
@@ -4336,8 +4344,8 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @skip_on_cpu
     @supported_platform
-    @skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
-    @skip_on_mps  # requires PLATFORM_SUPPORTS_FP8
+    @requires_capabilities(Capability.dtype.fp8)
+    @skip_on_mps  # requires the FP8 capability
     def test_mixed_dtypes_sqnr_per_tensor(self, device):
         query_ref = torch.testing.make_tensor(
             (1, 1, 1024, 64), dtype=torch.bfloat16, device=device
@@ -4367,8 +4375,8 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @skip_on_cpu
     @supported_platform
-    @skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
-    @skip_on_mps  # requires PLATFORM_SUPPORTS_FP8
+    @requires_capabilities(Capability.dtype.fp8)
+    @skip_on_mps  # requires the FP8 capability
     def test_mixed_dtypes_sqnr_per_head(self, device):
         query_ref = torch.testing.make_tensor(
             (1, 4, 1024, 64), dtype=torch.bfloat16, device=device
@@ -5559,12 +5567,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             out = torch.compile(flex_attention, fullgraph=True)(q, k, v)
             return torch.autograd.grad(out.sum(), (q, k, v))
 
-        remap_by_default = False
-        xcc_count = None
-        if torch.version.hip is not None and torch.device(device).type == "cuda":
-            props = torch.cuda.get_device_properties(device)
-            remap_by_default = props.gcnArchName.split(":")[0] in ("gfx942", "gfx950")
-            xcc_count = props.xcc_count
+        remap_by_default, xcc_count = _rocm_arch_and_xcc_count(device)
 
         # A stubbed count shows the default is read from the device, not assumed.
         class ThreeXccs:
@@ -6480,12 +6483,16 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         )
 
     @supported_platform
+    @skip_on_cpu
     @unittest.skipUnless(TEST_MULTIACCELERATOR, "detected only one GPU")
     def test_qkv_and_block_mask_on_the_same_device(self, device):
+        primary = torch.device(device)
+        index = primary.index if primary.index is not None else 0
+        mask_device = torch.device(primary.type, 1 if index == 0 else 0)
         make_tensor = functools.partial(
             torch.ones,
             (2, 2, 256, 32),
-            device=0,
+            device=primary,
             dtype=torch.float32,
             requires_grad=True,
         )
@@ -6494,7 +6501,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         def mask_mod(b, h, q, kv):
             return q >= kv
 
-        block_mask = create_block_mask(mask_mod, 1, 1, 256, 256, device=1)
+        block_mask = create_block_mask(mask_mod, 1, 1, 256, 256, device=mask_device)
         with self.assertRaisesRegex(
             RuntimeError, "Expect q/k/v and block_mask to be on the same device"
         ):
@@ -8484,6 +8491,8 @@ class GraphModule(torch.nn.Module):
 
 
 class TestBlockMask(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     setUpClass = classmethod(
         preserves_device_selection(InductorTestCase.setUpClass.__func__)
     )
@@ -9921,8 +9930,10 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
                 )
 
 
-@large_tensor_test_class("2GB", device=test_device[0])
+@large_tensor_test_class("2GB")
 class TestPagedAttention(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def _check_equal(
         self,
         golden_out: torch.Tensor,
@@ -10447,8 +10458,10 @@ def _skip_rocm_flaky_learnable_bias(test_name):
 
 
 @supports_learnable_bias
-@large_tensor_test_class("2GB", device=test_device[0])
+@large_tensor_test_class("2GB")
 class TestLearnableBiases(InductorTestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
         self.dtype = torch.float32
@@ -12133,51 +12146,42 @@ class TestFlexDecodingEligibility(InductorTestCase):
             )
 
 
-instantiate_device_type_tests(TestFlexAttentionCuda, globals(), only_for="cuda")
 instantiate_device_type_tests(TestFlexAttentionFlashCuda, globals(), only_for="cuda")
-instantiate_device_type_tests(TestBlockMaskCuda, globals(), only_for="cuda")
-
+instantiate_device_type_tests(TestFlexAttentionCuda, globals(), only_for="cuda")
 instantiate_device_type_tests(
     TestFlexAttention,
     globals(),
-    only_for=test_device,
+    except_for=_except_for_cpu,
     allow_xpu=True,
     allow_mps=True,
 )
 instantiate_device_type_tests(
     TestPagedAttention,
     globals(),
-    only_for=test_device,
+    except_for=_except_for_cpu,
     allow_xpu=True,
     allow_mps=True,
 )
 instantiate_device_type_tests(
     TestBlockMask,
     globals(),
-    only_for=(test_device[0] if (HAS_GPU or HAS_MPS) else "cuda",),
+    except_for="cpu",
     allow_xpu=True,
     allow_mps=True,
 )
+instantiate_device_type_tests(TestBlockMaskCuda, globals(), only_for="cuda")
 instantiate_device_type_tests(
-    TestLearnableBiases, globals(), only_for=test_device, allow_xpu=True
-)
-# Register on the primary local device only. Hardcoding ("cuda",) generates no
-# class at all on a CPU/XPU/MPS-only build, so the suite reports zero tests
-# rather than a skip, and coverage becomes indistinguishable from absence.
-# Passing all of test_device is also wrong: it includes "cpu" alongside "cuda",
-# and running_on_tdm_device() is host-global, so the CPU class would clear the
-# class-level skip on a gfx1250 host and then run these tests on CPU.
-instantiate_device_type_tests(
-    TestFlexAttentionTDMEndToEnd,
+    TestLearnableBiases,
     globals(),
-    only_for=(test_device[0],),
+    except_for=_except_for_cpu,
     allow_xpu=True,
-    allow_mps=True,
 )
+instantiate_device_type_tests(TestFlexAttentionTDMEndToEnd, globals(), only_for="cuda")
 
 if LONG_COMPILATION_ON_CPU:
     for name in (
         "TestFlexAttentionCPU",
+        "TestFlexAttentionCpu",
         "TestPagedAttentionCPU",
         "TestLearnableBiasesCPU",
     ):
