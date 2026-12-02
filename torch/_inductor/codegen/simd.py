@@ -23,7 +23,6 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._inductor import metrics
 from torch._inductor.ir import MultiTemplateBuffer
-from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
@@ -6158,10 +6157,14 @@ class SIMDScheduling(BaseScheduling):
             return tilings
 
         pointwise_ranges, reduction_ranges = node.get_ranges()
-        if (
-            len(pointwise_ranges) <= 1
-            and len(reduction_ranges) <= 1
-            or free_unbacked_symbols(pointwise_ranges + reduction_ranges)
+        if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
+            return []
+
+        # Hint availability only gates profitability; it does not prove that
+        # a tiling is valid. Compatibility checks validate the symbolic ranges
+        # separately, so this hint check needs no guards.
+        if not V.graph.sizevars.all_unbacked_explicitly_hinted(
+            pointwise_ranges + reduction_ranges
         ):
             return []
 
@@ -6878,24 +6881,16 @@ class SIMDScheduling(BaseScheduling):
                 a0, a1 = tiling0["x"], tiling0.get("y", 1)
                 b0, b1 = tiling1["x"], tiling1.get("y", 1)
 
-                # TODO: These tiling decisions (equality, ordering, divisibility)
-                # are structural — they determine the kernel's iteration space
-                # decomposition — but are NOT guarded here. If the relationship
-                # between a1 and b1 changes across dynamic shape inputs, the
-                # compiled kernel could be wrong. Seems scary, unless there is a reason
-                # this is safe in that case probably we need better comment here !
-                hint = V.graph.sizevars.guarding_hint_or_throw
-                if hint(a1 - b1) == 0:
+                sizevars = V.graph.sizevars
+                # Hints only orient or decline a candidate combination; they do
+                # not assume runtime ordering and need no guards. Static divisibility
+                # and get_first_compatible_tiling validate the symbolic iteration-space split.
+                hint_diff = sizevars.optimization_hint(a1 - b1)
+                if hint_diff == 0:
                     return None
-                if hint(a1 - b1) < 0:
-                    # swap so a0 is bigger
+                if hint_diff < 0:
                     (a0, a1), (b0, b1) = (b0, b1), (a0, a1)
-
-                if not (hint(a1 - b1) > 0):
-                    raise AssertionError(
-                        f"expected hint(a1 - b1) > 0, got {hint(a1 - b1)}"
-                    )
-                if not V.graph.sizevars.statically_known_multiple_of(a1, b1):
+                if not sizevars.statically_known_multiple_of(a1, b1):
                     return None
 
                 new_tiling = {
