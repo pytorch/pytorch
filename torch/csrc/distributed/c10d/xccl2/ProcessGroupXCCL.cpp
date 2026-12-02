@@ -1017,10 +1017,6 @@ c10::intrusive_ptr<WorkXCCL> ProcessGroupXCCL::all_gather(
             xccl_comm_,
             stream);
         if (result != onecclSuccess) [[unlikely]] {
-          XCCL_CHECK_IGNORE(
-              xccl_api_,
-              xccl_api_->groupEnd(),
-              "XCCL groupEnd failed while unwinding all_gather");
           throw XCCLException(
               *xccl_api_, "XCCL broadcast failed in all_gather", result);
         }
