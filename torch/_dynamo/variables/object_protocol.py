@@ -2450,6 +2450,8 @@ def mro_attr_source(
     klass: type,
     klass_source: Source,
     name: str,
+    *,
+    raw_metadata: bool = False,
 ) -> "DictGetItemSource | None":
     r"""Source naming the raw descriptor *name* resolves to in ``klass.__mro__``.
 
@@ -2460,6 +2462,8 @@ def mro_attr_source(
 
     Guards absence in every skipped class, including a complete MRO miss.
     Returns None on a complete miss; callers decide whether that is an error.
+    Use raw_metadata for instance lookup that reads type dictionaries directly,
+    even if the metaclass customizes ordinary class attribute access.
     """
     mro = get_type_mro_no_user_code(klass)
     klass_source = guardable_mro_source(klass_source)
@@ -2487,7 +2491,7 @@ def mro_attr_source(
             attr = "__dict__"
         elif not direct and has_custom_metaclass_accessor(klass, "__mro__"):
             attr = "__mro__"
-        if attr is not None:
+        if attr is not None and not raw_metadata:
             unimplemented(
                 gb_type="Custom metaclass metadata access",
                 context=f"metadata={attr}, name={name}",
@@ -2761,6 +2765,16 @@ def object_generic_getattr(
     getattr_result = obj.call_getattr_fallback(tx, name)
     if getattr_result is not None:
         return getattr_result
+
+    if type(obj) is variables.OrderedDictVariable or isinstance(
+        obj, variables.DictViewVariable
+    ):
+        raise_observed_exception(
+            AttributeError,
+            tx,
+            args=[f"'{type_qualified_name(py_type)}' object has no attribute '{name}'"],
+            kwargs={"name": ConstantVariable.create(name), "obj": obj},
+        )
 
     # Step 7: Attribute not found. With generic tp_getattro, no instance
     # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this
