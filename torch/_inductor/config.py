@@ -418,7 +418,29 @@ pre_grad_fusion_options: dict[str, dict[str, Any]] = {}
 
 # Post grad fusion and options, set to empty dict to disable fusion.
 # Call `torch._inductor.fx_passes.group_batch_fusion.list_group_batch_fusions(False)` to see available fusions.
-post_grad_fusion_options: dict[str, dict[str, Any]] = {}
+# batch_linear_lhs is enabled by default on XPU with static split widths.
+# Assign a merged dict to keep these defaults; assigning a new dict replaces
+# them. Keys: devices (device types or torch.device), min_fuse_set_size,
+# static_widths_only, max_fuse_tensor_bytes_batch_linear_lhs (max fused weight
+# bytes plus copies for returned outputs), and skip_user_visible (skip
+# projections whose outputs reach the graph output; enabled in the shipped
+# default). All keys live only in the shipped entry: a partial
+# batch_linear_lhs dict drops the unset keys (devices, static_widths_only,
+# skip_user_visible, and the cap), so a partial opt-in can fuse on every device.
+# A group whose fused bytes are not statically known is declined under a cap.
+# The devices key is consumed by the graph-level group/batch fusion filter;
+# other post-grad pattern passes that read post_grad_fusion_options directly do
+# not consume it. Only batch_linear_lhs additionally checks it per node. Device
+# indices are ignored at graph level.
+post_grad_fusion_options: dict[str, dict[str, Any]] = {
+    "batch_linear_lhs": {
+        "devices": ("xpu",),
+        "min_fuse_set_size": 2,
+        "static_widths_only": True,
+        "max_fuse_tensor_bytes_batch_linear_lhs": 4 << 20,
+        "skip_user_visible": True,
+    },
+}
 
 # enable reordering pass for improving memory locality
 reorder_for_locality = True
@@ -2659,6 +2681,22 @@ class triton:
     # can be satisfied, along with any existing requirements for index expressions
     use_tensor_descriptor = False
 
+    # Benchmarks TMA against pointer loads for pointwise and reduction kernels above 2**23
+    # elements on NVIDIA sm90+ CUDA (with use_tensor_descriptor, assume_aligned_inputs, and
+    # max_autotune(_pointwise)). "auto" races host-preferred TMA against pointer loads; "all"
+    # adds device-side TMA. MultiKernel caches the fastest choice (keeping pointer loads under
+    # 20 us), only the baseline is autotuned, and failing or duplicate TMA variants are dropped.
+    # Default "off" keeps existing behavior.
+    # pyrefly: ignore [bad-assignment]
+    autotune_tensor_descriptor: Literal["off", "auto", "all"] = os.environ.get(
+        "TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR", "off"
+    )  # type: ignore[assignment]
+    if autotune_tensor_descriptor not in ("off", "auto", "all"):
+        raise ValueError(
+            f"TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR={autotune_tensor_descriptor!r} "
+            "must be one of ('off', 'auto', 'all')"
+        )
+
     # Whether FlexAttention forward/decode may select AMD TDM descriptors on
     # gfx1250/gfx1250-strict. Defaults on: selection is capability-driven, so
     # this is a kill switch for callers that do not own the flex_attention()
@@ -2687,6 +2725,13 @@ class triton:
     )
     # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
+    # Try fusing row reductions of a Triton template's output into its epilogue,
+    # for template configs whose output tile spans full rows. A fusion is kept
+    # only when epilogue benchmarking shows it is faster, so this needs
+    # benchmark_template_fusion.
+    template_reduction_epilogue = (
+        os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
+    )
     # Should TMA store be enable from templates. TODO: Remove once we
     # can autotune over the result.
     enable_template_tma_store = os.environ.get("ENABLE_TEMPLATE_TMA_STORE", "0") == "1"
