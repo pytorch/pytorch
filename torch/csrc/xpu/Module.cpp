@@ -181,8 +181,6 @@ static PyObject* THXPModule_xpuSynchronize(PyObject* self, PyObject* arg) {
   auto device_index = THPUtils_unpackDeviceIndex(arg);
   {
     pybind11::gil_scoped_release no_gil;
-    // Only the SYCL queues we have reserved will be synchronized, see Note
-    // [Synchronize Streams on Device].
     c10::xpu::syncStreamsOnDevice(device_index);
   }
   Py_RETURN_NONE;
@@ -230,6 +228,7 @@ static PyObject* THXPModule_memoryStats(PyObject* self, PyObject* arg) {
       c10::xpu::XPUCachingAllocator::getDeviceStats(device_index);
 
   py::dict result;
+  result["num_ooms"] = stats.num_ooms;
   result["allocation"] = statArrayToDict(stats.allocation);
   result["segment"] = statArrayToDict(stats.segment);
   result["active"] = statArrayToDict(stats.active);

@@ -178,59 +178,36 @@ class TestStaticTritonLauncherUnit(TestCase):
             asm={"hsaco": b"hsaco"}, global_scratch_size=0, tmem_size=1024
         ).load_kernel(0)
 
-    @parametrize("retry_succeeds", [False, True])
-    @unittest.skipUnless(HAS_TRITON, "requires Triton")
-    @skipIfRocm
-    def test_tensor_memory_autotuner_retries_without_pipelining(self, retry_succeeds):
-        config = triton.Config({"NUM_STAGES": 3}, num_stages=3)
-        compile_meta = {
-            "device": 0,
-            "device_type": "cuda",
-            "signature": {0: "*fp32"},
-            "constants": {},
-        }
-        inductor_meta = {"grid_type": "FixedGrid", "fixed_grid": [1, 1, 1]}
-        impl = mock.Mock()
-        impl._load_kernel.return_value = (1, 2, 3, 4)
-
-        def compile_config(cfg):
-            tmem_size = 512 if retry_succeeds and cfg.num_stages == 1 else 513
-            kernel, _ = self._can_statically_launch(
-                "tmem_kernel", ["tmem_kernel.cubin"], tmem_size=tmem_size
-            )
-            self.assertIsInstance(kernel, StaticallyLaunchedCudaKernel)
-            kernel.C_impl = impl
-            return StaticTritonCompileResult(kernel, cfg, compile_meta, inductor_meta)
-
-        autotuner = object.__new__(CachingAutotuner)
-        autotuner.configs = [config]
-        autotuner.compile_results = []
-        autotuner.launchers = []
-        autotuner.inductor_meta = inductor_meta
-        autotuner.device_props = SimpleNamespace(type="cuda", index=0)
-        autotuner._precompile_config = mock.Mock(side_effect=compile_config)
-        autotuner._ensure_kernel_loaded = mock.Mock()
-        autotuner.get_device_interface = mock.Mock()
-        autotuner._precompile_worker()
-        self.assertIsInstance(autotuner.compile_results[0], StaticTritonCompileResult)
-        impl._load_kernel.assert_not_called()
+    @parametrize(
+        "binary,version,uses_static_lds",
+        [
+            ("hsaco", (3, 9), False),
+            ("hsaco", (3, 10), True),
+            ("cubin", (3, 10), False),
+        ],
+    )
+    def test_static_lds_launches_without_dynamic_shared_memory(
+        self, binary, version, uses_static_lds
+    ):
+        shared = 135040
         with mock.patch(
-            "torch._dynamo.device_interface.DeviceGuard", return_value=nullcontext()
+            "torch._inductor.runtime.static_triton_launcher.get_triton_version",
+            return_value=version,
         ):
-            if retry_succeeds:
-                autotuner._make_launchers()
-                self.assertEqual(len(autotuner.launchers), 1)
-                impl._load_kernel.assert_called_once()
-            else:
-                with self.assertRaises(OutOfResources) as error:
-                    autotuner._make_launchers()
-                self.assertEqual(error.exception.args, (513, 512, "tensor memory"))
-                self.assertEqual(autotuner.launchers, [])
-                impl._load_kernel.assert_not_called()
-        self.assertEqual(autotuner._precompile_config.call_count, 2)
-        retried_config = autotuner._precompile_config.call_args.args[0]
-        self.assertEqual(retried_config.num_stages, 1)
-        self.assertEqual(retried_config.kwargs["NUM_STAGES"], 1)
+            kernel = self._global_scratch_kernel(
+                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+            )
+        self.assertEqual(kernel.uses_static_lds, uses_static_lds)
+        kernel.function = None
+        kernel.C_impl = mock.Mock()
+        kernel.C_impl._load_kernel.return_value = (1, 2, 3, 4)
+        kernel.load_kernel(0)
+        kernel.run(1, 1, 1, 0, 5)
+        self.assertEqual(kernel.C_impl._load_kernel.call_args.args[2], shared)
+        self.assertEqual(
+            kernel.C_impl._launch_kernel.call_args.args[5],
+            0 if uses_static_lds else shared,
+        )
 
     def _compile_result_for_repeated_launcher(self, device=0):
         kernel = self._global_scratch_kernel(global_scratch_size=0)
@@ -409,6 +386,41 @@ class TestStaticTritonLauncherUnit(TestCase):
         del fast_launcher
         gc.collect()
         self.assertIsNone(owner_ref())
+
+    @parametrize("uses_static_lds", [False, True])
+    def test_build_fast_launcher_static_lds(self, uses_static_lds):
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "hip", StaticallyLaunchedCudaKernel
+        )
+        kernel.shared = 135040
+        kernel.uses_static_lds = uses_static_lds
+        with mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher:
+            self.assertIsNotNone(autotuner._build_fast_launcher(launcher))
+        self.assertEqual(
+            fast_launcher.call_args.args[2], 0 if uses_static_lds else 135040
+        )
+
+    @parametrize("uses_static_lds", [False, True, None])
+    def test_make_fast_launcher_static_lds(self, uses_static_lds):
+        kernel = SimpleNamespace(
+            function="function",
+            num_warps=4,
+            shared=135040,
+            arg_tys="O",
+            has_global_scratch=False,
+            has_profile_scratch=False,
+            uses_static_lds=uses_static_lds,
+        )
+        if uses_static_lds is None:
+            del kernel.uses_static_lds
+        launcher_cls = mock.Mock()
+        with mock.patch.object(
+            _FastLauncherMixin, "_fast_launcher_cls", return_value=launcher_cls
+        ):
+            _FastLauncherMixin()._make_fast_launcher(kernel)
+        self.assertEqual(
+            launcher_cls.call_args.args[2], 0 if uses_static_lds else 135040
+        )
 
     def test_build_fast_launcher_unsupported_device(self):
         # Backends that register a static launcher of their own through
@@ -594,6 +606,19 @@ class TestStaticTritonLauncherUnit(TestCase):
             )
         return static_kernel, metadata_group
 
+
+class TestStaticTritonLauncherUnitMetadataGroup(TestCase):
+    """How the static launcher resolves the kernel cubin from a compiled
+    kernel's metadata_group: a group with exactly one binary wins, an
+    ambiguous group (zero or two binaries) rejects the static launch, and
+    reload_cubin_path rebuilds the path under TRITON_CACHE_DIR. Both tests
+    fake the compile result and touch no accelerator.
+    """
+
+    hw_classification = HardwareClassification.GENERIC
+
+    _can_statically_launch = TestStaticTritonLauncherUnit._can_statically_launch
+
     @skipIfRocm
     def test_static_launch_takes_cubin_from_metadata_group(self):
         # Triton truncates long cache filenames, so the kernel symbol does not
@@ -700,6 +725,82 @@ class StaticLauncherTestMixin:
         device_interface = get_interface_for_device(dev)
         result.load_kernel(device_interface.current_device())
         return result
+
+
+@instantiate_parametrized_tests
+class TestStaticTritonLauncherUnitCuda(TestCase):
+    """Unit tests of the CUDA-family launcher runtime (CUDAAutotuner /
+    StaticallyLaunchedCudaKernel) that cannot run on RoCm, split out of
+    TestStaticTritonLauncherUnit so that class holds only device-independent
+    tests and can be declared GENERIC.
+
+    Classified CUDA and not instantiated: the bodies exercise CUDA-internal
+    behavior through mocks and gain nothing from running under XPU or
+    PrivateUse1 class variants. Shared helpers stay on the unit class and are
+    delegated here by reference (staticmethod keeps the factory signature; the
+    plain function rebinds as a method), so nothing is copied that could drift.
+    """
+
+    hw_classification = HardwareClassification.CUDA
+
+    _global_scratch_kernel = staticmethod(
+        TestStaticTritonLauncherUnit._global_scratch_kernel
+    )
+    _can_statically_launch = TestStaticTritonLauncherUnit._can_statically_launch
+
+    @parametrize("retry_succeeds", [False, True])
+    @unittest.skipUnless(HAS_TRITON, "requires Triton")
+    @skipIfRocm
+    def test_tensor_memory_autotuner_retries_without_pipelining(self, retry_succeeds):
+        config = triton.Config({"NUM_STAGES": 3}, num_stages=3)
+        compile_meta = {
+            "device": 0,
+            "device_type": "cuda",
+            "signature": {0: "*fp32"},
+            "constants": {},
+        }
+        inductor_meta = {"grid_type": "FixedGrid", "fixed_grid": [1, 1, 1]}
+        impl = mock.Mock()
+        impl._load_kernel.return_value = (1, 2, 3, 4)
+
+        def compile_config(cfg):
+            tmem_size = 512 if retry_succeeds and cfg.num_stages == 1 else 513
+            kernel, _ = self._can_statically_launch(
+                "tmem_kernel", ["tmem_kernel.cubin"], tmem_size=tmem_size
+            )
+            self.assertIsInstance(kernel, StaticallyLaunchedCudaKernel)
+            kernel.C_impl = impl
+            return StaticTritonCompileResult(kernel, cfg, compile_meta, inductor_meta)
+
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.configs = [config]
+        autotuner.compile_results = []
+        autotuner.launchers = []
+        autotuner.inductor_meta = inductor_meta
+        autotuner.device_props = SimpleNamespace(type="cuda", index=0)
+        autotuner._precompile_config = mock.Mock(side_effect=compile_config)
+        autotuner._ensure_kernel_loaded = mock.Mock()
+        autotuner.get_device_interface = mock.Mock()
+        autotuner._precompile_worker()
+        self.assertIsInstance(autotuner.compile_results[0], StaticTritonCompileResult)
+        impl._load_kernel.assert_not_called()
+        with mock.patch(
+            "torch._dynamo.device_interface.DeviceGuard", return_value=nullcontext()
+        ):
+            if retry_succeeds:
+                autotuner._make_launchers()
+                self.assertEqual(len(autotuner.launchers), 1)
+                impl._load_kernel.assert_called_once()
+            else:
+                with self.assertRaises(OutOfResources) as error:
+                    autotuner._make_launchers()
+                self.assertEqual(error.exception.args, (513, 512, "tensor memory"))
+                self.assertEqual(autotuner.launchers, [])
+                impl._load_kernel.assert_not_called()
+        self.assertEqual(autotuner._precompile_config.call_count, 2)
+        retried_config = autotuner._precompile_config.call_args.args[0]
+        self.assertEqual(retried_config.num_stages, 1)
+        self.assertEqual(retried_config.kwargs["NUM_STAGES"], 1)
 
 
 @requires_gpu_and_triton
@@ -1574,7 +1675,7 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
         return self._fast_launcher_cls(device)(
             kernel.function,
             kernel.num_warps,
-            kernel.shared,
+            0 if getattr(kernel, "uses_static_lds", False) else kernel.shared,
             kernel.arg_tys if arg_tys is None else arg_tys,
             n_scratch,
         )
