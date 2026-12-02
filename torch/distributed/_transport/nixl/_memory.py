@@ -77,9 +77,9 @@ class _StorageRegistration:
 
     def release(self) -> None:
         self.active = False
-        if self.owned_fd is not None:
-            os.close(self.owned_fd)
-            self.owned_fd = None
+        fd, self.owned_fd = self.owned_fd, None
+        if fd is not None:
+            os.close(fd)
 
 
 class NIXLStorage:
