@@ -726,13 +726,14 @@ test_python_smoke_b200() {
 test_distributed_rdma() {
   # Single-node, multi-NIC RDMA tests for torch.distributed._transport (NIXL, Mooncake).
   # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
-  local cuda_major
+  local cuda_major gpu_count
   cuda_major=$(cd test && python -c "import torch; print(torch.version.cuda.split('.')[0])")
+  gpu_count=$(cd test && python -c "import torch; print(torch.cuda.device_count())")
   # nixl-cuXX depends on torch, so install it without deps to keep the built torch.
   pip_install --no-deps nixl==1.5.2 "nixl-cu${cuda_major}==1.5.2"
   pip_install "mooncake-transfer-engine-cuda${cuda_major}==0.3.14"
   # supported() swallows import errors, which would turn a broken install into skips.
-  python -c "import nixl, mooncake.engine"
+  (cd test && python -c "import nixl, mooncake.engine")
 
   # Tests pin each endpoint to its own NIC, round robin.
   local rdma_devices=()
@@ -744,6 +745,10 @@ test_distributed_rdma() {
     fi
   done
   nvidia-smi topo -m || true
+  if [[ ${gpu_count} -lt 2 ]]; then
+    echo "Need at least 2 GPUs, found: ${gpu_count}"
+    exit 1
+  fi
   if [[ ${#rdma_devices[@]} -lt 2 ]]; then
     echo "Need at least 2 active RDMA ports, found: ${rdma_devices[*]}"
     exit 1

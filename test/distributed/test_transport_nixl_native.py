@@ -101,7 +101,7 @@ def _cuda_worker(rank, connection):
     expected = torch.arange(1 << 20, dtype=torch.float32) + 1 - rank
     with new_transport("nixl", timeout=10) as transport:
         connection.send_bytes(transport.bind())
-        transport.connect(_receive(connection, timeout=60))
+        transport.connect(_receive(connection, timeout=30))
         source = torch.arange(1 << 20, dtype=torch.float32, device=device) + rank
         vram_to_dram_source = source + 10
         host_source = source.cpu() + 20
@@ -117,7 +117,7 @@ def _cuda_worker(rank, connection):
         for memory in (source_memory, *target_memories[:2], host_memory):
             connection.send_bytes(memory.to_remote_buffer().serialize())
         remote_source, remote_vram, remote_from_dram, remote_dram = (
-            NIXLRemoteBuffer.deserialize(_receive(connection, timeout=60))
+            NIXLRemoteBuffer.deserialize(_receive(connection, timeout=30))
             for _ in range(4)
         )
         works = [
@@ -128,13 +128,13 @@ def _cuda_worker(rank, connection):
         asyncio.run(wait_all(works, timeout=10))
         transport.read(target_memories[2].to_mutable_view(), remote_source)
         connection.send_bytes(b"written")
-        if _receive(connection, timeout=60) != b"written":
+        if _receive(connection, timeout=30) != b"written":
             raise AssertionError("unexpected control-plane message")
         for target, offset in zip(targets, (0, 20, 0)):
             torch.testing.assert_close(target.cpu(), expected + offset)
         torch.testing.assert_close(host_target, expected + 10)
         connection.send_bytes(b"finished")
-        if _receive(connection, timeout=60) != b"finished":
+        if _receive(connection, timeout=30) != b"finished":
             raise AssertionError("unexpected control-plane message")
         asyncio.run(transport.close_async(timeout=10))
     connection.close()
