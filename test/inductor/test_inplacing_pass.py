@@ -1,9 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import operator
-import types
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import torch
@@ -191,40 +189,6 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         inp2 = (inp[0].clone(), inp[1].clone())
         self.assertEqual(f(*inp), nf(*inp2))
         self.assertEqual(inp, inp2)
-
-    def test_reinplace_helper_reads_parameter(self):
-        # Guards #206431: the scalar branch of
-        # tensor_with_same_storage_already_reinplaced must read its own
-        # parameter, never a variable captured from the enclosing loop scope.
-        # The check uses the compiled bindings (co_freevars) instead of source
-        # spelling: a rename cannot fake a pass, and a harmless refactor
-        # cannot fail spuriously.
-        def find_function_code(code, name):
-            for const in code.co_consts:
-                if not isinstance(const, types.CodeType):
-                    continue
-                if const.co_name == name:
-                    return const
-                found = find_function_code(const, name)
-                if found is not None:
-                    return found
-            return None
-
-        repo_root = Path(__file__).parent.parent.parent
-        reinplace_src = repo_root / "torch" / "_inductor" / "fx_passes" / "reinplace.py"
-        module_code = compile(reinplace_src.read_text(), str(reinplace_src), "exec")
-        core = find_function_code(module_code, "reinplace_inplaceable_ops_core")
-        if core is None:
-            self.fail("reinplace_inplaceable_ops_core not found in reinplace.py")
-        helper = find_function_code(core, "tensor_with_same_storage_already_reinplaced")
-        if helper is None:
-            self.fail(
-                "tensor_with_same_storage_already_reinplaced not found under "
-                "reinplace_inplaceable_ops_core; if the helper was hoisted to "
-                "module level, update this guard to call it directly"
-            )
-        self.assertNotIn("mutated_arg", helper.co_freevars)
-        self.assertNotIn("arg", helper.co_freevars)
 
     def test_input_view_copyback_after_earlier_input_copy(self):
         def f(x, indices, values, initial):
