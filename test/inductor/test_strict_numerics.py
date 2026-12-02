@@ -118,6 +118,19 @@ def specials(dtype, device):
     return torch.cat((x, bits.view(dtype)))
 
 
+def neighbors(points, dtype):
+    """Each finite point with its two adjacent representable values (on CPU)."""
+    centers = torch.as_tensor(points, dtype=dtype)
+    centers = centers[torch.isfinite(centers)]
+    return torch.cat(
+        (
+            torch.nextafter(centers, torch.full_like(centers, -float("inf"))),
+            centers,
+            torch.nextafter(centers, torch.full_like(centers, float("inf"))),
+        )
+    )
+
+
 def exhaustive_16bit(dtype, device):
     # Narrowing wraps the upper half into negative int16 encodings.
     return (
@@ -253,12 +266,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    outputs = [
-                        t
-                        for t in tree_leaves(expected)
-                        if isinstance(t, torch.Tensor) and t.requires_grad
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
                     ]
-                    upstream = [grad_outputs(t.detach()) for t in outputs]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -299,12 +309,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    outputs = [
-        t
-        for t in tree_leaves(outputs)
-        if isinstance(t, torch.Tensor) and t.requires_grad
-    ]
-    return torch.autograd.grad(outputs, leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -602,6 +609,62 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             code=("libdevice.exp", "libdevice.rcp_rn"),
             not_code=("tl.sigmoid",),
         )
+
+    @ops(
+        [op for op in op_db if op.name in ("nn.functional.relu",)],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    def test_clamp_shared_predicate(self, device, dtype, op, numerics, upcast):
+        if dtype == torch.float64:
+            bits = torch.tensor(
+                [
+                    0,
+                    1,
+                    0x0010000000000000,
+                    0x3FF0000000000000,
+                    0x7FEFFFFFFFFFFFFF,
+                    0x7FF0000000000000,
+                    0x7FF0000000000001,
+                ],
+                dtype=torch.int64,
+                device=device,
+            )
+            x = torch.cat((bits, bits | torch.iinfo(torch.int64).min)).view(dtype)
+        else:
+            x = bit_patterns(dtype, device)
+        threshold = op.name == "nn.functional.threshold"
+        points = (-1.0, 0.0, 1.0, 6.0, *((0.7,) if threshold else ()))
+        x = torch.cat((x, neighbors(points, dtype).to(device)))
+        x.requires_grad_(op.supports_autograd)
+        lower = -1 if op.name in ("clamp", "nn.functional.hardtanh") else 0
+
+        def fn(x):
+            if op.name == "heaviside":
+                return op.op(x, x.flip(0)), x == 0
+            if threshold:
+                return op.op(x, 0.7, -0.0), x <= 0.7
+            result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
+            return result, x < lower
+
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=torch.ones_like if op.supports_autograd else None,
+        )
+        if op.name == "heaviside":
+            self.check_strict(
+                op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
+            )
+        if threshold:
+
+            def nan_fill(x):
+                return op.op(x, 0.7, float("nan")), op.op(x, float("nan"), -0.0)
+
+            self.check_strict(nan_fill, (x,), numerics=numerics, upcast=upcast)
 
 
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
