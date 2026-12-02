@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.tensor._api as dtensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec
-from torch.distributed.tensor._op_schema import OpInfo, OpSchema, OutputSharding
+from torch.distributed.tensor._op_schema import OpInfo, OutputSharding
 from torch.distributed.tensor.placement_types import _is_shard_like
 
 
@@ -314,41 +314,39 @@ def convolution_backward_handler(
         isinstance(grad_output, dtensor.DTensor) and isinstance(input, dtensor.DTensor)
     ):
         raise AssertionError
+    if grad_output.device_mesh != input.device_mesh:
+        raise ValueError(
+            f"{op_call}: grad_output and input must be on the same mesh, got "
+            f"{grad_output.device_mesh} and {input.device_mesh}"
+        )
+    # Sharding propagation compares placements but not shard_order, so a non-default
+    # order would pair the wrong local shards and give wrong gradients.
+    for arg in args[:3]:
+        if isinstance(arg, dtensor.DTensor):
+            spec = arg._spec
+            if spec.shard_order is not None and spec.shard_order != (
+                DTensorSpec.compute_default_shard_order(spec.placements)
+            ):
+                raise NotImplementedError(
+                    f"{op_call} does not support a non-default shard_order, got {spec}"
+                )
+
+    # Redistribute grad_output to the input's placements. Skip a Partial input: no
+    # backward strategy takes Partial, so propagation places both.
+    if not any(p.is_partial() for p in input.placements):
+        grad_output = grad_output.redistribute(input.device_mesh, input.placements)
+        args = (grad_output, *args[1:])
 
     # extract local tensor and sharding infos to an OpInfo
     op_info = dtensor.DTensor._op_dispatcher.unwrap_to_op_info(op_call, args, kwargs)
-    schema = op_info.schema
+    output_sharding = _propagate(op_info)
+    _redistribute_inputs(op_info, output_sharding)
+    schema = output_sharding.redistribute_schema or op_info.schema
     if schema is None:
         raise AssertionError("op schema should not be None")
-
-    # Propagate as if grad_output had the input's placements, so the gradients follow
-    # the input's layout whatever layout grad_output arrives in. Skip a Partial input:
-    # no backward strategy takes Partial, so propagation places both.
-    follow_input = not any(p.is_partial() for p in input.placements)
-    if follow_input:
-        tensor_meta = grad_output._spec.tensor_meta
-        followed_spec = input._spec.shallow_copy_with_tensor_meta(tensor_meta)
-        args_schema = (followed_spec, *schema.args_schema[1:])
-        schema = OpSchema(
-            op_call, args_schema, schema.kwargs_schema, schema.schema_info
-        )
-        op_info.schema = schema
-
-    output_sharding = _propagate(op_info)
-    schema = output_sharding.redistribute_schema or schema
     grad_output_spec = schema.args_schema[0]
     if not isinstance(grad_output_spec, DTensorSpec):
         raise AssertionError
-
-    if follow_input:
-        # Move grad_output only once, straight to the selected placements. This is an
-        # explicit redistribute, so ExplicitRedistributionContext allows it.
-        grad_output = grad_output.redistribute(
-            input.device_mesh, grad_output_spec.placements
-        )
-        op_info.local_args = (grad_output._local_tensor, *op_info.local_args[1:])
-        op_info.flat_args_schema[0] = grad_output._spec
-    _redistribute_inputs(op_info, output_sharding)
 
     # local propagation
     local_results = tp_convolution_backward(
