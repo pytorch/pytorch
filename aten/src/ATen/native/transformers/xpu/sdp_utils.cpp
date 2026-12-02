@@ -51,6 +51,37 @@ bool check_flash_attention_hardware_support(
   return true;
 }
 
+inline bool check_nested_attention_hardware_support(
+    sdp_params const& params,
+    bool debug) {
+  if (!at::xpu::is_available()) {
+    if (debug) {
+      TORCH_WARN("XPU nested attention fallback: XPU device is not available.");
+    }
+    return false;
+  }
+
+  constexpr auto supported_architectures =
+      std::to_array<sycl::ext::oneapi::experimental::architecture>({
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  auto device_architecture = device_prop->architecture;
+
+  if (std::find(
+          supported_architectures.begin(),
+          supported_architectures.end(),
+          device_architecture) == supported_architectures.end()) {
+    if (debug) {
+      TORCH_WARN(
+          "XPU nested attention fallback requires a BMG (Xe2) device.");
+    }
+    return false;
+  }
+
+  return true;
+}
+
 inline bool check_flash_attention_datatype(
     sdp_params const& params,
     bool debug) {
@@ -222,6 +253,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
     }
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp_params const&, bool)>({
+            check_nested_attention_hardware_support,
             check_requires_grad_and_nested,
             check_batch_size_nested,
             check_for_seq_len_0_nested_tensor});
