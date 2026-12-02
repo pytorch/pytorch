@@ -113,7 +113,6 @@ from ..utils import (
     sympy_subs,
     TMA_ALIGNMENT,
     TRITON_FLOAT8_DTYPES,
-    triton_fp_fusion_enabled,
     triton_type,
     triton_version_uses_attrs_dict,
     upcast_compute_type,
@@ -3639,7 +3638,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._in_multi_kernel = False
         self._nvgemm_pdl_enabled = False
         self.per_subkernel_blocks: bool = per_subkernel_blocks
-        # None follows the global config; a bool pins this kernel to one side of the TMA choice.
         self.override_tensor_descriptor = override_tensor_descriptor
         self.override_host_side_tma = override_host_side_tma
         super().__init__(tiling, **kwargs)
@@ -3725,14 +3723,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     @property
     def tensor_descriptor_enabled(self) -> bool:
-        """Whether this kernel may emit tensor descriptors at all."""
         if self.override_tensor_descriptor is not None:
             return self.override_tensor_descriptor
         return config.triton.use_tensor_descriptor
 
     @property
     def host_side_tma_enabled(self) -> bool:
-        """Whether this kernel prefers host-built descriptors over in-kernel ones."""
         if self.override_host_side_tma is not None:
             return self.override_host_side_tma
         return config.triton.enable_host_side_tma
@@ -4915,7 +4911,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 block_descriptor = self.prologue_cache[var]
             else:
                 block_ptr_line = indexing.format(var, roffset=False)
-                block_var = self.cse.try_get(block_ptr_line)
+                # Key by `name` too: the definition below is deferred on it, and
+                # in-place aliases share `var`.
+                cache_key = f"{name}:{block_ptr_line}"
+                block_var = self.cse.try_get(cache_key)
 
                 # Early return if block descriptor already exists
                 if block_var:
@@ -4929,7 +4928,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 named_var = self.cse.namedvar(
                     block_descriptor, dtype=torch.uint64, shape=[]
                 )
-                self.cse.put(block_ptr_line, named_var)
+                self.cse.put(cache_key, named_var)
 
                 line_body = DeferredLine(name, f"{block_descriptor} = {block_ptr_line}")
                 if indexing.can_lift:
@@ -8136,7 +8135,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     @classmethod
     def triton_meta_common(cls) -> TritonMeta:
         return {
-            "enable_fp_fusion": triton_fp_fusion_enabled(),
+            "enable_fp_fusion": (
+                config.triton.enable_fp_fusion and not config.emulate_precision_casts
+            ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
         }
@@ -9324,6 +9325,39 @@ class FusedUserDefinedTritonKernel(TritonKernel):
         return "\n".join(new_src_lines)
 
 
+def template_reduction_epilogue_supported(
+    template: ir.TemplateBuffer,
+    epilogue_nodes: Sequence[BaseSchedulerNode],
+) -> bool:
+    """Whether a Triton template can host epilogue_nodes, including reductions,
+    given an output tile that fits them (see tile_fits_reduction_epilogue)."""
+    if not (
+        config.triton.template_reduction_epilogue
+        and isinstance(template, ir.TritonTemplateBuffer)
+        and len(template.get_size()) == 2
+        # Only bf16 and fp16 outputs are tested.
+        and template.get_dtype() in (torch.bfloat16, torch.float16)
+        # The JIT cpp wrapper can't import the Blackwell template's source
+        # (its docstring ends the wrapper's string literal).
+        and not V.graph.cpp_wrapper
+    ):
+        return False
+    m, n = template.get_size()
+    # Dynamic sizes are untested: the Blackwell template specializes them.
+    if not (isinstance(m, sympy.Integer) and isinstance(n, sympy.Integer)):
+        return False
+    if template.get_stride() != [n, 1]:
+        return False
+    # Arg reductions can lower to a multi-result tl.reduce, which
+    # automatic warp specialization rejects.
+    return not any(
+        isinstance(node.node, ir.ComputedBuffer)
+        and node.node.get_reduction_type() in ARG_REDUCTION_TYPES
+        for node in epilogue_nodes
+        if node.is_reduction()
+    )
+
+
 class TritonScheduling(SIMDScheduling):
     """Scheduling backend for Triton kernel code generation."""
 
@@ -9361,6 +9395,29 @@ class TritonScheduling(SIMDScheduling):
                 [*cls.backend_features, BackendFeature.REDUCE_TO_SINGLE_ELEMENT]
             )
         return cls.backend_features
+
+    def can_fuse_template_reduction_epilogue(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Row reductions over a row-major template output, when some template
+        choice stores output tiles they fit. See
+        TritonTemplateKernel.codegen_tile_reduction_epilogue."""
+        template = node1.get_template_node()
+        if not isinstance(template, ir.TritonTemplateBuffer):
+            return False
+        epilogue = ir.ReductionEpilogue(node1, node2)
+        if (
+            isinstance(template, ir.MultiTemplateBuffer)
+            and template.make_kernel_render is None
+        ):
+            return any(
+                c.supports_reduction_epilogue(epilogue)
+                for c in template.choices
+                if isinstance(c, ir.TritonTemplateCallerBase)
+            )
+        return epilogue.triton_supported and epilogue.triton_tile_fits(
+            template.output_tile
+        )
 
     def codegen_comment(self, node_schedule, kernel_name=None):
         wrapper = V.graph.wrapper_code
@@ -9425,14 +9482,21 @@ class TritonScheduling(SIMDScheduling):
         # (keyed on the exact string) hits at wrapper time instead of compiling the
         # kernel twice and overwriting the same cache file.
         src_code = "\n" + textwrap.dedent(src_code).strip() + "\n"
-        optional = isinstance(kernel, SIMDKernel) and kernel.optional
+        optional = (
+            config.triton.autotune_tensor_descriptor != "off"
+            and isinstance(kernel, SIMDKernel)
+            and kernel.optional
+        )
         if (
             optional or not wrapper.defines_triton_kernels_as_code()
         ) and async_compile.use_process_pool():
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
-            async_compile.triton(subs_name, src_code, optional=optional)
+            if optional:
+                async_compile.triton(subs_name, src_code, optional=True)
+            else:
+                async_compile.triton(subs_name, src_code)
 
         # compile-on-one-rank: the artifact may be built on one machine and run on
         # another, so the wrapper must not embed an absolute cache path (it carries the
@@ -9446,6 +9510,7 @@ class TritonScheduling(SIMDScheduling):
         metadata_comment = f"# kernel path: {kernel_path}"
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
+        emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
@@ -9456,7 +9521,7 @@ class TritonScheduling(SIMDScheduling):
             pin_config=not isinstance(
                 kernel, torch._inductor.select_algorithm.TritonTemplateKernel
             ),
-            optional=optional,
+            **emit_kwargs,
         )
 
     def define_kernel(self, src_code, node_schedule, kernel):
@@ -9656,9 +9721,13 @@ class TritonScheduling(SIMDScheduling):
             kernel_type, kernel_features, kernel_args, kernel_kwargs
         )
         apply_grid_split_kernel_kwargs(kernel_features, kernel_kwargs)
-        pins = self.tensor_descriptor_variant_pins(
-            DeviceProperties.create(V.graph.get_current_device_or_throw())
-        )
+        pins: list[dict[str, bool]] = []
+        if config.triton.autotune_tensor_descriptor != "off":
+            device = V.graph.get_current_device_or_throw()
+            if device.type == "cuda":
+                pins = self.tensor_descriptor_variant_pins(
+                    DeviceProperties.create(device)
+                )
         if pins:
             from .nv_universal_gemm.nv_universal_gemm_scheduling import (
                 NVUniversalGemmScheduling,
@@ -9667,14 +9736,13 @@ class TritonScheduling(SIMDScheduling):
             # Every unmeasured kernel keeps pointer loads, including a multi_kernel pool built below.
             kernel_kwargs = {**kernel_kwargs, **pins[0]}
             previous_nodes = V.graph.scheduler.previous_nodes
-            # Callers that keep one choice, such as mix-order reductions, and scans get no pool; host descriptors cannot materialize dynamic shapes.
-            # A kernel right after a PDL-enabled NVGEMM may launch with selective PDL, which no MultiKernel choice takes.
+            # Dynamic shapes cannot materialize host descriptors; PDL consumers need a single launch.
             if (
                 not allow_tma_variants
                 or is_scan
                 or kernel_features.numel.free_symbols
                 or kernel_features.reduction_numel.free_symbols
-                # better-benchmark on H100 and GB200 measured no TMA win at 2**23 elements or fewer, where picks follow timing noise.
+                # Small kernels see timing-noise picks without TMA gains.
                 or V.graph.sizevars.statically_known_leq(
                     kernel_features.numel * kernel_features.reduction_numel, 2**23
                 )
@@ -9688,27 +9756,22 @@ class TritonScheduling(SIMDScheduling):
                 pins = []
         kernel = kernel_type(*kernel_args, **kernel_kwargs)
         choices = self.add_multi_kernel_choices(kernel, kernel_args, kernel_kwargs)
-        # A multi_kernel pool was asked for explicitly.
         if len(choices) > 1 or not pins:
             return choices
-        # The pinned choices replace that kernel, which Kernel.__init__ already counted.
-        metrics.generated_kernel_count -= 1
-        choices = [
-            kernel_type(*kernel_args, **{**kernel_kwargs, **pin}) for pin in pins
-        ]
-        for choice in choices:
-            choice._in_multi_kernel = True
-        for choice in choices[1:]:
-            choice.optional = True
+        kernel._in_multi_kernel = True
+        for pin in pins[1:]:
+            variant = kernel_type(*kernel_args, **{**kernel_kwargs, **pin})
+            variant._in_multi_kernel = True
+            variant.optional = True
             # Shared, not copied: it fills during codegen, and MultiKernel needs identical call args.
-            choice.must_keep_buffers = choices[0].must_keep_buffers
+            variant.must_keep_buffers = kernel.must_keep_buffers
+            choices.append(variant)
         return choices
 
     @staticmethod
     def tensor_descriptor_variant_pins(
         device_props: DeviceProperties,
     ) -> list[dict[str, bool]]:
-        """TMA settings pinned on each choice of a pool, the non-TMA baseline first, or [] for no pool."""
         pool = config.triton.autotune_tensor_descriptor
         if (
             pool not in ("auto", "all")
@@ -9721,18 +9784,15 @@ class TritonScheduling(SIMDScheduling):
                 or device_props.major < 9
                 or not config.assume_aligned_inputs
             )
-            # Picking by measured time is what these forbid.
             or config.deterministic
             or torch.are_deterministic_algorithms_enabled()
             or config.batch_invariant
-            # These force a sub-kernel by index into multi_kernel's own order.
             or config.triton.multi_kernel > 1
-            # These wrappers do not support runtime multi-kernel dispatch.
             or config.cpp_wrapper
             or config.fx_wrapper
         ):
             return []
-        # Device-side TMA is opt-in: #187175 and #188823 measure it behind the baseline everywhere.
+        # Device-side TMA is opt-in under "all" (#187175, #188823).
         pins = [
             {"override_tensor_descriptor": False},
             {"override_tensor_descriptor": True, "override_host_side_tma": True},
@@ -9925,6 +9985,15 @@ class TritonScheduling(SIMDScheduling):
             V.graph.removed_buffers = removed_buffers_orig
             V.graph.inplaced_to_remove = inplaced_to_remove_orig
         return total_ms, total_clone_ms, file_list
+
+
+class MTIATritonScheduling(TritonScheduling):
+    """Triton scheduling for MTIA, whose memory addressing wants load/store
+    indices affine in the loop variables."""
+
+    backend_features = OrderedSet(
+        [*TritonScheduling.backend_features, BackendFeature.PREFER_AFFINE_INDEXING]
+    )
 
 
 def debug_triton_code(node: BaseSchedulerNode) -> list[str]:
