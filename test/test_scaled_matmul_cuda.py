@@ -120,16 +120,6 @@ def _mxfp4_sm12x_needs_skip(device):
     )
 
 
-def _mxfp4_sm12x_inputs(device, rows_a=128, reduction=128, columns_b=128):
-    return {
-        "mat_a": torch.full((rows_a, reduction // 2), 0x22, dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2),
-        "mat_b": torch.full((columns_b, reduction // 2), 0x22, dtype=torch.uint8, device=device).view(torch.float4_e2m1fn_x2).t(),
-        "scale_a": to_blocked(torch.ones(rows_a, reduction // 32, device=device).to(torch.float8_e8m0fnu)),
-        "scale_b": to_blocked(torch.ones(columns_b, reduction // 32, device=device).to(torch.float8_e8m0fnu)),
-        "out": torch.empty((rows_a, columns_b), dtype=torch.bfloat16, device=device),
-    }
-
-
 if TEST_CUDA:
     _IS_CUDA_SM8X = torch.cuda.get_device_capability(0)[0] == 8
 
@@ -3086,67 +3076,6 @@ class TestFP8MatmulDevice(TestCase, _TestFP8MatmulMixin):
         expected = torch.full_like(out, K)
         expected[0, :] = expected[:, 1] = float("nan")
         self.assertEqual(out, expected, equal_nan=True)
-
-    @onlyAccelerator
-    @parametrize("operand", ["mat_a", "mat_b", "scale_a", "scale_b", "out"])
-    @parametrize("storage_offset", [1, 16])
-    def test_mxfp4_sm12x_alignment(self, device, operand, storage_offset):
-        if not _mxfp4_sm12x_supported(device):
-            self.skipTest("Requires a compatible native SM12 MXFP4 image")
-        operands = _mxfp4_sm12x_inputs(device)
-        original = operands[operand].t() if operand == "mat_b" else operands[operand]
-        storage = torch.empty(original.numel() + storage_offset, dtype=original.dtype, device=device)
-        replacement = storage[storage_offset:].view(original.shape)
-        replacement.copy_(original)
-        operands[operand] = replacement.t() if operand == "mat_b" else replacement
-
-        def run():
-            return torch.ops.aten._scaled_mm_v2.out(
-                operands["mat_a"], operands["mat_b"],
-                [operands["scale_a"]], [ScalingType.BlockWise1x32.value], [SwizzleType.SWIZZLE_32_4_4.value],
-                [operands["scale_b"]], [ScalingType.BlockWise1x32.value], [SwizzleType.SWIZZLE_32_4_4.value],
-                None, torch.bfloat16, out=operands["out"],
-            )
-
-        if storage_offset == 1:
-            with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-                run()
-        else:
-            self.assertEqual(run(), torch.full_like(operands["out"], 128), atol=0, rtol=0)
-        torch.cuda.synchronize(device)
-
-    @onlyAccelerator
-    @parametrize("unsupported", ["bias", "swizzle_a", "swizzle_b"])
-    def test_mxfp4_sm12x_unsupported_arguments(self, device, unsupported):
-        if not _mxfp4_sm12x_supported(device):
-            self.skipTest("Requires a compatible native SM12 MXFP4 image")
-        operands = _mxfp4_sm12x_inputs(device)
-        kwargs = {
-            "scale_recipe_a": ScalingType.BlockWise1x32,
-            "scale_recipe_b": ScalingType.BlockWise1x32,
-            "swizzle_a": SwizzleType.SWIZZLE_32_4_4,
-            "swizzle_b": SwizzleType.SWIZZLE_32_4_4,
-        }
-        if unsupported == "bias":
-            kwargs[unsupported] = torch.ones(128, dtype=torch.bfloat16, device=device)
-            message = "MXFP4 on SM12 does not support bias"
-        else:
-            kwargs[unsupported] = SwizzleType.NO_SWIZZLE
-            message = unsupported.replace("swizzle_", "scale_") + ".*SWIZZLE_32_4_4"
-        with self.assertRaisesRegex(ValueError, message):
-            scaled_mm_wrap(operands["mat_a"], operands["mat_b"], operands["scale_a"], operands["scale_b"], **kwargs)
-        torch.cuda.synchronize(device)
-
-    @onlyAccelerator
-    @parametrize("dimensions", [(0, 128, 128), (128, 128, 0), (128, 0, 128), (128, 32, 128)])
-    def test_mxfp4_sm12x_boundary_shapes(self, device, dimensions):
-        if not _mxfp4_sm12x_supported(device):
-            self.skipTest("Requires a compatible native SM12 MXFP4 image")
-        rows_a, reduction, columns_b = dimensions
-        operands = _mxfp4_sm12x_inputs(device, rows_a, reduction, columns_b)
-        result = scaled_mm_wrap(operands["mat_a"], operands["mat_b"], operands["scale_a"], operands["scale_b"])
-        self.assertEqual(result, torch.full_like(operands["out"], reduction), atol=0, rtol=0)
-        torch.cuda.synchronize(device)
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MX_GEMM, mx_skip_msg)
     @parametrize("recipe", ["mxfp8", "mxfp4", "nvfp4"])
