@@ -103,14 +103,14 @@ class Stream {
   }
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
   torch::headeronly::DeviceType device_type() const {
     int32_t device_type = 0;
     STABLE_TORCH_ERROR_CODE_CHECK(
         torch_stream_device_type(stream_.get(), &device_type));
     return static_cast<torch::headeronly::DeviceType>(device_type);
   }
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
  private:
   std::shared_ptr<StreamOpaque> stream_;

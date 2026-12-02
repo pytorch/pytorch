@@ -2,7 +2,7 @@
 
 #include <torch/csrc/stable/accelerator.h>
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 #ifdef USE_CUDA
 
 #include <cuda_runtime_api.h>
@@ -65,4 +65,4 @@ inline CUDAStream getStreamFromPool(
 HIDDEN_NAMESPACE_END(torch, stable, cuda)
 
 #endif // USE_CUDA
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0

@@ -2,7 +2,7 @@
 
 #include <torch/csrc/stable/accelerator.h>
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 #ifdef USE_MPS
 
 #include <utility>
@@ -44,4 +44,4 @@ inline MPSStream getStreamFromPool() {
 HIDDEN_NAMESPACE_END(torch, stable, mps)
 
 #endif // USE_MPS
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0

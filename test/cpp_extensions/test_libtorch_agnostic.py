@@ -75,6 +75,7 @@ class TestLibtorchAgnostic(TestCase):
     - libtorch_agn_2_14: Extension built with TORCH_TARGET_VERSION=2.14.0
     - libtorch_agn_2_15: Extension built with TORCH_TARGET_VERSION=2.15.0
     - libtorch_agn_2_16: Extension built with TORCH_TARGET_VERSION=2.16.0
+    - libtorch_agn_2_17: Extension built with TORCH_TARGET_VERSION=2.17.0
 
     Tests should be decorated with @skipIfTorchVersionLessThan to indicate the
     version that they target.
@@ -170,6 +171,16 @@ class TestLibtorchAgnostic(TestCase):
                 )
         else:
             print(f"Skipping 2.16 extension (running on PyTorch {torch.__version__})")
+
+        if (current_major > 2) or (current_major == 2 and current_minor >= 17):
+            try:
+                import libtorch_agn_2_17  # noqa: F401
+            except Exception:
+                install_cpp_extension(
+                    extension_root=base_dir / "libtorch_agn_2_17_extension"
+                )
+        else:
+            print(f"Skipping 2.17 extension (running on PyTorch {torch.__version__})")
 
     def assertStableError(self, error_type, *, regex_before, regex_after):
         regex = regex_before if _torchVersionLessThan(2, 13) else regex_after
@@ -1308,27 +1319,31 @@ class TestLibtorchAgnostic(TestCase):
 
         self.assertEqual(stream_id, expected_stream_id)
 
-    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchVersionLessThan(2, 17)
     @onlyCUDA
     @parametrize("high_priority", [False, True])
     def test_get_cuda_stream_from_pool(self, device, high_priority):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
         device_index = torch.device(device).index
         previous = torch.cuda.current_stream(device_index)
-        handle = torch.ops.libtorch_agn_2_16.get_cuda_stream_from_pool(
+        handle = libtorch_agnostic.ops.get_cuda_stream_from_pool(
             high_priority, device_index
         )
         self.assertNotEqual(handle, 0)
         self.assertEqual(torch.cuda.ExternalStream(handle, device).cuda_stream, handle)
         self.assertEqual(torch.cuda.current_stream(device_index), previous)
 
-    @skipIfTorchVersionLessThan(2, 16)
+    @skipIfTorchVersionLessThan(2, 17)
     @onlyXPU
     @parametrize("high_priority", [False, True])
     def test_get_xpu_stream_from_pool(self, device, high_priority):
+        import libtorch_agn_2_17 as libtorch_agnostic
+
         device_index = torch.device(device).index
         with torch.xpu.device(device_index):
             previous = torch.xpu.current_stream(device_index)
-            handle = torch.ops.libtorch_agn_2_16.get_xpu_stream_from_pool(
+            handle = libtorch_agnostic.ops.get_xpu_stream_from_pool(
                 high_priority, device_index
             )
             self.assertNotEqual(handle, 0)
@@ -3637,19 +3652,29 @@ class TestLibtorchAgnosticMetal(TestCase):
                 )
                 importlib.import_module("libtorch_agn_2_16")
 
-    @skipIfTorchVersionLessThan(2, 16)
+        if not _torchVersionLessThan(2, 17):
+            try:
+                importlib.import_module("libtorch_agn_2_17")
+            except ImportError:
+                install_cpp_extension(
+                    extension_root=base_dir / "libtorch_agn_2_17_extension"
+                )
+                importlib.import_module("libtorch_agn_2_17")
+
+    @skipIfTorchVersionLessThan(2, 17)
     def test_get_mps_stream_from_pool(self, device):
-        get_stream = torch.ops.libtorch_agn_2_16.get_mps_stream_from_pool
+        import libtorch_agn_2_17 as libtorch_agnostic
+
         previous = torch.mps.current_stream()
-        first = get_stream(False)
-        second = get_stream(False)
+        first = libtorch_agnostic.ops.get_mps_stream_from_pool()
+        second = libtorch_agnostic.ops.get_mps_stream_from_pool()
         self.assertNotEqual(first, 0)
         self.assertNotEqual(second, 0)
         self.assertNotEqual(first, second)
         with self.assertRaisesRegex(
             RuntimeError, "Backend doesn't support getting stream native handle"
         ):
-            get_stream(True)
+            libtorch_agnostic.ops.get_mps_stream_from_pool(native_handle=True)
         self.assertEqual(torch.mps.current_stream(), previous)
 
     @parametrize("scale,negate", [(0.5, False), (2.0, True)])

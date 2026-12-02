@@ -502,28 +502,6 @@ AOTI_TORCH_EXPORT AOTITorchError torch_generator_to_pyobject(
     AtenGeneratorHandle generator,
     void** ret); // returns new reference
 
-// Uses the same device type encoding as aoti_torch_device_type_*().
-AOTI_TORCH_EXPORT AOTITorchError
-torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
-
-// Pool shims return an owned StreamHandle. The backend owns the pooled stream.
-AOTI_TORCH_EXPORT AOTITorchError torch_get_cuda_stream_handle_from_pool(
-    bool is_high_priority,
-    int32_t device_index,
-    StreamHandle* ret_stream);
-
-#ifdef USE_MPS
-AOTI_TORCH_EXPORT AOTITorchError
-torch_get_mps_stream_from_pool(StreamHandle* ret_stream);
-#endif // USE_MPS
-
-#ifdef USE_XPU
-AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool(
-    bool is_high_priority,
-    int32_t device_index,
-    StreamHandle* ret_stream);
-#endif // USE_XPU
-
 // Reads an integer from at::cpu::get_cpu_capabilities().
 // Key is borrowed and NUL-terminated. Outputs are caller-owned.
 // A miss sets *ret_key_exists to false and leaves *ret_value unchanged.
@@ -649,6 +627,32 @@ torch_delete_inference_mode_guard(InferenceModeGuardHandle guard);
 AOTI_TORCH_EXPORT bool torch_is_inference_mode_enabled();
 
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+
+// Uses the same device type encoding as aoti_torch_device_type_*().
+AOTI_TORCH_EXPORT AOTITorchError
+torch_stream_device_type(StreamHandle stream, int32_t* ret_device_type);
+
+// Pool shims return an owned StreamHandle. The backend owns the pooled stream.
+AOTI_TORCH_EXPORT AOTITorchError torch_get_cuda_stream_handle_from_pool(
+    bool is_high_priority,
+    int32_t device_index,
+    StreamHandle* ret_stream);
+
+#ifdef USE_MPS
+AOTI_TORCH_EXPORT AOTITorchError
+torch_get_mps_stream_from_pool(StreamHandle* ret_stream);
+#endif // USE_MPS
+
+#ifdef USE_XPU
+AOTI_TORCH_EXPORT AOTITorchError torch_get_xpu_stream_from_pool(
+    bool is_high_priority,
+    int32_t device_index,
+    StreamHandle* ret_stream);
+#endif // USE_XPU
+
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 
 #ifdef __cplusplus
 } // extern "C"

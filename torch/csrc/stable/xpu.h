@@ -2,7 +2,7 @@
 
 #include <torch/csrc/stable/accelerator.h>
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
 #ifdef USE_XPU
 
 #include <sycl/sycl.hpp>
@@ -66,4 +66,4 @@ inline XPUStream getStreamFromPool(int, accelerator::DeviceIndex = -1) = delete;
 HIDDEN_NAMESPACE_END(torch, stable, xpu)
 
 #endif // USE_XPU
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
