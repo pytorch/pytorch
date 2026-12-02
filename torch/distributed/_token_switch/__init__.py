@@ -384,6 +384,19 @@ class TokenSwitchNCCL(TokenSwitch):
     :meth:`create_routing`'s ``layout`` argument.
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
     rows, even when the actual receive count is smaller.
+
+    Callers must serialize conflicting host access to mutable routing state.
+    Native operations use the caller's current CUDA stream. Routing creation,
+    updates, dispatch, combine and their backward passes share staging buffers
+    across all routing handles in a group. Use one stream per group, or
+    explicitly order operations when switching streams. Receive-count reads
+    and graph replays must also be ordered with all other group work. Reading
+    a receive count waits for its device result.
+
+    When tensors or routing state cross streams, establish producer/consumer
+    dependencies and keep their storage alive until all uses finish. Before
+    replacing or releasing storage, synchronize back to its allocation stream
+    or use :meth:`~torch.Tensor.record_stream` to protect its lifetime.
     """
 
     def __init__(
