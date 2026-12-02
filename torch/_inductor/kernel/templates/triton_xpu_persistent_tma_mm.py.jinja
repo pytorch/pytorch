@@ -15,30 +15,6 @@
     num_tiles = grid_m * grid_n
     width = GROUP_M * grid_n
 
-    {%- if TMA_EXPERIMENTAL_API %}
-    workspace_base = ws_ptr + start_pid * 2 * TMA_SIZE
-    a_desc_ptr = workspace_base
-    b_desc_ptr = workspace_base + TMA_SIZE
-
-    triton.language.extra.cuda.experimental_device_tensormap_create2d(
-        desc_ptr=a_desc_ptr,
-        global_address=A,
-        load_size=[BLOCK_M, BLOCK_K] if A_ROW_MAJOR else [BLOCK_K, BLOCK_M],
-        global_size=[M, K] if A_ROW_MAJOR else [K, M],
-        element_ty=A.dtype.element_ty,
-    )
-    triton.language.extra.cuda.experimental_device_tensormap_create2d(
-        desc_ptr=b_desc_ptr,
-        global_address=B,
-        load_size=[BLOCK_K, BLOCK_N] if B_ROW_MAJOR else [BLOCK_N, BLOCK_K],
-        global_size=[K, N] if B_ROW_MAJOR else [N, K],
-        element_ty=B.dtype.element_ty,
-    )
-
-    tl.extra.cuda.experimental_tensormap_fenceproxy_acquire(a_desc_ptr)
-    tl.extra.cuda.experimental_tensormap_fenceproxy_acquire(b_desc_ptr)
-
-    {%- else %}
     stride_am = {{stride("A", 0)}}
     stride_ak = {{stride("A", 1)}}
     stride_bk = {{stride("B", 0)}}
@@ -56,24 +32,28 @@
         strides=[stride_bk, 1] if B_ROW_MAJOR else [stride_bn, 1],
         block_shape=[BLOCK_K, BLOCK_N] if B_ROW_MAJOR else [BLOCK_N, BLOCK_K],
     )
-    {%- endif %}
 
     {%- if SPLIT_K | default(1) > 1 %}
 
-    # ws_ptr (int32): per-tile arrival counters, then SPLIT_K fp32 partial tiles per tile.
+    # ws_ptr (int32): SPLIT_K_MAX_TILES arrival counters, then SPLIT_K fp32 partial tiles per tile.
+    # The fixed counter region is what lets split-K kernels share the workspace.
     # The last split to arrive reduces and runs the epilogue, and re-zeroes its counter.
     k_tiles = tl.cdiv(K_MAIN, BLOCK_K)
     k_per_split = tl.cdiv(k_tiles, SPLIT_K)
     counters = ws_ptr
-    partials = (ws_ptr + tl.cdiv(num_tiles, 64) * 64).to(tl.pointer_type(tl.float32))
+    partials = (ws_ptr + SPLIT_K_MAX_TILES).to(tl.pointer_type(tl.float32))
     part_offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    # NUM_SMS may be 2**30; a pipeliner-peeled next iteration must stay in range.
+    loop_step = min(NUM_SMS, num_tiles * SPLIT_K)
 
-    for work_id in tl.range(start_pid, num_tiles * SPLIT_K, NUM_SMS):
+    for work_id in tl.range(start_pid, num_tiles * SPLIT_K, loop_step):
         tile_id = work_id // SPLIT_K
         split_id = work_id % SPLIT_K
     {%- else %}
+    # NUM_SMS may be 2**30; a pipeliner-peeled next iteration must stay in range.
+    loop_step = min(NUM_SMS, num_tiles)
 
-    for tile_id in tl.range(start_pid, num_tiles, NUM_SMS):
+    for tile_id in tl.range(start_pid, num_tiles, loop_step):
     {%- endif %}
 
         # re-order program ID for better L2 performance
@@ -98,21 +78,6 @@
         for k_idx in tl.range(0, tl.cdiv(K_MAIN, BLOCK_K)):
         {%- endif %}
             rk_desc = (k_idx * BLOCK_K).to(tl.int32)
-
-            {%- if TMA_EXPERIMENTAL_API %}
-            a = tl._experimental_descriptor_load(
-                a_desc_ptr,
-                [rm_desc, rk_desc] if A_ROW_MAJOR else [rk_desc, rm_desc],
-                [BLOCK_M, BLOCK_K] if A_ROW_MAJOR else [BLOCK_K, BLOCK_M],
-                A.dtype.element_ty,
-            )
-            b = tl._experimental_descriptor_load(
-                b_desc_ptr,
-                [rk_desc, rn_desc] if B_ROW_MAJOR else [rn_desc, rk_desc],
-                [BLOCK_K, BLOCK_N] if B_ROW_MAJOR else [BLOCK_N, BLOCK_K],
-                B.dtype.element_ty,
-            )
-            {%- else %}
             a = tl.load_tensor_descriptor(
                 a_desc,
                 [rm_desc, rk_desc] if A_ROW_MAJOR else [rk_desc, rm_desc],
@@ -121,7 +86,6 @@
                 b_desc,
                 [rk_desc, rn_desc] if B_ROW_MAJOR else [rn_desc, rk_desc],
             )
-            {%- endif %}
             if USE_FAST_ACCUM:
                 acc = tl.dot(
                     a if A_ROW_MAJOR else a.T,
@@ -136,7 +100,6 @@
                     allow_tf32=ALLOW_TF32,
                 )
 
-        {%- if not TMA_EXPERIMENTAL_API %}
         {%- if SPLIT_K | default(1) > 1 %}
 
         # The last K-slice also takes the odd column.
@@ -160,7 +123,6 @@
                 other=0.0,
             )
             acc = tl.dot(a_tail, b_tail, acc, allow_tf32=ALLOW_TF32)
-        {%- endif %}
 
         # rematerialize rm and rn to save registers
         rm = pid_m * BLOCK_M
@@ -185,21 +147,12 @@
         {%- else %}
 
         # inductor generates a suffix
-        {%- if TMA_EXPERIMENTAL_API %}
-        rcm = rm + tl.arange(0, BLOCK_M)
-        rcn = rn + tl.arange(0, BLOCK_N)
-        idx_m = rcm[:, None]
-        idx_n = rcn[None, :]
-        mask = (idx_m < M) & (idx_n < N)
-        {{store_output(("idx_m", "idx_n"), "acc", "mask", indent_width=8, val_shape=("BLOCK_M", "BLOCK_N"))}}
-        {%- else %}
         {{store_output(("rm", "rn"), "acc", indent_width=8, val_shape=("BLOCK_M", "BLOCK_N"), block_indexing=True)}}
-        {%- endif %}
         {%- endif %}
         {%- if TILE_BARRIER_MIN_K_STEPS | default(0) %}
 
         # Without SLM staging nothing else keeps a work-group's warps on the same tile.
         # Runtime sizes, so a dynamic-shape kernel still decides per call.
-        if tl.cdiv(num_tiles, NUM_SMS) * tl.cdiv(K, BLOCK_K) >= TILE_BARRIER_MIN_K_STEPS:
+        if tl.cdiv(num_tiles, loop_step) * tl.cdiv(K, BLOCK_K) >= TILE_BARRIER_MIN_K_STEPS:
             tl.debug_barrier()
         {%- endif %}
