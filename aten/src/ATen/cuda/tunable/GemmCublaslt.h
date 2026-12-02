@@ -672,15 +672,7 @@ struct CublasltAlgoConfig {
 #endif
 };
 
-template <typename T>
-bool CublasltGetAlgoConfigAttribute(
-    const cublasLtMatmulAlgo_t* algo,
-    cublasLtMatmulAlgoConfigAttributes_t attr,
-    T* value) {
-  size_t written = 0;
-  return cublasLtMatmulAlgoConfigGetAttribute(
-             algo, attr, value, sizeof(T), &written) == CUBLAS_STATUS_SUCCESS;
-}
+using at::cuda::blas::detail::CublasltGetAlgoConfigAttribute;
 
 inline std::optional<CublasltAlgoConfig> CublasltAlgoConfigFromAlgo(
     const cublasLtMatmulAlgo_t& algo) {

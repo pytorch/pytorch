@@ -1773,7 +1773,7 @@ bool gemm_and_bias(
     // A failed query skips the workaround rather than fail the call.
     const auto is_splitk_algo = [&]() -> bool {
       int32_t splitk_num = 0;
-      return tunable::detail::CublasltGetAlgoConfigAttribute(&heuristicResult.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk_num) &&
+      return detail::CublasltGetAlgoConfigAttribute(&heuristicResult.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk_num) &&
           splitk_num > 1;
     };
     // The bias is added unscaled by the epilogue and as beta * C otherwise, so
