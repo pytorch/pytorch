@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from torch._inductor import config as inductor_config
 from torch._inductor.choices import InductorChoices
+from torch._inductor.codegen.cuda.cuda_env import is_datacenter_blackwell_arch
 from torch._inductor.kernel_inputs import MMKernelInputs
 from torch._inductor.lookup_table.choices import LookupTableChoices
 from torch._inductor.select_algorithm import (
@@ -954,7 +955,11 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             )
         self.run_model(operation, tensors)
 
-    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @unittest.skipIf(
+        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
+        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
+        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
+    )
     @parametrize("operation", ["mm", "addmm"])
     @fresh_cache()
     def test_tma_lookup_table_entry(self, operation):
@@ -1040,7 +1045,11 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
             compiled_model = torch.compile(model.to(self.device), mode="max-autotune")
             compiled_model(expanded_bias, tensors[1], tensors[2])
 
-    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @unittest.skipIf(
+        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
+        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
+        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
+    )
     @fresh_cache()
     def test_multiple_configs_same_template(self):
         """Test multiple configurations for same template"""
@@ -1066,7 +1075,11 @@ class TestLookupTableE2E(BaseE2ELookupTableTest):
         )
         self.run_model("mm", tensors, {"triton.enable_persistent_tma_matmul": True})
 
-    @unittest.skipIf(not has_triton_tma_device(), "Need TMA support")
+    @unittest.skipIf(
+        not has_triton_tma_device() or is_datacenter_blackwell_arch(),
+        "Need TMA support and a non-Blackwell GPU (Blackwell uses the "
+        "blackwell_ws_persistent_tma template instead of persistent_tma_mm)",
+    )
     @fresh_cache()
     def test_mixed_template_configs(self):
         """Test mixing different template types"""
