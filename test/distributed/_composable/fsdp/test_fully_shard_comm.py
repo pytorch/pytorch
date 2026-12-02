@@ -33,7 +33,6 @@ from torch.distributed.fsdp import (
     fully_shard,
     MixedPrecisionPolicy,
     OffloadPolicy,
-    share_comm_ctx,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_api import AllGather
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
@@ -180,48 +179,6 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_copy_in_stream.wait_event.assert_not_called()
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
-
-    def test_lazy_init_is_idempotent(self):
-        comm_ctx = FSDPCommContext()
-        device_handle = MagicMock()
-        device_handle.Stream.side_effect = lambda **_: MagicMock()
-        with patch(
-            "torch.distributed.fsdp._fully_shard._fsdp_param_group._get_device_handle",
-            return_value=device_handle,
-        ):
-            # Calling unshard() before root lazy_init sets device_handle early;
-            # lazy_init() must still initialize streams on its first call.
-            comm_ctx.device_handle = device_handle
-            comm_ctx.lazy_init(torch.device("cpu"))
-            stream_calls_after_first = device_handle.Stream.call_count
-            streams = (
-                comm_ctx.all_gather_copy_in_stream,
-                comm_ctx.all_gather_stream,
-                comm_ctx.reduce_scatter_stream,
-                comm_ctx.all_reduce_stream,
-            )
-            sentinel_group = MagicMock()
-            sentinel_rs = MagicMock()
-            comm_ctx.mark_forward_start()
-            comm_ctx.post_forward_order.append(sentinel_group)
-            comm_ctx.reduce_scatter_states.append(sentinel_rs)
-
-            comm_ctx.lazy_init(torch.device("cpu"))
-
-        self.assertGreater(stream_calls_after_first, 0)
-        self.assertEqual(device_handle.Stream.call_count, stream_calls_after_first)
-        self.assertEqual(
-            (
-                comm_ctx.all_gather_copy_in_stream,
-                comm_ctx.all_gather_stream,
-                comm_ctx.reduce_scatter_stream,
-                comm_ctx.all_reduce_stream,
-            ),
-            streams,
-        )
-        self.assertEqual(comm_ctx.post_forward_order, [sentinel_group])
-        self.assertEqual(comm_ctx._forward_start_indices, {0})
-        self.assertEqual(comm_ctx.reduce_scatter_states, [sentinel_rs])
 
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
@@ -2081,8 +2038,7 @@ class TestFullyShardPrefetch(FSDPTest):
         # prefetching still fires. Also verify:
         # - explicit backward prefetch on later modules (torchtitan's pattern),
         # - per-microbatch vs deferred reshard_after_backward,
-        # - an unrelated detached module or outer no-grad eval forward does not
-        #   disable the skip,
+        # - an unrelated detached module does not disable the skip,
         # - pipelined F0,F1,B0,F2,B1,B2 still prefetches cross-forward targets
         #   while a pending backward remains,
         # - multi-param-group modules (_num_param_groups > 1),
@@ -2137,16 +2093,6 @@ class TestFullyShardPrefetch(FSDPTest):
         for microbatch in range(num_microbatches):
             is_last = microbatch == num_microbatches - 1
             model.run_unused = with_unused_module and microbatch == 0
-            if with_unused_module and microbatch == 1:
-                # An outer no-grad eval forward between microbatches must not
-                # append to post_forward_order or re-trigger stale prefetch.
-                comm_ctx = model._get_fsdp_state()._comm_ctx
-                order_len_before_eval = len(comm_ctx.post_forward_order)
-                with torch.no_grad():
-                    _ = model(inp)
-                self.assertEqual(
-                    len(comm_ctx.post_forward_order), order_len_before_eval
-                )
             model.set_is_last_backward(is_last)
             model.set_reshard_after_backward(
                 True if reshard_after_backward_every_mb else is_last
@@ -2278,78 +2224,6 @@ class TestFullyShardPrefetch(FSDPTest):
 
             bwd_prefetches, _ = self._run_backward_and_record(loss)
             self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
-
-    @skip_if_lt_x_gpu(2)
-    def test_backward_prefetch_shared_comm_ctx_interleaved_roots(self):
-        # Two FSDP roots sharing a comm_ctx without manual _lazy_init() (e.g.
-        # interleaved pipeline stages): the second root's first forward must
-        # preserve the first root's post_forward_order entries, and forward
-        # start boundaries must skip completed targets from another root
-        # regardless of backward order (B_b -> B_a or B_a -> B_b).
-        dim = 8
-        inp = torch.randn((4, dim), device=device.type)
-
-        def build_shared_roots() -> list[nn.Sequential]:
-            roots = []
-            for _ in range(2):
-                root = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
-                for layer in root:
-                    fully_shard(layer, reshard_after_forward=False)
-                fully_shard(root, reshard_after_forward=False)
-                roots.append(root)
-            share_comm_ctx(roots)
-            return roots
-
-        def module_key(group: FSDPParamGroup) -> nn.Module:
-            return group.modules[0]
-
-        # Case 1: F_a, F_b, B_b, B_a, F_a2, B_a2
-        roots = build_shared_roots()
-        for root in roots:
-            root.set_is_last_backward(False)
-            root.set_reshard_after_backward(False)
-        out_a = roots[0](inp)
-        out_b = roots[1](inp)
-
-        # root_b prefetches root_b[0], then root_a[1] (still pending backward).
-        bwd_prefetches, _ = self._run_backward_and_record(
-            out_b.sum(), prefetch_key=module_key
-        )
-        self.assertEqual(bwd_prefetches, [roots[1][0], roots[0][1]])
-        # root_a's entries survived root_b's lazy_init and prefetch root_a[0].
-        bwd_prefetches, _ = self._run_backward_and_record(
-            out_a.sum(), prefetch_key=module_key
-        )
-        self.assertEqual(bwd_prefetches, [roots[0][0]])
-        # Subsequent microbatch on root_a must not stale-prefetch root_b[1].
-        roots[0].set_is_last_backward(True)
-        roots[0].set_reshard_after_backward(True)
-        out_a2 = roots[0](inp)
-        bwd_prefetches, _ = self._run_backward_and_record(
-            out_a2.sum(), prefetch_key=module_key
-        )
-        self.assertEqual(bwd_prefetches, [roots[0][0]])
-
-        # Case 2: F_a, F_b, B_a, B_b (separate forward boundaries, B_a first)
-        roots = build_shared_roots()
-        for root in roots:
-            root.set_is_last_backward(False)
-            root.set_reshard_after_backward(False)
-        out_a = roots[0](inp)
-        out_b = roots[1](inp)
-
-        bwd_prefetches, _ = self._run_backward_and_record(
-            out_a.sum(), prefetch_key=module_key
-        )
-        self.assertEqual(bwd_prefetches, [roots[0][0]])
-        # root_a already ran backward and lies before root_b's forward start,
-        # so root_b[0] must not stale-prefetch root_a[1].
-        roots[1].set_is_last_backward(True)
-        roots[1].set_reshard_after_backward(True)
-        bwd_prefetches, _ = self._run_backward_and_record(
-            out_b.sum(), prefetch_key=module_key
-        )
-        self.assertEqual(bwd_prefetches, [roots[1][0]])
 
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_backward_prefetch(self):
