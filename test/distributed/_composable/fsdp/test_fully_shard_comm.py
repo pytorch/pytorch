@@ -1987,40 +1987,10 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         )
 
 
-@instantiate_parametrized_tests
-class TestFullyShardPrefetch(FSDPTest):
+class _FullyShardPrefetchBase:
     @property
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
-
-    @skip_if_lt_x_gpu(2)
-    def test_fully_shard_backward_prefetch(self):
-        # Activation checkpointing should not affect the expected FSDP events
-        self.run_subtests(
-            {
-                "reshard_after_forward": [True, False, None],
-                "checkpoint_impl": [None, "utils", "composable"],
-            },
-            self._test_backward_prefetch_forward_backward,
-        )
-        self.run_subtests(
-            {
-                "reshard_after_forward": [True, False, None],
-                "checkpoint_impl": [None, "utils", "composable"],
-            },
-            self._test_backward_prefetch_multi_forward,
-        )
-        self._test_backward_prefetch_unused_in_backward(True)
-
-    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
-    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
-    # run each checkpoint_impl in fresh processes.
-    @skip_if_lt_x_gpu(2)
-    @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
-    def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
-        config = {"reshard_after_forward": [2], "checkpoint_impl": [checkpoint_impl]}
-        self.run_subtests(config, self._test_backward_prefetch_forward_backward)
-        self.run_subtests(config, self._test_backward_prefetch_multi_forward)
 
     def _test_backward_prefetch_forward_backward(
         self,
@@ -2159,6 +2129,94 @@ class TestFullyShardPrefetch(FSDPTest):
             ]
             self.assertEqual(events, expected_events)
             events.clear()
+
+    def _init_transformer(
+        self,
+        n_layers: int,
+        reshard_after_forward: bool | int | None,
+        checkpoint_impl: str | None,
+    ):
+        model_args = ModelArgs(
+            n_layers=n_layers, checkpoint_activations=(checkpoint_impl == "utils")
+        )
+        model = Transformer(model_args)
+        for module in model.modules():
+            if isinstance(module, TransformerBlock):
+                if checkpoint_impl == "composable":
+                    checkpoint(module)
+                fully_shard(module, reshard_after_forward=reshard_after_forward)
+        fully_shard(model, reshard_after_forward=reshard_after_forward)
+        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
+        inp = torch.randint(
+            0,
+            model_args.vocab_size,
+            (2, model_args.max_seq_len),
+            device=device.type,
+        )
+        return model, optim, inp
+
+    def _get_unshard_with_record(
+        self, orig_unshard: Callable, events: list[EventType]
+    ) -> Callable:
+        def unshard_with_record(self, *args, **kwargs):
+            nonlocal events
+            if (
+                self._all_gather_result is None
+                and self._sharded_state != ShardedState.UNSHARDED
+            ):  # skip no-ops
+                events.append(("unshard", self._module_fqn, self._training_state))
+            return orig_unshard(self, *args, **kwargs)
+
+        return unshard_with_record
+
+    def _get_reshard_with_record(
+        self, orig_reshard: Callable, events: list[EventType]
+    ) -> Callable:
+        def reshard_with_record(self, *args, **kwargs):
+            nonlocal events
+            if (
+                self._training_state == TrainingState.FORWARD
+                and not self._reshard_after_forward
+            ):  # skip no-ops
+                return
+            events.append(("reshard", self._module_fqn, self._training_state))
+            return orig_reshard(self, *args, **kwargs)
+
+        return reshard_with_record
+
+    def _get_post_backward_with_record(
+        self, orig_post_backward: Callable, events: list[EventType]
+    ) -> Callable:
+        def post_backward_with_record(self, *args, **kwargs):
+            nonlocal events
+            ret = orig_post_backward(self, *args, **kwargs)
+            # Use training state after running post-backward to check that the
+            # state is transitioned to `POST_BACKWARD` as expected
+            events.append(("post_backward", self._module_fqn, self._training_state))
+            return ret
+
+        return post_backward_with_record
+
+
+class TestFullyShardPrefetch(_FullyShardPrefetchBase, FSDPTestContinuous):
+    @skip_if_lt_x_gpu(2)
+    def test_fully_shard_backward_prefetch(self):
+        # Activation checkpointing should not affect the expected FSDP events
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True, False, None],
+                "checkpoint_impl": [None, "utils", "composable"],
+            },
+            self._test_backward_prefetch_forward_backward,
+        )
+        self.run_subtests(
+            {
+                "reshard_after_forward": [True, False, None],
+                "checkpoint_impl": [None, "utils", "composable"],
+            },
+            self._test_backward_prefetch_multi_forward,
+        )
+        self._test_backward_prefetch_unused_in_backward(True)
 
     def _test_backward_prefetch_unused_in_backward(
         self, reshard_after_forward: bool | int | None
@@ -2833,6 +2891,19 @@ class TestFullyShardPrefetch(FSDPTest):
             optim.step()
             self.assertEqual(ref_loss, loss)
 
+
+@instantiate_parametrized_tests
+class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
+    # reshard_after_forward=2 makes every fully_shard call build a new post-forward
+    # mesh, and its NCCL communicators hold /dev/shm until the processes exit, so
+    # run each test in fresh processes.
+    @skip_if_lt_x_gpu(2)
+    @parametrize("checkpoint_impl", [None, "utils", "composable"], name_fn=str)
+    def test_fully_shard_backward_prefetch_reshard_to_2(self, checkpoint_impl):
+        config = {"reshard_after_forward": [2], "checkpoint_impl": [checkpoint_impl]}
+        self.run_subtests(config, self._test_backward_prefetch_forward_backward)
+        self.run_subtests(config, self._test_backward_prefetch_multi_forward)
+
     @skip_if_lt_x_gpu(4)
     def test_unused_backward_prefetch_with_post_forward_mesh(self):
         """
@@ -2879,75 +2950,8 @@ class TestFullyShardPrefetch(FSDPTest):
                 _optim.step()
                 _optim.zero_grad()
 
-    def _init_transformer(
-        self,
-        n_layers: int,
-        reshard_after_forward: bool | int | None,
-        checkpoint_impl: str | None,
-    ):
-        model_args = ModelArgs(
-            n_layers=n_layers, checkpoint_activations=(checkpoint_impl == "utils")
-        )
-        model = Transformer(model_args)
-        for module in model.modules():
-            if isinstance(module, TransformerBlock):
-                if checkpoint_impl == "composable":
-                    checkpoint(module)
-                fully_shard(module, reshard_after_forward=reshard_after_forward)
-        fully_shard(model, reshard_after_forward=reshard_after_forward)
-        optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-        inp = torch.randint(
-            0,
-            model_args.vocab_size,
-            (2, model_args.max_seq_len),
-            device=device.type,
-        )
-        return model, optim, inp
 
-    def _get_unshard_with_record(
-        self, orig_unshard: Callable, events: list[EventType]
-    ) -> Callable:
-        def unshard_with_record(self, *args, **kwargs):
-            nonlocal events
-            if (
-                self._all_gather_result is None
-                and self._sharded_state != ShardedState.UNSHARDED
-            ):  # skip no-ops
-                events.append(("unshard", self._module_fqn, self._training_state))
-            return orig_unshard(self, *args, **kwargs)
-
-        return unshard_with_record
-
-    def _get_reshard_with_record(
-        self, orig_reshard: Callable, events: list[EventType]
-    ) -> Callable:
-        def reshard_with_record(self, *args, **kwargs):
-            nonlocal events
-            if (
-                self._training_state == TrainingState.FORWARD
-                and not self._reshard_after_forward
-            ):  # skip no-ops
-                return
-            events.append(("reshard", self._module_fqn, self._training_state))
-            return orig_reshard(self, *args, **kwargs)
-
-        return reshard_with_record
-
-    def _get_post_backward_with_record(
-        self, orig_post_backward: Callable, events: list[EventType]
-    ) -> Callable:
-        def post_backward_with_record(self, *args, **kwargs):
-            nonlocal events
-            ret = orig_post_backward(self, *args, **kwargs)
-            # Use training state after running post-backward to check that the
-            # state is transitioned to `POST_BACKWARD` as expected
-            events.append(("post_backward", self._module_fqn, self._training_state))
-            return ret
-
-        return post_backward_with_record
-
-
-class TestFullyShardUnshardMultiProcess(FSDPTest):
+class TestFullyShardUnshardMultiProcess(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(torch.get_device_module(device).device_count(), 2)
@@ -3119,7 +3123,12 @@ class TestFullyShardAllocFromPG(FSDPTest):
         with open(self.nccl_log_dir.name + "/nccl_log") as f:
             self.assertRegex(f.read(), self.MEMORY_REGISTER_RE)
 
-    @skip_if_lt_x_gpu(2)
+
+class TestFullyShardAllocFromPGValidation(FSDPTestMultiThread):
+    @property
+    def world_size(self) -> int:
+        return 2
+
     def test_exception_when_used_together_with_comm_hooks(self):
         model = nn.Linear(16, 16)
         model = fully_shard(model)
@@ -3521,7 +3530,7 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         self.assertEqual(all_reduce_op, ReduceOp.SUM)
 
 
-class TestFullyShardReduceScatterRecordStream(FSDPTest):
+class TestFullyShardReduceScatterRecordStream(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(2, device_module.device_count())
