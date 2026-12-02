@@ -833,7 +833,7 @@ class TestMatmulCuda(InductorTestCase):
 
 
     @onlyCUDA
-    @skipIfRocm
+    @skipIfRocm(msg="the Split-K bias workaround is cuBLASLt-only")
     @dtypes(torch.float16, torch.bfloat16)
     # On sm90, n % 8 != 0 rules out the sm90 kernels, whose bias epilogue is not
     # affected, and selects pre-sm90 Split-K kernels instead. A single row is where
@@ -844,8 +844,10 @@ class TestMatmulCuda(InductorTestCase):
     def test_cublaslt_bias_splitk_intermediate_rounding(self, dtype, shape, misaligned_bias):
         # https://github.com/pytorch/pytorch/pull/206908 works around a cuBLASLt behavior:
         # with Split-K algorithms, the bias epilogue rounds A @ B to the output dtype
-        # before adding the bias. The data is built so that only this intermediate
-        # rounding can show up:
+        # before adding the bias. On cuBLASLt >= 13.6.1, which no longer does this, the
+        # workaround is off (see cublasLtNeedsSplitKBiasWorkaround) and the test checks
+        # cuBLASLt itself. The data is built so that only this intermediate rounding can
+        # show up:
         # - fp16: A @ B = 81920 overflows to inf, while A @ B + bias = 16416 is finite;
         # - bf16: A @ B = 32896 rounds to 32768, so the result would be 0 instead of 128.
         # The two nonzero weights are placed at the first and the last k index so that
