@@ -76,6 +76,10 @@ def _eager_variant(device: torch.device, dtype: torch.dtype):
     emb = nn.Embedding(4096, 64, device=device)
     emb_ids = torch.randint(0, 4096, (16, 32), device=device)
     cpu_cat_parts = [torch.randn(16, 8) for _ in range(4)]
+    # int32 / int64 device tensors, like sequence lengths and step counters.
+    gpu_i32 = torch.randint(0, 64, (64,), device=device, dtype=torch.int32)
+    gpu_i64 = torch.randint(0, 64, (16, 64), device=device)
+    gpu_i64_thresh = torch.tensor(8, device=device)
     # Rare ops run every Nth step to keep the instrumented step time low.
     rotate = [0]
     rare_every = 8
@@ -172,7 +176,11 @@ def _eager_variant(device: torch.device, dtype: torch.dtype):
         _ = torch.repeat_interleave(pos, sorted_lengths)
         _ = offs.sub(1)
         _ = cpu_idx_src[cpu_gather_idx]
-        _ = big.type()
+        # Integer elementwise, compare and reduce kernels; a 0-dim operand
+        # takes the with-scalars path. bool(tensor) runs is_nonzero.
+        _ = (gpu_i32 + gpu_i32, gpu_i32 * gpu_i32, gpu_i64 > 8)
+        _ = (gpu_i64 < gpu_i64_thresh, gpu_i64.sum(dim=1), gpu_i64.max())
+        _ = bool(gpu_i64_thresh > 0)
         if i % 32 == 0:
             torch.save(ckpt_state, io.BytesIO())
         # Attention decoder ops under autocast.
@@ -382,6 +390,12 @@ def _training_variant(device: torch.device, dtype: torch.dtype):
     # fused=True would skip multi_tensor_apply entirely.
     optim = torch.optim.Adam(adam_params, lr=1e-3, foreach=True, fused=False)
     scaler = torch.amp.GradScaler("cuda", enabled=True)
+    # Python hooks on AccumulateGrad nodes, as Megatron DDP registers to launch
+    # its grad reduce. Parameters hold these nodes weakly, so keep them alive.
+    grad_accs = []
+    for p in [*params, emb_w, mm_w, rope_x]:
+        grad_accs.append(p.expand_as(p).grad_fn.next_functions[0][0])
+        grad_accs[-1].register_hook(lambda *_: None)
     # For the list + list _foreach_add_, which Adam does not use.
     foreach_a = [torch.randn(128, 128, device=device, dtype=f32) for _ in range(8)]
     foreach_b = [torch.randn(128, 128, device=device, dtype=f32) for _ in range(8)]
@@ -427,6 +441,11 @@ def _training_variant(device: torch.device, dtype: torch.dtype):
                 r = r * rope_x.cos() + torch.cat((-x2, x1), dim=-1) * rope_x.sin()
             r, _ = _TwoOutputs.apply(r)
             extra = att.float().pow(2).mean() + dur.mean() + r.float().pow(2).mean()
+            # Basic slicing (slice_backward, unlike chunk's split_backward),
+            # view_as, and the function forms of cos / sin.
+            sliced = proj[:, :128].view_as(proj[:, 128:]) * proj[:, 128:]
+            rot = torch.cos(rope_x) + torch.sin(rope_x)
+            extra = extra + sliced.float().pow(2).mean() + rot.float().pow(2).mean()
             loss = loss + 1e-3 * extra
         optim.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
@@ -443,6 +462,7 @@ def _training_variant(device: torch.device, dtype: torch.dtype):
         torch.cuda.synchronize()
         return loss
 
+    step.grad_accs = grad_accs  # type: ignore[attr-defined]
     return step
 
 
@@ -669,9 +689,34 @@ def _compile_variant(device: torch.device, dtype: torch.dtype):
     x = torch.randn(64, 512, device=device, dtype=bf16)
     y = torch.randn(64, 512, device=device, dtype=bf16)
 
+    # reduce-overhead on a module with tuple / dict inputs: CUDA-graph replay
+    # and its input copies, plus Dynamo's attribute, tuple and dict guards.
+    class _GraphedBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(256, 256)
+            self.norm = nn.LayerNorm(256)
+            self.scale = 0.5
+
+        def forward(self, pair, extra):
+            a, b = pair
+            h = self.norm(self.proj(a) + b * self.scale) + extra["bias"]
+            if "mask" in extra:
+                h = h.masked_fill(extra["mask"], 0.0)
+            return F.gelu(h), h.sum(dim=-1)
+
+    graphed = _GraphedBlock().to(device=device, dtype=bf16).eval()
+    graphed = torch.compile(graphed, mode="reduce-overhead", dynamic=False)
+    graphed_bias = torch.randn(256, device=device, dtype=bf16)
+
     def step():
         with torch.no_grad():
             _ = compiled(x, y, 0.5)
+            torch.compiler.cudagraph_mark_step_begin()
+            # Fresh inputs each call are copied into the graph's static buffers.
+            a, b = (torch.randn(32, 256, device=device, dtype=bf16) for _ in range(2))
+            out, _ = graphed((a, b), {"bias": graphed_bias, "mask": a > 1.5})
+            _ = out.clone()
         torch.cuda.synchronize()
 
     return step

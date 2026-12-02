@@ -302,7 +302,7 @@ cmd_finalize() {
     [[ ${#missing[@]} -eq 0 ]] || echo "missing (no run): ${missing[*]}"
   } >> "${OUTPUT_DIR}/manifest.txt"
 
-  (cd "${OUTPUT_DIR}/yaml" && tar -I zstd -cf ../torch.tar.zst -- *.yaml)
+  (cd "${OUTPUT_DIR}/yaml" && tar -I "zstd --ultra -22 -T0" -cf ../torch.tar.zst -- *.yaml)
 
   cat "${OUTPUT_DIR}/manifest.txt"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
