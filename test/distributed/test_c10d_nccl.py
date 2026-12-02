@@ -809,7 +809,7 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_if_lt_x_gpu(2)
-    @xfailIf(TEST_XPU)  # no XPU c10d::gather_into_tensor_: #torch-xpu-ops/5385
+    @xfailIf(TEST_XPU)  # ProcessGroupXCCL has no gather_single: #torch-xpu-ops/6260
     def test_gather_single(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         c10d.init_process_group(

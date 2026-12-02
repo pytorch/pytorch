@@ -201,17 +201,16 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
     @parametrize("mapping_type", [dict, OrderedDict])
     @parametrize("populated", [False, True])
     @parametrize(
-        "mutation",
-        ["attr", "content", lambda h: h.copy(), lambda h: h | {}, lambda h: {} | h],
+        "mutation", ["attr", "content", "reverse", lambda h: h.copy(), lambda h: h | {}]
     )
     def test_hook_subclass_operations(self, mapping_type, populated, mutation):
-        class Hooks(mapping_type):
-            marker = 3
+        Hooks = type("Hooks", (mapping_type,), {"marker": 3})
+        allocate = mutation not in ("attr", "content")
 
         def fn(x, module):
             hooks = module._forward_hooks
-            if callable(mutation):
-                result = mutation(hooks)
+            if allocate:
+                result = {} | hooks if mutation == "reverse" else mutation(hooks)
                 return x + (1 in result), type(result), tuple(result)
             if mutation == "attr":
                 previous = hooks.marker
@@ -224,14 +223,15 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
 
         def run(call, marker):
             module = torch.nn.Identity()
-            keys = (marker, 3) if callable(mutation) else (1,) if populated else ()
+            keys = ((marker, 3) if allocate else (1,)) if populated else ()
             hooks = module._forward_hooks = Hooks.fromkeys(keys, identity_forward_hook)
             hooks.marker = marker
             return call(torch.ones(1), module), hooks.marker, hooks.get(1) is hook_arity
 
         for marker in (2, 2, 1):
             self.assertEqual(run(compiled, marker), run(fn, marker))
-        self.assertEqual(counter.frame_count, 1 if mutation == "content" else 2)
+        reuse = mutation == "content" or (allocate and not populated)
+        self.assertEqual(counter.frame_count, 1 if reuse else 2)
 
     @parametrize("kind", [dict, OrderedDict])
     @parametrize("spoof", [False, True])
