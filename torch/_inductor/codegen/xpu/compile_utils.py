@@ -78,7 +78,14 @@ def _sycl_lib_options() -> list[str]:
 def _sycl_arch_as_compile_option() -> str:
     arc_option_map = {"Xe12": "pvc", "Xe20": "bmg-g21,bmg-g31"}
     arch = get_xpu_arch_for_sycl_tla()
-    return arc_option_map.get(arch, "pvc")
+    if arch not in arc_option_map:
+        # Do not fall back to a hardcoded arch: that compiles the kernel for the
+        # wrong device and fails later with an unrelated error.
+        raise NotImplementedError(
+            f"No SYCL-TLA device for xpu arch {arch!r}; "
+            f"known arches are {sorted(arc_option_map)}"
+        )
+    return arc_option_map[arch]
 
 
 def _sycl_compiler_options() -> list[str]:

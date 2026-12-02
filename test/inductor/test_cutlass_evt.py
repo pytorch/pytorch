@@ -15,7 +15,7 @@ from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.utils import OrderedSet
 from torch.testing._internal.common_cuda import IS_SM10X, IS_SM90, SM90OrLater
 from torch.testing._internal.common_device_type import skipCUDAIf, skipXPUIf
-from torch.testing._internal.common_xpu import Xe2_Or_Later
+from torch.testing._internal.common_xpu import SYCL_TLA_Supported
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -131,7 +131,7 @@ class MockComputedBuffer(ComputedBuffer):
 class TestCutlassEVT(TestCase):
     device_type = GPU_TYPE
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_accumulator_return(self):
@@ -193,7 +193,7 @@ def fn(accum, buf1, buf2):
 return tmp_0, tmp_2, D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_disjoint_read_indexing(self):
@@ -243,7 +243,7 @@ return tmp_0, tmp_2, D""",
 index strides [200, 60000, 1], and layout stride [60000, 200, 1]""",
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_broadcasting(self):
@@ -307,7 +307,7 @@ def fn(accum, buf1, buf2):
 return tmp_0, tmp_2, D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen(self):
@@ -367,7 +367,7 @@ def fn(accum, buf1, buf2):
 return tmp_1, D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_neg_constant(self):
@@ -407,7 +407,7 @@ def fn(accum):
 return D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_sigmoid_decomposed(self):
@@ -453,7 +453,7 @@ def fn(accum):
 return D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_py_codegen_silu_fused(self):
@@ -493,7 +493,7 @@ def fn(accum):
 return D""",
         )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_example_tensor_creation(self):
@@ -526,7 +526,7 @@ return D""",
                 result["buf1"].element, torch_dtype_to_cutlass_type(torch.float32)
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not _is_cuda_sm90_or_sm10x(), "need sm_90 or sm_10x")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_evt_argument_codegen(self):
@@ -593,7 +593,7 @@ return D""",
 """,
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not _is_cuda_sm90_or_sm10x(), "need sm_90 or sm_10x")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_evt_argument_codegen_return_accumulator(self):
@@ -662,7 +662,7 @@ def fn(accum, bias):
 """,
             )
 
-    @skipXPUIf(not Xe2_Or_Later, "Unsupported platform")
+    @skipXPUIf(not SYCL_TLA_Supported, "Unsupported platform")
     @skipCUDAIf(not _is_cuda_sm90_or_sm10x(), "need sm_90 or sm_10x")
     @unittest.skipIf(not try_import_cutlass(), "requires cutlass")
     def test_evt_codegen(self):

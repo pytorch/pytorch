@@ -201,7 +201,15 @@ def is_cutlass_arch_supported(device_type: str) -> bool:
     return capability in (80, 86, 89, 90, 100, 101, 103)
 
 
-def _normalize_xpu_arch(arch: str) -> str:
+def _normalize_xpu_arch(arch: str | None) -> str:
+    # get_xpu_arch_for_sycl_tla() returns None for a codename that is not in its
+    # name2arch table, so report that instead of failing on None.startswith.
+    if arch is None:
+        raise NotImplementedError(
+            "SYCL-TLA has no architecture mapping for this xpu device; add the "
+            "codename to get_xpu_arch_for_sycl_tla() in "
+            "torch/_inductor/codegen/xpu/xpu_env.py"
+        )
     if arch.startswith("Xe"):
         return arch[2:]
     if 12 <= int(arch) and int(arch) <= 50:
