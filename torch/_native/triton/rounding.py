@@ -1,5 +1,9 @@
 """
-Triton helpers of Tensor.to(..., round=...), for the steps of ptx_cvt.plan.
+Triton helpers of Tensor.to(..., round=...), for the steps of ptx_cvt.plan (and,
+in Inductor, the rounding to odd of float64 values in to_dtype).
+Inductor's generated code calls them from torch._inductor.runtime.triton_helpers;
+they live here so that eager Triton kernels can use them without importing
+Inductor.
 """
 
 import triton

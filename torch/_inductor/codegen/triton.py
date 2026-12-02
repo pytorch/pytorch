@@ -27,6 +27,7 @@ import torch._logging
 import torch.utils._pytree as pytree
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.utils import identity, preserve_rng_state
+from torch._native.triton import ptx_cvt
 from torch._prims_common import is_integer_dtype, type_to_dtype
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import (
@@ -153,6 +154,7 @@ from .triton_utils import (
     config_of,
     equal_1_arg_indices,
     is_unaligned_buffer_name,
+    rounding_plan,
     select_tile_hint,
     should_unwrap_unspec_arg,
     signature_to_meta,
@@ -1340,6 +1342,31 @@ def maybe_upcast_float32(convert_output: bool = True) -> Callable[[_T], _T]:
     return decorator  # type: ignore[return-value]
 
 
+def _get_min_elements_per_thread(src_dtype: torch.dtype, dst_dtype: torch.dtype) -> int:
+    if src_dtype == dst_dtype:
+        # No data type conversion is needed. No requirements on min_elem_per_thread.
+        return 0
+
+    # fp8 data type conversions has min_elem_per_thread requirements.
+    # Refer to Triton implementations here:
+    # https://github.com/triton-lang/triton/blob/10f59d8ce04052521c1bc0cb3a3f8b98918fc7e3/lib/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVM.cpp#L10.
+    # Triton doesn't support type conversions between fp8_e4m3 and fp8_e5m2.
+    fp8_dtypes = (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    )
+    if src_dtype in fp8_dtypes and dst_dtype in fp8_dtypes and src_dtype != dst_dtype:
+        raise AssertionError(
+            "Conversions between float8_e5m2 and float8_e4m3fn is not supported!"
+        )
+    if src_dtype == torch.float8_e5m2 or dst_dtype == torch.float8_e5m2:
+        return 4
+    if src_dtype == torch.float8_e4m3fn or dst_dtype == torch.float8_e4m3fn:
+        return 2
+    # No requirements on min_elem_per_thread.
+    return 0
+
+
 class TritonOverrides(OpOverrides):
     """Map element-wise ops to Triton e.g., ops.to_dtype(x,...) -> x.to(...)"""
 
@@ -1361,37 +1388,13 @@ class TritonOverrides(OpOverrides):
         src_dtype: torch.dtype | None = None,
         use_compute_types=True,
     ):
-        fp8_dtypes = (
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
+        # Rounding float64 to float32 first, which is the compute type of
+        # float16 and bfloat16, would round twice, unlike eager (see below).
+        rounds_float64_once = (
+            src_dtype == torch.float64
+            and dtype in (torch.float16, torch.bfloat16, *TRITON_FLOAT8_DTYPES)
+            and V.graph.get_current_device_or_throw().type == "cuda"
         )
-
-        def _get_min_elements_per_thread(
-            src_dtype: torch.dtype, dst_dtype: torch.dtype
-        ) -> int:
-            if src_dtype == dst_dtype:
-                # No data type conversion is needed. No requirements on min_elem_per_thread.
-                return 0
-
-            # fp8 data type conversions has min_elem_per_thread requirements.
-            # Refer to Triton implementations here:
-            # https://github.com/triton-lang/triton/blob/10f59d8ce04052521c1bc0cb3a3f8b98918fc7e3/lib/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVM.cpp#L10.
-            # Triton doesn't support type conversions between fp8_e4m3 and fp8_e5m2.
-            if (
-                src_dtype in fp8_dtypes
-                and dst_dtype in fp8_dtypes
-                and src_dtype != dst_dtype
-            ):
-                raise AssertionError(
-                    "Conversions between float8_e5m2 and float8_e4m3fn is not supported!"
-                )
-            if src_dtype == torch.float8_e5m2 or dst_dtype == torch.float8_e5m2:
-                return 4
-            if src_dtype == torch.float8_e4m3fn or dst_dtype == torch.float8_e4m3fn:
-                return 2
-            # No requirements on min_elem_per_thread.
-            return 0
-
         if src_dtype is not None:
             # Both dtype and src_dtype are set. This is used by torch to(dtype=dtype).
             # It takes the maximum min_elem_per_thread if there are multiple fp8 conversions
@@ -1427,6 +1430,18 @@ class TritonOverrides(OpOverrides):
             # do not apply conversion to the intermediate type.
             return f"{x}.to(tl.int16).to(tl.uint8)"
 
+        if rounds_float64_once:
+            # On CUDA, Triton converts float64 to float16 and bfloat16 rounding
+            # once. On ROCm, and for float8, round to odd into float32, which
+            # Triton's conversion then rounds once. The result is exact in
+            # dtype, also when it stays in the compute type for fused users.
+            if dtype in TRITON_FLOAT8_DTYPES or torch.version.hip is not None:
+                x = f'triton_helpers.round_toward({x}, tl.float32, "to_odd", 0.0)'
+            out = f"{x}.to({triton_type(dtype)})"
+            if use_compute_types and upcast_compute_type(dtype) != dtype:
+                return f"{out}.to({triton_compute_type(dtype)})"
+            return out
+
         if use_compute_types:
             out_dtype = triton_compute_type(dtype)
         else:
@@ -1461,6 +1476,49 @@ class TritonOverrides(OpOverrides):
             out = f"{out}.to({triton_type(upcast_compute_type(dtype))})"
 
         return out
+
+    @staticmethod
+    @override
+    def to_dtype_rounded(x, dtype: torch.dtype, src_dtype: torch.dtype, rounding):
+        device = V.graph.get_current_device_or_throw()
+        steps = rounding_plan(src_dtype, dtype, rounding, device)
+        if steps is None:
+            raise AssertionError(f"no plan for {src_dtype} -> {dtype} {rounding}")
+        if src_dtype not in (torch.float32, torch.float64):
+            x = ops.to_dtype(x, torch.float32, src_dtype)
+        if dtype in ptx_cvt.UNSIGNED:
+            # cvt to an unsigned dtype ignores the sign, but a first step to
+            # float32 (from float64) doesn't.
+            x = ops.abs(x)
+        shape = x.shape
+        cse = V.kernel.cse
+        out = x
+        for step in steps:
+            # Variables, as packed instructions take the shape of their input.
+            expr = TritonOverrides._rounded_step(out, step)
+            out = cse.generate(V.kernel.compute, expr, dtype=step.dtype, shape=shape)
+        if correction := ptx_cvt.overflow(steps[-1]):
+            largest, halfway, value = map(constant_repr, correction)
+            out = f'triton_helpers.round_overflow({x}, {out}, "{rounding}", {largest}, {halfway}, {value})'
+        if upcast_compute_type(dtype) != dtype:
+            out = f"{out}.to({triton_compute_type(dtype)})"
+        return out
+
+    @staticmethod
+    def _rounded_step(x, step: ptx_cvt.Step):
+        if not step.adjusted:
+            asm, constraints = ptx_cvt.cvt_inline_asm(step)
+            dtype, pack = step.dtype, step.cvt.pack
+            return TritonOverrides.inline_asm_elementwise(
+                x, asm=asm, constraints=constraints, dtype=dtype, pack=pack
+            )
+        # Triton's float8 conversions convert several values at once.
+        V.kernel.min_elem_per_thread = max(
+            V.kernel.min_elem_per_thread,
+            _get_min_elements_per_thread(step.src, step.dtype),
+        )
+        saturation = ptx_cvt.saturation(step.dtype)
+        return f'triton_helpers.round_toward({x}, {triton_type(step.dtype)}, "{step.rounding}", {saturation})'
 
     @staticmethod
     def _shaped_constant(value, dtype, shape):

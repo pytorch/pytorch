@@ -10,12 +10,19 @@ from typing import Any, TypeVar
 from .triton_compat import (
     _log2,
     builtins_use_semantic_kwarg,
+    HAS_TRITON,
     JITFunction,
     libdevice,
     math,
     tl,
     triton,
 )
+
+
+if HAS_TRITON:
+    # Defined in torch._native.triton.rounding (see there); generated code
+    # calls them from here.
+    from torch._native.triton.rounding import round_overflow, round_toward  # noqa: F401
 
 
 _T = TypeVar("_T")
