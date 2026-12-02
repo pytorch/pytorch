@@ -406,7 +406,7 @@ struct C10_API StorageImpl : public c10::intrusive_ptr_target {
   void refresh_has_data_ptr_check() {
     has_immutable_data_ptr_check_ = throw_on_immutable_data_ptr_ ||
         (materialize_fn_ == &impl::cow::materialize_cow &&
-         data_ptr_.device().is_cuda());
+         (data_ptr_.device().is_cuda() || data_ptr_.device().is_xpu()));
     has_mutable_data_ptr_check_ = (materialize_fn_ != nullptr) ||
         throw_on_mutable_data_ptr_ || warn_deprecated_on_mutable_data_ptr_ ||
         throw_on_immutable_data_ptr_;

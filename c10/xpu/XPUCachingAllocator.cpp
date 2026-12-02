@@ -68,6 +68,7 @@ struct Block {
   void* ptr{nullptr}; // memory address
   bool allocated{false}; // in-use flag
   bool mapped{true}; // True if this Block is backed by physical pages
+  uint64_t capture_id{0}; // XPU graph capture in which this was allocated
   Block* prev{nullptr}; // prev block if split from a larger allocation
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding XPU events
@@ -1534,6 +1535,13 @@ class DeviceCachingAllocator {
 
     block->allocated = true;
     block->requested_size = orig_size;
+    block->capture_id = 0;
+    if (num_active_captures_ > 0 &&
+        queue->ext_oneapi_get_state() ==
+            sycl::ext::oneapi::experimental::queue_state::recording) {
+      block->capture_id = queue->ext_oneapi_get_graph().get_id();
+      TORCH_INTERNAL_ASSERT(block->capture_id != 0);
+    }
 
     block->context_when_allocated = std::move(context);
     record_trace(
@@ -2423,7 +2431,7 @@ static void local_raw_delete(void* ptr);
 
 class NativeCachingAllocator : public XPUAllocator {
  private:
-  alignas(hardware_destructive_interference_size) std::mutex mutex;
+  alignas(hardware_destructive_interference_size) mutable std::mutex mutex;
   ska::flat_hash_map<void*, Block*> allocated_blocks;
   c10::ApproximateClockToUnixTimeConverter clock_converter;
 
@@ -2630,6 +2638,20 @@ class NativeCachingAllocator : public XPUAllocator {
 
   void copy_data(void* dest, const void* src, std::size_t count) const final {
     xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
+  }
+
+  std::optional<AllocationStreamInfo> allocation_stream_info(
+      const void* ptr) const override {
+    std::scoped_lock<std::mutex> lock(mutex);
+    auto it = allocated_blocks.find(const_cast<void*>(ptr));
+    if (it == allocated_blocks.end()) {
+      return std::nullopt;
+    }
+    const Block* block = it->second;
+    return AllocationStreamInfo{
+        xpu::getStreamFromExternal(block->queue, block->device).unwrap(),
+        block->capture_id,
+        block->pool->owner_PrivatePool != nullptr};
   }
 
   DeviceStats getDeviceStats(DeviceIndex device) override {

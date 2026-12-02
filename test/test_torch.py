@@ -62,7 +62,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, onlyOn)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -584,16 +584,19 @@ class TestTorchDeviceType(TestCase):
             fake.data_ptr()
         self.assertFalse(torch._C._has_storage_data(fake))
 
-    @onlyCUDA
-    @unittest.skipIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
+    @onlyOn(["cuda", "xpu"])
+    @skipCUDAIf(not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCm >= 5.3 required for graphs")
     @skipCUDAIf(TEST_CUDAMALLOCASYNC, "COW requires allocation stream metadata")
     def test_has_storage_data_ignores_cow_read_check_in_cuda_graph_capture(self, device):
         # Reading a COW storage made before a capture raises inside the capture.
         cow = torch._lazy_clone(torch.arange(4.0, device=device))
         self.assertTrue(torch._C._is_cow_tensor(cow))
         out = torch.zeros(4, device=device)
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        if self.device_type == "xpu":
+            g, graph = torch.xpu.XPUGraph(), torch.xpu.graph
+        else:
+            g, graph = torch.cuda.CUDAGraph(), torch.cuda.graph
+        with graph(g):
             with self.assertRaisesRegex(RuntimeError, "Materialize COW graph inputs"):
                 cow.const_data_ptr()
             self.assertTrue(torch._C._has_storage_data(cow))
@@ -5795,7 +5798,7 @@ class TestTorchDeviceType(TestCase):
 
         clone += torch.ones(1, device=device, dtype=dtype)
 
-        # CUDA retains the old allocation for reads submitted before t's
+        # CUDA and XPU retain the old allocation for reads submitted before t's
         # materialization. CPU copies finish synchronously and can release it.
 
         self.assertFalse(torch._C._is_cow_tensor(t))
@@ -5808,7 +5811,7 @@ class TestTorchDeviceType(TestCase):
 
         self.assertTrue(torch._C._data_address(t) == t_new_data_addr)
         self.assertTrue(torch._C._data_address(view) == t_new_data_addr)
-        if self.device_type == "cuda":
+        if self.device_type in ("cuda", "xpu"):
             self.assertNotEqual(torch._C._data_address(clone), orig_data_ptr)
         else:
             self.assertEqual(torch._C._data_address(clone), orig_data_ptr)
