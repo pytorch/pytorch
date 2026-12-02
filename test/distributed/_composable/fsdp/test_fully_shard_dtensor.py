@@ -19,7 +19,7 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTest, get_devtype, MLP
+from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype, MLP
 from torch.testing._internal.common_utils import run_tests
 
 
@@ -54,7 +54,7 @@ def _tp_shard_fn(param):
     return Shard(0)
 
 
-class TestFullyShardDTensor(FSDPTest):
+class TestFullyShardDTensor(FSDPTestContinuous):
     @property
     def world_size(self):
         if torch.accelerator.is_available():
