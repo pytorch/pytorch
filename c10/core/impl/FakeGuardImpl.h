@@ -3,12 +3,36 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 
 #include <array>
+#include <memory>
 
 namespace c10::impl {
 
 // FakeGuardImpl is hardcoded to have eight devices.  Not for
 // any good reason, just to simplify code.
 constexpr DeviceIndex kFakeGuardImplMaxDevices = 8;
+
+namespace detail {
+
+struct FakeGuardState {
+  DeviceIndex current_device = 0;
+  std::array<StreamId, kFakeGuardImplMaxDevices> current_streams{};
+};
+
+// One lazily-allocated table shared by all FakeGuardImpl<T> keeps static TLS
+// to a pointer; static TLS is scarce on aarch64 (see
+// https://github.com/pytorch/pytorch/issues/207185).
+inline FakeGuardState& getFakeGuardState(DeviceType type) {
+  using FakeGuardStates = std::array<
+      FakeGuardState,
+      static_cast<size_t>(DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)>;
+  thread_local std::unique_ptr<FakeGuardStates> states;
+  if (!states) {
+    states = std::make_unique<FakeGuardStates>();
+  }
+  return (*states)[static_cast<size_t>(type)];
+}
+
+} // namespace detail
 
 /**
  * A fake implementation of DeviceGuardImplInterface suitable for testing.
@@ -29,28 +53,29 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
     AT_ASSERT(d.index() < kFakeGuardImplMaxDevices);
     Device old_device = getDevice();
     if (old_device.index() != d.index()) {
-      current_device_ = d.index();
+      state().current_device = d.index();
     }
     return old_device;
   }
   Device getDevice() const override {
-    return Device(type(), current_device_);
+    return Device(type(), state().current_device);
   }
   void setDevice(Device d) const override {
     AT_ASSERT(d.type() == type());
     AT_ASSERT(d.index() >= 0);
     AT_ASSERT(d.index() < kFakeGuardImplMaxDevices);
-    current_device_ = d.index();
+    state().current_device = d.index();
   }
   void uncheckedSetDevice(Device d) const noexcept override {
-    current_device_ = d.index();
+    state().current_device = d.index();
   }
   Stream getStream(Device d) const noexcept override {
-    return Stream(Stream::UNSAFE, d, current_streams_[d.index()]);
+    return Stream(Stream::UNSAFE, d, state().current_streams[d.index()]);
   }
   Stream exchangeStream(Stream s) const noexcept override {
-    auto old_id = current_streams_[s.device_index()];
-    current_streams_[s.device_index()] = s.id();
+    auto& stream_id = state().current_streams[s.device_index()];
+    auto old_id = stream_id;
+    stream_id = s.id();
     return Stream(Stream::UNSAFE, s.device(), old_id);
   }
   DeviceIndex deviceCount() const noexcept override {
@@ -72,31 +97,24 @@ struct FakeGuardImpl final : public DeviceGuardImplInterface {
 
   // Convenience methods for testing
   static DeviceIndex getDeviceIndex() {
-    return current_device_;
+    return state().current_device;
   }
   static void setDeviceIndex(DeviceIndex i) {
     AT_ASSERT(i >= 0);
     AT_ASSERT(i < kFakeGuardImplMaxDevices);
-    current_device_ = i;
+    state().current_device = i;
   }
   static StreamId getCurrentStreamIdFor(DeviceIndex i) {
-    return current_streams_.at(i);
+    return state().current_streams.at(i);
   }
   static void resetStreams() {
-    current_streams_.fill(0);
+    state().current_streams.fill(0);
   }
 
  private:
-  thread_local static DeviceIndex current_device_;
-  thread_local static std::array<StreamId, kFakeGuardImplMaxDevices>
-      current_streams_;
+  static detail::FakeGuardState& state() {
+    return detail::getFakeGuardState(T);
+  }
 };
-
-template <DeviceType T>
-thread_local DeviceIndex FakeGuardImpl<T>::current_device_ = 0;
-
-template <DeviceType T>
-thread_local std::array<StreamId, kFakeGuardImplMaxDevices>
-    FakeGuardImpl<T>::current_streams_ = {0, 0, 0, 0, 0, 0, 0, 0};
 
 } // namespace c10::impl
