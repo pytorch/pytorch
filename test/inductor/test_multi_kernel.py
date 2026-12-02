@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 from torch._dynamo.testing import reset_rng_state
+from torch._dynamo.utils import counters
 from torch._inductor import config, test_operators
+from torch._inductor.async_compile import AsyncCompile
 from torch._inductor.codegen.multi_kernel import MultiKernelCall
 from torch._inductor.runtime.benchmarking import set_gpu_benchmark_lock_context
 from torch._inductor.test_case import TestCase
@@ -112,6 +114,83 @@ class MultiKernelTest(TestCase):
         }
         return multi_kernel_call
 
+    def test_run_binds_the_picked_kernel(self):
+        events = []
+        call = self._benchmark_lock_call(events)
+        call.picked_kernel, call._recorded = 1, True
+        call.run("arg")
+        self.assertIs(call._bound_run, call._kernels[1].run)
+        self.assertNotIn("run", vars(call))
+        call.run("arg")
+        split = self._benchmark_lock_call(events)
+        split.arg_index = {i: [slice(0, 1), slice(2, 3)] for i in (0, 1)}
+        split.picked_kernel, split._recorded = 0, True
+        split.run("a", "b", "c")
+        self.assertIsNone(split._bound_run)
+        self.assertEqual(events, ["run_1", "run_1", "run_0"])
+
+    @parametrize("baseline_us,picked", [(15, 0), (30, 1)])
+    def test_tma_pick_needs_a_20us_baseline(self, baseline_us, picked):
+        call = self._benchmark_lock_call([])
+        call.multi_kernel_name = "multi_kernel_test"
+        call.picked_kernel, call.disable_cache, call._recorded = None, True, True
+        for kernel, meta in zip(call._kernels, ({}, {"tma_variant": True})):
+            kernel.inductor_meta, kernel.size_hints = meta, {"x": 1}
+        timings = [baseline_us / 1000, baseline_us / 1500]
+        with unittest.mock.patch.object(
+            call, "benchmark_sub_kernels", return_value=timings
+        ):
+            call.run("arg")
+        self.assertEqual(call.picked_kernel, picked)
+
+    def test_cache_file_path_separates_coordinate_descent(self):
+        def call_with_cd(cd):
+            call = self._benchmark_lock_call([])
+            for i, kernel in enumerate(call._kernels):
+                kernel.fn = SimpleNamespace(cache_key=f"k{i}")
+                kernel.size_hints = {"x": 1}
+                kernel.triton_meta = {"signature": {}}
+                kernel.inductor_meta = {"coordinate_descent_tuning": cd and i == 0}
+            return call
+
+        self.assertNotEqual(
+            call_with_cd(False).cache_file_path(),
+            call_with_cd(True).cache_file_path(),
+        )
+        self.assertEqual(
+            call_with_cd(False).cache_file_path(),
+            call_with_cd(False).cache_file_path(),
+        )
+
+    def test_failed_subkernels_remap_args_and_skip_single_survivor_benchmark(self):
+        # A failed optional sub-kernel comes back as its exception, as one missing under no_compilation() does.
+        counters.clear()
+        with torch.compiler.precompile.no_compilation():
+            failed = AsyncCompile().triton(
+                "triton_missing", "def triton_missing():\n    pass\n", optional=True
+            )
+        self.assertEqual(counters["precompile"]["forbidden_compilation"], 0)
+        events = []
+        call = self._benchmark_lock_call(events)
+        k0, k1 = call._kernels
+        call.multi_kernel_name = "multi_kernel_test"
+        call._kernels = [k0, failed, k1]
+        call.arg_index = {i: [slice(i, i + 1)] for i in range(3)}
+        self.assertEqual(call.kernels, [k0, k1])
+        self.assertEqual(call.arg_index, {0: [slice(0, 1)], 1: [slice(2, 3)]})
+        self.assertEqual(call._get_filtered_args(("a", "b", "c"), 1), ["c"])
+
+        single = self._benchmark_lock_call(events)
+        single.multi_kernel_name = "multi_kernel_test"
+        single._kernels[0] = failed
+        single.arg_index = {0: [slice(0, 1)], 1: [slice(1, 2)]}
+        single.picked_kernel, single._recorded = None, True
+        with unittest.mock.patch.object(single, "benchmark_sub_kernels") as benchmark:
+            single.run("a", "b")
+        benchmark.assert_not_called()
+        self.assertEqual(single.picked_kernel, 0)
+        self.assertEqual(events, ["run_1"])
+
     def test_benchmark_sub_kernels_holds_gpu_lock_across_candidates(self):
         events = []
         multi_kernel_call = self._benchmark_lock_call(events)
@@ -179,6 +258,68 @@ class MultiKernelTest(TestCase):
             set_gpu_benchmark_lock_context(previous)
 
         self.assertEqual(events, ["lock_enter", "lock_exit"])
+
+    @requires_triton()
+    @config.patch("triton.multi_kernel", 1)
+    def test_subgraph_multi_kernel_names_unique(self):
+        def f(pred, x, z):
+            branch = torch.cond(
+                pred, lambda x: x.sum(-1), lambda x: (x * 3).sum(-1), (x,)
+            )
+            return (z.relu() * 2).sum(-1), branch
+
+        x = torch.randn(1024, 256, device=GPU_TYPE)
+        z = torch.randn(4096, 256, device=GPU_TYPE)
+        pred = torch.tensor(True, device=GPU_TYPE)
+        expected = f(pred, x, z)
+        actual, (code,) = run_and_get_code(torch.compile(f, fullgraph=True), pred, x, z)
+        self.assertEqual(expected, actual)
+        # Subgraph wrappers are emitted into the parent's module, so a name
+        # defined by both would shadow the parent's definition.
+        names = re.findall(r"^(multi_kernel_\d+) = ", code, re.MULTILINE)
+        self.assertGreater(len(names), 1)
+        self.assertEqual(len(names), len(set(names)), names)
+
+    @skipIfXpu(msg="uses CUDA graph capture")
+    def test_benchmark_sub_kernels_captures_on_current_stream(self):
+        from torch._dynamo.device_interface import get_interface_for_device
+
+        output = torch.zeros(1, device=GPU_TYPE)
+        multi_kernel_call = self._benchmark_lock_call([])
+        kernel = multi_kernel_call._kernels[0]
+        multi_kernel_call._kernels = [kernel]
+
+        def run(output, *, stream):
+            with torch.cuda.stream(torch.cuda.ExternalStream(stream)):
+                output.add_(1)
+
+        kernel.run = run
+        kernel.get_device_interface = lambda: get_interface_for_device(GPU_TYPE)
+
+        def benchmark(fn, **kwargs):
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream):
+                fn()
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph, stream=stream, capture_error_mode="thread_local"
+            ):
+                fn()
+            torch.cuda.synchronize()
+            output.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(output, torch.ones_like(output))
+            return 1.0
+
+        with unittest.mock.patch(
+            "torch._inductor.codegen.multi_kernel.benchmarker.benchmark",
+            side_effect=benchmark,
+        ):
+            multi_kernel_call.benchmark_sub_kernels(
+                output, stream=torch.cuda.current_stream().cuda_stream
+            )
 
     def test_softmax(self, expect_multi_kernel=True):
         x = torch.rand(2, 1024).to(GPU_TYPE)
@@ -298,6 +439,12 @@ class MultiKernelTest(TestCase):
     test_softmax_cpp_wrapper = make_cpp_wrapper_test(
         test_softmax, expect_multi_kernel=True
     )
+    test_softmax_autotune_at_compile_time = config.patch(
+        "triton.autotune_at_compile_time", True
+    )(test_softmax)
+    test_triton_gemm_autotune_at_compile_time = config.patch(
+        "triton.autotune_at_compile_time", True
+    )(test_triton_gemm)
 
     def test_layernorm(self):
         ln = nn.LayerNorm(1024).to(GPU_TYPE)

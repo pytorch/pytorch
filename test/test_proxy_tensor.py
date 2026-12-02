@@ -10,14 +10,16 @@ from torch.testing._internal.common_utils import (
 )
 import torch
 import torch._dynamo
+from torch._dynamo.test_case import _restore_autocast_state, _snapshot_autocast_state
 import unittest
 import warnings
 import operator
 from collections.abc import Iterable
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.utils import stateless
 from torch.testing._internal.common_device_type import instantiate_device_type_tests, skipOps, skip, xfail
 from torch.testing._internal.common_methods_invocations import op_db
-from torch._subclasses.fake_tensor import DynamicOutputShapeException, DataDependentOutputException, FakeTensorMode
+from torch._subclasses.fake_tensor import DynamicOutputShapeException, DataDependentOutputException, FakeTensorMode, is_fake_tensor
 from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
 from torch._decomp import decomposition_table
 from torch.fx.experimental.symbolic_shapes import (
@@ -35,7 +37,10 @@ from torch.fx.experimental.proxy_tensor import (
     make_fx,
     ProxyTorchDispatchMode,
     PythonKeyTracer,
+    snapshot_fake,
 )
+
+
 from torch.utils._pytree import tree_map
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
 from torch import nn
@@ -152,6 +157,7 @@ class UnwrapTensor(torch.Tensor):
         kwargs = tree_map(unwrap, kwargs)
         return func(*args, **kwargs)
 
+
 class TestGenericProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -212,6 +218,147 @@ def forward(self, a_1):
         out1.sum().backward()
         out2.sum().backward()
         self.assertEqual(a1.grad, a2.grad)
+
+    def test_pre_dispatch_autocast_in_nested_make_fx(self):
+        def g(x):
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                return x.mm(x)
+
+        inner = []
+
+        def f(x):
+            inner.append(make_fx(g, pre_dispatch=True)(x))
+            return x + 1
+
+        outer = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
+            torch.randn(2, 2)
+        )
+        self.assertExpectedInline(inner[0].code.strip(), """\
+def forward(self, x_1):
+    _enter_autocast = torch.amp.autocast_mode._enter_autocast('cpu', torch.bfloat16, True, False)
+    mm = torch.ops.aten.mm.default(x_1, x_1);  x_1 = None
+    _exit_autocast = torch.amp.autocast_mode._exit_autocast(_enter_autocast);  _enter_autocast = _exit_autocast = None
+    return mm""")
+        self.assertEqual(inner[0](torch.randn(2, 2)).dtype, torch.bfloat16)
+        autocast_fns = (torch.amp._enter_autocast, torch.amp._exit_autocast)
+        self.assertFalse(any(n.target in autocast_fns for n in outer.graph.nodes))
+
+    def test_pre_dispatch_autocast_restored_after_error(self):
+        # Strict export traces _enter_autocast from a Dynamo graph, which has no
+        # finally block to exit it when the traced code raises.
+        def raise_in_open_autocast():
+            # A disabled CUDA autocast still sets the CUDA dtype, also without a GPU.
+            torch.amp.autocast_mode._enter_autocast("cuda", torch.float16, False, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise RuntimeError("error inside autocast")
+
+        def alone(x):
+            raise_in_open_autocast()
+
+        def inside_with(x):
+            # A dtype other than the start one, so that a cleanup that restores
+            # the state saved when the inner autocast was entered fails.
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                raise_in_open_autocast()
+
+        def two_open(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            raise_in_open_autocast()
+
+        def exit_out_of_order(x):
+            outer = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.float16, True, None)
+            torch.amp.autocast_mode._exit_autocast(outer)
+
+        def exit_inside_with(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", enabled=False):
+                torch.amp.autocast_mode._exit_autocast(ctx)
+            return x
+
+        def exited_twice(x):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            ctx.__exit__(None, None, None)
+            ctx.__exit__(None, None, None)
+
+        def caught(x):
+            # Tracing then ends normally with the autocasts still open.
+            try:
+                raise_in_open_autocast()
+            except RuntimeError:
+                pass
+            return x
+
+        # A leaked state would become the starting state of later tests.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+
+        # Start from dtypes other than the defaults, with autocast on and off, so
+        # that a cleanup that resets the enabled flag or a dtype fails.
+        for enabled in (True, False):
+            with (
+                torch.autocast("cpu", dtype=torch.float16, enabled=enabled),
+                torch.autocast("cuda", dtype=torch.bfloat16, enabled=False),
+            ):
+                # Set directly, since torch.autocast keeps CUDA off without a GPU.
+                torch.set_autocast_enabled("cuda", enabled)
+                start = _snapshot_autocast_state()
+                for f, error, message in (
+                    (alone, RuntimeError, "error inside autocast"),
+                    (inside_with, RuntimeError, "error inside autocast"),
+                    (two_open, RuntimeError, "error inside autocast"),
+                    (exit_out_of_order, RuntimeError, "latest open autocast"),
+                    (exit_inside_with, RuntimeError, "latest open autocast"),
+                    (exited_twice, RuntimeError, "latest open autocast"),
+                    (caught, None, None),
+                ):
+                    with self.subTest(f.__name__, enabled=enabled):
+                        trace = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)
+                        if error is None:
+                            trace(torch.randn(2))
+                        else:
+                            with self.assertRaisesRegex(error, message):
+                                trace(torch.randn(2))
+                        self.assertEqual(_snapshot_autocast_state(), start)
+
+    @unittest.skipIf(not torch._dynamo.is_dynamo_supported(), "Cond requires dynamo")
+    def test_pre_dispatch_autocast_across_cond(self):
+        def f(x, w):
+            ctx = torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            y = torch.cond(x.sum() > 0, lambda x: x.mm(x), lambda x: x.mm(x).neg(), (x,))
+            out = torch.mm(y.float(), w)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return out
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(
+            torch.randn(2, 2), torch.randn(2, 2)
+        )
+        self.assertEqual(_snapshot_autocast_state(), before)
+        for graph in (gm.true_graph_0.graph, gm.false_graph_0.graph, gm.graph):
+            (mm,) = graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+            self.assertEqual(mm.meta["val"].dtype, torch.bfloat16)
+
+    def test_pre_dispatch_autocast_exit_entered_directly(self):
+        # An autocast entered with __enter__ instead of _enter_autocast can
+        # still be passed to _exit_autocast.
+        def f(x):
+            ctx = torch.autocast("cpu", dtype=torch.bfloat16)
+            ctx.__enter__()
+            y = x.mm(x)
+            torch.amp.autocast_mode._exit_autocast(ctx)
+            return y, x.mm(x)
+
+        before = _snapshot_autocast_state()
+        self.addCleanup(_restore_autocast_state, before)
+        gm = make_fx(f, pre_dispatch=True, tracing_mode=self.tracing_mode)(torch.randn(2, 2))
+        self.assertEqual(_snapshot_autocast_state(), before)
+        mms = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mm.default)
+        self.assertEqual([mm.meta["val"].dtype for mm in mms], [torch.bfloat16, torch.float32])
+        (enter,) = gm.graph.find_nodes(op="call_function", target=torch.amp._enter_autocast)
+        (exit_,) = gm.graph.find_nodes(op="call_function", target=torch.amp._exit_autocast)
+        self.assertEqual(enter.args, ("cpu", torch.bfloat16, True, False))
+        self.assertEqual(exit_.args, (enter,))
 
     def test_make_fx_simple(self):
         def f(x):
@@ -868,6 +1015,48 @@ class TestRealProxyTensor(TestCase):
         )
         self.assertTrue(torch_fn_absent, "torch_fn metadata should be absent when mode is disabled")
 
+    def test_pre_dispatch_autocast_replay_keeps_cast_cache_off(self):
+        # A weight cast cached while tracing would become a constant of a later
+        # trace inside the same outer autocast. The node must also keep the
+        # omitted dtype and the cache flag, which apply when the graph runs.
+        for cache_enabled in (True, False):
+
+            def f(x, w):
+                ctx = torch.amp.autocast_mode._enter_autocast("cpu", None, True, cache_enabled)
+                y = torch.mm(x, w)
+                torch.amp.autocast_mode._exit_autocast(ctx)
+                return y
+
+            x = torch.randn(2, 4)
+            w = nn.Parameter(torch.randn(4, 4))
+            other = nn.Parameter(torch.randn(4, 4))
+            with self.subTest(cache_enabled=cache_enabled):
+                with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                    pre = make_fx(f, pre_dispatch=True)(x, w)
+                    post = make_fx(pre)(x, w)
+                (enter,) = pre.graph.find_nodes(op="call_function", target=torch.amp.autocast_mode._enter_autocast)
+                self.assertEqual(enter.args, ("cpu", None, True, cache_enabled))
+                self.assertEqual(post(x, other), f(x, other))
+
+    def test_pre_dispatch_autocast_cache_cleared_after_error(self):
+        # When the cleanup leaves the last autocast, it must also drop the casts
+        # cached inside it, or a later autocast reuses a stale cast of a weight.
+        self.addCleanup(_restore_autocast_state, _snapshot_autocast_state())
+        w = nn.Parameter(torch.ones(2, 2))
+
+        def f(x):
+            torch.amp.autocast_mode._enter_autocast("cpu", torch.bfloat16, True, None)
+            with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=True):
+                torch.mm(x, w)
+            raise RuntimeError("error inside autocast")
+
+        with self.assertRaisesRegex(RuntimeError, "error inside autocast"):
+            make_fx(f, pre_dispatch=True)(torch.ones(2, 2))
+        with torch.no_grad():
+            w.zero_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            self.assertEqual(torch.mm(torch.ones(2, 2), w).sum().item(), 0)
+
 class TestFakeProxyTensor(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -883,6 +1072,98 @@ class TestFakeProxyTensor(TestCase):
 
         x = A(torch.randn(3, 3))
         self.assertRaisesRegex(TypeError, "Multiple dispatch failed", lambda: make_fx(f, tracing_mode="fake")())
+
+    def test_snapshot_fake_of_batched_tensor(self):
+        # A vmap wrapper is recorded as a view of the fake tensor it wraps, with
+        # no real tensor. A value whose real tensor is kept keeps its wrapper,
+        # which carries it.
+        from torch._functorch.vmap import vmap_increment_nesting
+        from torch._subclasses.fake_tensor import maybe_get_real_tensor
+
+        functorch = torch._C._functorch
+        real = torch.randn(4, 3, 5)[1:]
+        for propagate in (False, True):
+            with self.subTest(propagate=propagate), torch._functorch.config.patch(
+                fake_tensor_propagate_real_tensors=propagate
+            ):
+                mode = FakeTensorMode()
+                fake = mode.from_tensor(real)
+                with vmap_increment_nesting(3, "error") as level:
+                    with mode:
+                        batched = functorch._add_batch_dim(fake, 1, level)
+                    val = snapshot_fake(batched)
+                    kept = snapshot_fake(batched, include_real=True)
+                self.assertTrue(is_fake_tensor(val))
+                self.assertIsNone(maybe_get_real_tensor(val))
+                self.assertEqual(
+                    StorageWeakRef(val.untyped_storage()),
+                    StorageWeakRef(fake.untyped_storage()),
+                )
+                self.assertEqual(
+                    (val.shape, val.stride(), val.storage_offset()),
+                    ((3, 5), (15, 1), 15),
+                )
+                # With no real tensor to keep, include_real records the view too.
+                self.assertEqual(is_fake_tensor(kept), not propagate)
+                if propagate:
+                    self.assertIsNotNone(maybe_get_real_tensor(functorch.get_unwrapped(kept)))
+
+    @unittest.skipIf(not torch.backends.mkldnn.is_available(), "MKLDNN not available")
+    @torch._functorch.config.patch(fake_tensor_propagate_real_tensors=False)
+    def test_snapshot_fake_of_mkldnn_batched_tensor(self):
+        real = torch.randn(2, 3).to_mkldnn()
+        gm = make_fx(
+            torch.vmap(lambda x: x.detach()), tracing_mode="fake", pre_dispatch=True
+        )(real)
+        detach = next(n for n in gm.graph.nodes if n.target == aten.detach.default)
+        val = detach.meta["val"]
+        input_val = next(n for n in gm.graph.nodes if n.op == "placeholder").meta["val"]
+        self.assertFalse(torch._C._functorch.is_batchedtensor(val))
+        self.assertTrue(is_fake_tensor(val))
+        self.assertEqual(val.layout, torch._mkldnn)
+        self.assertEqual(val.shape, (3,))
+        self.assertEqual(
+            StorageWeakRef(val.untyped_storage()),
+            StorageWeakRef(input_val.untyped_storage()),
+        )
+
+    def test_snapshot_fake_of_grad_tracking_tensor(self):
+        # A grad tracking wrapper, as inside jvp, is recorded as a view of the
+        # fake tensor it wraps, with the same layout.
+        from torch._functorch.eager_transforms import grad_increment_nesting
+
+        functorch = torch._C._functorch
+        mode = FakeTensorMode()
+        fake = mode.from_tensor(torch.randn(4, 3, 5)[1:].transpose(0, 2))
+        with grad_increment_nesting() as level:
+            with mode:
+                wrapped = functorch._wrap_for_grad(fake, level)
+            val = snapshot_fake(wrapped)
+        self.assertTrue(is_fake_tensor(val))
+        self.assertEqual(
+            StorageWeakRef(val.untyped_storage()),
+            StorageWeakRef(fake.untyped_storage()),
+        )
+        self.assertEqual(
+            (val.shape, val.stride(), val.storage_offset()),
+            (fake.shape, fake.stride(), fake.storage_offset()),
+        )
+
+    def test_snapshot_fake_of_sparse_batched_tensor(self):
+        from torch._functorch.vmap import vmap_increment_nesting
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        functorch = torch._C._functorch
+        mode = FakeTensorMode()
+        fake = mode.from_tensor(torch.eye(3).to_sparse())
+        with vmap_increment_nesting(3, "error") as level:
+            with mode:
+                batched = functorch._add_batch_dim(fake, 0, level)
+                val = snapshot_fake(batched)
+            self.assertTrue(functorch.is_batchedtensor(val))
+            self.assertTrue(is_fake_tensor(functorch.get_unwrapped(val)))
+            self.assertEqual(val.layout, torch.sparse_coo)
+            self.assertEqual(val.shape, (3,))
 
     def test_use_fake_and_tensor(self):
         def f(x, y):
@@ -1014,6 +1295,14 @@ class TestSymbolicTracing(TestCase):
             if assert_eq:
                 self.assertEqual(rx, ry)
         return traced_f
+
+    # The arg parser expands a scalar SymInt for an int[N] arg, but calling an OpOverload directly doesn't
+    def test_op_overload_scalar_symint_for_int_list(self):
+        def f(x, k):
+            return torch.ops.aten.max_pool2d_with_indices.default(x, k)
+
+        with self.assertRaisesRegex(RuntimeError, r"List\[int\].*SymInt"):
+            make_fx(f, tracing_mode="symbolic")(torch.randn(2, 2, 6, 6), 3)
 
 
     def test_debug_interpreter(self):
@@ -2100,10 +2389,7 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('histogram', ''),  # Could not run 'aten::histogram.bin_ct' with arguments from the 'Meta' backend. This c...
     xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
-
-    xfail('max_pool2d_with_indices_backward', ''),  # Expected a value of type 'List[int]' for argument 'kernel_size' but...
 }
 symbolic_tensor_segfaults = {
     skip('nn.functional.batch_norm')  # Segfault??
@@ -2132,8 +2418,6 @@ out_symbolic_tensor_failures = {
     xfail('argmin', ''),
     xfail('gather', ''),
     xfail('histogramdd', ''),
-    xfail('scatter_add', ''),
-    xfail('scatter', ''),
     xfail('take_along_dim', ''),
 
     # SymIntArrayRef expected to contain only concrete
@@ -2219,14 +2503,32 @@ class TestProxyTensorOpInfo(TestCase):
     def test_make_fx_symbolic_exhaustive(self, device, dtype, op):
         _test_make_fx_helper(self, device, dtype, op, "symbolic")
 
-    @ops(op_db + custom_op_db, allowed_dtypes=(torch.float,))
+    def test_histogram_dynamic_symbolic_shape(self, device):
+        def fn(value):
+            return torch.histogram(value, 4)
+
+        traced = make_fx(fn, tracing_mode="symbolic")(torch.randn(5, device=device))
+        for size in (3, 11):
+            value = torch.randn(size, device=device)
+            self.assertEqual(traced(value), fn(value))
+
+    def test_histogram_symbolic_weight_shape_error(self, device):
+        def fn(value, weight):
+            return torch.histogram(value, 4, weight=weight)
+
+        with self.assertRaisesRegex(RuntimeError, "same shape as the input tensor"):
+            make_fx(fn, tracing_mode="symbolic")(
+                torch.randn(5, device=device), torch.randn(4, device=device)
+            )
+
+    @ops([op for op in op_db + custom_op_db if op.get_inplace()], allowed_dtypes=(torch.float,))
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | inplace_symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive_inplace(self, device, dtype, op):
         if not op.get_inplace():
             self.skipTest("No inplace variable for this op")
         _test_make_fx_helper(self, device, dtype, op, "symbolic", inplace=True)
 
-    @ops(op_db + custom_op_db, allowed_dtypes=(torch.float,))
+    @ops([op for op in op_db + custom_op_db if op.supports_out], allowed_dtypes=(torch.float,))
     @skipOps(make_fx_failures | fake_tensor_failures | symbolic_tensor_failures | out_symbolic_tensor_failures)
     def test_make_fx_symbolic_exhaustive_out(self, device, dtype, op):
         if not op.supports_out:
@@ -2379,6 +2681,7 @@ class TestUnbackedSymbolicTracingDevice(TestCase):
             )
 
 instantiate_device_type_tests(TestUnbackedSymbolicTracingDevice, globals(), except_for="cpu")
+
 
 if __name__ == '__main__':
     run_tests()
