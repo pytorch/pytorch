@@ -73,6 +73,8 @@ def single_rank_process_group():
 
 
 class PipelineStageBackendWarningTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "backend,should_warn",
         [("nccl", True), ("nccl2", True), ("nccl-lazy", False), ("gloo", False)],
@@ -211,6 +213,8 @@ class PipelineStageMetadataInferenceTest(TestCase):
 
 
 class PipelineStageForwardContextTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize(
         "registered,static_metadata",
         [(False, False), (False, True), (True, False), (True, True)],
@@ -399,6 +403,8 @@ def get_flatten_hook():
 
 class OutputSlotReleaseTest(TestCase):
     """Tests forward-cache output release."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def setUp(self):
         super().setUp()
