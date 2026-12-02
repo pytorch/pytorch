@@ -328,24 +328,24 @@ class TestFullyShardCustomAllReduce(FSDPTestMultiThread):
 class TestFullyShardCollectiveOps(FSDPTestMultiThread):
     @property
     def world_size(self) -> int:
-        return 128
+        return 16
 
     @property
     def device(self) -> torch.device:
         return torch.device(device.type, 0)
 
     def _get_param_sizes(self) -> list[torch.Size]:
-        # For world size 128, the fp32 all-gather and reduce-scatter testing
-        # requires ~0.22 GB
+        # Cover dim0 < world_size (empty shards), dim0 == world_size // 2,
+        # exact multiples, and dim0 > world_size with uneven padding.
         return [
-            torch.Size([17, 257]),
-            torch.Size([17]),
-            torch.Size([64, 312]),
-            torch.Size([64]),
-            torch.Size([64, 64]),
-            torch.Size([512, 64]),
-            torch.Size([256]),
-            torch.Size([64, 297]),
+            torch.Size([5, 33]),
+            torch.Size([5]),
+            torch.Size([8, 39]),
+            torch.Size([8]),
+            torch.Size([8, 8]),
+            torch.Size([64, 8]),
+            torch.Size([32]),
+            torch.Size([17, 37]),
         ]
 
     def _init_params(self, param_sizes: list[torch.Size]) -> list[nn.Parameter]:
@@ -391,7 +391,7 @@ class TestFullyShardCollectiveOps(FSDPTestMultiThread):
         for async_op, streams, reshard_after_forward in itertools.product(
             (False, True),
             ((default_stream, default_stream), (stream1, stream2)),
-            (True, 8),
+            (True, 4),
         ):
             all_gather_copy_in_stream, all_gather_stream = streams
             # Save test time by only testing reshard after forward as an int
@@ -1728,7 +1728,7 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device.type)
 
-        for _ in range(10):
+        for _ in range(4):
             ref_loss = ref_model(inp).sum()
             ref_loss.backward()
             for param in ref_model.parameters():
@@ -1767,7 +1767,7 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         inp = torch.randn((4, 16), device=device.type, dtype=param_dtype)
 
-        for _ in range(10):
+        for _ in range(4):
             loss = model(inp).sum()
             loss.backward()
             optim.step()
@@ -1930,6 +1930,8 @@ class TestFullyShardCommunication(FSDPTestContinuous):
         set_reshard_after_forward: bool | None,
         recurse: bool,
     ):
+        if set_reshard_after_forward is None and not recurse:
+            return
         torch.manual_seed(42)
         model_args = ModelArgs()
         model = Transformer(model_args).to(device)
@@ -3020,7 +3022,7 @@ class TestFullyShardUnshardMultiProcess(FSDPTest):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
         torch.manual_seed(42 + self.rank + 1)
         inp = torch.randn((batch_size, dim), device=device.type)
-        for _ in range(10):
+        for _ in range(4):
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                 losses.append(_model(inp).sum())

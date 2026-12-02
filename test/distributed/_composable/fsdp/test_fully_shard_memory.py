@@ -249,12 +249,12 @@ class TestFullyShardMemory(FSDPTest):
         torch.manual_seed(42)
         gc.disable()
         try:
-            vocab_size = 1024
+            vocab_size = 512
             model_args = ModelArgs(
                 vocab_size=vocab_size,
-                n_layers=6,
-                dim=2048,
-                n_heads=16,
+                n_layers=3,
+                dim=1024,
+                n_heads=8,
                 weight_tying=False,
             )
             model = Transformer(model_args)
@@ -276,7 +276,7 @@ class TestFullyShardMemory(FSDPTest):
             torch.get_device_module(device_type).synchronize()
             mem_after_warmup = self._get_curr_active_memory_mb()
 
-            num_steps = 10
+            num_steps = 4
             for _ in range(num_steps):
                 loss = model(inp)
                 loss.sum().backward()

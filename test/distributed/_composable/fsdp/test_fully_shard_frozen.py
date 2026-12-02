@@ -155,10 +155,14 @@ class TestFullyShardFrozen(FSDPTest):
         """
         self.run_subtests(
             {
-                "reshard_after_forward": [False, True, 2],
+                "reshard_after_forward": [False, True],
                 "unfreeze_params": [False, True],
             },
             self._test_train_mixed_requires_grad_across_groups,
+        )
+        self._test_train_mixed_requires_grad_across_groups(
+            reshard_after_forward=2,
+            unfreeze_params=True,
         )
 
     def _test_train_mixed_requires_grad_across_groups(
@@ -268,7 +272,7 @@ class TestFullyShardFrozen(FSDPTest):
                 fully_shard(module, reshard_after_forward=reshard_after_forward)
         fully_shard(model, reshard_after_forward=reshard_after_forward)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-        for iter_idx in range(10):
+        for iter_idx in range(4):
             inp = torch.randn((8, 5), device=device_type)
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):

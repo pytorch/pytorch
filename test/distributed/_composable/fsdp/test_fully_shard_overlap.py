@@ -210,9 +210,9 @@ class TestFullyShardOverlap(FSDPTest):
         """
         torch.manual_seed(42)
 
-        # Large dim for non-trivial collective time, small batch so
-        # comm dominates compute; AG becomes back-to-back on its stream
-        dim, num_linears, batch = 16384, 3, 4
+        # No timing is asserted below, so keep layers small to exercise both
+        # shared-PG and separate-RS-PG backward paths quickly.
+        dim, num_linears, batch = 256, 3, 4
         model = nn.Sequential(
             *[nn.Linear(dim, dim, bias=False) for _ in range(num_linears)]
         )

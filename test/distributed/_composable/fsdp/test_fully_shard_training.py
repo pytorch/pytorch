@@ -1055,12 +1055,14 @@ class TestFullyShard1DTrainingCompose(FSDPTest):
         if checkpoint_impl not in ("composable", "utils", "wrapper"):
             raise AssertionError(f"Unexpected checkpoint_impl: {checkpoint_impl}")
         testing_compile = fully_shard != torch.distributed.fsdp.fully_shard
-        if testing_compile and (
-            checkpoint_impl == "composable"
-            or (
-                not reshard_after_forward
-                and not (checkpoint_impl == "utils" and module_grouping == "block")
-            )
+        # Eager covers the full reshard x checkpoint_impl x module_grouping grid;
+        # under compile, cover both supported AC impls on the default block
+        # grouping with reshard_after_forward=True to avoid redundant Inductor
+        # compilations.
+        if testing_compile and not (
+            reshard_after_forward
+            and module_grouping == "block"
+            and checkpoint_impl in ("utils", "wrapper")
         ):
             return
         torch.manual_seed(42)

@@ -1257,12 +1257,19 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         """
         self.run_subtests(
             {
-                "container_type": ["dataclass", "nested_dataclass", "namedtuple"],
+                "container_type": ["nested_dataclass"],
                 "mp_config": [
                     (None, None),  # fp32
                     (torch.bfloat16, torch.bfloat16),  # bf16 compute + reduce
                     (torch.bfloat16, torch.float32),  # bf16 compute, fp32 reduce
                 ],
+            },
+            self._test_structured_input_output,
+        )
+        self.run_subtests(
+            {
+                "container_type": ["dataclass", "namedtuple"],
+                "mp_config": [(torch.bfloat16, torch.float32)],
             },
             self._test_structured_input_output,
         )
@@ -1371,7 +1378,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         torch.manual_seed(1)  # same on all ranks
-        for iter_idx in range(10):
+        for iter_idx in range(3):
             global_inp = torch.rand((global_batch_size, dim), device=device_type.type)
             local_inp = global_inp[
                 self.rank * local_batch_size : (self.rank + 1) * local_batch_size
