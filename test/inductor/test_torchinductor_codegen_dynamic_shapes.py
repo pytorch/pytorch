@@ -9,7 +9,10 @@ import unittest
 import torch
 from torch._inductor import config
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    preserves_device_selection,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     MI350_ARCH,
@@ -19,8 +22,8 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import (
     _check_has_dynamic_shape,
-    HAS_CPU,
     HAS_GPU,
+    RUN_CPU,
 )
 
 
@@ -170,6 +173,10 @@ test_failures = {
         ("cpu",), is_skip=True
     ),
     "test_view_as_complex_non_contiguous_dynamic_shapes": TestFailure(("cpu",)),
+    # all dims are size 1, so there is no symbolic loop bound
+    "test_index_put_duplicate_indices_single_element_dynamic_shapes": TestFailure(
+        ("cpu",)
+    ),
     # XPU always convert conv1d to conv2d and can not match the expected codegen result.
     "test_conv1d_depthwise_dynamic_shapes": TestFailure(("xpu",), is_skip=True),
     "test_arange1_dynamic_shapes": TestFailure(("cpu",)),
@@ -216,6 +223,7 @@ test_failures = {
     "test_flip_cat_dynamic_shapes": TestFailure(("cpu",)),
     "test_flip_zero_dim_dynamic_shapes": TestFailure(("cpu",)),
     "test_flip_zero_dim_backward_dynamic_shapes": TestFailure(("cpu",)),
+    "test_scatter_empty_index_scalar_dynamic_shapes": TestFailure(("cpu",)),
     "test_pad_single_dynamic_shapes": TestFailure(("cpu",)),
     "test_slice_scatter_dtype_consistency_dynamic_shapes": TestFailure(
         (
@@ -250,17 +258,12 @@ test_failures = {
         ("cpu", "cuda", "xpu")
     ),
     "test_adaptive_max_pool2d2_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
-    # XPU falls back max_pool2d_with_indices_backward to ATen eager (see
-    # torch/_decomp/decompositions.py), so no Triton kernel is generated.
-    "test_max_pool2d_with_indices_backward_dynamic_shapes": TestFailure(("xpu",)),
+    # Unsupported XPU configurations still fall back to ATen eager, so no
+    # Triton kernel is generated.
     "test_max_pool2d_with_indices_backward2_dynamic_shapes": TestFailure(("xpu",)),
-    "test_max_pool2d_with_indices_backward3_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward4_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward5_dynamic_shapes": TestFailure(("xpu",)),
     "test_max_pool2d_with_indices_backward6_dynamic_shapes": TestFailure(("xpu",)),
-    "test_max_pool2d_with_indices_backward_fallback_dynamic_shapes": TestFailure(
-        ("xpu",)
-    ),
     "test_argmax_to_float_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_avg_pool2d7_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_avg_pool2d_backward4_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
@@ -563,7 +566,7 @@ class DynamicShapesCodegenTestCase(TestCase):
         return self.device_type
 
 
-if HAS_CPU:
+if RUN_CPU:
 
     class DynamicShapesCodegenCpuTests(TestCase):
         hw_classification = HardwareClassification.CPU
@@ -691,6 +694,10 @@ if not TEST_WITH_ASAN:
     ):
         hw_classification = HardwareClassification.ACCELERATOR
         maxDiff = None
+        setUp = preserves_device_selection(TestCase.setUp)
+        setUpClass = classmethod(
+            preserves_device_selection(DynamicShapesCodegenTestCase.setUpClass.__func__)
+        )
 
         def common(
             self,
@@ -760,6 +767,9 @@ if not TEST_WITH_ASAN:
         if not _name.startswith("DynamicShapesCodegenGPUTests"):
             continue
         _cls = globals()[_name]
+        _device = vars(_cls).get("_device_type_at_collection")
+        if _device is not None:
+            _cls._device_at_collection = _device
         if hasattr(_cls, "test_randint_distribution_dynamic_shapes"):
             # gfx950 shows a deterministic randint64 distribution mismatch
             # for high bounds.
@@ -775,5 +785,5 @@ if not TEST_WITH_ASAN:
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
-    if HAS_CPU or HAS_GPU:
+    if RUN_CPU or HAS_GPU:
         run_tests(needs="filelock")

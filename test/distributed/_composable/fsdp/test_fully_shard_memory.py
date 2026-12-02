@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import init_device_mesh
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTest, get_devtype
+from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     run_tests,
@@ -36,7 +36,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 device_type = torch.device(get_devtype())
 
 
-class TestFullyShardMemory(FSDPTest):
+class TestFullyShardMemory(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
@@ -76,6 +76,9 @@ class TestFullyShardMemory(FSDPTest):
                 f"Requires world size of 2 since some values are hard coded: {self.world_size}"
             )
         torch.manual_seed(42)
+        gc.collect()
+        torch.get_device_module(device_type).empty_cache()
+        torch.get_device_module(device_type).reset_peak_memory_stats()
         # Pre-run a linear forward (gemm and bias) and backward (gemm) to
         # allocate the cuBLAS workspaces before measuring the memory usage
         # since the workspace size can differ between hardwares
@@ -390,7 +393,7 @@ class TestFullyShardMemory(FSDPTest):
             param.register_post_accumulate_grad_hook(optim_hook)
 
 
-class TestFullyShardHSDPSyncCorrectness(FSDPTest):
+class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
     """Sync-correctness guards for HSDP+AR buffer lifetime.
 
     These tests exercise cases where the AR output buffer could be reclaimed
@@ -439,11 +442,14 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
         self.run_subtests(
             {
                 "mp_dtype": [torch.bfloat16, torch.float16],
+                "use_custom_all_reduce": [False, True],
             },
             self._test_ar_buffer_lifetime_mixed_dtype,
         )
 
-    def _test_ar_buffer_lifetime_mixed_dtype(self, mp_dtype: torch.dtype):
+    def _test_ar_buffer_lifetime_mixed_dtype(
+        self, mp_dtype: torch.dtype, use_custom_all_reduce: bool
+    ):
         torch.manual_seed(0)
         mesh = init_device_mesh(
             device_type.type,
@@ -482,15 +488,27 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
                 )
                 return orig_all_reduce(*args, **kwargs)
 
+            if use_custom_all_reduce:
+                custom_comm = mock.MagicMock(
+                    side_effect=lambda tensor, group, op: slow_all_reduce(
+                        tensor, group=group, op=op
+                    )
+                )
+                for layer in model:
+                    if isinstance(layer, nn.Linear):
+                        layer.set_custom_all_reduce(custom_comm if slow_ar else None)
+
             patch_ctx = (
                 mock.patch.object(dist, "all_reduce", slow_all_reduce)
-                if slow_ar
+                if slow_ar and not use_custom_all_reduce
                 else contextlib.nullcontext()
             )
             with patch_ctx:
                 out = model(inp)
                 loss = out.sum()
                 loss.backward()
+            if use_custom_all_reduce and slow_ar:
+                self.assertEqual(custom_comm.call_count, 3)
 
             return {
                 name: (
@@ -591,7 +609,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
                 self.assertEqual(actual, torch.full_like(actual, value))
 
 
-class TestFullyShardAllReduceHookSyncCorrectness(FSDPTest):
+class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
