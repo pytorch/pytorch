@@ -15,8 +15,8 @@ class XPUCodename(enum.Enum):
     LNL = "LNL"  # Lunar Lake
     PTL = "PTL"  # Panther Lake
     WCL = "WCL"  # Wildcat Lake
-    CRI = "CRI"
-    NVL_P = "NVL-P"
+    CRI = "CRI"  # Crescent Island
+    NVL_P = "NVL-P"  # Nova Lake-P
 
 
 class XPUArch(enum.IntEnum):
@@ -28,7 +28,11 @@ class XPUArch(enum.IntEnum):
 
 
 # device_id -> GPU codename
-# From https://github.com/intel/intel-graphics-compiler/blob/master/inc/common/igfxfmid.h
+# PVC/BMG ids are from intel-graphics-compiler
+# (https://github.com/intel/intel-graphics-compiler/blob/master/inc/common/igfxfmid.h);
+# the remaining ones from intel/compute-runtime device_ids_configs_*.h, which is
+# the list the driver itself uses to recognise a device (igfxfmid.h only names a
+# subset of their ids).
 _DEVICE_ID_TO_CODENAME = {
     0x0BD0: XPUCodename.PVC,
     0x0BD4: XPUCodename.PVC,
@@ -54,7 +58,8 @@ _DEVICE_ID_TO_CODENAME = {
     0xE221: XPUCodename.BMG,
     0xE222: XPUCodename.BMG,
     0xE223: XPUCodename.BMG,
-    # LNL/PTL/WCL/CRI/NVL-P ids: intel/compute-runtime device_ids_configs_*.h
+    # LNL/PTL/WCL/CRI/NVL-P ids: intel/compute-runtime
+    # device_ids_configs_{lnl,ptl,cri,nvlp}.h (WCL lives in _ptl.h)
     0x6420: XPUCodename.LNL,
     0x64A0: XPUCodename.LNL,
     0x64B0: XPUCodename.LNL,
