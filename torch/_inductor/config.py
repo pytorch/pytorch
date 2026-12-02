@@ -331,6 +331,12 @@ epilogue_fusion_with_atomic_add = False
 # fuse pointwise into template prologues
 prologue_fusion = prologue_fusion_enabled()
 
+# Fuse prologues that must compute in fp32 into low-precision templates too (e.g.
+# a bit-feature expansion feeding an fp16 GEMM), skipping the check that such a
+# prologue is not profitable. Without benchmark_template_fusion nothing measures
+# whether such a fusion pays off.
+prologue_fusion_allow_upcast: bool = False
+
 # do epilogue fusions before other fusions
 epilogue_fusion_first = False
 
@@ -838,6 +844,17 @@ max_autotune_conv_bwd_weight_backends = os.environ.get(
 max_autotune_conv_bwd_input_backends = os.environ.get(
     "TORCHINDUCTOR_MAX_AUTOTUNE_BWD_INPUT_CONV_BACKENDS", _conv_default_backends
 ).upper()
+
+# When > 1.0, autotuning keeps the fastest ExternKernelCaller choice (cuBLAS,
+# hipBLASLt, ...) unless another choice beats it by this factor; values <= 1.0
+# disable it. It applies to every autotuned op with extern choices (mm, conv,
+# custom-op fallbacks) and to MultiTemplateBuffer fusion decisions, benchmarked
+# or estimated, where a fused template must beat an extern winner plus the fused
+# prologue or epilogue by the factor. This is the default of
+# V.choices.extern_choice_preference, which can set the factor per op. Isolated
+# benchmarks can overrate templates against vendor GEMMs under concurrent,
+# power-capped serving.
+max_autotune_extern_gemm_preference: float = 1.0
 
 # Specify the size of the search space for GEMM autotuning.
 # DEFAULT     - balance between compile time overhead and performance
