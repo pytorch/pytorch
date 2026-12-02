@@ -232,6 +232,9 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
                 os.environ.pop("MC_USE_IPV6", None)
                 with self.assertRaises(RuntimeError) as ctx:
                     new_transport("mooncake", host="::1")
+                # host is unused with a metadata server.
+                server = "redis://127.0.0.1:6379"
+                MooncakeTransport(host="::1", metadata_server=server).close()
         self.assertIsInstance(ctx.exception.__cause__, ValueError)
 
     def test_initialization_failure_raises(self):
@@ -645,8 +648,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.write(source_view, remote, notification=b"done")
         with self.assertRaisesRegex(NotImplementedError, "notifications"):
             transport.wait_notifications(timeout=0)
-        with self.assertRaisesRegex(ValueError, "not registered"):
-            transport.read(destination_view, replace(remote, device_id=0))
+        for memory_type in ("FILE", "OBJ", "BLOCK"):
+            forged = replace(remote, memory_type=memory_type, device_id=0)
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                transport.read(destination_view, forged)
         with patch.object(transport, "_cuda_stream") as cuda_stream:
             transport.write_stream(source_view, remote, stream=MagicMock())
             transport.read_stream(destination_view, remote, stream=MagicMock())
@@ -657,6 +662,8 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             self._tent_transport().unregister_storage(storage)
         transport.unregister_storage(storage)
         transport.unregister_storage(storage)
+        # Open storage fds keep the transport alive until close.
+        self.assertIn(transport, _mooncake._live_transports)
         with self.assertRaisesRegex(ValueError, "not registered"):
             transport.read(destination_view, remote)
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
@@ -712,7 +719,9 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         remote = storage.to_remote_buffer()
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
         with patch.object(_Engine, "transfer_check_status", return_value=-2):
-            with self.assertRaisesRegex(RuntimeError, "pinned"):
+            with self.assertRaisesRegex(
+                RuntimeError, "storage rejects further transfers"
+            ):
                 transport.write(view, remote)
         with self.assertRaisesRegex(RuntimeError, "storage is pinned"):
             transport.write(view, remote)

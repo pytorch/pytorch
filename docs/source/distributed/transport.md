@@ -64,8 +64,8 @@ with torch.cuda.stream(stream):
 
 Stream transfers can be captured with `torch.cuda.graph`; each replay submits
 a new transfer. Register buffers and warm up transfers before capture. Captured
-buffers stay registered until `close`; replaying after `close` terminates
-the process.
+memory buffers stay registered until `close`; replaying after `close` terminates
+the process. See [storage](#storage) for captured storage transfers.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -200,8 +200,8 @@ server, where each endpoint publishes a segment named `segment_name`.
 With Mooncake's TENT engine (`MC_USE_TENT=1` or `MC_USE_TEV1=1`, set before
 constructing the transport), `register_storage("FILE", ...)` registers a local
 file. The file must already hold the registered length. TENT may open files
-with `O_DIRECT`; file offsets and lengths should then be aligned to the file
-system's direct I/O block size. TENT does not support
+with `O_DIRECT`; file offsets, lengths, and local buffers should then be
+aligned to the file system's direct I/O block size. TENT does not support
 notifications. Each FILE registration holds file descriptors until the
 transport closes, so scope a transport to a bounded set of files.
 
@@ -223,8 +223,8 @@ work for peers and storage. `location` is a path or open file descriptor for
 `"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Keep a
 file descriptor open until the storage is unregistered.
 
-Backends reject storage descriptors that were not registered on the same
-transport or whose storage was unregistered. Storage descriptors are bearer
+Backends reject `"FILE"`, `"OBJ"`, and `"BLOCK"` descriptors that were not
+registered on the same transport or whose storage was unregistered. Storage descriptors are bearer
 tokens granting access to the storage: never send them to peers. Storage
 transfers cannot carry notifications. Release storage with `unregister_storage`
 after its transfers complete; it does not track `read_stream`/`write_stream`
@@ -235,7 +235,7 @@ transfer that runs after unregistering fails and terminates the process.
 | Backend | Memory types |
 | --- | --- |
 | NIXL (storage plugin) | `"FILE"`, `"OBJ"`, `"BLOCK"`; see [storage plugins](#storage-plugins) |
-| Mooncake (`MC_USE_TENT=1`) | `"FILE"` |
+| Mooncake (`MC_USE_TENT=1` or `MC_USE_TEV1=1`) | `"FILE"` |
 
 Write a tensor to a file and read it back:
 
@@ -260,6 +260,7 @@ os.close(fd)
 `transport.write_stream(memory.to_view(), file)` instead writes after prior
 work on the current CUDA stream.
 
-With Mooncake, set `MC_USE_TENT=1` and use `MooncakeTransport("cpu")` with a
-CPU tensor instead. Slices address offsets:
+With Mooncake, set `MC_USE_TENT=1` or `MC_USE_TEV1=1` and use
+`MooncakeTransport("cpu")` with a CPU tensor instead; with `O_DIRECT`, align
+the tensor. Slices address offsets:
 `transport.write(view, file.slice(offset, view.size()))`.

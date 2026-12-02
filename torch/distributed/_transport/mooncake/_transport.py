@@ -98,7 +98,9 @@ class MooncakeTransport(Transport):
     There is no per-peer disconnect; ``close`` releases all peers. A failed
     transfer fails only its Work. A timed-out transfer also pins its local
     memory, which is never unregistered and rejects further transfers, because
-    Mooncake may still be accessing it. Descriptors are not tied to the peer that
+    Mooncake may still be accessing it. Its storage also rejects further
+    transfers; unregistering it succeeds, but Mooncake may still write the file
+    afterwards, even if the same path is registered again. Descriptors are not tied to the peer that
     sent them, so an endpoint serving several peers must authorize each request,
     for example by checking ``remote_buffer.endpoint``.
 
@@ -120,15 +122,15 @@ class MooncakeTransport(Transport):
     endpoints. Mooncake keeps at most 1024 undrained notifies
     on some paths, silently dropping the oldest after the sender saw success,
     so receivers must drain them regularly. Notifications are unsupported with
-    Mooncake's TENT engine (``MC_USE_TENT=1``).
+    Mooncake's TENT engine (``MC_USE_TENT=1`` or ``MC_USE_TEV1=1``).
 
     With a metadata server, Mooncake picks the address it publishes (see
     ``MC_TCP_BIND_ADDRESS`` and ``MOONCAKE_LOCAL_HOSTNAME``) and ``host`` is
     unused.
 
     With TENT, :meth:`register_storage` registers local files. TENT may open
-    them with ``O_DIRECT``; file offsets and lengths should then be aligned to
-    the file system's direct I/O block size.
+    them with ``O_DIRECT``; file offsets, lengths and local buffers should then
+    be aligned to the file system's direct I/O block size.
     """
 
     def __init__(
@@ -149,8 +151,9 @@ class MooncakeTransport(Transport):
         if not host or not protocol:
             raise ValueError("host and protocol cannot be empty")
         _validate_timeout(timeout)
-        host = _format_host(host)
         self._p2p = metadata_server == "P2PHANDSHAKE"
+        if self._p2p:
+            host = _format_host(host)
         if self._p2p and segment_name is not None:
             raise ValueError("segment_name requires a metadata_server")
         if segment_name is None:
@@ -509,7 +512,7 @@ class MooncakeTransport(Transport):
                 k for k, value in self._registrations.items() if value is registration
             )
             del self._registrations[key]
-            if not self._registrations and not self._storage:
+            if not self._registrations and not self._storage_fds:
                 _live_transports.discard(self)
 
     def unregister_storage(
@@ -533,12 +536,10 @@ class MooncakeTransport(Transport):
                 raise RuntimeError(
                     "storage has pending transfers; wait before unregistering"
                 )
-            # A pinned storage's fd stays open until close, so Mooncake may keep
-            # accessing the file but never a reused descriptor.
+            # Storage fds stay open until close: TENT caches file handles by
+            # path, and a pinned storage may still be accessed.
             registration.active = False
             del self._storage[registration.storage_id]
-            if not self._registrations and not self._storage:
-                _live_transports.discard(self)
 
     def _storage_of(self, remote_buffer: RemoteBuffer) -> _StorageRegistration | None:
         if not self._is_storage(remote_buffer):
@@ -549,10 +550,9 @@ class MooncakeTransport(Transport):
         return self._storage.get(remote_buffer.device_id)
 
     def _is_storage(self, remote_buffer: RemoteBuffer) -> bool:
-        return (
-            isinstance(remote_buffer, MooncakeRemoteBuffer)
-            and remote_buffer.memory_type == "FILE"
-        )
+        return isinstance(
+            remote_buffer, MooncakeRemoteBuffer
+        ) and remote_buffer.memory_type in ("FILE", "OBJ", "BLOCK")
 
     def _remote_buffer(self, registration: _Registration) -> MooncakeRemoteBuffer:
         registration.ensure_active()
@@ -705,12 +705,13 @@ class MooncakeTransport(Transport):
                 message = "Mooncake transfer failed"
                 if status != -1:
                     registration.pinned = True
-                    if storage is not None:
-                        storage.pinned = True
                     message += (
                         f" with status {status}; it may still be running, so its "
                         "local memory stays pinned"
                     )
+                    if storage is not None:
+                        storage.pinned = True
+                        message += " and its storage rejects further transfers"
                 future.set_exception(RuntimeError(message))
             delay = 0.0 if settled else min(max(delay * 2, 1e-6), 1e-3)
 
@@ -939,9 +940,8 @@ class MooncakeTransport(Transport):
         for storage in self._storage.values():
             storage.active = False
         self._storage.clear()
-        for fd in self._storage_fds:
-            os.close(fd)
-        self._storage_fds.clear()
+        while self._storage_fds:
+            os.close(self._storage_fds.pop())
         self._pending.clear()
         self._peers.clear()
         # Mooncake has no explicit shutdown
