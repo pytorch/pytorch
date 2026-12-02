@@ -113,10 +113,10 @@ class _CudaStreamOrdering:
         self._free_slots = list(range(_NUM_SLOTS))
         self._lock = threading.Lock()
         self._closed = False
-        # Callback trampolines and views must outlive every launch that uses
+        # Callback trampolines and buffers must outlive every launch that uses
         # them, not merely the completion of their transfer.
-        # Entries are (retired event, view, slot, keepalive); captured entries
-        # have no event and are released only on close.
+        # Entries are (retired event, (view, remote buffer), slot, keepalive);
+        # captured entries have no event and are released only on close.
         self._retained: list[tuple[torch.cuda.Event | None, Any, int, Any]] = []
 
     def _flag(self, slot: int) -> ctypes.c_uint32:
@@ -131,7 +131,7 @@ class _CudaStreamOrdering:
                 retained.append(item)
         self._retained = retained
 
-    def retained_views(self) -> list[Any]:
+    def retained_buffers(self) -> list[tuple[Any, Any]]:
         with self._lock:
             return [
                 item[1]
@@ -140,7 +140,10 @@ class _CudaStreamOrdering:
             ]
 
     def enqueue(
-        self, submit: Callable[[], Coroutine[Any, Any, None]], view: Any
+        self,
+        submit: Callable[[], Coroutine[Any, Any, None]],
+        view: Any,
+        remote_buffer: Any,
     ) -> None:
         with self._lock, torch.cuda.stream(self._stream):
             if self._closed:
@@ -206,7 +209,7 @@ class _CudaStreamOrdering:
             if not capturing:
                 retired = torch.cuda.Event()
                 retired.record(self._stream)
-            self._retained.append((retired, view, slot, callback))
+            self._retained.append((retired, (view, remote_buffer), slot, callback))
 
     def close(self) -> None:
         with self._lock:

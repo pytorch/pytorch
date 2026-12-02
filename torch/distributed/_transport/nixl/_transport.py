@@ -430,6 +430,14 @@ class NIXLTransport(Transport):
             if not registration.active:
                 return
             if any(
+                isinstance(remote, NIXLRemoteBuffer)
+                and remote.metadata == registration.token
+                for remote in self._cuda_stream_remote_buffers()
+            ):
+                raise RuntimeError(
+                    "storage is retained by CUDA stream transfers or graphs"
+                )
+            if any(
                 work._buffers[1].metadata == registration.token
                 for work in self._pending.values()
             ):

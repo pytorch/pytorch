@@ -5,16 +5,18 @@ import json
 import threading
 from dataclasses import dataclass
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import ANY, MagicMock, patch
 
 import torch
 from torch.distributed._transport import (
     _registry,
     available_transports,
+    Memory,
     MemoryView,
     MutableMemoryView,
     new_transport,
     register_transport,
+    Storage,
     Transport,
     wait_all,
 )
@@ -328,6 +330,36 @@ class TestTransportWork(TestCase):
         with _TestTransport() as transport:
             with self.assertRaisesRegex(NotImplementedError, "async close"):
                 asyncio.run(transport.close_async())
+
+    def test_storage_is_not_memory(self):
+        class _Memory:
+            def to_view(self, offset=None, length=None): ...
+
+            def to_mutable_view(self, offset=None, length=None): ...
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        class _Storage:
+            memory_type = "FILE"
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        self.assertIsInstance(_Memory(), Memory)
+        self.assertNotIsInstance(_Memory(), Storage)
+        self.assertIsInstance(_Storage(), Storage)
+
+    def test_stream_transfers_retain_remote_buffers(self):
+        transport = _TestTransport()
+        ordering = MagicMock()
+        ordering.retained_buffers.return_value = [("view", "remote")]
+        with patch.object(transport, "_cuda_stream", return_value=ordering):
+            transport.write_stream("view", "remote", stream=MagicMock())
+            transport.read_stream("view", "remote", stream=MagicMock())
+        ordering.enqueue.assert_called_with(ANY, "view", "remote")
+        self.assertEqual(ordering.enqueue.call_count, 2)
+        transport._cuda_streams[0, 0] = ordering
+        self.assertEqual(transport._cuda_stream_views(), ["view"])
+        self.assertEqual(transport._cuda_stream_remote_buffers(), ["remote"])
 
     def test_storage_requires_backend_support(self):
         with _TestTransport() as transport:
