@@ -11,6 +11,7 @@
 #include <ATen/native/transformers/hip/aotriton_versions.h>
 #include <ATen/native/transformers/sdp_utils_cpp.h>
 #include <c10/util/Exception.h>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <tuple>
@@ -281,6 +282,37 @@ void mem_eff_apply_window(Params& params,
 #else
   TORCH_CHECK(false, "window_size requires AOTriton >= 0.10");
 #endif
+}
+
+// AOTriton launches batch on grid.z and query heads on grid.y (or grid.x).
+// Calls fn(b0, b1, h0, h1) for chunks of at most max_batch x max_heads. A chunk
+// spans either all heads or a single batch, so the chunk's dropout RNG equals
+// the full launch's shifted by philox_chunk_offset. Query-head chunks keep GQA
+// groups whole unless a single group exceeds max_heads.
+template <typename F>
+void for_each_grid_chunk(int64_t batch, int64_t num_heads, int64_t num_heads_kv,
+                         int64_t max_batch, int64_t max_heads, F&& fn) {
+  if (num_heads <= max_heads) {
+    for (int64_t b0 = 0; b0 < batch; b0 += max_batch) {
+      fn(b0, std::min(b0 + max_batch, batch), int64_t(0), num_heads);
+    }
+    return;
+  }
+  const int64_t group = num_heads / num_heads_kv;
+  const int64_t step = group <= max_heads ? max_heads / group * group : max_heads;
+  for (int64_t b = 0; b < batch; b++) {
+    for (int64_t h0 = 0, h1 = 0; h0 < num_heads; h0 = h1) {
+      h1 = std::min(h0 + step, group <= max_heads ? num_heads : (h0 / group + 1) * group);
+      fn(b, b + 1, h0, h1);
+    }
+  }
+}
+
+// AOTriton (>= 0.10) draws dropout RNG for (batch z, head h) at Philox offset
+// (z * num_heads + h) * max_seqlen_q * cdiv(max_seqlen_k, PHILOX_RN_PER_OFFSET = 4).
+inline uint64_t philox_chunk_offset(int64_t b0, int64_t h0, int64_t num_heads,
+                                    int64_t max_seqlen_q, int64_t max_seqlen_k) {
+  return static_cast<uint64_t>((b0 * num_heads + h0) * max_seqlen_q * ((max_seqlen_k + 3) / 4));
 }
 
 #if AOTRITON_VERSION_CURRENT >= AOTRITON_VERSION_INT(0, 11)

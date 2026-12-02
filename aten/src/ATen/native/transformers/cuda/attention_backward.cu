@@ -748,11 +748,72 @@ _efficient_attention_backward(
                                                 cu_seqlens_q.has_value());
     aotriton::v3::flash::attn_options opts;
     opts.deterministic = deterministic;
-    AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
-        params,
-        aotriton::v3::flash::attn_bwd_params::kVersion,
-        stream,
-        &opts));
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(!cu_seqlens_q.has_value() ||
+                    (lse_batch_size <= dprops->maxGridSize[2] && nH <= dprops->maxGridSize[1]),
+                "Efficient attention backward on ROCm does not support more than ", dprops->maxGridSize[2],
+                " sequences or ", dprops->maxGridSize[1], " heads with cu_seqlens_q");
+    // Match forward's chunks so each chunk replays the forward's dropout RNG.
+    at::Tensor dk_acc, dv_acc;
+    sdp::aotriton_adapter::for_each_grid_chunk(
+        B, nH, nHkv, dprops->maxGridSize[2], dprops->maxGridSize[1],
+        [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+          if (b0 == 0 && h0 == 0 && b1 == B && h1 == nH) {
+            AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+                params, aotriton::v3::flash::attn_bwd_params::kVersion, stream, &opts));
+            return;
+          }
+          const int64_t group = nH / nHkv;
+          const int64_t kv0 = h0 / group, kv1 = (h1 - 1) / group + 1;
+          auto chunk = [&](const at::Tensor& t, int64_t h_begin, int64_t h_end) {
+            auto b_sliced = t.size(0) == 1 ? t : t.slice(0, b0, b1);
+            return b_sliced.size(1) == 1 ? b_sliced : b_sliced.slice(1, h_begin, h_end);
+          };
+          // A GQA group larger than the grid limit spans several chunks, but
+          // AOTriton writes (not accumulates) dK/dV, so sum the partial results.
+          const bool split_group = h1 - h0 < group;
+          at::Tensor dk_c = chunk(dk_t, kv0, kv1), dv_c = chunk(dv_t, kv0, kv1);
+          at::Tensor dk_out = split_group ? at::empty_like(dk_c) : dk_c;
+          at::Tensor dv_out = split_group ? at::empty_like(dv_c) : dv_c;
+          at::Tensor lse_c = chunk(logsumexp, h0, h1).view({-1, max_seqlen_q});
+          at::Tensor dq_c = chunk(dq_t, h0, h1);
+          params.Q = mk_input_aotensor(chunk(q_t, h0, h1), "q");
+          params.K = mk_input_aotensor(chunk(k_t, kv0, kv1), "k");
+          params.V = mk_input_aotensor(chunk(v_t, kv0, kv1), "v");
+          params.Out = mk_input_aotensor(chunk(out_t, h0, h1), "out");
+          params.DO = mk_input_aotensor(chunk(dout_t, h0, h1), "dout");
+          params.DQ = mk_output_aotensor(dq_c, "dq");
+          params.DK = mk_output_aotensor(dk_out, "dk");
+          params.DV = mk_output_aotensor(dv_out, "dv");
+          params.L = mk_input_aotensor<2>(lse_c, "L");
+          if (bias.has_value()) {
+            params.B = mk_input_aotensor(chunk(bias.value(), h0, h1), "bias");
+          }
+          if (bias_requires_grad) {
+            params.DB = mk_output_aotensor(chunk(grad_bias, h0, h1), "db");
+          }
+          params.philox_offset2 =
+              sdp::aotriton_adapter::philox_chunk_offset(b0, h0, nH, max_seqlen_q, max_seqlen_k);
+          LazyTensorContext lazy_delta_c { .like_tensor = lse_c, .tensor_name = "delta" };
+          LazyTensorContext lazy_dq_acc_c { .like_tensor = dq_c, .tensor_name = "dq_acc" };
+          params.D = mklazy_empty_like<2>(&lazy_delta_c);
+          params.DQ_ACC = mklazy_fp32zeros<4>(&lazy_dq_acc_c);
+          AT_CUDA_CHECK(aotriton::v3::flash::attn_bwd(
+              params, aotriton::v3::flash::attn_bwd_params::kVersion, stream, &opts));
+          if (split_group) {
+            if (h0 % group == 0) {
+              dk_acc = dk_out.to(at::kFloat);
+              dv_acc = dv_out.to(at::kFloat);
+            } else {
+              dk_acc.add_(dk_out);
+              dv_acc.add_(dv_out);
+            }
+            if (h1 % group == 0) {
+              dk_c.copy_(dk_acc);
+              dv_c.copy_(dv_acc);
+            }
+          }
+        });
 #else  // DISABLE_AOTRITON
     TORCH_CHECK(false, "Attempting to use aotriton mem_eff_backward backend in a build that has not built AOTriton");
 #endif
@@ -1123,11 +1184,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
 #ifdef USE_ROCM
-  // AOTriton/CK put batch in grid.z.
+  // CK puts batch in grid.z; AOTriton chunks its launch grid itself.
   const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
   int64_t batch_size = query.size(0);
+  const bool chunk_batch = batch_size > MAX_BATCH_SIZE &&
+      at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
 
-  if (batch_size > MAX_BATCH_SIZE) {
+  if (chunk_batch) {
     TORCH_CHECK(dropout_p == 0.0,
                 "Efficient attention backward cannot handle dropout when "
                 "the batch size exceeds (", MAX_BATCH_SIZE, ").");
@@ -1188,7 +1251,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
 
 #ifdef USE_ROCM
   // process in chunks if batch size exceeds maximum
-  if (batch_size > MAX_BATCH_SIZE) {
+  if (chunk_batch) {
     Tensor final_grad_q, final_grad_k, final_grad_v, final_grad_bias;
 
     auto create_permuted_output = [batch_size](const Tensor& tensor) -> Tensor {

@@ -720,9 +720,12 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
 }
 
 #ifdef USE_ROCM
-bool check_mem_efficient_grid_size_rocm(sdp_params const& params, bool debug) {
-  // AOTriton/CK put batch/heads in grid.z/y. Only batch is chunked by
-  // _scaled_dot_product_efficient_attention, and only without dropout.
+bool check_mem_efficient_grid_size_ck(sdp_params const& params, bool debug) {
+  // AOTriton chunks its launch grid. CK puts batch/heads in grid.z/y, and only
+  // batch is chunked by _scaled_dot_product_efficient_attention, without dropout.
+  if (at::globalContext().getROCmFAPreferredBackend() != at::ROCmFABackend::Ck) {
+    return true;
+  }
   const auto* dprops = at::cuda::getCurrentDeviceProperties();
   const int64_t max_heads = dprops->maxGridSize[1];
   const int64_t max_batch_size = dprops->maxGridSize[2];
@@ -732,7 +735,7 @@ bool check_mem_efficient_grid_size_rocm(sdp_params const& params, bool debug) {
         (params.dropout == 0.0 || TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_batch_size))))) {
     if (debug) {
       TORCH_WARN(
-          "Efficient attention on ROCm does not support num_heads greater than ", max_heads,
+          "Efficient attention with CK does not support num_heads greater than ", max_heads,
           ", or batch size greater than ", max_batch_size, " with dropout. Got batch size: ",
           batch_size, ", num_heads: ", num_heads, ", dropout: ", params.dropout);
     }
@@ -1326,7 +1329,7 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
         check_num_heads,
 #ifdef USE_ROCM
-        check_mem_efficient_grid_size_rocm,
+        check_mem_efficient_grid_size_ck,
 #endif
         check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {

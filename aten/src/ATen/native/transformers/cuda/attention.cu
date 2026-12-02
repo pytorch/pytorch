@@ -1343,11 +1343,13 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   // Used for tracking usage statistics
   C10_LOG_API_USAGE_ONCE("torch.sdpa.mem_efficient_attention");
 #ifdef USE_ROCM
-  // AOTriton/CK put batch in grid.z.
+  // CK puts batch in grid.z; AOTriton chunks its launch grid itself.
   const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
   int64_t batch_size = query.size(0);
+  const bool chunk_batch = batch_size > MAX_BATCH_SIZE &&
+      at::globalContext().getROCmFAPreferredBackend() == at::ROCmFABackend::Ck;
 
-  if (batch_size > MAX_BATCH_SIZE) {
+  if (chunk_batch) {
     TORCH_CHECK(dropout_p == 0.0,
                 "Efficient attention cannot produce valid seed and offset outputs when "
                 "the batch size exceeds (", MAX_BATCH_SIZE, ").");
@@ -1390,7 +1392,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
 
 #ifdef USE_ROCM
   // when bs is larger than allowed maximum, process in chunks
-  if (batch_size > MAX_BATCH_SIZE) {
+  if (chunk_batch) {
     int64_t start = 0;
     int64_t end = std::min(start + MAX_BATCH_SIZE, batch_size);
 
@@ -1842,7 +1844,7 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
                                  : mk_aoscalartensor(aotriton_seed_t);
     auto offset1 = use_philox_state ? mk_philoxtensor(philox_state.offset_.ptr)
                                     : mk_aoscalartensor(aotriton_offset_t);
-    auto offset2 = use_philox_state ? philox_state.offset_intragraph_ : 0;
+    const uint64_t offset2 = use_philox_state ? philox_state.offset_intragraph_ : 0;
     auto seed_output = mk_philoxtensor(use_philox_state ? seed_t.data_ptr<int64_t>() : nullptr);
     auto offset_output = mk_philoxtensor(use_philox_state ? offset_t.data_ptr<int64_t>() : nullptr);
     auto persistent_counter = mk_atomictensor(is_causal ? atomic_counter.data_ptr<int32_t>() : nullptr);
@@ -1902,8 +1904,50 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, c10::SymInt, c10::SymInt> _efficient_
                                                 max_seqlen_q,
                                                 max_seqlen_k,
                                                 seqstart_q.has_value());
-    AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
-        params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
+    const auto* dprops = at::cuda::getCurrentDeviceProperties();
+    const int64_t num_heads_kv = key.size(2);
+    TORCH_CHECK(!seqstart_q.has_value() ||
+                    (lse_batch_size <= dprops->maxGridSize[2] && num_heads <= dprops->maxGridSize[1]),
+                "Efficient attention on ROCm does not support more than ", dprops->maxGridSize[2],
+                " sequences or ", dprops->maxGridSize[1], " heads with seqstart_q");
+    // Only the launch grid is chunked; outputs are written in place through views.
+    sdp::aotriton_adapter::for_each_grid_chunk(
+        B, num_heads, num_heads_kv, dprops->maxGridSize[2], dprops->maxGridSize[1],
+        [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+          if (b0 == 0 && h0 == 0 && b1 == B && h1 == num_heads) {
+            AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
+                params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
+            return;
+          }
+          const int64_t group = num_heads / num_heads_kv;
+          const int64_t kv0 = h0 / group, kv1 = (h1 - 1) / group + 1;
+          auto chunk = [&](const at::Tensor& t, int64_t h_begin, int64_t h_end) {
+            auto b_sliced = t.size(0) == 1 ? t : t.slice(0, b0, b1);
+            return b_sliced.size(1) == 1 ? b_sliced : b_sliced.slice(1, h_begin, h_end);
+          };
+          params.Q = mk_input_aotensor(chunk(q_t, h0, h1), "q");
+          params.K = mk_input_aotensor(chunk(k_t, kv0, kv1), "k");
+          params.V = mk_input_aotensor(chunk(v_t, kv0, kv1), "v");
+          params.Out = mk_output_aotensor(chunk(output_t, h0, h1), "Out");
+          if (compute_logsumexp) {
+            params.L = mk_output_aotensor<2>(chunk(logsumexp, h0, h1).view({-1, max_seqlen_q}), "M");
+          }
+          if (bias.has_value()) {
+            params.B = mk_input_aotensor(chunk(bias.value(), h0, h1), "bias");
+          }
+          params.philox_offset2 = offset2 +
+              sdp::aotriton_adapter::philox_chunk_offset(b0, h0, num_heads, max_seqlen_q, max_seqlen_k);
+          // Only the first chunk reports the RNG state, which is the unshifted one.
+          if (b0 != 0 || h0 != 0) {
+            params.philox_seed_output = mk_philoxtensor(nullptr);
+            params.philox_offset_output = mk_philoxtensor(nullptr);
+            if (is_causal) {
+              atomic_counter.zero_();
+            }
+          }
+          AT_CUDA_CHECK(aotriton::v3::flash::attn_fwd(
+              params, aotriton::v3::flash::attn_fwd_params::kVersion, stream));
+        });
 #else
     TORCH_CHECK(false, "Attempting to use AOTriton mem_eff_forward backend in a build that has not built AOTriton");
 #endif
@@ -2216,13 +2260,18 @@ at::Tensor& _fill_mem_eff_dropout_mask_(
   const auto options = at::dtype(at::kLong).device(at::kCUDA);
   seed_t = at::scalar_tensor(at::Scalar(seed), options);
   offset_t = at::scalar_tensor(at::Scalar(offset), options);
-  AT_CUDA_CHECK(debug_simulate_encoded_softmax(
-      mk_output_aotensor(self, "r"),
-      dropout_p,
-      mk_aoscalartensor(seed_t),
-      mk_aoscalartensor(offset_t),
-      0,
-      stream));
+  const auto* dprops = at::cuda::getCurrentDeviceProperties();
+  sdp::aotriton_adapter::for_each_grid_chunk(
+      batch_sz, n_heads, n_heads, dprops->maxGridSize[2], dprops->maxGridSize[1],
+      [&](int64_t b0, int64_t b1, int64_t h0, int64_t h1) {
+        AT_CUDA_CHECK(debug_simulate_encoded_softmax(
+            mk_output_aotensor(self.slice(0, b0, b1).slice(1, h0, h1), "r"),
+            dropout_p,
+            mk_aoscalartensor(seed_t),
+            mk_aoscalartensor(offset_t),
+            sdp::aotriton_adapter::philox_chunk_offset(b0, h0, n_heads, n_queries, n_keys),
+            stream));
+      });
 #else
   TORCH_CHECK(false, "_fill_mem_eff_dropout_mask_ is only enabled with aotriton");
 #endif
