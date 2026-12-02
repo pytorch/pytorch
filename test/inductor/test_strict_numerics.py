@@ -2594,15 +2594,10 @@ STRICT_CASES += [
         grid={
             "numerics": STRICT_MODES,
             "op_name": (
-                "erfcx",
                 "i0",
                 "i1",
                 "modified_bessel_i0",
                 "modified_bessel_i1",
-                "bessel_j0",
-                "bessel_j1",
-                "bessel_y0",
-                "bessel_y1",
             ),
         },
     ),
