@@ -288,8 +288,8 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
     @parametrize("filtered", [False, True])
     def test_prebound_dict_write_ordered_fallback(self, write, filtered):
         def fn(x, mapping, setter):
-            same = write(mapping, setter) is mapping
-            return x + same, list(dict.items(mapping)), list(mapping) if mapping else []
+            result = x + 1 + (write(mapping, setter) is mapping)
+            return result, list(dict.items(mapping)), list(mapping) if mapping else []
 
         def run(run_fn, cls):
             d = cls(a=1)
@@ -300,10 +300,12 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
         if filtered:
             hooks["guard_filter_fn"] = lambda guards: [False] * len(guards)
         fallback = torch._dynamo.optimize(backend, **hooks)(fn)
+        code = fallback._torchdynamo_orig_callable.__code__
         names = set(fn.__globals__)
         manager = "torch._dynamo.convert_frame.CheckFunctionManager"
-        with patch(manager, side_effect=ValueError):
+        with patch(manager, side_effect=ValueError) as build:
             self.assertEqual(run(fallback, OrderedDict), run(fn, OrderedDict))
+            self.assertIn(code, [args[0] for args, _ in build.call_args_list])
         self.assertEqual(set(fn.__globals__), names)  # no leaked trace globals
         for cls in (OrderedDict, dict):
             self.assertEqual(run(fallback, cls), run(fn, cls))
@@ -313,12 +315,15 @@ class FunctionTests(torch._dynamo.test_case.TestCase):
             if cls is OrderedDict:
                 error = "storage mutation on OrderedDict"
                 with torch._dynamo.error_on_graph_break(True):
+                    unsafe = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                    with unsafe, self.assertRaisesRegex(RuntimeError, "Recompilation"):
+                        run(fallback, cls)
                     self.assertRaisesRegex(Unsupported, error, run, fallback, cls)
                 strict = torch.compile(fn, backend=backend, fullgraph=True)
                 self.assertRaisesRegex(Unsupported, error, run, strict, cls)
                 failures.clear()
         self.assertEqual(backend.frame_count, 1)
-        self.assertEqual([failure.orig_code for failure in failures], [fn.__code__])
+        self.assertEqual([failure.orig_code for failure in failures], [code])
 
     @parametrize("observe", [lambda a, b: len({a: 1, b: 2}), operator.eq])
     @parametrize("capture", ["ordinary", "aot", "cache"])
@@ -7586,14 +7591,13 @@ class GraphModule(torch.nn.Module):
 
     @parametrize("capture", ["ordinary", "instance", "aot", "cache", "set", "dict"])
     def test_saved_prebound_method_binding(self, capture):
-        instance = capture == "instance"
-
         def fn(x, method):
             if capture in ("set", "dict"):
                 keys = {method} if capture == "set" else {method: 17}
                 return x + len(keys), hash(method), method == dict.fromkeys, keys
             return x + 1, method.__name__, hash(method) if instance else None, method
 
+        instance = capture == "instance"
         receiver = [] if instance else dict
         names = ("count", "index") if instance else ("fromkeys", "__class_getitem__")
         methods = [getattr(receiver, names[i]) for i in (0, 0, 1, 0)]
@@ -7705,25 +7709,20 @@ class GraphModule(torch.nn.Module):
         reason = _RECEIVER_IDENTITY if text or source == "compare" else _HASH_ESCAPE
         self._refuses_capture(fn, args, capture, reason)
 
-    @parametrize("mode", ["hash", "literal", "alias"])
-    def test_bound_builtin_method_integer_receiver(self, mode):
+    def test_bound_builtin_method_integer_receiver(self):
         def fn(x, n, other=None):
-            descriptor = int.__dict__["conjugate"]
-            method = descriptor.__get__(n, int)
-            if mode == "alias":
-                return x + 1, hash(descriptor.__get__(other, int)) == hash(method)
-            if mode == "hash":
-                return x + method.__self__, x + method(), len({method: 1})
-            bound = descriptor.__get__(10001, int)
-            return x + 1, bound == method, bound
+            bind = int.__dict__["conjugate"].__get__
+            method = bind(n, int)
+            if other is not None:
+                return x + 1, hash(method) == hash(bind(other, int))
+            bound = bind(10001, int)
+            values = x + method.__self__, x + method(), len({method: 1})
+            return values, bound == method, bound
 
         literal, other = 10001, int("10001")
         self.assertIsNot(literal, other)
-        if mode == "alias":
-            self._check_reuse(fn, (other, literal), literal)
-        else:
-            other = 10002 if mode == "hash" else other
-            self._check_reuse(fn, (literal, other, literal), dynamic=True)
+        self._check_reuse(fn, (other, literal), literal)
+        self._check_reuse(fn, (literal, other, 10002, literal), frames=3, dynamic=True)
 
     def test_prebound_method_key_ignores_receiver_contents(self):
         fn = lambda x, method: (x + len({method}), method.__name__)
