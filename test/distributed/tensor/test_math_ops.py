@@ -1608,6 +1608,26 @@ class DistMathOpsTest(DTensorContinuousTestBase):
             self.assertEqual(so.full_tensor(), o)
 
     @with_comms
+    @parametrize("p", [1, 2, 3])
+    def test_powsum_of_pending_partial(self, p):
+        # |x|^p is not additive, pending Partial("sum") must be reduced first.
+        device_mesh = self.build_device_mesh()
+        rows = torch.zeros(self.world_size, 4, device=self.device_type)
+        rows[0] = torch.tensor([1.0, -2.0, 3.0, 0.5])
+        rows[1] = torch.tensor([-1.0, 4.0, -3.0, 2.0])
+        # Local value on rank r is rows[r]
+        partial = distribute_tensor(rows, device_mesh, [Shard(0)]).sum(0)
+        self.assertEqual(partial.placements, (Partial("sum"),))
+        full = partial.full_tensor()
+
+        got = torch.ops.aten.linalg__powsum(partial, p)
+        want = torch.ops.aten.linalg__powsum(full, p)
+        self.assertEqual(got.full_tensor(), want)
+        got = torch.ops.aten._foreach_powsum([partial], p)[0]
+        want = torch.ops.aten._foreach_powsum([full], p)[0]
+        self.assertEqual(got.full_tensor(), want)
+
+    @with_comms
     def test_foreach_norm_different_mesh(self):
         mesh_shape = (2, self.world_size // 2)
         mesh_2d = init_device_mesh(
