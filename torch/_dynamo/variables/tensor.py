@@ -40,6 +40,7 @@ from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
 )
+from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental.symbolic_shapes import (
     guard_scalar,
@@ -1124,7 +1125,7 @@ class TensorVariable(VariableTracker):
             size_len = len(size_var.items)
         # Ensure we don't unpack a scalar tensor.
         if size_len == 0:
-            raise AssertionError("Can't unpack scalar tensors.")
+            raise_type_error(tx, "iteration over a 0-d tensor")
 
         if self.valid_size():
             length = self.size[0]
@@ -1404,7 +1405,16 @@ class TensorVariable(VariableTracker):
             return None
 
         source = TensorPropertySource(self.source, TensorProperty.STORAGE_OFFSET)
-        install_guard(source.make_guard(GuardBuilder.EQUALS_MATCH))
+        install_guard(
+            source.make_guard(GuardBuilder.EQUALS_MATCH),
+            recompile_hint=(
+                "Dynamo guards this tensor's storage offset because it "
+                "traced a storage_offset() call whose result may affect "
+                "calculations or control flow. Even empty views can have "
+                "different offsets if their slices start at different "
+                "positions, so a later empty view can fail this guard."
+            ),
+        )
         # ConstantVariable bypasses VariableBuilder's traced-source registration.
         tx.output.current_tracer.traced_sources.add(source)
         # The guard pins the entry value, even if the graph later mutates the tensor.
@@ -1807,6 +1817,12 @@ class TensorVariable(VariableTracker):
         TODO: Support non-leaf tensors by fixing .grad access on non-leaf in Dynamo.
         """
         if not config.trace_autograd_ops:
+            if (
+                tx.parent is not None
+                and tx.should_compile_partial_graph()
+                and not tx.maybe_has_backedge()
+            ):
+                tx.output._check_requires_grad_intermediate_outputs([self], tx)
             unimplemented(
                 gb_type="Unsupported Tensor.backward() call",
                 context=f"call_method {self} backward {gradient} {retain_graph} {create_graph} {inputs}",
@@ -2872,10 +2888,10 @@ class TensorVariable(VariableTracker):
         input_node = self.as_proxy().node
         if input_node.op == "placeholder":
             ev = input_node.meta.get("example_value")
-            if ev is not None and hasattr(ev, "fake_mode"):
+            if is_fake_tensor(ev):
                 from torch._subclasses.fake_impls import fast_detach
 
-                snapshot = fast_detach(ev.fake_mode, ev)
+                snapshot = fast_detach(maybe_get_fake_mode(ev), ev)
                 tx.output._shallow_copy_placeholder_snapshots.setdefault(
                     input_node, snapshot
                 )

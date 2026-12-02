@@ -2429,10 +2429,16 @@ class ByteArrayVariable(VariableTracker):
                     args=list(e.args),
                 )
         except AsPythonConstantNotImplementedError:
+            # Unlike list.index, bytearray.index treats None bounds as omitted.
+            bounds = list(args[1:])
+            if len(bounds) == 2 and bounds[1].is_constant_none():
+                bounds.pop()
+            if bounds and bounds[0].is_constant_none():
+                bounds[0] = ConstantVariable.create(0)
             not_found_msg = ConstantVariable.create(self._index_not_found_msg)
             return tx.inline_user_function_return(
                 VariableTracker.build(tx, polyfills.index),
-                [self] + list(args),
+                [self, args[0], *bounds],
                 {**kwargs, "not_found_msg": not_found_msg},
             )
 
@@ -2467,12 +2473,13 @@ class ByteArrayVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
-        # Shared by bytearray.count/find/rfind. These are C method descriptors
-        # without a code object; inlining them raises an internal AttributeError
-        # instead of a graph break. Decline so dispatch falls through to
-        # unimplemented(), the same fallback bytearray_hex/bytearray_decode use
-        # below. Keyword arguments are already rejected by MethodFlags before
-        # the handler runs, so only the positional count needs checking here.
+        # Shared by bytearray.count/find/rfind/startswith/endswith. These are C
+        # method descriptors without a code object; inlining them raises an
+        # internal AttributeError instead of a graph break. Decline so dispatch
+        # falls through to unimplemented(), the same fallback
+        # bytearray_hex/bytearray_decode use below. Keyword arguments are
+        # already rejected by MethodFlags before the handler runs, so only the
+        # positional count needs checking here.
         check_positional(tx, name, len(args), 1, 3)
         try:
             const_args = [arg.as_python_constant() for arg in args]
@@ -2492,6 +2499,17 @@ class ByteArrayVariable(VariableTracker):
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "count", args, kwargs)
 
+    @staticmethod
+    def _is_plain_constant_arg(arg: VariableTracker) -> bool:
+        # Not UserDefinedConstantVariable: an int, float or str subclass may
+        # define __buffer__, which must not run at trace time.
+        arg = arg.realize()
+        if isinstance(arg, ByteArrayVariable) or ConstantVariable.is_constant_vt(arg):
+            return True
+        if istype(arg, (ListVariable, TupleVariable)):
+            return all(ByteArrayVariable._is_plain_constant_arg(i) for i in arg.items)
+        return False
+
     def _bytearray_constant_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -2499,6 +2517,8 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
         method: str,
     ) -> VariableTracker | None:
+        if not all(map(self._is_plain_constant_arg, [*args, *kwargs.values()])):
+            return None
         try:
             const_args = [arg.as_python_constant() for arg in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
@@ -2566,6 +2586,22 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         return self._bytearray_search(tx, "rfind", args, kwargs)
+
+    def bytearray_startswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "startswith", args, kwargs)
+
+    def bytearray_endswith(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        return self._bytearray_search(tx, "endswith", args, kwargs)
 
     def bytearray_hex(
         self,
@@ -3004,6 +3040,8 @@ class ByteArrayVariable(VariableTracker):
         "rsplit": Method(bytearray_rsplit),
         "find": Method(bytearray_find),
         "rfind": Method(bytearray_rfind),
+        "startswith": Method(bytearray_startswith),
+        "endswith": Method(bytearray_endswith),
         "splitlines": Method(bytearray_splitlines),
         "partition": Method(bytearray_partition),
         "rpartition": Method(bytearray_rpartition),
