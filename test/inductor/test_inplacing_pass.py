@@ -354,6 +354,23 @@ class TestReinplacingPassCorrectness(InductorTestCase):
             read, prepare_graph=prepare, expect_inplace=True
         )
 
+    @parametrize("strict", [False, True])
+    def test_input_view_result_respects_explicit_layout_constraint(self, strict):
+        tags = (torch.Tag.flexible_layout,)
+        if strict:
+            tags += (torch.Tag.needs_exact_strides,)
+
+        name = f"test_view::layout_tagged_{strict}"
+
+        @torch.library.custom_op(name, mutates_args=(), tags=tags)
+        def reader(x: Tensor) -> Tensor:
+            return torch.full_like(x, x.storage_offset()) if strict else x.clone()
+
+        reader.register_fake(torch.empty_like)
+        self._check_input_view_result_reader(
+            lambda updated, _: reader(updated), expect_inplace=not strict
+        )
+
     def test_input_view_result_preserves_opaque_reader(self):
         self._check_input_view_result_reader(
             lambda updated, _: offset_sensitive(updated)
@@ -704,7 +721,7 @@ class TestReinplacingPassCorrectness(InductorTestCase):
                 target.add_(100)
             else:
                 target.clone()
-            return updated
+            return updated.square()
 
         inputs = (
             torch.arange(4, dtype=torch.float32),
@@ -992,6 +1009,8 @@ class TestReinplacingPassCorrectness(InductorTestCase):
             torch.randn(3, device=device),
         )
         gm = make_fx(torch.func.functionalize(f), tracing_mode="fake")(*inputs)
+        # The original function returns its input.
+        gm.graph.output_node().args = (gm.graph.find_nodes(op="placeholder")[0],)
         updater = FakeTensorUpdater(gm)
         fake_mode = detect_fake_mode([n.meta.get("val") for n in gm.graph.nodes])
         with V.set_fake_mode(fake_mode):
@@ -1278,13 +1297,22 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         gm.graph.lint()
 
     @unittest.skipIf(not dist.is_available(), "distributed is not available")
-    def test_all_reduce_coalesced_reinplacement_preserves_list_aliases(self):
+    @parametrize("y_size", [8, 16])
+    @parametrize("overwrite_input", [False, True])
+    def test_all_reduce_coalesced_reinplacement_preserves_list_aliases(
+        self, y_size, overwrite_input
+    ):
         def f(x, y):
-            return torch.ops._c10d_functional.all_reduce_coalesced.default(
-                [x.cos(), y.sin()], "sum", "0"
+            collective = torch.ops._c10d_functional
+            outputs = collective.all_reduce_coalesced.default(
+                [x if overwrite_input else x.cos(), y.sin()], "sum", "0"
             )
+            result = [collective.wait_tensor.default(output) for output in outputs]
+            if overwrite_input:
+                x.copy_(torch.zeros_like(x))
+            return result
 
-        inputs = (torch.randn(8, device=device), torch.randn(8, device=device))
+        inputs = (torch.randn(8, device=device), torch.randn(y_size, device=device))
         gm = make_fx(f, tracing_mode="fake")(*inputs)
         collective = next(
             n
@@ -1293,6 +1321,13 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         )
         reinplace_inplaceable_ops_core(gm.graph)
 
+        if overwrite_input:
+            self.assertIs(
+                collective.target,
+                torch.ops._c10d_functional.all_reduce_coalesced.default,
+            )
+            gm.graph.lint()
+            return
         self.assertIs(
             collective.target,
             torch.ops._c10d_functional.all_reduce_coalesced_.default,
@@ -1992,12 +2027,16 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         self._assert_graph_matches(gm, model, (x, indices, values, replacement))
 
     @inductor_config.patch(reinplace_whenever_possible=True)
-    @parametrize("return_view", [False, True])
-    def test_input_view_copyback_does_not_alias_returned_result(self, return_view):
+    @parametrize("returned", ["result", "result_view", "input_view"])
+    @parametrize("removable", [False, True])
+    def test_input_view_copyback_preserves_returned_aliases(self, returned, removable):
         def f(x, indices, values):
             updated = x.view(2, 4).index_put((indices,), values)
-            x.copy_(updated.split(2)[0].view(8))
-            return updated[0] if return_view else updated
+            source = updated if removable else updated.split(2)[0]
+            x.copy_(source.view(8))
+            if returned == "input_view":
+                return x.view(2, 4)[0]
+            return updated[0] if returned == "result_view" else updated
 
         eager_x = torch.arange(8, dtype=torch.float32)
         compiled_x = eager_x.clone()
@@ -2007,8 +2046,119 @@ class TestReinplacingPassCorrectness(InductorTestCase):
         actual = torch.compile(f, fullgraph=True)(compiled_x, indices, values)
         self.assertEqual(compiled_x, eager_x)
         self.assertEqual(actual, expected)
+        eager_x.zero_()
         compiled_x.zero_()
         self.assertEqual(actual, expected)
+
+    @parametrize("enable_v2", [False, True])
+    def test_input_view_copyback_preserves_mixed_dtype_reader(self, enable_v2):
+        def f(x, replacement, values):
+            bytes_to_read = x.view(torch.uint8)[8:12]
+            view = x[2:3]
+            if enable_v2:
+                _, updated = auto_functionalized_v2(
+                    sin._opoverload,
+                    x=values,
+                    _result_base_index=0,
+                    _all_bases=[view],
+                )
+            else:
+                _, updated = auto_functionalized(sin._opoverload, x=values, result=view)
+            old_bytes = bytes_to_read + 1
+            snapshot = updated.square()
+            x.copy_(replacement)
+            return old_bytes, snapshot
+
+        x = torch.arange(8, dtype=torch.int32)
+        inputs = (x, torch.full_like(x, 9), torch.zeros(1))
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        with V.set_fake_mode(
+            detect_fake_mode([n.meta.get("val") for n in gm.graph.nodes])
+        ):
+            reinplace_inplaceable_ops_core(
+                gm.graph, rewire_auto_functionalized_outputs=True
+            )
+            decompose_auto_functionalized(gm.graph)
+        self._assert_graph_matches(gm, f, inputs)
+
+    @parametrize("copyback", ["independent", "retained", "removable"])
+    def test_input_view_copyback_preserves_later_result_write(self, copyback):
+        def f(x, indices, values, replacement):
+            updated = x.view(2, 4).index_put((indices,), values)
+            copy_source = replacement
+            if copyback == "retained":
+                copy_source = updated.split(2)[0].view(8)
+            elif copyback == "removable":
+                copy_source = updated.view(8)
+            x.copy_(copy_source)
+            updated.copy_(values.expand_as(updated))
+            return x.square()
+
+        inputs = (
+            torch.arange(8, dtype=torch.float32),
+            torch.tensor([0]),
+            torch.ones(1, 4),
+            torch.full((8,), 9.0),
+        )
+        gm = make_fx(f, tracing_mode="fake")(*inputs)
+        reinplace_inplaceable_ops_core(gm.graph)
+        self._assert_graph_matches(gm, f, inputs)
+
+    @parametrize("kind", ["v1", "v2", "removable"])
+    def test_input_view_copyback_preserves_retained_result(self, kind):
+        from torch._higher_order_ops.effects import (
+            _EffectType,
+            _register_effectful_op,
+            with_effects,
+        )
+
+        saved: list[torch.Tensor] = []
+
+        name = f"_reinplacing::retain_view_result_{kind}"
+
+        @torch.library.custom_op(name, mutates_args=())
+        def retain(tensor: Tensor) -> None:
+            saved.append(tensor)
+
+        @retain.register_fake
+        def _(tensor: Tensor) -> None:
+            return None
+
+        def f(x, replacement):
+            view = x.view(2, 4)
+            if kind == "removable":
+                updated = view.index_put((torch.tensor([0]),), torch.ones(1, 4))
+            elif kind == "v2":
+                _, updated = auto_functionalized_v2(
+                    boo._opoverload, _all_bases=[view], _x_base_index=0
+                )
+            else:
+                _, updated = auto_functionalized(boo._opoverload, x=view)
+            token = aten._make_dep_token.default()
+            token, _ = with_effects(token, retain._opoverload, updated)
+            torch.ops.prims._sink_tokens.default([token])
+            if kind == "removable":
+                x.copy_(updated.view(8))
+            x.copy_(replacement)
+            return x.square()
+
+        handle = _register_effectful_op(retain._opoverload, _EffectType.ORDERED)
+        try:
+            x = torch.arange(8, dtype=torch.float32)
+            inputs = (x, torch.full_like(x, 9))
+            gm = make_fx(f, tracing_mode="fake")(*inputs)
+            with V.set_fake_mode(
+                detect_fake_mode([n.meta.get("val") for n in gm.graph.nodes])
+            ):
+                reinplace_inplaceable_ops_core(
+                    gm.graph, rewire_auto_functionalized_outputs=True
+                )
+                decompose_auto_functionalized(gm.graph)
+            self._assert_graph_matches(gm, f, inputs)
+            expected, actual = saved
+            self.assertEqual(actual, expected)
+        finally:
+            handle.destroy()
 
     @parametrize("alias_source", [False, True])
     def test_input_view_aliased_copyback_keeps_functional(self, alias_source):

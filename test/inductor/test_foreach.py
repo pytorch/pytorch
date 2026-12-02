@@ -1190,7 +1190,7 @@ class ForeachTests(TestCase):
         self.assertEqual(eager_inputs, compiled_inputs)
         for output, original in zip(out_compiled, compiled_inputs[:3], strict=True):
             self.assertTrue(torch._C._is_alias_of(output, original))
-        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 5)
 
     @requires_gpu
     @torch._inductor.config.patch("combo_kernel_allow_mixed_sizes", 1)

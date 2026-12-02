@@ -119,9 +119,6 @@ class _Missing:
     def __repr__(self) -> str:
         return f"_Missing({self._reason})"
 
-    def __str__(self) -> str:
-        return f"_Missing({self._reason})"
-
     # Sometimes _Missing object is used as the callable with functools.partial,
     # so we add a dummy __call__ here to bypass TypeError from partial().
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -608,12 +605,12 @@ class SourceInfo:
         )
 
     def check_unchanged(self) -> None:
-        for code in self.inlined_sources:
-            m = importlib.import_module(code.module)
-            checksum = _hash_sourcelines(m, code.firstlineno, code.lastlineno)
-            if checksum != code.checksum:
+        for inlined in self.inlined_sources:
+            m = importlib.import_module(inlined.module)
+            checksum = _hash_sourcelines(m, inlined.firstlineno, inlined.lastlineno)
+            if checksum != inlined.checksum:
                 raise RuntimeError(
-                    f"Source code changes detected for {code.module} (line {code.firstlineno} - line {code.lastlineno})"
+                    f"Source code changes detected for {inlined.module} (line {inlined.firstlineno} - line {inlined.lastlineno})"
                 )
 
 
@@ -806,7 +803,6 @@ def _get_code_source(
 
     def _find_code_source(obj: Any) -> str | None:
         nonlocal toplevel
-        nonlocal seen
         if obj in seen:
             return None
 
@@ -934,23 +930,25 @@ class SystemInfo:
         gpu_name, toolkit_version = None, None
         gpu_arch, gpu_sm_count = None, None
         for device_type in cls.CHECK_GPUS:
-            if getattr(torch, device_type).is_available():
-                try:
-                    gpu_name = getattr(torch, device_type).get_device_name()
-                    toolkit_version = getattr(torch.version, device_type)
-                    if device_type == "cuda":
-                        interface = get_interface_for_device(device_type)
-                        gpu_arch, gpu_sm_count = (
-                            interface.get_compute_capability(),
-                            interface.get_multi_processor_count(),
-                        )
-                    break
-                except Exception:
-                    logger.debug(
-                        "Could not read the %s device's info for SystemInfo",
-                        device_type,
-                        exc_info=True,
+            device_module = getattr(torch, device_type)
+            if not device_module.is_available():
+                continue
+            try:
+                gpu_name = device_module.get_device_name()
+                toolkit_version = getattr(torch.version, device_type)
+                if device_type == "cuda":
+                    interface = get_interface_for_device(device_type)
+                    gpu_arch, gpu_sm_count = (
+                        interface.get_compute_capability(),
+                        interface.get_multi_processor_count(),
                     )
+                break
+            except Exception:
+                logger.debug(
+                    "Could not read the %s device's info for SystemInfo",
+                    device_type,
+                    exc_info=True,
+                )
 
         return cls(
             python_version=platform.python_version(),
@@ -1055,8 +1053,7 @@ class _DynamoCacheEntry:
 
     def check_versions(self) -> None:
         """Check if the current system is compatible with the system used to create this cache entry."""
-        current_system_info = SystemInfo.current()
-        self.system_info.check_compatibility(current_system_info, self.device_type)
+        self.system_info.check_compatibility(SystemInfo.current(), self.device_type)
 
     def debug_info(self) -> dict[str, Any]:
         if len(self.codes) == 0:
@@ -1107,35 +1104,30 @@ class PrecompileCacheEntry:
 
         for code in cache_entry.codes:
             for backend_id in code.backend_ids:
-                if backend_id not in backends:
-                    logger.warning("Backend not found")
-                    debug_str = json.dumps(
-                        {
-                            "entry": cache_entry.debug_info(),
-                            "missing_backend": backend_id,
-                        }
-                    )
-                    torch._logging.trace_structured(
-                        "artifact",
-                        metadata_fn=lambda: {
-                            "name": "dynamo_cache_bypass",
-                            "encoding": "json",
-                        },
-                        payload_fn=lambda: debug_str,
-                        expect_trace_id=False,
-                    )
-                    code.bypassed = True
-                    break
-                else:
+                if backend_id in backends:
                     backend_content[backend_id] = backends[backend_id]
+                    continue
+                logger.warning("Backend not found")
+                debug_str = json.dumps(
+                    {"entry": cache_entry.debug_info(), "missing_backend": backend_id}
+                )
+                torch._logging.trace_structured(
+                    "artifact",
+                    metadata_fn=lambda: {
+                        "name": "dynamo_cache_bypass",
+                        "encoding": "json",
+                    },
+                    payload_fn=lambda: debug_str,
+                    expect_trace_id=False,
+                )
+                code.bypassed = True
+                break
 
         return PrecompileCacheEntry(dynamo=cache_entry, backends=backend_content)
 
 
 def _hash_source(source: str) -> str:
-    sha256_hash = hashlib.sha256()
-    sha256_hash.update(source.encode())
-    return sha256_hash.hexdigest()
+    return hashlib.sha256(source.encode()).hexdigest()
 
 
 def _get_sourcelines(
@@ -1148,9 +1140,9 @@ def _hash_sourcelines(m: types.ModuleType, firstlineno: int, lastlineno: int) ->
     return _hash_source("".join(_get_sourcelines(m, firstlineno, lastlineno)))
 
 
-def _compile_frame_context(
-    code: types.CodeType,
-) -> contextlib.AbstractContextManager[None]:
+# pyrefly: ignore [deprecated]
+@contextlib.contextmanager
+def _compile_frame_context(code: types.CodeType) -> Iterator[None]:
     from torch._dynamo.convert_frame import get_compile_id, log_dynamo_start
     from torch._guards import compile_context, CompileContext
 
@@ -1159,30 +1151,25 @@ def _compile_frame_context(
     # under the same cache entry, so we don't have recompile ids
     # i.e. If cold start had 0/0, 0/1, 1/0, 1/1, these would be
     # collapsed into 0/0, 1/0 on warm.
-    # pyrefly: ignore [deprecated]
-    @contextlib.contextmanager
-    def _ctx() -> Iterator[None]:
-        increment_frame()
-        compile_id = get_compile_id(frame_state={})
-        with (
-            compile_context(CompileContext(compile_id)),
-            dynamo_timed(
-                "_compile.compile_inner",
-                phase_name="entire_frame_compile",
-                dynamo_compile_column_us="dynamo_cumulative_compile_time_us",
-                # TODO: save all relevant compilation metrics
-                metadata={
-                    "frame_key": str(torch._dynamo.utils.curr_frame),
-                    "co_name": code.co_name,
-                    "co_filename": code.co_filename,
-                    "co_firstlineno": code.co_firstlineno,
-                },
-            ),
-        ):
-            log_dynamo_start(code)
-            yield
-
-    return _ctx()
+    increment_frame()
+    compile_id = get_compile_id(frame_state={})
+    with (
+        compile_context(CompileContext(compile_id)),
+        dynamo_timed(
+            "_compile.compile_inner",
+            phase_name="entire_frame_compile",
+            dynamo_compile_column_us="dynamo_cumulative_compile_time_us",
+            # TODO: save all relevant compilation metrics
+            metadata={
+                "frame_key": str(torch._dynamo.utils.curr_frame),
+                "co_name": code.co_name,
+                "co_filename": code.co_filename,
+                "co_firstlineno": code.co_firstlineno,
+            },
+        ),
+    ):
+        log_dynamo_start(code)
+        yield
 
 
 # The skips installed packages hold on each code object, one per package, True
@@ -1333,7 +1320,8 @@ class CompilePackage:
         code_source: str | None = None,
         install_to_global: bool = False,
     ) -> None:
-        if python_code not in self._codes:
+        code = self._codes.get(python_code)
+        if code is None:
             code = _DynamoCodeCacheEntry(
                 python_code=SerializedCode.from_code_object(python_code),
                 python_module=python_module,
@@ -1346,7 +1334,6 @@ class CompilePackage:
             )
             self._codes[python_code] = code
         else:
-            code = self._codes[python_code]
             if code.python_module != python_module:
                 raise AssertionError(
                     f"python_module mismatch: {code.python_module} != {python_module}"
@@ -1744,15 +1731,11 @@ class CompilePackage:
             with context:
                 module = sys.modules[entry.python_module]
                 self._install_import_sources(module, entry.import_sources)
-                target_code = code
                 if entry.install_to_global:
                     self._install_resume_functions(module, code, entry.function_names)
-                if entry.code_source:
-                    target_code = _lookup_code(entry)
+                target_code = _lookup_code(entry) if entry.code_source else code
 
                 if entry.bypassed:
-                    # If the entry is bypassed, do not install backends
-                    # or guarded codes.
                     continue
 
                 input_codes.add(target_code)
@@ -1760,7 +1743,7 @@ class CompilePackage:
 
                 # Dynamo generates empty graph for trivial functions, should just skip them
                 # in these cases.
-                if entry.skip_recursive or len(entry.guarded_codes) == 0:
+                if entry.skip_recursive or not entry.guarded_codes:
                     _update_skip_hold(target_code, entry.skip_recursive, hold=True)
                     self._skipped_codes.append((target_code, entry.skip_recursive))
 
@@ -1785,12 +1768,8 @@ class CompilePackage:
     def source_id_from_fn(fn: Callable[..., Any]) -> str:
         from .eval_frame import innermost_fn
 
-        innermost_fn_ = innermost_fn(fn)
-
-        sha256_hash = hashlib.sha256()
-        sha256_hash.update(innermost_fn_.__qualname__.encode())
-        sha256_hash.update(str(innermost_fn_.__code__.co_firstlineno).encode())
-        return sha256_hash.hexdigest()
+        inner = innermost_fn(fn)
+        return _hash_source(f"{inner.__qualname__}{inner.__code__.co_firstlineno}")
 
 
 _Backends = dict[_BackendId, Any]
@@ -1841,15 +1820,14 @@ class DynamoStore(abc.ABC):
         Abstract method to write dynamo cache entry and backends to storage.
 
         Args:
-            dynamo: The dynamo cache entry to write
-            backends: Dictionary of backend content to write
+            cache_entry: The dynamo cache entry and the backend artifacts it names
             path: Path or key to identify where to write the data
         """
         ...
 
     def save_cache_entry(self, cache_entry: _DynamoCacheEntry, key: str) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Saves a cache entry under key. Grabs its backends from PrecompileContext.
         """
         from torch._dynamo.precompile_context import (
             BackendCacheArtifact,
@@ -1869,13 +1847,11 @@ class DynamoStore(abc.ABC):
                 )
             backend_content[backend_id] = serialized_backend
 
-        entry = PrecompileCacheEntry(cache_entry, backend_content)
-
-        self.write(entry, key)
+        self.write(PrecompileCacheEntry(cache_entry, backend_content), key)
 
     def save_package(self, package: CompilePackage, key: str) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Records a package to PrecompileContext and saves its cache entry under key.
         """
         self.save_cache_entry(self.record_package(package), key)
 
@@ -1888,7 +1864,7 @@ class DynamoStore(abc.ABC):
             path: Path or key to identify where to read the data from
 
         Returns:
-            A tuple containing (dynamo_cache_entry, backend_content)
+            The PrecompileCacheEntry written under path
         """
         ...
 
@@ -1912,7 +1888,8 @@ class DynamoStore(abc.ABC):
         self, fn: Any, key: str
     ) -> tuple[CompilePackage, dict[_BackendId, Any]]:
         """
-        Loads a package from a given path and returns it plus a list of deserialized backends
+        Loads the cache entry under key into a package, and returns it plus the
+        backend artifacts to pass to its install()
         """
         entry = self.load_cache_entry(key)
         package = CompilePackage(fn, entry.dynamo)
@@ -1944,10 +1921,10 @@ class InMemoryDynamoStore(DynamoStore):
         """
         Read dynamo cache entry and backends from memory.
         """
-        if path not in self.packages:
+        entry = self.packages.get(path)
+        if entry is None:
             raise RuntimeError(f"No package found with key {path}")
-
-        return self.packages[path]
+        return entry
 
 
 class DiskDynamoStore(DynamoStore):
@@ -1975,8 +1952,9 @@ class DiskDynamoStore(DynamoStore):
         """
         Clear all CompilePackages from disk.
         """
-        if self.path_prefix():
-            shutil.rmtree(self.path_prefix(), ignore_errors=True)
+        prefix = self.path_prefix()
+        if prefix:
+            shutil.rmtree(prefix, ignore_errors=True)
 
     def write(
         self,
@@ -2025,7 +2003,7 @@ class DiskDynamoCache(DiskDynamoStore):
 
     def save(self, package: CompilePackage) -> None:
         """
-        Saves a package to a given path. Grabs backends from PrecompileContext.
+        Saves a package under its source id. Grabs backends from PrecompileContext.
         """
         key = package.source_id
         logger.info("Saving CompilePackage for %s", key)
@@ -2033,7 +2011,8 @@ class DiskDynamoCache(DiskDynamoStore):
 
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
-        Loads a package from a given path and returns it plus a list of deserialized backends
+        Loads the cache entry saved under fn's source id, or returns None if there
+        is none or it fails to load
         """
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)

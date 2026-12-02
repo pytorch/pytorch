@@ -34,6 +34,7 @@ from torch._inductor.lowering import (
     inplaceable_foreach_ops as inplaceable_foreach_ops_lowerings,
 )
 from torch._inductor.virtualized import V
+from torch._library.utils import get_layout_constraint_tag
 from torch._prims_common import is_contiguous_or_false
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import (
@@ -968,13 +969,13 @@ def reinplace_inplaceable_ops_core(
                 return True
         return False
 
-    def writes_storage(node, storage):
+    def writes_to_storages(node, storages):
         if node.target is torch.ops.higher_order.control_deps:
             subgraph_attr = cast(torch.fx.Node, node.args[1])
             subgraph = getattr(fake_tensor_updater.gm, cast(str, subgraph_attr.target))
-            return storage in get_mutated_storages(subgraph)
+            return not storages.isdisjoint(get_mutated_storages(subgraph))
         return any(
-            storage in (node_to_storage_ids.get(written) or ())
+            not storages.isdisjoint(node_to_storage_ids.get(written) or ())
             for written in get_mutated_input_nodes(node)
         )
 
@@ -1035,7 +1036,13 @@ def reinplace_inplaceable_ops_core(
                     and user.target is not operator.getitem
                     and (
                         not isinstance(user.target, torch._ops.OpOverload)
-                        or user.target.namespace not in ("aten", "prims")
+                        or (
+                            user.target.namespace not in ("aten", "prims")
+                            and get_layout_constraint_tag(
+                                user.target, with_default=False
+                            )
+                            is not torch.Tag.flexible_layout
+                        )
                     )
                     and not _is_control_deps_ordering_only_use(user, alias)
                 )
@@ -1073,9 +1080,12 @@ def reinplace_inplaceable_ops_core(
         return True
 
     def can_inplace(node, mutated_arg):
-        def may_overlap(tensors) -> bool:
+        def may_overlap(lhs, rhs) -> bool:
+            # The overlap helper compares offsets in elements.
+            if lhs.element_size() != rhs.element_size():
+                return True
             try:
-                return bool(compute_overlapping_tensors(tensors))
+                return bool(compute_overlapping_tensors([lhs, rhs]))
             except GuardOnDataDependentSymNode:
                 return True
 
@@ -1086,7 +1096,22 @@ def reinplace_inplaceable_ops_core(
         ) != len(mutated_args):
             return False
 
-        for mutated_arg in mutated_args:
+        wrapped = node.target is torch.ops.higher_order.with_effects
+        target = node.args[1] if wrapped else node.target
+        coalesced_results = None
+        if is_tensor_list and target in inplaceable_collective_ops:
+            outputs = node.meta.get("val")
+            if wrapped:
+                if not isinstance(outputs, tuple) or len(outputs) != 2:
+                    return False
+                outputs = outputs[1]
+            if not isinstance(outputs, (list, tuple)) or len(outputs) != len(
+                mutated_args
+            ):
+                return False
+            coalesced_results = outputs
+
+        for index, mutated_arg in enumerate(mutated_args):
             result_nodes = []
             mutated_storage = get_node_storage(mutated_arg)
             if mutated_storage is None:
@@ -1103,7 +1128,7 @@ def reinplace_inplaceable_ops_core(
                 for view in get_storage_aliases([mutated_arg], input_storages)
                 if node_to_storage_ids.get(view) is None
                 or any(
-                    may_overlap([tensor, value])
+                    may_overlap(tensor, value)
                     for value in pytree.tree_leaves(view.meta.get("val"))
                     if isinstance(value, torch.Tensor)
                     and get_storage(value) == mutated_storage
@@ -1195,11 +1220,14 @@ def reinplace_inplaceable_ops_core(
                 ):
                     return False
 
-            layout_roots = result_nodes or [node]
+            layout_values = (
+                coalesced_results[index]
+                if coalesced_results is not None
+                else [root.meta.get("val") for root in result_nodes or [node]]
+            )
             if any(
                 not result_views_preserve_layout(result, mutated_arg)
-                for root in layout_roots
-                for result in pytree.tree_leaves(root.meta.get("val"))
+                for result in pytree.tree_leaves(layout_values)
                 if isinstance(result, torch.Tensor) and torch._C._has_storage(result)
             ):
                 return False
@@ -1220,7 +1248,62 @@ def reinplace_inplaceable_ops_core(
                     for storage in (node_to_storage_ids[result] or ())
                 )
             )
+            if coalesced_results is not None:
+                result = coalesced_results[index]
+                if not isinstance(result, torch.Tensor) or not torch._C._has_storage(
+                    result
+                ):
+                    return False
+                result_storage = get_storage(result)
+                result_storages = OrderedSet([result_storage])
+                # Fake wait_tensor values use fresh storage, but lowering
+                # forwards the collective buffer.
+                for alias in storage_to_nodes.get(result_storage, ()):
+                    if get_node_storage(alias) != result_storage:
+                        continue
+                    for user in alias.users:
+                        if (
+                            user.target
+                            is torch.ops._c10d_functional.wait_tensor.default
+                        ):
+                            storage = get_node_storage(user)
+                            if storage is None:
+                                return False
+                            result_storages.add(storage)
             result_views = get_storage_aliases(result_roots, result_storages)
+            if overwrite_source_storage is not None and result_storages is None:
+                return False
+            # Check users of results that would acquire the input's storage.
+            if result_views and any(
+                alias.op in ("placeholder", "get_attr")
+                for alias in storage_to_nodes[mutated_storage]
+            ):
+                separate_storages = (
+                    None
+                    if result_storages is None
+                    else result_storages - input_storages
+                )
+                restored_at = node_order[copy_node if copy_node is not None else node]
+                for alias in result_views:
+                    storages = node_to_storage_ids.get(alias)
+                    if (
+                        separate_storages is not None
+                        and storages is not None
+                        and separate_storages.isdisjoint(storages)
+                    ):
+                        continue
+                    if any(
+                        user.op == "output"
+                        or user.target is torch.ops.higher_order.with_effects
+                        or (
+                            node_order[user] > restored_at
+                            and separate_storages is not None
+                            and writes_to_storages(user, separate_storages)
+                        )
+                        for user in alias.users
+                    ):
+                        return False
+
             preserved_copyback_storage = None
             for result in result_roots:
                 if (
@@ -1231,16 +1314,6 @@ def reinplace_inplaceable_ops_core(
                     # The copy reads this result, so the replacement must keep its layout.
                     if not _is_layout_preserving_view_copy_back(
                         mutated_arg_base, copy_node.args[1], mutated_arg, result
-                    ):
-                        return False
-                    # The copy preserves values here, but a returned result must
-                    # stay independent of subsequent writes to the input.
-                    if any(
-                        user.op == "output"
-                        for alias in result_views
-                        if (storages := node_to_storage_ids.get(alias)) is None
-                        or overwrite_source_storage in storages
-                        for user in alias.users
                     ):
                         return False
                     preserved_copyback_storage = overwrite_source_storage
@@ -1276,8 +1349,8 @@ def reinplace_inplaceable_ops_core(
                         and protected is not None
                     ):
                         protected = protected - OrderedSet([preserved_copyback_storage])
-                    if writes_storage(
-                        mutation, mutated_storage
+                    if writes_to_storages(
+                        mutation, input_storages
                     ) and any_use_of_views_after_node(
                         mutation,
                         result_views,
@@ -1756,7 +1829,12 @@ def reinplace_inplaceable_ops_core(
                         mutated_tensors_flat.append(arg)
 
                 # Check if all mutated args can be inplaced
-                can_inplace_all = all_can_inplace(node, mutated_tensors_flat)
+                can_inplace_all = all_can_inplace(
+                    node,
+                    output_idx_to_replacement.values()
+                    if inner_op in inplaceable_collective_ops
+                    else mutated_tensors_flat,
+                )
                 output_replacements: dict[torch.fx.Node, torch.fx.Node] = {}
                 can_rewire_outputs = True
                 result_users = (
