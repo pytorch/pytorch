@@ -500,7 +500,12 @@ class MixOrderReduction:
         if V.graph.cpp_wrapper:
             return False
 
-        if not _is_gpu_triton_backend(node1, node2):
+        if not node1.is_gpu() or not node2.is_gpu():
+            return False
+        device = torch.device(node1.get_device().type)  # type: ignore[union-attr]
+        if device.type not in ("cuda", "xpu"):
+            return False
+        if not V.graph.has_feature(device, BackendFeature.MIX_ORDER_REDUCTION):
             return False
         if not node1.is_reduction() or not node2.is_reduction():
             return False
@@ -583,7 +588,11 @@ class MixOrderReduction:
         if MixOrderReduction.is_split_reduction(contiguous_node):
             return False
 
-        return cls.supports_noncontiguous_reductions(other_node)
+        if not cls.supports_noncontiguous_reductions(other_node):
+            return False
+
+        backend = node1.scheduler.get_backend(node1.get_device())
+        return backend.can_fuse_mix_order(node1, node2)
 
     @classmethod
     def are_mix_order_reductions(
@@ -13911,6 +13920,19 @@ class BaseScheduling:  # noqa: docstring_linter
     def can_fuse_reduction_pair(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
+        return True
+
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """
+        Whether this backend's kernels take a pair of reductions with mixed loop
+        orders, given in the caller's order; either may be a fused node or already
+        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
+        after its own checks pass, possibly several times for one pair, so it must
+        answer the same way each time and not mutate state. Nodes fused into the
+        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        """
         return True
 
     def can_fuse_multi_outputs_template(
