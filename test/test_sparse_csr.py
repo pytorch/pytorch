@@ -102,6 +102,16 @@ def _check_cusparse_spgemm_available():
     return not TEST_WITH_ROCM
 
 
+def _check_sampled_addmm_device(device, dtype):
+    if (
+        dtype in (torch.float16, torch.bfloat16)
+        and torch.device(device).type == "cuda"
+        and not TEST_WITH_ROCM
+        and torch.cuda.get_device_capability(device)[0] < 8
+    ):
+        raise unittest.SkipTest("Reduced-precision sampled_addmm tests require CUDA compute capability >= 8.0")
+
+
 _sparse_csr_ops = list(filter(lambda op: op.supports_sparse_csr, op_db))
 _sparse_compressed_ops = list(filter(lambda op: (op.supports_sparse_csr or op.supports_sparse_csc
                                                  or op.supports_sparse_bsr or op.supports_sparse_bsc), op_db))
@@ -2945,9 +2955,7 @@ class TestSparseCSRDevice(TestCase):
     @toleranceOverride({torch.float16: tol(atol=1e-3, rtol=1.6e-2),
                         torch.bfloat16: tol(atol=1e-2, rtol=1.6e-2)})
     def test_sampled_addmm(self, device, dtype):
-        if dtype in (torch.half, torch.bfloat16) and torch.cuda.is_available() and \
-                torch.cuda.get_device_capability()[0] < 8:
-            self.skipTest("cuSPARSE SDDMM fp16/bf16 requires compute capability >= 8.0")
+        _check_sampled_addmm_device(device, dtype)
 
         def run_test(c, a, b, op_a, op_b, *, alpha=None, beta=None):
             if dtype.is_complex:
@@ -3032,9 +3040,7 @@ class TestSparseCSRDevice(TestCase):
     @toleranceOverride({torch.float16: tol(atol=1e-3, rtol=1.6e-2),
                         torch.bfloat16: tol(atol=1e-2, rtol=1.6e-2)})
     def test_sampled_addmm_autograd(self, device, dtype):
-        if dtype in (torch.half, torch.bfloat16) and torch.cuda.is_available() and \
-                torch.cuda.get_device_capability()[0] < 8:
-            self.skipTest("cuSPARSE SDDMM fp16/bf16 requires compute capability >= 8.0")
+        _check_sampled_addmm_device(device, dtype)
 
         from torch.testing._internal.common_methods_invocations import sample_inputs_sparse_sampled_addmm
 
