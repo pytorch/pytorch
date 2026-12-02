@@ -229,7 +229,7 @@ class TestKernelRowTile(TestCase):
             x = torch.randn(64, 512, device=device)
             with torch.cuda.device(x.device):
                 (out,) = rt.reduce_row_tile(
-                    trait, "bydevice", x, [torch.float32], order="linear"
+                    trait, "bydevice", x, [torch.float32], order="unordered"
                 )
             torch.testing.assert_close(
                 out, x.double().sum(dim=1).float(), atol=1e-5, rtol=1e-5
@@ -244,7 +244,7 @@ class TestKernelRowTile(TestCase):
         trait = T.SumOps(acc=cutlass.Float32)
         x = torch.randn(64, 512, device="cuda")
         out = torch.empty(64, device="cuda")
-        (got,) = rt.reduce_row_tile(trait, "bykey", x, [torch.float32], order="linear")
+        (got,) = rt.reduce_row_tile(trait, "bykey", x, [out.dtype], order="unordered")
         self.assertTrue(rt.reduce_row_itree(trait, "bykey", x, out))
         for result in (got, out):
             torch.testing.assert_close(
@@ -265,7 +265,7 @@ class TestKernelRowTile(TestCase):
         before = set(rt._CACHE)
         with torch.cuda.device(0):
             with self.assertRaisesRegex(AssertionError, "is current"):
-                rt.reduce_row_tile(trait, "off", x, [torch.float32], order="linear")
+                rt.reduce_row_tile(trait, "off", x, [torch.float32], order="unordered")
             with self.assertRaisesRegex(AssertionError, "is current"):
                 rt.reduce_row_itree(trait, "off", x, out)
         self.assertEqual(set(rt._CACHE), before)
@@ -795,7 +795,7 @@ class TestKernelRowTile(TestCase):
             "ragged_vector",
             x,
             [out],
-            order="linear",
+            order="unordered",
             ragged_vector=True,
         )
         self.assertEqual(got, x.double().sum(dim=1).to(out), atol=0, rtol=0)
@@ -919,7 +919,7 @@ class TestKernelRowTile(TestCase):
         trait = T.SumOps(acc=cutlass.Float32)
         # A whole width: the contract holds for every N, not only ragged ones.
         x = torch.randn(64, 32, device="cuda")
-        with self.assertRaisesRegex(ValueError, "require the linear order"):
+        with self.assertRaisesRegex(ValueError, "reject the inner-tree order"):
             rt.reduce_row_tile(
                 trait,
                 "ragged_itree",
@@ -943,7 +943,7 @@ class TestKernelRowTile(TestCase):
         "axis,n,kwargs,msg",
         (
             ("col", 4095, {"vec": 8}, "require the row axis"),
-            ("row", 4095, {"order": "inner_tree"}, "require the linear order"),
+            ("row", 4095, {"order": "inner_tree"}, "reject the inner-tree order"),
             ("row", 4095, {"use_tma": True}, "cannot use TMA"),
             ("row", 4095, {"combine": True}, "cannot combine partials"),
             ("row", 0, {}, "nonempty rows"),
