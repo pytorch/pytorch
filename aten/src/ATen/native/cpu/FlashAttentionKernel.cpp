@@ -356,14 +356,30 @@ inline PackedScratch& packed_scratch() {
   return scratch;
 }
 
-// Grow-only. Callers index these by hand, so a flat allocation is enough.
+// Per-buffer bound on what a calling thread retains; larger requests are served
+// for one call and freed with it.
+constexpr int64_t kPackedScratchCapBytes = 64 * 1024 * 1024;
+
+// Geometric below the cap, so a KV cache growing each call does not reallocate
+// each call. The result owns its storage either way, so the caller must keep it
+// alive for the whole kernel. Callers index by hand, so a flat buffer is enough;
+// note its numel is the capacity, not the requested size.
 template <typename scalar_t>
-inline scalar_t* reserve_scratch(at::Tensor& buf, int64_t numel) {
+inline at::Tensor reserve_scratch(at::Tensor& buf, int64_t numel) {
   constexpr auto dtype = c10::CppTypeToScalarType<scalar_t>::value;
-  if (!buf.defined() || buf.numel() < numel || buf.scalar_type() != dtype) {
-    buf = at::empty({numel}, dtype);
+  constexpr int64_t cap_elems = kPackedScratchCapBytes / sizeof(scalar_t);
+  if (numel > cap_elems) {
+    return at::empty({numel}, dtype);
   }
-  return buf.data_ptr<scalar_t>();
+  if (!buf.defined() || buf.numel() < numel || buf.scalar_type() != dtype) {
+    int64_t grown = buf.defined() && buf.scalar_type() == dtype
+        ? std::min(cap_elems, std::max(numel, buf.numel() + buf.numel() / 2))
+        : numel;
+    // Assigning at::empty directly would hold the old and new buffers at once.
+    buf.reset();
+    buf = at::empty({grown}, dtype);
+  }
+  return buf;
 }
 
 template <typename scalar_t, typename mask_t, int64_t q_split_size, int64_t kv_split_size, bool with_pack=false>
@@ -511,22 +527,29 @@ void cpu_flash_attention(
   scalar_t* query_padding_ptr = nullptr;
   int64_t kv_padding_size = (kvSize - 1) / kvSplitSize * ekvSplitSize + ekvTail;
   PackedScratch& scratch = packed_scratch();
+  // Hold the reorder buffers for the whole kernel: the pointers above are read
+  // by both parallel_for loops below.
+  at::Tensor key_buf, value_buf, query_buf, transpose_buf;
   if (need_pack) {
-    key_reorder_ptr = reserve_scratch<scalar_t>(
+    key_buf = reserve_scratch<scalar_t>(
       scratch.key_reorder, batchSize * kv_num_head * eheadSize * kvSize);
-    value_reorder_ptr = reserve_scratch<scalar_t>(
+    value_buf = reserve_scratch<scalar_t>(
       scratch.value_reorder, batchSize * kv_num_head * kv_padding_size * headSize);
+    key_reorder_ptr = key_buf.data_ptr<scalar_t>();
+    value_reorder_ptr = value_buf.data_ptr<scalar_t>();
   }
 
   if (!headSize_even && need_pack) {
-    query_padding_ptr = reserve_scratch<scalar_t>(
+    query_buf = reserve_scratch<scalar_t>(
       scratch.query_padding, num_thread * qSplitSize * eheadSize);
+    query_padding_ptr = query_buf.data_ptr<scalar_t>();
   }
 
   // Reorder K, V
   if (need_pack) {
-    scalar_t* transpose_buffer_ptr = reserve_scratch<scalar_t>(
+    transpose_buf = reserve_scratch<scalar_t>(
       scratch.transpose, num_thread * kvSplitSize * headSize);
+    scalar_t* transpose_buffer_ptr = transpose_buf.data_ptr<scalar_t>();
     at::parallel_for(0, batchSize * kv_num_head * kvSlice, 1, [&](int64_t begin, int64_t end) {
         int ompIdx = at::get_thread_num();
         int64_t i = 0, kv_j = 0, l = 0, n = 0;
