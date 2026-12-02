@@ -2720,6 +2720,13 @@ class triton:
     # descriptor flavor only. Pointwise/reduction kernels additionally require
     # use_tensor_descriptor and assume_aligned_inputs; GEMM templates do not.
     enable_host_side_tma = os.environ.get("ENABLE_HOST_SIDE_TMA", "0") == "1"
+    # Use host-side TMA descriptors for the Blackwell persistent GEMM templates
+    # in graphs compiled for CUDA graphs, even if enable_host_side_tma is off.
+    # Under CUDA graphs the descriptors are kernel params baked in at capture, so
+    # replay pays no host cost and the kernel skips device-side descriptor setup.
+    host_side_tma_with_cudagraphs = (
+        os.environ.get("TORCHINDUCTOR_HOST_SIDE_TMA_WITH_CUDAGRAPHS", "1") == "1"
+    )
 
     # Expand the Blackwell GEMM search space with Meta Triton autoWS knobs
     # (no-op on archs/Triton builds without meta-WS).
