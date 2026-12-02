@@ -428,7 +428,7 @@ def transform_args(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
     *,
-    preserve_cpu_scalar_dtype: bool = False,
+    preserve_cpu_scalar_dtype: Sequence[int] = (),
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -483,9 +483,7 @@ def transform_args(
             else:
                 return arg
 
-        args = [
-            promote(a, preserve_cpu_scalar_dtype and i == 1) for i, a in enumerate(args)
-        ]
+        args = [promote(a, i in preserve_cpu_scalar_dtype) for i, a in enumerate(args)]
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
@@ -1624,7 +1622,7 @@ def round(x):
 
 @register_lowering(aten.round.decimals)
 def round_decimals(x, decimals=0):
-    if not is_strict_cuda_triton(x.get_device()):
+    if not is_strict_cuda_triton(x.get_device()) or not is_float_dtype(x.get_dtype()):
         return fallback_handler(aten.round.decimals, add_to_fallback_set=False)(
             x, decimals=decimals
         )
@@ -8747,6 +8745,15 @@ def pow(a, b):
             return result
 
         return make_pointwise(scalar_power, force_output_cast=True)(a, b)
+    if (
+        isinstance(b, float)
+        and b not in (0.5, -0.5, -1.0)
+        and is_float_dtype(a.get_dtype())
+        and is_strict_cuda_triton(a.get_device())
+    ):
+        # Eager rounds other exponents to scalar_t, then specializes 2, 3 and -2.
+        b = torch.tensor(b, dtype=a.get_dtype()).item()
+        return pow(a, int(b)) if b in (2.0, 3.0, -2.0) else pow_native(a, b)
     if isinstance(b, float) and b.is_integer():
         return pow(a, int(b))
     elif isinstance(b, float) and b == 0.5:
@@ -9049,7 +9056,7 @@ def div_mode(a, b, rounding_mode=None):
         True,
         ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
         False,
-        preserve_cpu_scalar_dtype=_strict_div_dtype(a, b) is not None,
+        preserve_cpu_scalar_dtype=(1,) if _strict_div_dtype(a, b) is not None else (),
     )
     both_integer = is_integer_type(a) and is_integer_type(b)
     both_boolean = is_boolean_type(a) and is_boolean_type(b)
@@ -9675,8 +9682,49 @@ def _cuda_pointwise_prefix_masks(
     return mask(False), mask(True)
 
 
-@register_lowering([aten.mul], broadcast=True)
+def _strict_cpu_scalar_op(a, b, fn):
+    """Eager CUDA mul/add/sub read a CPU 0-dim operand in opmath like a Python scalar,
+    instead of first casting it to the fp16/bf16 result dtype. None if not applicable."""
+    tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
+    if not (
+        any(x.get_device() == torch.device("cpu") and not x.get_size() for x in tensors)
+        and any(is_strict_cuda_triton(x.get_device()) for x in tensors)
+    ):
+        return None
+    promotion = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    dtype = get_promoted_dtype(a, b, type_promotion_kind=promotion)
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    (a, b), _ = transform_args(
+        [a, b], {}, True, promotion, False, preserve_cpu_scalar_dtype=(0, 1)
+    )
+
+    def opmath_fn(x, y):
+        return fn(ops.to_dtype(x, torch.float32), ops.to_dtype(y, torch.float32))
+
+    return make_pointwise(opmath_fn, override_return_dtype=dtype)(a, b)
+
+
+def _strict_cpu_scalar_add(a, b, alpha):
+    def fn(x, y):
+        if alpha in (None, 1):
+            return ops.add(x, y)
+        if isinstance(alpha, sympy.Basic):
+            scale = ops.index_expr(alpha, torch.float32)
+        else:
+            scale = ops.constant(alpha, torch.float32)
+        return ops.fma(y, scale, x)
+
+    return _strict_cpu_scalar_op(a, b, fn)
+
+
+@register_lowering([aten.mul], type_promotion_kind=None)
 def mul(a, b):
+    if (out := _strict_cpu_scalar_op(a, b, ops.mul)) is not None:
+        return out
+    (a, b), _ = transform_args(
+        [a, b], {}, True, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT, False
+    )
     tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
     strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
     if is_boolean_type(a) and is_boolean_type(b):
@@ -9767,10 +9815,9 @@ def div(a, b):
         ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         False,
         # Eager reads a CPU scalar divisor in its own dtype, even for integer dividends.
-        preserve_cpu_scalar_dtype=_strict_div_dtype(
-            a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
-        )
-        is not None,
+        preserve_cpu_scalar_dtype=(1,)
+        if _strict_div_dtype(a, b, ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
+        else (),
     )
     dtype = _strict_div_dtype(a, b)
     if dtype is not None and isinstance(b, (int, float)):
@@ -10223,6 +10270,8 @@ pointwise_add = add
 
 @register_lowering(aten.add.Tensor, type_promotion_kind=None)
 def add(a, b, *, alpha=1):
+    if (out := _strict_cpu_scalar_add(a, b, alpha)) is not None:
+        return out
     if (
         isinstance(a, TensorBox)
         and isinstance(b, TensorBox)
@@ -10537,6 +10586,9 @@ _sub_default = register_pointwise(
 
 @register_lowering(aten.sub.Tensor, type_promotion_kind=None)
 def sub(a, b, *, alpha=None):
+    negated = -1 if alpha is None else -alpha
+    if (out := _strict_cpu_scalar_add(a, b, negated)) is not None:
+        return out
     if alpha not in (None, 1) and any(
         isinstance(x, TensorBox) and is_strict_cuda_triton(x.get_device())
         for x in (a, b)
