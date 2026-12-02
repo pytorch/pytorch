@@ -8,7 +8,6 @@ An aot_dispatch_* function:
 - Returns the wrapped callable and metadata.
 """
 
-import contextvars
 import copy
 import dataclasses
 import functools
@@ -1023,13 +1022,12 @@ def run_joint_graph_passes_on_hops(
             canonicalize_names = _has_source_canonicalized_dynamo_inputs(aot_config)
             if canonicalize_names:
                 _canonicalize_joint_graph(joint_hop_gm)
-            with _enable_joint_graph_name_canonicalization(canonicalize_names):
-                new_fw_hop_gm, new_bw_hop_gm = partition_fn(
-                    joint_hop_gm,
-                    [],
-                    num_fwd_outputs=num_fw_outputs,
-                    static_lifetime_input_indices=static_lifetime_input_indices,
-                )
+            new_fw_hop_gm, new_bw_hop_gm = partition_fn(
+                joint_hop_gm,
+                [],
+                num_fwd_outputs=num_fw_outputs,
+                static_lifetime_input_indices=static_lifetime_input_indices,
+            )
         except Exception as e:
             if used_hop_custom_partition:
                 raise RuntimeError(
@@ -2013,15 +2011,14 @@ def _partition_joint_graph_into_fw_bw(
     if canonicalize_names:
         _canonicalize_joint_graph(fx_g)
 
-    with _enable_joint_graph_name_canonicalization(canonicalize_names):
-        # fx_g's primals are the unwrapped inputs, whose static positions are in
-        # inner_meta.
-        fw_module, bw_module = partition_fn(
-            fx_g,
-            joint_inputs,
-            num_fwd_outputs=num_inner_fwd_outputs,
-            static_lifetime_input_indices=inner_meta.static_input_indices,
-        )
+    # fx_g's primals are the unwrapped inputs, whose static positions are in
+    # inner_meta.
+    fw_module, bw_module = partition_fn(
+        fx_g,
+        joint_inputs,
+        num_fwd_outputs=num_inner_fwd_outputs,
+        static_lifetime_input_indices=inner_meta.static_input_indices,
+    )
 
     rng_states = [
         n
@@ -2069,37 +2066,24 @@ def _joint_graph_downstream_hashes(
     return hashes
 
 
-_joint_graph_name_canonicalization_enabled = contextvars.ContextVar(
-    "joint_graph_name_canonicalization_enabled", default=False
-)
-
-
-@contextmanager
-def _enable_joint_graph_name_canonicalization(
-    enabled: bool,
-) -> Generator[None, None, None]:
-    token = _joint_graph_name_canonicalization_enabled.set(enabled)
-    try:
-        yield
-    finally:
-        _joint_graph_name_canonicalization_enabled.reset(token)
-
-
-def _is_joint_graph_name_canonicalization_enabled() -> bool:
-    return _joint_graph_name_canonicalization_enabled.get()
-
-
 def _maybe_canonicalize_joint_graph_for_sync(graph: torch.fx.Graph) -> None:
-    if not _is_joint_graph_name_canonicalization_enabled():
+    if not torch._functorch.config._sync_decision_cross_ranks:
+        return
+    if (
+        torch._dynamo.compiled_autograd.in_compiled_autograd_region
+        or torch.compiler.is_exporting()
+    ):
         return
     owning_module = graph.owning_module
-    if not isinstance(owning_module, torch.fx.GraphModule):
+    if owning_module is not None and not isinstance(
+        owning_module, torch.fx.GraphModule
+    ):
         raise AssertionError("expected the joint graph to have an owning GraphModule")
-    _canonicalize_joint_graph(owning_module)
+    _canonicalize_joint_graph(graph)
 
 
-def _canonicalize_joint_graph(fx_g: torch.fx.GraphModule) -> None:
-    """Canonicalize final joint-graph order and raw node identity.
+def _canonicalize_joint_graph(fx_g: torch.fx.GraphModule | torch.fx.Graph) -> None:
+    """Canonicalize final joint-graph raw node identity.
 
     A name-only pass uses the unconstrained dataflow order so independent
     compute on opposite sides of a barrier receives the same identity on every
@@ -2114,7 +2098,7 @@ def _canonicalize_joint_graph(fx_g: torch.fx.GraphModule) -> None:
         _stable_target_str,
     )
 
-    graph = fx_g.graph
+    graph = fx_g if isinstance(fx_g, torch.fx.Graph) else fx_g.graph
     downstream_hashes = _joint_graph_downstream_hashes(graph)
     placeholder_ordinals = {
         node: ordinal for ordinal, node in enumerate(graph.find_nodes(op="placeholder"))
@@ -2161,14 +2145,15 @@ def _canonicalize_joint_graph(fx_g: torch.fx.GraphModule) -> None:
     _canonicalize_graph_node_names(
         graph, canonical_key, skip_rename_ops=skip_placeholders
     )
-    fx_g.recompile()
+    owning_module = graph.owning_module
+    if isinstance(owning_module, torch.fx.GraphModule):
+        owning_module.recompile()
 
 
 def _has_source_canonicalized_dynamo_inputs(aot_config: AOTConfig) -> bool:
     sources = aot_config.aot_autograd_arg_pos_to_source
     if (
-        not torch._dynamo.config.canonicalize_output_graph_node_order
-        or not torch._functorch.config._sync_decision_cross_ranks
+        not torch._functorch.config._sync_decision_cross_ranks
         or torch._dynamo.compiled_autograd.in_compiled_autograd_region
         or aot_config.is_export
         or sources is None
