@@ -163,11 +163,13 @@ class Storage(Protocol):
     descriptor carries the unguessable secret of a live storage registration on
     the transport that created it. Backends must use the secret to select the
     local registration, take the target, memory type and bounds only from that
-    registration, and reject descriptors naming a storage memory type they
-    support without a live local secret. Storage descriptors report the local peer and are
-    exempt from the connected-peer check. Descriptors are bearer tokens: anyone
-    who can submit one to the registering transport can use it, so never send
-    them to peers.
+    registration, and reject every ``"FILE"``, ``"OBJ"`` or ``"BLOCK"``
+    descriptor without a live local secret. Storage descriptors name the
+    registering transport as their peer. Only a descriptor whose secret selects
+    a live local registration is exempt from the connected-peer check; other
+    descriptors naming the local peer are not. Descriptors are bearer tokens:
+    anyone who can submit one to the registering transport can use it, so never
+    send them to peers.
     """
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
@@ -447,6 +449,20 @@ class Transport(ABC):
         Exchange its remote-buffer descriptor with peers before remote access.
         """
 
+    def unregister_memory(
+        self, memory: Memory, *, timeout: float | None = None
+    ) -> None:
+        """Unregister memory after coordinating with peers to stop remote access.
+
+        Wait for locally submitted transfers using this registration first.
+        Reused registrations share one lifetime: unregistering any handle
+        invalidates all aliases, existing views, and exported descriptors.
+        Register the tensor again and exchange fresh descriptors before reuse.
+        Repeating unregistration on the same handle is a no-op while open.
+        Backends without this operation raise ``NotImplementedError``.
+        """
+        raise NotImplementedError("transport does not support memory unregistration")
+
     def register_storage(
         self,
         memory_type: str,
@@ -461,11 +477,12 @@ class Transport(ABC):
         ``"OBJ"`` with an object key, or ``"BLOCK"`` with a block device id.
         ``write`` stores a registered local view at the storage descriptor's
         byte offset and ``read`` loads from it. Backends must reject
-        notifications on storage transfers. Keep a file descriptor open until
-        the storage is released with ``unregister_storage``. Backends raise
-        ``ValueError`` for memory types other than these and
-        ``NotImplementedError`` for types the backend or its configuration does
-        not support.
+        notifications on storage transfers with ``ValueError``. Keep a file
+        descriptor open until the storage is released with
+        ``unregister_storage``. Backends check ``memory_type`` first, raising
+        ``ValueError`` for types other than these and ``NotImplementedError``
+        for types the backend or its configuration does not support. Backends
+        without storage support raise ``NotImplementedError`` for every input.
         """
         raise NotImplementedError("transport does not support storage")
 
@@ -479,24 +496,11 @@ class Transport(ABC):
         not replay CUDA graphs that captured them afterwards; a stream or graph
         transfer that runs after unregistration fails and terminates the
         process. The storage and its descriptors become invalid. Repeating
-        unregistration on the same handle is a no-op while open. Backends
-        without storage support raise ``NotImplementedError``.
+        unregistration on the same handle is a no-op while open. Backends raise
+        ``RuntimeError`` while tracked transfers using the storage are pending.
+        Backends without storage support raise ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support storage")
-
-    def unregister_memory(
-        self, memory: Memory, *, timeout: float | None = None
-    ) -> None:
-        """Unregister memory after coordinating with peers to stop remote access.
-
-        Wait for locally submitted transfers using this registration first.
-        Reused registrations share one lifetime: unregistering any handle
-        invalidates all aliases, existing views, and exported descriptors.
-        Register the tensor again and exchange fresh descriptors before reuse.
-        Repeating unregistration on the same handle is a no-op while open.
-        Backends without this operation raise ``NotImplementedError``.
-        """
-        raise NotImplementedError("transport does not support memory unregistration")
 
     @abstractmethod
     def write(
@@ -512,7 +516,7 @@ class Transport(ABC):
 
         A ``notification`` is sent to the destination after the write succeeds;
         the transfer completes once it has been sent. Storage transfers reject
-        notifications.
+        notifications with ``ValueError``.
         """
 
     @abstractmethod
@@ -529,7 +533,7 @@ class Transport(ABC):
 
         A ``notification`` is sent to the source after the read succeeds; the
         transfer completes once it has been sent. Storage transfers reject
-        notifications.
+        notifications with ``ValueError``.
         """
 
     def write_stream(
