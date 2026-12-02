@@ -1,4 +1,5 @@
 # Owner(s): ["oncall: distributed"]
+import os
 import sys
 from contextlib import nullcontext
 from enum import auto, Enum
@@ -14,10 +15,9 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import ShardingStrategy
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.nn.parallel.distributed import DistributedDataParallel as DDP
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import requires_world_size
+from torch.testing._internal.common_distributed import requires_world_size, TEST_SKIPS
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
-    DISTRIBUTED_BACKEND,
     FSDPInitMode,
     FSDPTestContinuous,
     MLP,
@@ -68,15 +68,18 @@ class FSDPCommTestBase(FSDPTestContinuous):
 
     @classmethod
     def backend_str(cls, device=None) -> str:
-        try:
-            resolved = device or cls._resolved_device_type()
-            return dist.get_default_backend_for_device(resolved)
-        except ValueError:
-            # Devices without a registered default backend (e.g. ``hpu`` unless
-            # the vendor extension registers ``hccl`` via ``register_backend``):
-            # fall back to the historical ``common_fsdp`` ``DISTRIBUTED_BACKEND``
-            # ("hccl" on HPU), preserving the pre-refactor behavior.
-            return DISTRIBUTED_BACKEND
+        return dist.get_default_backend_for_device(
+            device or cls._resolved_device_type()
+        )
+
+    @classmethod
+    def _init_pg(cls, rank, world_size, rdvz_file):
+        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
+        device_module = torch.get_device_module(cls._resolved_device_type())
+        if device_module.device_count() < world_size:
+            sys.exit(TEST_SKIPS[f"multi-device-{world_size}"].exit_code)
+        device_module.set_device(rank % device_module.device_count())
+        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
 
     @property
     def world_size(self) -> int:
@@ -109,14 +112,14 @@ class TestCommunication(FSDPCommTestBase):
                 model,
                 self.process_group,
                 **fsdp_kwargs,
-            )
+            ).to(device_type)
         else:
             fsdp_model: FSDP = TransformerWithSharedParams.init(
                 self.process_group,
                 FSDPInitMode.RECURSIVE,
                 DEVICEInitMode.DEVICE_BEFORE,
                 fsdp_kwargs,
-            )
+            ).to(device_type)
         return fsdp_model
 
     def _run_iter(self, fsdp_model, batch, use_no_sync: bool):
