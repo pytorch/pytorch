@@ -448,17 +448,32 @@ class TestCuTeDSLPointwise(TestCase):
         from torch._native.cutedsl.config import POINTWISE_HOST_CACHE_LIMIT
         from torch._native.ops.pointwise import overrides
 
-        for rows in (*range(2, POINTWISE_HOST_CACHE_LIMIT + 3), 2):
-            with _disabled():
-                base = torch.arange(6 * rows, device=device)
-                src = base.view(2, rows, 3).transpose(0, 1)
-                expected = src.contiguous()
-                target = torch.empty_like(expected)
-            self.assertIs(target.copy_(src), target)
-            self.assertEqual(target, expected)
-            self.assertLessEqual(
-                len(overrides._TRANSPOSE_SPECS), POINTWISE_HOST_CACHE_LIMIT
-            )
+        limit = POINTWISE_HOST_CACHE_LIMIT
+        with overrides._TRANSPOSE_SPECS_LOCK:
+            cache = overrides._TRANSPOSE_SPECS
+            saved = cache.copy()
+            cache.clear()
+            try:
+                first = None
+                for i, rows in enumerate((*range(2, limit + 3), 2)):
+                    with _disabled():
+                        base = torch.arange(6 * rows, device=device)
+                        src = base.view(2, rows, 3).transpose(0, 1)
+                        expected = src.contiguous()
+                        target = torch.empty_like(expected)
+                    spec = overrides._transpose_iterator_spec(target, src)
+                    self.assertIsNotNone(spec)
+                    self.assertEqual(len(cache), min(i + 1, limit))
+                    if i == 0:
+                        first = next(iter(cache))
+                    elif i == limit:
+                        self.assertNotIn(first, cache)
+                    self.assertIs(target.copy_(src), target)
+                    self.assertEqual(target, expected)
+                self.assertIn(first, cache)
+            finally:
+                cache.clear()
+                cache.update(saved)
 
     def test_transpose_copy_zero_tensor(self, device: str) -> None:
         dtype = torch.complex64
@@ -683,8 +698,9 @@ class TestCuTeDSLPointwise(TestCase):
             expected = fn(values, **kwargs)
         actual = fn(values, **kwargs)
         self.assertEqual(actual, expected, atol=0, rtol=0)
-        zero = expected == 0
-        self.assertEqual(torch.signbit(actual[zero]), torch.signbit(expected[zero]))
+        with _disabled():
+            zero = expected == 0
+            self.assertEqual(torch.signbit(actual[zero]), torch.signbit(expected[zero]))
 
     @parametrize(
         "dtype,op",
