@@ -94,12 +94,12 @@ TEST(TestFloatRounding, TestConvertToFormat) {
   // volatile, so that the compiler cannot fold it in), at exact ties and on
   // overflow.
   using detail::convert_to_format;
-  using detail::FloatFormatOf;
+  using detail::kFloatFormat;
 
   const detail::FloatFormat formats[] = {
-      FloatFormatOf<BFloat16>::value,
-      FloatFormatOf<Float8_e4m3fn>::value,
-      FloatFormatOf<Float8_e8m0fnu>::value};
+      kFloatFormat<BFloat16>,
+      kFloatFormat<Float8_e4m3fn>,
+      kFloatFormat<Float8_e8m0fnu>};
   volatile int index = 0;
   const auto format = [&](int i) {
     index = i;
