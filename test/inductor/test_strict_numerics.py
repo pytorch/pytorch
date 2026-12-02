@@ -731,6 +731,8 @@ STRICT_CASES += [
         grid={
             # 3.0001 and -2.0001 round to 3 and -2 in fp16/bf16, 3.0000001 also in fp32.
             "exponent": (
+                0.0,
+                1.0,
                 2.0,
                 3.0,
                 -2.0,
