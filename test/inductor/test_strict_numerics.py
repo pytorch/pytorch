@@ -1489,6 +1489,16 @@ STRICT_CASES += [
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
     ),
     Case(
+        "python_scalar_power",
+        lambda p, x: x.pow(p.exponent),
+        lambda p: (torch.linspace(-2.0, 2.0, 8192, device=p.device, dtype=p.dtype),),
+        grid={
+            "exponent": (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7),
+            "upcast": (False, True),
+        },
+        check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+    Case(
         "generated_sum_byte_offset_split",
         _byte_offset_sum,
         lambda p: (
@@ -3547,6 +3557,21 @@ STRICT_CASES += [
         check={"numerics": "strict_pointwise"},
     ),
     Case(
+        "clamp_integer_wide_bounds",
+        lambda p, x: (
+            x.clamp(p.lo, p.hi),
+            torch.clamp_min(x, p.lo),
+            torch.clamp_max(x, p.hi),
+        ),
+        lambda p: (
+            torch.arange(
+                torch.iinfo(p.dtype).min, torch.iinfo(p.dtype).max + 1, device=p.device
+            ).to(p.dtype),
+        ),
+        dtypes=(torch.int8, torch.uint8),
+        grid={"numerics": STRICT_MODES, "lo": (-300, -1, 100), "hi": (1, 120, 400)},
+    ),
+    Case(
         "clamp_scalar_single_bound",
         lambda p, x, bound: (
             getattr(torch, f"clamp_{p.bound_kind}") if p.standalone else torch.clamp
@@ -3575,7 +3600,6 @@ STRICT_CASES += [
         },
         check={
             "numerics": "strict_pointwise",
-            "options": {"_use_fp64_for_unbacked_floats": False},
             "dynamo": {"capture_scalar_outputs": True},
             "strides": True,
         },
@@ -6178,7 +6202,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
     @torch._dynamo.config.patch(capture_scalar_outputs=True, specialize_float=False)
     @config.patch(
         numerics="strict_pointwise",
-        _use_fp64_for_unbacked_floats=False,
         force_disable_caches=False,
     )
     @dtypes(*FLOAT_DTYPES)
@@ -6275,7 +6298,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             fn,
             *[(x, bound) for bound in bounds],
             numerics="strict_pointwise",
-            options={"_use_fp64_for_unbacked_floats": False},
             frames=2,
         )
 
@@ -6650,6 +6672,12 @@ _NO_CACHES = {"force_disable_caches": True}
     "requires CUDA, tl.ReductionOrdering, and the eager inner-tree implementation",
 )
 class StrictNumericsTest(StrictNumericsTestCase):
+    def _assert_eager_equal(self, actual, expected):
+        # Eager matches only with the inner-tree sum implementation; the Inductor-side
+        # checks still run without it.
+        if torch.ops.aten.sum.dim_IntList in native_decomp_table(overrides_only=True):
+            assert_strict_equal(actual, expected)
+
     def _run(self, fn, *args, **cfg):
         with config.patch({"numerics": "strict", **_NO_CACHES, **cfg}):
             result, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
@@ -6662,7 +6690,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
             return torch.sum(z, dim, keepdim=keepdim)
 
         result, code = self._run(fn, x, **cfg)
-        assert_strict_equal(result, fn(x))
+        self._assert_eager_equal(result, fn(x))
         self.assertIn(INNER_TREE_CALL, code)
         return code
 
@@ -6699,7 +6727,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
             return torch.prod(z, dim)
 
         result, code = self._run(fn, x)
-        assert_strict_equal(result, fn(x))
+        self._assert_eager_equal(result, fn(x))
         self.assertIn(INNER_TREE_CALL, code)
         if name.startswith("split"):
             self.assertEqual(code.count(INNER_TREE_CALL), 2)
@@ -6720,6 +6748,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         (torch.float32, torch.float64),
         name_fn=lambda dtype: str(dtype).removeprefix("torch."),
     )
+    @skipIfNoCuteDSL
     def test_special_values_match_eager(self, device, input_dtype):
         x = torch.zeros(6, 300, device=device, dtype=input_dtype)
         x[0, 0] = torch.nan
@@ -6764,7 +6793,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         result, code = self._run(fn, x)
         self.assertEqual(INNER_TREE_CALL in code, eligible)
         if eligible:
-            assert_strict_equal(result, fn(x))
+            self._assert_eager_equal(result, fn(x))
 
     def test_unbacked_reduction_size_uses_default_order(self, device):
         def fn(z):
@@ -6777,6 +6806,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         self.assertNotIn(INNER_TREE_CALL, code)
 
     # The all -0.0 inputs compare trivially under the strict comparator; this checks R0_BLOCK.
+    @skipIfNoCuteDSL
     @parametrize("case", SIGNED_ZERO_CASES, name_fn=lambda c: c[0])
     def test_signed_zero(self, device, case):
         _, rows, n, multirow, dtype = case
@@ -6852,7 +6882,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         result, code = self._run(fn, *args, **cfg)
         expected = eager if index is None else eager[index]
         actual = result if index is None else result[index]
-        assert_strict_equal(actual, expected)
+        self._assert_eager_equal(actual, expected)
         self.assertEqual(code.count(INNER_TREE_CALL), 1)
         for metric, expected_value in expected_metrics.items():
             self.assertEqual(getattr(metrics, metric), expected_value)
@@ -6864,6 +6894,7 @@ class StrictNumericsTest(StrictNumericsTestCase):
         elif kind == "multi_output":
             self.assertEqual(eager[0], result[0])
 
+    @skipIfNoCuteDSL
     def test_combo_kernel_preserves_strict_reduction_blocks(self, device):
         args = (
             torch.randn(8, 12000, device=device),
@@ -6900,14 +6931,14 @@ class StrictNumericsTest(StrictNumericsTestCase):
 
         eager = fn(x)
         if kind == "split":
-            assert_strict_equal(eager, torch.ones_like(eager))
+            self._assert_eager_equal(eager, torch.ones_like(eager))
         result, code = self._run(
             fn,
             x,
             assume_aligned_inputs=True,
             **{"triton.use_tensor_descriptor": True},
         )
-        assert_strict_equal(result, eager)
+        self._assert_eager_equal(result, eager)
         if kind == "split":
             self.assertEqual(code.count(INNER_TREE_CALL), 2)
         self.assertIn("tensor_descriptor" if kind == "split" else "tl.store", code)
