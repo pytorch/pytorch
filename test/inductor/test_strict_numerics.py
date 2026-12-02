@@ -668,6 +668,24 @@ STRICT_CASES += [
         },
     ),
     Case(
+        "cpu_scalar_arithmetic",
+        lambda p, x, c: (
+            x * c,
+            c * x,
+            x + c,
+            c + x,
+            x - c,
+            torch.sub(x, c, alpha=3),
+            torch.add(c, x, alpha=0.3),
+        ),
+        lambda p: (
+            bit_patterns(p.dtype, p.device),
+            torch.tensor(1.1, dtype=getattr(torch, p.scalar_dtype)),
+        ),
+        dtypes=HALF_DTYPES,
+        grid={"numerics": STRICT_MODES, "scalar_dtype": ("float32", "float64")},
+    ),
+    Case(
         "scalar_power",
         lambda p, x, exponent: x.pow(exponent),
         lambda p: (
@@ -675,13 +693,50 @@ STRICT_CASES += [
             torch.tensor(p.exponent) if p.source == "cpu_tensor" else p.exponent,
         ),
         grid={
-            "exponent": (2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7),
+            # 3.0001 and -2.0001 round to 3 and -2 in fp16/bf16, 3.0000001 also in fp32.
+            "exponent": (
+                2.0,
+                3.0,
+                -2.0,
+                -1.0,
+                0.5,
+                -0.5,
+                0.7,
+                3.0001,
+                -2.0001,
+                3.0000001,
+            ),
             "source": ("cpu_tensor", "python"),
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
     ),
 ]
+
+
+INTEGRAL_DTYPES = (
+    *(torch.uint8, torch.uint16, torch.uint32, torch.uint64),
+    *(torch.int8, torch.int16, torch.int32, torch.int64),
+)
+
+
+def _integral_values(dtype, device):
+    """Every value of an 8-bit integer dtype; the limits, their neighbors and small
+    values for wider ones."""
+    limits = torch.iinfo(dtype)
+    if dtype.itemsize == 1:
+        return torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
+    values = {limits.min, limits.min + 1, 0, 1, 5, 100, 300, limits.max - 1, limits.max}
+    return torch.tensor(
+        sorted(v for v in values if limits.min <= v <= limits.max),
+        dtype=dtype,
+        device=device,
+    )
+
+
+def _sliced_integral_values(p):
+    x = _integral_values(p.dtype, p.device)
+    return [(x,), (x[1:],)]
 
 
 def _complex_transcendental_inputs(p):
@@ -1024,13 +1079,28 @@ STRICT_CASES += [
             torch.clamp_min(x, p.lo),
             torch.clamp_max(x, p.hi),
         ),
-        lambda p: (
-            torch.arange(
-                torch.iinfo(p.dtype).min, torch.iinfo(p.dtype).max + 1, device=p.device
-            ).to(p.dtype),
-        ),
-        dtypes=(torch.int8, torch.uint8),
+        lambda p: (_integral_values(p.dtype, p.device),),
+        dtypes=INTEGRAL_DTYPES,
         grid={"numerics": STRICT_MODES, "lo": (-300, -1, 100), "hi": (1, 120, 400)},
+    ),
+    Case(
+        "clamp_integer_symbolic_bounds",
+        lambda p, x: (
+            x.clamp(-x.shape[0], x.shape[0] + 44),
+            torch.clamp_min(x, x.shape[0] - 257),
+            torch.clamp_max(x, x.shape[0]),
+        ),
+        _sliced_integral_values,
+        dtypes=(torch.int8, torch.uint8),
+        grid={"numerics": STRICT_MODES},
+        check={"dynamic": True},
+    ),
+    Case(
+        "threshold_integer",
+        lambda p, x: torch.nn.functional.threshold(x, p.threshold, 7),
+        lambda p: (_integral_values(p.dtype, p.device),),
+        dtypes=(torch.int8, torch.uint8, torch.int32),
+        grid={"numerics": STRICT_MODES, "threshold": (2.5, 3.7, 100)},
     ),
     Case(
         "clamp_scalar_single_bound",
@@ -1595,6 +1665,16 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             self.check_strict(
                 op.op, (x.reshape(2, 768).t(),), numerics=numerics, upcast=upcast
             )
+
+    def test_round_decimals_integer(self, device):
+        x = torch.arange(-5, 5, device=device, dtype=torch.int32)
+
+        def fn(t):
+            return torch.round(t, decimals=1)
+
+        for call in (fn, torch.compile(fn, options={"numerics": "strict"})):
+            with self.assertRaisesRegex(Exception, "not implemented for 'Int'"):
+                call(x)
 
     @ops(
         [
