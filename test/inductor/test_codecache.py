@@ -81,6 +81,7 @@ from torch._inductor.utils import clear_caches, fresh_cache
 from torch._library import capture_triton
 from torch._subclasses import FakeTensorMode
 from torch._subclasses.fake_tensor import maybe_get_fake_mode
+from torch._utils_internal import get_file_path
 from torch.compiler._cache import (
     CacheArtifact,
     CacheArtifactFactory,
@@ -795,6 +796,25 @@ class TestFxGraphCache(TestCase):
             self.assertEqual(torch.compile(fn)(a, b), fn(a, b))
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
+
+    def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
+        shape_env = mock.Mock()
+        evaluate_guards = mock.Mock()
+        with (
+            mock.patch.object(FxGraphCache, "_get_shape_env", return_value=shape_env),
+            mock.patch.object(
+                FxGraphCache,
+                "find_guarded_entry",
+                return_value=(None, None, {}),
+            ) as find_entry,
+        ):
+            graph, cache_info = FxGraphCache._lookup_graph(
+                "key", [], True, None, mock.sentinel.constants, evaluate_guards
+            )
+
+        self.assertIsNone(graph)
+        self.assertEqual(cache_info, {})
+        self.assertIs(find_entry.call_args.args[3], evaluate_guards)
 
     def _check_cpu_thread_count_cache_key_no_input(self, return_expr):
         script = textwrap.dedent(
@@ -3881,6 +3901,29 @@ class _TestCustomPartitionerFn(CustomPartitionerFn):
 
 
 class TestFxGraphCacheHashing(TestCase):
+    def test_hash_aten_c_shim_ops(self):
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        with mock.patch.object(
+            get_device_op_overrides("cpu"), "get_aten_c_shim_ops"
+        ) as hook:
+            hook.return_value = {"aten.mul.Tensor": {}, "aten.add.Tensor": {}}
+            details1 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.add.Tensor": {}, "aten.mul.Tensor": {}}
+            details2 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {}
+            details3 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v2": {"new_args": []}}}
+            details4 = FxGraphHashDetails(None, [], {}, [])
+            hook.return_value = {"aten.mul.Tensor": {"v3": {"new_args": []}}}
+            details5 = FxGraphHashDetails(None, [], {}, [])
+
+        gm = torch.fx.GraphModule({}, torch.fx.Graph())
+        pickler = FxGraphCachePickler(gm)
+        self.assertEqual(pickler.dumps(details1), pickler.dumps(details2))
+        self.assertNotEqual(pickler.dumps(details1), pickler.dumps(details3))
+        self.assertNotEqual(pickler.dumps(details4), pickler.dumps(details5))
+
     def _fx_graph_cache_key(self, gm, example_inputs):
         details = FxGraphHashDetails(gm, example_inputs, cast(Any, {}), [])
         return FxGraphCachePickler(gm).get_key(details)
@@ -5929,6 +5972,31 @@ class TestCppCodeCacheKey(TestCase):
                     keys.append(self._key())
             self.assertNotEqual(keys[0], keys[1])
 
+    def test_key_tracks_link_flags_of_a_split_build(self):
+        # With optimized code, cpp.extra_ldflags reach only the separate link.
+        from torch.compiler import _runtime_cache
+
+        for scope in (nullcontext, _runtime_cache.capture_scope):
+            keys = set()
+            for flags in ([], ["-Wl,--defsym,a=1"], ["-Wl,--defsym,a=2"]):
+                with (
+                    fresh_cache(),
+                    scope(),
+                    config.patch({"cpp.extra_ldflags": flags}),
+                ):
+                    CppCodeCache.load_async(
+                        self.CODE,
+                        optimized_code="// optimized\n",
+                        needs_vec_isa=False,
+                        kernel_needs_vec_isa=False,
+                    )
+                    if scope is nullcontext:
+                        (key,) = CppCodeCache.cache
+                    else:
+                        (key,) = _runtime_cache._capture.cpp_kernels
+                    keys.add(key)
+            self.assertEqual(len(keys), 3)
+
     def test_frozen_key_tracks_torch_build(self):
         from torch.compiler._runtime_cache import capture_scope
 
@@ -6179,7 +6247,7 @@ class TestVecISACheckBuild(TestCase):
 
         env = cpu_vec_isa.VecISA._build_probe_env()
 
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         value = env.get("LD_LIBRARY_PATH", "")
         self.assertEqual(
             value.split(os.pathsep)[0],
@@ -6201,7 +6269,7 @@ class TestVecISACheckBuild(TestCase):
         compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
         if compiler is None:
             raise unittest.SkipTest("no C compiler available")
-        torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
+        torch_lib = os.path.join(get_file_path("torch"), "lib")
         if not os.path.isfile(os.path.join(torch_lib, "libc10.so")):
             raise unittest.SkipTest("libc10.so not found in torch lib dir")
 
