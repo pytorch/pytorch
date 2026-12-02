@@ -527,26 +527,21 @@ def _storage_overlap_partition(
         )
 
 
-def _resolve_guardable_source(s: Source) -> Source:
-    if isinstance(s, ConstantSource):
-        return GlobalSource(s.source_name)
-    if isinstance(s, SyntheticLocalSource) and s.backing_source is not None:
-        return s.backing_source
-    return s
+def _constant_to_global(s: Source) -> Source:
+    return GlobalSource(s.source_name) if isinstance(s, ConstantSource) else s
 
 
 def _guardable_source(s: Source) -> Source:
+    # SyntheticLocalSource for nn.Parameter(data) wraps a graph-input tensor
+    # whose storage comes from backing_source, so guard on backing_source
+    # instead (recursing to also map ConstantSource backing through G).
+    if isinstance(s, SyntheticLocalSource) and s.backing_source is not None:
+        return _guardable_source(s.backing_source)
     # Dynamo installs assume_constant_result values as frame globals under their
-    # ConstantSource name, so guard on them through G. SyntheticLocalSource for
-    # nn.Parameter(data) wraps an input tensor whose storage comes from
-    # backing_source, so guard on backing_source instead. Clone only those
-    # sources: cloning rebuilds every link of the chain.
+    # ConstantSource name, so guard on them through G. Clone only those sources:
+    # cloning rebuilds every link of the chain.
     base = s.get_base() if isinstance(s, ChainedSource) else s
-    if isinstance(base, ConstantSource) or (
-        isinstance(base, SyntheticLocalSource) and base.backing_source is not None
-    ):
-        return s.clone(_resolve_guardable_source)
-    return s
+    return s.clone(_constant_to_global) if isinstance(base, ConstantSource) else s
 
 
 def add_input_mutation_storage_overlap_partition_guard(
@@ -569,28 +564,25 @@ def add_input_mutation_storage_overlap_partition_guard(
     tensor_indices: list[int] = []
     selected_sources: list[Source] = []
     seen_sources: set[Source] = set()
-    mutated_sources: set[Source] = set()
+    any_mutated = False
     for i, inpt in enumerate(fwd_inputs):
         source = sources[i]
         if (
             not isinstance(inpt, Tensor)
             or source is None
             # Guards only see the frame's locals and globals, not values Dynamo
-            # creates, such as nn.Parameter(torch.zeros(4)) built in the frame or
-            # random.random() results.
+            # creates, such as unbacked SyntheticLocalSource (e.g.
+            # synthetic_graph_input) or random.random() results.
             or not (is_from_local_source(source) or is_from_global_source(source))
         ):
             continue
-        if input_info[i].mutates_data:
-            mutated_sources.add(source)
+        any_mutated = any_mutated or input_info[i].mutates_data
         if source in seen_sources:
             continue
         tensor_indices.append(i)
         selected_sources.append(source)
         seen_sources.add(source)
-    if len(tensor_indices) <= 1:
-        return
-    if not any(s in mutated_sources for s in selected_sources):
+    if len(tensor_indices) <= 1 or not any_mutated:
         return
 
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
