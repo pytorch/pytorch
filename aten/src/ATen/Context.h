@@ -597,7 +597,6 @@ class TORCH_API Context {
            ? Float32Precision::NONE
            : Float32Precision::TF32},
   };
-  // float32Precision(CUDA, MATMUL), refreshed by setFloat32Precision.
   Float32Precision cuda_matmul_fp32_precision_ =
       float32Precision(Float32Backend::CUDA, Float32Op::MATMUL);
 
