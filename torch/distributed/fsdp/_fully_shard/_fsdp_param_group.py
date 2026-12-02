@@ -1073,10 +1073,9 @@ class FSDPParamGroup:
         self._all_reduce_state = None
 
     def _backward_prefetch(self) -> None:
-        if (
-            self._training_state != TrainingState.PRE_BACKWARD
-            or not self._post_forward_indices
-        ):
+        if self._training_state != TrainingState.PRE_BACKWARD:
+            return
+        if not self._post_forward_indices:
             # Can be cleared if running multiple `backward`s
             return
         curr_index = self._post_forward_indices.pop()
