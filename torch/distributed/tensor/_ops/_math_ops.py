@@ -701,6 +701,11 @@ def _argmax_argmin_full_mesh_strategy_filter(
     a target input spec that would require retargeting those placements to a
     non-reduction shard.
     """
+    if op_schema.op not in ARGMAX_ARGMIN_OPS:
+        # The handler is only registered for the default overloads, so e.g.
+        # argmax.out takes the normal redistribute path.
+        return True
+
     args_schema = op_schema.args_schema
     input_strategy = args_schema[0]
     if not isinstance(input_strategy, OpStrategy):

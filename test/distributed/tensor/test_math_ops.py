@@ -729,6 +729,18 @@ class DistMathOpsTest(DTensorContinuousTestBase):
     def test_mean(self):
         self.linear_op_reductions("mean")
 
+    @with_comms
+    def test_mean_dtype_out_uneven_shards(self):
+        device_mesh = self.build_device_mesh()
+        x = torch.randn(self.world_size * 2 + 1, 3, device=self.device_type)
+        dx = distribute_tensor(x, device_mesh, [Shard(0)])
+        zeros = torch.zeros((), device=self.device_type)
+
+        # Partial("avg") of the uneven shards would weight every rank's mean equally.
+        out = DTensor.from_local(zeros, device_mesh, [Partial("avg")])
+        with self.assertRaisesRegex(RuntimeError, "not supported"):
+            torch.mean(dx, dtype=torch.float32, out=out)
+
     # TODO: forward test can be removed once test_softmax_with_bwd passes on CPU
     @with_comms
     def test_softmax_fwd(self):

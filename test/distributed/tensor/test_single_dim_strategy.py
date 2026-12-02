@@ -34,6 +34,7 @@ from torch.distributed.tensor._ops._pointwise_ops import (
     _UNARY_LINEAR_RULES,
 )
 from torch.distributed.tensor._ops._tensor_ops import cat_single_dim_strategy
+from torch.distributed.tensor._ops.autogen import auto_register_op_variants
 from torch.distributed.tensor._ops.single_dim_strategy import (
     _dijkstra_expand_single_dim_strategy_to_mesh,
     _expand_single_dim_strategy_to_mesh,
@@ -2208,6 +2209,50 @@ class TestSingleDimStrategyRegistration(TestCase):
         x = distribute_tensor(torch.randn(8, 16), mesh, [Shard(0)])
         out = distribute_tensor(torch.empty(16, dtype=torch.long), mesh, [Shard(0)])
         self.assertIs(torch.argmax(x, 0, out=out), out)
+
+    @patch(
+        "torch.distributed.tensor._api.DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs",
+        {},
+    )
+    @patch(
+        "torch.distributed.tensor._api.DTensor._op_dispatcher.sharding_propagator.op_to_schema_info_for_single_dim_strategy",
+        {},
+    )
+    def test_auto_registered_variants_inherit_filter(self):
+        aten = torch.ops.aten
+
+        def keep_all(mesh, op_schema, input_specs, output_specs):
+            return True
+
+        for base in (aten.add.Tensor, aten._native_batch_norm_legit.default):
+            register_single_dim_strategy(base, full_mesh_strategy_filter=keep_all)(
+                lambda op, args_schema, kwargs_schema: []
+            )
+        auto_register_op_variants()
+
+        registry = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        inplace, out = aten.add_.Tensor, aten.add.out
+        functional = aten._native_batch_norm_legit_functional.default
+        for variant in (inplace, out, functional):
+            self.assertIs(registry[variant].full_mesh_strategy_filter, keep_all)
+
+    def test_auto_registered_variant_keeps_base_filter(self):
+        aten = torch.ops.aten
+        registry = (
+            DTensor._op_dispatcher.sharding_propagator.op_single_dim_strategy_funcs
+        )
+        for variant, base in (
+            (aten.mean.dtype_out, aten.mean.default),
+            (aten.argmax.out, aten.argmax.default),
+            (aten.argmin.out, aten.argmin.default),
+            (aten.convolution.out, aten.convolution.default),
+            (aten.convolution_backward.out, aten.convolution_backward.default),
+        ):
+            base_filter = registry[base].full_mesh_strategy_filter
+            self.assertIsNotNone(base_filter)
+            self.assertIs(registry[variant].full_mesh_strategy_filter, base_filter)
 
 
 if __name__ == "__main__":
