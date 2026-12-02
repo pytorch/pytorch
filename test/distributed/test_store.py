@@ -50,6 +50,7 @@ from torch.testing._internal.common_utils import (
     retry_on_connect_failures,
     run_tests,
     set_warn_always_context,
+    subtest,
     TestCase,
 )
 
@@ -437,12 +438,16 @@ class TCPStoreTest(TestCase, StoreTestBase):
         self.assertTrue(store2.libuvBackend)
 
     def test_repr(self) -> None:
+        # Once a getnameinfo call fails (e.g. a DNS timeout), c10d prints
+        # numeric addresses for the rest of the process.
+        loopback = r"\[?(?:localhost|(?:::ffff:)?127\.0\.0\.1|::1)\]?:\d+"
+
         # server
         store1 = self._create_store()
         self.assertRegex(
             repr(store1),
             r"TCPStore\("
-            r"client=TCPClient\(SocketImpl\(fd=\d+, addr=\[?localhost\]?:\d+, remote=\[?localhost\]?:\d+\)\), "
+            rf"client=TCPClient\(SocketImpl\(fd=\d+, addr={loopback}, remote={loopback}\)\), "
             r"server=TCPServer\(port=\d+\)\)",
         )
 
@@ -456,7 +461,7 @@ class TCPStoreTest(TestCase, StoreTestBase):
         self.assertRegex(
             repr(store2),
             r"TCPStore\("
-            r"client=TCPClient\(SocketImpl\(fd=\d+, addr=\[?localhost\]?:\d+, remote=\[?localhost\]?:\d+\)\), "
+            rf"client=TCPClient\(SocketImpl\(fd=\d+, addr={loopback}, remote={loopback}\)\), "
             r"server=<nullptr>\)",
         )
 
@@ -727,7 +732,7 @@ def _make_ca(d, name):
     return cert, key
 
 
-def _make_cert(d, name, ca, key_args=None):
+def _make_cert(d, name, ca, key_args=None, extensions=None):
     key = os.path.join(d, f"{name}.key")
     csr = os.path.join(d, f"{name}.csr")
     cert = os.path.join(d, f"{name}.pem")
@@ -735,9 +740,15 @@ def _make_cert(d, name, ca, key_args=None):
         "req", "-newkey", *(key_args or ["ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"]),
         "-nodes", "-keyout", key, "-out", csr, "-subj", f"/CN={name}",
     )  # fmt: skip
+    ext_args = []
+    if extensions is not None:
+        extfile = os.path.join(d, f"{name}.ext")
+        with open(extfile, "w") as f:
+            f.write(extensions)
+        ext_args = ["-extfile", extfile]
     _openssl(
         "x509", "-req", "-in", csr, "-CA", ca[0], "-CAkey", ca[1],
-        "-set_serial", "1", "-out", cert, "-days", "1",
+        "-set_serial", "1", "-out", cert, "-days", "1", *ext_args,
     )  # fmt: skip
     return cert, key
 
@@ -748,6 +759,7 @@ def _make_cert(d, name, ca, key_args=None):
 )
 class TCPStoreTLSTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+    identity_oid = "1.3.6.1.4.1.55555.1"
 
     @classmethod
     def setUpClass(cls):
@@ -759,6 +771,7 @@ class TCPStoreTLSTest(TestCase):
         d = cls._tmpdir.name
         ca = _make_ca(d, "ca")
         cls.ca = ca[0]
+        cls.ca_pair = ca
         cls.server = _make_cert(d, "server", ca)
         cls.client = _make_cert(d, "client", ca)
         other_ca = _make_ca(d, "other_ca")
@@ -783,8 +796,9 @@ class TCPStoreTLSTest(TestCase):
         patcher = mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in ("CERT", "KEY", "CA", "PSK", "PSK_FILE", "REQUIRE"):
-            os.environ.pop(f"TORCH_TCPSTORE_TLS_{name}", None)
+        for name in list(os.environ):
+            if name.startswith("TORCH_TCPSTORE_TLS_"):
+                del os.environ[name]
 
     def _env(self, cert, ca=None):
         return {
@@ -828,6 +842,254 @@ class TCPStoreTLSTest(TestCase):
         with self.assertRaisesRegex(DistStoreError, regex):
             self._store(**kwargs)
         self.assertLess(time.monotonic() - start, 10)
+
+    def _identity_cert(self, name, extension):
+        return _make_cert(
+            self._tmpdir.name,
+            name,
+            self.ca_pair,
+            extensions=f"{self.identity_oid}={extension}\n",
+        )
+
+    def _identity_tls(self, cert, value="job:123", *, prefix=None):
+        return {
+            **self._tls("cert", cert),
+            "tls_peer_cert_oid": self.identity_oid,
+            **(
+                {"tls_peer_cert_prefix": prefix}
+                if prefix is not None
+                else {"tls_peer_cert_value": value}
+            ),
+        }
+
+    @parametrize("from_env", [False, True])
+    @parametrize("prefix", [False, True])
+    def test_tls_peer_identity(self, from_env, prefix):
+        policy = {"prefix": "job:"} if prefix else {}
+        cert = self._identity_cert(
+            "identity-server", "ASN1:UTF8String:service:x,job:123,task:0"
+        )
+        options = self._identity_tls(cert, **policy)
+        if from_env:
+            os.environ.update(
+                {"TORCH_TCPSTORE_" + k.upper(): v for k, v in options.items()}
+            )
+        server = self._store(tls={} if from_env else options)
+        client_cert = self._identity_cert(
+            "identity-client", "ASN1:UTF8String:task:1,job:123"
+        )
+        client = self._store(
+            server.port, False, tls=self._identity_tls(client_cert, **policy)
+        )
+        client.set("identity", "ok")
+        self.assertEqual(server.get("identity"), b"ok")
+        field = "PREFIX" if prefix else "VALUE"
+        os.environ[f"TORCH_TCPSTORE_TLS_PEER_CERT_{field}"] = "other-job"
+        self.assertEqual(client.clone().get("identity"), b"ok")
+        self.assertEqual(server.clone().get("identity"), b"ok")
+        # Explicit credentials override the entire environment policy.
+        self.assertEqual(
+            self._store(server.port, False, cert=client_cert).get("identity"), b"ok"
+        )
+        # A CA-trusted peer without the identity is rejected.
+        self._assert_fails_fast(
+            "alert handshake failure",
+            port=server.port,
+            is_master=False,
+            cert=self.client,
+        )
+        wrong_cert = self._identity_cert(
+            "identity-wrong-client", "ASN1:UTF8String:job:456"
+        )
+        self._assert_fails_fast(
+            "alert handshake failure",
+            port=server.port,
+            is_master=False,
+            cert=wrong_cert,
+        )
+        self.assertEqual(server.add("alive", 1), 1)
+        # A client must reject a same-CA server missing the identity too.
+        plain_policy_server = self._store(cert=self.server)
+        self._assert_fails_fast(
+            "application verification failure",
+            port=plain_policy_server.port,
+            is_master=False,
+            tls=self._identity_tls(client_cert, **policy),
+        )
+        self.assertEqual(plain_policy_server.add("alive", 1), 1)
+
+    @parametrize(
+        "identities",
+        ["job:456", "job:,job:123", "job:123,job:456", "job:123,job:123", "task:1"],
+    )
+    def test_tls_peer_identity_prefix_mismatch(self, identities):
+        local = self._identity_cert("prefix-good", "ASN1:UTF8String:job:123")
+        peer = self._identity_cert("prefix-bad", "ASN1:UTF8String:" + identities)
+        server = self._store(tls=self._identity_tls(local, prefix="job:"))
+        self._assert_fails_fast(
+            "alert handshake failure", port=server.port, is_master=False, cert=peer
+        )
+        self.assertEqual(server.add("alive", 1), 1)
+        other = self._store(cert=peer)
+        self._assert_fails_fast(
+            "application verification failure",
+            port=other.port,
+            is_master=False,
+            tls=self._identity_tls(local, prefix="job:"),
+        )
+        self.assertEqual(other.add("alive", 1), 1)
+
+    @parametrize(
+        "extension",
+        [
+            "ASN1:UTF8String:task:1",
+            "ASN1:UTF8String:job:",
+            "ASN1:UTF8String:job:,job:123",
+            "ASN1:UTF8String:job:123,job:456",
+            "ASN1:UTF8String:job:123,job:123",
+            "ASN1:IA5STRING:job:123",
+        ],
+    )
+    def test_tls_peer_identity_prefix_local_invalid(self, extension):
+        cert = self._identity_cert("prefix-local-invalid", extension)
+        self._assert_fails_fast(
+            "local certificate must contain exactly one identity",
+            tls=self._identity_tls(cert, prefix="job:"),
+        )
+
+    @parametrize("prefix", [False, True])
+    def test_tls_peer_identity_clone_policy(self, prefix):
+        cert = self._identity_cert("identity-clone", "ASN1:UTF8String:job:123")
+        options = self._identity_tls(cert, prefix="job:" if prefix else None)
+        server = self._store(tls=options)
+        port = server.port
+        client = self._store(port, False, tls=options)
+        # Replace the endpoint with a trusted certificate that fails the policy.
+        # A clone that drops its policy would accept it.
+        replacement_cert = (
+            self._identity_cert(
+                "identity-clone-ambiguous", "ASN1:UTF8String:job:123,job:456"
+            )
+            if prefix
+            else self.server
+        )
+        del server
+        replacement = self._store(port, cert=replacement_cert)
+        with self.assertRaisesRegex(DistStoreError, "application verification failure"):
+            client.clone()
+        self.assertEqual(replacement.add("alive", 1), 1)
+
+    @parametrize("prefix", [False, True])
+    def test_tls_peer_identity_multi_tenant(self, prefix):
+        cert = self._identity_cert("identity-tenant", "ASN1:UTF8String:job:123,job:456")
+        options = self._identity_tls(cert, prefix="job:1" if prefix else None)
+        different = self._identity_tls(
+            cert, "job:456", prefix="job:12" if prefix else None
+        )
+        server = self._store(tls=options, multi_tenant=True)
+        same = self._store(server.port, tls=options, multi_tenant=True)
+        same.set("identity", "same")
+        self.assertEqual(server.get("identity"), b"same")
+        for tls in (self._tls("cert", cert), different):
+            with self.assertRaisesRegex(DistStoreError, "different TLS configuration"):
+                self._store(server.port, tls=tls, multi_tenant=True)
+
+    @parametrize(
+        "extension",
+        [
+            "ASN1:UTF8String:job:1234",
+            "DER:0C:09:6A:6F:62:3A:31:32:33:2C:00",
+            "ASN1:UTF8String:job:123,job:123",
+            "ASN1:UTF8String:xjob:123",
+            "ASN1:UTF8String:JOB:123",
+            subtest("ASN1:UTF8String: job:123", name="leading_space"),
+            "ASN1:IA5STRING:job:123",
+            "DER:0C:81:07:6A:6F:62:3A:31:32:33",
+            "DER:2C:80:0C:07:6A:6F:62:3A:31:32:33:00:00",
+            "DER:0C:09:6A:6F:62:3A:31:32:33:2C:FF",
+            "DER:0C:07:6A:6F:62:3A:31:32:33:00",
+            "DER:0C:08:6A:6F:62:3A:31:32:33:00",
+        ],
+    )
+    def test_tls_peer_identity_mismatch(self, extension):
+        cert = self._identity_cert("identity-mismatch", extension)
+        server = self._store(cert=cert)
+        self._assert_fails_fast(
+            "application verification failure",
+            port=server.port,
+            is_master=False,
+            tls=self._identity_tls(self.client),
+        )
+        self.assertEqual(server.add("alive", 1), 1)
+
+    @parametrize("prefix", [False, True])
+    @parametrize(
+        "change,error",
+        [
+            subtest(
+                ({"tls_cert": None}, "policy requires certificate mode"),
+                name="missing_cert",
+            ),
+            subtest(({"tls_key": None}, "missing tls_key"), name="missing_key"),
+            subtest(({"tls_ca": None}, "missing tls_ca"), name="missing_ca"),
+            subtest(
+                ({"tls_psk": "x" * 32}, "tls_psk cannot be combined"), name="mixed_psk"
+            ),
+            subtest(
+                ({"tls_psk_file": "unused"}, "PSK file cannot be combined"),
+                name="mixed_psk_file",
+            ),
+            subtest(
+                ({"tls_peer_cert_oid": None}, "exactly one value or prefix"),
+                name="missing_oid",
+            ),
+            subtest(
+                ({"tls_peer_cert_oid": ""}, "exactly one value or prefix"),
+                name="empty_oid",
+            ),
+            subtest(
+                ({"tls_peer_cert_oid": "not-an-oid"}, "numeric OID"), name="invalid_oid"
+            ),
+            subtest(({"tls_peer_cert_oid": "1.2\x003"}, "NUL bytes"), name="nul_oid"),
+            subtest(
+                ({"selector": None}, "exactly one value or prefix"),
+                name="missing_selector",
+            ),
+            subtest(
+                ({"selector": ""}, "exactly one value or prefix"), name="empty_selector"
+            ),
+            subtest(
+                ({"selector": "job:123,job:456"}, "single identity"),
+                name="multiple_identities",
+            ),
+            subtest(({"selector": "job:123\x00"}, "NUL bytes"), name="nul_identity"),
+            subtest(
+                (
+                    {"tls_peer_cert_value": "job:123", "tls_peer_cert_prefix": "job:"},
+                    "exactly one value or prefix",
+                ),
+                name="both_selectors",
+            ),
+        ],
+    )
+    def test_tls_peer_identity_invalid(self, prefix, change, error):
+        options = self._identity_tls(self.server, prefix="job:" if prefix else None)
+        selector = "tls_peer_cert_prefix" if prefix else "tls_peer_cert_value"
+        options.update(
+            {selector if k == "selector" else k: v for k, v in change.items()}
+        )
+        self._assert_fails_fast(error, tls=options)
+
+    @parametrize("field", ["oid", "value", "prefix"])
+    def test_tls_empty_peer_identity_disables_environment(self, field):
+        os.environ.update(self._env(self.server))
+        options = {f"tls_peer_cert_{field}": ""}
+        server = self._store(tls=options)
+        client = self._store(server.port, False, tls={"tls_cert": ""})
+        client.set("plaintext", "ok")
+        self.assertEqual(server.get("plaintext"), b"ok")
+        os.environ["TORCH_TCPSTORE_TLS_REQUIRE"] = "1"
+        self._assert_fails_fast("required but not configured", tls=options)
 
     def test_tls_ops(self):
         server = self._store(cert=self.server)
@@ -1766,15 +2028,20 @@ class RendezvousTCPTest(TestCase):
         # address it was handed, so a private store on a caller-chosen port
         # became client-only on every rank, nobody ever started a server and
         # every rank blocked in connect-retry until the store timeout.
-        url = self.create_tcp_url()
+        # Keep the agent port bound and let rendezvous allocate the private port.
+        agent_store = dist.TCPStore(
+            DEFAULT_HOSTNAME, 0, 1, True, timeout=timedelta(seconds=10)
+        )
+        url = f"tcp://{DEFAULT_HOSTNAME}:0?world_size=1"
         env = {
             "TORCHELASTIC_USE_AGENT_STORE": "True",
             "MASTER_ADDR": DEFAULT_HOSTNAME,
-            "MASTER_PORT": str(common.find_free_port()),
+            "MASTER_PORT": str(agent_store.port),
         }
         with mock.patch.dict(os.environ, env):
             gen0 = dist.rendezvous(url + "&rank=0", timeout=timedelta(seconds=10))
             store0, _, _ = next(gen0)
+        self.assertNotEqual(store0.port, agent_store.port)
         store0.set("key0", "value0")
         self.assertEqual(b"value0", store0.get("key0"))
 

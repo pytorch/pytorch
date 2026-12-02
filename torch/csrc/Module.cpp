@@ -2004,6 +2004,15 @@ static PyObject* THCPModule_ensureCUDADeviceGuardSet(
   END_HANDLE_TH_ERRORS
 }
 
+static PyObject* THPModule_ensureXPUDeviceGuardSet(
+    PyObject* self,
+    PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  c10::impl::ensureXPUDeviceGuardSet();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 struct TorchModuleState {
   PyObject* log_api_usage_seen; // dict used by _log_api_usage_once
 };
@@ -2407,6 +2416,10 @@ static std::initializer_list<PyMethodDef> TorchMethods = {
      nullptr},
     {"_ensureCUDADeviceGuardSet",
      THCPModule_ensureCUDADeviceGuardSet,
+     METH_NOARGS,
+     nullptr},
+    {"_ensureXPUDeviceGuardSet",
+     THPModule_ensureXPUDeviceGuardSet,
      METH_NOARGS,
      nullptr},
     {nullptr, nullptr, 0, nullptr}
@@ -2885,6 +2898,11 @@ Call this whenever a new thread is created in order to propagate values from
     return t.is_fake();
   });
 
+  py_module.def("_enable_fake_tensor_custom_op_profiles", []() {
+    torch::fake_tensor::custom_op_profiles_ever_enabled.store(
+        true, std::memory_order_relaxed);
+  });
+
   py_module.def("_fake_device", [](const at::Tensor& t) -> c10::Device {
     auto fd = t.unsafeGetTensorImpl()->fake_device();
     TORCH_CHECK(fd.has_value(), "Tensor does not have a fake device");
@@ -3060,6 +3078,17 @@ Call this whenever a new thread is created in order to propagate values from
       py::arg("fake"),
       py::arg("constant"));
 
+  py_module.def(
+      "_invalidate_fake_constant_aliases",
+      [](py::object mode, const at::Tensor& tensor) {
+        TORCH_CHECK(tensor.defined(), "Expected a defined tensor");
+        auto fake_mode = torch::fake_tensor::getCppFakeTensorMode(mode.ptr());
+        fake_mode->invalidate_constant_aliases(
+            tensor.storage().unsafeGetStorageImpl());
+      },
+      py::arg("mode"),
+      py::arg("tensor"));
+
   py_module.def("_fake_tensor_to_list", [](const at::Tensor& t) {
     return py::reinterpret_steal<py::object>(
         torch::utils::fake_tensor_to_list(t));
@@ -3077,9 +3106,7 @@ Call this whenever a new thread is created in order to propagate values from
   // RuntimeError, where Python raises AssertionError. Unlike Python's, it also
   // rejects every tensor subclass with __torch_dispatch__ (Python's accepts one
   // whose dispatched detach returns a plain tensor) and functional and
-  // functorch wrappers, and it takes device as a torch.device, not a string. It
-  // also does not initialize a CUDA or XPU context for such a device, as
-  // Python's FakeTensor.__new__ does (init_gpu_context).
+  // functorch wrappers, and it takes device as a torch.device, not a string.
   py_module.def(
       "_from_meta_and_device",
       [](const at::Tensor& meta,
@@ -3128,8 +3155,8 @@ Call this whenever a new thread is created in order to propagate values from
           // dispatcher too.
           torch::DisableTorchDispatch no_dispatch;
           c10::impl::DisablePythonDispatcher no_python_dispatcher;
-          out_impl = impl->shallow_copy_and_detach(
-              impl->version_counter(), /*allow_tensor_metadata_change=*/true);
+          out_impl = meta.detach().getIntrusivePtr();
+          out_impl->set_allow_tensor_metadata_change(true);
         }
         // Before marking the shared storage, as this can throw
         out_impl->set_requires_grad(meta.requires_grad());
@@ -3175,6 +3202,12 @@ Call this whenever a new thread is created in order to propagate values from
       });
 
   py_module.def(
+      "_set_storage_access_error_msg", [](const at::Tensor& t, std::string s) {
+        t.unsafeGetTensorImpl()
+            ->release_storage_and_set_meta_custom_data_ptr_error_msg_(s);
+      });
+
+  py_module.def(
       "_set_storage_data_ptr_access_error_msg",
       [](size_t storage_impl_ptr, std::string s) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -3187,6 +3220,19 @@ Call this whenever a new thread is created in order to propagate values from
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         c10::StorageImpl* storage_impl = (c10::StorageImpl*)storage_impl_ptr;
         storage_impl->clear_data_ptr_access_error_msg_();
+      });
+
+  py_module.def(
+      "_tensors_data_ptrs_at_indices_equal",
+      [](py::list& tensors, py::list& data_ptrs, py::list& indices) {
+        for (auto index : indices) {
+          auto t = tensors[index].cast<at::Tensor>();
+          auto data_ptr = data_ptrs[index].cast<int64_t>();
+          if (reinterpret_cast<int64_t>(t.data_ptr()) != data_ptr) {
+            return false;
+          }
+        }
+        return true;
       });
 
   ASSERT_TRUE(
@@ -3553,11 +3599,15 @@ Call this whenever a new thread is created in order to propagate values from
       .value(
           "SWIZZLE_32_8",
           at::blas::SwizzleType::SWIZZLE_32_8,
-          "gfx950-style 32x8 swizzle (hipBLASLt BLK32_UE8M0_32_8)")
+          "gfx950 32x8 tile")
       .value(
           "SWIZZLE_MN_K4",
           at::blas::SwizzleType::SWIZZLE_MN_K4,
-          "MN-major scales with four values packed along K");
+          "MN-major scales with four values packed along K")
+      .value(
+          "SWIZZLE_128",
+          at::blas::SwizzleType::SWIZZLE_128,
+          "gfx1250 scales grouped by 128 along K");
 
   py::enum_<at::ROCmFABackend>(py_module, "_ROCmFABackend")
       .value("Default", at::ROCmFABackend::Default)
@@ -3598,24 +3648,44 @@ Call this whenever a new thread is created in order to propagate values from
             at::DataPtr(reinterpret_cast<void*>(data_ptr), device));
       });
 
+  // raw=True reads and writes the setting as stored, before inheritance is
+  // resolved: "none", or "default" for the initial state of cuda conv/rnn,
+  // where it inherits. It lets code save and restore a setting exactly;
+  // writing back a resolved value would pin a setting that was inheriting.
   py_module.def(
       "_get_fp32_precision_getter",
-      [](const std::string& backend, const std::string& op) {
-        return at::precision2str(at::globalContext().float32Precision(
-            at::str2backend(backend), at::str2op(op)));
-      });
+      [](const std::string& backend, const std::string& op, bool raw) {
+        auto& ctx = at::globalContext();
+        const auto b = at::str2backend(backend);
+        const auto o = at::str2op(op);
+        if (!raw) {
+          return at::precision2str(ctx.float32Precision(b, o));
+        }
+        const auto p = ctx.rawFloat32Precision(b, o);
+        return p == at::Float32Precision::DEFAULT ? std::string("default")
+                                                  : at::precision2str(p);
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_set_fp32_precision_setter",
       [](const std::string& backend,
          const std::string& op,
-         const std::string& precision) {
+         const std::string& precision,
+         bool raw) {
         at::globalContext().setFloat32Precision(
             at::str2backend(backend),
             at::str2op(op),
-            at::str2precision(precision));
+            raw && precision == "default" ? at::Float32Precision::DEFAULT
+                                          : at::str2precision(precision));
         return precision;
-      });
+      },
+      py::arg("backend"),
+      py::arg("op"),
+      py::arg("precision"),
+      py::arg("raw") = false);
 
   py_module.def(
       "_stash_obj_in_tls", [](const std::string& key, py::handle arg) {
