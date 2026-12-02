@@ -1477,8 +1477,9 @@ def _is_noop_guard_type(guard_type: str) -> bool:
 # any type added to GuardBuilder after this list -- is KEPT unconditionally
 # until someone classifies it, so a new value-pinning guard can never become
 # silently droppable. Guards installed outside GuardBuilder (the root manager's
-# DuplicateInputs and StorageOverlap exprs, the dimension-marking lambda) never
-# reach the guard filter and are outside the policy as well.
+# AOTAutograd DuplicateInputs/StorageOverlap/StorageOverlapPartition exprs, the
+# dimension-marking lambda) never reach the guard filter and are outside the
+# policy as well.
 _INVARIANT_DROPPABLE_GUARD_TYPES = _IDENTITY_GUARD_TYPES | frozenset({"BUILTIN_MATCH"})
 
 
@@ -1692,6 +1693,44 @@ def _frame_key(code: Any) -> tuple[str, str, int]:
     return (code.co_name, code.co_filename, code.co_firstlineno)
 
 
+@dataclasses.dataclass
+class _CompileGraphBreakOps:
+    """The graph-break ops one compile of ``code`` ran eagerly, with the device
+    type of each of their inputs. _CapturePackage keeps them only if the
+    compile records a guarded code or falls back to eager, so a bypassed
+    compile's ops are dropped like its backend graphs."""
+
+    code: types.CodeType | None = None
+    names: set[tuple[str, str]] = dataclasses.field(default_factory=set)
+    devices: set[tuple[tuple[str, str], str]] = dataclasses.field(default_factory=set)
+
+    def record(
+        self, op: object, failed_op: object, device_types: frozenset[str]
+    ) -> None:
+        """Record the ops a graph break on ``op`` runs eagerly on ``device_types``
+        (see CompilePackage.add_graph_break_op)."""
+        from torch._precompile import _overload_names
+
+        names = _overload_names(op)
+        has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
+        backend_keys = [torch._C._dispatch_key_for_device(t) for t in device_types]
+
+        def runs_own_kernel(qualname: str) -> bool:
+            if has_kernel(qualname, "CompositeExplicitAutograd"):
+                return True
+            return bool(backend_keys) and all(
+                has_kernel(qualname, k) for k in backend_keys
+            )
+
+        # Eagerly, op calls failed_op only if it decomposes into it; otherwise
+        # only op's fake impl does.
+        qualnames = [f"{n}.{o}" if o else n for n, o in names]
+        if not qualnames or not all(map(runs_own_kernel, qualnames)):
+            names |= _overload_names(failed_op)
+        self.names |= names
+        self.devices |= set(itertools.product(names, device_types))
+
+
 class _CapturePackage(CompilePackage):
     """A CompilePackage that remembers which frames compiled any compute.
 
@@ -1719,15 +1758,9 @@ class _CapturePackage(CompilePackage):
         # The device types each backend graph runs on, by backend id.
         self.device_types: dict[str, frozenset[str]] = {}
         self.graph_break_op_names: set[tuple[str, str]] = set()
-        # The current compile's graph-break ops, kept only if it records a guarded
-        # code or falls back to eager, so a bypassed compile's ops are dropped like
-        # its backend graphs.
-        self._compile_graph_break_op_names: set[tuple[str, str]] = set()
-        # Each graph-break op's name with the device type of each of its inputs,
-        # kept like the names.
+        # Each graph-break op's name with the device type of each of its inputs.
         self.graph_break_op_devices: set[tuple[tuple[str, str], str]] = set()
-        self._compile_graph_break_op_devices: set[tuple[tuple[str, str], str]] = set()
-        self._compile_graph_break_code: types.CodeType | None = None
+        self._compile_ops = _CompileGraphBreakOps()
 
     def note_compute(self) -> None:
         if self._current_entry is not None:
@@ -1751,36 +1784,17 @@ class _CapturePackage(CompilePackage):
         failed_op: object = None,
         device_types: frozenset[str] = frozenset(),
     ) -> None:
-        from torch._precompile import _overload_names
+        self._compile_ops.record(op, failed_op, device_types)
 
-        names = _overload_names(op)
-        has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
-        backend_keys = [torch._C._dispatch_key_for_device(t) for t in device_types]
-
-        def runs_own_kernel(qualname: str) -> bool:
-            if has_kernel(qualname, "CompositeExplicitAutograd"):
-                return True
-            return bool(backend_keys) and all(
-                has_kernel(qualname, k) for k in backend_keys
-            )
-
-        # Eagerly, op calls failed_op only if it decomposes into it; otherwise
-        # only op's fake impl does.
-        qualnames = [f"{n}.{o}" if o else n for n, o in names]
-        if not qualnames or not all(map(runs_own_kernel, qualnames)):
-            names |= _overload_names(failed_op)
-        self._compile_graph_break_op_names |= names
-        self._compile_graph_break_op_devices |= set(
-            itertools.product(names, device_types)
-        )
+    def _keep_compile_ops(self) -> None:
+        self.graph_break_op_names |= self._compile_ops.names
+        self.graph_break_op_devices |= self._compile_ops.devices
 
     @contextlib.contextmanager
     def code_context(
         self, code: types.CodeType, global_scope: dict[str, object] | None = None
     ) -> Iterator[None]:
-        self._compile_graph_break_op_names = set()
-        self._compile_graph_break_op_devices = set()
-        self._compile_graph_break_code = code
+        self._compile_ops = _CompileGraphBreakOps(code)
         with super().code_context(code, global_scope):
             yield
 
@@ -1788,19 +1802,15 @@ class _CapturePackage(CompilePackage):
         self, guards_state: bytes, dynamo_code: types.CodeType
     ) -> None:
         super().add_guarded_code(guards_state, dynamo_code)
-        self.graph_break_op_names |= self._compile_graph_break_op_names
-        self.graph_break_op_devices |= self._compile_graph_break_op_devices
+        self._keep_compile_ops()
 
     def record_eager_fallback(self, code: types.CodeType) -> None:
         super().record_eager_fallback(code)
         # Only the ops of the compile that gave up on this frame, not those a
         # bypassed compile of another frame left behind.
-        if code is self._compile_graph_break_code:
-            self.graph_break_op_names |= self._compile_graph_break_op_names
-            self.graph_break_op_devices |= self._compile_graph_break_op_devices
-        self._compile_graph_break_op_names = set()
-        self._compile_graph_break_op_devices = set()
-        self._compile_graph_break_code = None
+        if code is self._compile_ops.code:
+            self._keep_compile_ops()
+        self._compile_ops = _CompileGraphBreakOps()
 
     def add_resume_function(
         self,
@@ -1919,6 +1929,184 @@ def _summarize(
     )
 
 
+def _check_no_risky_drops(summary: PrecompileSummary) -> None:
+    """The ``require_no_risky_drops`` gate of a session's snapshot."""
+    if summary.risky_dropped_guards:
+        raise PackageError(
+            f"Precompilation dropped guard(s) that can affect dispatch on "
+            f"{[n for _, n in summary.risky_dropped_guards]}. Each of those names "
+            f"a slot whose value differed between captured variants, a "
+            f"configuration-dependent identity slot, or a guard discarded by a "
+            f"custom filter. Nothing checks it at load time, so a different value "
+            f"can silently select the wrong graph instead of recompiling. Make the "
+            f"value reachable through a serializable guard, pin both machines to "
+            f"the same value, or pass require_no_risky_drops=False to accept the "
+            f"risk explicitly."
+        )
+
+
+def _check_complete(summary: PrecompileSummary) -> None:
+    """The ``require_complete`` gate of a session's snapshot: raise naming
+    the first reason ``summary`` is incomplete."""
+    if summary.capture_errors:
+        raise PackageError(
+            "Precompilation is incomplete because a captured call raised: "
+            f"{list(summary.capture_errors)}. Re-run every example "
+            "successfully, or pass require_complete=False to save the partial "
+            "artifact."
+        )
+    if summary.guarded_codes == 0:
+        raise PackageError(
+            "Precompilation captured no compiled code. Capture happens by "
+            "execution, so the callable must actually be run inside the "
+            "capture block."
+        )
+    if summary.backend_graphs == 0:
+        raise PackageError(
+            "Precompilation compiled no graph: every captured frame was "
+            "empty, so the artifact carries no compiled compute. Pass "
+            "require_complete=False to write the guards-only artifact anyway."
+        )
+    if summary.uncovered_frames:
+        raise PackageError(
+            f"Precompilation exercised frame(s) that produced NO guarded code "
+            f"at all: {list(summary.uncovered_frames)}. Those paths are absent "
+            f"from the artifact. This is expected for a frame that only "
+            f"dispatches to covered submodules; it also looks exactly like a "
+            f"frame whose compile error was suppressed (suppress_errors=True; "
+            f"Dynamo logs that error as a warning). Pass require_complete=False "
+            f"once you have confirmed which."
+        )
+    if summary.bypassed:
+        raise PackageError(
+            f"Precompilation is incomplete: {len(summary.bypassed)} frame(s) "
+            f"were bypassed and will serve nothing: {list(summary.bypassed)}. "
+            f"This usually means their guards could not be serialized. Pass "
+            f"require_complete=False to accept a partial artifact."
+        )
+    # Backstop: the branches above only add detail, and any reason they
+    # do not name (a truncated frame) still refuses.
+    if not summary.complete:
+        raise PackageError(
+            f"Precompilation is incomplete: {summary}. Pass "
+            "require_complete=False to save the partial artifact."
+        )
+
+
+class _GuardLedger:
+    """What a capture's guard filter kept and dropped, per compilation, for the
+    PrecompileSummary.
+
+    A dropped guard does not fail at serving time; it silently widens what a
+    graph is reused for, so the set has to be inspectable.
+    """
+
+    def __init__(self) -> None:
+        # slot -> the rendered code of the first compile that dropped it
+        self.dropped_code: dict[tuple[str, str], str] = {}
+        # slot -> the frames whose compiles kept / dropped / riskily dropped it
+        self.keep_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        self.drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        self.risky_drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
+        # (co_name, co_filename, co_firstlineno) -> one fact set per compilation
+        self.guard_sets: dict[tuple[str, str, int], list[frozenset[_GuardFact]]] = {}
+
+    def record(
+        self,
+        key: tuple[str, str, int],
+        entries: Sequence[GuardFilterEntry],
+        decisions: Sequence[bool],
+        default_kept: Sequence[bool],
+    ) -> None:
+        """Record one compilation of the frame ``key``: the filter's
+        ``decisions`` on ``entries``, and what the default filter would have
+        kept, against which a drop it would not have made is risky."""
+        namespaces = _module_namespaces(entries)
+        global_state_kept = any(
+            keep and e.guard_type == "GLOBAL_STATE"
+            for keep, e in zip(decisions, entries)
+        )
+        facts: set[_GuardFact] = set()
+        for keep, by_default, entry in zip(decisions, default_kept, entries):
+            # One spelling for every slot and fact, so the dropped, risky and
+            # kept sets and the per-variant facts compare as equals.
+            slot = (entry.guard_type, _normalize(strip_local_scope(entry.name)))
+            # A no-op type's check, where it has one, is GLOBAL_STATE's leaf.
+            enforced = keep or (
+                _is_noop_guard_type(entry.guard_type) and global_state_kept
+            )
+            if enforced:
+                self.keep_frames.setdefault(slot, set()).add(key)
+            else:
+                self.drop_frames.setdefault(slot, set()).add(key)
+                rendered = " ; ".join(_render_code(entry.code_parts))
+                if rendered:
+                    self.dropped_code.setdefault(slot, rendered)
+                if by_default or _is_risky_drop(entry, namespaces):
+                    self.risky_drop_frames.setdefault(slot, set()).add(key)
+            if entry.guard_type in _UNMODELLED_GUARD_TYPES:
+                # Never compared, so never claimed to hold or to vary.
+                continue
+            facts.add(
+                _GuardFact(
+                    guard_type=entry.guard_type,
+                    source=slot[1],
+                    code=_render_code(entry.code_parts),
+                    value=_value_fingerprint(entry),
+                    enforced=enforced,
+                )
+            )
+        self.guard_sets.setdefault(key, []).append(frozenset(facts))
+
+    def lossy_frames(self) -> set[tuple[str, str, int]]:
+        """The frames some compile of which dropped a guard."""
+        return {frame for frames in self.drop_frames.values() for frame in frames}
+
+    def summarize(
+        self,
+        entry: _DynamoCacheEntry,
+        eager: frozenset[tuple[str, str, int]],
+        capture_errors: Sequence[str],
+    ) -> PrecompileSummary:
+        """The report for ``entry``, leaving out the frames in ``eager``."""
+        # A frame served eagerly checks no guard, so neither its guards nor
+        # its drops describe what the artifact serves.
+        guard_sets = {k: v for k, v in self.guard_sets.items() if k not in eager}
+
+        dropped = {s for s, frames in self.drop_frames.items() if not frames <= eager}
+        kept = {s for s, frames in self.keep_frames.items() if not frames <= eager}
+
+        # A dropped slot is risky when the SAME source held DIFFERENT values
+        # across a frame's variants: a dropped guard that told the variants
+        # apart cannot pick between them at serve time. Merely being absent
+        # from one variant (a MODULE_MATCH a branch does not touch) is not.
+        # Only variants some kept guard split apart can be compared, so a
+        # dropped slot that is the sole difference between two calls never
+        # recompiles and is never reported here.
+        risky = {
+            s for s, frames in self.risky_drop_frames.items() if not frames <= eager
+        }
+        for variants in guard_sets.values():
+            values: dict[tuple[str, str], set[str]] = {}
+            for facts in variants:
+                for f in facts:
+                    if not f.enforced:
+                        values.setdefault((f.guard_type, f.source), set()).add(f.value)
+            risky |= {slot for slot, seen in values.items() if len(seen) > 1}
+        return _summarize(
+            entry,
+            dropped=dropped,
+            kept=kept,
+            policy_dropped=set(),
+            risky=risky,
+            truncated=frozenset(),
+            capture_errors=capture_errors,
+            guard_sets=guard_sets,
+            dropped_code=self.dropped_code,
+            served_eagerly=eager,
+        )
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -1983,13 +2171,7 @@ class PrecompileSession(Generic[_P, _R]):
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
-        self._dropped_guard_code: dict[tuple[str, str], str] = {}
-        # slot -> the frames whose compiles kept / dropped / riskily dropped it
-        self._keep_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        self._drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        self._risky_drop_frames: dict[tuple[str, str], set[tuple[str, str, int]]] = {}
-        # (co_name, co_filename, co_firstlineno) -> one fact set per compilation
-        self._guard_sets: dict[tuple[str, str, int], list[frozenset[_GuardFact]]] = {}
+        self._guards = _GuardLedger()
         self._capture_errors: list[str] = []
         self._backend_artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
         self._package = _CapturePackage(fn)
@@ -2006,11 +2188,9 @@ class PrecompileSession(Generic[_P, _R]):
         self,
         inner: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]],
     ) -> Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]:
-        """Record what the filter kept and dropped, per compilation, for the summary.
-
-        A dropped guard does not fail at serving time; it silently widens what a
-        graph is reused for, so the set has to be inspectable. One filter call is
-        one compilation, and the package knows which frame is being compiled.
+        """Record what the filter kept and dropped, per compilation, in the
+        guard ledger. One filter call is one compilation, and the package knows
+        which frame is being compiled.
         """
 
         def filter_fn(entries: Sequence[GuardFilterEntry]) -> Sequence[bool]:
@@ -2028,42 +2208,7 @@ class PrecompileSession(Generic[_P, _R]):
                 if current is not None
                 else ("<unknown>", "<unknown>", 0)
             )
-            namespaces = _module_namespaces(entries)
-            global_state_kept = any(
-                keep and e.guard_type == "GLOBAL_STATE"
-                for keep, e in zip(decisions, entries)
-            )
-            facts: set[_GuardFact] = set()
-            for keep, by_default, entry in zip(decisions, default_kept, entries):
-                # One spelling for every slot and fact, so the dropped, risky and
-                # kept sets and the per-variant facts compare as equals.
-                slot = (entry.guard_type, _normalize(strip_local_scope(entry.name)))
-                # A no-op type's check, where it has one, is GLOBAL_STATE's leaf.
-                enforced = keep or (
-                    _is_noop_guard_type(entry.guard_type) and global_state_kept
-                )
-                if enforced:
-                    self._keep_frames.setdefault(slot, set()).add(key)
-                else:
-                    self._drop_frames.setdefault(slot, set()).add(key)
-                    rendered = " ; ".join(_render_code(entry.code_parts))
-                    if rendered:
-                        self._dropped_guard_code.setdefault(slot, rendered)
-                    if by_default or _is_risky_drop(entry, namespaces):
-                        self._risky_drop_frames.setdefault(slot, set()).add(key)
-                if entry.guard_type in _UNMODELLED_GUARD_TYPES:
-                    # Never compared, so never claimed to hold or to vary.
-                    continue
-                facts.add(
-                    _GuardFact(
-                        guard_type=entry.guard_type,
-                        source=slot[1],
-                        code=_render_code(entry.code_parts),
-                        value=_value_fingerprint(entry),
-                        enforced=enforced,
-                    )
-                )
-            self._guard_sets.setdefault(key, []).append(frozenset(facts))
+            self._guards.record(key, entries, decisions, default_kept)
             return decisions
 
         return filter_fn
@@ -2185,7 +2330,7 @@ class PrecompileSession(Generic[_P, _R]):
         standalone driver runs it as plain Python. The entry frame is left alone, since the artifact serves it.
         """
         entry = self._package.cache_entry()
-        lossy = {frame for frames in self._drop_frames.values() for frame in frames}
+        lossy = self._guards.lossy_frames()
         computing = self._package.computing_frames
         eager: set[tuple[str, str, int]] = set()
         codes = list(entry.codes)
@@ -2208,47 +2353,7 @@ class PrecompileSession(Generic[_P, _R]):
 
     def summary(self) -> PrecompileSummary:
         """Coverage and guard information for everything captured so far."""
-        return self._summary_of(*self._served_entry())
-
-    def _summary_of(
-        self, entry: _DynamoCacheEntry, eager: frozenset[tuple[str, str, int]]
-    ) -> PrecompileSummary:
-        # A frame served eagerly checks no guard, so neither its guards nor
-        # its drops describe what the artifact serves.
-        guard_sets = {k: v for k, v in self._guard_sets.items() if k not in eager}
-
-        dropped = {s for s, frames in self._drop_frames.items() if not frames <= eager}
-        kept = {s for s, frames in self._keep_frames.items() if not frames <= eager}
-
-        # A dropped slot is risky when the SAME source held DIFFERENT values
-        # across a frame's variants: a dropped guard that told the variants
-        # apart cannot pick between them at serve time. Merely being absent
-        # from one variant (a MODULE_MATCH a branch does not touch) is not.
-        # Only variants some kept guard split apart can be compared, so a
-        # dropped slot that is the sole difference between two calls never
-        # recompiles and is never reported here.
-        risky = {
-            s for s, frames in self._risky_drop_frames.items() if not frames <= eager
-        }
-        for variants in guard_sets.values():
-            values: dict[tuple[str, str], set[str]] = {}
-            for facts in variants:
-                for f in facts:
-                    if not f.enforced:
-                        values.setdefault((f.guard_type, f.source), set()).add(f.value)
-            risky |= {slot for slot, seen in values.items() if len(seen) > 1}
-        return _summarize(
-            entry,
-            dropped=dropped,
-            kept=kept,
-            policy_dropped=set(),
-            risky=risky,
-            truncated=frozenset(),
-            capture_errors=self._capture_errors,
-            guard_sets=guard_sets,
-            dropped_code=self._dropped_guard_code,
-            served_eagerly=eager,
-        )
+        return self._guards.summarize(*self._served_entry(), self._capture_errors)
 
     def _gated_summary(
         self,
@@ -2258,7 +2363,7 @@ class PrecompileSession(Generic[_P, _R]):
     ) -> PrecompileSummary:
         """Run the coverage and guard gates, or raise saying which one failed."""
         entry, eager = self._served_entry()
-        summary = self._summary_of(entry, eager)
+        summary = self._guards.summarize(entry, eager, self._capture_errors)
         if _is_variantless_entry_fallback(entry):
             # The artifact build refuses this too, so no flag is a way out; say
             # so rather than suggest one. Checked before every other gate and
@@ -2269,62 +2374,10 @@ class PrecompileSession(Generic[_P, _R]):
                 f"{_variantless_entry_fallback_message(name)} The artifact build "
                 f"refuses this whatever require_complete says."
             )
-        if require_no_risky_drops and summary.risky_dropped_guards:
-            raise PackageError(
-                f"Precompilation dropped guard(s) that can affect dispatch on "
-                f"{[n for _, n in summary.risky_dropped_guards]}. Each of those names "
-                f"a slot whose value differed between captured variants, a "
-                f"configuration-dependent identity slot, or a guard discarded by a "
-                f"custom filter. Nothing checks it at load time, so a different value "
-                f"can silently select the wrong graph instead of recompiling. Make the "
-                f"value reachable through a serializable guard, pin both machines to "
-                f"the same value, or pass require_no_risky_drops=False to accept the "
-                f"risk explicitly."
-            )
+        if require_no_risky_drops:
+            _check_no_risky_drops(summary)
         if require_complete:
-            if summary.capture_errors:
-                raise PackageError(
-                    "Precompilation is incomplete because a captured call raised: "
-                    f"{list(summary.capture_errors)}. Re-run every example "
-                    "successfully, or pass require_complete=False to save the partial "
-                    "artifact."
-                )
-            if summary.guarded_codes == 0:
-                raise PackageError(
-                    "Precompilation captured no compiled code. Capture happens by "
-                    "execution, so the callable must actually be run inside the "
-                    "capture block."
-                )
-            if summary.backend_graphs == 0:
-                raise PackageError(
-                    "Precompilation compiled no graph: every captured frame was "
-                    "empty, so the artifact carries no compiled compute. Pass "
-                    "require_complete=False to write the guards-only artifact anyway."
-                )
-            if summary.uncovered_frames:
-                raise PackageError(
-                    f"Precompilation exercised frame(s) that produced NO guarded code "
-                    f"at all: {list(summary.uncovered_frames)}. Those paths are absent "
-                    f"from the artifact. This is expected for a frame that only "
-                    f"dispatches to covered submodules; it also looks exactly like a "
-                    f"frame whose compile error was suppressed (suppress_errors=True; "
-                    f"Dynamo logs that error as a warning). Pass require_complete=False "
-                    f"once you have confirmed which."
-                )
-            if summary.bypassed:
-                raise PackageError(
-                    f"Precompilation is incomplete: {len(summary.bypassed)} frame(s) "
-                    f"were bypassed and will serve nothing: {list(summary.bypassed)}. "
-                    f"This usually means their guards could not be serialized. Pass "
-                    f"require_complete=False to accept a partial artifact."
-                )
-            # Backstop: the branches above only add detail, and any reason they
-            # do not name (a truncated frame) still refuses.
-            if not summary.complete:
-                raise PackageError(
-                    f"Precompilation is incomplete: {summary}. Pass "
-                    "require_complete=False to save the partial artifact."
-                )
+            _check_complete(summary)
         return summary
 
     def snapshot_artifact(
@@ -2341,13 +2394,115 @@ class PrecompileSession(Generic[_P, _R]):
         recorded, so run the session under ``with_fresh_cache()`` (``capture()``
         does) to keep it to this session's compiles.
         """
+        from torch._precompile import _build_multigraph_artifact
+
+        summary = self._gated_summary(
+            require_complete=require_complete,
+            require_no_risky_drops=require_no_risky_drops,
+        )
+        backends = self._collect_backends()
+        op_devices = self._op_devices(backends)
+        entry = self._served_entry()[0]
+        modules, ops, keys = self._custom_op_sections(entry, op_devices)
+        options = None if isinstance(self._backend, str) else self._backend.config
+        return _build_multigraph_artifact(
+            entry,
+            backends,
+            summary,
+            self._backend_name,
+            self._fn,
+            custom_op_modules=modules,
+            custom_ops=ops,
+            custom_op_keys=keys,
+            cudagraph_config=self._cudagraph_config(backends),
+            inductor_options=options,
+        )
+
+    def _op_devices(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[tuple[str, str], set[str]]:
+        """Each op the captured frames run, with the device types it runs on.
+
+        A graph-break op runs eagerly on its inputs' devices, or on those of any
+        compiled frame, and a graph's ops on the graph's devices.
+        """
         from torch._functorch._aot_autograd.aot_autograd_result import (
             BundledAOTAutogradCacheArtifact,
         )
         from torch._inductor.output_code import CompiledFxGraph
+        from torch._precompile import _called_op_names
+
+        package = self._package
+        op_devices: dict[tuple[str, str], set[str]] = {
+            n: set(package._device_types) for n in package.graph_break_op_names
+        }
+        for n, t in package.graph_break_op_devices:
+            op_devices.setdefault(n, set()).add(t)
+        for backend_id, artifact in backends.items():
+            # Unlike a make_fx capture, the graph's ops stay even if Inductor
+            # decomposed them, since the frame's guards can name them.
+            names = set(package.op_names.get(backend_id, ()))
+            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                # Inductor's code also calls the ops a post-grad pass inserted,
+                # and those of the backward.
+                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                for result in (c.result for c in compiled if c is not None):
+                    if isinstance(result, CompiledFxGraph):
+                        names |= _called_op_names(result.source_code)
+            for n in names:
+                op_devices.setdefault(n, set()).update(
+                    package.device_types.get(backend_id, ())
+                )
+        return op_devices
+
+    def _cudagraph_config(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[str, dict[str, bool]]:
+        """Per Inductor backend, the config load post-compiles it under.
+
+        CUDA graphs are on if one of the backend's graphs compiled with them asked
+        for. Such a graph then runs as one, or is reported as skipped again if it
+        cannot, and a graph that did not ask is not counted as skipped. Each
+        record also holds the cudagraph_trees the capture's compiles were held to.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+
+        config: dict[str, dict[str, bool]] = {}
+        for backend_id, artifact in backends.items():
+            if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                continue
+            compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+            graphs = [c.result for c in compiled if c is not None]
+            flags = [
+                g.cudagraphs_requested for g in graphs if isinstance(g, CompiledFxGraph)
+            ]
+            if flags:
+                trees = self._inductor_pins["triton.cudagraph_trees"]
+                config[backend_id] = {
+                    "triton.cudagraphs": any(flags),
+                    "triton.cudagraph_trees": trees,
+                }
+        return config
+
+    def _custom_op_sections(
+        self,
+        entry: _DynamoCacheEntry,
+        op_devices: dict[tuple[str, str], set[str]],
+    ) -> tuple[
+        tuple[str, ...],
+        tuple[tuple[str, str], ...],
+        dict[tuple[str, str], tuple[str, ...]],
+    ]:
+        """The artifact's custom op sections: the modules to import, the custom
+        ops among ``op_devices`` and the kernel keys checked for each.
+
+        Warns about unregistered ops, but only those no earlier snapshot of this
+        session warned about.
+        """
         from torch._precompile import (
-            _build_multigraph_artifact,
-            _called_op_names,
             _custom_op_modules,
             _custom_ops,
             _device_kernel_keys,
@@ -2357,44 +2512,6 @@ class PrecompileSession(Generic[_P, _R]):
             _warn_unregistered_ops,
         )
 
-        summary = self._gated_summary(
-            require_complete=require_complete,
-            require_no_risky_drops=require_no_risky_drops,
-        )
-        backends = self._collect_backends()
-        package = self._package
-        # Each op's devices: a graph-break op runs eagerly on its inputs' devices, or
-        # on those of any compiled frame, and a graph's ops on the graph's devices.
-        op_devices: dict[tuple[str, str], set[str]] = {
-            n: set(package._device_types) for n in package.graph_break_op_names
-        }
-        for n, t in package.graph_break_op_devices:
-            op_devices.setdefault(n, set()).add(t)
-        # Per Inductor backend, the config load post-compiles it under: CUDA
-        # graphs on if one of its graphs compiled with them asked for. Such a
-        # graph then runs as one, or is reported as skipped again if it cannot,
-        # and a graph that did not ask is not counted as skipped.
-        cudagraph_config: dict[str, dict[str, bool]] = {}
-        for backend_id, artifact in backends.items():
-            # Unlike a make_fx capture, the graph's ops stay even if Inductor
-            # decomposed them, since the frame's guards can name them.
-            names = set(package.op_names.get(backend_id, ()))
-            if isinstance(artifact, BundledAOTAutogradCacheArtifact):
-                # Inductor's code also calls the ops a post-grad pass inserted,
-                # and those of the backward.
-                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
-                flags: list[bool] = []
-                for result in (c.result for c in compiled if c is not None):
-                    if isinstance(result, CompiledFxGraph):
-                        names |= _called_op_names(result.source_code)
-                        flags.append(result.cudagraphs_requested)
-                if flags:
-                    cudagraph_config[backend_id] = {"triton.cudagraphs": any(flags)}
-            for n in names:
-                op_devices.setdefault(n, set()).update(
-                    package.device_types.get(backend_id, ())
-                )
-        entry = self._served_entry()[0]
         ops = _custom_ops(op_devices)
         # An op no compiled graph names a device for is checked on every key.
         keys = {
@@ -2417,22 +2534,7 @@ class PrecompileSession(Generic[_P, _R]):
         if not warned <= self._warned_ops:
             self._warned_ops |= warned
             _warn_unregistered_ops(found, tuple(sorted(served - set(found.modules))))
-        sections = dict(custom_op_modules=modules, custom_ops=ops, custom_op_keys=keys)
-        options = None if isinstance(self._backend, str) else self._backend.config
-        pins = self._inductor_pins
-        for record in cudagraph_config.values():
-            # Also the cudagraph_trees the capture's compiles were held to.
-            record["triton.cudagraph_trees"] = pins["triton.cudagraph_trees"]
-        return _build_multigraph_artifact(
-            entry,
-            backends,
-            summary,
-            self._backend_name,
-            self._fn,
-            cudagraph_config=cudagraph_config,
-            inductor_options=options,
-            **sections,
-        )
+        return modules, ops, keys
 
 
 def precompile_capture(
