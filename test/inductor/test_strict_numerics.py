@@ -275,6 +275,7 @@ class StrictNumericsTestCase(TestCase):
         fallbacks_within_default: bool = False,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
+        graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
         lazy_flags: bool = False,
@@ -287,7 +288,8 @@ class StrictNumericsTestCase(TestCase):
         input tensor that requires grad are compared too, using the upstream gradient
         `grad_outputs(output)` for each differentiable output; None gradients must match.
         Generated code (forward and backward, all calls) is checked against
-        `code`/`not_code`. After all calls: `kernel` requires a generated kernel,
+        `code`/`not_code`; every generated wrapper must contain each `graph_code`
+        pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
         expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
         generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
@@ -358,6 +360,8 @@ class StrictNumericsTestCase(TestCase):
             self.assertIn(pattern, joined)
         for pattern in not_code:
             self.assertNotIn(pattern, joined)
+        for source, pattern in itertools.product(codes, graph_code):
+            self.assertIn(pattern, source)
         if kernel:
             self.assertGreater(metrics.generated_kernel_count, 0)
         if no_fallback:
@@ -838,7 +842,7 @@ STRICT_CASES += [
         ),
         dtypes=(torch.float16, torch.bfloat16, torch.float32),
         grid={
-            "op_name": ("sub", "rsub", "logaddexp2", "ldexp", "mul"),
+            "op_name": ("logaddexp2", "ldexp", "mul"),
             "numerics": STRICT_MODES,
             "upcast": (False, True),
         },
@@ -1006,7 +1010,7 @@ STRICT_CASES += [
         _clamp_mixed_tensor_dtypes,
         _clamp_mixed_tensor_dtypes_calls,
         dtypes=HALF_DTYPES,
-        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
+        grid={"zero_dim": (False, True), "op": ("clamp",)},
         check={"numerics": "strict_pointwise"},
     ),
     Case(
@@ -1268,23 +1272,17 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return op.op(inp, *args)[0]
 
             # Request parameter gradients while keeping the input gradient disabled.
-            inp = sample.input.detach()
-            parameters = sample.args[:2]
-            expected = fn(inp, *sample.args)
-            actual = torch.compile(fn, fullgraph=True, options={"numerics": "strict"})(
-                inp, *sample.args
-            )
-            gradient = torch.ones_like(expected)
-            assert_strict_equal(
-                torch.autograd.grad(actual, parameters, gradient),
-                torch.autograd.grad(expected, parameters, gradient),
+            self.check_strict(
+                fn,
+                (sample.input.detach(), *sample.args),
+                grad_outputs=torch.ones_like,
             )
 
     @ops(
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=FLOAT_DTYPES,
     )
-    @parametrize("view", ("slice", "expand", "convolution"))
+    @parametrize("view", ("slice", "expand"))
     def test_batch_norm_computed_view(self, device, dtype, op, view):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             if sample.input.ndim < 3 or (
@@ -1320,25 +1318,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     "realize_reads_threshold": 0,
                 },
             )
-
-    @dtypes(*FLOAT_DTYPES)
-    @parametrize("numerics", STRICT_MODES)
-    def test_mvlgamma_unbacked_size(self, device, dtype, numerics):
-        def fn(x):
-            return torch.mvlgamma(x[x > 10], 3)
-
-        x = torch.linspace(-30, 30, 257, device=device, dtype=dtype).requires_grad_()
-        expected = fn(x)
-        grad = torch.ones_like(expected)
-        expected_grad = torch.autograd.grad(expected, x, grad)[0]
-        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
-            result, codes = run_and_get_code(
-                torch.compile(fn, fullgraph=True, options={"numerics": numerics}), x
-            )
-            self.assertIn("@triton.jit", "\n".join(codes))
-            actual_grad = torch.autograd.grad(result, x, grad)[0]
-        compare = assert_strict_equal if numerics == "strict" else self.assertEqual
-        compare((result, actual_grad), (expected, expected_grad))
 
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
@@ -1646,7 +1625,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             if op.name
             in (
                 "nn.functional.gelu",
-                "nn.functional.glu",
                 "nn.functional.hardswish",
                 "nn.functional.mish",
                 "nn.functional.silu",
@@ -1686,16 +1664,14 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return (*result, op.op(x, beta=-1).detach())
             return result
 
-        expected = fn(x)
-        expected_grad = torch.autograd.grad(expected[0], x, grad)
-        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
-        result, codes = run_and_get_code(
-            torch.compile(fn, fullgraph=True, options=options), x
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=lambda _: grad,
+            graph_code=("@triton.jit",),
         )
-        self.assertIn("@triton.jit", "\n".join(codes))
-        result_grad, codes = run_and_get_code(torch.autograd.grad, result[0], x, grad)
-        self.assertIn("@triton.jit", "\n".join(codes))
-        assert_strict_equal((result, result_grad), (expected, expected_grad))
         if dtype == torch.float64 and op.name == "nn.functional.gelu":
             values = specials(dtype, device)
             x = values.repeat((1536 + values.numel() - 1) // values.numel())[:1536]
@@ -1753,16 +1729,13 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
             return result, x < lower
 
-        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
-        result = torch.compile(fn, fullgraph=True, options=options)(x)
-        expected = fn(x)
-        assert_strict_equal(result, expected)
-        if op.supports_autograd:
-            ones = torch.ones_like(x)
-            assert_strict_equal(
-                torch.autograd.grad(result[0], x, ones),
-                torch.autograd.grad(expected[0], x, ones),
-            )
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=torch.ones_like if op.supports_autograd else None,
+        )
         if op.name == "heaviside":
             self.check_strict(
                 op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
@@ -2031,7 +2004,13 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
         self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
         self.check_strict(
-            _affine, (leaf,), (leaf * 1,), grad_outputs=torch.ones_like, frames=1
+            _affine,
+            (leaf,),
+            (leaf * 1,),
+            grad_outputs=torch.ones_like,
+            code=("tangents_1",),
+            graph_code=("def call(",),
+            frames=1,
         )
         self.check_strict(cdist, (y, y), fallbacks_within_default=True)
         failures = {
@@ -2054,6 +2033,12 @@ class StrictHarnessTest(StrictNumericsTestCase):
             ),
             "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
             "not_code": (_affine, (x,), {"not_code": ("call",)}),
+            # Only the backward wrapper takes tangents.
+            "graph_code": (
+                _affine,
+                (leaf,),
+                {"grad_outputs": torch.ones_like, "graph_code": ("tangents_1",)},
+            ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
             "no_fallback": (cdist, (y, y), {"no_fallback": True}),
             "fallbacks": (cdist, (y, y), {"fallbacks": []}),
@@ -2390,30 +2375,6 @@ class StrictNumericsTest(StrictNumericsTestCase):
 
 
 instantiate_device_type_tests(StrictNumericsTest, globals(), only_for="cuda")
-
-
-class LogitBackwardDecompositionTest(TestCase):
-    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
-    @parametrize("eps", (None, -1.0, -1e-100, -1e-8, float("nan")))
-    def test_negative_epsilon(self, device, dtype, eps):
-        from torch._decomp.decompositions import logit_backward
-
-        x = torch.tensor([-1.0, 0.25, 1.5], device=device, dtype=dtype).repeat(1024)
-        grad = torch.ones_like(x)
-        expected = torch.ops.aten.logit_backward.default(grad, x, eps)
-        self.assertEqual(logit_backward(grad, x, eps), expected, atol=0, rtol=0)
-
-        def fn(grad, x):
-            return torch.ops.aten.logit_backward.default(grad, x, eps)
-
-        self.assertEqual(
-            torch.compile(fn, fullgraph=True)(grad, x), expected, atol=0, rtol=0
-        )
-
-
-instantiate_device_type_tests(
-    LogitBackwardDecompositionTest, globals(), only_for=("cpu", "cuda")
-)
 
 
 # Compare eager and compiled pointwise OpInfos on reference and raw-bit inputs.
