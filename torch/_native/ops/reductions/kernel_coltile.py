@@ -380,11 +380,9 @@ class _OrderedColReduce:
             final_batch = partition == Int32(nbatch - 1)
             remaining = Int32(tail) if final_batch else Int32(bte)
             chunk = Int32(last_chunk) if final_batch else Int32(full_chunk)
-            offset = warp * chunk
-            offset = remaining if offset > remaining else offset  # noqa: FURB136 -- no min
+            offset = cutlass.min(warp * chunk, remaining)
             warp_base = split_base + offset
-            end = offset + chunk
-            end = remaining if end > remaining else end  # noqa: FURB136 -- no min
+            end = cutlass.min(offset + chunk, remaining)
             bound = split_base + end
         # A padded or ragged warp can start at its bound; its leaves all mask, so its
         # view starts at most at R - 1.
@@ -495,9 +493,10 @@ def reduce_ordered_col(
 ) -> tuple[torch.Tensor, ...] | None:
     """Reduce axis -2 of a contiguous (R, C) or (B, R, C) view, or return None.
 
-    allow_split lets rows past one looped plan run as split plans. Those decline for
-    inputs outside _ORDERED_SPLIT_DTYPES, Int32 partial-index overflow and over
-    _MAX_NPAR partitions.
+    allow_split lets rows the planner splits (past _K_TWO_KERNEL_THRESHOLD batches) run
+    as split plans; looped plans of more than one batch still decline. Split plans also
+    decline for inputs outside _ORDERED_SPLIT_DTYPES, Int32 partial-index overflow and
+    over _MAX_NPAR partitions.
     """
     if not x.is_cuda:
         raise AssertionError(f"want a CUDA input, got {x.device}")
