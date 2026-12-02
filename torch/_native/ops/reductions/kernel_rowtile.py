@@ -951,7 +951,9 @@ def reduce_row_tile(
     # Dispatchers resolve PYTORCH_NATIVE_INNER_TREE (reduction_order), so only an explicit
     # order="inner_tree" selects the tree here, and it raises rather than use another DAG.
     if order not in (None, "unordered", "inner_tree"):
-        raise ValueError(f"order must be None, 'unordered' or 'inner_tree': {order!r}")
+        hint = " ('linear' is now 'unordered')" if order == "linear" else ""
+        msg = f"order must be None, 'unordered' or 'inner_tree': {order!r}{hint}"
+        raise ValueError(msg)
     # Rows of whole vectors at a pitch of whole vectors have no edges; normal path
     # selection folds them with one kernel per vector class.
     if ragged_vector:
