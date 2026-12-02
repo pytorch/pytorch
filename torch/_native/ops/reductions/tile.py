@@ -744,7 +744,8 @@ class TileReduce:
             self.use_tma,
             self.combine,
             self.pc,
-            self.trait.nfields,
+            # Field dtypes, not just their count: trait_key need not fix the accumulator.
+            self.trait.fdtypes,
             self.N if self.use_tma else 0,
             self.npairs_red,
             self.npairs_kept,
