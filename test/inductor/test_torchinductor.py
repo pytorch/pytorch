@@ -3029,6 +3029,38 @@ class CommonTemplate:
     @torch._dynamo.config.patch(
         {"dynamic_shapes": False, "assume_static_by_default": True}
     )
+    def test_bool_split_associative_scan(self):
+        # Long bool rows take the split-scan path. tl.int1 is 1 bit, so packing
+        # the block value as tl.uint{bitwidth} used to emit tl.uint1.
+        if self.device != "cuda" and self.device != "xpu":
+            raise unittest.SkipTest("associative_scan only supported on GPU")
+
+        from torch._higher_order_ops.associative_scan import associative_scan
+
+        def fn(t):
+            return associative_scan(
+                lambda a, b: a | b, t, dim=1, combine_mode="pointwise"
+            )
+
+        x = torch.zeros((2, 16389), device=self.device, dtype=torch.bool)
+        x[:, 5000] = True
+        expect = fn(x)
+        actual, codes = run_and_get_code(torch.compile(fn), x)
+        self.assertEqual(expect, actual)
+        code = "\n".join(codes)
+        self.assertIn("exclusive_scan_decoupled_lookback", code)
+        self.assertIn("tl.uint8", code)
+        self.assertNotIn("tl.uint1", code)
+
+    @skip_if_device(
+        lambda device: device != "cuda" and device != "xpu",
+        "associative_scan only supported on GPU",
+    )
+    @skip_if_halide  # scan ops
+    # TODO: support lifted symints when dynamic
+    @torch._dynamo.config.patch(
+        {"dynamic_shapes": False, "assume_static_by_default": True}
+    )
     def test_custom_scan_op_multi_input(self):
         if self.device != "cuda" and self.device != "xpu":
             raise unittest.SkipTest("associative_scan only supported on GPU")
