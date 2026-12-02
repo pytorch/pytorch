@@ -21,11 +21,7 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import ops
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_utils import (
-    HardwareClassification,
-    skipIfRocm,
-    skipIfXpu,
-)
+from torch.testing._internal.common_utils import HardwareClassification, skipIfRocm
 from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON, requires_triton
 from torch.utils._ordered_set import OrderedSet
 
@@ -74,138 +70,106 @@ class TestCustomLowering(InductorTestCase):
         )
 
 
-test_inductor_ops = torch.library.Library(  # noqa: SCOPED_LIBRARY
-    "test_inductor_ops", "DEF"
-)
-privateuse1 = torch._C._get_privateuse1_backend_name().upper()
-_impl_meta = torch.library.Library(  # noqa: SCOPED_LIBRARY
-    "test_inductor_ops", "IMPL", "Meta"
-)
-_impl_cuda = torch.library.Library(  # noqa: SCOPED_LIBRARY
-    "test_inductor_ops", "IMPL", "CUDA"
-)
-_impl_xpu = torch.library.Library(  # noqa: SCOPED_LIBRARY
-    "test_inductor_ops", "IMPL", "XPU"
-)
-_impl_pu1 = torch.library.Library(  # noqa: SCOPED_LIBRARY
-    "test_inductor_ops", "IMPL", privateuse1
-)
-
-
-def _register_jagged_to_padded_dense():
-    # Approximation of fbgemm.jagged_to_padded_dense_forward
-    test_inductor_ops.define(
-        "jagged_to_padded_dense(Tensor input, Tensor offsets, SymInt max_seq_len, Scalar pad_value) -> Tensor"
-    )
-
-    def j2pd_meta(inp, offsets, max_seq_len, pad_value):
-        return torch.empty(
-            (offsets.shape[0] - 1, max_seq_len, inp.shape[1]),
-            device=inp.device,
-            dtype=inp.dtype,
-        )
-
-    def j2pd_gpu(inp, offsets, max_seq_len, pad_value):
-        res = torch.full(
-            (offsets.shape[0] - 1, max_seq_len, inp.shape[1]),
-            pad_value,
-            device=inp.device,
-            dtype=inp.dtype,
-        )
-        for b in range(offsets.shape[0] - 1):
-            for r in range(offsets[b + 1] - offsets[b]):
-                res[b][r] = inp[offsets[b] + r]
-        return res
-
-    def j2pd_lowering(inp, offsets, max_seq_len, pad_value):
-        offsets_loader = offsets.make_loader()
-        inp_loader = inp.make_loader()
-        jagged_len = inp.get_size()[0]
-        offsets_dtype = offsets.get_dtype()
-
-        def inner_fn(index):
-            batch_idx, seq_idx, emb_idx = index
-
-            begin_idx = ops.indirect_indexing(
-                offsets_loader([batch_idx]),
-                jagged_len + 1,
-            )
-            end_idx = offsets_loader([batch_idx + 1])
-            jagged_idx = begin_idx + seq_idx
-
-            return ops.masked(
-                ops.lt(
-                    ops.index_expr(jagged_idx, offsets_dtype),
-                    end_idx,
-                ),
-                lambda: inp_loader([jagged_idx, emb_idx]),
-                pad_value,
-            )
-
-        return Pointwise.create(
-            device=inp.get_device(),
-            dtype=inp.get_dtype(),
-            inner_fn=inner_fn,
-            ranges=[offsets.get_size()[0] - 1, max_seq_len, inp.get_size()[1]],
-        )
-
-    register_lowering(
-        torch.ops.test_inductor_ops.jagged_to_padded_dense, type_promotion_kind=None
-    )(j2pd_lowering)
-
-    _impl_meta.impl("jagged_to_padded_dense", j2pd_meta)
-    _impl_cuda.impl("jagged_to_padded_dense", j2pd_gpu)
-    _impl_xpu.impl("jagged_to_padded_dense", j2pd_gpu)
-    _impl_pu1.impl("jagged_to_padded_dense", j2pd_gpu)
-
-
-def _register_asm_op():
-    # Approximation of fbgemm.jagged_to_padded_dense_forward
-    test_inductor_ops.define("tanh_approx(Tensor input) -> Tensor")
-
-    def tanh_approx_meta(inp):
-        return torch.tanh(inp)
-
-    _impl_meta.impl("tanh_approx", tanh_approx_meta)
-
-    def tanh_approx_lowering(inp):
-        fn = partial(ops.inline_asm_elementwise, asm="tanh.approx.f32 $0, $1;")
-        return make_pointwise(fn)(inp)
-
-    register_lowering(
-        torch.ops.test_inductor_ops.tanh_approx, type_promotion_kind=None
-    )(tanh_approx_lowering)
-
-    test_inductor_ops.define("add_custom(Tensor a, Tensor b) -> Tensor")
-
-    def add_custom(a, b):
-        return a + b
-
-    _impl_meta.impl("add_custom", add_custom)
-
-    def add_custom_lowering(a, b):
-        if torch.version.hip:
-            # ROCm GCN assembly
-            fn = partial(
-                ops.inline_asm_elementwise,
-                asm="v_add_f32 $0, $1, $2",
-                constraints="=v, v, v",
-            )
-        else:
-            fn = partial(ops.inline_asm_elementwise, asm="add.f32 $0, $1, $2;")
-        return make_pointwise(fn)(a, b)
-
-    register_lowering(torch.ops.test_inductor_ops.add_custom, type_promotion_kind=None)(
-        add_custom_lowering
-    )
-
-
-_register_jagged_to_padded_dense()
-_register_asm_op()
+_REGISTERED = False
 
 
 class TestCustomLoweringDevice(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        global _REGISTERED
+        if _REGISTERED:
+            return
+        _REGISTERED = True
+        cls.test_inductor_ops = torch.library.Library(  # noqa: SCOPED_LIBRARY
+            "test_inductor_ops", "DEF"
+        )
+        privateuse1 = torch._C._get_privateuse1_backend_name().upper()
+        cls.device_list = ["Meta", "CUDA", "XPU", privateuse1]
+        for device in cls.device_list:
+            setattr(
+                cls,
+                "impl_" + device.lower(),
+                torch.library.Library(  # noqa: SCOPED_LIBRARY
+                    "test_inductor_ops", "IMPL", device
+                ),
+            )
+        cls._register_jagged_to_padded_dense()
+
+    @classmethod
+    def tearDown(cls):
+        super().tearDownClass()
+
+    @classmethod
+    def _register_jagged_to_padded_dense(cls):
+        # Approximation of fbgemm.jagged_to_padded_dense_forward
+        cls.test_inductor_ops.define(
+            "jagged_to_padded_dense(Tensor input, Tensor offsets, SymInt max_seq_len, Scalar pad_value) -> Tensor"
+        )
+
+        def j2pd_meta(inp, offsets, max_seq_len, pad_value):
+            return torch.empty(
+                (offsets.shape[0] - 1, max_seq_len, inp.shape[1]),
+                device=inp.device,
+                dtype=inp.dtype,
+            )
+
+        def j2pd_gpu(inp, offsets, max_seq_len, pad_value):
+            res = torch.full(
+                (offsets.shape[0] - 1, max_seq_len, inp.shape[1]),
+                pad_value,
+                device=inp.device,
+                dtype=inp.dtype,
+            )
+            for b in range(offsets.shape[0] - 1):
+                for r in range(offsets[b + 1] - offsets[b]):
+                    res[b][r] = inp[offsets[b] + r]
+            return res
+
+        def j2pd_lowering(inp, offsets, max_seq_len, pad_value):
+            offsets_loader = offsets.make_loader()
+            inp_loader = inp.make_loader()
+            jagged_len = inp.get_size()[0]
+            offsets_dtype = offsets.get_dtype()
+
+            def inner_fn(index):
+                batch_idx, seq_idx, emb_idx = index
+
+                begin_idx = ops.indirect_indexing(
+                    offsets_loader([batch_idx]),
+                    jagged_len + 1,
+                )
+                end_idx = offsets_loader([batch_idx + 1])
+                jagged_idx = begin_idx + seq_idx
+
+                return ops.masked(
+                    ops.lt(
+                        ops.index_expr(jagged_idx, offsets_dtype),
+                        end_idx,
+                    ),
+                    lambda: inp_loader([jagged_idx, emb_idx]),
+                    pad_value,
+                )
+
+            return Pointwise.create(
+                device=inp.get_device(),
+                dtype=inp.get_dtype(),
+                inner_fn=inner_fn,
+                ranges=[offsets.get_size()[0] - 1, max_seq_len, inp.get_size()[1]],
+            )
+
+        register_lowering(
+            torch.ops.test_inductor_ops.jagged_to_padded_dense, type_promotion_kind=None
+        )(j2pd_lowering)
+
+        cls.impl_meta.impl("jagged_to_padded_dense", j2pd_meta)
+        cls.impl_cuda.impl("jagged_to_padded_dense", j2pd_gpu)
+        cls.impl_xpu.impl("jagged_to_padded_dense", j2pd_gpu)
+        privateuse1_name = torch._C._get_privateuse1_backend_name()
+        impl_privateuse1 = getattr(cls, f"impl_{privateuse1_name}")
+        impl_privateuse1.impl("jagged_to_padded_dense", j2pd_gpu)
 
     @requires_triton()
     def test_jagged_to_padded_dense_sanity(self, device):
@@ -253,12 +217,77 @@ class TestCustomLoweringDevice(InductorTestCase):
             fn(inp, offsets, max_seq_len), fn_opt(inp, offsets, max_seq_len)
         )
 
+
+class TestCustomLoweringCuda(InductorTestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.test_inductor_ops_asm = torch.library.Library(  # noqa: SCOPED_LIBRARY
+            "test_inductor_ops_asm", "DEF"
+        )
+        cls.device_list = ["Meta", "CUDA"]
+        for device in cls.device_list:
+            setattr(
+                cls,
+                "impl_" + device.lower(),
+                torch.library.Library(  # noqa: SCOPED_LIBRARY
+                    "test_inductor_ops_asm", "IMPL", device
+                ),
+            )
+        cls._register_asm_op()
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+
+    @classmethod
+    def _register_asm_op(cls):
+        # Approximation of fbgemm.jagged_to_padded_dense_forward
+        cls.test_inductor_ops_asm.define("tanh_approx(Tensor input) -> Tensor")
+
+        def tanh_approx_meta(inp):
+            return torch.tanh(inp)
+
+        cls.impl_meta.impl("tanh_approx", tanh_approx_meta)
+
+        def tanh_approx_lowering(inp):
+            fn = partial(ops.inline_asm_elementwise, asm="tanh.approx.f32 $0, $1;")
+            return make_pointwise(fn)(inp)
+
+        register_lowering(
+            torch.ops.test_inductor_ops_asm.tanh_approx, type_promotion_kind=None
+        )(tanh_approx_lowering)
+
+        cls.test_inductor_ops_asm.define("add_custom(Tensor a, Tensor b) -> Tensor")
+
+        def add_custom(a, b):
+            return a + b
+
+        cls.impl_meta.impl("add_custom", add_custom)
+
+        def add_custom_lowering(a, b):
+            if torch.version.hip:
+                # ROCm GCN assembly
+                fn = partial(
+                    ops.inline_asm_elementwise,
+                    asm="v_add_f32 $0, $1, $2",
+                    constraints="=v, v, v",
+                )
+            else:
+                fn = partial(ops.inline_asm_elementwise, asm="add.f32 $0, $1, $2;")
+            return make_pointwise(fn)(a, b)
+
+        register_lowering(
+            torch.ops.test_inductor_ops_asm.add_custom, type_promotion_kind=None
+        )(add_custom_lowering)
+
     @requires_triton()
     @skipIfRocm
-    @skipIfXpu(msg="`tl.inline_asm_elementwise` is not yet supported on Intel GPUs")
     def test_tanh_approx(self, device):
         def fn(inp):
-            return torch.ops.test_inductor_ops.tanh_approx(inp)
+            return torch.ops.test_inductor_ops_asm.tanh_approx(inp)
 
         inp = torch.randn(32, device=device)
         fn_opt = torch.compile(fn)
@@ -269,10 +298,9 @@ class TestCustomLoweringDevice(InductorTestCase):
 
     @requires_triton()
     @skipIfRocm
-    @skipIfXpu(msg="`tl.inline_asm_elementwise` is not yet supported on Intel GPUs")
     def test_reused_inline_asm_realized(self, device):
         def fn(inp):
-            y = torch.ops.test_inductor_ops.tanh_approx(inp)
+            y = torch.ops.test_inductor_ops_asm.tanh_approx(inp)
             return y.sum(dim=0), y.sum(dim=1)
 
         inp = torch.randn(32, 64, device=device)
@@ -283,10 +311,9 @@ class TestCustomLoweringDevice(InductorTestCase):
         self.assertEqual("\n".join(code).count("tanh.approx.f32"), 1)
 
     @requires_triton()
-    @skipIfXpu(msg="`tl.inline_asm_elementwise` is not yet supported on Intel GPUs")
     def test_multi_inp_asm(self, device):
         def fn(a, b):
-            return torch.ops.test_inductor_ops.add_custom(a, b)
+            return torch.ops.test_inductor_ops_asm.add_custom(a, b)
 
         a = torch.randn(32, device=device)
         b = torch.randn(32, device=device)
@@ -437,6 +464,7 @@ class TestJaggedOutOfTreeBackend(InductorTestCase):
 instantiate_device_type_tests(
     TestCustomLoweringDevice, globals(), allow_xpu=True, except_for="cpu"
 )
+instantiate_device_type_tests(TestCustomLoweringCuda, globals(), only_for="cuda")
 instantiate_device_type_tests(TestJaggedAtenLowerings, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
