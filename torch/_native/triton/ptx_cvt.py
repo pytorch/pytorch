@@ -2,7 +2,7 @@
 The forms of PTX's cvt instruction that Tensor.to(..., round=...) uses in
 Triton code, and how to convert with them. Only planning imports Triton (for
 the PTX version that it emits), so that registering eager Triton kernels can
-import this without importing Triton.
+import this without importing Triton. Inductor uses it too.
 """
 
 import dataclasses
@@ -231,8 +231,9 @@ def plan(
     to nearest, rounded to odd, which the second step then rounds once), or not
     at all for lack of instructions. From float16 or bfloat16, only with an
     instruction from them; otherwise the steps start from the values widened
-    to float32 (exactly), which callers that cannot keep 16-bit values ask
-    for. The steps take the magnitude of the values for UNSIGNED dtypes.
+    to float32 (exactly), which callers that cannot keep 16-bit values (such as
+    Inductor, whose fused producers hand over float32 values) ask for. The steps
+    take the magnitude of the values for UNSIGNED dtypes.
     """
     if dtype in UNSIGNED and rounding == "toward_negative":
         rounding = "toward_zero"

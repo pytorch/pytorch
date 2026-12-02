@@ -6,6 +6,7 @@ from typing import Any
 import sympy
 
 import torch
+from torch._native.triton import ptx_cvt
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 from torch.utils._triton import has_triton_block_ptr
 
@@ -472,3 +473,29 @@ def config_of(
 
     # pyrefly: ignore [bad-argument-count, bad-argument-type]
     return AttrsDescriptorWrapper(divisible_by_16, equal_to_1, pointer_range_32)
+
+
+def rounding_plan(
+    src_dtype: torch.dtype, dtype: torch.dtype, rounding: str, device: torch.device, /
+) -> tuple[ptx_cvt.Step, ...] | None:
+    """ptx_cvt.plan for Triton code on device (from float32 for float16 and
+    bfloat16 sources), for the compute capabilities that its kernels are
+    compiled for: the device's and, for multi-arch AOTI builds, the one they
+    are recompiled for. None (so that Inductor falls back to the eager kernel)
+    when ptx_cvt.plan returns None, on devices other than CUDA (ROCm included),
+    or with Triton older than 3.8 (see ptx_cvt.triton_version_is_sufficient)."""
+    from .cuda.compile_utils import _aoti_recompile_cc
+
+    if device.type != "cuda" or torch.version.hip is not None:
+        return None
+    if not ptx_cvt.triton_version_is_sufficient():
+        return None
+    if src_dtype in (torch.float16, torch.bfloat16):
+        # From float32, even where PTX has instructions from float16 or
+        # bfloat16, to keep the extra precision of fused producers (see
+        # OpsHandler.to_dtype_rounded).
+        src_dtype = torch.float32
+    ccs = (DeviceProperties.create(device).cc,)
+    if (target_cc := _aoti_recompile_cc(ccs[0])) is not None:
+        ccs += (target_cc,)
+    return ptx_cvt.plan(src_dtype, dtype, rounding, ccs)
