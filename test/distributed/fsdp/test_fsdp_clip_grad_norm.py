@@ -20,6 +20,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
+    DEVICE_TYPE,
     DEVICEInitMode,
     FSDPInitMode,
     FSDPTestContinuous,
@@ -48,6 +49,15 @@ class TestClipGradNorm(FSDPTestContinuous):
     """Tests :meth:`FullyShardedDataParallel.clip_grad_norm_`."""
 
     hw_classification = HardwareClassification.ACCELERATOR
+
+    def setUp(self):
+        variant_type = torch.device(self.get_primary_device()).type
+        if variant_type not in ("cpu", "meta") and variant_type != DEVICE_TYPE:
+            self.skipTest(
+                f"FSDPTestContinuous workers use {DEVICE_TYPE}, "
+                f"but this test variant requires {variant_type}"
+            )
+        super().setUp()
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
