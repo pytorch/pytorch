@@ -500,9 +500,9 @@ class Transport(ABC):
         not replay CUDA graphs that captured them afterwards; a stream or graph
         transfer that runs after unregistration fails and terminates the
         process. The storage and its descriptors become invalid; later
-        transfers to them on an open transport raise ``ValueError``. Repeating unregistration on the
-        same handle is a no-op while open. Backends raise ``RuntimeError`` while
-        tracked transfers using the storage are pending.
+        transfers to them on an open transport raise ``ValueError``. Repeating
+        unregistration on the same handle is a no-op while open. Backends raise
+        ``RuntimeError`` while tracked transfers using the storage are pending.
         Backends without storage support raise ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support storage")
