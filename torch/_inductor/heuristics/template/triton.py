@@ -3616,13 +3616,55 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
 
     def _get_config_generator(self) -> partial[Generator[TritonConfig, None, None]]:
         if _use_template_autows():
-            configs = (
-                self._generate_autows_exhaustive_configs()
-                if config.max_autotune_gemm_search_space == "EXHAUSTIVE"
-                else self._generate_autows_configs()
+            if config.max_autotune_gemm_search_space == "EXHAUSTIVE":
+                return partial(
+                    self.preprocess_mm_configs,
+                    configs=self._generate_autows_exhaustive_configs(),
+                )
+            return partial(
+                self._preprocess_autows_configs,
+                configs=self._generate_autows_configs(),
             )
-            return partial(self.preprocess_mm_configs, configs=configs)
         return super()._get_config_generator()
+
+    # A tall-skinny GEMM (M >> N, a few N tiles) is DRAM-bound and its output
+    # write dominates the bytes. Storing from the epilogue partition with a
+    # shallow ring keeps the stores issuing. A narrow GROUP_M of 4 keeps the few
+    # N tiles that share an A row block close together in the tile order.
+    _TALL_SKINNY_STREAMING_CONFIG = BlackwellGPUGemmConfig(
+        256,
+        128,
+        64,
+        3,
+        4,
+        group_m=4,
+        epilogue_subtile=2,
+        data_partition_factor=2,
+        separate_epilogue_store=False,
+        two_ctas=False,
+        use_meta_ws=True,
+        flatten=False,
+    )
+
+    @staticmethod
+    def _is_tall_skinny(m: int, n: int) -> bool:
+        """Whether an (m, n) output is tall and skinny enough to be DRAM-bound
+        on its output write: at most 4 N tiles of 128 and at least 2^18 rows."""
+        return n <= 512 and m >= 2**18
+
+    def _preprocess_autows_configs(
+        self, m: int, n: int, k: int, configs: list[BaseConfig], **kwargs: Any
+    ) -> Generator[TritonConfig, None, None]:
+        if kwargs.get("op_name", "mm") in ("mm", "addmm"):
+            m_hint, n_hint = (
+                int(s)
+                if isinstance(s, (int, sympy.Integer))
+                else V.graph.sizevars.optimization_hint(s, fallback=0)
+                for s in (m, n)
+            )
+            if self._is_tall_skinny(m_hint, n_hint):
+                configs = [*configs, self._TALL_SKINNY_STREAMING_CONFIG]
+        return self.preprocess_mm_configs(m, n, k, configs=configs, **kwargs)
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
         """The Blackwell persistent set crossed with the autoWS-specific knobs."""
