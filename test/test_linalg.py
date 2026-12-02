@@ -12524,18 +12524,12 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
     @skipCUDAIfNoCusolver
     @skipIfNoNvmath
     @dtypes(torch.float, torch.double)
-    @decorateIf(
-        unittest.skip('cuSOLVER Xpolar path is CUDA-only'),
-        lambda p: torch.device(p['device']).type != 'cuda',
-    )
     def test_polar_matches_svd(self, device, dtype):
         # On CUDA with nvmath present, the cuSOLVER Xpolar path and the SVD-based
         # aten kernel should agree on the polar factors. Invoke the Xpolar kernel
         # directly so the comparison exercises it specifically, and check the
         # reported residual is small. A full-rank input makes the polar
         # decomposition unique, so the two algorithms must match exactly.
-        if torch.device(device).type != "cuda":
-            self.skipTest("cuSOLVER Xpolar path is CUDA-only")
         from torch._native.ops.polar import nvmath_impl as nv
         from torch._native.ops.polar.impl import _check_nvmath
 
