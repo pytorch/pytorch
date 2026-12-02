@@ -9617,36 +9617,6 @@ class InplaceBernoulliFallback(ExternKernel):
         V.graph.register_operation(self)
 
 
-# Used to deal with torch.complex types
-class NegativeView(ExternKernelAlloc):
-    """Toggle the tensor's lazy negative bit while retaining its storage."""
-
-    def __init__(self, x: IRNode) -> None:
-        x = self.realize_input(x)
-        x.freeze_layout()
-        layout = x.get_layout()
-        device = x.get_device()
-        if device is None:
-            raise AssertionError(f"Expected non-None values, got {device=}")
-        super().__init__(
-            FixedLayout(device, x.get_dtype(), x.get_size(), layout.stride),
-            [x],
-            python_kernel_name="torch.ops.aten._neg_view.default",
-            cpp_kernel_name="aoti_torch_neg_view",
-            op_overload=torch.ops.aten._neg_view.default,
-        )
-        example = V.graph.current_node.meta["val"]
-        negative = not V.graph.is_negative_buffer(x.get_name())
-        if example.is_neg() != negative:
-            example = torch._neg_view(example)
-        if example.is_conj() != V.graph.is_conjugate_buffer(x.get_name()):
-            example = example.conj()
-        V.graph.register_lazy_buffer(self.get_name(), example)
-
-    def get_inputs_that_alias_output(self) -> Sequence[str]:
-        return [self.input_name(0)]
-
-
 class InplaceCopyFallback(ExternKernel):
     """
     This needs to be a custom class to handle mutation properly
