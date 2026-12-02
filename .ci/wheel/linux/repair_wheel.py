@@ -173,6 +173,7 @@ def rocm_rpaths(rocm_home: Path | None = None) -> str:
     rpaths = [
         "$ORIGIN/../../_rocm_sdk_core/lib",
         "$ORIGIN/../../_rocm_sdk_core/lib/rocm_sysdeps/lib",
+        "$ORIGIN/../../_rocm_sdk_core/lib/host-math/lib",
         "$ORIGIN/../../_rocm_sdk_libraries/lib",
         "$ORIGIN/../../_rocm_sdk_core/lib/llvm/lib",
     ]

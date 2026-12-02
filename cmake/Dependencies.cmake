@@ -1001,19 +1001,32 @@ if(USE_ROCM)
     message(INFO "Compiling with HIP for AMD.")
     caffe2_update_option(USE_ROCM ON)
 
-    # Link dirs from the pip ROCm SDK are absolute build-venv paths. Record the
-    # installed sibling SDK packages relative to torch/lib so native programs
-    # linking libtorch resolve ROCm without Python preloading it.
-    if(UNIX AND NOT APPLE AND ROCM_PATH MATCHES "[\\/]_rocm_sdk_[^\\/]*$")
+    # Link dirs from the pip ROCm SDK are absolute build-venv paths, and
+    # source-built TheRock wheels skip manywheel repair. Record the sibling SDK
+    # packages relative to torch/lib; keep in sync with repair_wheel.py rocm_rpaths().
+    if(BUILD_SHARED_LIBS AND UNIX AND NOT APPLE AND ROCM_PATH MATCHES "[\\/]_rocm_sdk_")
       foreach(_rocm_rel IN ITEMS
           _rocm_sdk_core/lib
           _rocm_sdk_core/lib/host-math/lib
           _rocm_sdk_core/lib/rocm_sysdeps/lib
-          _rocm_sdk_libraries/lib)
+          _rocm_sdk_libraries/lib
+          _rocm_sdk_core/lib/llvm/lib)
         list(APPEND CMAKE_INSTALL_RPATH "${_rpath_portable_origin}/../../${_rocm_rel}")
+      endforeach()
+      # libomp.so may live in a per-target LLVM lib dir.
+      file(GLOB _rocm_libomp_candidates "${ROCM_PATH}/lib/llvm/lib/*/libomp.so")
+      foreach(_rocm_libomp IN LISTS _rocm_libomp_candidates)
+        get_filename_component(_rocm_libomp_dir "${_rocm_libomp}" DIRECTORY)
+        get_filename_component(_rocm_libomp_triple "${_rocm_libomp_dir}" NAME)
+        list(APPEND CMAKE_INSTALL_RPATH
+          "${_rpath_portable_origin}/../../_rocm_sdk_core/lib/llvm/lib/${_rocm_libomp_triple}")
       endforeach()
       message(STATUS "ROCm SDK wheel RUNPATH: ${CMAKE_INSTALL_RPATH}")
       unset(_rocm_rel)
+      unset(_rocm_libomp_candidates)
+      unset(_rocm_libomp)
+      unset(_rocm_libomp_dir)
+      unset(_rocm_libomp_triple)
     endif()
 
     if(USE_NCCL AND NOT USE_SYSTEM_NCCL)
