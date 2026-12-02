@@ -107,7 +107,9 @@ constant int fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
 constant int fc_store
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::store))]];
+constant bool fc_store_rows = fc_store == int(MppGemmStore::Rows);
 constant bool fc_store_runs = fc_store == int(MppGemmStore::Runs);
+constant bool fc_store_direct = fc_store == int(MppGemmStore::Direct);
 
 namespace mpp_gemm {
 
@@ -115,6 +117,9 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 using ::c10::metal::simdgroup_size;
 
+// K granularity of a simdgroup's share of K in the whole-K kernel: MPP runs
+// 32 of K per internal step, so a share ending mid-step would cost a step.
+constant constexpr int kWholeKChunk = 32;
 // MPP's smallest static K step, finishing the tail of K.
 constant constexpr int kTailStep = 16;
 // A K tail the stepped kernel covers in up to this many kTailStep-wide steps
@@ -433,7 +438,12 @@ inline void store_block(
     thread const Blk& blk,
     device T* C,
     device float* P,
-    constant MppGemmParams& p) {
+    threadgroup float* scratch,
+    constant MppGemmParams& p,
+    int bm,
+    int bn,
+    int threads,
+    uint tid) {
   if (p.partials) {
     device float* plane =
         P + (int64_t(blk.batch) * p.splits + blk.split) * int64_t(p.M) * p.N;
@@ -458,15 +468,52 @@ inline void store_block(
       res[i] = T(p.alpha * acc[i]);
     }
   }
-  if (blk.inside()) {
-    res.store(DeviceTensor<T>(plane, Ext(p.N, p.M), Str{1, p.ldc})
-                  .template slice<TN, R>(blk.n_off, blk.m_off));
-  } else {
-    res.store(DeviceTensor<T>(
-        plane + blk.n_off + int64_t(blk.m_off) * p.ldc,
-        Ext(p.N - blk.n_off, p.M - blk.m_off),
-        Str{1, p.ldc}));
+  if (!fc_store_rows) {
+    if (blk.inside()) {
+      res.store(DeviceTensor<T>(plane, Ext(p.N, p.M), Str{1, p.ldc})
+                    .template slice<TN, R>(blk.n_off, blk.m_off));
+    } else {
+      res.store(DeviceTensor<T>(
+          plane + blk.n_off + int64_t(blk.m_off) * p.ldc,
+          Ext(p.N - blk.n_off, p.M - blk.m_off),
+          Str{1, p.ldc}));
+    }
+    return;
   }
+  threadgroup T* tile = reinterpret_cast<threadgroup T*>(scratch);
+  if (blk.active) {
+    const int off =
+        (blk.m_off - blk.m_tile * bm) * bn + blk.n_off - blk.n_tile * bn;
+    res.store(TgTensor<T>(tile + off, Ext(TN, R), Str{1, bn}));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr int row_store = kRowStoreBytes / sizeof(T);
+  struct alignas(kRowStoreBytes) Row {
+    T v[row_store];
+  };
+  const int m0 = blk.m_tile * bm, n0 = blk.n_tile * bn;
+  const int rows = min(bm, p.M - m0), cols = min(bn, p.N - n0);
+  for (int i = int(tid) * row_store; i < rows * bn; i += threads * row_store) {
+    const int r = i / bn, c = i % bn;
+    device T* dst = plane + int64_t(m0 + r) * p.ldc + n0 + c;
+    if (c + row_store <= cols) {
+      *reinterpret_cast<device Row*>(dst) =
+          *reinterpret_cast<threadgroup Row*>(tile + i);
+    } else {
+      for (int j = 0; j < cols - c; ++j) {
+        dst[j] = tile[i + j];
+      }
+    }
+  }
+}
+
+inline int2 k_share(int K, int group, int groups) {
+  const int chunks = K / kWholeKChunk, base = chunks / groups,
+            extra = chunks % groups;
+  const int lo = kWholeKChunk * (group * base + min(group, extra));
+  const int hi =
+      group == groups - 1 ? K : lo + kWholeKChunk * (base + (group < extra));
+  return int2(lo, hi);
 }
 
 template <typename T, typename Op, typename Acc, typename Blk>
@@ -489,6 +536,46 @@ inline void accumulate_tail(
       op_tail.run(vA, vB, acc);
     }
   }
+}
+
+template <
+    int R,
+    int TN,
+    bool TA,
+    bool TB,
+    typename T,
+    typename Acc,
+    typename Blk>
+inline void accumulate_whole_k(
+    thread Acc& acc,
+    thread const Blk& blk,
+    thread const DeviceTensor<T>& whole_a,
+    thread const DeviceTensor<T>& whole_b,
+    int k_lo,
+    int k_hi) {
+  constexpr auto whole = matmul2d_descriptor(
+      R, TN, static_cast<int>(dynamic_extent), TA, TB, !is_same_v<T, float>);
+  matmul2d<whole, execution_simdgroup> op_k;
+  constexpr auto tail = matmul2d_descriptor(
+      R,
+      TN,
+      kTailStep,
+      TA,
+      TB,
+      !is_same_v<T, float>,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<tail, execution_simdgroup> op_tail;
+  int kk = k_lo + ((k_hi - k_lo) / kWholeKChunk) * kWholeKChunk;
+  if (kk > k_lo && blk.inside()) {
+    auto sA = blk.a.template span<R>(blk.m_off, k_lo, kk);
+    auto sB = blk.b.template span<TN>(blk.n_off, k_lo, kk);
+    op_k.run(sA, sB, acc);
+  } else if (kk > k_lo) {
+    auto vA = blk.a.edge(blk.m_off, k_lo, kk);
+    auto vB = blk.b.edge(blk.n_off, k_lo, kk);
+    op_k.run(vA, vB, acc);
+  }
+  accumulate_tail<T>(op_tail, acc, blk, whole_a, whole_b, kk, k_hi);
 }
 
 template <
@@ -566,6 +653,7 @@ kernel void mpp_gemm_stepped(
   using Blk = Block<T, TA, TB, TM, TN>;
   const int sm = fc_simd_m, sn = fc_simd_n, groups = fc_k_groups;
   const int bm = TM * sm, bn = TN * sn, blocks = sm * sn;
+  const int threads = blocks * groups * simdgroup_size;
   const Tile tile = p.grid_2d ? Tile{int(tgid.y), int(tgid.x), tgid.z}
                               : raster_tile(tgid.x, p);
   const int group = sgid / blocks, pos = sgid % blocks;
@@ -576,8 +664,9 @@ kernel void mpp_gemm_stepped(
       tile,
       tile.m * bm + pos % sm * TM,
       tile.n * bn + pos / sm * TN,
-      !fc_aligned && (p.beta == 0.0f || p.partials || !p.bias_is_c));
-  if (!blk.active && fc_pace == 0 && groups == 1) {
+      !fc_aligned && !fc_store_rows &&
+          (p.beta == 0.0f || p.partials || !p.bias_is_c));
+  if (!blk.active && fc_pace == 0 && groups == 1 && !fc_store_rows) {
     return;
   }
 
@@ -682,10 +771,169 @@ kernel void mpp_gemm_stepped(
     reduce_groups<TM, TN>(
         acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
   }
-  if (group > 0 || !blk.active) {
+  if (group > 0 || (!blk.active && !fc_store_rows)) {
     return;
   }
-  store_block<T, TM, TN>(acc, res, blk, C, P, p);
+  store_block<T, TM, TN>(
+      acc,
+      res,
+      blk,
+      C,
+      P,
+      scratch,
+      p,
+      bm,
+      bn,
+      threads,
+      sgid * simdgroup_size + lane);
+}
+
+// C = alpha A B + beta bias with MPP running the K loop.
+template <typename T, bool TA, bool TB, int TM, int TN>
+kernel void mpp_gemm_whole_k(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    device float* P [[buffer(3)]],
+    constant MppGemmParams& p [[buffer(4)]],
+    device const T* bias [[buffer(5)]],
+    threadgroup float* tgm [[threadgroup(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp_gemm;
+  const int sm = fc_simd_m, sn = fc_simd_n;
+  const int bm = TM * sm, bn = TN * sn, blocks = sm * sn;
+  const int threads = blocks * fc_k_groups * simdgroup_size;
+  const Tile tile = p.grid_2d ? Tile{int(tgid.y), int(tgid.x), tgid.z}
+                              : raster_tile(tgid.x, p);
+  const int group = sgid / blocks, pos = sgid % blocks;
+  int m_off = tile.m * bm + pos % sm * TM, n_off = tile.n * bn + pos / sm * TN;
+  // When an edge tile fits within its first half, the idle half partners on K.
+  const bool half_m = p.halves && sm % 2 == 0 && p.M - tile.m * bm <= bm / 2;
+  const bool half_n =
+      p.halves && !half_m && sn % 2 == 0 && p.N - tile.n * bn <= bn / 2;
+  const bool halves = half_m || half_n;
+  const bool partner =
+      half_m ? pos % sm >= sm / 2 : half_n && pos / sm >= sn / 2;
+  m_off -= partner && half_m ? sm / 2 * TM : 0;
+  n_off -= partner && half_n ? sn / 2 * TN : 0;
+  constexpr bool can_halve =
+      !is_same_v<T, float> && TM % 16 == 0 && (TM % 32 == 0 || TN % 16 == 0);
+  const bool half_block =
+      can_halve && half_m && sm == 2 && p.M - tile.m * bm <= TM / 2;
+  const int groups = halves ? 2 : fc_k_groups;
+  const int my_group = halves ? int(partner) : group;
+  const int my_slot = !halves ? pos
+      : half_m ? pos % sm % max(sm / 2, 1) + pos / sm * max(sm / 2, 1)
+               : pos % (blocks / 2);
+  const int my_blocks = halves ? blocks / 2 : blocks;
+
+  auto product = [&](auto height) {
+    constexpr int R = decltype(height)::value;
+    using Blk = Block<T, TA, TB, R, TN>;
+    const Blk blk = Blk::make(
+        A,
+        B,
+        p,
+        tile,
+        m_off,
+        n_off,
+        !fc_aligned && !fc_store_rows &&
+            (p.beta == 0.0f || p.partials || !p.bias_is_c));
+    if (!blk.active && groups == 1 && !fc_store_rows) {
+      return;
+    }
+    constexpr auto desc = matmul2d_descriptor(
+        R, TN, static_cast<int>(dynamic_extent), TA, TB, !is_same_v<T, float>);
+    matmul2d<desc, execution_simdgroup> op;
+    if (fc_store_direct) {
+      device T* plane = C + blk.batch * p.c_plane;
+      if (blk.inside()) {
+        auto sA = blk.a.template span<R>(blk.m_off, 0, blk.K);
+        auto sB = blk.b.template span<TN>(blk.n_off, 0, blk.K);
+        auto sC = DeviceTensor<T>(plane, Ext(p.N, p.M), Str{1, p.ldc})
+                      .template slice<TN, R>(blk.n_off, blk.m_off);
+        op.run(sA, sB, sC);
+      } else {
+        auto vA = blk.a.edge(blk.m_off, 0, blk.K);
+        auto vB = blk.b.edge(blk.n_off, 0, blk.K);
+        DeviceTensor<T> vC(
+            plane + blk.n_off + int64_t(blk.m_off) * p.ldc,
+            Ext(p.N - blk.n_off, p.M - blk.m_off),
+            Str{1, p.ldc});
+        op.run(vA, vB, vC);
+      }
+      return;
+    }
+    using SliceA = decltype(blk.a.template span<R>(0, 0, 0));
+    using SliceB = decltype(blk.b.template span<TN>(0, 0, 0));
+    auto make_acc = [&] {
+      return op
+          .template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+    };
+    auto acc = make_acc();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      acc[i] = 0.0f;
+    }
+    const int2 share = k_share(blk.K, my_group, groups);
+    if (blk.active && share.y > share.x) {
+      const auto whole_a = blk.a.whole();
+      const auto whole_b = blk.b.whole();
+      accumulate_whole_k<R, TN, TA, TB, T>(
+          acc, blk, whole_a, whole_b, share.x, share.y);
+    }
+    if (stores_runs(blk)) {
+      if (groups > 1) {
+        reduce_groups<R, TN>(
+            acc,
+            tgm,
+            my_group,
+            groups,
+            my_blocks,
+            my_slot,
+            blk.active,
+            make_acc);
+      }
+      if (my_group == 0 && p.beta != 0.0f) {
+        store_runs<T, true>(acc, blk, C, bias, p);
+      } else if (my_group == 0) {
+        store_runs<T, false>(acc, blk, C, bias, p);
+      }
+      return;
+    }
+    auto res =
+        op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
+    const bool sums = my_group == 0 && blk.active && !p.partials;
+    if (sums && p.beta != 0.0f) {
+      load_bias<T, R, TN>(res, blk, bias, p);
+    }
+    if (groups > 1) {
+      reduce_groups<R, TN>(
+          acc, tgm, my_group, groups, my_blocks, my_slot, blk.active, make_acc);
+    }
+    if (my_group > 0 || (!blk.active && !fc_store_rows)) {
+      return;
+    }
+    store_block<T, R, TN>(
+        acc,
+        res,
+        blk,
+        C,
+        P,
+        tgm,
+        p,
+        bm,
+        bn,
+        threads,
+        sgid * simdgroup_size + lane);
+  };
+  if constexpr (can_halve) {
+    if (half_block) {
+      return product(integral_constant<int, TM / 2>());
+    }
+  }
+  product(integral_constant<int, TM>());
 }
 
 // C = epilogue(sum of the fp32 partial planes), one kRowStoreBytes-wide strip
@@ -765,6 +1013,20 @@ kernel void mpp_gemm_reduce(
       ushort,                                                              \
       ushort);
 
+#define INSTANTIATE_MPP_GEMM_WHOLE_K(DT, TA, TB, TM, TN)                      \
+  template [[host_name("mpp_gemm_whole_k_" #DT "_" #TA #TB "_" #TM "_" #TN)]] \
+  kernel void mpp_gemm_whole_k<DT, TA, TB, TM, TN>(                           \
+      device const DT*,                                                       \
+      device const DT*,                                                       \
+      device DT*,                                                             \
+      device float*,                                                          \
+      constant MppGemmParams&,                                                \
+      device const DT*,                                                       \
+      threadgroup float*,                                                     \
+      uint3,                                                                  \
+      ushort,                                                                 \
+      ushort);
+
 #define INSTANTIATE_MPP_GEMM_REDUCE(DT)                      \
   template [[host_name("mpp_gemm_reduce_" #DT)]] kernel void \
   mpp_gemm_reduce<DT>(                                       \
@@ -779,6 +1041,12 @@ kernel void mpp_gemm_reduce(
   INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 1, TM, TN, KC)         \
   INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, TM, TN, KC)         \
   INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, TM, TN, KC)
+
+#define INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, TM, TN) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 0, 0, TM, TN)         \
+  INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 0, 1, TM, TN)         \
+  INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 1, 0, TM, TN)         \
+  INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 1, 1, TM, TN)
 
 // Keep in sync with mpp_gemm_plan in operations/GemmHeuristics.cpp.
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                 \
@@ -802,9 +1070,23 @@ kernel void mpp_gemm_reduce(
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, 256) \
   INSTANTIATE_MPP_GEMM_REDUCE(DT)
 
+#define INSTANTIATE_MPP_GEMM_WHOLE_K_TYPE(DT)      \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 8, 16)  \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 8, 32)  \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 8, 64)  \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 16, 16) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 16, 32) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 16, 64) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 32, 16) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 32, 32) \
+  INSTANTIATE_MPP_GEMM_WHOLE_K_LAYOUTS(DT, 64, 16)
+
 INSTANTIATE_MPP_GEMM_COMMON(float)
 INSTANTIATE_MPP_GEMM_COMMON(half)
 INSTANTIATE_MPP_GEMM_COMMON(bfloat)
+INSTANTIATE_MPP_GEMM_WHOLE_K_TYPE(half)
+INSTANTIATE_MPP_GEMM_WHOLE_K_TYPE(bfloat)
+// fp32 on Apple7 to Apple9 steps K from any whole-K block (mpp_gemm_plan).
 INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(float, 8, 32, 32)
 INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(float, 8, 64, 32)
 
