@@ -1278,6 +1278,10 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
+            if isinstance(result, ConstDictVariable):
+                self.tx.output.dict_alias_sources.setdefault(result, set()).add(
+                    self.source
+                )
             tracer = self.tx.output.current_tracer
             if tracer.in_nested_compile_region:
                 record_lexical_alias(tracer.lexical_sources, self.source, result.source)
