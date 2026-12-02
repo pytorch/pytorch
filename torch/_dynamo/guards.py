@@ -226,6 +226,7 @@ from .utils import (
     get_current_stream,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
+    get_type_mro_no_user_code,
     guard_failures,
     InvalidOrderedDict,
     istype,
@@ -3494,6 +3495,28 @@ class GuardBuilder(GuardBuilderBase):
         return self.ID_MATCH(guard)
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: tuple(
+            map(id, get_type_mro_no_user_code(value))
+        )[: _guard_create_fn_keyword(guard, "prefix")],
+        eval_fn=lambda value, metadata: isinstance(value, type)
+        and tuple(map(id, get_type_mro_no_user_code(value)))[: len(metadata)]
+        == metadata,
+    )
+    def MRO_IDENTITY(self, guard: Guard, prefix: int) -> None:
+        val = self.get(guard)
+        if not isinstance(val, type):
+            raise AssertionError(f"MRO_IDENTITY needs a class, got {type(val)}")
+        ref = self.arg_ref(guard)
+        mro = get_type_mro_no_user_code(val)[:prefix]
+        mro_ids = [id(cls) for cls in mro]
+        names = ", ".join(_safe_type_repr(cls) for cls in mro)
+        code = f"{ref}.__mro__[:{prefix}] is ({names})"
+        self._set_guard_export_info(guard, [code], provided_func_name="MRO_IDENTITY")
+        self.get_guard_manager(guard).add_mro_identity_guard(
+            mro_ids, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: value is metadata,
     )
@@ -6080,6 +6103,35 @@ def pickle_guards_state(
     return buf.getvalue()
 
 
+def dedup_shared_mro_absent_guards(
+    sorted_guards: list[Guard],
+    shared: list[tuple[Guard, Source, int, str, int]],
+) -> list[Guard]:
+    kept = {id(g) for g in sorted_guards if not g.is_specialized_nn_module()}
+    owners: dict[tuple[int, str], tuple[str, int]] = {}
+    redundant: set[int] = set()
+    prefixes: dict[str, tuple[Source, int]] = {}
+    for guard, klass_source, entry_id, name, idx in shared:
+        if id(guard) not in kept or klass_source.is_specialized_nn_module():
+            continue
+        source_name = klass_source.name
+        prefixes.setdefault(source_name, (klass_source, 0))
+        owner, owner_idx = owners.setdefault((entry_id, name), (source_name, idx))
+        if owner == source_name:
+            continue
+        redundant.add(id(guard))
+        for key, prefix in ((source_name, idx + 1), (owner, owner_idx + 1)):
+            source, old = prefixes[key]
+            prefixes[key] = (source, max(old, prefix))
+    pins = [
+        source.make_guard(functools.partial(GuardBuilder.MRO_IDENTITY, prefix=prefix))
+        for source, prefix in prefixes.values()
+        if prefix
+    ]
+    deduped = [guard for guard in sorted_guards if id(guard) not in redundant]
+    return deduped + pins
+
+
 # NB: Naively, you'd expect this to only be a function that produces
 # the callable that constitutes the guard.  However, there is some
 # delicate handling for invalidating this check function when the
@@ -6215,6 +6267,17 @@ class CheckFunctionManager:
                     for guard in sorted_guards
                 ]
 
+            from torch._dynamo.output_graph import OutputGraph
+
+            if (
+                not save_guards
+                and guard_filter_fn is None
+                and isinstance(output_graph, OutputGraph)
+            ):
+                sorted_guards = dedup_shared_mro_absent_guards(
+                    sorted_guards, output_graph.shared_mro_absent_guards
+                )
+
             # Redo the guards because filtering relies on the results from the last guard builder.
             builder, guard_manager = self.build_guards(
                 sorted_guards,
@@ -6338,6 +6401,7 @@ class CheckFunctionManager:
         "FUNCTION_MATCH",
         "CLASS_MATCH",
         "MODULE_MATCH",
+        "MRO_IDENTITY",
         "CLOSURE_MATCH",
         "WEAKREF_ALIVE",
     )
