@@ -3,6 +3,7 @@
 
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch_v2.h>
+#include <ATen/NumericUtils.h>
 #include <ATen/Parallel.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/util/irange.h>
@@ -410,6 +411,15 @@ std::tuple<Tensor, Tensor, Tensor> _unique_dim_cpu_template(
             return true;
           } else if (lhs > rhs) {
             return false;
+          }
+          // lhs == rhs, or at least one is NaN. Sort NaN after every
+          // other value (as torch.unique does) so this stays a strict
+          // weak ordering; NaN rows are then kept apart by the equality
+          // check below, since NaN != NaN.
+          const bool lhs_nan = _isnan(lhs);
+          const bool rhs_nan = _isnan(rhs);
+          if (lhs_nan != rhs_nan) {
+            return rhs_nan;
           }
         }
         return false;
