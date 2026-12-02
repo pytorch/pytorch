@@ -782,7 +782,9 @@ partial_fn = functools.partial(fn, scale=2)
                 p.keywords["native"] == "before",
                 "added" in p.keywords,
             )
-            return p, projections, assumptions, x.sin()
+            # Use the merged values, so they are value-guarded instead of kept
+            # as lazy pass-through constants that never recompile.
+            return p, projections, assumptions, x.sin() + sum(assumptions)
 
         graphs, runs, escaped = [], [], []
 
@@ -830,20 +832,20 @@ partial_fn = functools.partial(fn, scale=2)
         for partial, result in escaped:
             self.assertEqual(partial(), result)
 
-    def test_functools_partial_traced_setattr_graph_breaks(self):
-        # Flattening partials created while tracing relies on setattr on them
-        # graph breaking, so their instance dict is never set.
+    def test_functools_partial_traced_setattr_not_flattened(self):
+        # setattr creates the instance dict of a partial built while tracing,
+        # so like CPython the outer partial must wrap it, not flatten it.
         def fn(x):
             inner = functools.partial(capture_args, "a")
             inner.attr = "spam"
             p = functools.partial(inner, bar=True)
-            return p.func is inner, p(x.sin())
+            return (p.func is inner, p.func.attr, p.args, p.keywords), p(x.sin())
 
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        with self.assertRaisesRegex(
-            Unsupported, r"setattr\(\) is not supported on type partial"
-        ):
-            opt_fn(torch.randn(3))
+        x = torch.randn(3)
+        ref = fn(x)
+        self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
+        self.assertEqual(opt_fn(x), ref)
 
     @make_test
     def test_itertools_product(a, b):

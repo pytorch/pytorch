@@ -1852,10 +1852,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     fn = inner_func
             # guards for the produced FunctoolsPartialVariable are installed in FunctoolsPartialVariable ctor from the
             # args and keywords
-            # A partial created while tracing never gets an instance dict:
-            # setattr on it graph breaks, as FunctoolsPartialVariable has no
-            # attribute-mutation support (the is_attribute_mutation check above
-            # keeps this correct if that is ever added).
+            # A partial created while tracing has no instance dict unless
+            # setattr is traced on it, which the is_attribute_mutation check
+            # above sees, so it is not flattened.
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
                 fn, args=rest_args, keywords=kwargs, flattenable=True
             )
