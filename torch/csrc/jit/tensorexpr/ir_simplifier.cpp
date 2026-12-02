@@ -2920,15 +2920,22 @@ ExprPtr SimplifierUnderContext::mutate(const DivPtr& v) {
 
 namespace {
 
-ExprPtr simplifyArithmetic(ExprPtr e) {
+template <typename IRPtr>
+IRPtr simplifyArithmetic(IRPtr ir) {
   PolynomialTransformer simplifier;
-  e = e->accept_mutator(&simplifier);
+  ir = ir->accept_mutator(&simplifier);
+  if (!ir) {
+    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
+    return nullptr;
+  }
+
+  // There may be terms left in the IR, expand them.
   TermExpander expander(&simplifier);
-  e = e->accept_mutator(&expander);
+  ir = ir->accept_mutator(&expander);
   TORCH_CHECK(
       expander.check_safe(),
       "MALFORMED INPUT: eliminated null Allocation without free");
-  return e;
+  return ir;
 }
 
 } // namespace
@@ -3110,19 +3117,7 @@ StmtPtr IRSimplifier::simplify(StmtPtr s) {
   SimplifierUnderContext ctxsimplifier;
   s = s->accept_mutator(&ctxsimplifier);
 
-  PolynomialTransformer simplifier;
-  s = s->accept_mutator(&simplifier);
-  if (s == nullptr) {
-    GRAPH_DEBUG("(Simplifier) Simplified: NULL");
-    return nullptr;
-  }
-
-  // There may be terms left in the IR, expand them.
-  TermExpander expander(&simplifier);
-  s = s->accept_mutator(&expander);
-  TORCH_CHECK(
-      expander.check_safe(),
-      "MALFORMED INPUT: eliminated null Allocation without free");
+  s = simplifyArithmetic(s);
 
   GRAPH_DEBUG("(Simplifier) Simplified: ", std::to_string(s));
   return s;
