@@ -271,9 +271,9 @@ def select_row_order(
     welford_outs: int,
     acc_bits: int,
     alignment: int,
-) -> Literal["linear", "inner_tree"]:
+) -> Literal["unordered", "inner_tree"]:
     """Pick the kernel order for an unordered row reduction."""
-    return "linear"
+    return "unordered"
 
 
 class _ItreePlan(NamedTuple):
