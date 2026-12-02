@@ -2271,6 +2271,8 @@ def _compile(
                             ["not error_on_graph_break"],
                             None,
                         )
+                        guard.diff_guard_sources.add(guard.root.get_source())
+                        guard.populate_diff_guard_manager()
                     except Exception:
                         log.debug("Could not cache eager fallback", exc_info=True)
                     else:
