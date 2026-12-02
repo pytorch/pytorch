@@ -1,14 +1,21 @@
 # Owner(s): ["module: dynamo"]
 
+import dataclasses
 import functools
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch._dynamo.test_case
 from torch._dynamo.comptime import comptime
 from torch._dynamo.guards import GuardBuilder, install_guard
-from torch._dynamo.source import AttrSource, LocalSource, SkipGuardSource
+from torch._dynamo.source import (
+    AttrSource,
+    ConstantSource,
+    EphemeralSource,
+    LocalSource,
+    SkipGuardSource,
+)
 from torch._dynamo.testing import CompileCounter
 from torch._dynamo.variables.ctx_manager import GradModeVariable
 from torch._dynamo.variables.lazy import LazyConstantVariable
@@ -30,6 +37,56 @@ from torch.utils._ordered_set import OrderedSet
 
 class GuardsSetTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_add_labels_before_duplicate_return(self):
+        guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
+        guards = GuardsSet()
+        guards.add(guard, label="one", collect_debug_stack=False)
+        guards.add(guard, label="two", collect_debug_stack=False)
+        # Existing per-build fields still distinguish objects in the set.
+        variant = dataclasses.replace(guard, code_list=["different debug info"])
+        guards.add(variant, label="three", collect_debug_stack=False)
+        self.assertEqual(len(guards), 2)
+        key = torch._guards.GuardKey.from_guard(guard)
+        self.assertEqual(list(guards._get_guard_labels(key)), ["one", "two", "three"])
+        guards.remove(guard)
+        self.assertEqual(list(guards._get_guard_labels(key)), ["one", "two", "three"])
+        guards.remove(variant)
+        self.assertEqual(guards.guard_labels, {})
+
+    def test_creation_label_preserves_guard_and_source_semantics(self):
+        source = AttrSource(LocalSource("x"), "value")
+        context = TracingContext(None)
+        with tracing(context):
+            with context.guards_context.guard_label("one"):
+                guard = source.make_guard(GuardBuilder.TYPE_MATCH)
+            with context.guards_context.guard_label("two"):
+                duplicate = source.make_guard(GuardBuilder.TYPE_MATCH)
+        self.assertEqual(guard.creation_label, "one")
+        self.assertEqual(duplicate.creation_label, "two")
+        self.assertEqual(guard, duplicate)
+        self.assertEqual(hash(guard), hash(duplicate))
+        self.assertEqual(str(guard), str(duplicate))
+        self.assertEqual(repr(guard), repr(duplicate))
+        self.assertEqual(source, AttrSource(LocalSource("x"), "value"))
+        self.assertEqual(hash(source), hash(AttrSource(LocalSource("x"), "value")))
+        value = object()
+        obj = type("Input", (), {"value": value})()
+        self.assertIs(source.get_value({}, {"L": {"x": obj}}, {}), value)
+        with self.assertRaises(AttributeError):
+            source.get_value({}, {"L": {"x": object()}}, {})
+        first_codegen, second_codegen = Mock(), Mock()
+        first_codegen.create_load_attrs.return_value = ("LOAD_ATTR", "value")
+        second_codegen.create_load_attrs.return_value = ("LOAD_ATTR", "value")
+        with tracing(context):
+            with context.guards_context.guard_label("one"):
+                source.reconstruct(first_codegen)
+            with context.guards_context.guard_label("two"):
+                source.reconstruct(second_codegen)
+        self.assertEqual(first_codegen.mock_calls, second_codegen.mock_calls)
+        for unguardable in (ConstantSource("constant"), EphemeralSource()):
+            with self.assertRaises(NotImplementedError):
+                unguardable.make_guard(GuardBuilder.TYPE_MATCH)
 
     def test_empty_guard_labels(self):
         guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
@@ -387,7 +444,15 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         def check_label(ctx):
             context = TracingContext.get().guards_context
             labels.append(context.current_guard_label)
-            self.assertEqual(context.dynamo_guards.guard_labels, {})
+            callback = next(
+                g for g in context.dynamo_guards if g.name == "L['check_label']"
+            )
+            self.assertEqual(
+                context.dynamo_guards._get_guard_labels(
+                    torch._guards.GuardKey.from_guard(callback)
+                ),
+                OrderedSet(["ambient"]),
+            )
             nested = TracingContext(None)
             self.assertIsNone(nested.guards_context.current_guard_label)
 
@@ -1103,7 +1168,25 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         def check_label(ctx):
             context = TracingContext.get().guards_context
             labels.append(context.current_guard_label)
-            self.assertEqual(context.dynamo_guards.guard_labels, {})
+            callback = next(
+                g for g in context.dynamo_guards if g.name == "L['check_label']"
+            )
+            self.assertEqual(
+                context.dynamo_guards._get_guard_labels(
+                    torch._guards.GuardKey.from_guard(callback)
+                ),
+                OrderedSet(["compiled"]),
+            )
+            ambient = [guard for guard in context.dynamo_guards if not guard.name]
+            self.assertTrue(ambient)
+            for guard in ambient:
+                self.assertIsNone(guard.creation_label)
+                self.assertEqual(
+                    context.dynamo_guards._get_guard_labels(
+                        torch._guards.GuardKey.from_guard(guard)
+                    ),
+                    OrderedSet(),
+                )
 
         def backend(graph, inputs):
             backend_labels.append(
@@ -1289,8 +1372,85 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
 
 
+@instantiate_parametrized_tests
 class LazyGuardRemovalTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    @parametrize("graph_break", [False, True])
+    @parametrize("nested_graph_breaks", [False, True])
+    def test_lazy_creation_and_delayed_guard_install(
+        self, graph_break, nested_graph_breaks
+    ):
+        held = []
+        observed = []
+
+        def create_guard(ctx):
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            value = tx.symbolic_locals["value"]
+            self.assertIs(type(value), LazyConstantVariable)
+            self.assertFalse(value.is_realized())
+            guard = value.source.make_guard(GuardBuilder.CONSTANT_MATCH)
+            self.assertEqual(guard.creation_label, "one")
+            self.assertFalse(value.is_realized())
+            held.append(guard)
+
+        def install_delayed(ctx):
+            guard = held[-1]
+            self.assertEqual(
+                TracingContext.get().guards_context.current_guard_label, "two"
+            )
+            install_guard(guard)
+            guards = TracingContext.get().guards_context.dynamo_guards
+            labels = guards._get_guard_labels(torch._guards.GuardKey.from_guard(guard))
+            self.assertIn("one", labels)
+            observed.append(True)
+
+        def check_realization(ctx):
+            tx = ctx._i_will_not_complain_if_bc_breaks_InstructionTranslator()
+            value = tx.symbolic_locals["value"]
+            value.realize()
+            guards = tx.output.guards
+            matching = [
+                guard
+                for guard in guards.get_guards_for_source(value.source)
+                if guard.create_fn is GuardBuilder.CONSTANT_MATCH
+            ]
+            self.assertTrue(matching)
+            # Without a break, realization creates a NEW guard in region two.
+            # A break may already realize the value while reconstructing region one.
+            if not graph_break:
+                self.assertIn(
+                    "two",
+                    guards._get_guard_labels(
+                        torch._guards.GuardKey.from_guard(matching[0])
+                    ),
+                )
+
+        def fn(x, values):
+            with torch.compiler.guard_ctx("one"):
+                value = values[0]
+                comptime(create_guard)
+                x = x.sin()
+                if graph_break:
+                    torch._dynamo.graph_break()
+            with torch.compiler.guard_ctx("two"):
+                comptime(install_delayed)
+                comptime(check_realization)
+                return x + len(value) + len(values)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=nested_graph_breaks):
+            for value in ("first", "longer value"):
+                self.assertEqual(compiled(x, [value]), x.sin() + len(value) + 1)
+                frames = counter.frame_count
+                callbacks = len(observed)
+                self.assertEqual(compiled(x, [value]), x.sin() + len(value) + 1)
+                self.assertEqual(counter.frame_count, frames)
+                self.assertEqual(len(observed), callbacks)
+        self.assertTrue(observed)
+        self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
 
     def test_realization_removes_type_guard_metadata(self):
         def check_realization(ctx):
