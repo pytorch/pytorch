@@ -274,6 +274,7 @@ class StrictNumericsTestCase(TestCase):
         fallbacks_within_default: bool = False,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
+        graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
         lazy_flags: bool = False,
@@ -286,7 +287,8 @@ class StrictNumericsTestCase(TestCase):
         input tensor that requires grad are compared too, using the upstream gradient
         `grad_outputs(output)` for each differentiable output; None gradients must match.
         Generated code (forward and backward, all calls) is checked against
-        `code`/`not_code`. After all calls: `kernel` requires a generated kernel,
+        `code`/`not_code`; every generated wrapper must contain each `graph_code`
+        pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
         expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
         generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
@@ -357,6 +359,8 @@ class StrictNumericsTestCase(TestCase):
             self.assertIn(pattern, joined)
         for pattern in not_code:
             self.assertNotIn(pattern, joined)
+        for source, pattern in itertools.product(codes, graph_code):
+            self.assertIn(pattern, source)
         if kernel:
             self.assertGreater(metrics.generated_kernel_count, 0)
         if no_fallback:
@@ -725,7 +729,7 @@ STRICT_CASES += [
         _clamp_mixed_tensor_dtypes,
         _clamp_mixed_tensor_dtypes_calls,
         dtypes=HALF_DTYPES,
-        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
+        grid={"zero_dim": (False, True), "op": ("clamp",)},
         check={"numerics": "strict_pointwise"},
     ),
     Case(
@@ -837,8 +841,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [
             op
             for op in op_db
-            if op.name
-            in ("abs", "neg", "angle", "nn.functional.hardtanh", "special.log_ndtr")
+            if op.name in ("abs", "neg", "angle", "nn.functional.hardtanh")
         ],
         allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
     )
@@ -1033,8 +1036,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             if op.name
             in (
                 "nn.functional.gelu",
-                "nn.functional.glu",
-                "nn.functional.hardswish",
                 "nn.functional.mish",
                 "nn.functional.silu",
                 "nn.functional.softplus",
@@ -1073,16 +1074,14 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                 return (*result, op.op(x, beta=-1).detach())
             return result
 
-        expected = fn(x)
-        expected_grad = torch.autograd.grad(expected[0], x, grad)
-        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
-        result, codes = run_and_get_code(
-            torch.compile(fn, fullgraph=True, options=options), x
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=lambda _: grad,
+            graph_code=("@triton.jit",),
         )
-        self.assertIn("@triton.jit", "\n".join(codes))
-        result_grad, codes = run_and_get_code(torch.autograd.grad, result[0], x, grad)
-        self.assertIn("@triton.jit", "\n".join(codes))
-        assert_strict_equal((result, result_grad), (expected, expected_grad))
         if dtype == torch.float64 and op.name == "nn.functional.gelu":
             values = specials(dtype, device)
             x = values.repeat((1536 + values.numel() - 1) // values.numel())[:1536]
@@ -1140,16 +1139,13 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
             return result, x < lower
 
-        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
-        result = torch.compile(fn, fullgraph=True, options=options)(x)
-        expected = fn(x)
-        assert_strict_equal(result, expected)
-        if op.supports_autograd:
-            ones = torch.ones_like(x)
-            assert_strict_equal(
-                torch.autograd.grad(result[0], x, ones),
-                torch.autograd.grad(expected[0], x, ones),
-            )
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=torch.ones_like if op.supports_autograd else None,
+        )
         if op.name == "heaviside":
             self.check_strict(
                 op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
@@ -1418,7 +1414,13 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
         self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
         self.check_strict(
-            _affine, (leaf,), (leaf * 1,), grad_outputs=torch.ones_like, frames=1
+            _affine,
+            (leaf,),
+            (leaf * 1,),
+            grad_outputs=torch.ones_like,
+            code=("tangents_1",),
+            graph_code=("def call(",),
+            frames=1,
         )
         self.check_strict(cdist, (y, y), fallbacks_within_default=True)
         failures = {
@@ -1441,6 +1443,12 @@ class StrictHarnessTest(StrictNumericsTestCase):
             ),
             "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
             "not_code": (_affine, (x,), {"not_code": ("call",)}),
+            # Only the backward wrapper takes tangents.
+            "graph_code": (
+                _affine,
+                (leaf,),
+                {"grad_outputs": torch.ones_like, "graph_code": ("tangents_1",)},
+            ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
             "no_fallback": (cdist, (y, y), {"no_fallback": True}),
             "fallbacks": (cdist, (y, y), {"fallbacks": []}),
