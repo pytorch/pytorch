@@ -5455,6 +5455,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
                     FusedStagedReduction,
                 ),
             )
+            and V.graph.has_feature(x.get_device(), BackendFeature.FOREACH)
         ]
 
         foreach_nodes = [

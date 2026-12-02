@@ -531,6 +531,7 @@ DEFAULT_MAX_INLINE_CONSTANT_NUMEL = 8
 
 
 class BackendFeature(Enum):
+    # The backend generates ForeachKernelSchedulerNodes: foreach and combo kernels
     FOREACH = auto()
     BUCKETIZE = auto()
     INPLACE_BUFFERS = auto()
