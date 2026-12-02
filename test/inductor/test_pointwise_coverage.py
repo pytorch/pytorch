@@ -23,42 +23,60 @@ from torch.testing._internal.inductor_pointwise_coverage import (
     _WORKER_ID,
     coverage_case,
     CoverageRecord,
-    install_coverage_report,
     main,
-    record_class_fixtures,
-    record_result,
+    PointwiseCoverageMixin,
     summarize,
     write_event,
+    write_manifest,
 )
+
+
+CASE = "test_pointwise_bitwise_relu_cuda_float32"
+
+
+def sweep_stats(opinfo=0, edges=0, matched=0, kernels=0, fallbacks=0, required=True):
+    """The SweepStats fields that CoverageRecord.load reads."""
+    return SimpleNamespace(
+        filters=Counter(rng_call=1),
+        compared=Counter(opinfo=opinfo, edges=edges),
+        matched=matched,
+        mismatches=Counter(),
+        kernel_required=required,
+        generated_kernels=kernels,
+        generated_fallbacks=fallbacks,
+    )
+
+
+# outcome -> (stats after a passing sweep, expected status)
+PASSING = {
+    "matched": (sweep_stats(1, 1, 2, kernels=1), "matched"),
+    "matched_without_kernel": (
+        sweep_stats(1, 1, 2, required=False),
+        "matched_without_kernel",
+    ),
+    "matched_with_fallback": (
+        sweep_stats(1, 1, 2, kernels=1, fallbacks=1),
+        "matched_with_fallback",
+    ),
+    "missing_kernel": (sweep_stats(1, 1, 2), "unverified"),
+    "missing_edges": (sweep_stats(1, 0, 1, kernels=1), "unverified"),
+    "mismatch": (sweep_stats(1, 1, 1, kernels=1), "unverified"),
+}
+# outcome -> expected status, for outcomes decided by the test's control flow
+CONTROL = {
+    "skipped": "skipped",
+    "failed": "failed",
+    "setup_error": "failed",
+    "class_skip": "skipped",
+    "method_skip": "skipped",
+    "skip_before_sweep": "skipped",
+    "expected_failure": "expected_failure",
+    "unexpected_success": "failed",
+}
 
 
 class TestPointwiseCoverage(TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    @parametrize("missing", ("none", "edge", "baseline", "matching_call"))
-    def test_native_calls_are_reported_separately(self, missing):
-        record = CoverageRecord(
-            {"test": "native_polynomial"}, required_sample_kinds=("opinfo", "edges")
-        )
-        record.native_calls_compared = 2
-        record.native_calls_matched = 1 if missing == "matching_call" else 2
-        record.native_calls_by_sample_kind["opinfo"] = 1
-        if missing != "edge":
-            record.native_calls_by_sample_kind["edges"] = 1
-        record.native_baseline_verified = missing != "baseline"
-        record.numerical_fallbacks = 1
-        case = unittest.FunctionTestCase(lambda: None)
-        result = unittest.TestResult()
-        with record_result(record, result, case):
-            case.run(result)
-        self.assertEqual(
-            record.status,
-            "native_call_equivalent" if missing == "none" else "unverified",
-        )
-        event = record.event()
-        self.assertEqual(event["compared"], 0)
-        self.assertEqual(event["matched"], 0)
-        self.assertEqual(event["native_calls_compared"], 2)
 
     def test_strict_suite_has_no_duplicate_test_ids(self):
         spec = importlib.util.spec_from_file_location(
@@ -88,175 +106,112 @@ class TestPointwiseCoverage(TestCase):
         self.assertTrue(ids)
         self.assertEqual(len(ids), len(set(ids)))
 
-    @parametrize(
-        "outcome",
-        (
-            "matched",
-            "matched_without_kernel",
-            "matched_with_fallback",
-            "matched_metadata_views",
-            "matched_existing_fallback",
-            "unverified",
-            "known_mismatch",
-            "skipped",
-            "failed",
-            "setup_error",
-            "class_skip",
-            "expected_failure",
-            "matched_both_samples",
-            "incomplete_samples",
-            "incomplete_known_mismatch",
-        ),
-    )
+    @parametrize("outcome", (*PASSING, *CONTROL))
     def test_runner_outcomes(self, outcome):
-        record = CoverageRecord(
-            coverage_case("test_pointwise_bitwise_relu_cuda_float32"),
-            expected_mismatch=outcome
-            in ("known_mismatch", "incomplete_known_mismatch"),
-            kernel_required=outcome != "matched_without_kernel",
-            required_sample_kinds=("opinfo", "edges")
-            if outcome
-            in (
-                "matched_both_samples",
-                "incomplete_samples",
-                "incomplete_known_mismatch",
-            )
-            else (),
-        )
+        stats, expected = PASSING.get(outcome, (sweep_stats(1, 1, 2, kernels=1), None))
+        expected = expected or CONTROL[outcome]
+        decorate = {
+            "method_skip": unittest.skip("no CUDA"),
+            "expected_failure": unittest.expectedFailure,
+            "unexpected_success": unittest.expectedFailure,
+        }.get(outcome, lambda f: f)
 
-        class Example(unittest.TestCase):
+        class Base(unittest.TestCase):
             def setUp(self):
                 if outcome == "setup_error":
                     raise RuntimeError("setup failed")
 
-            def runTest(self):
-                if outcome == "skipped":
-                    self.skipTest("no Triton kernel generated")
-                if outcome in ("failed", "expected_failure"):
-                    self.fail("numerical mismatch")
-                record.compared = 1
-                if record.required_sample_kinds:
-                    record.compared_by_sample_kind["opinfo"] = 1
-                    if outcome == "matched_both_samples":
-                        record.compared_by_sample_kind["edges"] = 1
-                        record.compared = 2
-                record.generated_kernels = int(
-                    outcome not in ("matched_without_kernel", "unverified")
-                )
-                record.generated_fallbacks = int(
-                    outcome
-                    in (
-                        "matched_with_fallback",
-                        "matched_metadata_views",
-                        "matched_existing_fallback",
-                    )
-                )
-                record.native_baseline_verified = outcome in (
-                    "matched_metadata_views",
-                    "matched_existing_fallback",
-                )
-                record.numerical_fallbacks = int(outcome == "matched_existing_fallback")
-                record.metadata_views = int(outcome == "matched_metadata_views")
-                if record.expected_mismatch:
-                    record.mismatches["value"] += 1
-                else:
-                    record.matched = record.compared
-
-        if outcome == "class_skip":
-            Example = unittest.skip("unsupported hardware")(Example)
-        if outcome == "expected_failure":
-            Example.runTest = unittest.expectedFailure(Example.runTest)
-        result = unittest.TestResult()
-        original = result.addSuccess
-        test = Example()
-        with record_result(record, result, test):
-            test.run(result)
-        self.assertEqual(result.addSuccess, original)
-        expected = {
-            "setup_error": "failed",
-            "class_skip": "skipped",
-            "matched_both_samples": "matched",
-            "matched_metadata_views": "matched",
-            "matched_existing_fallback": "matched_with_fallback",
-            "incomplete_samples": "unverified",
-            "incomplete_known_mismatch": "unverified",
-        }.get(outcome, outcome)
-        self.assertEqual(record.status, expected)
-        self.assertEqual(result.testsRun, 1)
-        self.assertEqual(
-            len(result.failures) + len(result.errors), int(expected == "failed")
-        )
-        self.assertEqual(len(result.skipped), int(expected == "skipped"))
         with tempfile.TemporaryDirectory() as directory:
-            write_event(
-                directory,
-                {"kind": "manifest", "configuration": {}, "cases": [record.case]},
-            )
-            write_event(directory, record.event())
+
+            class Example(PointwiseCoverageMixin, Base):
+                coverage_directory = directory
+
+                def setUp(self):
+                    super().setUp()
+                    self._stats = sweep_stats()
+
+                @decorate
+                def test_pointwise_bitwise_relu_cuda_float32(self):
+                    if outcome == "skip_before_sweep":
+                        self.skipTest("unsupported dtype")
+                    with self.coverage_sweep():
+                        if outcome == "skipped":
+                            self.skipTest("no usable sample")
+                        if outcome in ("failed", "expected_failure"):
+                            self.fail("numerical mismatch")
+                        self._stats = stats
+
+                # Not a coverage case, so it writes no result.
+                def test_other(self):
+                    pass
+
+            if outcome == "class_skip":
+                Example = unittest.skip("unsupported hardware")(Example)
+            write_manifest(directory, Example, {})
+            result = unittest.TestResult()
+            unittest.defaultTestLoader.loadTestsFromTestCase(Example).run(result)
+            summary = summarize(directory)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(
-                    main([directory]), int(expected in ("failed", "unverified"))
-                )
-
-    def test_failed_subtest(self):
-        record = CoverageRecord({"test": "example"})
-
-        class Example(unittest.TestCase):
-            def runTest(self):
-                with self.subTest("sample"):
-                    self.fail("value mismatch")
-
-        test = Example()
-        result = unittest.TestResult()
-        with record_result(record, result, test):
-            test.run(result)
-        self.assertFalse(result.wasSuccessful())
-        self.assertEqual(record.status, "failed")
+                code = main([directory])
+        [row] = summary["rows"]
+        self.assertEqual(row["status"], expected)
+        self.assertEqual(row["attempts"], 1)
+        self.assertEqual(code, int(expected in ("failed", "unverified")))
+        if outcome == "matched":
+            self.assertEqual(row["compared_by_sample_kind"], {"opinfo": 1, "edges": 1})
+            self.assertEqual(row["filters"], {"rng_call": 1})
+        # Recording does not change the unittest outcome.
+        outcomes = Counter(
+            failed=len(result.failures) + len(result.errors),
+            expected_failure=len(result.expectedFailures),
+            unexpected_success=len(result.unexpectedSuccesses),
+            skipped=len(result.skipped),
+        )
+        unittest_outcome = {
+            "setup_error": "failed",
+            "unexpected_success": "unexpected_success",
+        }.get(outcome, expected)
+        expected_outcomes = Counter()
+        if unittest_outcome in outcomes:
+            # The class skip and the setUp error also apply to test_other.
+            both = outcome in ("class_skip", "setup_error")
+            expected_outcomes[unittest_outcome] = 2 if both else 1
+        self.assertEqual(+outcomes, expected_outcomes)
+        self.assertEqual(result.testsRun, 2)
 
     @parametrize("skip", (False, True))
     @parametrize("fixture", ("setUpClass", "tearDownClass"))
     def test_class_fixture_outcomes(self, skip, fixture):
-        class Example(unittest.TestCase):
-            def run(self, result=None):
-                record = CoverageRecord(
-                    coverage_case(self._testMethodName),
-                    compared=1,
-                    matched=1,
-                    generated_kernels=1,
-                )
-                with record_result(record, result, self):
-                    super().run(result)
-                write_event(directory, record.event())
+        def run_fixture(name):
+            if name == fixture:
+                if skip:
+                    raise unittest.SkipTest("unsupported hardware")
+                raise RuntimeError("CUDA allocation failed")
 
-            def test_pointwise_bitwise_relu_cuda_float32(self):
-                pass
+        class Base(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                run_fixture("setUpClass")
 
-            def test_pointwise_bitwise_log_cuda_float32(self):
-                self.fail("unselected method must not run")
+            @classmethod
+            def tearDownClass(cls):
+                run_fixture("tearDownClass")
 
-        @classmethod
-        def fail_fixture(cls):
-            if skip:
-                raise unittest.SkipTest("unsupported hardware")
-            raise RuntimeError("CUDA allocation failed")
-
-        setattr(Example, fixture, fail_fixture)
-        method = "test_pointwise_bitwise_relu_cuda_float32"
         with tempfile.TemporaryDirectory() as directory:
-            write_event(
-                directory,
-                {
-                    "kind": "manifest",
-                    "configuration": {},
-                    "cases": [
-                        coverage_case(name)
-                        for name in unittest.defaultTestLoader.getTestCaseNames(Example)
-                    ],
-                },
-            )
-            record_class_fixtures(Example, directory)
+
+            class Example(PointwiseCoverageMixin, Base):
+                coverage_directory = directory
+
+                def test_pointwise_bitwise_relu_cuda_float32(self):
+                    with self.coverage_sweep():
+                        self._stats = sweep_stats(1, 1, 2, kernels=1)
+
+                def test_pointwise_bitwise_log_cuda_float32(self):
+                    self.fail("unselected method must not run")
+
+            write_manifest(directory, Example, {})
             result = unittest.TestResult()
-            unittest.TestSuite([Example(method)]).run(result)
+            unittest.TestSuite([Example(CASE)]).run(result)
             summary = summarize(directory)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main([directory]), 1)
@@ -297,9 +252,7 @@ class TestPointwiseCoverage(TestCase):
             "configuration": {"all_samples": False},
             "cases": cases,
         }
-        known = CoverageRecord(
-            cases[1], expected_mismatch=True, status="known_mismatch"
-        )
+        known = CoverageRecord(cases[1], status="expected_failure")
         known.mismatches["value"] = 1
         known.filters["backward_requires_reduction"] = 2
         records = {
@@ -327,7 +280,7 @@ class TestPointwiseCoverage(TestCase):
             summary["counts"],
             {
                 "failed": 1,
-                "known_mismatch": 1,
+                "expected_failure": 1,
                 "skipped": 1,
                 "not_run": 1,
                 "matched_with_fallback": 1,
@@ -379,41 +332,6 @@ class TestPointwiseCoverage(TestCase):
             self.assertEqual(
                 summarize(directory)["opinfos_without_generated_tests"], ["relu"]
             )
-
-    def test_install_coverage_report(self):
-        class Example(unittest.TestCase):
-            def setUp(self):
-                self._stats = SimpleNamespace(
-                    filters=Counter(rng_call=1),
-                    compared=Counter(opinfo=2, edges=1),
-                    matched=3,
-                    mismatches=Counter(),
-                    native_calls=Counter(),
-                    native_calls_by_source=Counter(),
-                    native_calls_matched=0,
-                    kernel_required=True,
-                    generated_kernels=1,
-                    generated_fallbacks=0,
-                    numerical_fallbacks=None,
-                    metadata_views=0,
-                )
-
-            def test_pointwise_bitwise_relu_cuda_float32(self):
-                pass
-
-            def test_other(self):
-                pass
-
-        with tempfile.TemporaryDirectory() as directory:
-            install_coverage_report(Example, directory, {})
-            result = unittest.TestResult()
-            unittest.defaultTestLoader.loadTestsFromTestCase(Example).run(result)
-            summary = summarize(directory)
-        self.assertTrue(result.wasSuccessful())
-        [row] = summary["rows"]
-        self.assertEqual(row["status"], "matched")
-        self.assertEqual(row["compared_by_sample_kind"], {"opinfo": 2, "edges": 1})
-        self.assertEqual(row["filters"], {"rng_call": 1})
 
     @parametrize("family", ("test_pointwise_bitwise", "test_pointwise_backward"))
     def test_case_identity(self, family):
