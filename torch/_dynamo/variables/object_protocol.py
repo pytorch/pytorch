@@ -48,7 +48,7 @@ from ..exc import (
     unimplemented,
     unimplemented_identity,
 )
-from ..guards import GuardBuilder, install_guard
+from ..guards import _method_identity_guards_filtered, GuardBuilder, install_guard
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -2548,7 +2548,7 @@ def _resolve_descriptor_set(  # noqa: RVT001
         return gs_vt.tp_descr_set_impl(tx, obj, value)
     if isinstance(descriptor, types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable(descriptor, source=source)
-        return md_vt.tp_descr_set_impl(tx, obj, value)
+        return md_vt.tp_descr_set_impl(tx, obj, value, from_attribute=True)
     _tuplegetter = collections._tuplegetter  # pyrefly: ignore[missing-attribute]
     if isinstance(descriptor, _tuplegetter):
         tg_vt = variables.TupleGetterVariable(descriptor, source=source)
@@ -2571,6 +2571,21 @@ def _can_guard_lookup_hooks(cls: type) -> bool:
             for base in get_type_mro_no_user_code(cls)
         )
     )
+
+
+def guard_slot_bindings(
+    tx: "InstructionTranslatorBase", cls: type, cls_source: Source | None, *names: str
+) -> None:
+    if (
+        not cls_source
+        or is_from_skip_guard_source(cls_source)
+        or _method_identity_guards_filtered(tx)
+    ):
+        unimplemented_identity("member descriptor bindings for pending slot writes")
+    for name in names:
+        source = mro_attr_source(tx, cls, cls_source, name, raw_metadata=True)
+        if source:
+            install_guard(source.make_guard(GuardBuilder.ID_MATCH))
 
 
 def _guard_getattribute(
@@ -2660,7 +2675,7 @@ def _resolve_descriptor_get(
         return prop_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, _types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
-        return md_vt.tp_descr_get_impl(tx, obj, class_vt)
+        return md_vt.tp_descr_get_impl(tx, obj, class_vt, from_attribute=True)
     if isinstance(type_attr, _types.GetSetDescriptorType):
         gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
         return gs_vt.tp_descr_get_impl(tx, obj, class_vt)
@@ -2750,7 +2765,7 @@ def object_generic_getattr(
       4. Non-data descriptor -> invoke tp_descr_get
       5. Plain class variable -> wrap in VT
       6. __getattr__ fallback -> obj.call_getattr_fallback(tx, name)
-      7. AttributeError
+      7. AttributeError for a known runtime type, or defer to tracker-specific lookup.
     """
     from .user_defined import is_data_descriptor
 
@@ -3134,6 +3149,10 @@ def object_generic_setattr_str(
                 return result
 
     # Heap types can have data descriptors that override instance dict
+    if tx.output.side_effects.store_attr_mutations and isinstance(
+        obj, variables.UserDefinedObjectVariable
+    ):
+        tx.output.side_effects.check_slot_mutations(py_type, {name}, write=True)
     attr = mro_lookup(py_type, name)
 
     if attr is not NO_SUCH_SUBOBJ:
@@ -3165,6 +3184,11 @@ def object_generic_setattr_str(
             mro_attr_source(tx, py_type, cls_source, name) if cls_source else None
         )
 
+        if type(attr) is types.MemberDescriptorType and name != attr.__name__:
+            # The descriptor writes its declared slot; replay uses that spelling.
+            guard_slot_bindings(tx, py_type, cls_source, name, attr.__name__)
+            if mro_lookup(py_type, attr.__name__) is not attr:
+                unimplemented_identity("shadowed member descriptor during slot replay")
         result = _resolve_descriptor_set(tx, attr, obj, value, descr_source)
         if result is not None:
             return result

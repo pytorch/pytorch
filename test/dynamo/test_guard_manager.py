@@ -308,12 +308,11 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
                 RootGuardManager(), RootGuardManager(), (), [], None
             )
 
-    @parametrize("side", ["hooks", "flags"])
-    @parametrize("size", [1, 2])
-    def test_hook_membership_guard_rejects_noninteger_keys(self, side, size):
+    @staticmethod
+    def _callback_key_type(base):
         calls = []
 
-        class Key:
+        class Key(base):
             def __hash__(self):
                 calls.append("hash")
                 return 1
@@ -321,6 +320,13 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
             def __eq__(self, other):
                 calls.append("eq")
                 return True
+
+        return Key, calls
+
+    @parametrize("side", ["hooks", "flags"])
+    @parametrize("size", [1, 2])
+    def test_hook_membership_guard_rejects_noninteger_keys(self, side, size):
+        Key, calls = self._callback_key_type(object)
 
         inputs = {
             name: dict.fromkeys(range(1, size + 1)) for name in ("hooks", "flags")
@@ -404,16 +410,7 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
     @parametrize("side", ["hooks", "flags"])
     @parametrize("kind", ["non_dict", "bool_key", "int_subclass_key"])
     def test_hook_membership_builder_rejects_invalid_registries(self, side, kind):
-        calls = []
-
-        class Key(int):
-            def __hash__(self):
-                calls.append("hash")
-                return 1
-
-            def __eq__(self, other):
-                calls.append("eq")
-                return True
+        Key, calls = self._callback_key_type(int)
 
         inputs = {"hooks": {1: None}, "flags": {1: True}}
         inputs[side] = {
@@ -452,16 +449,7 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
         )
 
     def test_hook_flag_validation_cache_invalidation(self):
-        calls = []
-
-        class Key:
-            def __hash__(self):
-                calls.append("hash")
-                return 1
-
-            def __eq__(self, other):
-                calls.append("eq")
-                return True
+        Key, calls = self._callback_key_type(object)
 
         hooks, flags = {1: None}, {2: True, 3: True}
         inputs = {"hooks": hooks, "flags": flags}
@@ -492,16 +480,7 @@ class NNModuleHookMembershipGuardTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(root.check(inputs))
 
     def test_hook_flag_validation_after_clear_and_update(self):
-        calls = []
-
-        class Key(int):
-            def __hash__(self):
-                calls.append("hash")
-                return 1
-
-            def __eq__(self, other):
-                calls.append("eq")
-                return True
+        Key, calls = self._callback_key_type(int)
 
         invalid = Key(1)
         inputs = {"hooks": {1: None}, "flags": {}}

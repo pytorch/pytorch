@@ -1884,13 +1884,10 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         model = Model()
         model.torchdynamo_force_dynamic = not specialize
         model.update_weight = False
-        weight = torch.nn.Parameter(torch.tensor(5.0))
-        model.register_parameter("weight", weight)
+        weight, offset = torch.nn.Parameter(torch.tensor(5.0)), torch.tensor(3.0)
+        model._parameters = Registry(weight=weight)
+        model._buffers = Registry(offset=offset)
         model.__dict__["weight"] = 17
-        offset = torch.tensor(3.0)
-        model.register_buffer("offset", offset)
-        model._parameters = Registry(model._parameters)
-        model._buffers = Registry(model._buffers)
         x = torch.ones(1)
         exported = torch._dynamo.export(model)(x).graph_module
         self.assertEqual(len(exported.graph.find_nodes(op="placeholder")), 1)
@@ -1930,9 +1927,9 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
                     value = self.value
                 except AttributeError:
                     return x
-                if value is None:
-                    return x + 1
-                return value(x) + 7 if isinstance(value, torch.nn.Module) else x + value
+                if isinstance(value, torch.nn.Module):
+                    return value(x) + 7
+                return x + (1 if value is None else value)
 
         model = Model()
         model.register_buffer("value", torch.tensor(2.0))
@@ -1941,8 +1938,8 @@ class NNModuleTests(torch._dynamo.test_case.TestCase):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(model, backend=counter, fullgraph=True)
         x = torch.ones(1)
-        self.assertEqual(compiled(x), x + 2)
-        self.assertEqual(compiled(x), x + 2)
+        for _ in range(2):
+            self.assertEqual(compiled(x), x + 2)
         self.assertEqual(counter.frame_count, 1)
         model._parameters["value"] = torch.nn.Parameter(torch.tensor(5.0))
         registries = (model._parameters, model._buffers, model._modules)
