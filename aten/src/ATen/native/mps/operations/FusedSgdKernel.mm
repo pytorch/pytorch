@@ -80,6 +80,7 @@ static void _fused_sgd_with_momentum_kernel_mps_(TensorList params,
   TORCH_CHECK(native::check_fast_path_restrictions({params, grads, momentum_buffer_list}));
 
   TORCH_CHECK(lr_tensor.device() == params[0].device(), "lr must be on the same GPU device as the params");
+  TORCH_CHECK(lr_tensor.scalar_type() == kFloat, "lr must be a float32 tensor, got ", lr_tensor.scalar_type());
 
   auto tensor_lists = c10::make_nested<Tensor>(params.vec(), grads.vec(), momentum_buffer_list.vec());
 
@@ -202,6 +203,7 @@ void _fused_sgd_kernel_mps_(TensorList params,
   }
 
   TORCH_CHECK(lr_tensor.device() == params[0].device(), "lr must be on the same GPU device as the params");
+  TORCH_CHECK(lr_tensor.scalar_type() == kFloat, "lr must be a float32 tensor, got ", lr_tensor.scalar_type());
 
   auto tensor_lists = c10::make_nested<Tensor>(params.vec(), grads.vec());
 

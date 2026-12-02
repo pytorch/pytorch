@@ -102,6 +102,7 @@ void _fused_adam_kernel_mps_(TensorList params,
   // native_functions.yaml
   Device param_device = params[0].device();
   TORCH_CHECK(lr.device() == param_device, "lr must be on the same GPU device as the params");
+  TORCH_CHECK(lr.scalar_type() == kFloat, "lr must be a float32 tensor, got ", lr.scalar_type());
 
   if (amsgrad) {
     TORCH_CHECK(native::check_fast_path_restrictions({params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs}),
