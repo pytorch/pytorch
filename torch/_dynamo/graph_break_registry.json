@@ -4322,6 +4322,14 @@
   "GB8553": [
     {
       "Gb_type": "Replacing an instance dictionary with pending mutations",
+      "Context": "source __dict__ rebound={rebound}, pending target writes={names}",
+      "Explanation": "Dynamo cannot replay the dictionary replacement and pending mutations in order.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    },
+    {
+      "Gb_type": "Replacing an instance dictionary with pending mutations",
       "Context": "pending mutations={names}",
       "Explanation": "Dynamo cannot preserve mutations of the previous instance dictionary.",
       "Hints": [
@@ -5957,6 +5965,16 @@
       "Explanation": "Annotation values are stored as constants in the graph. Dynamic floats are specialized, but other dynamic values are not, since specializing them (e.g. a tensor size) can cause a recompile for every distinct value.",
       "Hints": [
         "Compute the annotation value from configuration rather than from tensors or sizes."
+      ]
+    }
+  ],
+  "GB7615": [
+    {
+      "Gb_type": "Interleaved dict storage mutation on OrderedDict",
+      "Context": "reason",
+      "Explanation": "Dynamo cannot replay this dictionary write in Python execution order.",
+      "Hints": [
+        "Keep the raw write outside the compiled region."
       ]
     }
   ],
@@ -7690,9 +7708,9 @@
     {
       "Gb_type": "Slot lookup after a class mutation",
       "Context": "slot={name}",
-      "Explanation": "Dynamo cannot resolve the slot after a pending write to its descriptor or lookup hook.",
+      "Explanation": "Dynamo cannot resolve a slot while its descriptor or lookup hook has a pending class write.",
       "Hints": [
-        "Move the class write outside the compiled region before reading this slot.",
+        "Move the class write outside the compiled region.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
@@ -7764,6 +7782,16 @@
       "Explanation": "Reconstruction cannot preserve stored key hashes or a cached container hash involving user-defined hash functions.",
       "Hints": [
         "Keep this frozendict inside the compiled region."
+      ]
+    }
+  ],
+  "GB2104": [
+    {
+      "Gb_type": "Default factory with unguardable call slot",
+      "Context": "factory type: {cls}",
+      "Explanation": "Dynamo cannot guard this factory's mutable call slot.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]
     }
   ]
