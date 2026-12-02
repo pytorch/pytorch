@@ -562,6 +562,25 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 )
             )
 
+        if (
+            max_autotune_enabled
+            and "y" not in size_hints
+            and reduction_hint != ReductionHint.INNER
+            and triton_meta["device"].type == "cuda"
+            and torch.version.hip is None
+        ):
+            configs = unique_configs(
+                configs
+                + self._persistent_wide_x_configs(
+                    size_hints,
+                    xnumel,
+                    rnumel,
+                    MAX_PERSISTENT_BLOCK_NUMEL,
+                    reduction_hint,
+                    warp_size,
+                )
+            )
+
         for c in configs:
             for p in size_hints:
                 if prefix_is_reduction(p):
@@ -608,6 +627,41 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     def _persistent_xblock_vals(self) -> list[int]:
         """XBLOCK values for persistent reduction."""
         return [1, 8, 32, 128]
+
+    def _persistent_wide_x_configs(
+        self,
+        size_hints,
+        xnumel,
+        rnumel,
+        max_block_numel,
+        reduction_hint,
+        warp_size: int = 32,
+    ) -> list[Config]:
+        """Wide-XBLOCK, few-warp candidates for short reduction dims.
+
+        With a short, strided reduction dim (e.g. summing a few scatter
+        partitions), loads are coalesced along x and each thread needs ~32
+        elements in flight to approach HBM bandwidth. The default candidates
+        stop at XBLOCK=128 with ~8 elements per thread.
+        """
+        from torch._inductor.runtime.triton_heuristics import triton_config_reduction
+
+        configs = []
+        xblock = 64
+        while xblock * rnumel <= max_block_numel and xblock <= xnumel:
+            configs.append(
+                triton_config_reduction(
+                    size_hints,
+                    xblock,
+                    rnumel,
+                    num_warps=max(2, xblock * rnumel // 1024),
+                    register_intensive=True,
+                    reduction_hint=reduction_hint,
+                    warp_size=warp_size,
+                )
+            )
+            xblock *= 2
+        return configs
 
     def _persistent_inner_config(
         self,

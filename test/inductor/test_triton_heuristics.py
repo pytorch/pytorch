@@ -663,6 +663,53 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    @parametrize(
+        "xnumel,rnumel,reduction_hint,expected_wide",
+        [
+            (2**24, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**24, 8, ReductionHint.OUTER, [(64, 2), (128, 2), (256, 2), (512, 4)]),
+            (2**22, 64, ReductionHint.DEFAULT, [(64, 4)]),
+            (2**22, 128, ReductionHint.DEFAULT, []),
+            (2**24, 8, ReductionHint.INNER, []),
+            (256, 8, ReductionHint.DEFAULT, [(64, 2), (128, 2), (256, 2)]),
+        ],
+    )
+    def test_persistent_max_autotune_wide_x_configs_for_short_reductions(
+        self, xnumel, rnumel, reduction_hint, expected_wide
+    ):
+        if torch.version.hip is not None:
+            self.skipTest("wide-x persistent candidates are CUDA-only")
+        size_hints = {"x": xnumel, "r0_": rnumel}
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def xblock_warps(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in _persistent_reduction_configs(
+                    size_hints=size_hints,
+                    reduction_hint=reduction_hint,
+                    inductor_meta=meta,
+                    triton_meta=triton_meta,
+                )
+            ]
+
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+
+        default = xblock_warps({})
+        max_autotune = xblock_warps({"max_autotune": True})
+        with patch.object(
+            ReductionHeuristic, "_persistent_wide_x_configs", return_value=[]
+        ):
+            without_wide = xblock_warps({"max_autotune": True})
+        wide = [c for c in max_autotune if c not in without_wide]
+        self.assertEqual(wide, expected_wide)
+        self.assertEqual(max_autotune[: len(without_wide)], without_wide)
+        for cfg in expected_wide:
+            self.assertNotIn(cfg, default)
+        self.assertEqual(len(max_autotune), len(set(max_autotune)))
+
     def test_max_autotune_reduction_false_keeps_default_reduction_configs(self):
         from torch._inductor.runtime import triton_heuristics
 
