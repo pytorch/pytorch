@@ -12119,7 +12119,9 @@ class InvokeSubgraph(ExternKernel):
                         dtype=output.get_dtype(),
                         size=output.get_size(),
                         stride=output.get_stride(),
-                        offset=output.get_layout().offset,
+                        # The subgraph returns this tensor already based at the view, so
+                        # taking its layout offset again would shift the outer access twice.
+                        offset=0,
                         is_pinned=output.get_layout().is_pinned,
                     ),
                     invoke_subgraph,  # type: ignore[has-type]
@@ -12338,7 +12340,9 @@ class Switch(ExternKernel):
                     dtype=output.get_dtype(),
                     size=[_maybe_expr(sz) for sz in merged_output.size()],
                     stride=[_maybe_expr(sz) for sz in merged_output.stride()],
-                    offset=output.get_layout().offset,
+                    # The subgraph returns this tensor already based at the view, so
+                    # taking its layout offset again would shift the outer access twice.
+                    offset=0,
                     is_pinned=output.get_layout().is_pinned,
                 ),
                 switch,
