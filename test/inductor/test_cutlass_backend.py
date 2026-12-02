@@ -76,7 +76,7 @@ from torch._inductor.select_algorithm import (
     NoValidChoicesError,
 )
 from torch._inductor.test_case import run_tests, TestCase
-from torch._inductor.utils import fp32_matmul_precision_key, fresh_cache
+from torch._inductor.utils import fp32_matmul_precision_key, fresh_cache, is_big_gpu
 from torch.sparse import SparseSemiStructuredTensor, to_sparse_semi_structured
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
@@ -108,10 +108,10 @@ from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
     HAS_CUDA_AND_TRITON,
-    requires_triton,
 )
 
 
+# We don't need triton in this test suite.
 HAS_XPU = torch.xpu.is_available()
 HAS_CUDA = torch.cuda.is_available()
 HAS_GPU = HAS_CUDA or HAS_XPU
@@ -347,6 +347,10 @@ class _CutlassBackendSetUpMixin:
     def setUp(self):
         if torch.version.hip:
             self.skipTest("CUTLASS backend is not supported on HIP")
+        if self.device_type in ("cuda", "xpu") and not is_big_gpu(
+            torch.device(self.device_type)
+        ):
+            self.skipTest("CUTLASS templates are only used on GPUs with enough SMs")
         # The new inductor cache refresh mechanism
         # introduced with https://github.com/pytorch/pytorch/pull/122661
         # interacts badly with persistent subprocesses during
@@ -365,7 +369,6 @@ class _CutlassBackendSetUpMixin:
         torch.random.manual_seed(1234)
 
 
-@requires_triton()
 class TestCutlassBackendCuda(_CutlassBackendSetUpMixin, TestCase):
     hw_classification = HardwareClassification.CUDA
 
@@ -398,7 +401,6 @@ class TestCutlassBackendCuda(_CutlassBackendSetUpMixin, TestCase):
         _check_gemm_operation_serialization(self, "cuda", arch, cuda_version)
 
 
-@requires_triton()
 class TestCutlassBackendXpu(_CutlassBackendSetUpMixin, TestCase):
     hw_classification = HardwareClassification.XPU
 
@@ -421,6 +423,8 @@ class TestCutlassBackend(TestCase):
     device_type = GPU_TYPE
 
     def setUp(self):
+        if not is_big_gpu(torch.device(self.device_type)):
+            self.skipTest("CUTLASS templates are only used on GPUs with enough SMs")
         # The new inductor cache refresh mechanism
         # introduced with https://github.com/pytorch/pytorch/pull/122661
         # interacts badly with persistent subprocesses during
