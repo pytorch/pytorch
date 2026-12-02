@@ -2863,6 +2863,7 @@ def native_batch_norm_backward(
         grad_weight = torch.empty(0, dtype=computation_dtype, device=input.device)
         grad_bias = torch.empty_like(grad_weight)
         weight_dtype = computation_dtype
+
     return (
         _maybe_cast(grad_input if output_mask[0] or not strict else None, input_dtype),
         _maybe_cast(grad_weight, weight_dtype),
