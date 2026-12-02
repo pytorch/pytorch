@@ -1113,10 +1113,14 @@ class FSDPParamGroup:
                 for step in range(1, curr_index + 1):
                     target_index = curr_index - step
                     if (target_index + 1) in starts:
+                        if target_modules is not None:
+                            break
                         crossed = True
                     target = self.comm_ctx.post_forward_order[target_index]
                     if target_modules is None:
                         if target.modules is curr_modules:
+                            if crossed:
+                                break
                             continue
                         target_modules = target.modules
                     elif target.modules is not target_modules:

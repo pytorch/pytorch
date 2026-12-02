@@ -2111,14 +2111,13 @@ class TestFullyShardPrefetch(FSDPTest):
             if with_unused_module and not is_last:
                 unused_group = model.unused._get_fsdp_state()._fsdp_param_groups[0]
                 self.assertTrue(unused_group._post_forward_indices)
-            if not reshard_after_backward_every_mb:
-                self.assertEqual(sharded_unshards, [])
+            self.assertEqual(sharded_unshards, [])
 
     def _test_backward_prefetch_pipelined_1f1b(self):
-        # F0, F1, B0, F2, B1, B2: B1's cross-forward prefetch target (`2`) is
-        # across a forward boundary from B1's `0` yet still has a pending
-        # backward (B2), so it must still be prefetched; B2 has no remaining
-        # pending backward so `0` skips prefetching.
+        # F0, B0, F1, F2, B1, F3, B2, B3: after a completed F0/B0, B1 and B2
+        # still prefetch cross-boundary `2` while a pending backward remains,
+        # and B3 pops curr_index == 3 > 0 (past F0's completed `2`) and skips
+        # stale prefetching.
         dim = 8
         model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
         for layer in model:
@@ -2126,27 +2125,32 @@ class TestFullyShardPrefetch(FSDPTest):
         fully_shard(model, reshard_after_forward=True)
         inp = torch.randn((4, dim), device=device.type)
 
-        out0 = model(inp)
-        out1 = model(inp)
-
+        # Complete F0/B0 first so F1 starts at curr_index == 3 > 0.
         model.set_is_last_backward(False)
         model.set_requires_gradient_sync(False)
+        out0 = model(inp)
         bwd_prefetches, _ = self._run_backward_and_record(out0.sum())
-        self.assertEqual(bwd_prefetches, ["1", "0", "2"])
+        self.assertEqual(bwd_prefetches, ["1", "0"])
 
+        out1 = model(inp)
         out2 = model(inp)
 
-        model.set_is_last_backward(False)
-        model.set_requires_gradient_sync(False)
         bwd_prefetches, _ = self._run_backward_and_record(out1.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0", "2"])
+
+        out3 = model(inp)
+
+        bwd_prefetches, _ = self._run_backward_and_record(out2.sum())
         self.assertEqual(bwd_prefetches, ["1", "0", "2"])
 
         model.set_is_last_backward(True)
         model.set_requires_gradient_sync(True)
-        bwd_prefetches, _ = self._run_backward_and_record(out2.sum())
+        bwd_prefetches, _ = self._run_backward_and_record(out3.sum())
         self.assertEqual(bwd_prefetches, ["1", "0"])
 
     def _test_backward_prefetch_multi_param_group_grad_accum(self):
+        if self.world_size % 2 != 0:
+            return
         dim = 8
         world_mesh = init_device_mesh(
             device.type, (self.world_size,), mesh_dim_names=("world",)
@@ -2156,30 +2160,59 @@ class TestFullyShardPrefetch(FSDPTest):
         dp_mesh_info = FSDPMeshInfo(mesh=dp_mesh, shard_mesh_dim=0)
         efsdp_mesh_info = FSDPMeshInfo(mesh=sub_mesh["efsdp"], shard_mesh_dim=0)
 
-        model = nn.Sequential(
-            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
-            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
-        )
-        for block in model:
-            second_params = set(block[1].parameters())
-
-            def _shard_placement_fn(param, _second_params=second_params):
-                if param in _second_params:
-                    return ShardPlacementResult(
-                        placement=Shard(0), mesh_info=efsdp_mesh_info
+        def build_two_block_model() -> nn.Module:
+            class TwoBlockModel(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.blocks = nn.ModuleList(
+                        [
+                            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
+                            nn.Sequential(nn.Linear(dim, dim), nn.Linear(dim, dim)),
+                        ]
                     )
-                return ShardPlacementResult(placement=Shard(0), mesh_info=dp_mesh_info)
+                    self.mode = "both"
 
-            fully_shard(
-                block,
-                mesh=dp_mesh,
-                reshard_after_forward=False,
-                shard_placement_fn=_shard_placement_fn,
-            )
-        fully_shard(model, mesh=dp_mesh, reshard_after_forward=False)
-        self.assertEqual(len(model[0]._get_fsdp_state()._fsdp_param_groups), 2)
+                def forward(self, x):
+                    if self.mode == "both":
+                        return self.blocks[1](self.blocks[0](x))
+                    if self.mode == "unused_a_then_b":
+                        _ = self.blocks[0](x).detach()
+                        return self.blocks[1](x)
+                    if self.mode == "only_a":
+                        return self.blocks[0](x)
+                    return self.blocks[1](x)
+
+            m = TwoBlockModel()
+            for block in m.blocks:
+                second_params = set(block[1].parameters())
+
+                def _shard_placement_fn(param, _second_params=second_params):
+                    if param in _second_params:
+                        return ShardPlacementResult(
+                            placement=Shard(0), mesh_info=efsdp_mesh_info
+                        )
+                    return ShardPlacementResult(
+                        placement=Shard(0), mesh_info=dp_mesh_info
+                    )
+
+                fully_shard(
+                    block,
+                    mesh=dp_mesh,
+                    reshard_after_forward=False,
+                    shard_placement_fn=_shard_placement_fn,
+                )
+            fully_shard(m, mesh=dp_mesh, reshard_after_forward=False)
+            self.assertEqual(len(m.blocks[0]._get_fsdp_state()._fsdp_param_groups), 2)
+            return m
+
+        def group_key(group: FSDPParamGroup) -> tuple[str, int]:
+            return (group._module_fqn, group._param_group_index)
 
         inp = torch.randn((4, dim), device=device.type)
+
+        # Case 1: standard 2-block gradient accumulation; verify exact group
+        # order and no stale prefetch of block 1 from microbatch 0.
+        model = build_two_block_model()
         for microbatch in range(2):
             is_last = microbatch == 1
             model.set_is_last_backward(is_last)
@@ -2187,17 +2220,55 @@ class TestFullyShardPrefetch(FSDPTest):
             model.set_requires_gradient_sync(is_last)
             loss = model(inp).sum()
 
-            bwd_prefetches, sharded_unshards = self._run_backward_and_record(loss)
-            # block 1 prefetches both param groups of block 0; block 0 does not
-            # stale-prefetch block 1 from the previous microbatch.
-            self.assertEqual(bwd_prefetches, ["0", "0"])
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(
+                loss, prefetch_key=group_key
+            )
+            self.assertEqual(bwd_prefetches, [("blocks.0", 1), ("blocks.0", 0)])
             self.assertEqual(sharded_unshards, [])
+
+        # Case 2: MB 0 runs unused A -> B, MB 1 runs only B; walking back past
+        # MB 1's forward start must stop at MB 0's B instead of stale-prefetching
+        # MB 0's unused A.
+        model = build_two_block_model()
+        model.mode = "unused_a_then_b"
+        model.set_is_last_backward(False)
+        model.set_reshard_after_backward(False)
+        model.set_requires_gradient_sync(False)
+        self._run_backward_and_record(model(inp).sum(), prefetch_key=group_key)
+
+        model.mode = "only_b"
+        model.set_is_last_backward(True)
+        model.set_reshard_after_backward(True)
+        model.set_requires_gradient_sync(True)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            model(inp).sum(), prefetch_key=group_key
+        )
+        self.assertEqual(bwd_prefetches, [])
+
+        # Case 3: MB 0 ends with A, MB 1 runs A -> B; once B locks target A in
+        # MB 1, crossing the forward boundary into MB 0's A must break rather
+        # than prefetching A's groups a second time.
+        model = build_two_block_model()
+        model.mode = "only_a"
+        model.set_is_last_backward(False)
+        model.set_reshard_after_backward(False)
+        model.set_requires_gradient_sync(False)
+        self._run_backward_and_record(model(inp).sum(), prefetch_key=group_key)
+
+        model.mode = "both"
+        model.set_is_last_backward(True)
+        model.set_reshard_after_backward(True)
+        model.set_requires_gradient_sync(True)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            model(inp).sum(), prefetch_key=group_key
+        )
+        self.assertEqual(bwd_prefetches, [("blocks.0", 1), ("blocks.0", 0)])
 
     def _test_backward_prefetch_reentrant_ac(self):
         # Reentrant activation checkpointing runs inner FSDP modules under
-        # torch.no_grad() during forward. Recording post_forward_order must
-        # follow the root forward's grad mode so inner modules keep backward
-        # prefetching while still skipping stale cross-microbatch targets.
+        # torch.no_grad() during forward and recomputes them with is_bw()=True.
+        # Verify inner modules keep normal backward prefetching while skipping
+        # stale cross-microbatch targets.
         dim = 8
 
         class CheckpointedModel(nn.Module):
