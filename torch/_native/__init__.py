@@ -1,6 +1,5 @@
 import contextlib
 import os
-import warnings
 from functools import cache
 from typing import cast
 
@@ -59,15 +58,6 @@ def get_user_ordering_fn() -> registry.UserOrderingFn | None:
 user_order_fn = get_user_ordering_fn()
 if user_order_fn:
     registry.reorder_graphs_from_user_function(user_order_fn)
-
-
-with warnings.catch_warnings():
-    warnings.filterwarnings(
-        "ignore",
-        message="Warning only once for all operators,  other operators may also be overridden\\.",
-        category=UserWarning,
-    )
-    registry._register_all_overrides()
 
 
 @cache
@@ -138,3 +128,7 @@ def _unconditional_masked():
         yield
     finally:
         _set_mask_unconditional(previous)
+
+
+# A ready backend can run callbacks inline; define module APIs before scheduling.
+registry._register_all_overrides()

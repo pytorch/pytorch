@@ -16,7 +16,7 @@ For overrides that always apply (no predicate), pass `unconditional_override=Tru
 
 ## A Note on Imports
 
-All registrations will happen at the end of `import torch`. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
+Graphs are declared during `import torch`. Ordinary routes install at its end; deferred routes install once their backend is ready. It is expected at that point that **no DSL runtime library is loaded by registration code** - this means that the runtime(s) must only be imported lazily. We can still check the presence of a module, and get its version without importing, but special care must be taken when writing op kernels to not import DSLs too early. An illustrative example is below, using `triton`:
 
 Registration code must also avoid CUDA-initializing APIs (e.g. `torch.cuda.is_available()`, `get_device_capability()`, `device_count()` without NVML mode). These call `cuInit` which poisons `fork()` for any process importing torch. Use `torch.backends.cuda.is_built()` for build-time checks. Verify with:
 
@@ -108,6 +108,57 @@ def register_kernel_override():
         unconditional_override=True,
     )
 ```
+
+### Deferred installation
+
+Use `installation=registry.DeferredInstallation(schedule=..., resolve=...)` to share readiness.
+After graph preparation, `schedule(callback)` queues activation or runs it inline if ready.
+
+`resolve()` runs once at that point and returns `(supported, eager_guard)`:
+
+| Return | Effect |
+| --- | --- |
+| `(False, None)` | Keep native dispatch; install no eager overrides from this group. |
+| `(True, None)` | Install enabled overrides without an extra compatibility check. |
+| `(True, guard)` | Install enabled overrides and check `guard` on each eager call. |
+
+For mixed support, return `(True, guard)` using cached device eligibility; use `(True, None)`
+when all devices are supported. Installation honors current ordering and filters.
+Enabling or re-registering schedules new groups after releasing the registry lock.
+
+Compile routes are prepared during import and decline unavailable or failed optional groups.
+Optional failures restore prior routes. Omit `resolve` for readiness alone; unconditional
+implementations require this form, propagate preparation errors and raise on failed activation.
+
+### Eager compatibility checks (`eager_guard`)
+
+An `eager_guard` returning False skips its candidates before AOT coverage and `cond`; True continues routing.
+Compile/export ignores guards, so `cond` must retain every dtype, shape, layout and device restriction.
+
+Reject non-FP32 inputs before the existing `topk_cond` and `topk_impl`:
+
+```python
+import torch
+from torch._native import cutedsl_utils as cu
+
+cu.register_op_override(
+    "aten", "topk", "CUDA",
+    cond=topk_cond, impl=topk_impl,
+    eager_guard=lambda self, *args, **kwargs: self.dtype == torch.float32,
+)
+```
+
+Avoid initialization or hardware queries per call. For device support, use the shared helper
+with `installation=installation` instead of `eager_guard`; it caches support after readiness:
+
+```python
+from torch._native.utils.installation import deferred_installation
+
+installation = deferred_installation(supports_device=lambda i: torch.cuda.get_device_capability(i) == (10, 0))
+```
+
+The helper installs nothing if no device is supported and retains a guard only for mixed support.
+Deferred groups supply the guard through `resolve()`; guards require conditional overrides.
 
 ### Replacing a Subset of Calls
 
@@ -246,6 +297,8 @@ register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
+    eager_guard: _OpCondFn | None = None,
+    installation: DeferredInstallation | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None
@@ -257,6 +310,8 @@ Register a given implementation to a library.
 * `dispatch_key`: typically `"CPU"` or `"CUDA"` (or any other backend key).
 * `cond`: predicate choosing when `impl` applies. May be `None` if `unconditional_override=True`, in which case a trivially-true predicate is substituted.
 * `impl`: implementation callable; its signature matches the aten op.
+* `eager_guard`: optional check; see [Eager compatibility checks](#eager-compatibility-checks-eager_guard).
+* `installation`: shared readiness policy; see [Deferred Installation](#deferred-installation).
 * `unconditional_override`: apply `impl` to every call, bypassing the cond check.
 
 For full argument details see the docstring for `register_op_override` in [registry.py](registry.py).

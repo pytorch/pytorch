@@ -26,6 +26,7 @@ from .dsl_registry import dsl_registry, DSLModuleProtocol
 from .registry import (
     _OpCondFn,
     _OpImplFn,
+    DeferredInstallation as _DeferredInstallation,
     deregister_op_overrides as _deregister_op_overrides_impl,
     register_op_override as _register_op_override_impl,
 )
@@ -339,6 +340,8 @@ def register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
+    installation: _DeferredInstallation | None = None,
+    eager_guard: _OpCondFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None:
@@ -364,6 +367,8 @@ def register_op_override(
         try_initialize_runtime=(
             None if unconditional_override else _try_initialize_driver
         ),
+        installation=installation,
+        eager_guard=eager_guard,
         allow_multiple_override=allow_multiple_override,
         unconditional_override=unconditional_override,
     )
