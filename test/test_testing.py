@@ -4697,8 +4697,6 @@ class TestOpInfos(TestCase):
 # Tests that validate the various sample generating functions on each OpInfo.
 class TestOpInfoSampleFunctions(TestCase):
 
-
-
     @parametrize("op_name", ["addcmul", "addcdiv", "clamp"])
     @parametrize("requires_grad", [False, True])
     @dtypes(torch.float32, torch.float64)
@@ -4716,7 +4714,6 @@ class TestOpInfoSampleFunctions(TestCase):
                 self.assertFalse(t.requires_grad)
         if op_name != "addcdiv":
             self.assertTrue(any(not t.is_floating_point() and not t.is_complex() for t in tensors))
-
 
     @ops(op_db, dtypes=OpDTypes.any_one)
     def test_opinfo_sample_generators(self, device, dtype, op):
