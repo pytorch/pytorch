@@ -2576,13 +2576,14 @@ def _can_guard_lookup_hooks(cls: type) -> bool:
 def guard_slot_bindings(
     tx: "InstructionTranslatorBase", cls: type, cls_source: Source | None, *names: str
 ) -> None:
+    # Export can capture a class binding. Persisted compile caches need portable guards.
     if (
         not cls_source
-        or is_from_skip_guard_source(cls_source)
-        or _method_identity_guards_filtered(tx)
+        or not _can_guard_mro(tx, cls_source)
+        or _method_identity_guards_filtered(tx, binding_only=True)
     ):
         unimplemented_identity("member descriptor bindings for pending slot writes")
-    for name in names:
+    for name in dict.fromkeys(names):
         source = mro_attr_source(tx, cls, cls_source, name, raw_metadata=True)
         if source:
             install_guard(source.make_guard(GuardBuilder.ID_MATCH))
@@ -2829,6 +2830,16 @@ def object_generic_getattr(
     getattr_result = obj.call_getattr_fallback(tx, name)
     if getattr_result is not None:
         return getattr_result
+
+    if type(obj) is variables.OrderedDictVariable or isinstance(
+        obj, variables.DictViewVariable
+    ):
+        raise_observed_exception(
+            AttributeError,
+            tx,
+            args=[f"'{type_qualified_name(py_type)}' object has no attribute '{name}'"],
+            kwargs={"name": ConstantVariable.create(name), "obj": obj},
+        )
 
     # Step 7: Attribute not found. With generic tp_getattro, no instance
     # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this

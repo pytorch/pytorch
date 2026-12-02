@@ -29,12 +29,13 @@ from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
 from torch._higher_order_ops.out_dtype import out_dtype
-from torch._inductor.utils import pad_listlike
+from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
     DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     make_contiguous_strides_for,
+    NumberType,
     suggest_memory_format,
     type_to_dtype,
 )
@@ -1219,19 +1220,17 @@ def grid_sampler_2d(
 def _foreach_lerp_scalar(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: torch.types.Number,
+    weight: NumberType,
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> float | complex:
-        if isinstance(weight, complex) and not dtype.is_complex:
-            if weight.imag != 0:
-                return torch.tensor(weight, dtype=dtype).item()
-            return torch.tensor(weight.real, dtype=dtype).item()
-        return torch.tensor(weight, dtype=dtype).item()
+    def cast_weight(dtype: torch.dtype) -> NumberType:
+        if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
+            return round_scalar_to_dtype(weight.real, dtype)
+        return round_scalar_to_dtype(weight, dtype)
 
     def use_high_formula(dtype: torch.dtype) -> bool:
         casted_weight = cast_weight(dtype)
