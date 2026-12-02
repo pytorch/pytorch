@@ -251,8 +251,8 @@ can equally be saved next to a trace and joined offline.
 To capture Python launch stacks as well, set
 ``annotation_config={"record_py_stacks": True}`` with ``enable_annotations=True``.
 Recording uses Cuspy's CUPTI node-creation callbacks, even when no profiler
-session is running. It requires `cupti-python`, CUPTI >= 13.3, and a CUPTI
-subscription not already held by Kineto, Nsight Systems, or another profiler.
+session is running. It requires `cupti-python`, a CUDA >= 13.5 build, CUPTI >= 13.5,
+and a CUPTI subscription not already held by Kineto, Nsight Systems, or another profiler.
 Use Cuspy for subsequent GPU profiling in the same process. Disable autograd
 multithreading during both warmup and capture.
 
@@ -359,6 +359,7 @@ Save after instantiation and before resetting or destroying the graph.
      CUDAPluggableAllocator
      change_current_allocator
      MemPool
+     HostMemPool
      LocalizedAllocator
 ```
 
@@ -477,6 +478,13 @@ configuration steps, which differ from the CUDA ones, are covered in
 
 See the docs for {class}`~torch.cuda.gds.GdsFile` for an example of how to use these.
 
+{meth}`~torch.cuda.gds.GdsFile.load_storage` and {meth}`~torch.cuda.gds.GdsFile.save_storage`
+first wait for the work already enqueued on the current stream, then block the host until the
+transfer completes. {meth}`~torch.cuda.gds.GdsFile.load_storage_async`
+and {meth}`~torch.cuda.gds.GdsFile.save_storage_async` are instead enqueued on the current stream
+and return without waiting, and follow the usual {ref}`stream semantics<cuda-stream-semantics>`.
+All four raise an error during CUDA graph capture.
+
 ```{eval-rst}
 .. currentmodule:: torch.cuda.gds
 ```
@@ -495,215 +503,92 @@ See the docs for {class}`~torch.cuda.gds.GdsFile` for an example of how to use t
 
 ## Green Contexts (experimental)
 
-`torch.cuda.green_contexts` provides thin wrappers around the CUDA Green Context APIs
-to enable more general carveout of SM resources for CUDA kernels.
+{class}`~torch.cuda.green_contexts.GreenContext` supports SM partitioning,
+workqueue configuration, or both for CUDA execution. Green contexts require
+CUDA user-mode driver and `cuda.bindings` 12.8+;
+splitting and workqueue configuration require 13.1+, locality domains and
+localized allocations require 13.4+, and supplemental locality-domain SMs require
+13.5+. These are runtime requirements, not requirements to rebuild PyTorch.
+See the [cuda.bindings installation instructions](https://nvidia.github.io/cuda-python/).
+The loaded CUDA user-mode driver must also provide the required APIs; upgrading
+the bindings alone does not upgrade it. If the system's user-mode driver is too
+old, install the corresponding `cuda-compat` package for a supported GPU/kernel-driver
+combination and prepend its library directory to `LD_LIBRARY_PATH` before
+starting Python. For 13.5 functionality, use `cuda-compat-13-5` and bindings 13.5+:
 
-These APIs require the `cuda.bindings` package and can be used in PyTorch with
-CUDA versions greater than or equal to 12.8. Workqueue configuration requires
-CUDA 13.1 or newer.
+```bash
+python -m pip install 'cuda-bindings>=13.5,<14'
+LD_LIBRARY_PATH=/path/to/cuda-13.5/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} python your_program.py
+```
 
-Install instructions for `cuda.bindings` can be found here:
-https://nvidia.github.io/cuda-python/
+Replace the path with the installed or extracted compat library directory.
+No compat override is needed when the system-installed user-mode driver already
+supports the required APIs.
 
-Create streams from the green context and use them like other custom CUDA
-streams:
+### Partitioning and execution
+
+Create disjoint groups in one operation, then run work on their streams:
 
 ```python
-ctx = GreenContext(...)
-stream = ctx.Stream()
+from torch.cuda.green_contexts import GreenContext
+
+a, b = GreenContext.split(num_sms=(8, 16), coscheduled_sm_count=2, device_id=0)
+stream = a.Stream()
 with torch.cuda.stream(stream):
-    # torch operations here are using resources from `ctx`
-    pass
+    x = torch.ones(32, device="cuda:0")
+stream.synchronize()
 ```
 
-Synchronization between green-context streams and other streams is the user's
-responsibility. Use CUDA events to order work, just as you would for any other
-custom stream.
-
-The `GreenContext.set_context()` and `GreenContext.pop_context()` methods are
-deprecated compatibility APIs.
-
-To create contexts with disjoint SM allocations (CUDA driver and bindings
-13.1+), specify all groups in one operation:
-
-```python
-from torch.cuda.green_contexts import GreenContext, SMPartition
-
-a, b = GreenContext.split(
-    num_sms=(24, 40), coscheduled_sm_count=(8, 4), device_id=0
-)
-print(a.sm_count, b.sm_count)
-```
-
-To retain the remainder, use `SMPartition.split`. To subdivide a returned
-partition or remainder, create a context from it and split the resource queried
-through its `sm_partition` property. CUDA drivers can reject raw split outputs
-as already partitioned resources, so the context creation is explicit:
-
-```python
-sms = SMPartition.from_device(device_id=0)
-(first,), rest = sms.split(num_sms=4, coscheduled_sm_count=2)
-rest_ctx = GreenContext(sm_partition=rest)
-(second,), rest = rest_ctx.sm_partition.split(num_sms=4, coscheduled_sm_count=2)
-ctx = GreenContext(sm_partition=second, workqueue_scope="balanced")
-```
-
-Each split partitions its input resource. Its children and remainder are
-mutually disjoint, but overlap the parent. Results of separate splits on the same
-or overlapping input resources may overlap.
-CUDA evaluates new constraints when subdividing a resource; the remainder does
-not inherit the earlier split's alignment.
+Use CUDA events to order work across streams, as with other custom streams.
 Partitioning does not reserve SMs against other contexts or guarantee concurrent
-execution. Each split option accepts a scalar or a sequence. All sequences must
-have the same nonzero length; scalars are broadcast to that length. With scalars
-only, one group is created. The default `num_sms=0` discovers the largest group
-satisfying its constraints. Groups are evaluated in order, so an early discovery
-group can exhaust the SMs needed by later groups.
-A group with both `num_sms=0` and `backfill=True` consumes all remaining SMs,
-so it must be the last group. Otherwise, specify a positive SM count.
-CUDA validates hardware constraints without PyTorch rounding the requested sizes.
-CUDA permits kernels to use additional SMs in some configurations involving MPS
-or dynamic parallelism; see the
-[CUDA green-context documentation](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GREEN__CONTEXTS.html).
+execution. Use {meth}`~torch.cuda.green_contexts.SMPartition.split` to retain the
+remainder or manage partitions directly; its API documentation describes
+subdivision, co-scheduling constraints, discovery, and backfill.
 
-`GreenContext.sm_count` reports the actual allocation, including for contexts
-created through the existing `num_sms` constructor. Independent constructor
-calls do not guarantee disjoint SMs. A context's `sm_partition` property returns
-a resource that can be subdivided and keeps its originating context alive.
+### Locality domains
 
-Locality domains describe hardware topology. With CUDA driver and bindings
-13.4+, add locality constraints when splitting a resource:
+On multi-domain GPUs, select groups by locality domain. With user-mode driver and
+bindings 13.5+, `include_supplemental_sms=True` also selects eligible domain-owned SMs
+beyond the nominal count. Per-domain group sizes can therefore be uneven:
 
 ```python
 from torch.cuda.green_contexts import get_num_locality_domains
 
-n = get_num_locality_domains(device_id=0)
 contexts = GreenContext.split(
+    locality_domain_ids=tuple(range(get_num_locality_domains(0))),
     coscheduled_sm_count=2,
-    locality_domain_ids=tuple(range(n)),
+    include_supplemental_sms=True,
     device_id=0,
 )
 ```
 
-Here, the default zero SM count is broadcast to each locality domain and discovers
-its available SMs. Some device SMs may be outside all locality domains and remain
-unassigned. A domain can contain
-multiple partitions; its ID can also constrain subdivision through an existing
-context's queried SM resource, as shown above. Use `None` for a group with no
-locality constraint. Workqueue settings can be combined with either kind of split.
+Use {func}`~torch.cuda.green_contexts.is_localization_supported` to check
+capability and {func}`~torch.cuda.green_contexts.get_num_sms_per_locality_domain`
+for the nominal SM count; each context's `sm_count` reports its actual allocation.
+See the API docs for per-group options, query initialization/fork behavior, and
+locality guarantees when using `backfill`.
 
-`backfill=True` permits CUDA to fill a group with SMs outside its co-scheduling
-or locality constraints. It preserves the separation between sibling partitions.
-The `locality_domain_id` property on partitions and contexts reads CUDA's
-reported metadata and returns `None` if CUDA does not specify a domain.
-
-`get_num_locality_domains` returns `1` when the required software is unavailable.
-With CUDA driver and bindings 13.4+, it queries CUDA directly; invalid devices and
-failed queries raise. Supplying an explicit device index initializes only the
-driver, without initializing PyTorch CUDA state or creating a primary context.
-Driver initialization can still prevent CUDA use in subsequently forked children.
-
-`is_localization_supported` returns false for unsupported software or devices
-with at most one domain. Before driver initialization, it attempts a best-effort
-NVML capability check using `CUDA_VISIBLE_DEVICES`. If NVML cannot determine
-support, it raises; initialize CUDA explicitly before querying again if needed.
-After driver initialization, the query always uses CUDA and query errors
-propagate. The predicate does not initialize the driver or a context, so calling
-it does not poison subsequent forks.
-Actual splitting and context creation always use CUDA, independently of this
-capability check.
-
-The pre-initialization NVML result does not predict a later attachment to an
-MPS server; this dynamic flow is not supported by the NVML check. Query again
-after attachment instead of reusing the earlier result. An already attached
-MPS client has initialized CUDA, so the query uses CUDA's actual device topology
-rather than NVML. The support result itself is not cached.
-
-### Fork/join execution with green contexts
-
-Use `torch.cuda.execute_on_streams` with green-context streams to localize the
-execution of each callback's CUDA work:
-
-```python
-from torch.cuda.green_contexts import GreenContext
-
-contexts = GreenContext.split(num_sms=(24, 24), device_id=0)
-streams = [ctx.Stream() for ctx in contexts]
-inputs = [torch.randn(1024, device="cuda:0") for _ in streams]
-
-def compute(value: torch.Tensor) -> torch.Tensor:
-    return value * 2
-
-with torch.cuda.device(0):
-    outputs = torch.cuda.execute_on_streams(streams, compute, inputs)
-    result = outputs[0] + outputs[1]
-    torch.cuda.current_stream().synchronize()
-```
+Green-context streams also work with
+{func}`~torch.cuda.execute_on_streams` for fork/join execution.
 
 ### Localized allocations
 
-With CUDA driver and cuda.bindings 13.4+, `LocalizedAllocator` allocates physical
-memory on a specified locality domain. Use it with the existing `MemPool` API
-to cache and suballocate that memory. Construction initializes CUDA so validation
-uses the actual CUDA-visible topology. Allocation does not localize execution;
-use a green-context stream separately when compute localization is also desired.
+On multi-domain GPUs, {class}`~torch.cuda.LocalizedAllocator` selects physical
+memory from a locality domain. Pair it with a {class}`~torch.cuda.MemPool` to
+cache allocations:
 
 ```python
-allocator = torch.cuda.LocalizedAllocator(locality_domain_id=0, device="cuda:0")
-with torch.cuda.device(allocator.device_id):
-    pool = torch.cuda.MemPool(allocator=allocator.allocator())
-with torch.cuda.use_mem_pool(pool, device="cuda:0"):
-    # x is allocated on locality domain 0
-    # the randn kernel runs non-localized
-    x = torch.randn(1024, device="cuda:0")
-```
-
-Use the allocator only on its owning device; cross-device access is not supported.
-Callback owners are retained for the process lifetime, so tensors can outlive the
-Python allocator and pool objects. One owner and primary-context reference per
-device/domain are deliberately retained through interpreter shutdown. Reclaiming
-physical memory waits for the allocation stream. Cleanup failures are logged, not
-raised; memory still in use after a failed stream wait is left for process exit
-to reclaim. During interpreter shutdown, callbacks skip CUDA cleanup entirely.
-
-```{warning}
-Concurrent allocator activity is unsupported. Other threads must not allocate,
-free, or query allocator state (including `MemPool.use_count()`) concurrently
-with this allocator. The ctypes callbacks acquire the GIL while holding the
-native allocator mutex; an allocator-state query can acquire these locks in the
-opposite order and deadlock.
-```
-
-#### Fork/join execution with localized outputs
-
-On GPUs with at least two locality domains, one can pair each green-context
-stream with a memory pool for the same domain, along with `execute_on_streams`
-to return localized outputs in stream order.
-
-```python
-from torch.cuda.green_contexts import GreenContext
-
-def compute(value: torch.Tensor, pool: torch.cuda.MemPool) -> torch.Tensor:
-    with torch.cuda.use_mem_pool(pool, device="cuda:0"):
-        return value * 2
-
 with torch.cuda.device(0):
-    domains = (0, 1)
-    contexts = GreenContext.split(locality_domain_ids=domains, device_id=0)
-    streams = [ctx.Stream() for ctx in contexts]
-    allocators = [torch.cuda.LocalizedAllocator(d, device="cuda:0") for d in domains]
-    pools = []
-    for allocator in allocators:
-        with torch.cuda.device(allocator.device_id):
-            pools.append(torch.cuda.MemPool(allocator=allocator.allocator()))
-    # non-localized inputs
-    inputs = [torch.randn(1024, device="cuda:0") for _ in streams]
-    # localized outputs: callback `compute` uses local pool for its allocations
-    outputs = torch.cuda.execute_on_streams(streams, compute, inputs, pools)
-    torch.cuda.current_stream().synchronize()
+    allocator = torch.cuda.LocalizedAllocator(0, device="cuda:0")
+    pool = torch.cuda.MemPool(allocator=allocator.allocator())
+    with torch.cuda.use_mem_pool(pool, device="cuda:0"):
+        x = torch.ones(1024, device="cuda:0")
 ```
 
-Keep the contexts, pools, and tensors alive until their GPU work completes.
+Allocation locality does not localize execution; use a green-context stream when
+both are needed. Use the allocator only on its owning device, and keep contexts,
+pools, and tensors alive until their GPU work completes. The allocator API docs
+cover ownership and cleanup behavior.
 
 ```{eval-rst}
 .. currentmodule:: torch.cuda.green_contexts
@@ -717,6 +602,7 @@ Keep the contexts, pools, and tensors alive until their GPU work completes.
     GreenContext
     SMPartition
     get_num_locality_domains
+    get_num_sms_per_locality_domain
     is_localization_supported
 ```
 
