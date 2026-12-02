@@ -275,6 +275,8 @@ class TestNIXLNative(TestCase):
             os.ftruncate(file.fileno(), size)
             source = torch.arange(size // 4, dtype=torch.int32, device=device)
             destination = torch.zeros_like(source)
+            if TEST_CUDA:
+                torch.cuda.synchronize()
             source_view = transport.register_memory(source).to_view()
             destination_view = transport.register_memory(destination).to_mutable_view()
             storage = transport.register_storage("FILE", file.fileno(), size)
@@ -290,6 +292,15 @@ class TestNIXLNative(TestCase):
             self.assertEqual(
                 os.read(file.fileno(), 16), source[:4].cpu().numpy().tobytes()
             )
+
+            if TEST_CUDA:
+                stream = torch.cuda.Stream()
+                destination.zero_()
+                stream.wait_stream(torch.cuda.current_stream())
+                transport.write_stream(source_view, remote, stream=stream)
+                transport.read_stream(destination_view, remote, stream=stream)
+                stream.synchronize()
+                self.assertEqual(destination, source)
 
             with self.assertRaisesRegex(ValueError, "registered storage"):
                 transport.write(

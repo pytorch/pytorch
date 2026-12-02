@@ -158,8 +158,11 @@ class Memory(Protocol):
 class Storage(Protocol):
     """A file, object, or block range registered with a transport.
 
-    Its remote buffer addresses byte offsets in the storage and is accepted only
-    by the registering transport.
+    Its remote buffer addresses byte offsets in the storage. Backends must
+    accept a storage descriptor only if it carries the unguessable secret of a
+    live storage registration on the same transport. Descriptors are bearer
+    tokens: anyone who can submit one to the registering transport can use it,
+    so never send them to peers.
     """
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
@@ -450,8 +453,8 @@ class Transport(ABC):
         ``memory_type`` is ``"FILE"`` with a path or open file descriptor,
         ``"OBJ"`` with an object key, or ``"BLOCK"`` with a block device id.
         ``write`` stores a registered local view at the storage descriptor's
-        byte offset and ``read`` loads from it. Storage transfers reject
-        notifications and stream transfers. Keep a file descriptor open until
+        byte offset and ``read`` loads from it. Backends must reject
+        notifications on storage transfers. Keep a file descriptor open until
         the storage is released with ``unregister_storage``. Backends raise
         ``ValueError`` for unsupported memory types and ``NotImplementedError``
         without storage support.
@@ -463,8 +466,10 @@ class Transport(ABC):
     ) -> None:
         """Unregister storage returned by ``register_storage``.
 
-        Wait for locally submitted transfers using this storage first. The
-        storage and its descriptors become invalid. Repeating unregistration
+        Wait for locally submitted transfers using this storage first,
+        including stream transfers, which the transport does not track, and do
+        not replay CUDA graphs that captured them afterwards. The storage and
+        its descriptors become invalid. Repeating unregistration
         on the same handle is a no-op while open.
         """
         raise NotImplementedError("transport does not support storage")
@@ -530,9 +535,6 @@ class Transport(ABC):
         _validate_timeout(timeout)
         if timeout == 0:
             raise ValueError("stream transfers require a positive timeout")
-        if self._is_storage(remote_buffer):
-            # Unregistering storage cannot see transfers queued on a stream.
-            raise ValueError("storage does not support stream transfers")
         self._check_transfer(local_buffer, remote_buffer, mutable=False)
         submit = partial(self.write_async, local_buffer, remote_buffer, timeout=timeout)
         self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
@@ -551,17 +553,11 @@ class Transport(ABC):
         _validate_timeout(timeout)
         if timeout == 0:
             raise ValueError("stream transfers require a positive timeout")
-        if self._is_storage(remote_buffer):
-            # Unregistering storage cannot see transfers queued on a stream.
-            raise ValueError("storage does not support stream transfers")
         self._check_transfer(local_buffer, remote_buffer, mutable=True)
         submit = partial(self.read_async, local_buffer, remote_buffer, timeout=timeout)
         self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
             submit, local_buffer
         )
-
-    def _is_storage(self, remote_buffer: RemoteBuffer) -> bool:
-        return False
 
     def _check_transfer(  # noqa: B027
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
