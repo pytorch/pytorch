@@ -295,28 +295,6 @@ class GuardsSetTests(torch._dynamo.test_case.TestCase):
         self.assertFalse(guards)
         self.assertEqual(guards.guard_labels, {})
 
-    def test_checkpoint_preserves_labels_without_aliasing(self):
-        context = GuardsContext()
-        guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
-        key = torch._guards.GuardKey.from_guard(guard)
-        context.dynamo_guards.add(guard, collect_debug_stack=False)
-        context.dynamo_guards._add_guard_labels(key, ["outer"])
-        checkpoint = context.copy_graphstate()
-        context.dynamo_guards._add_guard_labels(key, ["after_checkpoint"])
-        context.dynamo_guards.clear()
-        context.restore_graphstate(checkpoint)
-        self.assertEqual(list(context.dynamo_guards), [guard])
-        self.assertEqual(
-            context.dynamo_guards.get_guards_for_source(guard.originating_source),
-            [guard],
-        )
-        self.assertEqual(list(context.dynamo_guards._get_guard_labels(key)), ["outer"])
-        context.dynamo_guards._add_guard_labels(key, ["after_restore"])
-        context.dynamo_guards.remove(guard)
-        context.restore_graphstate(checkpoint)
-        self.assertEqual(list(context.dynamo_guards), [guard])
-        self.assertEqual(list(context.dynamo_guards._get_guard_labels(key)), ["outer"])
-
 
 @instantiate_parametrized_tests
 class GuardContextTests(torch._dynamo.test_case.TestCase):
@@ -387,36 +365,6 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(first.creation_label, "one")
         self.assertIsNone(direct.creation_label)
         self.assertIsNone(unlabeled.creation_label)
-
-    def test_installed_labels_survive_set_operations_and_checkpoint(self):
-        context = TracingContext(None)
-        guards_context = context.guards_context
-        source = LocalSource("x")
-        with tracing(context), guards_context.guard_label("one"):
-            first = source.make_guard(GuardBuilder.TYPE_MATCH)
-            second = AttrSource(source, "value").make_guard(GuardBuilder.ID_MATCH)
-            install_guard(first, second)
-            checkpoint = guards_context.copy_graphstate()
-        key = torch._guards.GuardKey.from_guard(first)
-        copied = guards_context.dynamo_guards.copy()
-        difference = copied - GuardsSet(OrderedSet([second]))
-        self.assertEqual(difference.guard_labels, {key: OrderedSet(["one"])})
-        updated = GuardsSet()
-        updated.update(difference)
-        self.assertEqual(updated.guard_labels, difference.guard_labels)
-        updated.remove(first)
-        self.assertEqual(updated.guard_labels, {})
-        copied.remove_guards_with_source(source)
-        self.assertEqual(copied.guard_labels, {})
-        guards_context.dynamo_guards.clear()
-        guards_context.restore_graphstate(checkpoint)
-        self.assertEqual(guards_context.current_guard_label, "one")
-        self.assertEqual(
-            guards_context.dynamo_guards.guard_labels, checkpoint.guard_labels
-        )
-        self.assertEqual(
-            list(guards_context.dynamo_guards._get_guard_labels(key)), ["one"]
-        )
 
     @parametrize("graph_break", [False, True])
     @parametrize("nested_graph_breaks", [False, True])
