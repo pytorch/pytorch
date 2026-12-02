@@ -143,7 +143,7 @@ def select_ordered_col_config(
     """Return the measured mapping for an ordered column view, or None: looped plans then
     take the default mapping and split plans decline.
 
-    Entries are keyed by trait key and apply to unbatched _ORDERED_COL_DTYPES views with
+    Keyed by cc, then trait key, entries apply to unbatched _ORDERED_COL_DTYPES views with
     32-bit accumulators and, if the entry has out_dtypes, only to those outputs. Views
     that fill fewer than the entry's min_blocks useful 32-column blocks get None too.
     """
@@ -454,11 +454,9 @@ class _OrderedColReduce:
             final_batch = partition == Int32(nbatch - 1)
             remaining = Int32(tail) if final_batch else Int32(bte)
             chunk = Int32(last_chunk) if final_batch else Int32(full_chunk)
-            offset = warp * chunk
-            offset = remaining if offset > remaining else offset  # noqa: FURB136 -- no min
+            offset = cutlass.min(warp * chunk, remaining)
             warp_base = split_base + offset
-            end = offset + chunk
-            end = remaining if end > remaining else end  # noqa: FURB136 -- no min
+            end = cutlass.min(offset + chunk, remaining)
             bound = split_base + end
         # A padded or ragged warp can start at its bound; its leaves all mask, so its
         # view starts at most at R - 1.
