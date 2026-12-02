@@ -699,6 +699,12 @@ void GenericActivityProfiler::finalizeTrace(
     for (const auto& resource_info : resource_infos) {
       logger.handleResourceInfo(resource_info, captureWindowStartTime_);
     }
+
+    if (const auto overhead_lane_name = session->getOverheadLaneName()) {
+      logger.handleOverheadInfo(
+          ActivityLogger::OverheadInfo(*overhead_lane_name),
+          captureWindowStartTime_);
+    }
   }
 
   // Process names

@@ -15,6 +15,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -46,6 +47,13 @@ std::string readFile(const std::string& path) {
   std::ifstream f(path);
   return std::string(
       (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+void addChromeFileProtocol(ActivityLoggerFactory& factory) {
+  factory.addProtocol(
+      "file", [](const std::string& url) -> std::unique_ptr<ActivityLogger> {
+        return std::make_unique<ChromeTraceLogger>(url);
+      });
 }
 
 // Write a trace containing a single CPU-op event with the given name, parse it
@@ -400,9 +408,7 @@ TEST(OutputJsonTest, FailedSaveRaisesAndCanBeRetried) {
   memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 300);
 
   ActivityLoggerFactory factory;
-  factory.addProtocol("file", [](const std::string& url) {
-    return std::unique_ptr<ActivityLogger>(new ChromeTraceLogger(url));
-  });
+  addChromeFileProtocol(factory);
   ActivityTrace trace(std::move(memLogger), factory);
 
   try {
@@ -425,4 +431,33 @@ TEST(OutputJsonTest, FailedSaveRaisesAndCanBeRetried) {
     }
   }
   EXPECT_TRUE(found) << "retried save is missing the buffered event";
+}
+
+// Sync profiling buffers into MemoryTraceLogger.
+// Overhead info must survive the replay on save.
+TEST(OutputJsonTest, MemoryLoggerReplaysOverheadInfo) {
+  const auto traceFile =
+      libkineto::test::createTempTraceFile("OutputJsonTest.", ".json");
+
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+  memLogger->handleOverheadInfo(
+      ActivityLogger::OverheadInfo("XPU Overhead & Sync"), /*time=*/100);
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 300);
+
+  ActivityLoggerFactory factory;
+  addChromeFileProtocol(factory);
+  ActivityTrace trace(std::move(memLogger), factory);
+  trace.save(traceFile.path());
+
+  const auto data = nlohmann::json::parse(readFile(traceFile.path()));
+  std::optional<std::string> laneName;
+  for (const auto& event : data["traceEvents"]) {
+    if (event.value("name", "") == "process_name" &&
+        event.contains("pid") && event["pid"] == -1) {
+      laneName = event.at("args").at("name").get<std::string>();
+    }
+  }
+  EXPECT_EQ(laneName, "XPU Overhead & Sync");
 }

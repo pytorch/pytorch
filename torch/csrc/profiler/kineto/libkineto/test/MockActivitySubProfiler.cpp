@@ -45,6 +45,7 @@ std::unique_ptr<IActivityProfilerSession> MockActivityProfiler::configure(
     [[maybe_unused]] const Config& config) {
   auto session = std::make_unique<MockProfilerSession>();
   session->set_test_activities(std::move(test_activities_));
+  session->overhead_lane_name = overhead_lane_name;
   return session;
 }
 
