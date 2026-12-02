@@ -13,6 +13,7 @@ from unittest import mock
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
+import torch.utils._pytree as pytree
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import Unsupported
 from torch.testing._internal.common_utils import (
@@ -61,6 +62,55 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             yield
         finally:
             handle.remove()
+
+    def test_defaultdict_mutable_callable_factory(self):
+        class Factory:
+            pass
+
+        def fn(x, factory):
+            try:
+                return x + len(collections.defaultdict(factory, a=1))
+            except TypeError:
+                return x - 1
+
+        count = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=count, fullgraph=True)
+        x, factory = torch.ones(1), Factory()
+        for enabled in (False, True, False):
+            if enabled:
+                Factory.__call__ = lambda self: 1
+            elif "__call__" in vars(Factory):
+                del Factory.__call__
+            self.assertEqual(compiled(x, factory), fn(x, factory))
+        self.assertEqual(count.frame_count, 2)
+
+    @parametrize("op", [pytree.tree_map, pytree.tree_map_with_path])
+    def test_defaultdict_tree_map_factory(self, op):
+        def fn(x, d):
+            calls = []
+
+            def leaf(*args):
+                calls.append(x + args[-1])
+                d.default_factory = list
+                return calls[-1]
+
+            try:
+                return op(leaf, (x, d, x))[1], calls
+            except TypeError as error:
+                return error.args, calls
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for key, factory in ((None, int), ("a", tuple), (object(), tuple), ("b", 42)):
+            contents = {} if key is None else {key: 2}
+            d, ref = (collections.defaultdict(None, contents) for _ in range(2))
+            d.default_factory = ref.default_factory = factory
+            actual, expected = compiled(x, d), fn(x, ref)
+            self.assertEqual(actual, expected)
+            self.assertIs(type(actual[0]), type(expected[0]))
+            if isinstance(actual[0], collections.defaultdict):
+                self.assertIs(actual[0].default_factory, factory)
+            self.assertIs(d.default_factory, list)
 
     def test_ConstDict_optimize_reconstruct(self):
         """
@@ -129,39 +179,38 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             ):
                 run(compiled)
 
+    @staticmethod
+    def _format_then_mutate(x, foreach, other=None):
+        text = f"{x}"
+        if other is None:
+            other = torch.zeros_like(x)
+        if foreach:
+            torch._foreach_add_([other], 1)
+        else:
+            other.add_(1)
+        return text, other
+
     @parametrize("foreach", [False, True])
     def test_format_before_fresh_tensor_mutation(self, foreach):
-        def fn(x):
-            text = f"{x}"
-            buf = torch.zeros_like(x)
-            if foreach:
-                torch._foreach_add_([buf], 1)
-            else:
-                buf.add_(1)
-            return text, buf
-
+        fn = self._format_then_mutate
         x = torch.ones(2)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(compiled(x, foreach), fn(x, foreach))
 
     @parametrize("foreach", [False, True])
     def test_format_before_mutating_another_input(self, foreach):
-        def fn(x, other):
-            text = f"{x}"
-            if foreach:
-                torch._foreach_add_([other], 1)
-            else:
-                other.add_(1)
-            return text, other
-
+        fn = self._format_then_mutate
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.zeros(2)
-        self.assertEqual(compiled(x, x.clone()), fn(x, x.clone()))
+        self.assertEqual(compiled(x, foreach, x.clone()), fn(x, foreach, x.clone()))
         # Reusing the same graph on views of a common storage would return stale text.
         with self.assertRaisesRegex(Unsupported, "Tensor mutation after formatting"):
-            compiled(x, x.view_as(x))
-        expected = fn(x.clone(), x.clone())
-        self.assertEqual(torch.compile(fn, backend="eager")(x, x.view_as(x)), expected)
+            compiled(x, foreach, x.view_as(x))
+        ref = x.clone()
+        expected = fn(ref, foreach, ref.view_as(ref))
+        fallback = torch.compile(fn, backend="eager")
+        self.assertEqual(fallback(x, foreach, x.view_as(x)), expected)
+        self.assertEqual(x, ref)
 
     @parametrize("warm_cache", [False, True])
     def test_format_before_mutating_overlapping_external_buffers(self, warm_cache):

@@ -1978,8 +1978,7 @@ class TestFrozenDictPytree(TestCase):
         )
 
     @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
-    @parametrize_matching_dict_type
-    def test_optree_spec_polyfill(self, match_type):
+    def test_optree_spec_polyfill(self):
         tree = builtins.frozendict(b=[1, 2], a=3)
         leaves, spec = cxx_pytree.tree_flatten(tree)
         polyfill_flatten = dynamo_pytree.tree_flatten.__torch_dynamo_polyfill__
@@ -1998,9 +1997,15 @@ class TestFrozenDictPytree(TestCase):
         self.assertEqual(result, tree)
         self.assertEqual(repr(polyfill_spec), repr(spec))
         self.assertEqual(polyfill_spec.flatten_up_to(tree), leaves)
-        other = match_type(a=6, b=[4, 5])
-        self.assertEqual(spec.flatten_up_to(other), [4, 5, 6])
-        self.assertEqual(polyfill_spec.flatten_up_to(other), [4, 5, 6])
+
+    @unittest.skipIf(IS_FBCODE, "Optree is not available in fbcode")
+    @parametrize_matching_dict_type
+    def test_optree_polyfill_flatten_up_to(self, match_type):
+        flatten = dynamo_pytree.tree_flatten.__torch_dynamo_polyfill__
+        _, spec = flatten(
+            builtins.frozendict(b=[1, 2], a=3), none_is_leaf=True, namespace="torch"
+        )
+        self.assertEqual(spec.flatten_up_to(match_type(a=6, b=[4, 5])), [4, 5, 6])
 
     @parametrize_pytree_module
     def test_tensor_leaves(self, pytree):
