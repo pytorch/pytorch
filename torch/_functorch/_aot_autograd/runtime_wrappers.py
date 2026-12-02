@@ -307,15 +307,40 @@ class AliasOfIntermediateHandler:
         if info.base_idx is None:
             raise AssertionError("expected info.base_idx to be set")
         self._unwrap_aliased_base_tensor = _identity
-        if info.output_type in (
+        self.base_is_input = False
+        base_info = info
+        base_idx = info.base_idx
+        while (
+            base_info.output_type
+            is OutputType.alias_of_intermediate_base_is_user_output
+        ):
+            parent_info = runtime_metadata.output_info[base_idx]
+            if parent_info.output_type in (
+                OutputType.non_alias,
+                OutputType.unsafe_view_alias,
+                OutputType.custom_function_view,
+            ):
+                break
+            if parent_info.base_idx is None:
+                raise AssertionError("expected parent_info.base_idx to be set")
+            base_info = parent_info
+            base_idx = parent_info.base_idx
+        if base_info.output_type in (
             OutputType.alias_of_intermediate,
             OutputType.alias_of_intermediate_save_as_output,
         ):
             num_user_outputs = len(runtime_metadata.output_info)
-            self.base_idx = info.base_idx + num_user_outputs
+            self.base_idx = base_idx + num_user_outputs
         else:
-            self.base_idx = info.base_idx
-            if self.base_idx in runtime_metadata.aliased_out_indices:
+            self.base_idx = base_idx
+            self.base_is_input = base_info.output_type in (
+                OutputType.alias_of_input,
+                OutputType.is_input,
+            )
+            if (
+                not self.base_is_input
+                and self.base_idx in runtime_metadata.aliased_out_indices
+            ):
                 self._unwrap_aliased_base_tensor = _unwrap_tensoralias
 
         self.unwrap_out = _unwrap_tensoralias if trace_joint else _identity
@@ -326,7 +351,9 @@ class AliasOfIntermediateHandler:
     def __call__(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any], out: Any
     ) -> torch.Tensor:
-        aliased_base_tensor = fw_outs[self.base_idx]
+        aliased_base_tensor = (
+            orig_inputs[self.base_idx] if self.base_is_input else fw_outs[self.base_idx]
+        )
         return gen_alias_from_base(
             self._unwrap_aliased_base_tensor(aliased_base_tensor),
             self.unwrap_out(out),
@@ -1062,11 +1089,12 @@ def _create_runtime_wrapper(
                     base_unwrap = (
                         handler._unwrap_aliased_base_tensor is _unwrap_tensoralias
                     )
-                    base_expr = (
-                        f"_unwrap_tensoralias(fw_outs[{handler.base_idx}])"
-                        if base_unwrap
-                        else f"fw_outs[{handler.base_idx}]"
-                    )
+                    if handler.base_is_input:
+                        base_expr = f"orig_inputs[{handler.base_idx}]"
+                    elif base_unwrap:
+                        base_expr = f"_unwrap_tensoralias(fw_outs[{handler.base_idx}])"
+                    else:
+                        base_expr = f"fw_outs[{handler.base_idx}]"
                     buf.writeline(
                         f"ret_outs.append(gen_alias_from_base("
                         f"{base_expr}, {out_expr}, "
@@ -2672,7 +2700,9 @@ class _AutogradSavedState:
 
     # Readable reference for _codegen_save_from_forward, which replaces it on the
     # hot path. Keep the two in sync.
-    def save_from_forward(self, ctx: Any, fw_outs: Sequence[Any]) -> None:
+    def save_from_forward(
+        self, ctx: Any, fw_outs: Sequence[Any], graph_inputs: Sequence[Any]
+    ) -> None:
         tensors_saved_with_vc_check = fw_outs[
             self.metadata.tensors_saved_for_backwards_with_vc_check_slice
         ]
@@ -2693,10 +2723,26 @@ class _AutogradSavedState:
         # See Note [Detaching saved tensors in AOTAutograd]
         num_vc_check = len(tensors_saved_with_vc_check)
         is_graph_input = self.metadata.saved_tensor_is_graph_input
-        tensors_to_save = [
-            x if is_graph_input[i] or not x._is_view() else x.detach()
-            for i, x in enumerate(tensors_saved_with_vc_check)
-        ]
+        input_indices = self.metadata.saved_tensor_input_alias_indices
+        if any(idx is not None for idx in input_indices[:num_vc_check]):
+            graph_inputs = runtime_unwrap_tensor_subclasses(
+                list(graph_inputs),
+                append_symints=True,
+                subclass_metas=self.metadata.subclass_inp_meta,
+            )
+        tensors_to_save = []
+        for i, x in enumerate(tensors_saved_with_vc_check):
+            if input_indices and (input_idx := input_indices[i]) is not None:
+                input_tensor = typing.cast(Tensor, graph_inputs[input_idx])
+                if is_graph_input[i]:
+                    x = input_tensor
+                else:
+                    x = torch._C._autograd._unsafe_detach_with_version_counter(
+                        x, input_tensor
+                    )
+            tensors_to_save.append(
+                x if is_graph_input[i] or not x._is_view() else x.detach()
+            )
         tensors_no_vc_check = [
             x if is_graph_input[num_vc_check + i] or not x._is_view() else x.detach()
             for i, x in enumerate(tensors_saved_no_vc_check)
@@ -3316,7 +3362,7 @@ def _codegen_compiled_forward(
             buf.writeline("fw_outs = _compiled_fw_(list(args))")
             _codegen_normalize_as_list(buf, "fw_outs", indent_level=1)
 
-        buf.writeline("_save_(ctx, fw_outs)")
+        buf.writeline("_save_(ctx, fw_outs, args)")
         buf.writeline("return _finalize_(ctx, fw_outs)")
 
     return buf.build()
@@ -3337,6 +3383,8 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
     symints_slice = fw_metadata.symints_saved_for_backwards_slice
     opaque_slice = fw_metadata.opaque_objects_saved_for_backwards_slice
     is_graph_input = fw_metadata.saved_tensor_is_graph_input
+    input_indices = fw_metadata.saved_tensor_input_alias_indices
+    input_metas = fw_metadata.subclass_inp_meta
     num_no_vc_check = fw_metadata.num_tensors_saved_with_no_vc_check
     if num_no_vc_check is None:
         raise AssertionError("num_tensors_saved_with_no_vc_check must not be None")
@@ -3344,7 +3392,7 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
 
     buf = PySourceBuilder(
         "_save_from_forward",
-        args="ctx, fw_outs",
+        args="ctx, fw_outs, graph_inputs",
         artifact_name="compiled_function_save_from_forward",
     )
     buf.bind(
@@ -3375,12 +3423,34 @@ def _codegen_save_from_forward(fw_metadata: ViewAndMutationMeta) -> Callable[...
                     )
 
         # See Note [Detaching saved tensors in AOTAutograd]
+        if any(idx is not None for idx in input_indices[:num_vc_check]):
+            buf.bind(
+                _detach_with_counter_=torch._C._autograd._unsafe_detach_with_version_counter
+            )
+            if any(isinstance(meta, SubclassCreationMeta) for meta in input_metas):
+                buf.bind(_unwrap_inputs_=runtime_unwrap_tensor_subclasses)
+                metas_name = buf.bind_value("_input_metas", input_metas)
+                buf.writeline(
+                    "graph_inputs = _unwrap_inputs_(list(graph_inputs), "
+                    f"append_symints=True, subclass_metas={metas_name})"
+                )
         names = []
         for i, graph_input in enumerate(is_graph_input):
             name = f"_t{i}"
             names.append(name)
             src = f"_vc[{i}]" if i < num_vc_check else f"_no_vc[{i - num_vc_check}]"
             buf.writeline(f"{name} = {src}")
+            if (
+                i < num_vc_check
+                and input_indices
+                and (input_idx := input_indices[i]) is not None
+            ):
+                if graph_input:
+                    buf.writeline(f"{name} = graph_inputs[{input_idx}]")
+                else:
+                    buf.writeline(
+                        f"{name} = _detach_with_counter_({name}, graph_inputs[{input_idx}])"
+                    )
             if not graph_input:
                 buf.writeline(f"if {name}._is_view():")
                 with buf.indent():

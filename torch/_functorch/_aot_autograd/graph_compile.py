@@ -48,6 +48,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.fx.graph_module import GraphModule
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.fx.passes._tensorify_python_scalars import tensorify_python_scalars
+from torch.fx.passes.reinplace import _get_view_type, _ViewType
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.types import IntLikeType, py_sym_types
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
@@ -2078,6 +2079,31 @@ def _categorize_saved_tensors_for_backward(
     num_symints_saved_for_bw = 0
     num_opaque_objects_saved_for_bw = 0
     saved_tensor_is_graph_input: list[bool] = []
+    saved_tensor_input_alias_indices: list[int | None] = []
+    input_node_to_idx = {
+        node: idx
+        for idx, node in enumerate(
+            fw_module.graph.find_nodes(op="placeholder")[len(fw_metadata.tokens) :]
+        )
+    }
+
+    def input_alias_index(node: torch.fx.Node) -> int | None:
+        while node not in input_node_to_idx:
+            view_node = node
+            if node.target is operator.getitem and isinstance(
+                node.args[0], torch.fx.Node
+            ):
+                view_node = node.args[0]
+                if _get_view_type(view_node.target) is not _ViewType.MultiOutputView:
+                    return None
+            elif _get_view_type(node.target) is not _ViewType.SingleOutputView:
+                return None
+            base = view_node.args[0]
+            if not isinstance(base, torch.fx.Node):
+                return None
+            node = base
+        return input_node_to_idx[node]
+
     for idx, node in enumerate(fw_outs_saved_for_bw):
         if is_sym_node(node):
             num_symints_saved_for_bw += 1
@@ -2089,7 +2115,13 @@ def _categorize_saved_tensors_for_backward(
                 # and returned from the autograd.Function output, we need to
                 # detach() it to prevent a reference cycle. Record
                 # if the saved_tensor is a graph input here to help.
-                saved_tensor_is_graph_input.append(node.op == "placeholder")
+                is_graph_input = node.op == "placeholder"
+                saved_tensor_is_graph_input.append(is_graph_input)
+                saved_tensor_input_alias_indices.append(
+                    None
+                    if node.meta.get("saved_tensor_with_no_vc_check", False)
+                    else input_alias_index(node)
+                )
                 # record dynamic tensor activations
                 dynamic_dims: set[int] = {
                     dim
@@ -2102,6 +2134,7 @@ def _categorize_saved_tensors_for_backward(
                 num_opaque_objects_saved_for_bw += 1
         else:
             saved_tensor_is_graph_input.append(False)
+            saved_tensor_input_alias_indices.append(None)
 
     fw_metadata.num_symints_saved_for_bw = num_symints_saved_for_bw
     fw_metadata.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
@@ -2116,9 +2149,11 @@ def _categorize_saved_tensors_for_backward(
             f"got {len(saved_tensor_is_graph_input)} != {num_tensors_saved_for_bw}"
         )
     fw_metadata.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    fw_metadata.saved_tensor_input_alias_indices = saved_tensor_input_alias_indices
     inner_meta.num_symints_saved_for_bw = num_symints_saved_for_bw
     inner_meta.num_opaque_objects_saved_for_bw = num_opaque_objects_saved_for_bw
     inner_meta.saved_tensor_is_graph_input = saved_tensor_is_graph_input
+    inner_meta.saved_tensor_input_alias_indices = saved_tensor_input_alias_indices
 
     # See Note [Activations with no version counter checks in eager]
     # Count tensors saved with no version counter check.
