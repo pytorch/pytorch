@@ -1551,35 +1551,6 @@ class TritonOverrides(OpOverrides):
         return f"{x} - {y}"
 
     @staticmethod
-    def cuda_pointwise(
-        index,
-        numel,
-        contiguous,
-        *,
-        vectorized,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ):
-        if itemsize not in (4, 8):
-            vector = "tl.full([], False, tl.int1)"
-        else:
-            vector = f"({contiguous})"
-            if not vectorized_tail:
-                vector += f" & triton_helpers.cuda_mul_full_block({index}, {numel})"
-            for name, offset in alignments:
-                ptr = f"{V.kernel.args.input(name)}.to(tl.int64)" if name else "0"
-                vector += (
-                    f" & ((({ptr}) + ({offset}) * {itemsize}) % {2 * itemsize} == 0)"
-                )
-        if vectorized:
-            return f"({contiguous}) & ({vector})"
-        if unroll_prefix:
-            return f"({index} % 1024 < {unroll_prefix}) & ~({vector})"
-        return f"({contiguous}) & ~({vector})"
-
-    @staticmethod
     def mul(x, y):
         if utils.is_strict_cuda_triton() and (
             dtype := get_dtype_handler().mul(x, y)
