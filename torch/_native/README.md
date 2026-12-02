@@ -246,6 +246,7 @@ register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
+    try_initialize_runtime: _OpRuntimeInitFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None
