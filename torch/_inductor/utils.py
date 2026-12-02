@@ -3164,8 +3164,9 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
 
 def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
+    Gated to BMG only, where the configs were tuned; every other device keeps
+    the default templates. Kept to a codename rather than a generation because
+    nothing here has been tuned or measured on a newer Xe device."""
     if not matrices or not config.triton.enable_xpu_mm_templates:
         return False
     if layout.device.type != "xpu" or layout.dtype not in (
@@ -3174,9 +3175,12 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     ):
         return False
     from torch.utils._triton import has_triton_stable_tma_api
-    from torch.xpu._utils import get_xpu_arch, XPUArch
+    from torch.xpu._utils import get_xpu_codename, XPUCodename
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    if (
+        not has_triton_stable_tma_api()
+        or get_xpu_codename(layout.device) is not XPUCodename.BMG
+    ):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
 
