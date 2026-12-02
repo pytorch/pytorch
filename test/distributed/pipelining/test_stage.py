@@ -859,24 +859,24 @@ class StageTest(PipelineStageTestBase):
                 len(stage.output_chunks), 0, "Last stage should store output chunks"
             )
 
-    @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
-        not TEST_MULTIACCELERATOR, f"{backend} test requires 2+ GPUs"
+        not TEST_MULTIACCELERATOR, "Test requires 2+ accelerators"
     )
     @parametrize("ScheduleClass", [ScheduleGPipe, Schedule1F1B])
-    def test_schedule_releases_output_before_backward(self, ScheduleClass):
-        full_mod = MultiMLP(d_hid, n_layers=self.world_size).to(self.device)
+    def test_schedule_releases_output_before_backward(self, device, ScheduleClass):
+        rank_device = self._rank_device(device)
+        full_mod = MultiMLP(d_hid, n_layers=self.world_size).to(rank_device)
         ref_mod = copy.deepcopy(full_mod)
         stage_mod = full_mod.get_submodule(f"layers.{self.rank}")
-        stage = PipelineStage(stage_mod, self.rank, self.world_size, self.device)
+        stage = PipelineStage(stage_mod, self.rank, self.world_size, rank_device)
         schedule = ScheduleClass(
             stage,
             chunks,
             loss_fn=torch.nn.MSELoss(reduction="sum"),
             scale_grads=False,
         )
-        x = torch.randn(batch_size, d_hid, device=self.device)
-        target = torch.randn(batch_size, d_hid, device=self.device)
+        x = torch.randn(batch_size, d_hid, device=rank_device)
+        target = torch.randn(batch_size, d_hid, device=rank_device)
         send_storage_refs = {}
         original_get_fwd_send_ops = stage.get_fwd_send_ops
         original_backward = stage.backward_one_chunk
