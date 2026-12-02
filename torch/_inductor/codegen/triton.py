@@ -1632,8 +1632,8 @@ class TritonOverrides(OpOverrides):
     @staticmethod
     def div_rn(x, y):
         """
-        Division with round-to-nearest rounding mode.
-        Always uses triton.language.div_rn for float32 inputs to match eager CUDA behavior.
+        Division with round-to-nearest rounding mode for float32 inputs, matching eager
+        CUDA: triton_helpers.eager_div_rn under strict numerics, else triton.language.div_rn.
         """
         x_dtype = getattr(x, "dtype", None)
         y_dtype = getattr(y, "dtype", None)
