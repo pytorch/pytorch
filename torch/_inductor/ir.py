@@ -8425,6 +8425,7 @@ class ExternKernel(InputsKernel):
 
             if expanded_dims and not isinstance(x, TensorBox):
                 x = TensorBox(x)
+
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)
 
