@@ -38,6 +38,7 @@ import math
 import torch
 
 from ... import cutedsl_utils as cu
+from ...utils.installation import deferred_installation
 from ._common import (
     any_cow,
     flatten_last_dim,
@@ -198,6 +199,9 @@ def _out_impl(
 
 
 def register_to_dispatch() -> None:
+    installation = deferred_installation(
+        supports_device=lambda i: _device_major(i) >= 9
+    )
     for op_symbol, cond, impl in (
         ("topk", _cond, _impl),
         ("topk.values", _out_cond, _out_impl),
@@ -209,4 +213,5 @@ def register_to_dispatch() -> None:
             cond=cond,
             impl=impl,
             allow_multiple_override=True,
+            installation=installation,
         )
