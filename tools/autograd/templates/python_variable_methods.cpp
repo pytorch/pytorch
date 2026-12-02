@@ -1020,7 +1020,7 @@ static PyObject * THPVariable_to(PyObject* self, PyObject* args, PyObject* kwarg
   if (r.has_torch_function()) {
     return handle_torch_function(r, self, args, kwargs, THPVariableClass, "torch.Tensor");
   }
-  auto parsed = parse_to_conversion_with_round(r, /*allow_copy*/ true, /*allow_round*/ true);
+  auto parsed = parse_to_conversion(r, /*allow_copy*/ true, /*allow_round*/ true);
   auto& device = std::get<0>(parsed);
   auto& scalarType = std::get<1>(parsed);
   auto non_blocking = std::get<2>(parsed);
