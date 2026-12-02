@@ -602,17 +602,18 @@ static void initXpuMethodBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
   m.def(
       "_xpu_xpuCachingAllocator_raw_alloc",
-      [](size_t size,
-         int64_t stream_id,
-         int64_t device_index,
-         int64_t device_type) {
-        auto stream = at::xpu::XPUStream::unpack3(
-            stream_id,
-            static_cast<c10::DeviceIndex>(device_index),
-            static_cast<c10::DeviceType>(device_type));
+      [](int64_t size, uintptr_t queue_ptr) {
+        TORCH_CHECK_VALUE(
+            size >= 0,
+            "Invalid memory size: ",
+            size,
+            ". caching_allocator_alloc requires a non-negative size.");
         py::gil_scoped_release no_gil;
         return reinterpret_cast<uintptr_t>(
-            c10::xpu::XPUCachingAllocator::raw_alloc_with_stream(size, stream));
+            c10::xpu::XPUCachingAllocator::raw_alloc_with_stream(
+                static_cast<size_t>(size),
+                // NOLINTNEXTLINE(performance-no-int-to-ptr)
+                reinterpret_cast<sycl::queue*>(queue_ptr)));
       });
   m.def("_xpu_xpuCachingAllocator_raw_delete", [](uintptr_t mem_ptr) {
     py::gil_scoped_release no_gil;

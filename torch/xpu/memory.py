@@ -37,7 +37,7 @@ def empty_cache() -> None:
 
 
 def caching_allocator_alloc(
-    size: int, device: Device = None, stream: "torch.xpu.Stream | int | None" = None
+    size: int, device: Device = None, stream: "torch.Stream | int | None" = None
 ) -> int:
     r"""Perform a memory allocation using the XPU memory allocator.
 
@@ -50,7 +50,7 @@ def caching_allocator_alloc(
         size (int): number of bytes to be allocated.
         device (torch.device or int or str, optional): selected device. If it is
             ``None`` the default XPU device is used.
-        stream (torch.xpu.Stream or int, optional): selected stream, or an
+        stream (torch.Stream or int, optional): selected XPU stream, or an
             ``int`` pointer to an existing SYCL queue. If it is ``None`` then
             the current stream for the selected device is used.
     """
@@ -59,18 +59,19 @@ def caching_allocator_alloc(
     device = _get_device_index(device)
     if stream is None:
         stream = torch.xpu.current_stream(device)
-    elif isinstance(stream, int):
-        stream = torch.xpu.get_stream_from_external(stream, device)
-    if not isinstance(stream, torch.xpu.Stream):
+    if isinstance(stream, torch.Stream):
+        if stream.device.type != "xpu":
+            raise ValueError(f"Expected an XPU stream, but got {stream}")
+        # Plain torch.Stream has no `sycl_queue`; `native_handle` is the sycl::queue*.
+        stream = stream.native_handle
+    if not isinstance(stream, int):
         raise TypeError(
             "Invalid type for stream argument, must be "
-            "`torch.xpu.Stream` or `int` representing a pointer "
+            "`torch.Stream`, `torch.xpu.Stream` or `int` representing a pointer "
             "to an existing SYCL queue"
         )
     with torch.xpu.device(device):
-        return torch._C._xpu_xpuCachingAllocator_raw_alloc(
-            size, stream.stream_id, stream.device_index, stream.device_type
-        )
+        return torch._C._xpu_xpuCachingAllocator_raw_alloc(size, stream)
 
 
 def caching_allocator_delete(mem_ptr: int) -> None:
