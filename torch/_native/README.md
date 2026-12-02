@@ -246,7 +246,6 @@ register_op_override(
     cond: _OpCondFn | None,
     impl: _OpImplFn,
     *,
-    try_initialize_runtime: _OpRuntimeInitFn | None = None,
     allow_multiple_override: bool = False,
     unconditional_override: bool = False,
 ) -> None
@@ -259,7 +258,8 @@ Register a given implementation to a library.
 * `cond`: predicate choosing when `impl` applies. May be `None` if `unconditional_override=True`, in which case a trivially-true predicate is substituted.
 * `impl`: implementation callable; its signature matches the aten op.
 * `unconditional_override`: apply `impl` to every call, bypassing the cond check.
-* `try_initialize_runtime` (optional; a DSL may supply its own instead): run on eager calls after `cond` matches; returning `False` declines the call, e.g. when the runtime fails to import.
+
+`cutedsl_utils.register_op_override` also takes an optional keyword-only `try_initialize_runtime`, run on eager calls after `cond` matches; returning `False` declines the call, e.g. when the runtime fails to import. Other DSLs' wrappers do not take it (Triton's supplies its own driver check to every conditional override).
 
 For full argument details see the docstring for `register_op_override` in [registry.py](registry.py).
 

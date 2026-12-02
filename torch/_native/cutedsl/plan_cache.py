@@ -27,7 +27,9 @@ def cached_plan(cache: dict | LRUCache, key, build: Callable, *, op: str | None 
             )(build)()
         else:
             plan = build()
-        cache[key] = plan
+        # Builds are unlocked; keep the first stored plan so racing callers share one
+        # compiled kernel instead of each holding its own.
+        plan = cache.setdefault(key, plan)
     return plan
 
 
@@ -36,9 +38,10 @@ _MISS = object()  # sentinel so a cached None (declined) is distinct from a miss
 
 class LRUCache:
     """A cache of its `maxsize` most recently used entries, supporting `get`, `pop`,
-    item assignment, `in`, `len`, iteration, `items()` and `clear()`. Every method holds
-    its lock, so concurrent use is safe (free-threaded builds included). Only `get` and
-    item assignment update recency; iteration and `items()` return snapshots.
+    `setdefault`, item assignment, `in`, `len`, iteration, `items()` and `clear()`. Every
+    method holds its lock, so concurrent use is safe (free-threaded builds included).
+    Only `get`, `setdefault` and item assignment update recency; iteration and `items()`
+    return snapshots.
     """
 
     def __init__(self, maxsize: int) -> None:
@@ -69,6 +72,14 @@ class LRUCache:
             self._d.move_to_end(key)
             if len(self._d) > self.maxsize:
                 self._d.popitem(last=False)
+
+    def setdefault(self, key: Any, value: Any, /) -> Any:
+        with self._lock:
+            value = self._d.setdefault(key, value)
+            self._d.move_to_end(key)
+            if len(self._d) > self.maxsize:
+                self._d.popitem(last=False)
+            return value
 
     def __contains__(self, key: Any) -> bool:
         with self._lock:
