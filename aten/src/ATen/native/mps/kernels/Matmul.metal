@@ -15,21 +15,23 @@ using namespace metal;
 
 constant uint TILE_DIM = 16;
 
-template <typename T, int BM, typename idx_t>
+template <typename T, int BM, int BN, typename idx_t>
 inline MatmulTile<T> matmul_tile(
     device const T* a,
     device const T* b,
     device T* out,
+    device const T* bias,
     constant MatmulParams<idx_t>& p,
-    uint2 tgid) {
-  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * kMatmulTileN;
+    uint3 tgid) {
+  const idx_t row = idx_t(tgid.y) * BM, col = idx_t(tgid.x) * BN, z = tgid.z;
   return {
-      a + row * p.a_stride_m,
-      b + col * p.b_stride_n,
-      out + row * p.out_stride_m + col * p.out_stride_n,
+      a + z * p.a_batch + row * p.a_stride_m,
+      b + z * p.b_batch + col * p.b_stride_n,
+      out + z * p.out_batch + row * p.out_stride_m + col * p.out_stride_n,
       uint32_t(min(idx_t(BM), idx_t(p.m) - row)),
-      uint32_t(min(idx_t(kMatmulTileN), idx_t(p.n) - col)),
-      p.k};
+      uint32_t(min(idx_t(BN), idx_t(p.n) - col)),
+      p.k,
+      bias + z * p.bias_batch + row * p.bias_stride_m + col * p.bias_stride_n};
 }
 
 template <typename T, int BM, typename idx_t>
@@ -39,13 +41,14 @@ kernel void matmul_simd(
     device const T* a [[buffer(0)]],
     device const T* b [[buffer(1)]],
     device T* out [[buffer(2)]],
-    constant MatmulParams<idx_t>& params [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
+    device const T* bias [[buffer(3)]],
+    constant MatmulParams<idx_t>& params [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     uint simd_group [[simdgroup_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]]) {
   threadgroup T a_tile[BM * (kMatmulTileK + kMatmulTilePad)];
   threadgroup T b_tile[kMatmulTileK * (kMatmulTileN + kMatmulTilePad)];
-  auto tile = matmul_tile<T, BM>(a, b, out, params, tgid);
+  auto tile = matmul_tile<T, BM, kMatmulTileN>(a, b, out, bias, params, tgid);
   matmul_tile_gemm<T, BM>(tile, params, a_tile, b_tile, simd_group, simd_lane);
 }
 
@@ -55,8 +58,9 @@ kernel void matmul_simd(
       device const T*,                                                        \
       device const T*,                                                        \
       device T*,                                                              \
+      device const T*,                                                        \
       constant MatmulParams<IDX_T>&,                                          \
-      uint2,                                                                  \
+      uint3,                                                                  \
       uint,                                                                   \
       uint)
 
@@ -390,10 +394,6 @@ kernel void naive_addbmm(
       constant uint4& sizes [[buffer(6)]],                                  \
       uint3 tid [[thread_position_in_threadgroup]],                         \
       uint3 group_id [[threadgroup_position_in_grid]])
-
-INSTANTIATE_MM_OPS(float);
-INSTANTIATE_MM_OPS(half);
-INSTANTIATE_MM_OPS(bfloat);
 
 // Complex MM
 INSTANTIATE_MM_OPS(float2);
