@@ -821,7 +821,7 @@ def unimplemented(
                  is raised from an inlined function and bubbles to the parent frame.
         apply_to_code: Cache the resulting frame execution strategy on the code object.
         cache_eager: Force skip_frame and preserve_skip_frame_after_inline, and clear apply_to_code.
-                 Ordinary entries use all guards and normal limits. A wrapping refusal must opt in again.
+                 GuardedFrameFallback carries the cached entry. Normal guard and cache limits apply.
     """
 
     msg = format_graph_break_message(gb_type, context, explanation, hints)
