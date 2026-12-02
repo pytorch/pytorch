@@ -861,7 +861,6 @@ user_stack=None)
             self.assertEqual(torch._C._get_torch_function_state(), state)
 
     def test_tensor_match_guard_sparse_compressed(self):
-        # Compressed sparse layouts have no strides; the guard compares -1s.
         for layout, blocksize in (
             (torch.sparse_csr, None),
             (torch.sparse_csc, None),
