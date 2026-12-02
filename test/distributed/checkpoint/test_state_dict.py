@@ -4,6 +4,7 @@ import copy
 import functools
 import gc
 import sys
+import tempfile
 from collections.abc import Callable
 from itertools import chain, product
 from unittest import mock
@@ -1190,6 +1191,41 @@ class TestInitOptimState(TestCase):
 
         osd = get_optimizer_state_dict(model, optim)
         self.assertEqual(sorted(osd["state"].keys()), ["bias", "weight"])
+
+
+class TestFlattenOptimizerZeroParamGroup(TestCase):
+    def test_set_optimizer_state_dict_zero_param_group(self) -> None:
+        # a zero-parameter param group has no flattened representation; the
+        # unflatten path must skip it instead of indexing the empty fqn list
+        store = dist.FileStore(tempfile.mktemp(suffix="store"), 1)
+        dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
+        try:
+            model = nn.Linear(2, 2)
+            optimizer = torch.optim.SGD(
+                [
+                    {"params": list(model.parameters())},
+                    {"params": [], "lr": 0.01},
+                ],
+                lr=0.1,
+            )
+            model(torch.randn(4, 2)).sum().backward()
+            optimizer.step()
+
+            osd = get_optimizer_state_dict(
+                model,
+                optimizer,
+                options=StateDictOptions(flatten_optimizer_state_dict=True),
+            )
+            set_optimizer_state_dict(
+                model,
+                optimizer,
+                optim_state_dict=osd,
+                options=StateDictOptions(flatten_optimizer_state_dict=True),
+            )
+            self.assertEqual(optimizer.param_groups[0]["lr"], 0.1)
+            self.assertEqual(optimizer.param_groups[1]["lr"], 0.01)
+        finally:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
