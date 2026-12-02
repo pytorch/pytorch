@@ -1810,6 +1810,7 @@ class GuardContextVariable(ContextWrappingVariable):
         context = tx.output.tracing_context.guards_context
         previous = context.current_guard_label
         context.current_guard_label = self.target_values[0]
+        context.guard_context_enter_count += 1
         entry = ContextWrappingVariable(None)  # noqa: RVT001
         entry.set_cleanup_hook(
             tx, lambda: setattr(context, "current_guard_label", previous)
@@ -1838,6 +1839,7 @@ class GuardContextVariable(ContextWrappingVariable):
         if name == "label":
             return variables.ConstantVariable.create(self.target_values[0])
         return super().tp_getattro_impl(tx, name)
+
 
 class ErrorOnGraphBreakVariable(ContextWrappingVariable):
     """represents torch._dynamo.error_on_graph_break"""

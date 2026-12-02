@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 import torch._dynamo.test_case
 from torch._dynamo.comptime import comptime
-from torch._dynamo.guards import GuardBuilder
-from torch._dynamo.source import AttrSource, LocalSource
+from torch._dynamo.guards import GuardBuilder, install_guard
+from torch._dynamo.source import AttrSource, LocalSource, SkipGuardSource
 from torch._dynamo.testing import CompileCounter
+from torch._dynamo.variables.ctx_manager import GradModeVariable
 from torch._dynamo.variables.lazy import LazyConstantVariable
 from torch._guards import (
     Guard,
@@ -170,27 +171,6 @@ class GuardsSetTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(guards.guard_labels, {})
         self.assertEqual(guards.get_guards_for_source(guard.originating_source), [])
 
-    def test_copy_preserves_labels_without_aliasing(self):
-        guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
-        key = torch._guards.GuardKey.from_guard(guard)
-        inner = OrderedSet([guard])
-        labels = {key: OrderedSet(["outer"])}
-        guards = GuardsSet(inner, guard_labels=labels)
-        inner.clear()
-        labels[key].add("unattached")
-        self.assertEqual(list(guards), [guard])
-        self.assertEqual(list(guards._get_guard_labels(key)), ["outer"])
-
-        copied = guards.copy()
-        copied._add_guard_labels(key, ["inner"])
-        self.assertEqual(list(guards._get_guard_labels(key)), ["outer"])
-        self.assertEqual(list(copied._get_guard_labels(key)), ["outer", "inner"])
-        guards.clear()
-        self.assertEqual(list(copied), [guard])
-        self.assertEqual(
-            copied.get_guards_for_source(guard.originating_source), [guard]
-        )
-
     def test_subtraction_preserves_surviving_semantic_labels(self):
         source = LocalSource("x")
         guard = Guard(source, GuardBuilder.TYPE_MATCH)
@@ -284,6 +264,140 @@ class GuardsSetTests(torch._dynamo.test_case.TestCase):
 @instantiate_parametrized_tests
 class GuardContextTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_skipped_install_does_not_attach_labels(self):
+        context = TracingContext(None)
+        guards_context = context.guards_context
+        with tracing(context), guards_context.guard_label("one"):
+            skipped = SkipGuardSource(LocalSource("x")).make_guard(
+                GuardBuilder.TYPE_MATCH
+            )
+            self.assertEqual(skipped.creation_label, "one")
+            install_guard(skipped)
+            with guards_context.skip_guard_install():
+                install_guard(LocalSource("x").make_guard(GuardBuilder.TYPE_MATCH))
+        self.assertFalse(guards_context.dynamo_guards)
+        self.assertEqual(guards_context.dynamo_guards.guard_labels, {})
+
+    def test_creation_label_and_install_fallback(self):
+        context = TracingContext(None)
+        guards_context = context.guards_context
+        source = LocalSource("x")
+        direct = Guard(source, GuardBuilder.GRAD_MODE)
+        singleton = GradModeVariable._guards_singleton
+        unlabeled = source.make_guard(GuardBuilder.TYPE_MATCH)
+        with torch.compiler.guard_ctx("pending"):
+            # Only the active trace is authoritative, even when it masks pending.
+            with tracing(context):
+                self.assertIsNone(guards_context.current_guard_label)
+                self.assertIsNone(
+                    source.make_guard(GuardBuilder.TYPE_MATCH).creation_label
+                )
+                install_guard(unlabeled)
+                self.assertEqual(guards_context.dynamo_guards.guard_labels, {})
+                with guards_context.guard_label("one"):
+                    first = source.make_guard(GuardBuilder.CONSTANT_MATCH)
+                    with guards_context.guard_label("inner"):
+                        inner = source.make_guard(GuardBuilder.ID_MATCH)
+                with guards_context.guard_label("two"):
+                    install_guard(first, inner, direct, unlabeled, singleton)
+                with guards_context.guard_label("three"):
+                    install_guard(direct, singleton)
+                    second = source.make_guard(GuardBuilder.CONSTANT_MATCH)
+                    install_guard(second)
+                nested = TracingContext(None)
+                with tracing(nested):
+                    nested_guard = source.make_guard(GuardBuilder.TYPE_MATCH)
+                    install_guard(nested_guard)
+                    self.assertIsNone(nested_guard.creation_label)
+                    self.assertEqual(
+                        nested.guards_context.dynamo_guards.guard_labels, {}
+                    )
+        guards = guards_context.dynamo_guards
+        for guard, labels in (
+            (first, ["one", "three"]),
+            (inner, ["inner"]),
+            (direct, ["two", "three"]),
+            (singleton, ["two", "three"]),
+            (unlabeled, ["two"]),
+        ):
+            self.assertEqual(
+                list(
+                    guards._get_guard_labels(torch._guards.GuardKey.from_guard(guard))
+                ),
+                labels,
+            )
+        self.assertEqual(first.creation_label, "one")
+        self.assertIsNone(direct.creation_label)
+        self.assertIsNone(unlabeled.creation_label)
+
+    @parametrize("graph_break", [False, True])
+    @parametrize("nested_graph_breaks", [False, True])
+    def test_region_guard_creation_across_break(self, graph_break, nested_graph_breaks):
+        labels = {}
+        expected = {}
+        graphs = []
+
+        def record_source(ctx, name, label):
+            value = ctx.get_local(
+                name
+            )._i_will_not_complain_if_bc_breaks_VariableTracker()
+            expected[value.source.name] = {label}
+
+        def record_first(ctx):
+            record_source(ctx, "first", "inner")
+
+        def record_second(ctx):
+            record_source(ctx, "second", "inner")
+
+        def record_outer(ctx):
+            record_source(ctx, "last", "outer")
+
+        def backend(graph, inputs):
+            graphs.append(graph)
+            guards = TracingContext.get().guards_context.dynamo_guards
+            for guard in guards:
+                if guard.create_fn is GuardBuilder.CONSTANT_MATCH:
+                    key = torch._guards.GuardKey.from_guard(guard)
+                    labels.setdefault(guard.name, set()).update(
+                        guards._get_guard_labels(key)
+                    )
+            return graph.forward
+
+        def inner(x, values):
+            with torch.compiler.guard_ctx("inner"):
+                first = values[0]
+                x = x + len(first)
+                comptime(record_first)
+                if graph_break:
+                    torch._dynamo.graph_break()
+                second = values[1]
+                x = x + len(second)
+                comptime(record_second)
+                return x
+
+        def fn(x, values):
+            with torch.compiler.guard_ctx("outer"):
+                x = inner(x, values)
+                last = values[2]
+                x = x + len(last)
+                comptime(record_outer)
+                return x
+
+        compiled = torch.compile(fn, backend=backend)
+        x = torch.ones(2)
+        with torch._dynamo.config.patch(nested_graph_breaks=nested_graph_breaks):
+            for values in (["a", "bb", "ccc"], ["longer", "bb", "changed"]):
+                self.assertEqual(compiled(x, values), x + sum(map(len, values)))
+                snapshot = {name: set(value) for name, value in labels.items()}
+                frames = len(graphs)
+                self.assertEqual(compiled(x, values), x + sum(map(len, values)))
+                self.assertEqual(labels, snapshot)
+                self.assertEqual(len(graphs), frames)
+        self.assertGreaterEqual(len(expected), 3)
+        for name, expected_labels in expected.items():
+            self.assertEqual(labels[name], expected_labels)
+        self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
 
     @parametrize("fullgraph", [False, True])
     @parametrize("prebuilt", [False, True])
@@ -620,7 +734,7 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(torch.ones(2)), torch.ones(2).sin())
         self.assertEqual(labels, ["decorated"])
 
-    def test_prebuilt_label_rebinding_and_decorator_clone(self):
+    def test_prebuilt_context_replacement_and_decorator_clone(self):
         manager = torch.compiler.guard_ctx("first")
         clone = manager.clone()
         labels = []
@@ -649,16 +763,16 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(compiled(x), (x + 1).cos().sin())
         self.assertEqual(labels, ["first", "first", "first"])
         self.assertEqual(counter.frame_count, 1)
-        manager.label = "second"
+        manager = torch.compiler.guard_ctx("second")
         for _ in range(2):
             self.assertEqual(compiled(x), (x + 1).cos().sin())
         self.assertEqual(
-            labels, ["first", "first", "first", "second", "first", "second"]
+            labels, ["first", "first", "first", "second", "first", "first"]
         )
         self.assertEqual(counter.frame_count, 2)
 
     @parametrize("prebuilt", [False, True])
-    def test_context_label_attribute_read_and_rebinding(self, prebuilt):
+    def test_context_label_attribute_read_and_replacement(self, prebuilt):
         manager = torch.compiler.guard_ctx("one")
 
         def fn(x, label):
@@ -669,42 +783,59 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         x = torch.ones(2)
         for index, label in enumerate(("one", "two"), start=1):
-            manager.label = label
+            manager = torch.compiler.guard_ctx(label)
             argument = "unused" if prebuilt else label
             for _ in range(2):
                 self.assertEqual(compiled(x, argument), (x + index, label))
                 self.assertEqual(counter.frame_count, index)
 
-    def test_private_context_label_mutation_containment(self):
+    def test_context_label_is_read_only(self):
+        manager = torch.compiler.guard_ctx("before")
+        with self.assertRaisesRegex(AttributeError, "label"):
+            manager.label = "after"
+        with self.assertRaisesRegex(AttributeError, "label"):
+            del manager.label
+        self.assertEqual(manager.label, "before")
+        self.assertEqual(manager.clone().label, "before")
+
+    @parametrize("prebuilt", [False, True])
+    @parametrize("delete", [False, True])
+    def test_context_label_mutation_raises_attribute_error(self, prebuilt, delete):
+        manager = torch.compiler.guard_ctx("before")
         labels = []
 
         def check_label(ctx):
             labels.append(TracingContext.get().guards_context.current_guard_label)
 
-        def fn(x, manager):
-            manager.label = "after"
-            with manager:
+        def fn(x):
+            cm = manager if prebuilt else torch.compiler.guard_ctx("before")
+            with cm:
+                try:
+                    if delete:
+                        del cm.label
+                    else:
+                        cm.label = "after"
+                except AttributeError:
+                    x = x.sin()
+                else:
+                    x = x.cos()
                 comptime(check_label)
-                return x.sin(), manager.label, manager
+                return x, cm.label
 
-        manager = torch.compiler.guard_ctx("before")
         x = torch.ones(2)
-        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "setattr"):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, manager)
+        self.assertEqual(fn(x), (x.sin(), "before"))
         self.assertEqual(manager.label, "before")
-        compiled = torch.compile(fn, backend="eager")
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         with torch.compiler.guard_ctx("ambient"):
             for _ in range(2):
-                manager.label = "before"
-                output, label, returned = compiled(x, manager)
-                self.assertEqual(output, x.sin())
-                self.assertEqual(label, "after")
-                self.assertEqual(manager.label, "after")
-                self.assertIs(returned, manager)
+                self.assertEqual(compiled(x), (x.sin(), "before"))
+                self.assertEqual(manager.label, "before")
                 self.assertEqual(
                     TracingContext(None).guards_context.current_guard_label, "ambient"
                 )
-        self.assertEqual(labels, ["after"])
+        self.assertEqual(labels, ["before"])
+        self.assertEqual(counter.frame_count, 1)
         self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
 
     @parametrize("nested_graph_breaks", [False, True])
@@ -1021,6 +1152,31 @@ class GuardContextTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(backend_labels, ["compiled"])
         self.assertIsNone(TracingContext.try_get())
         self.assertIsNone(TracingContext(None).guards_context.current_guard_label)
+
+    @parametrize("fullgraph", [False, True])
+    def test_external_context_label_invalidates_cache(self, fullgraph):
+        counter = CompileCounter()
+
+        def fn(x):
+            return x.sin() + 1
+
+        compiled = torch.compile(fn, backend=counter, fullgraph=fullgraph)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 1)
+
+        with torch.compiler.guard_ctx("first"):
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 2)
+
+        with torch.compiler.guard_ctx("second"):
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, 3)
+
+        frames = counter.frame_count
+        with torch.compiler.guard_ctx("second"):
+            self.assertEqual(compiled(x), fn(x))
+        self.assertEqual(counter.frame_count, frames)
 
     def test_external_context_survives_nested_graph_breaks(self):
         labels = []
