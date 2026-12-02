@@ -11089,7 +11089,7 @@ class TestNNDeviceType(NNTestCase):
         pt_res = self._slow_masked_softmax(input, mask)
         self.assertEqual(pt_res, native_res, exact_dtype=True)
 
-    @dtypesIfCUDA(torch.half, torch.float)
+    @dtypesIfCUDA(torch.half, torch.bfloat16, torch.float)
     @dtypes(torch.float)
     def test_softmax_results(self, device, dtype):
         # Non-even sizes and non-zero shifts test fallback paths in vectorized kernel
@@ -13296,6 +13296,24 @@ class TestNNDeviceType(NNTestCase):
         self.assertTrue(torch.allclose(loss.cpu(), loss_cpu, rtol=rtol, atol=atol))
         if reduction != "none":
             self.assertTrue(torch.allclose(logits.grad.cpu(), logits_cpu.grad, rtol=rtol, atol=atol))
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_cross_entropy_autocast_computes_in_float(self, device, dtype):
+        x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
+        index_target = torch.randint(0, 1000, (64,), device=device)
+        prob_target = torch.randn(64, 1000, device=device).softmax(1).to(dtype)
+        for target, kwargs in [(index_target, {}), (index_target, {"label_smoothing": 0.1}), (prob_target, {})]:
+            with torch.autocast(device, dtype=dtype):
+                loss = F.cross_entropy(x, target, **kwargs)
+            grad, = torch.autograd.grad(loss, x)
+            x_float = x.detach().float().requires_grad_()
+            target_float = target.float() if target.is_floating_point() else target
+            ref = F.cross_entropy(x_float, target_float, **kwargs)
+            ref_grad, = torch.autograd.grad(ref, x_float)
+            self.assertEqual(loss.dtype, torch.float32)
+            self.assertEqual(loss, ref)
+            self.assertEqual(grad, ref_grad.to(dtype))
 
     def test_smoothl1loss_backward_zero_beta(self, device):
         input = torch.randn(300, 256, requires_grad=True, device=device)
