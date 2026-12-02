@@ -3392,6 +3392,10 @@ class TritonTemplateKernel(TritonKernel):
         tile_index = (
             f"(({row_origin} // {rows}) * {ceildiv(n, cols)} + {col_origin} // {cols})"
         )
+        # Subtiles past N, and the phantom row tile a 2-CTA cluster adds when a
+        # batch has an odd number of row tiles, hold none of the matrix: their
+        # value is the identity, and their slot isn't theirs.
+        in_matrix = f"({col_origin} < {n}) & ({row_origin} < {m})"
         batch, row, col = self.output_index_symbols[subgraph_idx]
         stored: list[str] = []
         for node in nodes:
@@ -3438,12 +3442,11 @@ class TritonTemplateKernel(TritonKernel):
                     offset = buffer.get_layout().make_indexer()(
                         [batch_origin, *[sympy.S.Zero] * (len(size) - 1)]
                     )
-                    # Subtiles past N don't hold the matrix.
                     self.stores.writeline(
                         DeferredLine(
                             name,
                             f"tl.store({self.args.output(name)} + {texpr(offset)}, "
-                            f"{result}, {col_origin} < {n})",
+                            f"{result}, {in_matrix})",
                         )
                     )
                     self.cse.store_cache[name] = result
@@ -3462,10 +3465,9 @@ class TritonTemplateKernel(TritonKernel):
                         b,
                     )
                 )
-                # Subtiles past N have no slot.
                 self.stores.writeline(
                     f"tl.store(({ws_ptr} + {offset}).to(tl.pointer_type(tl.float32)) + "
-                    f"{b} * {tile_index} + {batch_origin}, {value}, {col_origin} < {n})"
+                    f"{b} * {tile_index} + {batch_origin}, {value}, {in_matrix})"
                 )
 
             with patch.multiple(
