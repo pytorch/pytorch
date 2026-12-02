@@ -20,6 +20,7 @@ from torch._C._distributed_c10d import HookOpName, NanCheckHook, WorkResult
 from torch.testing._internal.common_distributed import MultiProcessTestCase
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
+    HardwareClassification,
     run_tests,
     TEST_CUDA,
     TEST_WITH_ROCM,
@@ -50,6 +51,8 @@ FAULT_TOLERANCE_BACKENDS = [
 
 
 class AbstractFaultToleranceTest:
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self):
         return 3
@@ -579,6 +582,8 @@ class _FaultToleranceCudaMechanismTests:
     paths; the runtime gates skip them elsewhere. Host classes provide the
     usual fixtures."""
 
+    hw_classification = HardwareClassification.CUDA
+
     def test_work_explicit_timeout_includes_prelaunch_stall(self):
         if not self.supports_work_result:
             self.skipTest(f"{self.backend_name} does not report work results")
@@ -655,7 +660,6 @@ class _FaultToleranceCudaMechanismTests:
         self._assert_all_reduce_sum(sum(range(1, self.world_size + 1)))
 
 
-
 def _make_fault_tolerance_test_class(backend):
     class FaultToleranceTest(
         _FaultToleranceCudaMechanismTests,
@@ -669,6 +673,10 @@ def _make_fault_tolerance_test_class(backend):
     FaultToleranceTest.backend_name = backend.name
     FaultToleranceTest.supports_work_result = backend.supports_work_result
     FaultToleranceTest.env = dict(backend.env)
+    if backend.device_type == "cpu":
+        FaultToleranceTest.hw_classification = HardwareClassification.CPU
+    else:
+        FaultToleranceTest.hw_classification = HardwareClassification.CUDA
     FaultToleranceTest.__name__ = (
         f"{backend.name.capitalize()}{backend.variant}FaultToleranceTest"
     )
@@ -698,6 +706,8 @@ del cls
 
 
 class ReconfigureContractTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_reconfigure_rejects_multiple_backends(self) -> None:
         pg = dist.ProcessGroup(0, 1)
         pg._register_backend(torch.device("cpu"), dist.ProcessGroup.BackendType.GLOO)
@@ -715,6 +725,8 @@ class ReconfigureContractTest(TestCase):
 class BackendCapabilityContractTest(TestCase):
     """Ensures base-Backend bindings are safe to call on any backend (e.g. Gloo)
     without throwing, so hasattr-based capability detection stays valid."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_get_error_returns_success_on_base_backend(self) -> None:
         from torch._C._distributed_c10d import Backend as C10DBackend, ErrorType
