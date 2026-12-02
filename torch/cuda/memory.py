@@ -1708,8 +1708,9 @@ def _route_capture_allocations(
     must return a 256-byte aligned address (``None`` raises :class:`torch.OutOfMemoryError`) and
     must not call ``cudaMalloc`` or synchronize; ``free_fn`` is called as soon as an allocation
     dies, and the graph keeps using memory freed during the capture until it is destroyed.
-    :meth:`~torch.Tensor.record_stream` on its memory is ignored. Calls the router does not
-    forward, such as :func:`~torch.cuda.empty_cache` and memory snapshots, do nothing or raise.
+    :meth:`~torch.Tensor.record_stream` on its memory while routing goes to ``allocator``;
+    afterwards it is ignored. Calls the router does not forward, such as
+    :func:`~torch.cuda.empty_cache` and memory snapshots, do nothing or raise.
     Requires the native caching allocator; conditional nodes inside the capture are not
     supported yet and raise when it ends.
     """
