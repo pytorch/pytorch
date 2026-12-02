@@ -672,104 +672,35 @@ static PyObject* set_disabled_region_run_only_py(
   Py_RETURN_NONE;
 }
 
-// C version of torch._dynamo.disable's wrapper, for Dynamo-compiled graphs
-// (see _disable_compiled_graph).
-typedef struct {
-  PyObject_HEAD
-  PyObject* fn;
-  // The eval_frame module of the interpreter that created this wrapper.
-  PyObject* module;
-  PyObject* dict;
-  vectorcallfunc vectorcall;
-} DisabledGraph;
-
-static PyObject* DisabledGraph_vectorcall(
-    PyObject* self,
+// Calls args[0] with the remaining arguments the way torch._dynamo.disable's
+// wrapper would. _disable_compiled_graph binds a compiled graph to it with
+// functools.partial.
+static PyObject* call_disabled_py(
+    PyObject* module,
     PyObject* const* args,
-    size_t nargsf,
+    Py_ssize_t nargs,
     PyObject* kwnames) {
-  // Same transitions as the Python wrapper. Going through None keeps
-  // set_eval_frame's working-thread count balanced.
-  DisabledGraph* graph = (DisabledGraph*)self;
-  ModuleState* state = PyModule_GetState(graph->module);
+  if (nargs < 1) {
+    PyErr_SetString(PyExc_TypeError, "expected a callable");
+    return NULL;
+  }
+  // Same transitions as the Python wrapper. Run-only mode goes through None
+  // to keep set_eval_frame's working-thread count balanced. Unlike the Python
+  // wrapper, this bypasses the enable_compiler_set_eval_frame killswitch, which
+  // only matters if it is turned off while a compiled region is running.
+  ModuleState* state = PyModule_GetState(module);
   PyObject* prior = set_eval_frame(Py_None, state);
-  Py_DECREF(set_eval_frame(
-      state->disabled_region_run_only ? Py_False : Py_None, state));
-  PyObject* result = PyObject_Vectorcall(graph->fn, args, nargsf, kwnames);
-  Py_DECREF(set_eval_frame(Py_None, state));
+  bool run_only = state->disabled_region_run_only;
+  if (run_only) {
+    Py_DECREF(set_eval_frame(Py_False, state));
+  }
+  PyObject* result = PyObject_Vectorcall(args[0], args + 1, nargs - 1, kwnames);
+  if (run_only) {
+    Py_DECREF(set_eval_frame(Py_None, state));
+  }
   Py_DECREF(set_eval_frame(prior, state));
   Py_DECREF(prior);
   return result;
-}
-
-static int DisabledGraph_traverse(
-    DisabledGraph* self,
-    visitproc visit,
-    void* arg) {
-  Py_VISIT(self->fn);
-  Py_VISIT(self->module);
-  Py_VISIT(self->dict);
-  return 0;
-}
-
-static int DisabledGraph_clear(DisabledGraph* self) {
-  Py_CLEAR(self->fn);
-  Py_CLEAR(self->module);
-  Py_CLEAR(self->dict);
-  return 0;
-}
-
-static void DisabledGraph_dealloc(DisabledGraph* self) {
-  PyObject_GC_UnTrack(self);
-  DisabledGraph_clear(self);
-  Py_TYPE(self)->tp_free((PyObject*)self);
-}
-
-// Matches the repr of the Python wrapper this replaces, which
-// functools.update_wrapper also gives the wrapped function's __qualname__.
-static PyObject* DisabledGraph_repr(PyObject* self) {
-  PyObject* qualname = PyObject_GetAttrString(self, "__qualname__");
-  if (qualname == NULL) {
-    PyErr_Clear();
-    return PyUnicode_FromFormat("<%s object at %p>", Py_TYPE(self)->tp_name, self);
-  }
-  PyObject* repr = PyUnicode_FromFormat("<function %S at %p>", qualname, self);
-  Py_DECREF(qualname);
-  return repr;
-}
-
-static PyGetSetDef DisabledGraph_getset[] = {
-    {"__dict__", PyObject_GenericGetDict, PyObject_GenericSetDict, NULL, NULL},
-    {NULL}};
-
-static PyTypeObject DisabledGraphType = {
-    PyVarObject_HEAD_INIT(NULL, 0)
-    .tp_name = "torch._C._dynamo.eval_frame._DisabledGraph",
-    .tp_basicsize = sizeof(DisabledGraph),
-    .tp_dealloc = (destructor)DisabledGraph_dealloc,
-    .tp_repr = DisabledGraph_repr,
-    .tp_vectorcall_offset = offsetof(DisabledGraph, vectorcall),
-    .tp_call = PyVectorcall_Call,
-    .tp_flags =
-        Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_HAVE_VECTORCALL,
-    .tp_traverse = (traverseproc)DisabledGraph_traverse,
-    .tp_clear = (inquiry)DisabledGraph_clear,
-    .tp_getset = DisabledGraph_getset,
-    .tp_dictoffset = offsetof(DisabledGraph, dict),
-};
-
-// Built here rather than via tp_new so the wrapper can hold this interpreter's
-// module.
-static PyObject* make_disabled_graph_py(PyObject* module, PyObject* fn) {
-  PyTypeObject* type = &DisabledGraphType;
-  DisabledGraph* self = (DisabledGraph*)type->tp_alloc(type, 0);
-  if (!self) {
-    return NULL;
-  }
-  self->fn = Py_NewRef(fn);
-  self->module = Py_NewRef(module);
-  self->vectorcall = DisabledGraph_vectorcall;
-  return (PyObject*)self;
 }
 
 static PyObject* set_skip_guard_eval_unsafe(
@@ -913,7 +844,10 @@ static PyMethodDef _methods[] = {
      set_disabled_region_run_only_py,
      METH_O,
      NULL},
-    {"_make_disabled_graph", make_disabled_graph_py, METH_O, NULL},
+    {"_call_disabled",
+     (PyCFunction)(void (*)(void))call_disabled_py,
+     METH_FASTCALL | METH_KEYWORDS,
+     NULL},
     {"get_eval_frame_callback", get_eval_frame_callback_py, METH_NOARGS, NULL},
     {"reset_code", reset_code, METH_O, NULL},
     {"unsupported", unsupported, METH_VARARGS, NULL},
@@ -989,10 +923,6 @@ PyObject* torch_c_dynamo_eval_frame_init(void) {
 #endif
 
   if (PyModule_AddType(module, &THPPyInterpreterFrameType) < 0) {
-    return NULL;
-  }
-
-  if (PyModule_AddType(module, &DisabledGraphType) < 0) {
     return NULL;
   }
 
