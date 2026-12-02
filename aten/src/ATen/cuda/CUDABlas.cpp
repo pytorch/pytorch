@@ -1742,15 +1742,30 @@ bool gemm_and_bias(
       std::is_same_v<Dtype, at::BFloat16> &&
       std::is_same_v<C_Dtype, at::BFloat16> && !bias &&
       activation == GEMMAndBiasActivationEpilogue::None && c_ptr == nullptr &&
-      mask == CUBLASLT_REDUCTION_SCHEME_NONE &&
       is_sm120_skinny_gemm(m, n);
-  if (sm120_skinny_bf16) {
+#endif
+  TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+      ltHandle,
+      computeDesc.descriptor(),
+      Adesc.descriptor(),
+      Bdesc.descriptor(),
+      Cdesc.descriptor(),
+      Ddesc_raw,
+      preference.descriptor(),
+      1,
+      &heuristicResult,
+      &returnedResult));
+
+#ifndef USE_ROCM
+  if (sm120_skinny_bf16 && returnedResult == 1) {
     constexpr int64_t fake_n = 8;
     const auto fake_ldb = std::max<int64_t>(mat2_ld, fake_n);
     const auto fake_ldc = std::max<int64_t>(result_ld, fake_n);
     CuBlasLtMatrixLayout FakeBdesc(
         abType, k, fake_n, fake_ldb, transpose_mat2);
     CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
+    cublasLtMatmulHeuristicResult_t paddedResult = {};
+    int paddedReturnedResult = 0;
     TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         computeDesc.descriptor(),
@@ -1760,23 +1775,28 @@ bool gemm_and_bias(
         FakeCdesc.descriptor(),
         preference.descriptor(),
         1,
-        &heuristicResult,
-        &returnedResult));
-  } else
-#endif
-  {
-    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-        ltHandle,
-        computeDesc.descriptor(),
-        Adesc.descriptor(),
-        Bdesc.descriptor(),
-        Cdesc.descriptor(),
-        Ddesc_raw,
-        preference.descriptor(),
-        1,
-        &heuristicResult,
-        &returnedResult));
+        &paddedResult,
+        &paddedReturnedResult));
+    if (paddedReturnedResult == 1) {
+      auto paddedAlgo = paddedResult.algo;
+      cublasLtMatmulHeuristicResult_t checkResult = {};
+      const auto status = cublasLtMatmulAlgoCheck(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          Bdesc.descriptor(),
+          Cdesc.descriptor(),
+          Ddesc_raw,
+          &paddedAlgo,
+          &checkResult);
+      if (status == CUBLAS_STATUS_SUCCESS &&
+          checkResult.workspaceSize <= ltworkspace.size) {
+        paddedResult.algo = paddedAlgo;
+        heuristicResult = paddedResult;
+      }
+    }
   }
+#endif
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
