@@ -128,6 +128,7 @@ constant constexpr int kMaxTailSteps = 3;
 // Steps a paced simdgroup may run ahead of the slowest one.
 constant constexpr int kPaceLead = 2;
 constant constexpr int kReduceSlotFloats = kMppGemmReduceSlotFloats;
+constant constexpr int kPanelPad = kMppGemmPanelPad;
 constant constexpr int kMaxSimdgroups = kMppGemmMaxSimdgroups;
 constant constexpr int kRowStoreBytes = kMppGemmRowStoreBytes;
 constant constexpr int kRunStoreBytes = kMppGemmRunStoreBytes;
@@ -634,6 +635,35 @@ inline void accumulate_edge_step(
   op.run(vA, vB, acc);
 }
 
+template <typename T>
+inline void fill_panel(
+    device const T* src,
+    int ld,
+    int rows,
+    int cols,
+    int vr,
+    int vc,
+    threadgroup float* dst,
+    int ldd,
+    uint tid,
+    int threads) {
+  using Packed = metal::packed_vec<T, 4>;
+  const int quads = cols / 4;
+  for (int i = int(tid); i < rows * quads; i += threads) {
+    const int r = i / quads, c = i % quads * 4;
+    float4 v = 0.0f;
+    if (r < vr && c + 4 <= vc) {
+      v = float4(
+          *reinterpret_cast<const device Packed*>(src + int64_t(r) * ld + c));
+    } else if (r < vr) {
+      for (int j = 0; j < 4 && c + j < vc; ++j) {
+        v[j] = float(src[int64_t(r) * ld + c + j]);
+      }
+    }
+    *reinterpret_cast<threadgroup float4*>(dst + r * ldd + c) = v;
+  }
+}
+
 } // namespace mpp_gemm
 
 // C = alpha A B + beta bias, KC of K per step.
@@ -936,6 +966,491 @@ kernel void mpp_gemm_whole_k(
   product(integral_constant<int, TM>());
 }
 
+// C = alpha A B + beta bias from panels of A and B staged in threadgroup
+// memory as fp32, KC of K a step (bf16 on Apple7/Apple8).
+template <typename T, bool TA, bool TB, int TM, int TN, int KC>
+kernel void mpp_gemm_staged(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    device float* P [[buffer(3)]],
+    constant MppGemmParams& p [[buffer(4)]],
+    device const T* bias [[buffer(5)]],
+    threadgroup float* tgm [[threadgroup(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp_gemm;
+  using Blk = Block<T, TA, TB, TM, TN>;
+  const int sm = fc_simd_m, sn = fc_simd_n;
+  const int bm = TM * sm, bn = TN * sn, threads = sm * sn * simdgroup_size;
+  const uint tid = sgid * simdgroup_size + lane;
+  const Tile tile = p.grid_2d ? Tile{int(tgid.y), int(tgid.x), tgid.z}
+                              : raster_tile(tgid.x, p);
+  const Blk blk = Blk::make(
+      A,
+      B,
+      p,
+      tile,
+      tile.m * bm + sgid % sm * TM,
+      tile.n * bn + sgid / sm * TN,
+      false);
+  const int m0 = tile.m * bm, n0 = tile.n * bn;
+  const int rows = min(bm, p.M - m0), cols = min(bn, p.N - n0);
+
+  const int ld_a = (TA ? bm : KC) + kPanelPad,
+            ld_b = (TB ? KC : bn) + kPanelPad;
+  threadgroup float* panel_a = tgm;
+  threadgroup float* panel_b = tgm + (TA ? KC : bm) * ld_a;
+  auto a_staged = [&] {
+    TgTensor<float> t(panel_a, TA ? Ext(bm, KC) : Ext(KC, bm), Str{1, ld_a});
+    const int r = blk.m_off - m0;
+    if constexpr (TA) {
+      return t.template slice<TM, KC>(r, 0);
+    } else {
+      return t.template slice<KC, TM>(0, r);
+    }
+  };
+  auto b_staged = [&] {
+    TgTensor<float> t(panel_b, TB ? Ext(KC, bn) : Ext(bn, KC), Str{1, ld_b});
+    const int c = blk.n_off - n0;
+    if constexpr (TB) {
+      return t.template slice<KC, TN>(0, c);
+    } else {
+      return t.template slice<TN, KC>(c, 0);
+    }
+  };
+  constexpr auto desc = matmul2d_descriptor(
+      TM,
+      TN,
+      KC,
+      TA,
+      TB,
+      false,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  using SliceA = decltype(a_staged());
+  using SliceB = decltype(b_staged());
+  auto acc =
+      op.template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+  for (int kk = 0; kk < blk.K; kk += KC) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int kw = min(KC, blk.K - kk);
+    device const T* a_src = blk.a.base +
+        (TA ? m0 + int64_t(blk.a.row0 + kk) * p.lda
+            : kk + int64_t(blk.a.row0 + m0) * p.lda);
+    device const T* b_src = blk.b.base +
+        (TB ? kk + int64_t(blk.b.row0 + n0) * p.ldb
+            : n0 + int64_t(blk.b.row0 + kk) * p.ldb);
+    if constexpr (TA) {
+      fill_panel(a_src, p.lda, KC, bm, kw, rows, panel_a, ld_a, tid, threads);
+    } else {
+      fill_panel(a_src, p.lda, bm, KC, rows, kw, panel_a, ld_a, tid, threads);
+    }
+    if constexpr (TB) {
+      fill_panel(b_src, p.ldb, bn, KC, cols, kw, panel_b, ld_b, tid, threads);
+    } else {
+      fill_panel(b_src, p.ldb, KC, bn, kw, cols, panel_b, ld_b, tid, threads);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (blk.active) {
+      auto sA = a_staged();
+      auto sB = b_staged();
+      op.run(sA, sB, acc);
+    }
+  }
+  if (!blk.active) {
+    return;
+  }
+  auto res =
+      op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
+  if (!p.partials && p.beta != 0.0f) {
+    load_bias<T, TM, TN>(res, blk, bias, p);
+  }
+  store_block<T, TM, TN>(acc, res, blk, C, P, tgm, p, bm, bn, threads, tid);
+}
+
+// C = alpha A B + beta bias with NSG simdgroups collaborating on one BM x BN
+// tile, KC of K per step (fp32 on Apple7 and Apple8). When fc_stage > 0, panels
+// of A and B are staged in threadgroup memory (with register prefetch when
+// fc_stage == 2 on interior tiles) to avoid L1/TLB thrashing on non-NT or
+// large-stride operands.
+template <typename T, bool TA, bool TB, int BM, int BN, int NSG, int KC>
+kernel void mpp_gemm_coop(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    device float* P [[buffer(3)]],
+    constant MppGemmParams& p [[buffer(4)]],
+    device const T* bias [[buffer(5)]],
+    threadgroup float* tgm [[threadgroup(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort sgid [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  using namespace mpp_gemm;
+  using Blk = Block<T, TA, TB, BM, BN>;
+  const Tile tile = p.grid_2d ? Tile{int(tgid.y), int(tgid.x), tgid.z}
+                              : raster_tile(tgid.x, p);
+
+  constexpr auto desc = matmul2d_descriptor(
+      BM,
+      BN,
+      KC,
+      TA,
+      TB,
+      !is_same_v<T, float>,
+      matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+
+  auto store_coop =
+      [&](thread auto& acc, thread const Blk& blk, auto make_res) {
+        if (fc_store_direct) {
+          device float* plane = C + blk.batch * p.c_plane;
+          if (blk.inside()) {
+            acc.store(DeviceTensor<float>(plane, Ext(p.N, p.M), Str{1, p.ldc})
+                          .template slice<BN, BM>(blk.n_off, blk.m_off));
+          } else {
+            acc.store(DeviceTensor<float>(
+                plane + blk.n_off + int64_t(blk.m_off) * p.ldc,
+                Ext(p.N - blk.n_off, p.M - blk.m_off),
+                Str{1, p.ldc}));
+          }
+          return;
+        }
+        if (p.partials) {
+          device float* plane = P +
+              (int64_t(blk.batch) * p.splits + blk.split) * int64_t(p.M) * p.N;
+          if (blk.inside()) {
+            acc.store(DeviceTensor<float>(plane, Ext(p.N, p.M), Str{1, p.N})
+                          .template slice<BN, BM>(blk.n_off, blk.m_off));
+          } else {
+            acc.store(DeviceTensor<float>(
+                plane + blk.n_off + int64_t(blk.m_off) * p.N,
+                Ext(p.N - blk.n_off, p.M - blk.m_off),
+                Str{1, p.N}));
+          }
+          return;
+        }
+        device float* plane = C + blk.batch * p.c_plane;
+        if (p.beta != 0.0f) {
+          auto res = make_res();
+          load_bias<float, BM, BN>(res, blk, bias, p);
+          for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            acc[i] = p.alpha * acc[i] + p.beta * res[i];
+          }
+        } else if (p.alpha != 1.0f) {
+          for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            acc[i] *= p.alpha;
+          }
+        }
+        if (blk.inside()) {
+          acc.store(DeviceTensor<float>(plane, Ext(p.N, p.M), Str{1, p.ldc})
+                        .template slice<BN, BM>(blk.n_off, blk.m_off));
+        } else {
+          acc.store(DeviceTensor<float>(
+              plane + blk.n_off + int64_t(blk.m_off) * p.ldc,
+              Ext(p.N - blk.n_off, p.M - blk.m_off),
+              Str{1, p.ldc}));
+        }
+      };
+
+  if (fc_stage > 0) {
+    constexpr int nth = NSG * simdgroup_size;
+    constexpr int ld_a = (TA ? BM : KC) + kPanelPad;
+    constexpr int ld_b = (TB ? KC : BN) + kPanelPad;
+    threadgroup float* panel_a = tgm;
+    threadgroup float* panel_b = tgm + (TA ? KC : BM) * ld_a;
+    const uint tid = uint(sgid) * simdgroup_size + lane;
+
+    TgTensor<float> tA(panel_a, TA ? Ext(BM, KC) : Ext(KC, BM), Str{1, ld_a});
+    TgTensor<float> tB(panel_b, TB ? Ext(KC, BN) : Ext(BN, KC), Str{1, ld_b});
+    auto get_a = [&] {
+      if constexpr (TA) {
+        return tA.template slice<BM, KC>(0, 0);
+      } else {
+        return tA.template slice<KC, BM>(0, 0);
+      }
+    };
+    auto get_b = [&] {
+      if constexpr (TB) {
+        return tB.template slice<KC, BN>(0, 0);
+      } else {
+        return tB.template slice<BN, KC>(0, 0);
+      }
+    };
+    using TgSliceA = decltype(get_a());
+    using TgSliceB = decltype(get_b());
+    auto make_acc = [&] {
+      return op.template get_destination_cooperative_tensor<
+          TgSliceA,
+          TgSliceB,
+          float>();
+    };
+    auto acc = make_acc();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      acc[i] = 0.0f;
+    }
+
+    if (fc_stage == 2 && fc_k_aligned) {
+      const int split = tile.plane % p.splits, batch = tile.plane / p.splits;
+      const int k_begin = split * p.k_chunk;
+      const int K = split == p.splits - 1 ? p.K - k_begin : p.k_chunk;
+      const int m0 = tile.m * BM, n0 = tile.n * BN;
+      const int ra = batch * p.a_plane_rows, rb = batch * p.b_plane_rows;
+      constexpr int a_q = (TA ? BM : KC) / 4;
+      constexpr int a_it = (TA ? KC : BM) * a_q / nth;
+      constexpr int b_q = (TB ? KC : BN) / 4;
+      constexpr int b_it = (TB ? BN : KC) * b_q / nth;
+      device const float* ap[a_it];
+      int ta_off[a_it];
+      device const float* bp[b_it];
+      int tb_off[b_it];
+      device const float* a_base = A +
+          (TA ? m0 + int64_t(ra + k_begin) * p.lda
+              : k_begin + int64_t(ra + m0) * p.lda);
+      device const float* b_base = B +
+          (TB ? k_begin + int64_t(rb + n0) * p.ldb
+              : n0 + int64_t(rb + k_begin) * p.ldb);
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        const int i = int(tid) + u * nth;
+        const int r = i / a_q, c = (i % a_q) * 4;
+        ap[u] = a_base + int64_t(r) * p.lda + c;
+        ta_off[u] = r * ld_a + c;
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        const int i = int(tid) + u * nth;
+        const int r = i / b_q, c = (i % b_q) * 4;
+        bp[u] = b_base + int64_t(r) * p.ldb + c;
+        tb_off[u] = r * ld_b + c;
+      }
+      const int64_t a_step = TA ? int64_t(KC) * p.lda : KC;
+      const int64_t b_step = TB ? KC : int64_t(KC) * p.ldb;
+      float4 ra_v[a_it], rb_v[b_it];
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        ra_v[u] = *reinterpret_cast<const device float4*>(ap[u]);
+        ap[u] += a_step;
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        rb_v[u] = *reinterpret_cast<const device float4*>(bp[u]);
+        bp[u] += b_step;
+      }
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        *reinterpret_cast<threadgroup float4*>(panel_a + ta_off[u]) = ra_v[u];
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        *reinterpret_cast<threadgroup float4*>(panel_b + tb_off[u]) = rb_v[u];
+      }
+      for (int kk = KC; kk < K; kk += KC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int u = 0; u < a_it; ++u) {
+          ra_v[u] = *reinterpret_cast<const device float4*>(ap[u]);
+          ap[u] += a_step;
+        }
+#pragma unroll
+        for (int u = 0; u < b_it; ++u) {
+          rb_v[u] = *reinterpret_cast<const device float4*>(bp[u]);
+          bp[u] += b_step;
+        }
+        auto sA = get_a();
+        auto sB = get_b();
+        op.run(sA, sB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int u = 0; u < a_it; ++u) {
+          *reinterpret_cast<threadgroup float4*>(panel_a + ta_off[u]) = ra_v[u];
+        }
+#pragma unroll
+        for (int u = 0; u < b_it; ++u) {
+          *reinterpret_cast<threadgroup float4*>(panel_b + tb_off[u]) = rb_v[u];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto sA = get_a();
+      auto sB = get_b();
+      op.run(sA, sB, acc);
+      if (fc_store_direct) {
+        device float* plane = C + batch * p.c_plane;
+        acc.store(DeviceTensor<float>(plane, Ext(p.N, p.M), Str{1, p.ldc})
+                      .template slice<BN, BM>(n0, m0));
+        return;
+      }
+      const Blk blk = Blk::make(A, B, p, tile, m0, n0, false);
+      store_coop(acc, blk, make_acc);
+      return;
+    }
+
+    const Blk blk = Blk::make(A, B, p, tile, tile.m * BM, tile.n * BN, false);
+    if (!blk.active) {
+      return;
+    }
+    const int m0 = blk.m_off, n0 = blk.n_off;
+    const int whole_k = fc_stage == 2 && blk.inside() ? (blk.K / KC) * KC : 0;
+    if (whole_k > 0) {
+      constexpr int a_q = (TA ? BM : KC) / 4;
+      constexpr int a_it = (TA ? KC : BM) * a_q / nth;
+      constexpr int b_q = (TB ? KC : BN) / 4;
+      constexpr int b_it = (TB ? BN : KC) * b_q / nth;
+      device const float* ap[a_it];
+      int ta_off[a_it];
+      device const float* bp[b_it];
+      int tb_off[b_it];
+      device const float* a_base = blk.a.base +
+          (TA ? m0 + int64_t(blk.a.row0) * p.lda
+              : int64_t(blk.a.row0 + m0) * p.lda);
+      device const float* b_base = blk.b.base +
+          (TB ? int64_t(blk.b.row0 + n0) * p.ldb
+              : n0 + int64_t(blk.b.row0) * p.ldb);
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        const int i = int(tid) + u * nth;
+        const int r = i / a_q, c = (i % a_q) * 4;
+        ap[u] = a_base + int64_t(r) * p.lda + c;
+        ta_off[u] = r * ld_a + c;
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        const int i = int(tid) + u * nth;
+        const int r = i / b_q, c = (i % b_q) * 4;
+        bp[u] = b_base + int64_t(r) * p.ldb + c;
+        tb_off[u] = r * ld_b + c;
+      }
+      const int64_t a_step = TA ? int64_t(KC) * p.lda : KC;
+      const int64_t b_step = TB ? KC : int64_t(KC) * p.ldb;
+      float4 ra_v[a_it], rb_v[b_it];
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        ra_v[u] = *reinterpret_cast<const device float4*>(ap[u]);
+        ap[u] += a_step;
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        rb_v[u] = *reinterpret_cast<const device float4*>(bp[u]);
+        bp[u] += b_step;
+      }
+#pragma unroll
+      for (int u = 0; u < a_it; ++u) {
+        *reinterpret_cast<threadgroup float4*>(panel_a + ta_off[u]) = ra_v[u];
+      }
+#pragma unroll
+      for (int u = 0; u < b_it; ++u) {
+        *reinterpret_cast<threadgroup float4*>(panel_b + tb_off[u]) = rb_v[u];
+      }
+      for (int kk = KC; kk < whole_k; kk += KC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int u = 0; u < a_it; ++u) {
+          ra_v[u] = *reinterpret_cast<const device float4*>(ap[u]);
+          ap[u] += a_step;
+        }
+#pragma unroll
+        for (int u = 0; u < b_it; ++u) {
+          rb_v[u] = *reinterpret_cast<const device float4*>(bp[u]);
+          bp[u] += b_step;
+        }
+        auto sA = get_a();
+        auto sB = get_b();
+        op.run(sA, sB, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+        for (int u = 0; u < a_it; ++u) {
+          *reinterpret_cast<threadgroup float4*>(panel_a + ta_off[u]) = ra_v[u];
+        }
+#pragma unroll
+        for (int u = 0; u < b_it; ++u) {
+          *reinterpret_cast<threadgroup float4*>(panel_b + tb_off[u]) = rb_v[u];
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto sA = get_a();
+      auto sB = get_b();
+      op.run(sA, sB, acc);
+    }
+
+    const int rows = min(BM, p.M - m0), cols = min(BN, p.N - n0);
+    for (int kk = whole_k; kk < blk.K; kk += KC) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const int kw = min(KC, blk.K - kk);
+      device const T* a_src = blk.a.base +
+          (TA ? m0 + int64_t(blk.a.row0 + kk) * p.lda
+              : kk + int64_t(blk.a.row0 + m0) * p.lda);
+      device const T* b_src = blk.b.base +
+          (TB ? kk + int64_t(blk.b.row0 + n0) * p.ldb
+              : n0 + int64_t(blk.b.row0 + kk) * p.ldb);
+      if constexpr (TA) {
+        fill_panel(a_src, p.lda, KC, BM, kw, rows, panel_a, ld_a, tid, nth);
+      } else {
+        fill_panel(a_src, p.lda, BM, KC, rows, kw, panel_a, ld_a, tid, nth);
+      }
+      if constexpr (TB) {
+        fill_panel(b_src, p.ldb, BN, KC, cols, kw, panel_b, ld_b, tid, nth);
+      } else {
+        fill_panel(b_src, p.ldb, KC, BN, kw, cols, panel_b, ld_b, tid, nth);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto sA = get_a();
+      auto sB = get_b();
+      op.run(sA, sB, acc);
+    }
+    store_coop(acc, blk, make_acc);
+    return;
+  }
+
+  const Blk blk = Blk::make(
+      A,
+      B,
+      p,
+      tile,
+      tile.m * BM,
+      tile.n * BN,
+      !fc_aligned && (p.beta == 0.0f || p.partials || !p.bias_is_c));
+  if (!blk.active) {
+    return;
+  }
+  const auto whole_a = blk.a.whole();
+  const auto whole_b = blk.b.whole();
+  using SliceA = decltype(blk.template a_block<KC>(whole_a, 0));
+  using SliceB = decltype(blk.template b_block<KC>(whole_b, 0));
+  auto make_acc = [&] {
+    return op
+        .template get_destination_cooperative_tensor<SliceA, SliceB, float>();
+  };
+  auto acc = make_acc();
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    acc[i] = 0.0f;
+  }
+
+  if (fc_k_aligned) {
+    for (int kk = 0; kk < blk.K; kk += KC) {
+      auto sA = blk.template a_block<KC>(whole_a, kk);
+      auto sB = blk.template b_block<KC>(whole_b, kk);
+      op.run(sA, sB, acc);
+    }
+  } else {
+    const int whole_k = blk.inside() ? (blk.K / KC) * KC : 0;
+    for (int kk = 0; kk < whole_k; kk += KC) {
+      auto sA = blk.template a_block<KC>(whole_a, kk);
+      auto sB = blk.template b_block<KC>(whole_b, kk);
+      op.run(sA, sB, acc);
+    }
+    for (int kk = whole_k; kk < blk.K; kk += KC) {
+      auto vA = blk.a.edge(blk.m_off, kk, min(kk + KC, blk.K));
+      auto vB = blk.b.edge(blk.n_off, kk, min(kk + KC, blk.K));
+      op.run(vA, vB, acc);
+    }
+  }
+  store_coop(acc, blk, make_acc);
+}
+
 // C = epilogue(sum of the fp32 partial planes), one kRowStoreBytes-wide strip
 // of a row of C per thread. Grid (strips, M, batch).
 template <typename T>
@@ -1027,6 +1542,35 @@ kernel void mpp_gemm_reduce(
       ushort,                                                                 \
       ushort);
 
+#define INSTANTIATE_MPP_GEMM_STAGED(DT, TA, TB, TM, TN, KC)                  \
+  template [[host_name("mpp_gemm_staged_" #DT "_" #TA #TB "_" #TM "_" #TN)]] \
+  kernel void mpp_gemm_staged<DT, TA, TB, TM, TN, KC>(                       \
+      device const DT*,                                                      \
+      device const DT*,                                                      \
+      device DT*,                                                            \
+      device float*,                                                         \
+      constant MppGemmParams&,                                               \
+      device const DT*,                                                      \
+      threadgroup float*,                                                    \
+      uint3,                                                                 \
+      ushort,                                                                \
+      ushort);
+
+#define INSTANTIATE_MPP_GEMM_COOP(DT, TA, TB, BM, BN, NSG, KC)          \
+  template [[host_name("mpp_gemm_coop_" #DT "_" #TA #TB "_" #BM "_" #BN \
+                       "_" #KC)]] kernel void                           \
+  mpp_gemm_coop<DT, TA, TB, BM, BN, NSG, KC>(                           \
+      device const DT*,                                                 \
+      device const DT*,                                                 \
+      device DT*,                                                       \
+      device float*,                                                    \
+      constant MppGemmParams&,                                          \
+      device const DT*,                                                 \
+      threadgroup float*,                                               \
+      uint3,                                                            \
+      ushort,                                                           \
+      ushort);
+
 #define INSTANTIATE_MPP_GEMM_REDUCE(DT)                      \
   template [[host_name("mpp_gemm_reduce_" #DT)]] kernel void \
   mpp_gemm_reduce<DT>(                                       \
@@ -1047,6 +1591,18 @@ kernel void mpp_gemm_reduce(
   INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 0, 1, TM, TN)         \
   INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 1, 0, TM, TN)         \
   INSTANTIATE_MPP_GEMM_WHOLE_K(DT, 1, 1, TM, TN)
+
+#define INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(DT, TM, TN, KC) \
+  INSTANTIATE_MPP_GEMM_STAGED(DT, 0, 0, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STAGED(DT, 0, 1, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STAGED(DT, 1, 0, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STAGED(DT, 1, 1, TM, TN, KC)
+
+#define INSTANTIATE_MPP_GEMM_COOP_LAYOUTS(DT, BM, BN, NSG, KC) \
+  INSTANTIATE_MPP_GEMM_COOP(DT, 0, 0, BM, BN, NSG, KC)         \
+  INSTANTIATE_MPP_GEMM_COOP(DT, 0, 1, BM, BN, NSG, KC)         \
+  INSTANTIATE_MPP_GEMM_COOP(DT, 1, 0, BM, BN, NSG, KC)         \
+  INSTANTIATE_MPP_GEMM_COOP(DT, 1, 1, BM, BN, NSG, KC)
 
 // Keep in sync with mpp_gemm_plan in operations/GemmHeuristics.cpp.
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                 \
@@ -1089,5 +1645,16 @@ INSTANTIATE_MPP_GEMM_WHOLE_K_TYPE(bfloat)
 // fp32 on Apple7 to Apple9 steps K from any whole-K block (mpp_gemm_plan).
 INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(float, 8, 32, 32)
 INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(float, 8, 64, 32)
+INSTANTIATE_MPP_GEMM_COOP_LAYOUTS(float, 64, 32, 2, 16)
+INSTANTIATE_MPP_GEMM_COOP_LAYOUTS(float, 64, 64, 4, 16)
+INSTANTIATE_MPP_GEMM_COOP(float, 1, 0, 64, 128, 8, 16)
+INSTANTIATE_MPP_GEMM_COOP(float, 0, 1, 128, 64, 8, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 8, 16, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 8, 64, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 16, 8, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 16, 16, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 16, 32, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 32, 16, 16)
+INSTANTIATE_MPP_GEMM_STAGED_LAYOUTS(bfloat, 32, 32, 16)
 
 #endif // __METAL__ && C10_METAL_HAS_MPP
