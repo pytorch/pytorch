@@ -210,7 +210,7 @@ class TestReductionConfigDevice(TestCase):
         routed = {k for k in rt._CACHE if k[:2] == ("rowtile", key)}
         self.assertEqual(len(routed), 1, routed)
         # Row keys carry ragged_vector, so an explicit ragged launch reuses the plan.
-        kw = dict(nouts=len(outs), order="linear", ragged_vector=True)
+        kw = dict(nouts=len(outs), order="unordered", ragged_vector=True)
         rt.reduce_row_tile(trait, key, x, outs, **kw)
         self.assertEqual({k for k in rt._CACHE if k[:2] == ("rowtile", key)}, routed)
         with torch.backends.python_native.cutedsl.disabled():
