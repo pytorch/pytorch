@@ -37,7 +37,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64
 
 from torch._native.cutedsl import hw_caps as _hw, launch as _L
-from torch._native.cutedsl.plan_cache import LRUCache
+from torch._native.cutedsl.plan_cache import cached_plan, LRUCache
 from torch._native.ops import reductions
 from torch._native.ops.reductions import (
     kernel_coltile as ct,
@@ -1255,6 +1255,17 @@ class TestReplayRecords(TestCase):
         self.assertIsNone(cache.pop("a", None))
         with self.assertRaisesRegex(KeyError, "'a'"):
             cache.pop("a")
+
+    def test_cached_plan_keeps_the_first_stored_build(self):
+        """A build that loses a race returns the plan already stored, not its own."""
+        for cache in ({}, LRUCache(2)):
+
+            def build():
+                cache["k"] = "first"  # a concurrent build stored first
+                return "second"
+
+            self.assertEqual(cached_plan(cache, "k", build), "first")
+            self.assertEqual(cache.get("k"), "first")
 
     def test_recordings_do_not_nest(self):
         x = torch.randn(8)

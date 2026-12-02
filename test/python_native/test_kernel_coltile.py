@@ -96,7 +96,7 @@ def _col_sig_slot(field, a, b):
 
 def _ordered_fields(key):
     # Mirrors _OrderedColReduce.cache_sig, which follows five fields in ordered keys.
-    names = "R ragged wide nfields nouts workers tile_columns full_tiles plan"
+    names = "R ragged wide fdtypes nouts workers tile_columns full_tiles plan"
     return dict(zip(names.split(), key[5:], strict=True))
 
 
@@ -979,6 +979,7 @@ class TestOrderedColDevice(TestCase):
         self.assertIsNone(got)
         got = ct.reduce_ordered_col(trait, "decline", x, out, 1, config=_FIXED)
         self.assertIsNotNone(got)
+        self.assertEqual(_tags("decline"), {"ordered_col1"})
 
     def test_split_partial_indices_stay_below_int32(self, device):
         """Split partials are indexed output * partitions + partition in Int32."""
