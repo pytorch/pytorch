@@ -1031,27 +1031,45 @@ keep_output_stride = os.environ.get("TORCHINDUCTOR_KEEP_OUTPUT_STRIDE", "1") == 
 # their stride order. Exact matching can introduce additional copy kernels.
 strict_output_strides = False
 
-# Keep load/store indices affine in the loop variables, as the scheduler's
-# memory dependencies see them: no ModularIndexing, FloorDiv, Min/Max/Abs/Where
-# of loop variables and no products of them (the Triton backend still splits
-# its flat block index with // and %). Views that merge dims are realized (a
-# copy, unless the producer's layout is still flexible) instead of being
-# inlined, split reductions split at a dim boundary, repeat, roll and strided
-# slice_scatter are lowered without modular arithmetic, a loop reindexing
-# during fusion is undone when it leaves a non-affine index, and non-affine
-# index arithmetic (%, //, abs, clamp) stays a value computation behind an
-# indirect variable. The indirect variable does not remove the %, //: it is
+# Whether load/store indices may contain ModularIndexing/FloorDiv of loop
+# variables (views that merge dims, flat split reductions, repeat, roll,
+# strided slice_scatter, loop reindexing during fusion and %, // index
+# arithmetic) or must stay affine as the scheduler's memory dependencies see
+# them (realize the view, split the reduction at a dim boundary, undo a loop
+# reindexing that leaves a non-affine index, keep the index arithmetic behind
+# an indirect variable; the Triton backend still splits its flat block index
+# with // and %). The indirect variable does not remove the %, //: it is
 # computed as a value and the load becomes a data-dependent gather, like
 # aten.index or an embedding lookup. That helps a backend that lowers direct
 # loads only from affine addresses but has a gather path (MTIA); it is not
-# faster elsewhere. Best effort: adaptive pooling and
-# upsample_nearest2d_backward with non-divisible sizes, split reductions over
-# symbolic ranges and a strided slice_scatter whose dim is not provably a
-# multiple of the step still produce modular addresses. Helps backends with
-# restricted memory addressing at the cost of extra buffers and copies. Each of
-# these choices is made by InductorChoices.use_modular_indexing, which follows
-# this option by default and can be overridden through V.set_choices_handler.
-avoid_modular_indexing = os.environ.get("TORCHINDUCTOR_AVOID_MODULAR_INDEXING") == "1"
+# faster elsewhere. None decides per backend: those declaring
+# BackendFeature.PREFER_AFFINE_INDEXING (MTIA, Pallas) keep indices affine,
+# Triton GPU backends follow the per-construct heuristic in
+# InductorChoices.use_modular_indexing (overridable like every choice), the
+# rest inline. True forces affine indices wherever a lowering has an affine
+# form, False forces inlining; TORCHINDUCTOR_AVOID_MODULAR_INDEXING=0 restores
+# the previous inlining on every backend. With the heuristic, split reductions
+# on Triton GPUs regroup partial sums and no longer match the previous release
+# bitwise (batch_invariant keeps the flat split). Index arithmetic on Pallas,
+# which prefers affine indices but has no indirect indexing, stays inlined in
+# every mode; adaptive pooling and upsample_nearest2d_backward with
+# non-divisible sizes, split reductions over symbolic ranges and a strided
+# slice_scatter whose dim is not provably a multiple of the step still use
+# ModularIndexing.
+avoid_modular_indexing: bool | None = get_tristate_env(
+    "TORCHINDUCTOR_AVOID_MODULAR_INDEXING"
+)
+
+# In the automatic mode above, a dim-merging view of unrealized compute whose
+# inlined loads would need ModularIndexing is realized instead when it has at
+# least this many elements and realizing it costs no pass of its own: the
+# view has several users or is computed from a reduction's result, and reads
+# its large inputs in row-major order (Triton GPU backends only). Measured on
+# CUDA (B200), per kernel region: realizing such views of 16M+ elements was
+# 1.3x to 1.5x faster, realizing the other views of that size ranged from
+# 5.3x slower to 1.5x faster; realizing 3M-12M element views was neutral to
+# 7% slower at the model level.
+realize_modular_view_min_numel = 2**24
 
 # Enabling this will let compiler print warning messages if a generated triton
 # kernel has inputs with mixed layouts.  This is helpful for perf debugging
@@ -1261,8 +1279,7 @@ conv_1x1_as_mm = False
 split_reductions = os.getenv("TORCHINDUCTOR_SPLIT_REDUCTIONS", "1") == "1"
 
 # A deterministic mode that skips any on device benchmarking in Inductor
-# if we know they affect numerics, and turns off Triton's FMA contraction
-# (see triton.enable_fp_fusion).  WARNING: Expect perf hit in this mode.
+# if we know they affect numerics.  WARNING: Expect perf hit in this mode.
 deterministic = os.getenv("TORCHINDUCTOR_DETERMINISTIC") == "1"
 
 # Batch-invariant mode: stable per-sample compiled kernel across batch sizes. Implies deterministic.
@@ -2467,8 +2484,7 @@ class triton:
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
     # Which multiply-adds become FMAs can depend on the block size, so disable this
     # for results that do not depend on the configs autotuning picks.
-    # Deterministic mode and emulate_precision_casts also disable it. Explicit FMAs
-    # (tl.fma, e.g. in triton_helpers) are kept either way.
+    # emulate_precision_casts also disables it.
     enable_fp_fusion = os.environ.get("TORCHINDUCTOR_ENABLE_FP_FUSION", "1") == "1"
 
     # max autotune gemm with cublasLt
@@ -2641,28 +2657,27 @@ class triton:
     # can be satisfied, along with any existing requirements for index expressions
     use_tensor_descriptor = False
 
-    # Benchmarks TMA against pointer loads per kernel, instead of taking TMA wherever
-    # use_tensor_descriptor allows it. With "auto", each pointwise and reduction kernel is
-    # compiled as a pointer-load baseline and as a TMA variant that prefers host descriptors
-    # and falls back to device ones per access; "all" adds a device-side TMA variant. A
-    # MultiKernel benchmarks them on the kernel's first call, keeps the fastest, or the
-    # baseline when it runs under 20 us, and caches the pick. Only the baseline gets max-autotune's configs and coordinate descent, so the cost
-    # is one compile on default configs per TMA variant plus that one-time benchmark. A TMA
-    # variant that fails compilation or repeats the baseline is dropped, and dynamic-shape
-    # kernels and kernels of 2**23 elements or fewer use pointer loads only.
-    # Applies only on NVIDIA CUDA sm90+ with use_tensor_descriptor, assume_aligned_inputs and
-    # max_autotune(_pointwise), and not under deterministic, batch_invariant, multi_kernel > 1,
-    # cpp_wrapper or fx_wrapper; the default "off" keeps existing behavior.
+    # Benchmarks TMA against pointer loads for pointwise and reduction kernels above 2**23
+    # elements on NVIDIA sm90+ CUDA (with use_tensor_descriptor, assume_aligned_inputs, and
+    # max_autotune(_pointwise)). "auto" races host-preferred TMA against pointer loads; "all"
+    # adds device-side TMA. MultiKernel caches the fastest choice (keeping pointer loads under
+    # 20 us), only the baseline is autotuned, and failing or duplicate TMA variants are dropped.
+    # Default "off" keeps existing behavior.
     # pyrefly: ignore [bad-assignment]
     autotune_tensor_descriptor: Literal["off", "auto", "all"] = os.environ.get(
         "TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR", "off"
     )  # type: ignore[assignment]
+    if autotune_tensor_descriptor not in ("off", "auto", "all"):
+        raise ValueError(
+            f"TORCHINDUCTOR_AUTOTUNE_TENSOR_DESCRIPTOR={autotune_tensor_descriptor!r} "
+            "must be one of ('off', 'auto', 'all')"
+        )
 
     # Whether FlexAttention forward/decode may select AMD TDM descriptors on
-    # gfx1250. Defaults on: selection is capability-driven, so this is a kill
-    # switch for callers that do not own the flex_attention() call site and
-    # therefore cannot pass USE_TMA. It does not affect NVIDIA, XPU, dense GEMM
-    # or generic descriptor codegen.
+    # gfx1250/gfx1250-strict. Defaults on: selection is capability-driven, so
+    # this is a kill switch for callers that do not own the flex_attention()
+    # call site and therefore cannot pass USE_TMA. It does not affect NVIDIA,
+    # XPU, dense GEMM or generic descriptor codegen.
     enable_flex_tdm = True
 
     # (Experimental)
@@ -2686,6 +2701,13 @@ class triton:
     )
     # Intel XPU mm templates (mm_xpu_persistent, mm_xpu_non_persistent) for BF16/FP16.
     enable_xpu_mm_templates = os.environ.get("ENABLE_XPU_MM_TEMPLATES", "1") == "1"
+    # Try fusing row reductions of a Triton template's output into its epilogue,
+    # for template configs whose output tile spans full rows. A fusion is kept
+    # only when epilogue benchmarking shows it is faster, so this needs
+    # benchmark_template_fusion.
+    template_reduction_epilogue = (
+        os.environ.get("TORCHINDUCTOR_TEMPLATE_REDUCTION_EPILOGUE", "1") == "1"
+    )
     # Should TMA store be enable from templates. TODO: Remove once we
     # can autotune over the result.
     enable_template_tma_store = os.environ.get("ENABLE_TEMPLATE_TMA_STORE", "0") == "1"

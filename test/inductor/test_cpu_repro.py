@@ -4148,6 +4148,37 @@ class CPUReproTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "ZeroDivisionError"):
             torch.compile(fn, fullgraph=True)(a, b)
 
+    @requires_vectorization
+    def test_masked_load_tail(self):
+        # A masked load in a vectorized tail must not read the lanes past the
+        # tail, which can lie past the end of the buffer. Padding rows masks the
+        # load with a scalar; left-padding the inner dim masks it per lane, and
+        # that mask is also true on the lanes past the tail.
+        def pad_rows(a, b):
+            return F.layer_norm(F.pad(a, (0, 0, 0, 8)) + b, [16, 31])
+
+        def pad_inner(a, b):
+            return F.layer_norm(F.pad(a, (4, 0)) + b, [16, 31])
+
+        # 31 leaves a tail of more than half a vector, which is vectorized, at every width.
+        cases = [
+            (pad_rows, torch.randn(4, 8, 31), torch.randn(4, 16, 31)),
+            (pad_inner, torch.randn(4, 16, 27), torch.randn(4, 16, 31)),
+        ]
+        isas = cpu_vec_isa.valid_vec_isa_list()
+        simdlens = sorted({isa._bit_width for isa in isas})
+        for (fn, a, b), simdlen in itertools.product(cases, simdlens):
+            with config.patch({"cpp.simdlen": simdlen}):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(torch.compile(fn), a, b)
+            self.assertEqual(actual, fn(a, b))
+            tails = [t.split("C10_LIKELY")[0] for t in code.split("C10_UNLIKELY")[1:]]
+            lines = [ln for t in tails for ln in t.splitlines()]
+            loads = [ln for ln in lines if ".template loadu<" in ln]
+            self.assertTrue(loads)
+            for load in loads:
+                self.assertIn("::from(0), ", load)
+
     def test_skip_cpp_codegen(self):
         with config.patch({"disable_cpp_codegen": True}):
             inps = torch.ones([20]), torch.rand([20])
@@ -4348,6 +4379,17 @@ class CPUReproTests(TestCase):
                     y,
                 ),
             )
+
+    @requires_vectorization
+    @patch("torch.cuda.is_available", lambda: False)
+    @parametrize("dtype", _lowp_fp_dtypes)
+    def test_store_lowp_reduction_to_multiple_outputs(self, dtype):
+        def fn(x):
+            return x.sum(0), x.sum(0)
+
+        metrics.reset()
+        self.common(fn, (torch.randn(64, 768, dtype=dtype),))
+        check_metrics_vec_kernel_count(1)
 
     @requires_vectorization
     @patch("torch.cuda.is_available", lambda: False)
