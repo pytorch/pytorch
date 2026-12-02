@@ -156,6 +156,7 @@ class Memory(Protocol):
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
 
 
+@runtime_checkable
 class Storage(Protocol):
     """A file, object, or block range registered with a transport.
 
@@ -172,6 +173,11 @@ class Storage(Protocol):
     peer are not. Descriptors are bearer tokens: anyone who can submit one to
     the registering transport can use it, so never send them to peers.
     """
+
+    @property
+    def memory_type(self) -> str:
+        """``"FILE"``, ``"OBJ"`` or ``"BLOCK"``."""
+        ...
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
         """Return a local-only descriptor addressing this storage."""
@@ -495,15 +501,13 @@ class Transport(ABC):
     ) -> None:
         """Unregister storage returned by ``register_storage``.
 
-        Wait for locally submitted transfers using this storage first,
-        including stream transfers, which the transport does not track, and do
-        not replay CUDA graphs that captured them afterwards; a stream or graph
-        transfer that runs after unregistration fails and terminates the
-        process. The storage and its descriptors become invalid; later
-        transfers to them on an open transport raise ``ValueError``. Repeating
-        unregistration on the same handle is a no-op while open. Backends raise
-        ``RuntimeError`` while tracked transfers using the storage are pending.
-        Backends without storage support raise ``NotImplementedError``.
+        Wait for locally submitted transfers using this storage first. Backends
+        raise ``RuntimeError`` while transfers using the storage are pending,
+        including enqueued stream transfers and captured CUDA graphs. The
+        storage and its descriptors become invalid; later transfers to them on
+        an open transport raise ``ValueError``. Repeating unregistration on the
+        same handle is a no-op while open. Backends without storage support
+        raise ``NotImplementedError``.
         """
         raise NotImplementedError("transport does not support storage")
 
@@ -559,7 +563,7 @@ class Transport(ABC):
         self._check_transfer(local_buffer, remote_buffer, mutable=False)
         submit = partial(self.write_async, local_buffer, remote_buffer, timeout=timeout)
         self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
+            submit, local_buffer, remote_buffer
         )
 
     def read_stream(
@@ -577,7 +581,7 @@ class Transport(ABC):
         self._check_transfer(local_buffer, remote_buffer, mutable=True)
         submit = partial(self.read_async, local_buffer, remote_buffer, timeout=timeout)
         self._cuda_stream(stream or torch.cuda.current_stream()).enqueue(
-            submit, local_buffer
+            submit, local_buffer, remote_buffer
         )
 
     def _check_transfer(  # noqa: B027
@@ -596,9 +600,17 @@ class Transport(ABC):
     def _cuda_stream_views(self) -> list[MemoryView]:
         """Return views retained by enqueued or captured stream transfers."""
         return [
-            view
+            buffers[0]
             for ordering in self._cuda_streams.values()
-            for view in ordering.retained_views()
+            for buffers in ordering.retained_buffers()
+        ]
+
+    def _cuda_stream_remote_buffers(self) -> list[RemoteBuffer]:
+        """Return remote buffers retained by enqueued or captured stream transfers."""
+        return [
+            buffers[1]
+            for ordering in self._cuda_streams.values()
+            for buffers in ordering.retained_buffers()
         ]
 
     def _close_cuda_streams(self) -> None:
