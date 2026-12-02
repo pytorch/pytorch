@@ -170,6 +170,31 @@ class ModelPool {
     return ModelLease(*this, get_available_entry(stream));
   }
 
+  // Waits until model `index` is free and checks it out.
+  [[nodiscard]] ModelLease checkout_model(size_t index) {
+    std::unique_lock lk(models_mutex_);
+    ModelEntry& entry = entries_.at(index);
+    while (true) {
+      if (entry.state == ModelState::kAvailable) {
+        transition(entry, ModelState::kAvailable, ModelState::kHeld);
+        return ModelLease(*this, entry);
+      }
+      if (entry.state == ModelState::kInFlight) {
+        transition(entry, ModelState::kInFlight, ModelState::kHeld);
+        lk.unlock();
+        try {
+          entry.model->wait_for_completion();
+        } catch (...) {
+          return_model_to_available(entry);
+          throw;
+        }
+        return ModelLease(*this, entry);
+      }
+      // Another caller holds it.
+      model_state_changed_.wait(lk);
+    }
+  }
+
   StreamLock acquire_stream_lock(Stream stream) {
 #if defined(USE_CUDA) || defined(USE_XPU)
     std::shared_ptr<std::mutex> stream_mutex;

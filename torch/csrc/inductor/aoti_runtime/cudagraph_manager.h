@@ -9,12 +9,14 @@
 #include <torch/csrc/inductor/aoti_runtime/device_utils.h>
 #include <torch/csrc/inductor/aoti_runtime/utils.h>
 #include <torch/csrc/inductor/aoti_runtime/utils_cuda.h>
+#include <torch/csrc/inductor/aoti_torch/generated/c_shim_cuda.h>
 
 // Built on the CUDA graph shim functions.
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -42,15 +44,19 @@ struct CudaGraphOptions {
 // Runs a capturable part of a model instance eagerly or as CUDA graphs, one
 // graph per input layout (dtypes, sizes, strides). The graphs share one
 // memory pool, so replays run one at a time; each copies the inputs in and
-// clones the outputs out. As with torch.cuda.graph, a failed capture's error
-// propagates to the caller; the key captures again on its next call. A
-// failed capture's memory stays in the pool until reset(), or until the next
-// capture if no graph exists. Unlike torch.cuda.graph, a capture doesn't
-// empty the allocator's cache first, so it can run out of memory where an
-// eager call wouldn't. Under the cudaMallocAsync allocator backend
-// (backend:cudaMallocAsync in PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF),
-// which the shim's memory pools don't support, every capture fails, so each
-// key's calls throw after warm-up; use max_graphs=0 there.
+// clones the outputs out. When the constants that the graphs read move, e.g.
+// to the container's other constant buffer, the graphs follow them without
+// being captured from scratch: prepare_rerecord() captures each one again and
+// apply_rerecord() updates its executable in place. As with torch.cuda.graph,
+// a failed capture's error propagates to the caller; the key captures again
+// on its next call. A failed capture's memory stays in the pool until
+// reset(), or until the next capture if no graph exists. Unlike
+// torch.cuda.graph, a capture doesn't empty the allocator's cache first, so it
+// can run out of memory where an eager call wouldn't. Under the
+// cudaMallocAsync allocator backend (backend:cudaMallocAsync in
+// PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF), which the shim's memory pools
+// don't support, every capture fails, so each key's calls throw after warm-up;
+// use max_graphs=0 there.
 class CudaGraphManager {
  public:
   explicit CudaGraphManager(int32_t device_index, CudaGraphOptions options = {})
@@ -67,6 +73,7 @@ class CudaGraphManager {
         // deleting the pool returns its memory to the device.
         AOTI_RUNTIME_CUDA_CHECK(cudaEventSynchronize(last_replay_.get()));
       }
+      rerecordings_.clear();
       graphs_.clear();
       pool_.reset();
     } catch (const std::exception& e) {
@@ -101,7 +108,8 @@ class CudaGraphManager {
   //   captures hold the manager's lock.
   // - A graph keeps reading everything else fn read at capture, e.g.
   //   constants, at the same addresses: call reset() before replacing or
-  //   freeing any of it, with no run() in flight until that's done.
+  //   freeing any of it, with no run() in flight until that's done, or move
+  //   the graphs with prepare_rerecord() and apply_rerecord().
   // - run(), reset() and the destructor may delete the pool, which the shim
   //   forbids while the calling thread, or any thread in global mode, has a
   //   capture open.
@@ -182,10 +190,94 @@ class CudaGraphManager {
     AOTICudaGuard device_guard(device_index_);
     // The last replay may still be using the graphs' buffers.
     AOTI_RUNTIME_CUDA_CHECK(cudaEventSynchronize(last_replay_.get()));
+    rerecordings_.clear();
     graphs_.clear();
     pool_.reset();
     warmups_.clear();
     warned_max_graphs_ = false;
+  }
+
+  // First half of moving the graphs to constants that moved: captures each
+  // graph again, with what fn reads now, without changing the graphs that
+  // replay. Each capture reads and writes its graph's own input buffers.
+  // Nothing else may call fn meanwhile, e.g. because it reads the new
+  // constants. The graphs' outputs go back to the pool first, so that the
+  // captures reuse their memory rather than growing the pool. There is no
+  // eager warm-up of fn: a small matrix-vector product first sets up cuBLAS on
+  // the calling thread, which can't happen inside a capture, and any other
+  // library fn calls must already be set up on it. A graph captured again keeps
+  // its capture until apply_rerecord() moves the graph to it or
+  // discard_rerecord() drops it; a failed capture throws and keeps the others.
+  template <typename Fn>
+  void prepare_rerecord(Fn&& fn, size_t num_outputs) {
+    AOTICudaGuard device_guard(device_index_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<const std::vector<int64_t>*, Graph*>> pending;
+    for (auto& [key, graph] : graphs_) {
+      // What the last apply_rerecord() replaced, which nothing uses now.
+      graph->retired.reset();
+      if (rerecordings_.count(key) == 0) {
+        pending.emplace_back(&key, graph.get());
+      }
+    }
+    if (pending.empty()) {
+      return;
+    }
+    // In capture order, so that the captures use the pool's memory as the
+    // first ones did, rather than fragmenting it and growing the pool.
+    std::sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+      return a.second->capture_order < b.second->capture_order;
+    });
+    prime_cublas();
+    for (const auto& entry : pending) {
+      give_outputs_to_pool(*entry.second);
+    }
+    for (const auto& [key, graph] : pending) {
+      rerecordings_.emplace(*key, rerecord(fn, *graph, num_outputs));
+    }
+  }
+
+  // Second half: moves each graph to its new capture by updating the graph's
+  // executable in place (cudaGraphExecUpdate), so nothing waits for the GPU,
+  // and replays already enqueued keep the old parameters. If CUDA refuses the
+  // update, e.g. because the capture's topology changed, the capture is
+  // instantiated and replaces the executable; a graph whose capture fails to
+  // instantiate is dropped, with a warning. Every graph must have been
+  // captured again. The caller keeps run(), the replays and fn from running
+  // meanwhile.
+  void apply_rerecord() {
+    AOTICudaGuard device_guard(device_index_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : graphs_) {
+      AOTI_RUNTIME_CHECK(
+          rerecordings_.count(entry.first) != 0,
+          "CudaGraphManager: a graph wasn't captured again");
+    }
+    auto rerecordings = std::move(rerecordings_);
+    rerecordings_.clear();
+    for (auto it = graphs_.begin(); it != graphs_.end();) {
+      auto& graph = *it->second;
+      auto& fresh = *rerecordings.at(it->first);
+      try {
+        move_executable(graph, fresh);
+      } catch (const std::exception& e) {
+        warn_dropped_graph(e.what());
+        // The last replay may still be using the graph's buffers.
+        AOTI_RUNTIME_CUDA_CHECK(cudaEventSynchronize(last_replay_.get()));
+        it = graphs_.erase(it);
+        continue;
+      }
+      // Destroyed by the next prepare_rerecord(), outside the caller's lock.
+      graph.retired = std::move(fresh.graph);
+      take_outputs(graph, fresh);
+      ++it;
+    }
+  }
+
+  // Drops the captures prepare_rerecord() made.
+  void discard_rerecord() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rerecordings_.clear();
   }
 
   size_t num_graphs() {
@@ -236,7 +328,15 @@ class CudaGraphManager {
   };
 
   struct Graph {
-    AOTICudaGraph graph;
+    // Keeps its captured cudaGraph_t and replays its own executable, so that
+    // apply_rerecord() can update it.
+    std::unique_ptr<AOTICudaGraph> graph =
+        std::make_unique<AOTICudaGraph>(/*keep_graph=*/true);
+    // The capture that apply_rerecord() updated `graph` from, or the
+    // executable it replaced.
+    std::unique_ptr<AOTICudaGraph> retired;
+    // Where the graph's first capture came among the manager's.
+    uint64_t capture_order = 0;
     // Buffers covering each input's storage extent, and the views over them
     // that fn was captured with.
     std::vector<RAIIAtenTensorHandle> input_buffers;
@@ -616,20 +716,14 @@ class CudaGraphManager {
       pool_.emplace(device_index_);
     }
     auto graph = std::make_unique<Graph>();
-
-    std::vector<AtenTensorHandle> raw_outputs(num_outputs, nullptr);
-    // The capture ends before fn's outputs are deleted.
-    OnExit cleanup([&] {
-      graph.reset(); // Ends a capture left open.
-      delete_outputs(raw_outputs.data(), raw_outputs.size());
-    });
+    graph->capture_order = next_capture_order_++;
+    std::vector<AtenTensorHandle> input_handles;
+    input_handles.reserve(num_inputs);
     {
       // Allocated outside the capture, for copies outside the graph to write,
       // and on the caller's stream rather than the manager's, which is
       // destroyed with it.
       AOTICudaStreamGuard stream_guard(stream, device_index_);
-      std::vector<AtenTensorHandle> input_handles;
-      input_handles.reserve(num_inputs);
       for (size_t i = 0; i < num_inputs; ++i) {
         auto layout = layout_of(inputs[i]);
         int64_t extent = storage_extent(layout);
@@ -652,17 +746,36 @@ class CudaGraphManager {
         graph->input_storage.push_back(storage_of(layout));
         input_handles.push_back(view);
       }
-      group_input_copies(*graph);
+    }
+    group_input_copies(*graph);
+    record(fn, *graph, input_handles.data(), num_outputs);
+    (void)graph->graph->instantiate();
+    return graph;
+  }
 
+  // Captures fn on `inputs` into graph.graph, and gives graph fn's outputs.
+  template <typename Fn>
+  void record(
+      Fn& fn,
+      Graph& graph,
+      AtenTensorHandle* inputs,
+      size_t num_outputs) {
+    std::vector<AtenTensorHandle> raw_outputs(num_outputs, nullptr);
+    // The capture ends before fn's outputs are deleted.
+    OnExit cleanup([&] {
+      graph.graph.reset(); // Ends a capture left open.
+      delete_outputs(raw_outputs.data(), raw_outputs.size());
+    });
+    {
       // The region's allocations come from the pool.
       AOTICudaStreamGuard capture_guard(capture_stream_.get(), device_index_);
-      graph->graph.capture_begin(*pool_, cudaStreamCaptureModeThreadLocal);
-      fn(input_handles.data(), raw_outputs.data(), capture_stream_.get());
-      graph->graph.capture_end();
+      graph.graph->capture_begin(*pool_, cudaStreamCaptureModeThreadLocal);
+      fn(inputs, raw_outputs.data(), capture_stream_.get());
+      graph.graph->capture_end();
     }
-    steal_outputs(raw_outputs, *graph);
+    steal_outputs(raw_outputs, graph);
     cleanup.dismiss();
-    for (auto& output : graph->static_outputs) {
+    for (auto& output : graph.static_outputs) {
       // Work on another device would run only at capture.
       int32_t device_type = 0;
       int32_t device_index = 0;
@@ -675,8 +788,134 @@ class CudaGraphManager {
               device_index == device_index_,
           "CudaGraphManager: an output of fn is not on the manager's device");
     }
-    group_output_copies(*graph);
-    return graph;
+    group_output_copies(graph);
+  }
+
+  // A new capture of fn on the input buffers of `graph`, not instantiated, for
+  // apply_rerecord().
+  template <typename Fn>
+  std::unique_ptr<Graph> rerecord(
+      Fn& fn,
+      const Graph& graph,
+      size_t num_outputs) {
+    auto fresh = std::make_unique<Graph>();
+    std::vector<AtenTensorHandle> inputs;
+    for (const auto& input : graph.static_inputs) {
+      inputs.push_back(input.get());
+    }
+    record(fn, *fresh, inputs.data(), num_outputs);
+    // For tests of a failed swap: every re-record after a manager's first one
+    // fails.
+    AOTI_RUNTIME_CHECK(
+        rerecordings_.empty() ||
+            !testing_switch("AOTI_RUNTIME_CUDA_GRAPH_TESTING_FAIL_RERECORDS"),
+        "CudaGraphManager: re-record failed (testing)");
+    return fresh;
+  }
+
+  // Creates the calling thread's cuBLAS handle if it has none yet, with a
+  // matrix-vector product on its current stream, which, unlike a GEMM through
+  // cuBLASLt, leaves no workspace bound to that stream.
+  void prime_cublas() {
+    auto empty = [this](std::vector<int64_t> sizes) {
+      std::vector<int64_t> strides(sizes.size(), 1);
+      if (sizes.size() == 2) {
+        strides[0] = sizes[1];
+      }
+      AtenTensorHandle tensor = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_empty_strided(
+          static_cast<int64_t>(sizes.size()),
+          sizes.data(),
+          strides.data(),
+          aoti_torch_dtype_float32(),
+          aoti_torch_device_type_cuda(),
+          device_index_,
+          &tensor));
+      return RAIIAtenTensorHandle(tensor);
+    };
+    auto bias = empty({16});
+    auto mat = empty({16, 16});
+    auto vec = empty({16});
+    AtenTensorHandle out = nullptr;
+    AOTI_TORCH_ERROR_CODE_CHECK(
+        aoti_torch_cuda_addmv(bias, mat, vec, 1.0, 1.0, &out));
+    RAIIAtenTensorHandle owned_out(out);
+  }
+
+  // Updates graph's executable in place with fresh's capture. If CUDA
+  // refuses, e.g. because the capture's topology changed, swaps their graphs
+  // instead, so that graph replays fresh's capture, instantiated, and fresh
+  // holds the old executable.
+  static void move_executable(Graph& graph, Graph& fresh) {
+#ifndef USE_ROCM
+    // The switch is for tests of the fallback.
+    if (!testing_switch("AOTI_RUNTIME_CUDA_GRAPH_TESTING_REFUSE_UPDATES")) {
+      cudaGraphExecUpdateResultInfo info{};
+      if (cudaGraphExecUpdate(
+              graph.graph->exec(), fresh.graph->raw_graph(), &info) ==
+          cudaSuccess) {
+        return;
+      }
+      // A refused update leaves the executable as it was.
+      (void)cudaGetLastError();
+    }
+#endif
+    (void)fresh.graph->instantiate();
+    std::swap(graph.graph, fresh.graph);
+  }
+
+  static bool testing_switch(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && std::string(value) == "1";
+  }
+
+  static void take_outputs(Graph& graph, Graph& fresh) {
+    graph.static_outputs = std::move(fresh.static_outputs);
+    graph.output_slots = std::move(fresh.output_slots);
+    graph.output_groups = std::move(fresh.output_groups);
+    graph.separate_outputs = std::move(fresh.separate_outputs);
+    graph.output_layouts = std::move(fresh.output_layouts);
+  }
+
+  void warn_dropped_graph(const char* error) {
+    std::string msg =
+        "AOTInductor CUDA graphs: dropped a graph that failed to move to the "
+        "new constants: ";
+#ifndef DISABLE_WARN
+    aoti_torch_warn(
+        __func__,
+        __FILE__,
+        static_cast<uint32_t>(__LINE__),
+        (msg + error).c_str());
+#endif
+  }
+
+  // Before the graphs are captured again: swaps each of the graph's outputs
+  // for a view at the same address that doesn't own it, so their memory goes
+  // back to the pool. The graph keeps writing them there, and each replay
+  // clones them before any other graph of the pool runs.
+  void give_outputs_to_pool(Graph& graph) {
+    for (auto& output : graph.static_outputs) {
+      auto layout = layout_of(output);
+      void* data = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_get_data_ptr(output, &data));
+      AtenTensorHandle view = nullptr;
+      AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_create_tensor_from_blob(
+          data,
+          layout.dim,
+          layout.sizes,
+          layout.strides,
+          0,
+          layout.dtype,
+          aoti_torch_device_type_cuda(),
+          device_index_,
+          &view));
+      output = RAIIAtenTensorHandle(view);
+    }
+    // Their layouts pointed into the outputs given back.
+    graph.output_layouts.clear();
+    graph.separate_outputs.clear();
+    group_output_copies(graph);
   }
 
   void replay(
@@ -699,7 +938,7 @@ class CudaGraphManager {
     });
     OnExit cleanup([&] { delete_outputs(outputs, num_outputs); });
     copy_inputs(graph, inputs);
-    graph.graph.replay();
+    graph.graph->replay();
     auto clones = clone_outputs(graph);
     for (size_t i = 0; i < num_outputs; ++i) {
       if (graph.output_slots[i] != kNoOutput) {
@@ -728,6 +967,9 @@ class CudaGraphManager {
   };
   std::map<std::vector<int64_t>, Warmup> warmups_;
   std::map<std::vector<int64_t>, std::unique_ptr<Graph>> graphs_;
+  // The captures prepare_rerecord() made, by key, for apply_rerecord().
+  std::map<std::vector<int64_t>, std::unique_ptr<Graph>> rerecordings_;
+  uint64_t next_capture_order_ = 0;
 };
 
 } // namespace torch::aot_inductor

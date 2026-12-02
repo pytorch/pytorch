@@ -473,6 +473,82 @@ def run_profiled(fn):
     return result, launched
 
 
+def cuda_graph_api_calls(fn):
+    """Runs fn under the profiler; returns the CUDA graph runtime API calls
+    made meanwhile."""
+    activities = [torch.profiler.ProfilerActivity.CUDA]
+    with torch.profiler.profile(activities=activities) as prof:
+        fn()
+    return {e.name for e in prof.events() if e.name.startswith("cudaGraph")}
+
+
+class WeightSwapModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = torch.nn.Linear(16, 32)
+        self.weight = torch.nn.Parameter(torch.randn(32, 32))
+        self.scale = torch.nn.Parameter(torch.randn(32))
+
+    def forward(self, x):
+        # cuBLAS GEMMs read the linear's weight and weight * 2 + 1, which
+        # runtime constant folding computes once per constant buffer; a Triton
+        # kernel reads scale.
+        y = torch.relu(self.linear(x))
+        return (y @ (self.weight * 2 + 1)) * self.scale
+
+
+class WeightSwapHarness:
+    """Compiles WeightSwapModel for CUDA graphs, with a dynamic batch, and
+    lets each model instance capture a graph of each batch size."""
+
+    def __init__(self, test, num_models=1, options=None):
+        self.test = test
+        self.num_models = num_models
+        self.model = WeightSwapModel().to(test.device)
+        batch = torch.export.Dim("batch", min=1, max=1 << 20)
+        so_path = AOTIRunnerUtil.legacy_compile(
+            self.model,
+            (torch.randn(4, 16, device=test.device),),
+            options={"aot_inductor.cudagraphs": True, **(options or {})},
+            dynamic_shapes=({0: batch},),
+        )
+        self.runner = torch._C._aoti.AOTIModelContainerRunnerCuda(
+            so_path, num_models, test.device
+        )
+        state = dict(self.model.named_parameters())
+        self.names = {
+            name: fqn
+            for name, fqn in self.runner.get_constant_names_to_original_fqns().items()
+            if fqn in state
+        }
+        self.inputs = [torch.randn(n, 16, device=test.device) for n in (8, 4)]
+        for x in self.inputs:
+            self.capture(x)
+
+    def capture(self, x):
+        # Calls take turns on the instances: each warms up, then captures.
+        for _ in range(3 * self.num_models):
+            self.runner.run_with_lazy_cuda_graphs([x])
+            torch.cuda.synchronize()
+
+    def new_weights(self):
+        """Returns a WeightSwapModel with new random weights, and its weights
+        by the runner's constant names."""
+        eager = WeightSwapModel().to(self.test.device)
+        state = dict(eager.named_parameters())
+        return eager, {name: state[fqn].detach() for name, fqn in self.names.items()}
+
+    def check(self, eager):
+        """Each batch size replays a graph and matches eager."""
+        for x in self.inputs:
+            x.copy_(torch.randn_like(x))
+            (out,), launched = run_profiled(
+                lambda: self.runner.run_with_lazy_cuda_graphs([x])
+            )
+            self.test.assertTrue(launched)
+            self.test.assertEqual(out, eager(x))
+
+
 class AOTInductorTestsTemplate:
     @common_utils.decorateIf(
         skip_if_device(
@@ -12062,11 +12138,6 @@ class AOTInductorTestsTemplate:
                 runner.update_constant_buffer_from_blob(blob.name)
         with self.assertRaisesRegex(RuntimeError, msg):
             runner.run_const_fold(False)
-        # The inactive buffer can still be updated, but not swapped in.
-        weights = new_weights()
-        runner.update_constant_buffer(weights, True, False)
-        with self.assertRaisesRegex(RuntimeError, msg):
-            runner.swap_constant_buffer()
 
     @xfailIfROCm
     def test_aot_cudagraphs_run_on_several_instances(self):
@@ -12131,6 +12202,193 @@ class AOTInductorTestsTemplate:
             self.assertEqual(out, model(x))
             launches.append(launched)
         self.assertEqual(launches, [False, True, True])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_swap_constant_buffer(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        harness = WeightSwapHarness(self)
+        runner = harness.runner
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        harness.check(harness.model)
+        calls = cuda_graph_api_calls(runner.swap_constant_buffer)
+        # The graphs' executables are updated in place, not instantiated again.
+        self.assertTrue(any(c.startswith("cudaGraphExecUpdate") for c in calls))
+        self.assertFalse(any(c.startswith("cudaGraphInstantiate") for c in calls))
+        # No graph is captured again or warms up on the serving path.
+        harness.check(first)
+        runner.swap_constant_buffer()
+        harness.check(harness.model)
+        runner.swap_constant_buffer()
+        harness.check(first)
+        second, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        runner.swap_constant_buffer()
+        harness.check(second)
+        # The next update allocates new constants, at new addresses.
+        runner.free_inactive_constant_buffer()
+        with self.assertRaisesRegex(RuntimeError, "aren't set"):
+            runner.swap_constant_buffer()
+        harness.check(second)
+        third, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        runner.swap_constant_buffer()
+        harness.check(third)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_swap_constant_buffer_folds(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        options = {"aot_inductor.use_runtime_constant_folding": True}
+        harness = WeightSwapHarness(self, options=options)
+        runner = harness.runner
+        names = runner.get_constant_names_to_original_fqns()
+        self.assertTrue(any(n.startswith("_FOLDED_CONST_") for n in names))
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        runner.run_const_fold(True)
+        runner.swap_constant_buffer()
+        harness.check(first)
+        # The swap folds constants that weren't folded yet.
+        second, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        runner.swap_constant_buffer()
+        harness.check(second)
+        runner.swap_constant_buffer()
+        harness.check(first)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_swap_constant_buffer_replaces_refused_updates(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        harness = WeightSwapHarness(self)
+        runner = harness.runner
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        # As if every new capture's topology had changed.
+        env = {"AOTI_RUNTIME_CUDA_GRAPH_TESTING_REFUSE_UPDATES": "1"}
+        with patch.dict(os.environ, env):
+            calls = cuda_graph_api_calls(runner.swap_constant_buffer)
+        self.assertTrue(any(c.startswith("cudaGraphInstantiate") for c in calls))
+        harness.check(first)
+        runner.swap_constant_buffer()
+        harness.check(harness.model)
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_swap_constant_buffer_keeps_memory(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        harness = WeightSwapHarness(self)
+        runner = harness.runner
+        # Outputs too large for the graph pool's free memory.
+        x = torch.randn(1 << 18, 16, device=self.device)
+        harness.inputs.append(x)
+        harness.capture(x)
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        usage = []
+        for eager in [harness.model, first] * 4:
+            harness.check(eager)
+            torch.cuda.synchronize()
+            usage.append((torch.cuda.memory_allocated(), torch.cuda.memory_reserved()))
+            runner.swap_constant_buffer()
+        self.assertEqual(usage, [usage[0]] * len(usage))
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_swap_constant_buffer_while_replaying(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        harness = WeightSwapHarness(self, num_models=2)
+        runner = harness.runner
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        eagers = (harness.model, first)
+        errors = []
+        # The weights each replaying thread's outputs came from.
+        matched = [[], []]
+        started = threading.Barrier(3)
+        stop = threading.Event()
+        swaps = 0
+
+        def replay(thread):
+            try:
+                inputs = [torch.empty_like(x) for x in harness.inputs]
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    started.wait(timeout=60)
+                    while not stop.is_set():
+                        for x in inputs:
+                            x.copy_(torch.randn_like(x))
+                            (out,) = runner.run_with_lazy_cuda_graphs([x])
+                            # Each output comes from one set of weights.
+                            matches = [
+                                w
+                                for w, eager in enumerate(eagers)
+                                if torch.allclose(out, eager(x), atol=1e-4, rtol=1e-4)
+                            ]
+                            self.assertEqual(len(matches), 1)
+                            matched[thread].append(matches[0])
+            except Exception as e:
+                errors.append(e)
+                stop.set()
+
+        def swap():
+            nonlocal swaps
+            # On a thread that hasn't run the model yet.
+            try:
+                started.wait(timeout=60)
+                for _ in range(10):
+                    # Both threads keep replaying, and replay twice more
+                    # before the next swap.
+                    targets = [len(m) + 2 for m in matched]
+                    while not stop.is_set() and any(
+                        len(m) < t for m, t in zip(matched, targets)
+                    ):
+                        stop.wait(0.001)
+                    runner.swap_constant_buffer()
+                    swaps += 1
+            except Exception as e:
+                errors.append(e)
+            finally:
+                stop.set()
+
+        threads = [
+            threading.Thread(target=replay, args=(i,), daemon=True) for i in range(2)
+        ]
+        threads.append(threading.Thread(target=swap, daemon=True))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=300)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        if errors:
+            raise errors[0]
+        self.assertTrue(all(0 in m and 1 in m for m in matched))
+        harness.check(eagers[swaps % 2])
+
+    @xfailIfROCm
+    def test_aot_cudagraphs_failed_swap_keeps_old_constants(self):
+        if self.device != "cuda":
+            raise unittest.SkipTest("requires CUDA")
+        harness = WeightSwapHarness(self, num_models=2)
+        runner = harness.runner
+        first, weights = harness.new_weights()
+        runner.update_constant_buffer(weights, True, False)
+        torch.cuda.synchronize()
+        allocated = torch.cuda.memory_allocated()
+        # Each instance's second graph fails to capture again.
+        env = {"AOTI_RUNTIME_CUDA_GRAPH_TESTING_FAIL_RERECORDS": "1"}
+        with patch.dict(os.environ, env):
+            with self.assertRaisesRegex(RuntimeError, "re-record failed"):
+                runner.swap_constant_buffer()
+        # The captures made before the failure are gone.
+        torch.cuda.synchronize()
+        self.assertLessEqual(torch.cuda.memory_allocated(), allocated)
+        for _ in range(2):
+            harness.check(harness.model)
+        runner.swap_constant_buffer()
+        for _ in range(2):
+            harness.check(first)
 
     @xfailIfROCm
     @unittest.skipIf(
