@@ -37,10 +37,15 @@ from __future__ import annotations
 import bisect
 import contextlib
 import dataclasses
+import functools
 import gc
+import warnings
 from typing import Any, TYPE_CHECKING
 
 import torch
+from torch._vendor.packaging.version import Version
+
+from . import _utils as _cuda_utils
 
 
 if TYPE_CHECKING:
@@ -52,6 +57,155 @@ __all__ = ["MemoryPlannedGraph"]
 # cudaMalloc's alignment guarantee, so placed tensors keep every alignment property
 # (e.g. what cuBLASLt picks kernels by) that code can assume of a fresh allocation
 _ALIGNMENT = 256
+
+
+# CUDA driver calls, through cuda.bindings (cuda-python). Addresses, handles,
+# streams, graphs and graph nodes are passed as integers.
+
+
+@functools.cache
+def _bindings_error() -> str | None:
+    version = _cuda_utils._cuda_bindings_version
+    if not _cuda_utils._HAS_CUDA_BINDINGS or version is None:
+        return (
+            "MemoryPlannedGraph requires the cuda-bindings package (cuda-python), "
+            "e.g. `pip install cuda-bindings`"
+        )
+    if (13, 0) <= Version(version).release[:2] < (13, 3):
+        return (
+            f"MemoryPlannedGraph requires cuda-bindings 12.x or >= 13.3, found "
+            f"{version}: 13.0 to 13.2 return corrupt graph edge data"
+        )
+    return None
+
+
+def _driver() -> Any:
+    error = _bindings_error()
+    if error is not None:
+        raise RuntimeError(error)
+    return _cuda_utils._cuda_bindings_driver
+
+
+_check = _cuda_utils._check_cuda_bindings_driver
+
+
+def _device_memory(device: int) -> Any:
+    # pinned device memory on `device`, not exportable (NCCL cannot register it)
+    drv = _driver()
+    prop = drv.CUmemAllocationProp()
+    prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = device
+    return prop
+
+
+def _vmm_granularity(device: int) -> int:
+    drv = _driver()
+    flag = drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+    return int(_check(drv.cuMemGetAllocationGranularity(_device_memory(device), flag)))
+
+
+def _vmm_create(nbytes: int, device: int) -> int:
+    return int(_check(_driver().cuMemCreate(nbytes, _device_memory(device), 0)))
+
+
+def _vmm_address_reserve(nbytes: int) -> int:
+    return int(_check(_driver().cuMemAddressReserve(nbytes, 0, 0, 0)))
+
+
+def _vmm_map(ptr: int, nbytes: int, handle: int) -> None:
+    _check(_driver().cuMemMap(ptr, nbytes, 0, handle, 0))
+
+
+def _vmm_set_access(ptr: int, nbytes: int, device: int) -> None:
+    # read-write access from `device`
+    drv = _driver()
+    access = drv.CUmemAccessDesc()
+    access.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    access.location.id = device
+    access.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    _check(drv.cuMemSetAccess(ptr, nbytes, [access], 1))
+
+
+# The releases warn instead of raising: they run on cleanup paths.
+
+
+def _check_warn(result: Any) -> None:
+    try:
+        _check(result)
+    except RuntimeError as e:
+        warnings.warn(str(e), stacklevel=3)
+
+
+def _vmm_unmap(ptr: int, nbytes: int) -> None:
+    _check_warn(_driver().cuMemUnmap(ptr, nbytes))
+
+
+def _vmm_address_free(ptr: int, nbytes: int) -> None:
+    _check_warn(_driver().cuMemAddressFree(ptr, nbytes))
+
+
+def _vmm_release(handle: int) -> None:
+    _check_warn(_driver().cuMemRelease(handle))
+
+
+# Only full dependencies order: a kernel that depends on another
+# programmatically (PDL) may start, and finish, before it. The queries with
+# edge data are the base names in cuda-bindings 13 and _v3/_v2 in 12.x.
+
+
+def _full(drv: Any, edges: Any, num: int) -> list[bool]:
+    default = drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT
+    # (from_port 0: CU_GRAPH_KERNEL_NODE_PORT_DEFAULT)
+    return [e.type == default and e.from_port == 0 for e in edges[:num]]
+
+
+def _stream_capture_info(stream: int, *, ordering_only: bool = False) -> list[int]:
+    """The nodes that work issued next on ``stream`` would depend on (only
+    those it would fully depend on if ``ordering_only``); ``[]`` if it is not
+    being captured."""
+    drv = _driver()
+    get = getattr(drv, "cuStreamGetCaptureInfo_v3", drv.cuStreamGetCaptureInfo)
+    status, _, _, deps, edges, num = _check(get(stream))
+    if status != drv.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+        return []
+    if ordering_only and edges:  # (no edge data: all full)
+        return [int(d) for d, f in zip(deps[:num], _full(drv, edges, num)) if f]
+    return [int(d) for d in deps[:num]]
+
+
+def _graph_edges(graph: int, num: int) -> Any:
+    drv = _driver()
+    return _check(getattr(drv, "cuGraphGetEdges_v2", drv.cuGraphGetEdges)(graph, num))
+
+
+def _graph_size(graph: int) -> tuple[int, int]:
+    """The numbers of nodes and edges (of any type) of ``graph``."""
+    _, num_nodes = _check(_driver().cuGraphGetNodes(graph, 0))
+    *_, num_edges = _graph_edges(graph, 0)
+    return int(num_nodes), int(num_edges)
+
+
+def _graph_topology(
+    graph: int,
+) -> tuple[list[int], list[tuple[int, int]], list[tuple[int, int]]]:
+    """The nodes of ``graph``, its full-dependency edges and its other
+    (programmatic) edges; edges are pairs of nodes."""
+    drv = _driver()
+    num_nodes, num_edges = _graph_size(graph)
+    nodes: list[int] = []
+    edges: list[tuple[int, int]] = []
+    weak_edges: list[tuple[int, int]] = []
+    if num_nodes:  # (non-null arrays with a count of 0 are rejected)
+        found, num_nodes = _check(drv.cuGraphGetNodes(graph, num_nodes))
+        nodes = [int(n) for n in found[:num_nodes]]
+    if num_edges:
+        src, dst, data, num_edges = _graph_edges(graph, num_edges)
+        for a, b, f in zip(
+            src[:num_edges], dst[:num_edges], _full(drv, data, num_edges)
+        ):
+            (edges if f else weak_edges).append((int(a), int(b)))
+    return nodes, edges, weak_edges
 
 
 def _python_allocator(
@@ -135,7 +289,7 @@ class _Recorder:
         self._released = False
 
     def alloc(self, size: int, device: int, stream: int) -> int:
-        frontier = torch._C._cuda_streamCaptureInfo(stream)
+        frontier = _stream_capture_info(stream, ordering_only=True)
         aligned = (size + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
         if self._top + aligned > self._end:
             self._reserve(
@@ -162,22 +316,21 @@ class _Recorder:
         return ptr
 
     def _reserve(self, nbytes: int, device: int) -> None:
-        C = torch._C
         if not self._scratch:
-            self._granularity = C._cuda_vmmGranularity(device)
+            self._granularity = _vmm_granularity(device)
             for n in (self._SCRATCH, self._granularity):
-                self._scratch[n] = C._cuda_vmmCreate(n, device)
+                self._scratch[n] = _vmm_create(n, device)
         g = self._granularity
         nbytes = (nbytes + g - 1) // g * g
-        base = C._cuda_vmmAddressReserve(nbytes)
+        base = _vmm_address_reserve(nbytes)
         self._reserved.append((base, nbytes))
         offset = 0
         while offset < nbytes:
             n = self._SCRATCH if nbytes - offset >= self._SCRATCH else g
-            C._cuda_vmmMap(base + offset, n, self._scratch[n])
+            _vmm_map(base + offset, n, self._scratch[n])
             self._mapped.append((base + offset, n))
             offset += n
-        C._cuda_vmmSetAccess(base, nbytes, device)
+        _vmm_set_access(base, nbytes, device)
         self._top, self._end = base, base + nbytes
 
     def free(self, ptr: int, size: int, device: int, stream: int) -> None:
@@ -189,7 +342,7 @@ class _Recorder:
                 frontier = [
                     h
                     for s in {a.stream} | a.used_streams
-                    for h in torch._C._cuda_streamCaptureInfo(s)
+                    for h in _stream_capture_info(s)
                 ]
                 a.free_time, self._time = self._time, self._time + 1
                 a.free_nodes, a.free_width = frontier, len(frontier)
@@ -202,9 +355,15 @@ class _Recorder:
         if index is not None:
             self.allocations[index].used_streams.add(stream)
 
-    def end(self, nodes: list[int], edges: list[tuple[int, int]]) -> None:
+    def end(
+        self,
+        nodes: list[int],
+        edges: list[tuple[int, int]],
+        weak_edges: list[tuple[int, int]],
+    ) -> None:
         """Ends the recording and turns the frontiers into node indices of the
-        captured graph."""
+        captured graph. ``edges`` are its full dependencies, ``weak_edges`` its
+        others (programmatic), which do not order."""
         self._recording = False
         index = {h: i for i, h in enumerate(nodes)}
         self.num_nodes = len(nodes)
@@ -220,6 +379,51 @@ class _Recorder:
                 a.free_time, a.free_nodes, a.free_width = None, [], 0
             a.alloc_nodes = [index[h] for h in a.alloc_nodes]
             a.free_nodes = [index[h] for h in a.free_nodes]
+        if weak_edges:
+            self._add_weak_sources([(index[a], index[b]) for a, b in weak_edges])
+
+    def _add_weak_sources(self, weak_edges: list[tuple[int, int]]) -> None:
+        # A node may finish before one it depends on programmatically, so a
+        # free frontier's nodes finishing does not mean that every node before
+        # the free has: add to each free frontier the source u of every weak
+        # edge u -> v with v in (or an ancestor of) the frontier. The full
+        # edges then order the remaining nodes before the free.
+        n = self.num_nodes
+        preds: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+        succs: list[list[int]] = [[] for _ in range(n)]
+        sources: list[int] = []
+        bit: dict[int, int] = {}
+        for a, b in self.edges:
+            preds[b].append((a, 0))
+            succs[a].append(b)
+        for a, b in weak_edges:
+            if a not in bit:
+                bit[a] = 1 << len(sources)
+                sources.append(a)
+            preds[b].append((a, bit[a]))
+            succs[a].append(b)
+        # reached[v]: (bits of) the sources of weak edges into v or its
+        # ancestors, in topological order
+        reached = [0] * n
+        indegree = [len(p) for p in preds]
+        ready = [v for v in range(n) if not indegree[v]]
+        while ready:
+            v = ready.pop()
+            for p, b in preds[v]:
+                reached[v] |= reached[p] | b
+            for w in succs[v]:
+                indegree[w] -= 1
+                if not indegree[w]:
+                    ready.append(w)
+        for a in self.allocations:
+            mask = 0
+            for v in a.free_nodes:
+                mask |= reached[v]
+            if mask:
+                nodes = set(a.free_nodes)
+                a.free_nodes += [
+                    u for k, u in enumerate(sources) if mask >> k & 1 and u not in nodes
+                ]
 
     def release(self) -> None:
         self._released = True
@@ -227,13 +431,12 @@ class _Recorder:
 
     def _maybe_release(self) -> None:
         if self._released and not self._live:
-            C = torch._C
             for ptr, nbytes in self._mapped:
-                C._cuda_vmmUnmap(ptr, nbytes)
+                _vmm_unmap(ptr, nbytes)
             for base, nbytes in self._reserved:
-                C._cuda_vmmAddressFree(base, nbytes)
+                _vmm_address_free(base, nbytes)
             for handle in self._scratch.values():
-                C._cuda_vmmRelease(handle)
+                _vmm_release(handle)
             self._mapped.clear()
             self._reserved.clear()
             self._scratch.clear()
@@ -300,7 +503,7 @@ class _Placer:
             self._next_free += 1
 
     def alloc(self, size: int, device: int, stream: int) -> int:
-        width = len(torch._C._cuda_streamCaptureInfo(stream))
+        width = len(_stream_capture_info(stream, ordering_only=True))
         k = self.count
         stream_id = self._stream_ids.setdefault(stream, len(self._stream_ids))
         if k >= len(self.allocations) or (
@@ -341,9 +544,7 @@ class _Placer:
                 a = self.allocations[k]
                 streams = self._streams.pop(k)
                 if a.free_time is not None and self._mismatch is None:
-                    width = sum(
-                        len(torch._C._cuda_streamCaptureInfo(s)) for s in streams
-                    )
+                    width = sum(len(_stream_capture_info(s)) for s in streams)
                     if width != a.free_width:
                         # (an exception would be lost in the free callback)
                         self._mismatch = (
@@ -541,10 +742,10 @@ class MemoryPlannedGraph:
             # (tensors live after the capture carry the allocator, which holds
             # the recorder; the recorder must not hold the allocator in turn)
             del allocator
-            nodes, edges = torch._C._cuda_graphTopology(graph.raw_cuda_graph())
+            nodes, edges, weak_edges = _graph_topology(graph.raw_cuda_graph())
             del graph  # the recording graph is discarded
-            recorder.end(nodes, edges)
-            self._topology = (len(nodes), len(edges))
+            recorder.end(nodes, edges, weak_edges)
+            self._topology = (len(nodes), len(edges) + len(weak_edges))
             offsets, memory = _plan(recorder)
             placer = _Placer(recorder.allocations, offsets, memory)
         except BaseException:
@@ -582,7 +783,7 @@ class MemoryPlannedGraph:
                 del allocator
                 # (counts only: fetching the placed graph's nodes and edges took
                 # 0.25-0.36 s for an 8B FSDP step, 2 ms for its recording)
-                size = torch._C._cuda_graphSize(graph.raw_cuda_graph())
+                size = _graph_size(graph.raw_cuda_graph())
                 if size != self._topology:
                     raise RuntimeError(
                         f"MemoryPlannedGraph: the second capture has {size[0]} "
