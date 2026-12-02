@@ -978,6 +978,90 @@ class CondTests(TestCase):
             dynamic=True,
         )
 
+    # Not @requires_gpu: the double offset is a lowering bug reproducible on CPU.
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    def test_cond_branch_output_view_offset(self, device):
+        # A branch may return a view whose storage offset is not zero. The
+        # MultiOutput of the switch is that returned tensor itself, whose data
+        # pointer already starts at the view, so carrying the view offset into
+        # the outer layout shifts every later access twice and reads past the
+        # end of the buffer. _run_test runs both predicates and rejects mutated
+        # inputs, so the sigmoid and subtraction branches execute too.
+        def fn(pred, x, y):
+            out = torch.cond(
+                pred,
+                lambda a, b: torch.tanh(a + b)[4:],
+                lambda a, b: torch.sigmoid(a + b)[4:],
+                (x, y),
+            )
+            return out * 2
+
+        self._run_test(fn, (torch.randn(8, 8), torch.randn(8, 8)), device)
+
+        # a view with zero offset but transposed strides must stay correct too
+        def fn_t(pred, x, y):
+            out = torch.cond(
+                pred,
+                lambda a, b: (a + b).t(),
+                lambda a, b: (a - b).t(),
+                (x, y),
+            )
+            return out * 2
+
+        self._run_test(fn_t, (torch.randn(8, 8), torch.randn(8, 8)), device)
+
+        # an unaligned slice is a second concern: the outer MultiOutput must be
+        # registered as unaligned or the runtime alignment assert rejects it
+        def fn_unaligned(pred, x, y):
+            out = torch.cond(
+                pred,
+                lambda a, b: (a + b)[1:],
+                lambda a, b: (a - b)[1:],
+                (x, y),
+            )
+            return out * 2
+
+        self._run_test(fn_unaligned, (torch.randn(8, 3), torch.randn(8, 3)), device)
+
+
+class InvokeSubgraphTests(TestCase):
+    # Not @requires_gpu: the double offset is a lowering bug reproducible on CPU.
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    def test_nested_region_output_view_offset(self, device):
+        # Same double offset for a nested compile region: the region returns the
+        # view, so the outer graph must not offset it again.
+        a = torch.randn(8, 8, device=device)
+        b = torch.randn(8, 8, device=device)
+
+        @torch.compiler.nested_compile_region
+        def region(x, y):
+            return torch.tanh(x + y)[4:]
+
+        def fn(x, y):
+            with torch.no_grad():
+                return region(x, y) * 2, region(y, x) * 3
+
+        eager = fn(a, b)
+        compiled = torch.compile(fn, fullgraph=True)(a, b)
+        self.assertEqual(eager, compiled)
+
+        # the region output can also be an unaligned slice; it must be
+        # registered as unaligned rather than treated as a 16-byte aligned base
+        @torch.compiler.nested_compile_region
+        def region_unaligned(x, y):
+            return (x + y)[:, 1:]
+
+        def fn_unaligned(x, y):
+            with torch.no_grad():
+                return region_unaligned(x, y) * 2
+
+        a3 = torch.randn(8, 5, device=device)
+        b3 = torch.randn(8, 5, device=device)
+        self.assertEqual(
+            fn_unaligned(a3, b3),
+            torch.compile(fn_unaligned, fullgraph=True)(a3, b3),
+        )
+
 
 class WhileLoopModels:
     class Simple(torch.nn.Module):
@@ -2867,6 +2951,7 @@ instantiate_parametrized_tests(AssociativeScanTests)
 instantiate_parametrized_tests(ScanTests)
 instantiate_parametrized_tests(MapTests)
 instantiate_parametrized_tests(SwitchTests)
+instantiate_parametrized_tests(InvokeSubgraphTests)
 
 
 # CondTests cases that fail under the cpp wrapper: both declare an unbacked SymInt
