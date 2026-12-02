@@ -720,6 +720,47 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         )
         self.assertEqual(out.shape, (global_bs * slen, dim))
 
+    def test_strided_shard_to_replicate(self):
+        # Gathering a _StridedShard needs only the padded chunk size. Reading
+        # it must not materialize rank 0's offsets, whose unbacked SymInts never
+        # reach the graph outputs.
+        dist.destroy_process_group()
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=4)
+
+        def make_fn(mesh, src):
+            def fn(local):
+                dt = DTensor.from_local(
+                    local, mesh, src, shape=(12, 4), stride=(4, 1), run_check=False
+                )
+                return dt.redistribute(mesh, (Replicate(),) * mesh.ndim).to_local()
+
+            return fn
+
+        mesh_1d = init_device_mesh(self.device_type, (4,))
+        mesh_2d = init_device_mesh(self.device_type, (2, 2))
+        for fn, local_rows in (
+            (make_fn(mesh_1d, (_StridedShard(0, split_factor=2),)), 4),
+            (make_fn(mesh_2d, (_StridedShard(0, split_factor=3), Replicate())), 6),
+        ):
+            torch._dynamo.reset()
+            compiled_fn = torch.compile(fn, backend="aot_eager", fullgraph=True)
+            self.assertEqual(
+                compiled_fn(torch.randn(local_rows, 4, device=self.device_type)).shape,
+                (12, 4),
+            )
+
+        # The user-facing path: view(-1) of a Shard(1) DTensor with 3 rows gives
+        # _StridedShard(0, sf=3), and gathering it hit the same failure.
+        def view_fn(local):
+            dt = DTensor.from_local(local, mesh_1d, (Shard(1),), run_check=False)
+            return dt.view(-1).redistribute(mesh_1d, (Replicate(),)).to_local()
+
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(view_fn, backend="aot_eager", fullgraph=True)
+        self.assertEqual(
+            compiled_fn(torch.randn(3, 4, device=self.device_type)).shape, (48,)
+        )
+
     def test_strided_shard_not_shard_order_redistribute(self):
         # _StridedShard(0, sf=3) is not a shard order on a 2x2 mesh, so the greedy
         # planner computes mesh dim 1's logical shape from it. That must neither
