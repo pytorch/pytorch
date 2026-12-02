@@ -163,8 +163,9 @@ class Storage(Protocol):
     descriptor carries the unguessable secret of a live storage registration on
     the transport that created it. Backends must use the secret to select the
     local registration, take the target, memory type and bounds only from that
-    registration, and reject every ``"FILE"``, ``"OBJ"`` or ``"BLOCK"``
-    descriptor without a live local secret. Storage descriptors name the
+    registration, and reject with ``ValueError`` every ``"FILE"``, ``"OBJ"`` or
+    ``"BLOCK"`` descriptor without a live local secret, including stale or
+    foreign ones. Storage descriptors name the
     registering transport as their peer. Only a descriptor whose secret selects
     a live local registration is exempt from the connected-peer check; other
     descriptors naming the local peer are not. Descriptors are bearer tokens:
@@ -226,7 +227,9 @@ class Transport(ABC):
     Messages are not duplicated or ordered with each other or with unrelated
     transfers. A successful send does not guarantee delivery: backends may drop
     messages a receiver leaves undrained (see each backend). Peer ids are
-    asserted by the sender, not authenticated.
+    asserted by the sender, not authenticated. Storage transfers reject
+    notifications with ``ValueError``, even on backends without notification
+    support.
     """
 
     def __init__(self, device: torch.device | str | None = None) -> None:
@@ -262,7 +265,8 @@ class Transport(ABC):
         Connecting to additional peers keeps existing connections; reconnecting
         with the same connection bytes is a no-op. There is no per-peer
         disconnect; ``close`` releases all peers. Transfers to descriptors naming
-        an unconnected peer raise ``ValueError``; storage descriptors are exempt.
+        an unconnected peer raise ``ValueError``; storage descriptors whose secret
+        selects a live local storage registration are exempt.
 
         Peers are addressed by opaque connection bytes; ``connect_rank``
         exchanges them through a Store by rank.
@@ -495,7 +499,8 @@ class Transport(ABC):
         including stream transfers, which the transport does not track, and do
         not replay CUDA graphs that captured them afterwards; a stream or graph
         transfer that runs after unregistration fails and terminates the
-        process. The storage and its descriptors become invalid. Repeating
+        process. The storage and its descriptors become invalid; later
+        transfers to them raise ``ValueError``. Repeating
         unregistration on the same handle is a no-op while open. Backends raise
         ``RuntimeError`` while tracked transfers using the storage are pending.
         Backends without storage support raise ``NotImplementedError``.
