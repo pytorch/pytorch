@@ -3224,11 +3224,12 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
 
 
 def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
-    """Rank-3 analogue of _xpu_descriptor_operands_compatible; batch stride offsets
-    the base."""
+    """Rank-3 analogue of _xpu_descriptor_operands_compatible: each batch is loaded
+    through a rank-2 descriptor whose base is offset by the batch stride."""
     from .virtualized import V
 
     sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
     conditions = []
     for mat in matrices:
         strides = mat.get_stride()
@@ -3242,8 +3243,8 @@ def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
         )
         conditions.append(sympy.Eq(inner, 1))
         itemsize = mat.get_dtype().itemsize
-        # The batch stride is a byte pitch of the rank-3 descriptor too, so it has
-        # to be 16-byte aligned exactly like the two inner ones.
+        # The batch stride moves each batch's descriptor base, which must stay
+        # 16-byte aligned like the row pitch and the offset.
         for nbytes in (
             outer * itemsize,
             strides[0] * itemsize,
@@ -3254,13 +3255,14 @@ def _xpu_bmm_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
             conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
 
     if not _descriptor_shapes_fit_in_int32(
-        [mat.get_size()[1:] for mat in matrices], add_guards=True
+        [mat.get_size()[1:] for mat in matrices], add_guards=not aot_mode
     ):
         return False
     condition = sympy.And(*conditions)
-    return sizevars.statically_known_true(condition) or sizevars.guard_or_false(
-        condition
-    )
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_xpu_bmm_template(mat1: IRNode, mat2: IRNode, *, layout: Layout) -> bool:

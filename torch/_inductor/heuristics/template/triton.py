@@ -5252,6 +5252,8 @@ class XPUDescriptorBMMTemplateConfigMixin(MMTemplateConfigMixin):
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
         flags = _xpu_bmm_descriptor_row_major(kernel_inputs)
         if flags is None:
             return
@@ -5336,6 +5338,22 @@ class XPUNonPersistentBMMTemplateConfigHeuristic(
     def _num_sms(self) -> int:
         # Above any reachable tile count, so the grid has one work-group per tile.
         return 2**30
+
+
+@register_template_heuristic(xpu_persistent_bmm_template.uid, "xpu", op_name="baddbmm")
+class XPUBaddbmmPersistentBMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUPersistentBMMTemplateConfigHeuristic
+):
+    """Baddbmm specific mixin for the XPU persistent bmm template"""
+
+
+@register_template_heuristic(
+    xpu_non_persistent_bmm_template.uid, "xpu", op_name="baddbmm"
+)
+class XPUBaddbmmNonPersistentBMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUNonPersistentBMMTemplateConfigHeuristic
+):
+    """Baddbmm specific mixin for the XPU non-persistent bmm template"""
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")
