@@ -813,9 +813,13 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
         self.aotautograd_guards: list[GuardEnvExpr] = []
         self.skip_install: bool = False
         self.current_guard_label: str | None = None
+        # Monotonic entry history, intentionally not restored with checkpoints.
+        # Reusable regions compare it before and after tracing their bodies.
+        self.guard_context_enter_count: int = 0
 
     @contextlib.contextmanager
     def guard_label(self, label: str | None) -> Generator[None, None, None]:
+        self.guard_context_enter_count += 1
         old = self.current_guard_label
         self.current_guard_label = label
         try:
@@ -844,7 +848,7 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
         if not isinstance(state, GuardsCheckpointState):
             raise AssertionError(f"expected GuardsCheckpointState, got {type(state)}")
         self.dynamo_guards = GuardsSet(
-            state.dynamo_guards, guard_labels=state.guard_labels
+            state.dynamo_guards.copy(), guard_labels=state.guard_labels
         )
         self.current_guard_label = state.current_guard_label
 
@@ -1123,6 +1127,11 @@ class _TLSStorage(threading.local):
 
 
 _TLS = _TLSStorage()
+
+
+def get_pending_guard_label() -> str | None:
+    return _TLS.pending_guard_label
+
 
 """
 TracingContext is the source of truth for all currently accumulated information
