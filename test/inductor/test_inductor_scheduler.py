@@ -13,12 +13,15 @@ import torch._inductor.ir as ir
 import torch._inductor.memory as inductor_memory
 import torch._inductor.metrics as metrics
 import torch.utils.flop_counter
+from torch._dynamo.source import LocalSource
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.common import CSEVariable
 from torch._inductor.codegen.simd import (
     _GroupedReductionLayout,
     _PointwiseRemapHandler,
     _SubParentValueResolver,
+    CandidateTiling,
+    SIMDKernel,
     SIMDScheduling,
     tile_fits_reduction_epilogue,
 )
@@ -58,6 +61,7 @@ from torch._inductor.utils import (
     snode_args_kwargs,
 )
 from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing._internal.common_cuda import SM70OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -68,6 +72,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfMPS,
@@ -130,6 +135,269 @@ def _test_cases(device, dtype):
         (composite_relu, [T(5, 4), T(4, 3)], {}),
     ]
     return test_cases
+
+
+@instantiate_parametrized_tests
+class TestUnbackedTiling(TestCase):
+    def _shape_env(self, unbacked, minimum=2, hint=1843):
+        env = ShapeEnv()
+        if unbacked:
+            rows_symint = env.create_unbacked_symint()
+            rows = rows_symint.node.expr
+            env._set_unbacked_var_to_hint_override(rows_symint, hint)
+        else:
+            rows = env.create_symbol(hint, LocalSource("rows"), DimDynamic.DYNAMIC)
+        env.constrain_symbol_range(rows, minimum, 2046)
+        return env, rows
+
+    def _select_3d_tiling(self, numel, first, second, /, *, reverse):
+        node = Mock(spec=SchedulerNode)
+        node.node = Mock()
+        node.get_ranges.return_value = ([numel], [])
+        if reverse:
+            first, second = second, first
+        candidates = [
+            CandidateTiling(first, 2, "first"),
+            CandidateTiling(second, 1, "second"),
+        ]
+        with (
+            inductor_config.patch(
+                {
+                    "triton.max_tiles": 3,
+                    "triton.coalesce_tiling_analysis": False,
+                    "triton.prefer_nd_tiling": False,
+                }
+            ),
+            patch.object(SIMDScheduling, "candidate_tilings", return_value=candidates),
+        ):
+            return SIMDScheduling.select_tiling_with_memory([node], numel)
+
+    @parametrize("pointwise,reduction", (([8], []), ([], [8]), ([8], [16])))
+    def test_trivial_tiling_does_not_require_graph_context(self, pointwise, reduction):
+        from torch._inductor.virtualized import NullHandler
+
+        node = Mock()
+        node.get_ranges.return_value = (pointwise, reduction)
+        node.pointwise_or_reduction_read_writes.side_effect = AssertionError(
+            "unexpected tiling analysis"
+        )
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        with V.set_graph_handler(NullHandler()):
+            self.assertEqual(
+                SIMDScheduling.candidate_tilings(
+                    node, sympy.prod(pointwise), sympy.prod(reduction)
+                ),
+                [],
+            )
+
+    def test_candidate_tilings_match_without_guards(self):
+        import torch.fx.experimental._config as fx_config
+
+        # Match the size-oblivious, guardless contract used by the model replay.
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        results = []
+        for unbacked in (False, True):
+            env, rows = self._shape_env(unbacked)
+            p0, p1, p2 = sympy.symbols("p0 p1 p2", integer=True)
+            ranges = (rows, sympy.Integer(128), sympy.Integer(609))
+            variables = (p0, p1, p2)
+            rw = ReadWrites(
+                OrderedSet(
+                    [MemoryDep("input", 77952 * p0 + p1 + 128 * p2, variables, ranges)]
+                ),
+                OrderedSet(
+                    [MemoryDep("output", 77952 * p0 + 609 * p1 + p2, variables, ranges)]
+                ),
+                OrderedSet(),
+                list(variables),
+                dict(zip(variables, ranges)),
+            )
+            node = Mock()
+            node.get_ranges.return_value = (list(ranges), [])
+            node.pointwise_or_reduction_read_writes.return_value = rw
+            graph = Mock(sizevars=SizeVarAllocator(env), removed_buffers=OrderedSet())
+            assertions = sum(len(v) for v in env.deferred_runtime_asserts.values())
+            guards = len(env.guards)
+            with (
+                fx_config.patch(backed_size_oblivious=True),
+                V.set_graph_handler(graph),
+            ):
+                SIMDScheduling.candidate_tilings.cache_clear()
+                candidates = SIMDScheduling.candidate_tilings(
+                    node, 77952 * rows, sympy.S.One
+                )
+            canonical = sympy.Symbol("rows")
+            results.append(
+                [
+                    (
+                        {
+                            k: sympy.sympify(v).xreplace({rows: canonical})
+                            for k, v in c.tiling.items()
+                        },
+                        c.score,
+                    )
+                    for c in candidates
+                ]
+            )
+            self.assertEqual(len(env.guards), guards)
+            self.assertEqual(
+                sum(len(v) for v in env.deferred_runtime_asserts.values()), assertions
+            )
+            SIMDScheduling.candidate_tilings.cache_clear()
+        self.assertEqual(results[0], results[1])
+        self.assertIn(
+            {"y": 128 * canonical, "x": 609, "r0_": 1}, [t for t, _ in results[1]]
+        )
+
+    def test_equal_hints_do_not_establish_compatibility(self):
+        from torch._inductor.codegen.simd import SIMDKernel
+
+        env, rows = self._shape_env(True)
+        other = env.create_unbacked_symint().node.expr
+        env.var_to_hint_override[other] = 1843
+        env.var_to_range[other] = ValueRanges(2, 2046)
+        graph = Mock(sizevars=SizeVarAllocator(env))
+        with V.set_graph_handler(graph):
+            self.assertFalse(
+                SIMDKernel.is_compatible([128 * rows, 609, 1], [[128 * other, 609], []])
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("hint", (0, 1))
+    def test_zero_one_hints_do_not_prefer_good_size(self, hint):
+        from torch._inductor.codegen.simd import CandidateTiling
+
+        env, rows = self._shape_env(True, minimum=0, hint=hint)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            self.assertFalse(CandidateTiling.is_good_size(rows))
+        self.assertEqual(env.guards, [])
+
+    @parametrize("reverse", (False, True))
+    @parametrize("minimum", (-1, 0))
+    @parametrize("extra_hint", (0, 2))
+    def test_three_dimensional_orientation_does_not_require_static_order(
+        self, reverse, minimum, extra_hint
+    ):
+        env, rows = self._shape_env(True)
+        extra_symint = env.create_unbacked_symint()
+        extra = extra_symint.node.expr
+        env.constrain_symbol_range(extra, minimum, 4)
+        env._set_unbacked_var_to_hint_override(extra_symint, extra_hint)
+        factor = extra + 1
+        sizevars = SizeVarAllocator(env)
+        graph = Mock(sizevars=sizevars)
+        numel = 609 * rows * factor
+        first = SIMDScheduling.create_tiling([rows * factor, 609], [sympy.S.One])
+        second = SIMDScheduling.create_tiling([rows, 609 * factor], [sympy.S.One])
+        with V.set_graph_handler(graph):
+            self.assertFalse(sizevars.statically_known_gt(rows * factor, rows))
+            self.assertFalse(sizevars.statically_known_lt(rows * factor, rows))
+            self.assertTrue(sizevars.statically_known_multiple_of(rows * factor, rows))
+            selection = self._select_3d_tiling(numel, first, second, reverse=reverse)
+            if minimum == 0 and extra_hint != 0:
+                self.assertEqual(
+                    selection.tiling, {"z0_": 609, "y": factor, "x": rows, "r0_": 1}
+                )
+                _, getters = SIMDKernel._split_iteration_ranges(
+                    list(selection.tiling.values()), [[numel], []]
+                )
+                z, y, x = sympy.symbols("z y x", integer=True)
+                flattened = getters[0][0]([z, y, x])
+                self.assertEqual(
+                    sympy.expand(flattened), sympy.expand((z * factor + y) * rows + x)
+                )
+                self.assertEqual(
+                    sympy.expand(flattened.xreplace({extra: 0, y: 0})), z * rows + x
+                )
+            else:
+                self.assertNotIn("z0_", selection.tiling)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    @parametrize("unbacked", (False, True))
+    @parametrize("reverse", (False, True))
+    @parametrize(
+        "case",
+        (
+            "related",
+            "equal",
+            "nondivisible",
+            "independent_equal_hint",
+            "independent_distinct_hint",
+            "independent_unhinted",
+        ),
+    )
+    def test_three_dimensional_combination_requires_proof(
+        self, unbacked, reverse, case
+    ):
+        env, rows = self._shape_env(unbacked)
+        other_symint = env.create_unbacked_symint()
+        other = other_symint.node.expr
+        if case != "independent_unhinted":
+            env._set_unbacked_var_to_hint_override(
+                other_symint, 1000 if case == "independent_distinct_hint" else 1843
+            )
+        env.constrain_symbol_range(other, 2, 2046)
+        sizevars = SizeVarAllocator(env)
+        graph = Mock(sizevars=sizevars)
+        second_y = {
+            "related": rows,
+            "equal": 128 * rows,
+            "nondivisible": 3 * rows,
+            "independent_equal_hint": 128 * other,
+            "independent_distinct_hint": 128 * other,
+            "independent_unhinted": 128 * other,
+        }[case]
+        first = SIMDScheduling.create_tiling([128 * rows, 609], [sympy.S.One])
+        second = SIMDScheduling.create_tiling(
+            [second_y, 77952 * rows / second_y], [sympy.S.One]
+        )
+        with V.set_graph_handler(graph):
+            if case.startswith("independent"):
+                self.assertFalse(
+                    sizevars.statically_known_multiple_of(128 * rows, second_y)
+                )
+                self.assertFalse(
+                    sizevars.statically_known_multiple_of(second_y, 128 * rows)
+                )
+                if case == "independent_distinct_hint":
+                    self.assertNotEqual(
+                        sizevars.optimization_hint(128 * rows - second_y), 0
+                    )
+            selection = self._select_3d_tiling(
+                77952 * rows, first, second, reverse=reverse
+            )
+        if case == "related":
+            self.assertEqual(
+                selection.tiling, {"z0_": 609, "y": 128, "x": rows, "r0_": 1}
+            )
+        else:
+            self.assertNotIn("z0_", selection.tiling)
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
+
+    def test_unhinted_unbacked_tiling_keeps_previous_behavior(self):
+        env = ShapeEnv()
+        rows_symint = env.create_unbacked_symint()
+        rows = rows_symint.node.expr
+        env.constrain_symbol_range(rows, 2, 2046)
+        node = Mock()
+        node.get_ranges.return_value = (
+            [rows, sympy.Integer(128), sympy.Integer(609)],
+            [],
+        )
+        node.pointwise_or_reduction_read_writes.side_effect = AssertionError(
+            "unhinted tiling analysis"
+        )
+        self.addCleanup(SIMDScheduling.candidate_tilings.cache_clear)
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(env))):
+            self.assertFalse(V.graph.sizevars.all_unbacked_explicitly_hinted([rows]))
+            self.assertEqual(
+                SIMDScheduling.candidate_tilings(node, 77952 * rows, sympy.S.One), []
+            )
+        self.assertEqual(env.guards, [])
+        self.assertEqual(env.deferred_runtime_asserts, {})
 
 
 class TestScheduler(TestCase):
