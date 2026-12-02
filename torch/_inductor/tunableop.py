@@ -124,7 +124,8 @@ def _warn_if_caching_enabled(consequence: str) -> None:
     caches are left alone deliberately -- suppressing them from here costs
     every graph its serialized form, since an entry is what standalone_compile
     and precompile build their artifact from. So the pass does not enforce a
-    cold cache, it asks for one, once, up front where a long run will see it.
+    cold cache, it asks for one, once. Only from lowering or autotune: a run
+    where every graph is a cache hit never gets here and is not warned.
     """
     if torch.compiler.config.force_disable_caches:
         return
@@ -134,7 +135,9 @@ def _warn_if_caching_enabled(consequence: str) -> None:
         log.warning(
             "TunableOp %s for any graph served from a compile cache: a cache "
             "hit skips lowering, which is where the pass does its work. Set "
-            "TORCHINDUCTOR_FORCE_DISABLE_CACHES=1 for a tuning run.",
+            "TORCHINDUCTOR_FORCE_DISABLE_CACHES=1 for a tuning run, or for "
+            "aot_compile/precompile, which reject that, a fresh "
+            "TORCHINDUCTOR_CACHE_DIR with remote caches off.",
             consequence,
         )
 
@@ -661,7 +664,8 @@ _TUNABLEOP_MAX_BUCKET_ATTEMPTS = 2
 # autotune_tunableop_timeout as well; a worker that keeps dying is not
 # containing anything. Giving up is safe because the inline fallback runs with
 # tuning off, and tuning is the part that aborts and hangs. The ladder keeps
-# its own per-bucket memo and is unaffected.
+# its own per-bucket memo and is unaffected. One counter for the process,
+# shared by every device's worker.
 _TUNABLEOP_MAX_ROUTING_FAULTS = 3
 
 
@@ -697,8 +701,9 @@ def note_routing_outcome(status: WorkerStatus) -> None:
     if _routing_breaker.faults == _TUNABLEOP_MAX_ROUTING_FAULTS:
         log.warning(
             "TunableOp routing disabled after %d consecutive worker faults; "
-            "aten GEMMs are timed inline with tuning off for the rest of "
-            "this compile.",
+            "aten GEMMs are timed inline with tuning off until the next "
+            "fresh cache, which is the rest of this process unless caches "
+            "are disabled.",
             _routing_breaker.faults,
         )
 

@@ -933,16 +933,6 @@ class TestTunableOpPretune(TestCase):
             sched._has_layout_conflict_for_template.assert_not_called()
         winner.output_node.assert_called_once()
 
-    def _gemm_gm(self, device):
-        """A one-node graph whose mm carries a device, as lowering would."""
-        g = torch.fx.Graph()
-        node = g.call_function(
-            torch.ops.aten.mm.default, (g.placeholder("a"), g.placeholder("b"))
-        )
-        node.meta["val"] = mock.Mock(device=torch.device(device))
-        g.output(node)
-        return torch.fx.GraphModule(torch.nn.Module(), g)
-
     @parametrize("tunableop_on", (True, False))
     def test_pipelined_autotuning_is_off_when_enabled(self, tunableop_on):
         # The pipelined path benchmarks the bmreq directly, so the routing in
@@ -1006,7 +996,6 @@ class TestTunableOpPretune(TestCase):
         self.assertEqual(len(hits), 1, f"expected one warning, got {hits}")
 
 
-@instantiate_parametrized_tests
 class TunableOpPretuneRealGpuTest(InductorTestCase):
     """The ladder against a real compile, worker and results file.
 

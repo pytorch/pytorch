@@ -4050,14 +4050,6 @@ class ExternKernelCaller(ChoiceCaller):
         # grouped/sparse GEMMs, custom-op fallbacks -- would tune GEMMs they
         # call internally into the results file, and their bmreqs build inputs
         # (rand_strided, zero-filled integer tensors) that mis-time them.
-        # The remaining gates are all about not spending the worker on a
-        # candidate it cannot benchmark. routing_is_open(): a worker that has
-        # just died three times running is containing nothing, and each fault
-        # costs a kill and a cold restart. output_tensor_meta: __init__ leaves
-        # the metas [] when TensorMeta.from_irnodes raises, which fails the
-        # worker's own assertion for an arg-less benchmark -- a guaranteed
-        # kill where inline would have worked. VERIFY: the routed path never
-        # writes `out`, so the caller's expected would be an unwritten buffer.
         if not (
             tunableop.is_enabled()
             and out.is_cuda
@@ -4065,11 +4057,15 @@ class ExternKernelCaller(ChoiceCaller):
         ):
             return self._benchmark_inline(args, out)
 
-        # Past here a mode is set and this is a GEMM TunableOp would tune, so
-        # EVERY exit has to keep tuning out of this process -- not just the
-        # post-fault one. The gates below decide whether the worker is used;
-        # when any of them says no the candidate still has to be timed, and
-        # timing it unguarded is the abort or hang the worker exists to stop.
+        # These gates are about not spending the worker on a candidate it
+        # cannot benchmark; any that says no falls through to the guarded
+        # inline timing below. routing_is_open(): a worker that has just died
+        # three times running is containing nothing, and each fault costs a
+        # kill and a cold restart. output_tensor_meta: __init__ leaves the
+        # metas [] when TensorMeta.from_irnodes raises, which fails the
+        # worker's own assertion for an arg-less benchmark -- a guaranteed
+        # kill where inline would have worked. VERIFY: the routed path never
+        # writes `out`, so the caller's expected would be an unwritten buffer.
         if (
             tunableop.routing_is_open()
             and isinstance(self.bmreq.output_tensor_meta, TensorMeta)

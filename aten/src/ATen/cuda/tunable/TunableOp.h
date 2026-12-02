@@ -216,9 +216,6 @@ class TunableOp {
       TuningContext* ctx = getTuningContext();
 
       auto borrowed = ResultEntry::Null();
-      // Read once and reused below: the scan and the fallback have to agree
-      // on whether the wildcard is in play.
-      const bool wildcard_enabled = ctx->IsWildcardFallbackEnabled();
       if (ctx->IsNearestMatchEnabled()) {
         borrowed = mgr.LookupNearest(op_sig, concrete_sig);
         if (borrowed != ResultEntry::Null() && !DonorIsUsable(borrowed, params)) {
@@ -228,7 +225,7 @@ class TunableOp {
         // the worker measures Default while runtime runs the wildcard and
         // autotune ranks a kernel that never runs. Validated like any borrow;
         // Default wildcards skipped, as profiling the fallback twice is moot.
-        if (borrowed == ResultEntry::Null() && wildcard_enabled) {
+        if (borrowed == ResultEntry::Null() && ctx->IsWildcardFallbackEnabled()) {
           auto wildcard = mgr.LookupWildcardFallback(op_sig, concrete_sig);
           if (wildcard != ResultEntry::Null() &&
               wildcard != ResultEntry::Default() &&
@@ -324,7 +321,7 @@ class TunableOp {
       if (ctx->IsNearestMatchEnabled()) {
         return ResultEntry::Default();
       }
-      if (wildcard_enabled) {
+      if (ctx->IsWildcardFallbackEnabled()) {
         return mgr.LookupWildcardFallback(op_sig, concrete_sig);
       }
       return ResultEntry::Null();

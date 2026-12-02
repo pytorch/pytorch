@@ -3215,8 +3215,9 @@ class cuda(cutlass):
     # worker. With max-autotune off there is only the aten choice,
     # autotune returns without benchmarking, and the shape is covered only with
     # PYTORCH_TUNABLEOP_ENABLED set on a later run. Tuning happens while
-    # lowering, so a graph that routes a CUDA GEMM skips the FX and autotune
-    # caches while a mode is set, and pipelined autotuning is turned off.
+    # lowering, so an FX or autotune cache hit skips it. A mode does not bypass
+    # those caches, it warns unless they are disabled; pipelined autotuning is
+    # turned off.
     # "reuse" instead borrows the nearest recorded shape, benchmarks it against
     # the default kernel, and records the winner. It borrows only where an aten
     # GEMM is actually benchmarked, so it shares the precondition above: with
