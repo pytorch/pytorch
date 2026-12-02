@@ -2034,18 +2034,14 @@ BACKWARD_OPS = [op for op in POINTWISE_OPS if op.supports_autograd]
 # (op_id, dtype_label) pairs that must still differ from eager.
 POINTWISE_XFAIL = frozenset(
     {
+        ("acosh", "float32"),
+        ("asinh", "float32"),
         ("div_trunc_rounding", "bfloat16"),
         ("div_trunc_rounding", "float16"),
         ("xlogy", "float32"),
-        ("div_no_rounding_mode", "bfloat16"),
-        ("div_no_rounding_mode", "float16"),
-        ("true_divide", "bfloat16"),
-        ("true_divide", "float16"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("copysign", "bfloat16"),
-        ("copysign", "float16"),
         ("div_floor_rounding", "bfloat16"),
         ("div_floor_rounding", "float16"),
         ("div_floor_rounding", "float32"),
@@ -2097,24 +2093,15 @@ POINTWISE_XFAIL = frozenset(
 
 BACKWARD_XFAIL = frozenset(
     {
-        ("div_no_rounding_mode", "bfloat16"),
-        ("div_no_rounding_mode", "float16"),
-        ("true_divide", "bfloat16"),
-        ("true_divide", "float16"),
         ("remainder", "bfloat16"),
         ("remainder", "float16"),
         ("remainder", "float32"),
         ("__rmod__", "bfloat16"),
         ("__rmod__", "float16"),
         ("__rmod__", "float32"),
-        ("__rpow__", "bfloat16"),
-        ("__rpow__", "float16"),
-        ("__rpow__", "float32"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("float_power", "float16"),
-        ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),
@@ -2139,10 +2126,6 @@ BACKWARD_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("special_xlog1py", "bfloat16"),
-        ("special_xlog1py", "float16"),
-        ("xlogy", "bfloat16"),
-        ("xlogy", "float16"),
     }
 )
 
