@@ -152,6 +152,11 @@ static PyObject* THPStorage_pynew(
             "(): Storage device not recognized: ",
             device.type());
     }
+    TORCH_CHECK(
+        allocator,
+        "PyTorch is not linked with support for ",
+        device.type(),
+        " devices");
 
     device_guard.reset_device(device);
   } else {

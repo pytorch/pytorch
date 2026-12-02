@@ -3,7 +3,6 @@
 #include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/TorchDispatchModeTLS.h>
 #include <array>
-#include <utility>
 
 namespace c10::impl {
 
@@ -24,8 +23,52 @@ DeviceGuardImplRegistrar::DeviceGuardImplRegistrar(
   registerDeviceGuard(type, impl);
 }
 
+namespace {
+
+// One FakeGuardImpl per backend device type, shared by ensureDeviceGuardSet()
+// and the fake-mode slow path of getDeviceGuardImpl(), so a fake device gets
+// the same guard whether its backend is compiled in without a visible device
+// or not compiled in at all. Leaked on purpose, like registered guards (see
+// the note above device_guard_impl_registry in DeviceGuardImplInterface.h).
+const DeviceGuardImplInterface* fakeGuardFor(DeviceType type) {
+  switch (type) {
+#define CASE(D, _)                                                      \
+  case DeviceType::D: {                                                 \
+    static const auto* fake_guard = new FakeGuardImpl<DeviceType::D>(); \
+    return fake_guard;                                                  \
+  }
+    C10_FORALL_BACKEND_DEVICE_TYPES(CASE, unused)
+#undef CASE
+    default:
+      return nullptr;
+  }
+}
+
+// True if a fake tensor mode is active on this thread. This is a per-thread
+// check, not a per-tensor one: a real object created inside a fake mode block
+// sees it too.
+//
+// The two Python signals cover disjoint scopes: FakeTensorMode unsets its own
+// dispatch-mode slot for the duration of __torch_dispatch__, so the mode slot
+// is set in user code and decompositions but not underneath a meta kernel,
+// while in_kernel_invocation covers exactly that inner region. Not covered: a
+// FakeTensor used outside its mode, and code under unset_fake_temporarily();
+// those still get the "not linked with support" error.
+//
+// Deliberately does not test for Meta in the included dispatch key set: that
+// bit is general-purpose TLS that return_and_correct_aliasing() sets for any
+// wrapper subclass running an inplace-view op, so it would suppress the error
+// for real tensors outside fake mode.
+bool fakeTensorModeActive() {
+  return FakeTensorModeTLS::in_kernel_invocation() ||
+      TorchDispatchModeTLS::get_mode(TorchDispatchModeKey::FAKE).has_value() ||
+      FakeTensorModeTLS::get_state() != nullptr;
+}
+
+} // namespace
+
 // A non-null registry entry means the backend is compiled in;
-// deviceCount() == 0 means no device is visible, so swap in a no-op guard.
+// deviceCount() == 0 means no device is visible, so swap in a fake guard.
 // This lets us trace device kernels under FakeTensorMode without touching
 // a physical device.
 void ensureDeviceGuardSet(DeviceType type) {
@@ -34,79 +77,32 @@ void ensureDeviceGuardSet(DeviceType type) {
   if (!p || p->deviceCount() != 0) {
     return;
   }
-
-  switch (type) {
-#define CASE(D, _)                                  \
-  case DeviceType::D: {                             \
-    static FakeGuardImpl<DeviceType::D> fake_guard; \
-    slot.store(&fake_guard);                        \
-    break;                                          \
-  }
-    C10_FORALL_BACKEND_DEVICE_TYPES(CASE, unused)
-#undef CASE
-    default:
-      TORCH_INTERNAL_ASSERT(false, "Unsupported device type: ", type);
-  }
+  const auto* fake_guard = fakeGuardFor(type);
+  TORCH_INTERNAL_ASSERT(fake_guard, "Unsupported device type: ", type);
+  slot.store(fake_guard);
 }
 
 void ensureCUDADeviceGuardSet() {
   ensureDeviceGuardSet(DeviceType::CUDA);
 }
 
-namespace {
+namespace detail {
 
-template <DeviceType D>
-constexpr NoOpDeviceGuardImpl<D> noOpGuardFor{};
-
-// True if this thread is propagating fake tensors, so a guard taken here
-// cannot be guarding real device work.
-//
-// Both signals are needed because they cover disjoint scopes: FakeTensorMode
-// unsets its own dispatch-mode slot for the duration of __torch_dispatch__
-// (see FakeTensorMode.__torch_dispatch__, which asserts it is unset), so the
-// mode slot is set in user code and decompositions but not underneath a meta
-// kernel, while in_kernel_invocation covers exactly that inner region.
-//
-// Deliberately does not test for Meta in the included dispatch key set: that
-// bit is general-purpose TLS that return_and_correct_aliasing() sets for any
-// wrapper subclass running an inplace-view op, so it would suppress the
-// "not linked with support" error for real tensors outside fake mode.
-bool fakeTensorModeActive() {
-  if (TorchDispatchModeTLS::get_mode(TorchDispatchModeKey::FAKE).has_value()) {
-    return true;
+const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type) {
+  // PrivateUse1 is excluded: its guard may be registered later at runtime,
+  // and an empty slot then means "not registered yet", not "fake device".
+  if (type != DeviceType::PrivateUse1 && fakeTensorModeActive()) {
+    if (const auto* fake_guard = fakeGuardFor(type)) {
+      return fake_guard;
+    }
   }
-  // C++ fakes, and the in_kernel_invocation region of Python fakes.
-  return FakeTensorModeTLS::get_state() != nullptr ||
-      FakeTensorModeTLS::in_kernel_invocation();
+  // This seems to be the first place where you make use of a device
+  // when you pass devices to factory functions.  Give a nicer error
+  // message in this case.
+  TORCH_CHECK(
+      false, "PyTorch is not linked with support for ", type, " devices");
 }
 
-// A NoOpDeviceGuardImpl for every device type, indexed by DeviceType. Reuses
-// the template rather than a runtime-typed copy so the no-op guard a fake gets
-// behaves exactly like the one CPU and Meta are registered with.
-template <size_t... Is>
-std::array<const DeviceGuardImplInterface*, sizeof...(Is)> noOpGuardTable(
-    std::index_sequence<Is...> /*device_types*/) {
-  static_assert(sizeof...(Is) > 0, "empty device type table");
-  return {{&noOpGuardFor<static_cast<DeviceType>(Is)>...}};
-}
-
-} // namespace
-
-const DeviceGuardImplInterface* getNoOpDeviceGuardImplForFake(DeviceType type) {
-  if (!fakeTensorModeActive()) {
-    return nullptr;
-  }
-  const auto idx = static_cast<size_t>(type);
-  if (idx >= static_cast<size_t>(DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)) {
-    return nullptr;
-  }
-  // One NoOpDeviceGuardImpl per device type, so the guard handed back always
-  // reports the type the caller asked about. Function-local statics have
-  // program lifetime, which a guard needs: it may outlive static destruction.
-  static const auto table =
-      noOpGuardTable(std::make_index_sequence<static_cast<size_t>(
-                         DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES)>{});
-  return table[idx];
-}
+} // namespace detail
 
 } // namespace c10::impl

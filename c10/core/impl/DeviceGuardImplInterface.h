@@ -458,21 +458,17 @@ class C10_API DeviceGuardImplRegistrar {
   static ::c10::impl::DeviceGuardImplRegistrar C10_ANONYMOUS_VARIABLE( \
       g_##DeviceType)(::c10::DeviceType::DevType, new DeviceGuardImpl());
 
-// Slow-path hook for getDeviceGuardImpl: returns a no-op guard for `type` if
-// this thread is propagating fake tensors, otherwise nullptr. A FakeTensor
-// reports its fake device, so a guard taken on it names a device type that
-// need not be linked into this build; taking the guard is pointless anyway,
-// since no kernel will run and no device state has to be saved or restored.
-// Scoped to the thread that is propagating fakes so that code outside fake
-// mode keeps getting the "not linked with support" error below. Compare
-// device_lazy_init(), which likewise returns early under fake mode rather
-// than touching a real device.
-//
-// The returned pointer is non-owning and has program lifetime; it is NOT
-// placed in device_guard_impl_registry, so code that walks the registry
-// directly (such as autograd's device-thread sizing) never sees it.
-C10_API const DeviceGuardImplInterface* getNoOpDeviceGuardImplForFake(
-    DeviceType type);
+namespace detail {
+// Called when the registry slot for `type` is empty, i.e. the backend is not
+// linked into this build. If a fake tensor mode is active on this thread,
+// returns the same FakeGuardImpl that ensureDeviceGuardSet() installs, since a
+// FakeTensor reports its fake device and no kernel will run on it; otherwise
+// throws "not linked with support". The guard is not placed in the registry,
+// so hasDeviceGuardImpl() stays false and autograd sizes no device queue for
+// it: backward() on such a fake tensor with multithreaded autograd hits an
+// internal assert in Engine::ready_queue rather than this error.
+C10_API const DeviceGuardImplInterface* getDeviceGuardImplSlow(DeviceType type);
+} // namespace detail
 
 inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   // Two adjacent int16_t fields DeviceType and DeviceIndex has field access
@@ -486,18 +482,7 @@ inline const DeviceGuardImplInterface* getDeviceGuardImpl(DeviceType type) {
   if (C10_LIKELY(p != nullptr)) {
     return p;
   }
-
-  // Slow path: the backend is not linked in. Before erroring, check whether we
-  // are only propagating fake tensors, in which case a no-op guard is enough.
-  if (auto* fake_impl = getNoOpDeviceGuardImplForFake(type)) {
-    return fake_impl;
-  }
-
-  // This seems to be the first place where you make use of a device
-  // when you pass devices to factory functions.  Give a nicer error
-  // message in this case.
-  TORCH_CHECK(
-      false, "PyTorch is not linked with support for ", type, " devices");
+  return detail::getDeviceGuardImplSlow(type);
 }
 
 void C10_API

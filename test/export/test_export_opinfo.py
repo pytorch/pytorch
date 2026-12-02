@@ -56,7 +56,8 @@ fake_export_failures = {
     xfail("masked.var"),
 }
 
-# following are failing fake export with no gpu device available
+# following are failing fake export on a build without the target gpu backend,
+# for reasons other than the device guard
 fake_export_no_gpu_failures = {
     xfail("geqrf"),
     xfail("sparse.sampled_addmm"),
