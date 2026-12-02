@@ -489,11 +489,14 @@ def sym_constrain_range_for_size(
 def threshold(
     a: torch.Tensor, threshold: torch.types.Number, value: torch.types.Number
 ) -> torch.Tensor:
-    if not is_strict_cuda_triton(a.device) or a.dtype not in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-        torch.float64,
+    if (
+        not is_strict_cuda_triton(a.device)
+        or a.dtype == torch.bool
+        or a.dtype.is_complex
+        or (
+            not a.dtype.is_floating_point
+            and not torch.iinfo(a.dtype).min <= threshold <= torch.iinfo(a.dtype).max
+        )
     ):
         return cast(torch.Tensor, decomp_threshold(a, threshold, value))
     # Eager compares against the threshold converted to the input dtype.
@@ -502,26 +505,27 @@ def threshold(
 
 
 def _strict_integral_clamp(
-    x: torch.Tensor, lo: int | None, hi: int | None
+    x: torch.Tensor, lo: int | torch.SymInt | None, hi: int | torch.SymInt | None
 ) -> torch.Tensor | NotImplementedType:
-    """Under strict CUDA numerics, clamp an integral tensor by int scalars as native
+    """Under strict CUDA numerics, clamp an integral tensor by integer scalars as native
     kernels do: bounds saturate to the dtype's range. Returns NotImplemented otherwise,
-    including bounds that leave no representable result (eager raises)."""
-    integral = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+    including static bounds that leave no representable result (eager raises)."""
+    integral = (
+        *(torch.uint8, torch.uint16, torch.uint32, torch.uint64),
+        *(torch.int8, torch.int16, torch.int32, torch.int64),
+    )
     if not is_strict_cuda_triton(x.device) or x.dtype not in integral:
         return NotImplemented
-    if not all(v is None or type(v) is int for v in (lo, hi)):
+    if not all(v is None or type(v) in (int, torch.SymInt) for v in (lo, hi)):
         return NotImplemented
     limits, scalar_limits = torch.iinfo(x.dtype), torch.iinfo(torch.int64)
-    if any(
-        v is not None and not scalar_limits.min <= v <= scalar_limits.max
-        for v in (lo, hi)
-    ):
+    static = [v for v in (lo, hi) if type(v) is int]
+    if any(not scalar_limits.min <= v <= scalar_limits.max for v in static):
         return NotImplemented
-    if (lo is not None and lo > limits.max) or (hi is not None and hi < limits.min):
+    if (type(lo) is int and lo > limits.max) or (type(hi) is int and hi < limits.min):
         return NotImplemented
-    lower = None if lo is None else max(lo, limits.min)
-    upper = None if hi is None else min(hi, limits.max)
+    lower = None if lo is None else torch.sym_max(lo, limits.min)
+    upper = None if hi is None else torch.sym_min(hi, limits.max)
     return torch.clamp(
         x,
         *(
