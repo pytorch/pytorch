@@ -25,6 +25,7 @@ from torch.distributed.checkpoint._extension import ZStandard
 from torch.distributed.checkpoint.default_planner import DefaultSavePlanner
 from torch.testing._internal.common_device_type import (
     Capability,
+    deviceCountAtLeast,
     instantiate_device_type_tests,
     requires_capabilities,
 )
@@ -545,11 +546,11 @@ class TestDistributedStateDictSaveLoadWithCaching(ShardedTensorTestBase):
     def world_size(self) -> int:
         return 2
 
-    @with_comms(init_rpc=False)
-    @skip_if_lt_x_gpu(2)
     @requires_capabilities(Capability.distributed.backend)
+    @deviceCountAtLeast(2)
+    @with_comms(init_rpc=False)
     @with_temp_dir
-    def test_read_write_shard_tensor(self, device) -> None:
+    def test_read_write_shard_tensor(self, devices) -> None:
         # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
         spec = ChunkShardingSpec(
             dim=0,
