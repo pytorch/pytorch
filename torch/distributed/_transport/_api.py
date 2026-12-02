@@ -167,11 +167,10 @@ class Storage(Protocol):
     ``"BLOCK"`` descriptor of their own class without a live local secret,
     including stale or foreign ones; closed-transport and descriptor type errors
     take precedence. Storage descriptors name the registering transport as their
-    peer. Only a descriptor whose secret selects
-    a live local registration is exempt from the connected-peer check; other
-    descriptors naming the local peer are not. Descriptors are bearer tokens:
-    anyone who can submit one to the registering transport can use it, so never
-    send them to peers.
+    peer. Only a descriptor whose secret selects a live local registration is
+    exempt from the connected-peer check; other descriptors naming the local
+    peer are not. Descriptors are bearer tokens: anyone who can submit one to
+    the registering transport can use it, so never send them to peers.
     """
 
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer:
@@ -229,9 +228,8 @@ class Transport(ABC):
     transfers. A successful send does not guarantee delivery: backends may drop
     messages a receiver leaves undrained (see each backend). Peer ids are
     asserted by the sender, not authenticated. Storage transfers reject
-    notifications with ``ValueError``; backends must check this before
-    ``_check_notification``, which raises ``NotImplementedError`` when
-    notifications are unsupported.
+    notifications with ``ValueError``; backends make this check before raising
+    ``NotImplementedError`` for unsupported notifications.
     """
 
     def __init__(self, device: torch.device | str | None = None) -> None:
@@ -502,7 +500,7 @@ class Transport(ABC):
         not replay CUDA graphs that captured them afterwards; a stream or graph
         transfer that runs after unregistration fails and terminates the
         process. The storage and its descriptors become invalid; later
-        transfers to them raise ``ValueError``. Repeating unregistration on the
+        transfers to them on an open transport raise ``ValueError``. Repeating unregistration on the
         same handle is a no-op while open. Backends raise ``RuntimeError`` while
         tracked transfers using the storage are pending.
         Backends without storage support raise ``NotImplementedError``.
