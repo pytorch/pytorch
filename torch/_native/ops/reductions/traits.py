@@ -173,9 +173,10 @@ class WelfordOps:
     # has_combine_equal enables combine_equal's closed-form equal-count merges.
     # has_combine_uniform enables uniform-count staged inner-tree combines
     # (tile.uniform_combine_ok), which rely on combine_uniform, uniform_weight, an FP32
-    # accumulator and the count as the last field: they skip staging it and may stage
-    # the weight in its slot. The flags are not inherited: a subclass that keeps leaf,
-    # combine and their helpers must set each flag it supports.
+    # accumulator and the count as the last field: stage 1 does not write it, the
+    # combine derives it and may stage the weight in its slot. The flags are not
+    # inherited: a subclass that keeps leaf, combine and their helpers must set each
+    # flag it supports.
     nfields = 3
     has_combine_equal = True
     has_combine_uniform = True

@@ -347,6 +347,10 @@ class _OrderedColReduce:
             raise ValueError("ordered columns fold a single planner batch")
         if plan.shape == "split" and plan.wpr == 1:
             raise ValueError("a one-warp split plan would seed an extra identity")
+        # Split partials omit a derived count (kernel_rowtile.split_partials).
+        fields = trait.nfields - (plan.uniform_combine != "off")
+        if plan.shape == "split" and nouts != fields:
+            raise ValueError(f"a split plan writes {fields} partials, got {nouts=}")
         _check_ordered_mapping(worker_warps, tile_columns)
         self.trait = trait
         self.plan = plan
@@ -391,7 +395,7 @@ class _OrderedColReduce:
         return (
             self.R,
             self.wide,
-            self.trait.nfields,
+            self.trait.fdtypes,
             self.nouts,
             self.workers,
             self.tile_columns,
