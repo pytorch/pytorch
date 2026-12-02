@@ -26,19 +26,15 @@ from torch._dynamo.repro.after_aot import (
 from torch._functorch.fx_minifier import MinifierSanityCheckFailed
 from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
 from torch.fx.experimental.proxy_tensor import make_fx
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    onlyAccelerator,
-)
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
-    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
 )
 from torch.utils._traceback import report_compile_source_on_error
-from torch.utils._triton import has_triton
+from torch.utils._triton import has_triton_for_device
 
 
 def strip_trailing_whitespace(r):
@@ -54,9 +50,45 @@ def _make_test_graph():
     return make_fx(f)(*args), args
 
 
+def _import_triton_extra_import_kernel():
+    test_dynamo_dir = os.path.abspath(os.path.dirname(__file__))
+    with patch.object(sys, "path", [test_dynamo_dir, *sys.path]):
+        return importlib.import_module("_triton_extra_import_kernel")
+
+
+def _exec_save_graph_repro(args, *, add_kernel=None):
+    with (
+        patch.object(kernel_side_table, "id_to_kernel", {}),
+        patch.object(kernel_side_table, "kernel_to_id", {}),
+        patch.object(kernel_side_table, "constant_args", {}),
+    ):
+        if add_kernel is not None:
+            kernel_side_table.add_kernel(add_kernel)
+
+        buf = io.StringIO()
+
+        def f(x):
+            return (x * x,)
+
+        gm = make_fx(f)(*args)
+        with tempfile.TemporaryDirectory() as d:
+            save_graph_repro(buf, gm, args, "inductor_accuracy", save_dir=d)
+            r = buf.getvalue()
+            with report_compile_source_on_error():
+                exec(r, {"__compile_source__": r})
+
+            shutil.rmtree(os.path.join(d, "storages"))
+
+            # Should still work even without the save dir
+            with report_compile_source_on_error():
+                exec(r, {"__compile_source__": r})
+        return r
+
+
 @instantiate_parametrized_tests
 class TestAfterAot(torch._dynamo.test_case.TestCase):
-    @patch("torch.cuda.is_available", lambda: False)
+    hw_classification = HardwareClassification.GENERIC
+
     def test_save_args_dynamic_shapes(self):
         import torch._functorch.config as functorch_config
         from torch._inductor import config as inductor_config
@@ -407,56 +439,7 @@ class TestAfterAot(torch._dynamo.test_case.TestCase):
     def test_save_graph_repro(self):
         # TODO: This triggers CUDA context initialization, even though
         # it is CPU only
-        saved_kernel_state = None
-        if has_triton():
-            import triton
-            import triton.language as tl
-
-            saved_kernel_state = (
-                dict(kernel_side_table.id_to_kernel),
-                dict(kernel_side_table.kernel_to_id),
-                dict(kernel_side_table.constant_args),
-            )
-            kernel_side_table.reset_table()
-
-            @triton.jit
-            def _repro_kernel(x_ptr, y_ptr, size, BLOCK: tl.constexpr):
-                pid = tl.program_id(0)
-                offsets = pid * BLOCK + tl.arange(0, BLOCK)
-                mask = offsets < size
-                tl.store(
-                    y_ptr + offsets,
-                    tl.load(x_ptr + offsets, mask=mask),
-                    mask=mask,
-                )
-
-            kernel_side_table.add_kernel(_repro_kernel)
-
-        buf = io.StringIO()
-        args = [torch.randn(4)]
-
-        def f(x):
-            return (x * x,)
-
-        gm = make_fx(f)(*args)
-        with tempfile.TemporaryDirectory() as d:
-            save_graph_repro(buf, gm, args, "inductor_accuracy", save_dir=d)
-            r = buf.getvalue()
-            with report_compile_source_on_error():
-                exec(r, {"__compile_source__": r})
-
-            shutil.rmtree(os.path.join(d, "storages"))
-
-            # Should still work even without the save dir
-            with report_compile_source_on_error():
-                exec(r, {"__compile_source__": r})
-
-        if saved_kernel_state is not None:
-            (
-                kernel_side_table.id_to_kernel,
-                kernel_side_table.kernel_to_id,
-                kernel_side_table.constant_args,
-            ) = saved_kernel_state
+        _exec_save_graph_repro([torch.randn(4)])
 
     @unittest.skipIf(sys.byteorder != "little", "checksum depends on endianness")
     def test_dump_tensor(self):
@@ -542,39 +525,6 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
                 f"{custom_inductor_config.__name__}.enable_optimisation = True",
                 repro,
             )
-
-    def import_triton_extra_import_kernel(self):
-        test_dynamo_dir = os.path.abspath(os.path.dirname(__file__))
-        with patch.object(sys, "path", [test_dynamo_dir, *sys.path]):
-            return importlib.import_module("_triton_extra_import_kernel")
-
-    @unittest.skipIf(not has_triton(), "requires Triton")
-    def test_save_graph_repro_emits_extra_triton_imports(self):
-        extra_import_kernel = self.import_triton_extra_import_kernel()
-
-        with (
-            patch.object(kernel_side_table, "id_to_kernel", {}),
-            patch.object(kernel_side_table, "kernel_to_id", {}),
-            patch.object(kernel_side_table, "constant_args", {}),
-        ):
-            # The helper kernel references `libdevice` directly instead of only
-            # `triton` or `tl`, matching user kernels that import helpers from
-            # Triton's extra packages.
-            kernel_side_table.add_kernel(
-                extra_import_kernel.triton_kernel_with_extra_import
-            )
-
-            args = [torch.randn(4)]
-
-            def f(x):
-                return (x + 1,)
-
-            gm = make_fx(f)(*args)
-            buf = io.StringIO()
-            save_graph_repro(buf, gm, args, "inductor")
-            repro = buf.getvalue()
-
-            self.assertIn("import triton.language.extra.libdevice as libdevice", repro)
 
     def test_repro_run_accuracy_does_not_reuse_compiled_graph(self):
         class Repro(torch.nn.Module):
@@ -839,10 +789,62 @@ class TupleOut(torch.nn.Module):
 class TestAfterAotAccelerator(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @onlyAccelerator
-    @unittest.skipIf(not has_triton(), "requires Triton")
+    @unittest.skipIf(IS_FBCODE, "NotImplementedError")
+    def test_save_graph_repro_triton(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _repro_kernel(x_ptr, y_ptr, size, BLOCK: tl.constexpr):
+            pid = tl.program_id(0)
+            offsets = pid * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < size
+            tl.store(
+                y_ptr + offsets,
+                tl.load(x_ptr + offsets, mask=mask),
+                mask=mask,
+            )
+
+        r = _exec_save_graph_repro(
+            [torch.randn(4, device=device)], add_kernel=_repro_kernel
+        )
+        self.assertIn("add_kernel(_repro_kernel_0)", r)
+
+    def test_save_graph_repro_emits_extra_triton_imports(self, device):
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        extra_import_kernel = _import_triton_extra_import_kernel()
+
+        with (
+            patch.object(kernel_side_table, "id_to_kernel", {}),
+            patch.object(kernel_side_table, "kernel_to_id", {}),
+            patch.object(kernel_side_table, "constant_args", {}),
+        ):
+            # The helper kernel references `libdevice` directly instead of only
+            # `triton` or `tl`, matching user kernels that import helpers from
+            # Triton's extra packages.
+            kernel_side_table.add_kernel(
+                extra_import_kernel.triton_kernel_with_extra_import
+            )
+
+            args = [torch.randn(4, device=device)]
+
+            def f(x):
+                return (x + 1,)
+
+            gm = make_fx(f)(*args)
+            buf = io.StringIO()
+            save_graph_repro(buf, gm, args, "inductor")
+            repro = buf.getvalue()
+
+            self.assertIn("import triton.language.extra.libdevice as libdevice", repro)
+
     def test_after_aot_minifier_emits_extra_triton_imports_integration(self, device):
-        extra_import_kernel = TestAfterAot.import_triton_extra_import_kernel(self)
+        if not has_triton_for_device(device):
+            self.skipTest(f"requires Triton on {device}")
+        extra_import_kernel = _import_triton_extra_import_kernel()
         from torch._dynamo.debug_utils import minifier_dir
         from torch._inductor.codegen.simd import SIMDScheduling
 
@@ -878,10 +880,12 @@ class TestAfterAotAccelerator(torch._dynamo.test_case.TestCase):
 
         self.assertIn("import triton.language.extra.libdevice as libdevice", repro)
 
-    @onlyAccelerator
     def test_dump_generator(self, device):
         device_type = torch.device(device).type
-        gen = torch.get_device_module(device_type).default_generators[0].clone_state()
+        device_module = torch.get_device_module(device_type)
+        if not getattr(device_module, "default_generators", None):
+            self.skipTest(f"{device_type} does not expose default_generators")
+        gen = device_module.default_generators[0].clone_state()
         writer = InputWriter(None)
         writer.generator("fwd_rng_state_0", gen)
         self.assertExpectedInline(
@@ -894,11 +898,13 @@ class TestAfterAotAccelerator(torch._dynamo.test_case.TestCase):
         self.assertIsInstance(reader.args[0], torch._C.Generator)
         self.assertEqual(reader.args[0].device, torch.device(device_type, 0))
 
-    @onlyAccelerator
     def test_graphsafe_rng_repro(self, device):
         """save_graph_repro should emit reader.generator() for Generator args."""
         device_type = torch.device(device).type
-        gen = torch.get_device_module(device_type).default_generators[0].clone_state()
+        device_module = torch.get_device_module(device_type)
+        if not getattr(device_module, "default_generators", None):
+            self.skipTest(f"{device_type} does not expose default_generators")
+        gen = device_module.default_generators[0].clone_state()
 
         def f(x):
             return (x * x,)
@@ -917,14 +923,9 @@ class TestAfterAotAccelerator(torch._dynamo.test_case.TestCase):
 
 
 class TestWrapCompilerDebugSync(torch._dynamo.test_case.TestCase):
-    @decorateIf(
-        unittest.skip("sync only triggered for non-CPU devices"),
-        lambda params: torch.device(params["device"]).type == "cpu",
-    )
-    def test_synchronize_called_for_accelerator_tensor(self, device):
-        if torch.device(device).type == "cpu":
-            self.skipTest("sync only triggered for non-CPU devices")
+    hw_classification = HardwareClassification.ACCELERATOR
 
+    def test_synchronize_called_for_accelerator_tensor(self, device):
         from torch._dynamo.repro.after_aot import wrap_compiler_debug
 
         called = []
@@ -948,14 +949,7 @@ class TestWrapCompilerDebugSync(torch._dynamo.test_case.TestCase):
 
         self.assertGreater(len(called), 0)
 
-    @decorateIf(
-        unittest.skip("sync only triggered for non-CPU devices"),
-        lambda params: torch.device(params["device"]).type == "cpu",
-    )
     def test_inductor_fails_syncs_on_accelerator_tensor(self, device):
-        if torch.device(device).type == "cpu":
-            self.skipTest("sync only triggered for non-CPU devices")
-
         from torch._dynamo.repro.after_aot import inductor_fails
 
         called = []
@@ -979,14 +973,7 @@ class TestWrapCompilerDebugSync(torch._dynamo.test_case.TestCase):
 
         self.assertGreater(len(called), 0)
 
-    @decorateIf(
-        unittest.skip("sync only triggered for non-CPU devices"),
-        lambda params: torch.device(params["device"]).type == "cpu",
-    )
     def test_repro_run_syncs_on_accelerator_tensor(self, device):
-        if torch.device(device).type == "cpu":
-            self.skipTest("sync only triggered for non-CPU devices")
-
         import argparse
 
         from torch._dynamo.repro.after_aot import repro_run
@@ -1018,9 +1005,11 @@ class TestWrapCompilerDebugSync(torch._dynamo.test_case.TestCase):
         self.assertGreater(len(called), 0)
 
 
-instantiate_device_type_tests(TestWrapCompilerDebugSync, globals(), allow_xpu=True)
 instantiate_device_type_tests(
-    TestAfterAotAccelerator, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestWrapCompilerDebugSync, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestAfterAotAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
 
 
