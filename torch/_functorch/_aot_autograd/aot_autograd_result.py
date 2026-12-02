@@ -311,45 +311,20 @@ class BundledCompiledBackward(
 
 @dataclass
 class SerializedGraphModule:
-    fn: Callable[[dict[Any, Any], str], torch.nn.Module] | None
+    fn: Callable[[dict[Any, Any], str], torch.nn.Module]
     args: tuple[Any, ...]
-    graph_bytes: bytes | None = None
 
-    def __init__(
-        self, gm: torch.fx.GraphModule, *, preserve_metadata: bool = False
-    ) -> None:
-        self.graph_bytes = None
-        if preserve_metadata:
-            from torch.fx._graph_pickler import GraphPickler, Options
-
-            self.graph_bytes = GraphPickler.dumps(gm, Options(ops_filter=None))
-            self.fn, self.args = None, ()
-        else:
-            self.fn, self.args = gm.__reduce__()
+    def __init__(self, gm: torch.fx.GraphModule) -> None:
+        self.fn, self.args = gm.__reduce__()
 
     def deserialize(self) -> torch.fx.GraphModule:
-        if self.graph_bytes is not None:
-            from torch._guards import TracingContext
-            from torch.fx._graph_pickler import GraphPickler
-
-            context = TracingContext.get()
-            if context.fake_mode is None:
-                raise AssertionError("metadata-preserving graphs need a fake mode")
-            gm = GraphPickler.loads(self.graph_bytes, context.fake_mode)
-        else:
-            if self.fn is None:
-                raise AssertionError("serialized graph has no reconstruction function")
-            gm = self.fn(*self.args)
+        gm = self.fn(*self.args)
         if not isinstance(gm, torch.fx.GraphModule):
             raise AssertionError(f"expected fx.GraphModule, got {type(gm)}")
         return gm
 
 
-def serialize_graph_module(
-    gm: torch.fx.GraphModule, *, preserve_metadata: bool = False
-) -> SerializedGraphModule:
-    if preserve_metadata:
-        return SerializedGraphModule(gm, preserve_metadata=True)
+def serialize_graph_module(gm: torch.fx.GraphModule) -> SerializedGraphModule:
     # NOTE: mutates the graph module
     gm.meta = {}
     for node in gm.graph.nodes:
@@ -414,7 +389,6 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
 
     # Used by Compiled Autograd
     serialized_bw_module: SerializedGraphModule | None
-    backward_input_signature: tuple[Any, ...] | None = None
 
     def pre_save(self) -> None:
         """
@@ -577,38 +551,11 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
             if self.compiled_bw is None:
                 raise AssertionError("compiled_bw must not be None when needs_autograd")
 
-            bw_compiler = (
-                aot_config.bw_compiler
-                if aot_config.preserve_tangent_layout
-                and isinstance(aot_config, AOTConfig)
-                else None
-            )
             cached_lazy_backward = None
             if self.serialized_bw_module is not None:
                 cached_lazy_backward = CachedAutogradLazyBackwardCompileInfo(
                     self.serialized_bw_module.deserialize
                 )
-                if bw_compiler is not None:
-                    from torch._guards import CompileContext, TracingContext
-
-                    from .runtime_wrappers import AutogradLazyBackwardCompileInfo
-
-                    bw_module = self.serialized_bw_module.deserialize()
-                    cached_lazy_backward = AutogradLazyBackwardCompileInfo(
-                        bw_module,
-                        [
-                            node.meta.get("val")
-                            for node in bw_module.graph.nodes
-                            if node.op == "placeholder"
-                        ],
-                        TracingContext.try_get(),
-                        CompileContext.try_get(),
-                    )
-                elif self.serialized_bw_module.graph_bytes is not None:
-                    bw_module = self.serialized_bw_module.deserialize()
-                    cached_lazy_backward = CachedAutogradLazyBackwardCompileInfo(
-                        lambda: bw_module
-                    )
             # This function is run on both cache miss and cache hit, either here
             # or in aot_dispatch_autograd. On a cache hit,
             # 1. the bw is already compiled
@@ -623,11 +570,10 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 disable_amp=disable_amp,
                 indices_of_inps_to_detach=self.indices_of_inps_to_detach,
                 lazy_backward_info=cached_lazy_backward,
-                bw_compiler=bw_compiler,
+                bw_compiler=None,
                 aot_config=aot_config,
                 fw_metadata=self.runtime_metadata,
                 try_save_cache_entry=None,
-                backward_input_signature=self.backward_input_signature,
             )
             compiled_function = AOTDispatchAutograd.post_compile(compile_spec)
 
