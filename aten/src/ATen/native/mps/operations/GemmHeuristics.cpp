@@ -122,6 +122,10 @@ GemvConfig GemvPolicy::pick_t(c10::ScalarType dt, int64_t outlen, int64_t K, int
   return clamp_vec({chosen, t.vec}, align);
 }
 
+GemvConfig GemvPolicy::pick_t_rows(c10::ScalarType dt) const {
+  return t2d(kT2dSimdgroups, gemv_tuning(dt).t2d_kq);
+}
+
 // gemv_nt reduces one whole row per simdgroup; split K across 4 simdgroups
 // (NtSk) when output rows under-fill the GPU or on Apple10+ for large matrices.
 GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, int64_t align) const {
