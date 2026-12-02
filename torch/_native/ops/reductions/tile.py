@@ -1188,9 +1188,9 @@ class TileReduce:
                 )
             tile_n, group = itree.combine_tile, WARP * itree.combine_grp
             if staged and (tile_n % group or itree.split[0] % tile_n):
-                # Partial copies and weight rows fill whole tiles a warp group at a time.
+                # Partial copies and weight rows fill whole tiles a copy group at a time.
                 raise ValueError(
-                    f"staged combine tiles must be whole warp groups dividing the partials, got {tile_n=} {itree.combine_grp=} {itree.split=}"
+                    f"staged combine tiles must be multiples of {group} partials dividing {itree.split[0]}, got {tile_n=}"
                 )
             if staged:
                 # The async transpose needs every lane even for a short row group.
