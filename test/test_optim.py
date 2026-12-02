@@ -1397,6 +1397,25 @@ class TestOptimRenewed(TestCase):
                         )
                 self.assertEqual(params, params_c)
 
+    @optims(
+        [optim for optim in optim_db if "fused" in optim.supported_impls],
+        dtypes=[torch.float32],
+    )
+    @decorateIf(
+        unittest.skip("Optimizer does not support this device or implementation"),
+        lambda p: _get_device_type(p["device"])
+        not in p["optim_info"].supports_fused_on,
+    )
+    def test_fused_rejects_non_float32_tensor_lr(self, device, dtype, optim_info):
+        if _get_device_type(device) == "cpu":
+            self.skipTest("A CPU lr tensor is read on the host")
+        param = Parameter(torch.ones(8, device=device, dtype=dtype))
+        param.grad = torch.ones_like(param)
+        lr = torch.tensor(0.1, device=device, dtype=torch.bfloat16)
+        optimizer = optim_info.optim_cls([param], lr=lr, fused=True)
+        with self.assertRaises(RuntimeError):
+            optimizer.step()
+
     @parametrize("impl", ["fused", "capturable"])
     @optims(
         [optim for optim in optim_db if "fused" in optim.supported_impls],
