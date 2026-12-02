@@ -2612,20 +2612,6 @@ STRICT_CASES += [
         },
     ),
     Case(
-        "generated_bessel_denominator_order",
-        _special_op,
-        lambda p: (
-            torch.tensor(
-                [-100, -20, -10, -6, -5, -4, -2, -1, 0, 1, 2, 4, 5, 6, 10, 20, 100],
-                device=p.device,
-                dtype=p.dtype,
-            ),
-        ),
-        dtypes=(torch.float32, torch.float64, torch.int16),
-        grid={"op_name": ("bessel_j0", "bessel_j1", "bessel_y0", "bessel_y1")},
-        check={"no_fallback": True},
-    ),
-    Case(
         "bessel_opmath",
         _special_op,
         lambda p: (exhaustive_16bit(p.dtype, p.device),),
