@@ -610,6 +610,7 @@ def select_general_config(
         return _GeneralConfig()
     if size in _SM107_FULL_SIZES and trait_type is SumOps:
         return _GeneralConfig(block=64, rule="rubin_strided_sum")
+    # Two-output var_mean follows var's measurements without its own.
     if welford_outs == nouts:
         return _GeneralConfig(kernel_order="inner_tree", rule="rubin_strided_welford")
     if size > _SM107_MIN_SIZE:

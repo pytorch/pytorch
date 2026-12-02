@@ -249,7 +249,8 @@ def select_full_itree_arch(
     Every field must be 32-bit, with _sm107_outputs.
     fp32 sums, and fp32 or bf16 argmax (int32 indices, an int64 output), take the
     profile; Welford traits with welford_outs != 0 (not return_mean) take a variant with
-    combine_unroll=64 and uniform_combine="weights"."""
+    combine_unroll=64 and uniform_combine="weights", var_mean following var's
+    measurements without its own."""
     if (
         cc not in _SM107_CCS
         or dtype not in _SM107_DTYPES
@@ -337,7 +338,7 @@ def reduction_order(
     if order not in ("unordered", "inner_tree"):
         raise ValueError(
             f"unknown reduction order {order!r}: expected None, 'unordered' or "
-            "'inner_tree' (the kernel launchers spell unordered 'linear')"
+            "'inner_tree' (TileReduce and ReduceBlock spell unordered 'linear')"
         )
     return order
 
@@ -389,6 +390,7 @@ def select_row_order(
     size = M * N * dtype.itemsize
     if size not in _SM107_SIZES:
         return "linear"
+    # Two-output var_mean follows var's measurements without its own.
     welford = welford_outs == nouts
     # Only argmax with int32 indices (32-bit accumulators) was measured.
     argmax = trait_type is ArgMaxOps
