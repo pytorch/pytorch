@@ -2655,6 +2655,44 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
             self._assert_tensor_in_pool(result, pool)
 
     @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_nested_cond_inductor(self):
+        outer, inner = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(p, q, x, switch_pool):
+            def true_fn(t):
+                before = t + 1
+
+                def inner_cond():
+                    return torch.cond(q, torch.sin, torch.cos, (before,))
+
+                if switch_pool:
+                    with torch.cuda.use_mem_pool(inner):
+                        middle = inner_cond()
+                else:
+                    middle = inner_cond()
+                return before, middle, middle + 2
+
+            def false_fn(t):
+                return t - 1, t - 2, t - 3
+
+            with torch.cuda.use_mem_pool(outer):
+                return torch.cond(p, true_fn, false_fn, (x,))
+
+        x = torch.randn(16, device="cuda")
+        true = torch.tensor(True, device="cuda")
+        before = x + 1
+        for switch_pool in (False, True):
+            middle_pool = inner if switch_pool else outer
+            for pred in (False, True):
+                middle = before.sin() if pred else before.cos()
+                q = torch.tensor(pred, device="cuda")
+                result = fn(true, q, x, switch_pool)
+                self.assertEqual(result, (before, middle, middle + 2))
+                for tensor, pool in zip(result, (outer, middle_pool, outer)):
+                    self._assert_tensor_in_pool(tensor, pool)
+
+    @requires_cuda_and_triton
     def test_cuda_use_mem_pool_while_loop_inductor(self):
         pool = torch.cuda.MemPool()
 
