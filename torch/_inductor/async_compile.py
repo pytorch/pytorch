@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 from __future__ import annotations
 
+import ast
 import atexit
 import functools
 import json
@@ -562,11 +563,31 @@ class AsyncCompile:
                 torch._inductor.codecache.PyCodeCache.load(source_code), kernel_name
             )
 
-        from torch._precompile import PrecompileError
         from torch.compiler._no_compile import (
             check_compilation_allowed,
             is_compilation_forbidden,
         )
+
+        optional_errors: tuple[type[Exception], ...] = ()
+        if optional:
+            from torch._inductor.runtime.triton_compat import OutOfResources, PTXASError
+            from torch._inductor.runtime.triton_heuristics import (
+                NoTritonConfigsError,
+                NoTritonLaunchersError,
+            )
+
+            optional_errors = (
+                NoTritonConfigsError,
+                NoTritonLaunchersError,
+                OutOfResources,
+                PTXASError,
+            )
+            try:
+                from triton.compiler.errors import CompilationError
+
+                optional_errors += (CompilationError,)
+            except ImportError:
+                pass
         from torch.compiler._runtime_cache import (
             load_triton_kernel,
             record_triton_kernel,
@@ -597,8 +618,8 @@ class AsyncCompile:
                     # The FX graph cache bundles dropped kernels too; loading one here lets its failure be returned.
                     try:
                         kernel = future.result()
-                    except Exception as e:
-                        return e
+                    except optional_errors as e:
+                        return e.with_traceback(None)
                     record_triton_kernel(source_key, kernel)
                     return kernel
                 record_triton_kernel(source_key, future.static_autotuner)
@@ -609,6 +630,8 @@ class AsyncCompile:
 
         # Cache miss
         if optional and is_compilation_forbidden():
+            from torch._precompile import PrecompileError
+
             # An artifact holds no kernel for an optional choice its build dropped, so serving drops it too.
             return PrecompileError(
                 f"no_compilation() holds no kernel for the optional {kernel_name}"
@@ -658,7 +681,24 @@ class AsyncCompile:
                 else:
                     size_hints_str = str(None)
 
-                triton_src = source_code.split("@triton.jit\n")[1]
+                # Match the worker-side JITFunction source without decorators or
+                # other helpers in the generated module.
+                kernel_node = next(
+                    (
+                        node
+                        for node in ast.parse(source_code).body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == kernel_name
+                    ),
+                    None,
+                )
+                if kernel_node is None:
+                    triton_src = source_code
+                else:
+                    source_lines = source_code.splitlines(keepends=True)
+                    triton_src = "".join(
+                        source_lines[kernel_node.lineno - 1 : kernel_node.end_lineno]
+                    )
                 from torch._inductor.runtime.triton_heuristics import (
                     generate_lookup_hash_from_source_code,
                 )
@@ -688,20 +728,17 @@ class AsyncCompile:
             )
 
             def get_result() -> CachingAutotuner | Exception:
-                counters["inductor"]["async_compile_triton_get_result"] += 1
                 try:
                     kernel, elapsed_us = task.result()
                 except SubprocException as e:
                     if optional:
-                        return e.with_name(kernel_name)
+                        return e.with_name(kernel_name).with_traceback(None)
                     raise e.with_name(kernel_name) from e
-                except Exception as e:
-                    # Thread-mode workers raise their compile errors unwrapped.
-                    if optional:
-                        return e
-                    raise
+                except optional_errors as e:
+                    return e.with_traceback(None)
 
-                # Clear the future now that we've compiled
+                # Now that we've compiled, we should clear the future
+                # so it can't be used again
                 kernel.set_compile_info(compile_id, is_backward)
                 CompiledTritonKernels.remove_future(source_code)
 
@@ -716,10 +753,8 @@ class AsyncCompile:
                         reload_kernel=reload_kernel_in_parent,
                         static_triton_bundle_key=CompiledTritonKernels.key(source_code),
                     )
-                except Exception as e:
-                    if optional:
-                        return e
-                    raise
+                except optional_errors as e:
+                    return e.with_traceback(None)
                 record_triton_kernel(source_key, kernel)
                 _emit_triton_kernel_compile_metric(kernel, kernel_name, elapsed_us)
                 return kernel
@@ -753,8 +788,8 @@ class AsyncCompile:
                     return kernel
                 except Exception as e:
                     fail = str(e)
-                    if optional:
-                        return e
+                    if optional and isinstance(e, optional_errors):
+                        return e.with_traceback(None)
                     raise
                 finally:
                     log_triton_builds(fail=fail)

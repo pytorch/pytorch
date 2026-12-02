@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.tensor import init_device_mesh
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTest, get_devtype
+from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
 from torch.testing._internal.common_utils import (
     get_cycles_per_ms,
     run_tests,
@@ -36,7 +36,7 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 device_type = torch.device(get_devtype())
 
 
-class TestFullyShardMemory(FSDPTest):
+class TestFullyShardMemory(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
@@ -76,6 +76,9 @@ class TestFullyShardMemory(FSDPTest):
                 f"Requires world size of 2 since some values are hard coded: {self.world_size}"
             )
         torch.manual_seed(42)
+        gc.collect()
+        torch.get_device_module(device_type).empty_cache()
+        torch.get_device_module(device_type).reset_peak_memory_stats()
         # Pre-run a linear forward (gemm and bias) and backward (gemm) to
         # allocate the cuBLAS workspaces before measuring the memory usage
         # since the workspace size can differ between hardwares
@@ -390,7 +393,7 @@ class TestFullyShardMemory(FSDPTest):
             param.register_post_accumulate_grad_hook(optim_hook)
 
 
-class TestFullyShardHSDPSyncCorrectness(FSDPTest):
+class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
     """Sync-correctness guards for HSDP+AR buffer lifetime.
 
     These tests exercise cases where the AR output buffer could be reclaimed
@@ -606,7 +609,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTest):
                 self.assertEqual(actual, torch.full_like(actual, value))
 
 
-class TestFullyShardAllReduceHookSyncCorrectness(FSDPTest):
+class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
     @property
     def world_size(self) -> int:
         return min(2, torch.get_device_module(device_type).device_count())
