@@ -4624,11 +4624,11 @@ def multilabel_soft_margin_loss(
                                treated as if having all ones.
        size_average (bool, optional): Deprecated (see :attr:`reduction`).
        reduce (bool, optional): Deprecated (see :attr:`reduction`).
-       reduction (str, optional): Each sample's loss is summed over classes after
-           applying any class weights, then divided by the number of classes.
-           ``'none'`` returns these per-sample losses, ``'mean'`` (default) returns
-           their mean, and ``'sum'`` returns their sum. Specifying either
-           :attr:`size_average` or :attr:`reduce` overrides :attr:`reduction`.
+       reduction (str, optional): Specifies the reduction to apply to the output:
+                                  'none' | 'mean' | 'sum'. 'mean': the mean of the output is taken.
+                                  'sum': the output will be summed. 'none': no reduction will be applied.
+                                  The output is always first averaged over classes (after applying
+                                  :attr:`weight`), giving one loss per sample. Default: 'mean'.
 
     Returns:
        Tensor: Multilabel soft margin loss.
