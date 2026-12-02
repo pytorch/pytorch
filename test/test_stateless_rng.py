@@ -399,21 +399,28 @@ class TestStatelessRNGKeyFoldIn(TestCase):
         key = random.key(42, device=device)
         data = torch.zeros((), dtype=data_dtype, device=device)
 
-        s = torch.Stream(device=device)
-        s.wait_stream(torch.accelerator.current_stream(device))
-        with s:
+        # CUDA (including ROCm) does not register an accelerator Graph backend.
+        if self.device_type == "cuda":
+            capture_stream = torch.cuda.Stream(device=device)
+            graph = torch.cuda.CUDAGraph()
+            capture = torch.cuda.graph(graph, stream=capture_stream)
+        else:
+            capture_stream = torch.Stream(device=device)
+            graph = torch.accelerator.Graph()
+            capture = graph
+
+        current_stream = torch.accelerator.current_stream(device)
+        capture_stream.wait_stream(current_stream)
+        with capture_stream:
             for _ in range(3):
                 random.fold_in(key, data)
-        torch.accelerator.current_stream(device).wait_stream(s)
-
-        g = torch.accelerator.Graph()
-        with s, g:
-            out = random.fold_in(key, data)
-        torch.accelerator.current_stream(device).wait_stream(s)
+            with capture:
+                out = random.fold_in(key, data)
+        current_stream.wait_stream(capture_stream)
 
         for value in (5, 99 if data_dtype == torch.uint64 else -7):
             data.fill_(value)
-            g.replay()
+            graph.replay()
             torch.accelerator.synchronize(device)
             self.assertEqual(out, random.fold_in(key, value))
 
