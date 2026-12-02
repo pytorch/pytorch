@@ -5,6 +5,8 @@ import multiprocessing
 import os
 import unittest
 
+from transport_test_utils import rdma_device
+
 import torch
 import torch.distributed as dist
 from torch.distributed._transport import new_transport, wait_all
@@ -17,8 +19,8 @@ from torch.testing._internal.common_utils import (
 )
 
 
-def _receive(connection):
-    if not connection.poll(10):
+def _receive(connection, timeout=10):
+    if not connection.poll(timeout):
         raise TimeoutError("peer did not send control-plane metadata")
     return connection.recv_bytes()
 
@@ -91,6 +93,53 @@ def _native_worker(rank, connection):
     connection.close()
 
 
+def _cuda_worker(rank, connection):
+    # VRAM to VRAM, DRAM to VRAM and VRAM to DRAM between processes.
+    device = torch.device("cuda", rank % torch.cuda.device_count())
+    torch.cuda.set_device(device)
+    # Distinct offsets per direction catch swapped sources or destinations.
+    expected = torch.arange(1 << 20, dtype=torch.int32) + 1 - rank
+    with new_transport("nixl", timeout=10) as transport:
+        connection.send_bytes(transport.bind())
+        transport.connect(_receive(connection, timeout=30))
+        source = torch.arange(1 << 20, dtype=torch.int32, device=device) + rank
+        vram_to_dram_source = source + 10
+        host_source = source.cpu() + 20
+        targets = [torch.zeros_like(source) for _ in range(3)]
+        host_target = torch.zeros_like(host_source)
+        torch.cuda.synchronize(device)
+        source_memory = transport.register_memory(source)
+        host_view = transport.register_memory(host_source).to_view()
+        target_memories = [transport.register_memory(t) for t in targets]
+        host_memory = transport.register_memory(host_target)
+        source_view = source_memory.to_view()
+        dram_source_view = transport.register_memory(vram_to_dram_source).to_view()
+        for memory in (source_memory, *target_memories[:2], host_memory):
+            connection.send_bytes(memory.to_remote_buffer().serialize())
+        remote_source, remote_vram, remote_from_dram, remote_dram = (
+            NIXLRemoteBuffer.deserialize(_receive(connection, timeout=30))
+            for _ in range(4)
+        )
+        works = [
+            transport.write(source_view, remote_vram, async_op=True),
+            transport.write(host_view, remote_from_dram, async_op=True),
+            transport.write(dram_source_view, remote_dram, async_op=True),
+        ]
+        asyncio.run(wait_all(works, timeout=10))
+        transport.read(target_memories[2].to_mutable_view(), remote_source)
+        connection.send_bytes(b"written")
+        if _receive(connection, timeout=30) != b"written":
+            raise AssertionError("unexpected control-plane message")
+        for target, offset in zip(targets, (0, 20, 0)):
+            torch.testing.assert_close(target.cpu(), expected + offset)
+        torch.testing.assert_close(host_target, expected + 10)
+        connection.send_bytes(b"finished")
+        if _receive(connection, timeout=30) != b"finished":
+            raise AssertionError("unexpected control-plane message")
+        asyncio.run(transport.close_async(timeout=10))
+    connection.close()
+
+
 def _multi_peer_worker(rank, connections):
     # Rank 0 reads from ranks 1 and 2 through one endpoint.
     with new_transport("nixl", "cpu", timeout=5) as transport:
@@ -130,7 +179,8 @@ def _multi_peer_worker(rank, connections):
 
 def _passive_worker(rank, connection, operation):
     # Rank 1 only waits on the pipe; the progress thread must service rank 0's
-    # one-sided transfer over TCP.
+    # one-sided transfer over TCP. TCP can't use the pinned RDMA device.
+    os.environ.pop("UCX_NET_DEVICES", None)
     with new_transport(
         "nixl", "cpu", timeout=5, backend_options={"engine_config": "TLS=tcp"}
     ) as transport:
@@ -216,6 +266,8 @@ def _run_worker(worker, *args):
     # Some NIXL 0.6-1.5 wheels segfault at exit on hosts with libefa, whose UCX modules
     # load a second libnl-route-3: https://github.com/ai-dynamo/nixl/issues/2428
     os.environ.setdefault("UCX_MODULES", "^efa,rdmacm")
+    if device := rdma_device(args[0]):
+        os.environ["UCX_NET_DEVICES"] = f"{device}:1"
     worker(*args)
 
 
@@ -248,6 +300,13 @@ class TestNIXLNative(TestCase):
             connections,
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_two_process_cuda_transfers(self):
+        connections = multiprocessing.Pipe()
+        self._spawn(
+            _cuda_worker, [(connection,) for connection in connections], connections
+        )
+
     def test_three_process_cpu_multi_peer(self):
         pipes = [multiprocessing.Pipe() for _ in range(2)]
         self._spawn(
@@ -272,7 +331,7 @@ class TestNIXLNative(TestCase):
             for connection in connections:
                 connection.close()
             for process in processes:
-                process.join(30)
+                process.join(60)
                 self.assertEqual(process.exitcode, 0)
         finally:
             for process in processes:
