@@ -195,13 +195,15 @@ inline void matmul_tile_gemm(
 
 #if C10_METAL_HAS_MPP
 
-// matmul2d tile op. TA/TB name the operand layouts ('t' = column-major); every
+// matmul2d tile op with one matmul2d call for the whole tile: its simdgroups
+// cooperate on it and matmul2d runs the K loop (grouped mm's kernel).
+// TA/TB name the operand layouts ('t' = column-major); every
 // tensor is presented to matmul2d with a unit innermost stride and the matching
 // transpose flag, which matmul2d requires (it ignores layouts that contradict
 // the descriptor). half/bfloat multiply at relaxed precision; accumulation
 // stays fp32 via the destination cooperative tensor.
 template <typename T, int BM, int BN, bool TA, bool TB>
-inline void matmul_mpp_gemm(
+inline void matmul_mpp_cooperative_gemm(
     thread const MatmulTile<T>& tile,
     constant MatmulParams<uint64_t>& params) {
   constexpr int NSG = matmul_simdgroups(BM, BN);
