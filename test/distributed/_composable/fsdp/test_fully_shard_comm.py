@@ -175,6 +175,42 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.all_gather_stream.wait_event.assert_not_called()
         self.assertIsNone(comm_ctx.all_gather_state)
 
+    def test_record_post_forward_precomputes_backward_targets(self):
+        comm_ctx = FSDPCommContext()
+        with patch(
+            "torch.distributed.fsdp._fully_shard._fsdp_param_group._get_device_handle",
+            return_value=MagicMock(),
+        ):
+            comm_ctx.lazy_init(torch.device("cpu"))
+
+        a0, a1 = (
+            MagicMock(_post_forward_indices=[]),
+            MagicMock(_post_forward_indices=[]),
+        )
+        b0, b1 = (
+            MagicMock(_post_forward_indices=[]),
+            MagicMock(_post_forward_indices=[]),
+        )
+        comm_ctx.record_post_forward([])
+        comm_ctx.record_post_forward([a0, a1])
+        comm_ctx.record_post_forward([b0, b1])
+        comm_ctx.record_post_forward([b0, b1])
+
+        self.assertEqual(comm_ctx.post_forward_order, [a0, a1, b0, b1, b0, b1])
+        self.assertEqual(a0._post_forward_indices, [0])
+        self.assertEqual(a1._post_forward_indices, [1])
+        self.assertEqual(b0._post_forward_indices, [2, 4])
+        self.assertEqual(b1._post_forward_indices, [3, 5])
+        self.assertEqual(
+            comm_ctx._backward_prefetch_targets,
+            [[], [], [a1, a0], [a1, a0], [], []],
+        )
+
+        comm_ctx.clear_post_forward_order()
+        self.assertEqual(comm_ctx.post_forward_order, [])
+        self.assertEqual(comm_ctx._backward_prefetch_targets, [])
+        self.assertEqual(comm_ctx._prev_forward_groups, [])
+
 
 class TestFullyShardCustomAllReduceErrors(TestCase):
     def test_invalid_parameter_groups(self):
