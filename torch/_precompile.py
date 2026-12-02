@@ -4299,13 +4299,15 @@ def load(
     CUDA graphs: a :class:`DynamoTracer` artifact's graphs are wrapped in CUDA
     graphs as they compiled (see :func:`capture`), under the capture's
     ``triton.cudagraph_trees``: the artifact's ``CUDAGRAPH_CONFIG`` says of
-    each graph, together with its backward, whether it compiled for them, and
-    load post-compiles each under its own record, whatever the loading
-    process's ``torch._inductor.config`` says for those two. So a graph that
-    compiled without them is not counted as a skipped CUDA graph because
-    another graph of the artifact runs as one. The settings read while the
-    graphs are wrapped and run (``cudagraph_policy``, which can decline to wrap
-    a graph, ``triton.cudagraph_capture_sizes``, the rerecord limits,
+    each graph, together with its backward, whether it compiled with CUDA
+    graphs asked for, and load post-compiles each under its own record,
+    whatever the loading process's ``torch._inductor.config`` says for those
+    two. So a graph that asked for them but cannot run as one is reported as
+    a skipped CUDA graph again, as on a :func:`torch.compile` cache hit, and a
+    graph that did not ask is not, even if another graph of the artifact runs
+    as one. The settings read while the graphs are wrapped and run
+    (``cudagraph_policy``, which can decline to wrap a graph,
+    ``triton.cudagraph_capture_sizes``, the rerecord limits,
     ``triton.cudagraph_or_error``, the warmup and sync knobs, ...) are the
     loading process's, as for a :func:`torch.compile` cache hit. Loading does
     not apply :func:`torch.compile`'s CUPTI workaround for CUDA graphs
