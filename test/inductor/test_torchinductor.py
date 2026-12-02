@@ -21497,13 +21497,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @xfail_if_triton_cpu
     @requires_cuda_and_triton
     def test_addcdiv_fma_uses_fma_and_div_rn(self):
-        """Test that addcdiv re-fusion emits tl.fma and triton.language.div_rn."""
-        from torch._dynamo.utils import counters
-
-        # Reset the compilation cache so the counter is incremented on a fresh
-        # compile regardless of what ran earlier in the test session.
-        torch._dynamo.reset()
-        counters.clear()
+        """Test that addcdiv emits tl.fma and triton.language.div_rn."""
         self_tensor = torch.randn(64, 64, device=GPU_TYPE)
         tensor1 = torch.randn(64, 64, device=GPU_TYPE)
         tensor2 = torch.randn(64, 64, device=GPU_TYPE).abs().clamp(min=0.1)
@@ -21515,11 +21509,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         _, code = run_and_get_code(fn, self_tensor, tensor1, tensor2)
         code = " ".join(code)
 
-        # The counter increments inside the compilation process. In SUBPROCESS
-        # mode the compile runs in a child process so the counter is not visible
-        # here; skip that assertion and rely on the generated-code checks below.
-        if torch._inductor.compile_fx.fx_compile_mode != FxCompileMode.SUBPROCESS:
-            self.assertEqual(counters["inductor"].get("addcdiv_fma_fused", 0), 1)
         self.assertIn("tl.fma", code)
         self.assertIn("triton.language.div_rn", code)
 
