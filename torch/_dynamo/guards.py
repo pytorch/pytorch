@@ -117,6 +117,7 @@ from torch._guards import (
     CompileContext,
     CompileId,
     DuplicateInputs,
+    get_pending_guard_label,
     Guard,
     GuardBuilderBase,
     GuardEnvExpr,
@@ -3999,6 +4000,26 @@ class GuardBuilder(GuardBuilderBase):
         # as a guard failure, so the frame recompiles.
         def fn(x: object) -> bool:
             return get_annotation() == annotation
+
+        self.guard_manager.root.add_lambda_guard(
+            fn, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    # Global state guard — not source-specific, checked separately at runtime.
+    @skip_guard_check_spec
+    def GUARD_CONTEXT(self, guard: Guard) -> None:
+        """Guard on the torch.compiler.guard_ctx label active at frame entry."""
+        output_graph = self.check_fn_manager.output_graph
+        if output_graph is None:
+            raise AssertionError("check_fn_manager.output_graph must not be None")
+        label = output_graph.guard_context_label
+        code = [f"get_pending_guard_label() == {label!r}"]
+        self._set_guard_export_info(guard, code)
+
+        # Read TLS directly: constructing a temporary TracingContext in this
+        # hot check would allocate several nested contexts on every call.
+        def fn(x: object) -> bool:
+            return get_pending_guard_label() == label
 
         self.guard_manager.root.add_lambda_guard(
             fn, get_verbose_code_parts(code, guard), guard.user_stack
