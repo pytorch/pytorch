@@ -2467,6 +2467,16 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         self.assertEqual(called[:1], [loss_fn])
         self.assertEqual(out, expected)
 
+    @parametrize_test("reduction", ["none", "sum", "mean"])
+    def test_weighted_l1_loss_compile(self, reduction):
+        # https://github.com/pytorch/pytorch/issues/205006
+        def fn(inputs, targets, weight):
+            return F.l1_loss(inputs, targets, reduction=reduction, weight=weight)
+
+        args = (torch.tensor([1.0, 2.0, 3.0]), torch.zeros(3), torch.tensor([2.0, 3.0, 4.0]))
+        compiled = torch.compile(fn, backend="aot_eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
     def test_gaussian_nll_loss_broadcasting(self):
         input = torch.tensor([[0.5, 1.5, 2.5], [2., 4., 6.]])
         target_full = torch.tensor([[1., 2., 3.], [1., 2., 3.]])
