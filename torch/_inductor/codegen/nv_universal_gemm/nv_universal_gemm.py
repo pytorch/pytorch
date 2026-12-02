@@ -645,8 +645,6 @@ class NVUniversalGemmCaller(ChoiceCaller):
                         (scale_b, operands.B.scale, False),
                     ]
                 )
-        if self.input_layout_snapshot is None:
-            raise AssertionError("NVGEMM caller has no input layout snapshot")
         for idx, constraint, transpose in nodes:
             node = self.input_nodes[idx]
             if (
@@ -657,6 +655,8 @@ class NVUniversalGemmCaller(ChoiceCaller):
             # output_node freezes a still-flexible input to its snapshot
             layout = node.get_layout()
             if isinstance(layout, FlexibleLayout):
+                if self.input_layout_snapshot is None:
+                    raise AssertionError("NVGEMM caller has no input layout snapshot")
                 layout = self.input_layout_snapshot[idx]
             size, stride = list(layout.size), list(layout.stride)
             if transpose:
