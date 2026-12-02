@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from transport_test_utils import TransportTestMixin
 
@@ -76,6 +76,9 @@ class _Agent:
 
     def create_backend(self, plugin, options):
         self.backends[plugin] = dict(options)
+
+    def get_backend_mem_types(self, plugin):
+        return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLOCK_SEG"]
 
     def _metadata(self, registrations):
         entries = [
@@ -287,6 +290,11 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
                 first.register_storage("OBJ", 8, 64)
             with self.assertRaisesRegex(ValueError, "non-negative"):
                 first.register_storage("FILE", -1, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["DRAM_SEG"]),
+                self.assertRaisesRegex(NotImplementedError, "does not support FILE"),
+            ):
+                first.register_storage("FILE", 8, 64)
         register.assert_called_once_with([(0, 64, 7, "")], "FILE", backends=["UCX"])
         remote = storage.to_remote_buffer()
         self.assertEqual(
@@ -303,10 +311,10 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             first.write(memory.to_view(), replace(remote, address=40))
         with self.assertRaisesRegex(ValueError, "notifications"):
             first.write(memory.to_view(), remote, notification=b"done")
-        with self.assertRaisesRegex(ValueError, "stream"):
-            first.write_stream(memory.to_view(), remote)
-        with self.assertRaisesRegex(ValueError, "stream"):
-            first.read_stream(memory.to_mutable_view(), remote)
+        with patch.object(first, "_cuda_stream") as cuda_stream:
+            first.write_stream(memory.to_view(), remote, stream=MagicMock())
+            first.read_stream(memory.to_mutable_view(), remote, stream=MagicMock())
+        self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
 
         transfer = _Transfer("WRITE", None, None, "first")
         with (

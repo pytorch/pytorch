@@ -381,6 +381,8 @@ class NIXLTransport(Transport):
         agent = self._ensure_open()
         if memory_type not in _STORAGE_TYPES:
             raise ValueError(f"memory_type must be one of {_STORAGE_TYPES}")
+        if f"{memory_type}_SEG" not in agent.get_backend_mem_types(self._plugin):
+            raise NotImplementedError(f"{self._plugin} does not support {memory_type}")
         if type(length) is not int:
             raise TypeError("length must be an int")
         if length <= 0:
@@ -486,11 +488,6 @@ class NIXLTransport(Transport):
             registration.device_id,
             registration.memory_type,
             metadata,
-        )
-
-    def _is_storage(self, remote_buffer: RemoteBuffer) -> bool:
-        return isinstance(remote_buffer, NIXLRemoteBuffer) and (
-            remote_buffer.memory_type in _STORAGE_TYPES
         )
 
     def _check_transfer(

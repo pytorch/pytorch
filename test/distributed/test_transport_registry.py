@@ -336,13 +336,6 @@ class TestTransportWork(TestCase):
             with self.assertRaisesRegex(NotImplementedError, "storage"):
                 transport.unregister_storage(None)
 
-    def test_storage_rejects_stream_transfers(self):
-        with _TestTransport() as transport:
-            with patch.object(transport, "_is_storage", return_value=True):
-                for operation in (transport.write_stream, transport.read_stream):
-                    with self.assertRaisesRegex(ValueError, "stream transfers"):
-                        operation(None, None, timeout=1)
-
     def test_future_only_work_does_not_poll(self):
         future = torch.futures.Future()
 

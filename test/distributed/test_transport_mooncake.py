@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from transport_test_utils import TransportTestMixin
 
@@ -644,8 +644,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             transport.wait_notifications(timeout=0)
         with self.assertRaisesRegex(ValueError, "not registered"):
             transport.read(destination_view, replace(remote, device_id=0))
-        with self.assertRaisesRegex(ValueError, "stream"):
-            transport.write_stream(source_view, remote)
+        with patch.object(transport, "_cuda_stream") as cuda_stream:
+            transport.write_stream(source_view, remote, stream=MagicMock())
+            transport.read_stream(destination_view, remote, stream=MagicMock())
+        self.assertEqual(cuda_stream.return_value.enqueue.call_count, 2)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
             transport.unregister_memory(storage)
         with self.assertRaisesRegex(TypeError, "not registered by this transport"):
