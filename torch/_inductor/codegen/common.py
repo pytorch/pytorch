@@ -198,7 +198,10 @@ class WorkspaceArg(CodegenSymbol):
         single allocation plus a single zero-fill per graph.  The device is part
         of the name because the merge only happens within one device.
         """
-        suffix = "" if device.index is None else f"_{device.index}"
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        # Rank-independent under compile-on-one-rank, as in `semaphores`.
+        suffix = "" if _coor_enabled() or device.index is None else f"_{device.index}"
         return f"workspace_{tag}_{device.type}{suffix}"
 
     @staticmethod
