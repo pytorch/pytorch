@@ -1,3 +1,5 @@
+#include <ATen/native/mps/kernels/FusedOptimizerOps.h>
+#include <c10/metal/expm1f.h>
 #include <c10/metal/utils.h>
 #include <metal_stdlib>
 
@@ -58,125 +60,60 @@ struct MetadataArguments {
 
 enum ADAM_MODE : uint8_t { ORIGINAL = 0, ADAMW = 1 };
 
-template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
-inline void adam_math_amsgrad(
-    device T& param,
-    device T& grad,
-    device T& exp_avg,
-    device T& exp_avg_sq,
-    device T& max_exp_avg_sq,
-    device state_steps_t& state_steps,
-    const float lr,
-    const float beta1,
-    const float beta2,
-    const float weight_decay,
-    const float eps,
-    const uint8_t maximize,
-    device const float* grad_scale) {
-  T grad_ = grad;
-  if (grad_scale) {
-    grad_ = T(static_cast<float>(grad_) / *grad_scale);
-    grad = grad_;
-  }
-
-  if (maximize) {
-    grad = -grad;
-  }
-
-  // Update param, grad, 1st and 2nd order momentum.
-  if (weight_decay != 0) {
-    switch (adam_mode) {
-      case ADAM_MODE::ORIGINAL:
-        grad += T(param * weight_decay);
-        break;
-      case ADAM_MODE::ADAMW:
-        param -= T(lr * weight_decay * param);
-        break;
-    }
-  }
-
-  exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  exp_avg_sq = T(beta2 * exp_avg_sq + (1 - beta2) * grad * grad);
-  const float casted_state_steps = static_cast<float>(state_steps);
-  const auto bias_correction1 =
-      1 - metal::precise::pow(beta1, casted_state_steps);
-  const auto step_size = lr / bias_correction1;
-  const auto bias_correction2 =
-      1 - metal::precise::pow(beta2, casted_state_steps);
-  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
-  max_exp_avg_sq = c10::metal::max(max_exp_avg_sq, exp_avg_sq);
-
-  const auto denom =
-      (metal::precise::sqrt(max_exp_avg_sq) / bias_correction2_sqrt) + eps;
-  param -= T(step_size * exp_avg / denom);
-  grad = grad_;
-}
-
-// Without always_inline this gets outlined (a call per element), which makes
-// the half and bfloat Adam kernels 1.5x slower
-template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
+// All math is done in float on values loaded by the caller, which rounds each
+// result once on store, like CUDA's fused_adam_utils.cuh. Without
+// always_inline this gets outlined (a call per element), which makes the half
+// and bfloat Adam kernels 1.5x slower
+template <ADAM_MODE adam_mode, bool amsgrad>
 inline __attribute__((always_inline)) void adam_math(
-    device T& param,
-    device T& grad,
-    device T& exp_avg,
-    device T& exp_avg_sq,
-    device state_steps_t& state_steps,
+    thread float& param,
+    float grad,
+    thread float& exp_avg,
+    thread float& exp_avg_sq,
+    thread float& max_exp_avg_sq,
+    constant AdamParams& p,
     const float lr,
-    const float beta1,
-    const float beta2,
-    const float weight_decay,
-    const float eps,
-    const uint8_t maximize,
-    device const float* grad_scale) {
-  T grad_ = grad;
-  if (grad_scale) {
-    grad_ = T(static_cast<float>(grad_) / *grad_scale);
-    grad = grad_;
-  }
-
-  if (maximize) {
+    const float step_size,
+    const float bias_correction2_sqrt) {
+  if (p.maximize) {
     grad = -grad;
   }
 
   // Update param, grad, 1st and 2nd order momentum.
-  if (weight_decay != 0) {
+  if (p.weight_decay != 0) {
     switch (adam_mode) {
       case ADAM_MODE::ORIGINAL:
-        grad += T(param * weight_decay);
+        grad += param * p.weight_decay;
         break;
       case ADAM_MODE::ADAMW:
-        param -= T(lr * weight_decay * param);
+        param -= lr * p.weight_decay * param;
         break;
     }
   }
 
-  exp_avg = T(beta1 * exp_avg + (1 - beta1) * grad);
-  exp_avg_sq = T(beta2 * exp_avg_sq + (1 - beta2) * grad * grad);
-  const float casted_state_steps = static_cast<float>(state_steps);
-  const auto bias_correction1 =
-      1 - metal::precise::pow(beta1, casted_state_steps);
-  const auto step_size = lr / bias_correction1;
-  const auto bias_correction2 =
-      1 - metal::precise::pow(beta2, casted_state_steps);
-  const auto bias_correction2_sqrt = metal::precise::sqrt(bias_correction2);
+  // exp_avg.lerp_(grad, 1 - beta1), formulated like the CPU fused kernel
+  const float w = p.exp_avg_grad_coef;
+  exp_avg = metal::abs(w) < 0.5 ? exp_avg + w * (grad - exp_avg)
+                                : grad - (grad - exp_avg) * (1 - w);
+  exp_avg_sq = exp_avg_sq * p.beta2 + p.exp_avg_sq_grad_coef * grad * grad;
+  if (amsgrad) {
+    max_exp_avg_sq = c10::metal::max(max_exp_avg_sq, exp_avg_sq);
+  }
   const auto denom =
-      (metal::precise::sqrt(exp_avg_sq) / bias_correction2_sqrt) + eps;
-  param -= T(step_size * exp_avg / denom);
-  grad = grad_;
+      (metal::precise::sqrt(amsgrad ? max_exp_avg_sq : exp_avg_sq) /
+       bias_correction2_sqrt) +
+      p.eps;
+  param -= step_size * exp_avg / denom;
 }
 
 template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
 kernel void fused_adam_amsgrad(
     device AdamAmsgradArguments<T, state_steps_t>& args [[buffer(0)]],
     constant MetadataArguments& metadata_args [[buffer(1)]],
-    constant float& lr [[buffer(2)]],
-    constant float& beta1 [[buffer(3)]],
-    constant float& beta2 [[buffer(4)]],
-    constant float& weight_decay [[buffer(5)]],
-    constant float& eps [[buffer(6)]],
-    constant uint8_t& maximize [[buffer(7)]],
-    device const float* grad_scale [[buffer(8)]],
-    device const float* found_inf [[buffer(9)]],
+    constant AdamParams& p [[buffer(2)]],
+    device const float* lr_tensor [[buffer(3)]],
+    device const float* grad_scale [[buffer(4)]],
+    device const float* found_inf [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tptg [[threads_per_threadgroup]]) {
@@ -188,7 +125,11 @@ kernel void fused_adam_amsgrad(
   const uint32_t chunk_offset = chunk_idx * chunk_size;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
-  const auto step_count = args.state_steps[tensor_loc];
+  const float lr = lr_tensor ? *lr_tensor : p.lr;
+  const float step = static_cast<float>(*args.state_steps[tensor_loc]);
+  const float step_size = lr / -c10::metal::expm1f(step * p.log_beta1);
+  const float bias_correction2_sqrt =
+      metal::precise::sqrt(-c10::metal::expm1f(step * p.log_beta2));
 
   // each chunk is a threadgroup
   auto param = args.params[tensor_loc] + chunk_offset;
@@ -197,22 +138,30 @@ kernel void fused_adam_amsgrad(
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
   auto max_exp_avg_sq = args.max_exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
-       i_start += tptg) {
-    adam_math_amsgrad<T, state_steps_t, adam_mode>(
-        *(param + i_start),
-        *(grad + i_start),
-        *(exp_avg + i_start),
-        *(exp_avg_sq + i_start),
-        *(max_exp_avg_sq + i_start),
-        *step_count,
+  for (uint32_t i = tid; i < numel && i < chunk_size; i += tptg) {
+    float param_ = param[i];
+    float grad_ = grad[i];
+    float exp_avg_ = exp_avg[i];
+    float exp_avg_sq_ = exp_avg_sq[i];
+    float max_exp_avg_sq_ = max_exp_avg_sq[i];
+    if (grad_scale) {
+      grad_ /= *grad_scale;
+      grad[i] = T(grad_);
+    }
+    adam_math<adam_mode, true>(
+        param_,
+        grad_,
+        exp_avg_,
+        exp_avg_sq_,
+        max_exp_avg_sq_,
+        p,
         lr,
-        beta1,
-        beta2,
-        weight_decay,
-        eps,
-        maximize,
-        grad_scale);
+        step_size,
+        bias_correction2_sqrt);
+    param[i] = T(param_);
+    exp_avg[i] = T(exp_avg_);
+    exp_avg_sq[i] = T(exp_avg_sq_);
+    max_exp_avg_sq[i] = T(max_exp_avg_sq_);
   }
 }
 
@@ -220,14 +169,10 @@ template <typename T, typename state_steps_t, ADAM_MODE adam_mode>
 kernel void fused_adam(
     device AdamArguments<T, state_steps_t>& args [[buffer(0)]],
     constant MetadataArguments& metadata_args [[buffer(1)]],
-    constant float& lr [[buffer(2)]],
-    constant float& beta1 [[buffer(3)]],
-    constant float& beta2 [[buffer(4)]],
-    constant float& weight_decay [[buffer(5)]],
-    constant float& eps [[buffer(6)]],
-    constant uint8_t& maximize [[buffer(7)]],
-    device const float* grad_scale [[buffer(8)]],
-    device const float* found_inf [[buffer(9)]],
+    constant AdamParams& p [[buffer(2)]],
+    device const float* lr_tensor [[buffer(3)]],
+    device const float* grad_scale [[buffer(4)]],
+    device const float* found_inf [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tptg [[threads_per_threadgroup]]) {
@@ -239,7 +184,11 @@ kernel void fused_adam(
   const uint32_t chunk_offset = chunk_idx * chunk_size;
   const uint32_t numel = metadata_args.numels[tensor_loc] - chunk_offset;
 
-  const auto step_count = args.state_steps[tensor_loc];
+  const float lr = lr_tensor ? *lr_tensor : p.lr;
+  const float step = static_cast<float>(*args.state_steps[tensor_loc]);
+  const float step_size = lr / -c10::metal::expm1f(step * p.log_beta1);
+  const float bias_correction2_sqrt =
+      metal::precise::sqrt(-c10::metal::expm1f(step * p.log_beta2));
 
   // each chunk is a threadgroup
   auto param = args.params[tensor_loc] + chunk_offset;
@@ -247,21 +196,29 @@ kernel void fused_adam(
   auto exp_avg = args.exp_avgs[tensor_loc] + chunk_offset;
   auto exp_avg_sq = args.exp_avg_sqs[tensor_loc] + chunk_offset;
 
-  for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
-       i_start += tptg) {
-    adam_math<T, state_steps_t, adam_mode>(
-        *(param + i_start),
-        *(grad + i_start),
-        *(exp_avg + i_start),
-        *(exp_avg_sq + i_start),
-        *step_count,
+  for (uint32_t i = tid; i < numel && i < chunk_size; i += tptg) {
+    float param_ = param[i];
+    float grad_ = grad[i];
+    float exp_avg_ = exp_avg[i];
+    float exp_avg_sq_ = exp_avg_sq[i];
+    float max_exp_avg_sq_ = 0;
+    if (grad_scale) {
+      grad_ /= *grad_scale;
+      grad[i] = T(grad_);
+    }
+    adam_math<adam_mode, false>(
+        param_,
+        grad_,
+        exp_avg_,
+        exp_avg_sq_,
+        max_exp_avg_sq_,
+        p,
         lr,
-        beta1,
-        beta2,
-        weight_decay,
-        eps,
-        maximize,
-        grad_scale);
+        step_size,
+        bias_correction2_sqrt);
+    param[i] = T(param_);
+    exp_avg[i] = T(exp_avg_);
+    exp_avg_sq[i] = T(exp_avg_sq_);
   }
 }
 
@@ -278,14 +235,10 @@ kernel void fused_adam(
           device ARGUMENTS_STRUCT<DTYPE, STATE_STEPS_DTYPE> &                 \
               args [[buffer(0)]],                                             \
           constant MetadataArguments & metadata_args [[buffer(1)]],           \
-          constant float& lr [[buffer(2)]],                                   \
-          constant float& beta1 [[buffer(3)]],                                \
-          constant float& beta2 [[buffer(4)]],                                \
-          constant float& weight_decay [[buffer(5)]],                         \
-          constant float& eps [[buffer(6)]],                                  \
-          constant uint8_t& maximize [[buffer(7)]],                           \
-          device const float* grad_scale [[buffer(8)]],                       \
-          device const float* found_inf [[buffer(9)]],                        \
+          constant AdamParams & p [[buffer(2)]],                              \
+          device const float* lr_tensor [[buffer(3)]],                        \
+          device const float* grad_scale [[buffer(4)]],                       \
+          device const float* found_inf [[buffer(5)]],                        \
           uint tid [[thread_position_in_threadgroup]],                        \
           uint tgid [[threadgroup_position_in_grid]],                         \
           uint tptg [[threads_per_threadgroup]])
@@ -335,31 +288,26 @@ inline void sgd_momentum_math(
     device T& param,
     device T& grad,
     device T& momentum_buffer,
-    const float weight_decay,
-    const float momentum,
+    constant SgdParams& p,
     const float lr,
-    const float dampening,
-    const uint8_t nesterov,
-    const uint8_t maximize,
-    const uint8_t is_first_step,
     device const float* grad_scale) {
   auto grad_ = grad;
   if (grad_scale) {
     grad_ = T(static_cast<float>(grad_) / *grad_scale);
     grad = grad_;
   }
-  if (maximize) {
+  if (p.maximize) {
     grad_ *= T(-1.0);
   }
-  if (weight_decay != 0) {
-    grad_ += T(weight_decay * param);
+  if (p.weight_decay != 0) {
+    grad_ += T(p.weight_decay * param);
   }
 
-  momentum_buffer = is_first_step
+  momentum_buffer = p.is_first_step
       ? grad_
-      : T(momentum * momentum_buffer + (1 - dampening) * grad_);
-  if (nesterov) {
-    grad_ += T(momentum * momentum_buffer);
+      : T(p.momentum * momentum_buffer + (1 - p.dampening) * grad_);
+  if (p.nesterov) {
+    grad_ += T(p.momentum * momentum_buffer);
   } else {
     grad_ = momentum_buffer;
   }
@@ -371,20 +319,19 @@ template <typename T>
 inline void sgd_math(
     device T& param,
     device T& grad,
-    const float weight_decay,
+    constant SgdParams& p,
     const float lr,
-    const uint8_t maximize,
     device const float* grad_scale) {
   auto grad_ = grad;
   if (grad_scale) {
     grad_ = T(static_cast<float>(grad_) / *grad_scale);
     grad = grad_;
   }
-  if (maximize) {
+  if (p.maximize) {
     grad_ *= T(-1.0);
   }
-  if (weight_decay != 0) {
-    grad_ += T(weight_decay * param);
+  if (p.weight_decay != 0) {
+    grad_ += T(p.weight_decay * param);
   }
 
   param -= T(lr * grad_);
@@ -394,11 +341,10 @@ template <typename T>
 kernel void fused_sgd(
     device SgdArguments<T>& args [[buffer(0)]],
     constant MetadataArguments& metadata_args [[buffer(1)]],
-    constant float& weight_decay [[buffer(2)]],
-    constant float& lr [[buffer(3)]],
-    constant uint8_t& maximize [[buffer(4)]],
-    device const float* grad_scale [[buffer(5)]],
-    device const float* found_inf [[buffer(6)]],
+    constant SgdParams& p [[buffer(2)]],
+    device const float* lr_tensor [[buffer(3)]],
+    device const float* grad_scale [[buffer(4)]],
+    device const float* found_inf [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tptg [[threads_per_threadgroup]]) {
@@ -413,16 +359,11 @@ kernel void fused_sgd(
   // each chunk is a threadgroup
   auto param = args.params[tensor_loc] + chunk_offset;
   auto grad = args.grads[tensor_loc] + chunk_offset;
+  const float lr = lr_tensor ? *lr_tensor : p.lr;
 
   for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
        i_start += tptg) {
-    sgd_math<T>(
-        *(param + i_start),
-        *(grad + i_start),
-        weight_decay,
-        lr,
-        maximize,
-        grad_scale);
+    sgd_math<T>(*(param + i_start), *(grad + i_start), p, lr, grad_scale);
   }
 }
 
@@ -430,15 +371,10 @@ template <typename T>
 kernel void fused_sgd(
     device SgdMomentumArguments<T>& args [[buffer(0)]],
     constant MetadataArguments& metadata_args [[buffer(1)]],
-    constant float& weight_decay [[buffer(2)]],
-    constant float& momentum [[buffer(3)]],
-    constant float& lr [[buffer(4)]],
-    constant float& dampening [[buffer(5)]],
-    constant uint8_t& nesterov [[buffer(6)]],
-    constant uint8_t& maximize [[buffer(7)]],
-    constant uint8_t& is_first_step [[buffer(8)]],
-    device const float* grad_scale [[buffer(9)]],
-    device const float* found_inf [[buffer(10)]],
+    constant SgdParams& p [[buffer(2)]],
+    device const float* lr_tensor [[buffer(3)]],
+    device const float* grad_scale [[buffer(4)]],
+    device const float* found_inf [[buffer(5)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tptg [[threads_per_threadgroup]]) {
@@ -455,6 +391,7 @@ kernel void fused_sgd(
   auto grad = args.grads[tensor_loc] + chunk_offset;
   auto momentum_buffer_list =
       args.momentum_buffer_list[tensor_loc] + chunk_offset;
+  const float lr = lr_tensor ? *lr_tensor : p.lr;
 
   for (uint32_t i_start = tid; i_start < numel && i_start < chunk_size;
        i_start += tptg) {
@@ -462,13 +399,8 @@ kernel void fused_sgd(
         *(param + i_start),
         *(grad + i_start),
         *(momentum_buffer_list + i_start),
-        weight_decay,
-        momentum,
+        p,
         lr,
-        dampening,
-        nesterov,
-        maximize,
-        is_first_step,
         grad_scale);
   }
 }
@@ -477,11 +409,10 @@ kernel void fused_sgd(
   template [[host_name("fused_sgd_" #DTYPE)]] kernel void fused_sgd<DTYPE>( \
       device SgdArguments<DTYPE> & args [[buffer(0)]],                      \
       constant MetadataArguments & metadata_args [[buffer(1)]],             \
-      constant float& weight_decay [[buffer(2)]],                           \
-      constant float& lr [[buffer(3)]],                                     \
-      constant uint8_t& maximize [[buffer(4)]],                             \
-      device const float* grad_scale [[buffer(5)]],                         \
-      device const float* found_inf [[buffer(6)]],                          \
+      constant SgdParams & p [[buffer(2)]],                                 \
+      device const float* lr_tensor [[buffer(3)]],                          \
+      device const float* grad_scale [[buffer(4)]],                         \
+      device const float* found_inf [[buffer(5)]],                          \
       uint tid [[thread_position_in_threadgroup]],                          \
       uint tgid [[threadgroup_position_in_grid]],                           \
       uint tptg [[threads_per_threadgroup]])
@@ -491,15 +422,10 @@ kernel void fused_sgd(
   fused_sgd<DTYPE>(                                                \
       device SgdMomentumArguments<DTYPE> & args [[buffer(0)]],     \
       constant MetadataArguments & metadata_args [[buffer(1)]],    \
-      constant float& weight_decay [[buffer(2)]],                  \
-      constant float& momentum [[buffer(3)]],                      \
-      constant float& lr [[buffer(4)]],                            \
-      constant float& dampening [[buffer(5)]],                     \
-      constant uint8_t& nesterov [[buffer(6)]],                    \
-      constant uint8_t& maximize [[buffer(7)]],                    \
-      constant uint8_t& is_first_step [[buffer(8)]],               \
-      device const float* grad_scale [[buffer(9)]],                \
-      device const float* found_inf [[buffer(10)]],                \
+      constant SgdParams & p [[buffer(2)]],                        \
+      device const float* lr_tensor [[buffer(3)]],                 \
+      device const float* grad_scale [[buffer(4)]],                \
+      device const float* found_inf [[buffer(5)]],                 \
       uint tid [[thread_position_in_threadgroup]],                 \
       uint tgid [[threadgroup_position_in_grid]],                  \
       uint tptg [[threads_per_threadgroup]])
