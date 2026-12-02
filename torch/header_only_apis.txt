@@ -135,13 +135,76 @@ is_instantiation_of
 is_stateless_lambda
 is_type_condition
 
-# aten/src/ATen/cpu/vec/vec.h
+# torch/headeronly/cpu/vec/vec_base.h
+CastImpl
+VecBool
+VecBoolType
 Vectorized
+cast
+clamp
+clamp_max
 clamp_min
 convert
-loadu
+convert_to_fp_of_same_size
+convert_to_int_of_same_size
+deinterleave2
+flip
+fmadd
+fmsub
+fnmadd
+fnmsub
+gather
+int_of_size
+int_same_size_t
+interleave2
+is_8bit_integer
+is_8bit_integer_v
+is_floating_point
+is_floating_point_v
+is_integer_v
+is_reduced_floating_point
+is_reduced_floating_point_v
+is_vec_specialized_for
+is_vec_specialized_for_v
+mask_gather
 maximum
 minimum
+transpose_mxn
+
+# torch/headeronly/cpu/vec/vec_convert.h
+VecConvert
+VecRoundConvert
+convert
+convert_from_float
+convert_to_float
+round_convert
+
+# torch/headeronly/cpu/vec/vec_mask.h
+VecMask
+VecMaskCast
+VecMaskCheck
+VecMaskLoad
+VecMaskTo
+
+# torch/headeronly/cpu/vec/vec_n.h
+VectorizedN
+clamp
+clamp_max
+clamp_min
+fmadd
+fmsub
+maximum
+minimum
+vec_reduce_all
+
+# torch/headeronly/cpu/vec/functional_base.h
+VecReduceAllSIMD
+vec_reduce_all
+
+# aten/src/ATen/cpu/vec/vec.h
+Vectorized
+convert
+loadu
 size
 
 # torch/headeronly/cpu/vec/vec_half.h
