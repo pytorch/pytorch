@@ -5,7 +5,11 @@ from unittest import mock
 import torch
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._inductor import config
-from torch._inductor.autows_utils import meta_ws_enabled
+from torch._inductor.autows_utils import (
+    has_clc_tile_scheduler,
+    has_meta_ws,
+    meta_ws_enabled,
+)
 from torch._inductor.heuristics.registry import (
     _HEURISTIC_CACHE,
     get_template_heuristic,
@@ -199,6 +203,38 @@ class TestMaxAutotuneBlackwell(TestCase):
         if host_side_tma and tma_store and not dynamic:
             # The store descriptor is host-side too, so nothing is built in-kernel.
             FileCheck().check_not("tl.make_tensor_descriptor").run(code[0])
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(
+        not (has_meta_ws() and has_clc_tile_scheduler()),
+        "Needs Meta Triton autoWS with the CLC tile scheduler",
+    )
+    def test_blackwell_persistent_tma_clc_tile_schedule(self):
+        # With CLC on, the autoWS template's tile loop is a CLC while loop over
+        # a grid of all tiles, and the result matches eager.
+        M, N, K = 1024, 512, 512
+        a = torch.randn(M, K, dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn(K, N, dtype=torch.bfloat16, device=GPU_TYPE)
+        with config.patch(
+            {
+                "max_autotune": True,
+                "triton.enable_persistent_tma_matmul": True,
+                "triton.enable_template_autows": True,
+                "triton.blackwell_persistent_clc": True,
+                "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
+                "test_configs.autotune_choice_desc_regex": "TILE_SCHEDULE=2",
+            }
+        ):
+            c_actual, code = run_and_get_code(torch.compile(torch.mm), a, b)
+        torch.testing.assert_close(
+            c_actual, (a.float() @ b.float()).to(torch.bfloat16), atol=1e-2, rtol=1e-2
+        )
+        FileCheck().check("tl.clc_tile_scheduler()").check("sched.advance()").run(
+            code[0]
+        )
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -1668,6 +1704,74 @@ class TestBlackwellAutoWSConfigs(TestCase):
             configs[0]["SMEM_OPERAND_RING_FIRST"],
             use_meta_ws and supported and num_warps >= 4,
         )
+
+    @parametrize("enabled", (False, True))
+    @parametrize("two_ctas", (False, True))
+    @parametrize("allow_two_ctas", (False, True))
+    @parametrize("k", (64, 4096))
+    @parametrize("op_name", ("mm", "scaled_mm"))
+    def test_clc_tile_schedule(self, enabled, two_ctas, allow_two_ctas, k, op_name):
+        # CLC is opt-in, autoWS-only, mm/addmm-only, needs a multi-tile K loop,
+        # and needs its own opt-in for 2-CTA configs.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_stages": 3,
+            "num_warps": 4,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": True,
+            "TWO_CTAS": two_ctas,
+        }
+        with (
+            config.patch(
+                {
+                    "triton.blackwell_persistent_clc": enabled,
+                    "triton.blackwell_persistent_clc_two_ctas": allow_two_ctas,
+                }
+            ),
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch(
+                "torch._inductor.heuristics.template.triton.has_clc_tile_scheduler",
+                return_value=True,
+            ),
+            mock.patch.object(
+                MMKernelInputs, "mnk_hinted", return_value=(4096, 4096, k)
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_autows_constraints_ok",
+                return_value=True,
+            ),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([base]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(
+                heuristic._get_template_configs_impl(kernel_inputs, op_name)
+            )
+        expected = (
+            enabled
+            and op_name == "mm"
+            and k > 64
+            and (not two_ctas or allow_two_ctas)
+        )
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0]["TILE_SCHEDULE"], 2 if expected else 0)
 
 
 @instantiate_parametrized_tests

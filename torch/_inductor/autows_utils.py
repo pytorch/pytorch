@@ -52,3 +52,13 @@ def has_smem_operand_ring_first() -> bool:
         return "smem_operand_ring_first" in inspect.signature(loop).parameters
     except (TypeError, ValueError):
         return False
+
+
+@functools.cache
+def has_clc_tile_scheduler() -> bool:
+    """Whether Triton provides the CLC tile scheduler (``tl.clc_tile_scheduler``)."""
+    try:
+        import triton.language as tl
+    except ImportError:
+        return False
+    return hasattr(tl, "clc_tile_scheduler")

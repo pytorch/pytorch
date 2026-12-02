@@ -24,10 +24,26 @@
         [0, 1] if B_ROW_MAJOR else [1, 0]
     )}}
 
+    num_pid_in_group = GROUP_M * grid_n
+    {%- if TILE_SCHEDULE == 2 %}
+    # CLC (Cluster Launch Control) tile schedule: the grid covers every tile; a
+    # CTA that finishes a tile takes over a not-yet-launched CTA's tile, and
+    # yields its SM to a pending higher-priority kernel (e.g. NCCL).
+    sched = tl.clc_tile_scheduler()
+    while tl.condition(
+        sched.is_valid(),
+        warp_specialize=WARP_SPECIALIZE,
+        data_partition_factor=DATA_PARTITION_FACTOR,
+        separate_epilogue_store=SEPARATE_EPILOGUE_STORE,
+        {%- if SMEM_OPERAND_RING_FIRST %}
+        smem_operand_ring_first=True,
+        {%- endif %}
+    ):
+        tile_id = sched.tile_id[0]
+    {%- else %}
     # tile_id_c is used in the epilogue to break the dependency between
     # the prologue and the epilogue
     tile_id_c = start_pid - NUM_SMS
-    num_pid_in_group = GROUP_M * grid_n
 
     {%- if USE_META_WS %}
     for tile_id in tl.range(
@@ -46,6 +62,7 @@
     for tile_id in tl.range(
         start_pid, num_tiles, NUM_SMS, flatten=FLATTEN, warp_specialize=WARP_SPECIALIZE
     ):
+    {%- endif %}
     {%- endif %}
         pid_m, pid_n = _compute_pid(
             tile_id, num_pid_in_group, grid_m, GROUP_M
@@ -84,7 +101,11 @@
             )
             {%- endif %}
 
+        {%- if TILE_SCHEDULE == 2 %}
+        tile_id_c = tile_id
+        {%- else %}
         tile_id_c += NUM_SMS
+        {%- endif %}
         pid_m, pid_n = _compute_pid(
             tile_id_c, num_pid_in_group, grid_m, GROUP_M
         )
@@ -101,3 +122,6 @@
                 val_shape=("BLOCK_M", "BLOCK_N // EPILOGUE_SUBTILE"),
                 block_indexing=True
             )}}
+        {%- if TILE_SCHEDULE == 2 %}
+        sched = sched.advance()
+        {%- endif %}
