@@ -371,29 +371,11 @@ class FSDPState(_State):
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
                 output = self._force_complete_incomplete_states(output)
-                self._register_forward_end_hook(output)
                 # Free the last result retained for forward copy-in overlap; see
                 # [Note: Overlapping all-gather copy-in and all-gather].
                 self._comm_ctx.release_all_gather_state_for_comm_reuse()
                 self._state_ctx.iter_forward_root = None
             return self._cast_output_dtype(output)
-
-    def _register_forward_end_hook(self, output: Any) -> None:
-        if is_bw() or not torch.is_grad_enabled():
-            return
-        tensors = collect_grad_tensors(output)
-        if not tensors:
-            return
-        end_index = self._comm_ctx.mark_forward_end()
-        if end_index is None:
-            return
-        comm_ctx = self._comm_ctx
-
-        def _mark_backward_started(_grad: torch.Tensor) -> None:
-            comm_ctx.mark_forward_backward_started(end_index)
-
-        for t in tensors:
-            t.register_hook(_mark_backward_started)
 
     def _cast_forward_inputs(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -476,7 +458,6 @@ class FSDPState(_State):
                             fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
-            self._comm_ctx.finish_backward()
             if self._state_ctx.is_last_backward and not manual_finalization:
                 self.wait_for_gradient_reduction()
             else:
