@@ -210,7 +210,7 @@ class TestFSDPCommContext(TestCase):
         comm_ctx.mark_forward_start()
         for group in (s0, s1, s1, a0, a1, a2, b0, b1, b0, b1, c0):
             group._record_post_forward()
-        self.assertEqual(comm_ctx._pending_forwards, 1)
+        self.assertEqual(comm_ctx._pending_forward_starts, [0])
 
         prefetched: list[tuple[FSDPParamGroup, str]] = []
         with patch.object(
@@ -261,9 +261,9 @@ class TestFSDPCommContext(TestCase):
                 self.assertEqual(g._post_forward_indices, [])
 
             # Simulate a retain_graph=True second backward after finish_backward:
-            # same-forward targets still prefetch even when _pending_forwards == 0.
+            # same-forward targets still prefetch even after _pending_forward_starts empties.
             comm_ctx.finish_backward()
-            self.assertEqual(comm_ctx._pending_forwards, 0)
+            self.assertEqual(comm_ctx._pending_forward_starts, [])
 
             # Second S1 sees previous S1 (same modules) -> skips; first S1 -> S0.
             s1._backward_prefetch()
@@ -278,27 +278,29 @@ class TestFSDPCommContext(TestCase):
             self.assertEqual(prefetched, [])
             self.assertEqual(s0._post_forward_indices, [])
 
-            # Forward 1 starts with A after Forward 0 completed: A sits at a
-            # forward start boundary with _pending_forwards == 1 -> skips.
+            # Forward 1 starts with A after Forward 0 completed (plus a 0-record
+            # chunked forward marker that must not inflate pending count): skips.
             comm_ctx.mark_forward_start()
             for group in (a0, a1, a2):
                 group._record_post_forward()
-            self.assertEqual(comm_ctx._pending_forwards, 1)
+            comm_ctx.mark_forward_start()
+            comm_ctx.mark_forward_start()
+            self.assertEqual(comm_ctx._pending_forward_starts, [11, 14])
             a0._backward_prefetch()
             a1._backward_prefetch()
             a2._backward_prefetch()
             self.assertEqual(prefetched, [])
             comm_ctx.finish_backward()
-            self.assertEqual(comm_ctx._pending_forwards, 0)
+            self.assertEqual(comm_ctx._pending_forward_starts, [])
 
-            # Two queued forwards (1F1B): _pending_forwards == 2 lets the later
+            # Two queued forwards (1F1B): 2 pending starts let the later
             # forward's first module prefetch across the forward boundary.
             comm_ctx.mark_forward_start()
             c0._record_post_forward()
             comm_ctx.mark_forward_start()
             for group in (a0, a1, a2):
                 group._record_post_forward()
-            self.assertEqual(comm_ctx._pending_forwards, 2)
+            self.assertEqual(comm_ctx._pending_forward_starts, [14, 15])
             a0._backward_prefetch()
             a1._backward_prefetch()
             a2._backward_prefetch()
@@ -306,9 +308,7 @@ class TestFSDPCommContext(TestCase):
 
         comm_ctx.clear_post_forward_order()
         self.assertEqual(comm_ctx.post_forward_order, [])
-        self.assertEqual(comm_ctx._forward_start_indices, set())
-        self.assertEqual(comm_ctx._pending_forwards, 0)
-        self.assertFalse(comm_ctx._forward_recorded)
+        self.assertEqual(comm_ctx._pending_forward_starts, [])
 
     def test_backward_prefetch_multi_group_at_start(self):
         # A multi-group module at index 0 has curr_index > 0 on its last group
@@ -2386,14 +2386,20 @@ class TestFullyShardPrefetch(FSDPTest):
             is_last = microbatch == 1
             model.set_is_last_backward(is_last)
             model.set_requires_gradient_sync(is_last)
-            bwd_prefetches, _ = self._run_backward_and_record(model(inp).sum())
+            loss = model(inp).sum()
+            # Reentrant AC recomputation runs with is_bw()=True and must not
+            # call mark_forward_start() during backward.
+            with patch.object(
+                FSDPCommContext,
+                "mark_forward_start",
+                wraps=FSDPCommContext.mark_forward_start,
+            ) as mock_mark_start:
+                bwd_prefetches, _ = self._run_backward_and_record(loss)
+            mock_mark_start.assert_not_called()
             self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
             if microbatch == 0:
-                # Reentrant AC recomputation runs with is_bw()=True and must not
-                # record a spurious forward start index or pending forward.
                 comm_ctx = model._get_fsdp_state()._comm_ctx
-                self.assertEqual(comm_ctx._forward_start_indices, {0})
-                self.assertEqual(comm_ctx._pending_forwards, 0)
+                self.assertEqual(comm_ctx._pending_forward_starts, [])
 
     @skip_if_lt_x_gpu(2)
     def test_backward_prefetch_multi_param_group_with_gradient_accumulation(self):
