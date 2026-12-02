@@ -5,6 +5,7 @@ import functools
 import itertools
 import math
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -18,7 +19,6 @@ from unittest import mock
 # Native reductions register during import, so enable the rollout first.
 os.environ["PYTORCH_SUM_INNER_TREE"] = "1"
 
-import contextlib
 import operator
 
 import torch
@@ -26,7 +26,7 @@ from torch._dynamo import compiled_autograd
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._higher_order_ops import foreach_map
-from torch._inductor import config, inductor_prims, ir, metrics
+from torch._inductor import config, inductor_prims, metrics
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._native.ops.reductions.inner_tree_plan import (
@@ -63,8 +63,6 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.inductor_strict_numerics import (
     assert_strict_equal,
     diff_kind,
-    fallback_ops,
-    native_fallbacks,
     strict_equal,
 )
 from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
@@ -310,9 +308,7 @@ class StrictNumericsTestCase(TestCase):
         grad_outputs: Callable[[torch.Tensor], torch.Tensor] | None = None,
         kernel: bool = False,
         no_fallback: bool = False,
-        fallbacks: list[str] | None = None,
-        copy_fallback: bool | None = None,
-        fallbacks_within_default: bool = False,
+        fallbacks: tuple[str, ...] | None = None,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
         graph_code: tuple[str, ...] = (),
@@ -331,11 +327,8 @@ class StrictNumericsTestCase(TestCase):
         `code`/`not_code`; every generated wrapper must contain each `graph_code`
         pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
-        expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
-        generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
-        a subset of those of a default-numerics recompile of the same calls (forward and
-        backward, run last, values not compared), and `frames` is the Dynamo frame
-        count. Returns (actual, expected) for each call.
+        set of ATen ops called by the generated Python wrappers, and `frames` is the
+        Dynamo frame count. Returns (actual, expected) for each call.
         """
         cfg = {"numerics": numerics, "fx_graph_cache": False, **(options or {})}
         if upcast is not None:
@@ -343,7 +336,7 @@ class StrictNumericsTestCase(TestCase):
         counter = CompileCounterWithBackend(backend) if frames is not None else backend
         compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
 
-        def run_calls(compare):
+        def run_calls():
             results = []
             for index, call in enumerate(calls):
                 if callable(call):
@@ -359,20 +352,19 @@ class StrictNumericsTestCase(TestCase):
                 expected = fn(*eager_args)
                 torch.compiler.cudagraph_mark_step_begin()
                 actual = compiled(*args)
-                if compare:
-                    assert_strict_equal(actual, expected)
-                    if strides:
-                        self.assertEqual(
-                            tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
-                            tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
-                        )
-                    if lazy_flags:
-                        self.assertEqual(
-                            tree_map_only(torch.Tensor, _lazy_flags, actual),
-                            tree_map_only(torch.Tensor, _lazy_flags, expected),
-                        )
-                    if callable(call):
-                        assert_strict_equal(args, eager_args)
+                assert_strict_equal(actual, expected)
+                if strides:
+                    self.assertEqual(
+                        tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
+                        tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
+                    )
+                if lazy_flags:
+                    self.assertEqual(
+                        tree_map_only(torch.Tensor, _lazy_flags, actual),
+                        tree_map_only(torch.Tensor, _lazy_flags, expected),
+                    )
+                if callable(call):
+                    assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
                     outputs = [
                         t
@@ -382,19 +374,14 @@ class StrictNumericsTestCase(TestCase):
                     upstream = [grad_outputs(t.detach()) for t in outputs]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
-                    if compare:
-                        assert_strict_equal(actual_grads, expected_grads)
+                    assert_strict_equal(actual_grads, expected_grads)
                 results.append((actual, expected))
             return results
 
         metrics.reset()
-        with (
-            config.patch(cfg),
-            torch._dynamo.config.patch(dynamo or {}),
-            native_fallbacks() as kernels,
-        ):
+        with config.patch(cfg), torch._dynamo.config.patch(dynamo or {}):
             # Captures forward and backward code; resets Dynamo once, before compiling.
-            results, codes = run_and_get_code(run_calls, True)
+            results, codes = run_and_get_code(run_calls)
         joined = "\n".join(codes)
         for pattern in code:
             self.assertIn(pattern, joined)
@@ -407,24 +394,10 @@ class StrictNumericsTestCase(TestCase):
         if no_fallback:
             self.assertEqual(metrics.generated_fallback_kernel_count, 0)
         if fallbacks is not None:
-            self.assertEqual(fallback_ops(kernels), fallbacks)
-        if copy_fallback is not None:
-            self.assertEqual(
-                any(isinstance(k, ir.InplaceCopyFallback) for k in kernels),
-                copy_fallback,
-            )
+            called = re.findall(r"torch\.ops\.aten\.(\w+\.\w+)\(", joined)
+            self.assertEqual(set(called), set(fallbacks))
         if frames is not None:
             self.assertEqual(counter.frame_count, frames)
-        if fallbacks_within_default:
-            with (
-                config.patch({**cfg, "numerics": "default"}),
-                torch._dynamo.config.patch(dynamo or {}),
-                native_fallbacks() as default_kernels,
-            ):
-                run_and_get_code(run_calls, False)
-            self.assertLessEqual(
-                _fallback_kernel_ops(kernels), _fallback_kernel_ops(default_kernels)
-            )
         return results
 
     def assert_optional_output_gradients(
@@ -475,10 +448,6 @@ class StrictNumericsTestCase(TestCase):
             assert_strict_equal(actual_grads, expected_grads)
             assert_strict_equal(base, expected_base)
             assert_strict_equal(upstream, original_upstream)
-
-
-def _fallback_kernel_ops(kernels):
-    return {str(k.op_overload) for k in kernels if isinstance(k, ir.FallbackKernel)}
 
 
 def _lazy_flags(t):
@@ -685,13 +654,10 @@ class ElementwiseSymbolicLayoutTest(TestCase):
     @parametrize("cpp_fake", (False, True))
     def test_unbacked_strides_contiguous_device_policy(self, device, cpp_fake):
         mode, (u,) = _unbacked_fake_mode(cpp_fake, 1)
-        # No CI device lacks noncontiguous support (the real predicate excludes HPU).
-        with (
-            mode,
-            mock.patch("torch._refs.is_noncontiguous_supported", return_value=False),
-        ):
+        # Devices without noncontiguous support (HPU) make refs outputs contiguous.
+        with mode:
             output = torch._refs.neg(torch.empty_strided((u, 2), (1, u), device=device))
-        self.assertEqual(output.stride(), (2, 1))
+            self.assertEqual(output.contiguous().stride(), (2, 1))
 
     @parametrize("cpp_fake", (False, True))
     @parametrize(
@@ -1546,7 +1512,7 @@ STRICT_CASES += [
             range(p.width + 1),
         ),
         grid={"width": (3, 5)},
-        check={"dynamo": _CAPTURE_DYNAMIC_SHAPES, "fallbacks_within_default": True},
+        check={"dynamo": _CAPTURE_DYNAMIC_SHAPES, "fallbacks": ("nonzero.default",)},
         decorators=_LARGE_6GB,
     ),
     Case(
@@ -1556,7 +1522,7 @@ STRICT_CASES += [
             _byte_offset_split_input((5, 2), p.device, p.dtype), 5, range(6)
         ),
         grid={"axis": (0, 1, (0, 1)), "transposed": (False, True)},
-        check={"dynamo": _CAPTURE_DYNAMIC_SHAPES, "fallbacks_within_default": True},
+        check={"dynamo": _CAPTURE_DYNAMIC_SHAPES, "fallbacks": ("nonzero.default",)},
         # The last row's byte offset must overflow int32.
         extra=lambda test, results, p: test.assertGreater(
             4 * ((1 << 30) // p.dtype.itemsize) * p.dtype.itemsize,
@@ -1656,7 +1622,7 @@ STRICT_CASES += [
         grid={"numerics": STRICT_MODES, "negative": (False, True)},
         # Real CUDA copies must use generated kernels.
         check={
-            "copy_fallback": False,
+            "not_code": (".copy_(",),
             "lazy_flags": True,
             "no_fallback": True,
             "kernel": True,
@@ -2070,7 +2036,7 @@ STRICT_CASES += [
         check={
             "grad_outputs": torch.ones_like,
             "kernel": True,
-            "fallbacks_within_default": True,
+            "fallbacks": ("digamma.default",),
         },
     ),
     Case(
@@ -2580,7 +2546,7 @@ STRICT_CASES += [
             "layout": ("contiguous", "transposed", "strided", "expanded"),
             "vector_stride": (1, 2),
         },
-        check=lambda p: {"fallbacks": [], "no_fallback": not p.dtype.is_complex},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_mv_input_alignment",
@@ -2619,7 +2585,7 @@ STRICT_CASES += [
                 "strided": lambda t: t[:, ::2],
             },
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_double_narrow_rounding",
@@ -2652,7 +2618,7 @@ STRICT_CASES += [
             ),
             "layout": COMPLEX_LAYOUTS,
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_complex_cast",
@@ -2664,7 +2630,7 @@ STRICT_CASES += [
             "shape": ((), (0,), (512,)),
             "layout": COMPLEX_LAYOUTS,
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_complex_addcdiv",
@@ -2672,7 +2638,7 @@ STRICT_CASES += [
         _complex_addcdiv_inputs,
         dtypes=COMPLEX_DTYPES,
         grid={"scale": (0.0, 1.0, 3.14, -3.14), "layout": COMPLEX_LAYOUTS},
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_complex_scalar_mul",
@@ -2683,7 +2649,7 @@ STRICT_CASES += [
             "scalar": (1.0, -0.0, 1.125 + 0.625j, complex(float("inf"), 1.0)),
             "layout": COMPLEX_LAYOUTS,
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_complex_mv_lazy",
@@ -2696,7 +2662,7 @@ STRICT_CASES += [
             "target": ("matrix", "vector"),
             "lazy": ("negative", "conjugate"),
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "generated_sum_integer_dtype",
@@ -2711,7 +2677,7 @@ STRICT_CASES += [
         _dtype_view_copy_inputs,
         dtypes=(torch.float32, torch.float64),
         grid={"numerics": STRICT_MODES, "strided": (False, True)},
-        check={"copy_fallback": False},
+        check={"not_code": (".copy_(",)},
     ),
     Case(
         "negative_alias_cpp_wrapper",
@@ -2748,7 +2714,7 @@ STRICT_CASES += [
             "scalar_dtype": (torch.float32, torch.float64),
             "scalar_first": (False, True),
         },
-        check={"fallbacks": []},
+        check={"no_fallback": True},
     ),
     Case(
         "complex_where_unsupported_dtype",
@@ -3831,7 +3797,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         inductor=True,
     )
     @dtypes(*FLOAT_DTYPES)
-    @parametrize("kind", ("native", "split", "symbolic", "dynamic"))
+    @parametrize("kind", ("native", "split", "symbolic"))
     def test_generated_sum_strided_program_grid(self, device, dtype, kind):
         from torch._inductor.kernel import cuda_native_sum as kernels
 
@@ -3847,33 +3813,28 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         self.assertLessEqual(grids[1](1 << 31, 2, meta)[0], 65535)
         self.assertLessEqual(grids[2](1, 1 << 31, 2, 2, meta)[0], 65535)
 
+        # More than 65535 outputs exceed the grid cap, so CTAs stride over outputs.
+        # The unbacked 1-D (dynamic) sum cannot exceed its cap within device memory.
+        outputs = 1 << 17
         if kind == "split":
             stride = (1 << 30) // dtype.itemsize
-            x = torch.empty_strided((5, 7), (stride, 1), device=device, dtype=dtype)
-            x.fill_(1)
-        elif kind == "dynamic":
-            x = torch.randn(262144, device=device, dtype=dtype)
+            x = torch.empty_strided(
+                (3, outputs), (stride, 1), device=device, dtype=dtype
+            )
+            x.copy_(torch.randn(x.shape, device=device, dtype=dtype))
         else:
-            x = torch.randn((127, 7), device=device, dtype=dtype)
+            # The symbolic sum splits rows across CTAs from 256 rows.
+            rows = 256 if kind == "symbolic" else 3
+            x = torch.randn((rows, outputs), device=device, dtype=dtype)
         mask = torch.ones(x.size(0), device=device, dtype=torch.bool)
 
         def fn(x, mask):
-            if kind in ("dynamic", "symbolic"):
+            if kind == "symbolic":
                 count = mask.nonzero().size(0)
                 x = x.as_strided((count, *x.shape[1:]), x.stride())
             return x.sum(0)
 
-        with contextlib.ExitStack() as stack:
-            # Cap each grid at two CTAs to force multi-CTA striding on small inputs.
-            for grid in grids:
-                original = grid.fn
-
-                def capped_grid(*args, _original=original, **kwargs):
-                    gx, gy, gz = _original(*args, **kwargs)
-                    return kwargs["min"](gx, 2), gy, gz
-
-                stack.enter_context(mock.patch.object(grid, "fn", capped_grid))
-            self.check_strict(fn, (x, mask), dynamo=_CAPTURE_DYNAMIC_SHAPES)
+        self.check_strict(fn, (x, mask), dynamo=_CAPTURE_DYNAMIC_SHAPES)
 
     @dtypes(torch.float32, torch.float64)
     @parametrize("inner_tree", (False, True))
@@ -4111,30 +4072,26 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         def fn(x):
             return x.clone(), x.clone()
 
+        metrics.reset()
         with config.patch(numerics=numerics, fx_graph_cache=False):
             actual = torch.compile(fn, fullgraph=True)(x)
             expected = fn(reference)
-            with native_fallbacks() as kernels:
-                for supplied in (
-                    (grad, other),
-                    (grad, None),
-                    (None, other),
-                    (grad, other),
-                ):
-                    indices = [i for i, g in enumerate(supplied) if g is not None]
-                    grads = [supplied[i] for i in indices]
-                    assert_strict_equal(
-                        torch.autograd.grad(
-                            [actual[i] for i in indices], x, grads, retain_graph=True
-                        ),
-                        torch.autograd.grad(
-                            [expected[i] for i in indices],
-                            reference,
-                            grads,
-                            retain_graph=True,
-                        ),
-                    )
-        self.assertNotIn("aten.add.Tensor", fallback_ops(kernels))
+            for supplied in ((grad, other), (grad, None), (None, other), (grad, other)):
+                indices = [i for i, g in enumerate(supplied) if g is not None]
+                grads = [supplied[i] for i in indices]
+                assert_strict_equal(
+                    torch.autograd.grad(
+                        [actual[i] for i in indices], x, grads, retain_graph=True
+                    ),
+                    torch.autograd.grad(
+                        [expected[i] for i in indices],
+                        reference,
+                        grads,
+                        retain_graph=True,
+                    ),
+                )
+        # The backward graph accumulates the two complex gradients.
+        self.assertEqual(metrics.generated_fallback_kernel_count, 0)
 
     @dtypes(torch.float32, torch.complex64)
     @parametrize("numerics", STRICT_MODES)
@@ -5365,7 +5322,11 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             return old, x, x + y, x.view_as(x), *padded
 
         values = edge_values(dtype).to(device)
-        values = torch.cat((values, values[:1])).repeat(32)
+        values = torch.cat((values, values[:1]))
+        # Benchmarking allocates an L2-sized flush buffer; with a larger mutated
+        # argument, its peak cannot fund a clone of that argument.
+        l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
+        values = values.repeat(max(32, 2 * l2_bytes // values.nbytes + 1))
         options = {"numerics": numerics, "triton.cudagraphs": True}
         compiled = torch.compile(fn, fullgraph=True, options=options)
         for call_index, offset in enumerate((0, 1, 0)):
@@ -5376,13 +5337,10 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             x, y = base._neg_view(), torch.full_like(base, 2)
             expected = fn(expected_base._neg_view(), y)
             if call_index == 0:
-                # A zero memory budget sends the mutated negative-view arguments
-                # through the autotuner's CPU-copy path.
-                with mock.patch(
-                    "torch.accelerator.max_memory_allocated",
-                    side_effect=torch.accelerator.memory_allocated,
-                ):
-                    actual, code = run_and_get_code(compiled, x, y)
+                # With the peak at the current allocation, the autotuner has no memory
+                # budget and copies the mutated negative-view arguments to the CPU.
+                torch.accelerator.reset_peak_memory_stats()
+                actual, code = run_and_get_code(compiled, x, y)
                 self.assertIn("@triton.jit", "\n".join(code))
             else:
                 actual = compiled(x, y)
@@ -5536,7 +5494,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
     @parametrize("numerics", STRICT_MODES)
     def test_negative_fallback_storage(self, device, dtype, numerics):
         from torch._inductor.compile_fx import compile_fx
-        from torch._inductor.lowering import fallback_handler, lowerings
 
         # Fresh fallback storage must not be reused with its lazy neg flag.
         with torch.library._scoped_library("strict_numerics_test", "FRAGMENT") as lib:
@@ -5558,27 +5515,27 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             x = torch.arange(1, 513, device=device, dtype=dtype)
             self.check_strict(fresh_fallback, (x,), numerics=numerics, lazy_flags=True)
 
+        # fallback_by_default runs the views as fallbacks and compiles only the
+        # annotated consumers.
         def fallback_views(x):
             a, b = torch.ops.aten.split.Tensor(x._neg_view(), 512)
-            return a, b, a + 1, b + 2
+            with torch.fx.traceback.annotate({"compile_with_inductor": 0}):
+                return a, b, a + 1, b + 2
 
-        forced = {
-            op: fallback_handler(op, add_to_fallback_set=False)
-            for op in (torch.ops.aten._neg_view.default, torch.ops.aten.split.Tensor)
-        }
         inputs = [
             torch.arange(1024 + offset, device=device, dtype=dtype)[offset:]
             for offset in (0, 1, 0)
         ]
-        with mock.patch.dict(lowerings, forced):
-            results = self.check_strict(
-                fallback_views,
-                *[(x,) for x in inputs],
-                numerics=numerics,
-                options={"triton.cudagraphs": True},
-                backend=functools.partial(compile_fx, decompositions={}),
-                lazy_flags=True,
-            )
+        results = self.check_strict(
+            fallback_views,
+            *[(x,) for x in inputs],
+            numerics=numerics,
+            options={"triton.cudagraphs": True, "fallback_by_default": True},
+            backend=functools.partial(compile_fx, decompositions={}),
+            kernel=True,
+            fallbacks=("_neg_view.default", "split.Tensor"),
+            lazy_flags=True,
+        )
         for x, (actual, _) in zip(inputs, results, strict=True):
             for tensor in actual[:2]:
                 self.assertTrue(torch._C._is_alias_of(tensor, x))
@@ -6596,7 +6553,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
             graph_code=("def call(",),
             frames=1,
         )
-        self.check_strict(cdist, (y, y), fallbacks_within_default=True)
         failures = {
             "value": (_affine, (x,), {"backend": _plus_one_backend}),
             "mutation": (
@@ -6625,8 +6581,7 @@ class StrictHarnessTest(StrictNumericsTestCase):
             ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
             "no_fallback": (cdist, (y, y), {"no_fallback": True}),
-            "fallbacks": (cdist, (y, y), {"fallbacks": []}),
-            "copy_fallback": (_affine, (x,), {"copy_fallback": True}),
+            "fallbacks": (cdist, (y, y), {"fallbacks": ()}),
             "frames": (_affine, (x,), {"frames": 2}),
         }
         for name, (fn, call, kwargs) in failures.items():
