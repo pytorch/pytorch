@@ -2,14 +2,15 @@
 
 #include <torch/csrc/stable/accelerator.h>
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
-#ifdef USE_CUDA
-
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_CUDA)
 #include <cuda_runtime_api.h>
+#endif
 
 #include <utility>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, cuda)
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_CUDA)
 
 class CUDAStream {
  public:
@@ -75,7 +76,6 @@ inline CUDAStream getStreamFromPool(
   return CUDAStream(CUDAStream::UNCHECKED, accelerator::Stream(handle));
 }
 
-HIDDEN_NAMESPACE_END(torch, stable, cuda)
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_CUDA)
 
-#endif // USE_CUDA
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+HIDDEN_NAMESPACE_END(torch, stable, cuda)

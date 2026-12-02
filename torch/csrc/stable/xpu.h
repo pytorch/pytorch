@@ -2,14 +2,15 @@
 
 #include <torch/csrc/stable/accelerator.h>
 
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
-#ifdef USE_XPU
-
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_XPU)
 #include <sycl/sycl.hpp>
+#endif
 
 #include <utility>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, xpu)
+
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_XPU)
 
 class XPUStream {
  public:
@@ -78,7 +79,6 @@ inline XPUStream getStreamFromPool(
   return XPUStream(XPUStream::UNCHECKED, accelerator::Stream(handle));
 }
 
-HIDDEN_NAMESPACE_END(torch, stable, xpu)
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0 && defined(USE_XPU)
 
-#endif // USE_XPU
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_17_0
+HIDDEN_NAMESPACE_END(torch, stable, xpu)
