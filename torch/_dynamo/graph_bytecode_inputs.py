@@ -146,11 +146,7 @@ def reset_user_object_tracking() -> None:
 
 
 def install_captured_registry(registry: UserObjectRegistry) -> None:
-    """Let a captured graph run without its pre-graph bytecode until the next compile.
-
-    Export re-traces the captured graph directly, so nothing else fills the table,
-    and the registry holding the graph-created objects may not outlive the capture.
-    """
+    """Let a captured graph run without its pre-graph bytecode until the next compile."""
     registry.install()
     keep_alive[:] = registry.keep_alive
 

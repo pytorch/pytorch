@@ -21,9 +21,7 @@ PyObject* guard_complete_hook = NULL;
 
 typedef struct {
   int active_dynamo_threads;
-  // Whether a disabled region runs in run-only mode (callback False) rather
-  // than with Dynamo off (callback None); true under the eager_on_recompile
-  // stance.  eval_frame.py's _set_stance keeps this in sync.
+  // Mirrors eval_frame.py's _disabled_region_run_only.
   int disabled_region_run_only;
 } ModuleState;
 
