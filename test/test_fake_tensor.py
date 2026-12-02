@@ -36,6 +36,7 @@ from torch._higher_order_ops.scan import scan
 from torch._subclasses.fake_tensor import (
     _CacheKeyState,
     _check_for_subclass_arg,
+    _destination_backend_unavailable,
     CppFakeTensorMode,
     DynamicOutputShapeException,
     extract_tensor_metadata,
@@ -997,6 +998,66 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertTrue(
                 statically_known_true(out.shape[3] == (x.shape[3] - 3) // 2 + 1)
             )
+
+    def test_destination_backend_unavailable(self):
+        to_copy = torch.ops.aten._to_copy.default
+        device_put = torch.ops.prims.device_put.default
+        real = torch.zeros(2)
+        # Only device conversions are consulted, and cpu/meta need no init.
+        self.assertFalse(_destination_backend_unavailable(to_copy, (real,), {}))
+        self.assertFalse(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("cpu")}
+            )
+        )
+        self.assertFalse(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("meta")}
+            )
+        )
+        self.assertFalse(
+            _destination_backend_unavailable(
+                torch.ops.aten.add.Tensor, (real, real), {}
+            )
+        )
+        # A device type the parser accepts but no backend serves on any in-tree
+        # build is reported unavailable, positionally or by keyword.
+        self.assertTrue(
+            _destination_backend_unavailable(
+                to_copy, (real,), {"device": torch.device("ipu")}
+            )
+        )
+        self.assertTrue(
+            _destination_backend_unavailable(
+                device_put, (real, torch.device("ipu")), {}
+            )
+        )
+        self.assertTrue(
+            _destination_backend_unavailable(
+                device_put, (real,), {"device": torch.device("ipu")}
+            )
+        )
+
+    @unittest.skipIf(torch.cuda.is_available(), "requires no usable CUDA device")
+    @unittest.skipIf(
+        torch.accelerator.current_accelerator() is None,
+        "requires some other accelerator, which is what keeps the global "
+        "device-init avoidance off while CUDA stays unusable",
+    )
+    @skipIfCppFakeTensor("the destination check lives in the Python dispatch path")
+    def test_to_unavailable_destination_skips_const_prop(self):
+        # A usable accelerator elsewhere on the machine must not make the mode
+        # run a device conversion for real. Converting to a backend this build
+        # cannot initialize has to yield a fake tensor, the same way it does
+        # when no accelerator is available at all.
+        # See https://github.com/pytorch/pytorch/issues/201733.
+        real = torch.zeros(2)
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            moved = real.to("cuda:0")
+            self.assertEqual(moved.device.type, "cuda")
+            self.assertEqual(moved.shape, torch.Size([2]))
+            put = torch.ops.prims.device_put.default(real, torch.device("cuda:0"))
+            self.assertEqual(put.device.type, "cuda")
 
     @skipIfCppFakeTensor("no unspecified fake-device index support")
     def test_conv_allows_unspecified_fake_device_index(self):

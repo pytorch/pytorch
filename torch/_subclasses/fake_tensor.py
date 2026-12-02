@@ -967,6 +967,35 @@ def _avoid_device_init() -> bool:
     )
 
 
+def _destination_backend_unavailable(func, args, kwargs) -> bool:
+    """Whether a device-changing op targets a backend this build cannot use.
+
+    FakeTensorMode's own avoid_device_init flag is global: it only reports that
+    no accelerator at all is usable. A build can have one usable accelerator
+    (say an out-of-tree backend) while the destination of a particular
+    conversion is missing, and constant propagating such a conversion runs the
+    real kernel instead of producing a fake tensor.
+    """
+    if func is torch.ops.aten._to_copy.default:
+        device = kwargs.get("device")
+    elif func is torch.ops.prims.device_put.default:
+        device = args[1] if len(args) > 1 else kwargs.get("device")
+    else:
+        return False
+    if device is None:
+        return False
+    device_type = torch.device(device).type
+    if device_type in ("cpu", "meta"):
+        return False
+    if device_type == "privateuseone":
+        return not _is_privateuse1_backend_available()
+    module = getattr(torch, device_type, None)
+    is_available = getattr(module, "is_available", None)
+    if is_available is None:
+        return True
+    return not bool(is_available())
+
+
 # The bodies of FakeTensorMode.__enter__ and __exit__, shared with
 # CppFakeTensorMode. install() puts mode in the FAKE dispatch mode slot, which
 # is empty at that point, and uninstall() takes it out.
@@ -3772,6 +3801,10 @@ class FakeTensorMode(TorchDispatchMode):
                 avoiding_device_init = True
             if func is torch.ops.prims.device_put.default:
                 avoiding_device_init = True
+        elif _destination_backend_unavailable(func, args, kwargs):
+            # One accelerator is usable but the destination of this conversion
+            # is not, so const prop would hit a kernel that cannot run here.
+            avoiding_device_init = True
 
         # skip const prop for aten._to_copy if
         # 1. input tensor is on "meta" device
