@@ -225,7 +225,7 @@ def TensorMeta(
     tensorlike: NumberType | torch.Tensor | None = None,
     *,
     shape: ShapeType | None = None,
-    strides: Sequence[int | torch.SymInt] | None = None,
+    strides: StrideType | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ):
