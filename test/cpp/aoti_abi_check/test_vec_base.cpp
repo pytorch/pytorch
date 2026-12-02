@@ -271,14 +271,6 @@ TEST(TestVecBase, TestVectorizedNAndMask) {
 TEST(TestVecBase, TestStandaloneConversions) {
   using namespace torch::headeronly::vec;
   using FloatVec = Vectorized<float>;
-  using HalfVec = Vectorized<torch::headeronly::Half>;
-  const auto [lo, hi] =
-      vec::convert_to_float(HalfVec(torch::headeronly::Half(2.0f)));
-  ExpectVecEqual(FloatVec(2.0f), lo);
-  ExpectVecEqual(FloatVec(2.0f), hi);
-  ExpectVecEqual(
-      HalfVec(torch::headeronly::Half(2.0f)),
-      vec::convert_from_float<torch::headeronly::Half>(lo, hi));
   using IntVecN = vec::VectorizedN<int, 1>;
   const IntVecN input(Vectorized<int>(3));
   ExpectVecEqual(FloatVec(3.0f), vec::convert<float>(Vectorized<int>(3)));

@@ -4,8 +4,6 @@
 #include <torch/headeronly/cpu/vec/vec_n.h>
 #include <torch/headeronly/util/irange.h>
 
-#include <tuple>
-
 namespace at::vec {
 inline namespace CPU_CAPABILITY {
 
@@ -156,35 +154,10 @@ C10_HIDDEN inline std::
 
 } // namespace CPU_CAPABILITY
 
-// Keep the FP32 types dependent so ISA specializations can still be defined
-// after including this header.
-template <typename T>
-using VecConvertFloatType =
-    std::enable_if_t<is_reduced_floating_point_v<T>, float>;
-
-template <typename T, std::enable_if_t<is_reduced_floating_point_v<T>, int> = 0>
-C10_HIDDEN inline std::tuple<
-    Vectorized<VecConvertFloatType<T>>,
-    Vectorized<VecConvertFloatType<T>>>
-convert_to_float(const Vectorized<T>& src) {
-  const auto converted =
-      convert<VecConvertFloatType<T>, 2>(VectorizedN<T, 1>(src));
-  return {converted[0], converted[1]};
-}
-
-template <typename T, std::enable_if_t<is_reduced_floating_point_v<T>, int> = 0>
-C10_HIDDEN inline Vectorized<T> convert_from_float(
-    const Vectorized<float>& lo,
-    const Vectorized<float>& hi) {
-  return convert<T, 1>(VectorizedN<VecConvertFloatType<T>, 2>(lo, hi));
-}
-
 } // namespace at::vec
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 using at::vec::convert;
-using at::vec::convert_from_float;
-using at::vec::convert_to_float;
 using at::vec::round_convert;
 using at::vec::VecConvert;
 using at::vec::VecRoundConvert;

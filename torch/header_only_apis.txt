@@ -175,8 +175,6 @@ transpose_mxn
 VecConvert
 VecRoundConvert
 convert
-convert_from_float
-convert_to_float
 round_convert
 
 # torch/headeronly/cpu/vec/vec_mask.h
