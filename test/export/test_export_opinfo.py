@@ -61,12 +61,6 @@ fake_export_no_gpu_failures = {
     xfail("geqrf"),
     xfail("sparse.sampled_addmm"),
     xfail("to_sparse"),
-    xfail("__getitem__"),
-    xfail("nn.functional.batch_norm"),
-    xfail("nn.functional.grid_sample"),
-    xfail("nn.functional.instance_norm"),
-    xfail("nn.functional.multi_margin_loss"),
-    xfail("nonzero"),
 }
 
 # CUDA-specific skip set generation
