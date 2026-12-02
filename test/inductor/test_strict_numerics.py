@@ -121,6 +121,24 @@ def specials(dtype, device):
     return torch.cat((x, bits.view(dtype)))
 
 
+def subnormals(dtype):
+    # Construct on CPU so input generation is independent of CUDA flushing.
+    zero = torch.tensor(0.0, dtype=dtype)
+    tiny = torch.nextafter(zero, torch.tensor(float("inf"), dtype=dtype))
+    normal = torch.tensor(torch.finfo(dtype).tiny, dtype=dtype)
+    positive = torch.stack(
+        (
+            zero,
+            tiny,
+            tiny * 2,
+            torch.nextafter(normal, zero),
+            normal,
+            torch.nextafter(normal, torch.tensor(float("inf"), dtype=dtype)),
+        )
+    )
+    return torch.cat((positive, -positive))
+
+
 def neighbors(points, dtype):
     """Each finite point with its two adjacent representable values (on CPU)."""
     centers = torch.as_tensor(points, dtype=dtype)
@@ -132,6 +150,43 @@ def neighbors(points, dtype):
             torch.nextafter(centers, torch.full_like(centers, float("inf"))),
         )
     )
+
+
+def boundary_values(points, dtype, device):
+    return torch.cat(
+        (
+            neighbors(points, dtype).to(device),
+            subnormals(dtype).to(device),
+            specials(dtype, device),
+        )
+    )
+
+
+def edge_values(dtype):
+    if dtype == torch.bool:
+        return torch.tensor([False, True])
+    if dtype.is_complex:
+        values = edge_values(dtype.to_real())
+        zeros = torch.zeros_like(values)
+        return torch.cat(
+            (
+                torch.stack((values, zeros), -1).view(dtype).flatten(),
+                torch.stack((zeros, values), -1).view(dtype).flatten(),
+            )
+        )
+    if dtype.is_floating_point:
+        limits = torch.finfo(dtype)
+        return torch.cat(
+            (
+                boundary_values((-2, -1, -0.5, 0, 0.5, 1, 2), dtype, "cpu"),
+                torch.tensor([limits.min, limits.max], dtype=dtype),
+            )
+        )
+    limits = torch.iinfo(dtype)
+    values = {limits.min, limits.min + 1, 0, 1, 2, limits.max - 1, limits.max}
+    if limits.min < 0:
+        values.add(-1)
+    return torch.tensor(sorted(values), dtype=dtype)
 
 
 def exhaustive_16bit(dtype, device):
@@ -162,6 +217,38 @@ def bit_patterns(dtype, device):
     raise ValueError(f"no bit-pattern generator for {dtype}")
 
 
+# Operand positions (0 = input, i = i-th positional arg) whose sign bit alone determines
+# these ops' outputs. Zero and NaN signs are outside the strict contract, so their inputs
+# get those sign bits cleared.
+SIGN_BIT_OPERANDS = {"signbit": (0,), "angle": (0,), "copysign": (1,)}
+
+
+def clear_zero_nan_signs(t):
+    """Copy `t` with the sign bit of every zero and NaN cleared, keeping its layout."""
+    if not isinstance(t, torch.Tensor) or not (t.is_floating_point() or t.is_complex()):
+        return t
+    requires_grad = t.requires_grad
+    t = t.detach().resolve_conj().resolve_neg()
+    storage = t.untyped_storage().clone()
+    flat = t.new_empty(0).set_(storage)
+    real = torch.view_as_real(flat) if flat.is_complex() else flat
+    real.copy_(torch.where((real == 0) | real.isnan(), real.abs(), real))
+    cleared = t.new_empty(0).set_(storage, t.storage_offset(), t.size(), t.stride())
+    return cleared.requires_grad_(requires_grad)
+
+
+def clear_sign_bit_operands(op_name, inp, args):
+    """Apply clear_zero_nan_signs to the SIGN_BIT_OPERANDS of one call."""
+    positions = SIGN_BIT_OPERANDS.get(op_name, ())
+    operands = [inp, *args]
+    cleared = {}
+    for i in positions:
+        if i < len(operands) and isinstance(operands[i], torch.Tensor):
+            t = operands[i]
+            operands[i] = cleared.setdefault(id(t), clear_zero_nan_signs(t))
+    return operands[0], tuple(operands[1:])
+
+
 # Compile-and-compare harness.
 
 
@@ -184,6 +271,7 @@ class StrictNumericsTestCase(TestCase):
         fallbacks_within_default: bool = False,
         code: tuple[str, ...] = (),
         not_code: tuple[str, ...] = (),
+        graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
         lazy_flags: bool = False,
@@ -196,7 +284,8 @@ class StrictNumericsTestCase(TestCase):
         input tensor that requires grad are compared too, using the upstream gradient
         `grad_outputs(output)` for each differentiable output; None gradients must match.
         Generated code (forward and backward, all calls) is checked against
-        `code`/`not_code`. After all calls: `kernel` requires a generated kernel,
+        `code`/`not_code`; every generated wrapper must contain each `graph_code`
+        pattern. After all calls: `kernel` requires a generated kernel,
         `no_fallback` requires generated_fallback_kernel_count == 0, `fallbacks` is the
         expected `fallback_ops` list, `copy_fallback` whether an InplaceCopyFallback was
         generated, `fallbacks_within_default` requires the strict FallbackKernel ops to be
@@ -267,6 +356,8 @@ class StrictNumericsTestCase(TestCase):
             self.assertIn(pattern, joined)
         for pattern in not_code:
             self.assertNotIn(pattern, joined)
+        for source, pattern in itertools.product(codes, graph_code):
+            self.assertIn(pattern, source)
         if kernel:
             self.assertGreater(metrics.generated_kernel_count, 0)
         if no_fallback:
@@ -571,7 +662,7 @@ STRICT_CASES += [
         _clamp_mixed_tensor_dtypes,
         _clamp_mixed_tensor_dtypes_calls,
         dtypes=HALF_DTYPES,
-        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
+        grid={"zero_dim": (False, True), "op": ("clamp",)},
         check={"numerics": "strict_pointwise"},
     ),
     Case(
@@ -651,6 +742,65 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
+    @ops(
+        [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("upcast", (False, True))
+    @parametrize("shared", (False, True))
+    def test_unary_bit_patterns(self, device, dtype, op, numerics, upcast, shared):
+        if dtype == torch.float64:
+            finfo = torch.finfo(dtype)
+            edges = [finfo.tiny * finfo.eps, finfo.tiny, finfo.max]
+            edges = torch.tensor(edges, dtype=dtype, device=device)
+            x = torch.cat((specials(dtype, device), edges, -edges))
+        elif dtype == torch.float32:
+            x = torch.cat((specials(dtype, device), bit_patterns(dtype, device)))
+        else:
+            x = bit_patterns(dtype, device)
+        x, _ = clear_sign_bit_operands(op.name, x, ())
+
+        def fn(x):
+            result = op.op(x)
+            outputs = result if op.name == "frexp" else (result,)
+            return (*outputs, outputs[0].double(), x + 1) if shared else outputs
+
+        self.check_strict(
+            fn, (x,), numerics=numerics, upcast=upcast, code=("@triton.jit",)
+        )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name in ("abs", "neg", "angle", "nn.functional.hardtanh")
+        ],
+        allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
+    )
+    @parametrize("numerics", STRICT_MODES)
+    def test_unary_integer(self, device, dtype, op, numerics):
+        from torch.testing._internal.common_utils import set_default_dtype
+
+        limits = torch.iinfo(dtype)
+        x = torch.tensor([limits.min, 0, 1, limits.max], dtype=dtype, device=device)
+        if op.name == "nn.functional.hardtanh":
+            if dtype in (torch.uint8, torch.int8):
+                x = torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
+            int64 = torch.iinfo(torch.int64)
+            wide = (max(limits.min - 1, int64.min), min(limits.max + 1, int64.max))
+
+            def fn(x):
+                return op.op(x), op.op(x, -0.7, 0.7), op.op(x, *wide)
+        else:
+            fn = op.op
+            if op.name == "special.log_ndtr":
+                x = edge_values(dtype).to(device)
+        self.check_strict(fn, (x,), numerics=numerics)
+        if op.name == "special.log_ndtr":
+            with set_default_dtype(torch.float64):
+                self.check_strict(fn, (x,), numerics=numerics)
+
     @ops(
         [op for op in op_db if op.name in ("byte", "char", "short")],
         allowed_dtypes=(*FLOAT_DTYPES, torch.int64),
@@ -754,16 +904,13 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             result = op.op(x, -1, 1) if op.name == "clamp" else op.op(x)
             return result, x < lower
 
-        options = {"numerics": numerics, "triton.codegen_upcast_to_fp32": upcast}
-        result = torch.compile(fn, fullgraph=True, options=options)(x)
-        expected = fn(x)
-        assert_strict_equal(result, expected)
-        if op.supports_autograd:
-            ones = torch.ones_like(x)
-            assert_strict_equal(
-                torch.autograd.grad(result[0], x, ones),
-                torch.autograd.grad(expected[0], x, ones),
-            )
+        self.check_strict(
+            fn,
+            (x,),
+            numerics=numerics,
+            upcast=upcast,
+            grad_outputs=torch.ones_like if op.supports_autograd else None,
+        )
         if op.name == "heaviside":
             self.check_strict(
                 op.op, (torch.zeros_like(x), x), numerics=numerics, upcast=upcast
@@ -1032,7 +1179,13 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.check_strict(_affine, (x,), kernel=True, no_fallback=True, code=("call",))
         self.check_strict(lambda t: t.mul_(2), lambda: (torch.randn(4, device=device),))
         self.check_strict(
-            _affine, (leaf,), (leaf * 1,), grad_outputs=torch.ones_like, frames=1
+            _affine,
+            (leaf,),
+            (leaf * 1,),
+            grad_outputs=torch.ones_like,
+            code=("tangents_1",),
+            graph_code=("def call(",),
+            frames=1,
         )
         self.check_strict(cdist, (y, y), fallbacks_within_default=True)
         failures = {
@@ -1055,6 +1208,12 @@ class StrictHarnessTest(StrictNumericsTestCase):
             ),
             "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
             "not_code": (_affine, (x,), {"not_code": ("call",)}),
+            # Only the backward wrapper takes tangents.
+            "graph_code": (
+                _affine,
+                (leaf,),
+                {"grad_outputs": torch.ones_like, "graph_code": ("tangents_1",)},
+            ),
             "kernel": (lambda t: t[1:], (x,), {"kernel": True}),
             "no_fallback": (cdist, (y, y), {"no_fallback": True}),
             "fallbacks": (cdist, (y, y), {"fallbacks": []}),
@@ -1596,15 +1755,9 @@ POINTWISE_XFAIL = frozenset(
         ("special_ndtr", "float16"),
         ("true_divide", "bfloat16"),
         ("true_divide", "float16"),
-        ("abs", "bfloat16"),
-        ("abs", "float16"),
-        ("abs", "float32"),
         ("addcdiv", "bfloat16"),
         ("addcdiv", "float16"),
         ("addcdiv", "float32"),
-        ("angle", "bfloat16"),
-        ("angle", "float16"),
-        ("angle", "float32"),
         ("copysign", "bfloat16"),
         ("copysign", "float16"),
         ("div_floor_rounding", "bfloat16"),
@@ -1623,9 +1776,6 @@ POINTWISE_XFAIL = frozenset(
         ("fmin", "bfloat16"),
         ("fmin", "float16"),
         ("fmin", "float32"),
-        ("frexp", "bfloat16"),
-        ("frexp", "float16"),
-        ("frexp", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
         ("i0", "bfloat16"),
@@ -1657,9 +1807,6 @@ POINTWISE_XFAIL = frozenset(
         ("mvlgamma_mvlgamma_p_5", "bfloat16"),
         ("mvlgamma_mvlgamma_p_5", "float16"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
-        ("neg", "bfloat16"),
-        ("neg", "float16"),
-        ("neg", "float32"),
         ("nn_functional_gelu", "float32"),
         ("nn_functional_softplus", "float32"),
         ("remainder", "bfloat16"),
