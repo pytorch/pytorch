@@ -36,6 +36,7 @@ import sys
 import types
 import typing
 import unittest
+import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -58,14 +59,20 @@ from .utils import (
     unwrap_if_wrapper,
 )
 from .variables import (
+    BoolBuiltinVariable,
     BuiltinVariable,
     ByteArrayBuiltinVariable,
+    BytesBuiltinVariable,
+    ComplexBuiltinVariable,
     DictBuiltinVariable,
+    FloatBuiltinVariable,
+    FrozenSetBuiltinVariable,
     FunctionalCallVariable,
     FunctorchHigherOrderVariable,
     GetAttrBuiltinVariable,
     HasAttrBuiltinVariable,
     InspectSignatureVariable,
+    IntBuiltinVariable,
     IterBuiltinVariable,
     ListBuiltinVariable,
     LocalGeneratorFunctionVariable,
@@ -76,9 +83,12 @@ from .variables import (
     PyTreeTreeIsLeafFunctionVariable,
     ReparametrizeModuleCallVariable,
     SetAttrBuiltinVariable,
+    SetBuiltinVariable,
     SkipFunctionVariable,
     SparseTensorCreationSkipVariable,
+    StrBuiltinVariable,
     TorchInGraphFunctionVariable,
+    TupleBuiltinVariable,
     UserFunctionVariable,
     UserMethodVariable,
 )
@@ -200,6 +210,7 @@ manual_torch_name_rule_map: dict[
     "torch.compiler.is_dynamo_compiling": TorchInGraphFunctionVariable,
     "torch.compiler.is_exporting": TorchInGraphFunctionVariable,
     "torch._C._is_cow_tensor": TorchInGraphFunctionVariable,
+    "torch._C._is_fake_tensor": TorchInGraphFunctionVariable,
     "torch._dynamo.eval_frame._is_in_optimized_module": TorchInGraphFunctionVariable,
     "torch._C._to_dlpack": SkipFunctionVariable,
     "torch._C._group_tensors_by_device_and_dtype": TorchInGraphFunctionVariable,
@@ -403,6 +414,7 @@ manual_torch_name_rule_map: dict[
     "torch._dynamo.disable_nested_graph_breaks": UserFunctionVariable,
     "torch._dynamo.error_on_graph_break": UserFunctionVariable,
     "torch._dynamo.override_cudagraphs": UserFunctionVariable,
+    "torch.fx.experimental.symbolic_shapes.guard_size_oblivious": TorchInGraphFunctionVariable,
     "torch.fx.experimental.symbolic_shapes.is_nested_int": UserFunctionVariable,
     "torch.fx.experimental.symbolic_shapes.guarding_hint_or_throw": TorchInGraphFunctionVariable,
     "torch.fx.experimental.symbolic_shapes.optimization_hint": TorchInGraphFunctionVariable,
@@ -934,7 +946,6 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._jit_pass_dce_allow_deleting_nodes_with_side_effects",
         "torch._C._jit_pass_dce",
         "torch._C._jit_pass_decompose_ops",
-        "torch._C._jit_pass_dedup_module_uses",
         "torch._C._jit_pass_erase_number_types",
         "torch._C._jit_pass_erase_shape_information",
         "torch._C._jit_pass_filter_non_tensor_arguments",
@@ -951,19 +962,13 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._jit_pass_fuse_clamp_w_prepacked_linear_conv",
         "torch._C._jit_pass_fuse_frozen_conv_add_relu",
         "torch._C._jit_pass_fuse_linear",
-        "torch._C._jit_pass_fuse_quantized_add_relu",
         "torch._C._jit_pass_fuse_tensorexprs",
         "torch._C._jit_pass_fuse",
         "torch._C._jit_pass_inline_fork_wait",
         "torch._C._jit_pass_inline_functional_graphs",
         "torch._C._jit_pass_inline",
         "torch._C._jit_pass_inplace_to_functional_activation",
-        "torch._C._jit_pass_insert_observer_method_for_ondevice_ptq",
-        "torch._C._jit_pass_insert_observers",
-        "torch._C._jit_pass_insert_prepack_unpack",
         "torch._C._jit_pass_insert_prepacked_ops",
-        "torch._C._jit_pass_insert_quant_dequant_for_ondevice_ptq",
-        "torch._C._jit_pass_insert_quant_dequant",
         "torch._C._jit_pass_integer_value_refinement",
         "torch._C._jit_pass_lint",
         "torch._C._jit_pass_loop_unrolling",
@@ -1010,9 +1015,6 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._jit_pass_propagate_dtype",
         "torch._C._jit_pass_propagate_shapes_on_graph_and_build_compute",
         "torch._C._jit_pass_propagate_shapes_on_graph",
-        "torch._C._jit_pass_quant_finalize_for_ondevice_ptq",
-        "torch._C._jit_pass_quant_finalize",
-        "torch._C._jit_pass_quant_fusion",
         "torch._C._jit_pass_refine_integer_values",
         "torch._C._jit_pass_refine_tuple_types",
         "torch._C._jit_pass_remove_dropout",
@@ -1020,7 +1022,6 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._jit_pass_remove_inplace_ops",
         "torch._C._jit_pass_remove_mutation",
         "torch._C._jit_pass_replace_old_ops_with_upgraders",
-        "torch._C._jit_pass_replicate_dequantize",
         "torch._C._jit_pass_run_decompositions",
         "torch._C._jit_pass_specialize_autogradzero",
         "torch._C._jit_pass_swap_functional_linear",
@@ -1186,6 +1187,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._nn._test_warn_in_autograd",
         "torch._C._nn._upsample_bicubic2d_aa",
         "torch._C._nn._upsample_bilinear2d_aa",
+        "torch._C._nn._upsample_inter_area2d",
         "torch._C._nn._upsample_lanczos2d_aa",
         "torch._C._nn._upsample_nearest_exact1d",
         "torch._C._nn._upsample_nearest_exact2d",
@@ -3590,6 +3592,8 @@ MOD_INLINELIST = [
     "torch.return_types",
     "torch.sparse",
     "torch.testing",
+    "torch.testing._creation",
+    "torch.testing._internal.common_utils",
     "torch.utils._content_store",
     "torch.utils._contextlib",
     "torch.utils._cxx_pytree",
@@ -3611,15 +3615,24 @@ if torch.distributed.is_available():
 # Modules in MOD_INLINELIST where nested graph breaks should be suppressed.
 # These are large internal modules that are inlined for correctness but whose
 # internal operations are not worth compiling as separate NGB subgraphs.
-NGB_SUPPRESS_INLINELIST: set[str] = set()
+NGB_SUPPRESS_MODULES: set[str] = set()
+
+# NGB-only module/qualname matching avoids importing test-only modules.
+NGB_SUPPRESS_FUNCTION_NAMES: dict[str, set[str]] = {
+    "torch._prims_common.wrappers": {"_maybe_resize_out"},
+    "torch.testing._comparison": {"assert_close"},
+    "torch.testing._creation": {"make_tensor"},
+    "torch.testing._internal.common_nn": {"get_new_module_tests"},
+    "torch.testing._internal.common_utils": {"TestCase.assertEqual", "TestCase.setUp"},
+}
 
 if torch.distributed.is_available():
-    NGB_SUPPRESS_INLINELIST.add("torch.distributed")
+    NGB_SUPPRESS_MODULES.add("torch.distributed")
 
-if not NGB_SUPPRESS_INLINELIST <= MOD_INLINELIST:
+if not NGB_SUPPRESS_MODULES <= MOD_INLINELIST:
     raise AssertionError(
-        "NGB_SUPPRESS_INLINELIST entries must also be in MOD_INLINELIST: "
-        f"{NGB_SUPPRESS_INLINELIST - MOD_INLINELIST}"
+        "NGB_SUPPRESS_MODULES entries must also be in MOD_INLINELIST: "
+        f"{NGB_SUPPRESS_MODULES - MOD_INLINELIST}"
     )
 
 
@@ -3975,6 +3988,31 @@ def _force_inline() -> Iterator[None]:
         _force_inline_flag = old_val
 
 
+def _collect_weakref_finalize_registry_codes() -> tuple[types.CodeType, ...]:
+    functions = []
+    for member in vars(weakref.finalize).values():
+        if isinstance(member, property):
+            functions.extend((member.fget, member.fset, member.fdel))
+        elif isinstance(member, (classmethod, staticmethod)):
+            functions.append(member.__func__)
+        else:
+            functions.append(member)
+    return tuple(fn.__code__ for fn in functions if isinstance(fn, types.FunctionType))
+
+
+# Guard construction mutates the registry. Tracing it can fail same-frame
+# guards or replay stale contents over newly registered finalizers.
+_WEAKREF_FINALIZE_REGISTRY_CODES = _collect_weakref_finalize_registry_codes()
+
+
+def is_weakref_finalize_registry_code(code: types.CodeType | None) -> bool:
+    return (
+        code is not None
+        and code.co_filename == _WEAKREF_FINALIZE_REGISTRY_CODES[0].co_filename
+        and any(code is entry for entry in _WEAKREF_FINALIZE_REGISTRY_CODES)
+    )
+
+
 def check_verbose(
     obj: object, is_inlined_call: bool = False, frame: Any | None = None
 ) -> SkipResult:
@@ -4048,6 +4086,9 @@ def check_verbose(
     if fi.code is not None and fi.code is typing.cast.__code__:
         return SkipResult(True, "typing.cast is a no-op, skip at top level")
 
+    if is_weakref_finalize_registry_code(fi.code):
+        return SkipResult(True, "weakref.finalize uses the finalizer registry")
+
     # Consult the central trace rules defined in torch._dynamo.trace_rules.
     reasons: set[str] = set()
     rule = lookup_inner(fi.py_obj, fi.name, fi.filename, is_inlined_call, reasons)
@@ -4105,18 +4146,19 @@ def is_torch_inline_allowed(filename: str) -> bool:
 
 
 @functools.cache
-def get_ngb_suppress_inlinelist() -> set[str]:
+def get_ngb_suppress_module_paths() -> set[str]:
     torch_dir = _module_dir(torch)
     if torch_dir is None:
         return set()
     return {
         _as_posix_path(torch_dir + m[len("torch.") :].replace(".", "/"))
-        for m in NGB_SUPPRESS_INLINELIST
+        for m in NGB_SUPPRESS_MODULES
     }
 
 
-def is_ngb_suppressed_inline(filename: str) -> bool:
-    return any(filename.startswith(d) for d in get_ngb_suppress_inlinelist())
+@functools.cache
+def is_ngb_suppressed_module(filename: str) -> bool:
+    return filename.startswith(tuple(get_ngb_suppress_module_paths()))
 
 
 @functools.cache
@@ -4139,13 +4181,22 @@ Main entry point for looking up the trace rule (the Dynamo variable) for a given
 """
 
 BUILTIN_CALLABLES = {
+    bool: BoolBuiltinVariable,
     bytearray: ByteArrayBuiltinVariable,
+    bytes: BytesBuiltinVariable,
+    complex: ComplexBuiltinVariable,
     dict: DictBuiltinVariable,
+    float: FloatBuiltinVariable,
+    frozenset: FrozenSetBuiltinVariable,
     getattr: GetAttrBuiltinVariable,
     hasattr: HasAttrBuiltinVariable,
+    int: IntBuiltinVariable,
     iter: IterBuiltinVariable,
     list: ListBuiltinVariable,
+    set: SetBuiltinVariable,
     setattr: SetAttrBuiltinVariable,
+    str: StrBuiltinVariable,
+    tuple: TupleBuiltinVariable,
 }
 
 
@@ -4311,5 +4362,6 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules.get_tensor_method.cache_clear()
     torch._dynamo.trace_rules.get_legacy_mod_inlinelist.cache_clear()
     torch._dynamo.trace_rules.get_mod_inlinelist.cache_clear()
-    torch._dynamo.trace_rules.get_ngb_suppress_inlinelist.cache_clear()
+    torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
+    torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()

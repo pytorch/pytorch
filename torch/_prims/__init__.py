@@ -2299,7 +2299,7 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
     )
 
 
-def _var_reduction_meta(inp, dims, correction):
+def _var_reduction_meta(inp, dims, correction=None):
     if utils.is_complex_dtype(inp.dtype):
         output_dtype = utils.corresponding_real_dtype(inp.dtype)
     else:
@@ -2855,6 +2855,11 @@ def _uniform_meta(
     stride: ShapeType,
     generator: torch.Generator | None = None,
 ) -> TensorLikeType:
+    torch._check_not_implemented(
+        dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        or dtype.is_complex,
+        lambda: f'"check_uniform_bounds" not implemented for {dtype}',
+    )
     return TensorMeta(shape=shape, strides=stride, dtype=dtype, device=device)
 
 
