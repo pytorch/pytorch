@@ -3392,6 +3392,16 @@ class CommonTemplate:
         for i in inps:
             self.common(fn, (i,), check_lowp=False)
 
+    @parametrize("dtype", (torch.float32, torch.int32, torch.int64))
+    @parametrize("n", (125, 1025, 4000))
+    def test_sum_constant(self, dtype, n):
+        # https://github.com/pytorch/pytorch/issues/207478
+        def fn(x):
+            ones = torch.ones_like(x, dtype=dtype)
+            return ones.sum(), ones.sum(-1), torch.full_like(x, -1.0).prod(-1)
+
+        self.common(fn, (torch.rand(3, n),), check_lowp=False)
+
     def test_sum_dtype(self):
         sum_dtype = torch.double if self.device != "mps" else torch.bfloat16
 
