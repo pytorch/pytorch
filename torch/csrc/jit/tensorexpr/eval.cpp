@@ -49,8 +49,9 @@ static inline std::enable_if_t<std::is_integral_v<T>, T> div_value(
 }
 
 template <typename T>
-static inline std::enable_if_t<std::is_floating_point_v<T>, T>
-    __ubsan_ignore_float_divide_by_zero__ div_value(T lhs, T rhs) {
+static inline std::enable_if_t<std::is_floating_point_v<T>, T> div_value(
+    T lhs,
+    T rhs) {
   return lhs / rhs;
 }
 
@@ -1167,9 +1168,7 @@ class SimpleIREvaluatorImpl : public IRVisitor {
       case kSqrt:
         return std::sqrt(v);
       case kRsqrt: {
-        auto rsqrt = [](TInput v) __ubsan_ignore_float_divide_by_zero__ {
-          return 1.0f / std::sqrt(v);
-        };
+        auto rsqrt = [](TInput v) { return 1.0f / std::sqrt(v); };
         return rsqrt(v);
       }
       case kCeil:
@@ -1260,7 +1259,7 @@ SimpleIREvaluator::~SimpleIREvaluator() = default;
 
 void SimpleIREvaluator::call(const std::vector<CallArg>& args) {
   std::vector<void*> raw_args(args.size());
-  for (size_t i = 0; i < args.size(); i++) {
+  for (const auto i : c10::irange(args.size())) {
     auto const& bufferArg = buffer_args()[i];
     auto const& callArg = args[i];
     raw_args[i] = argToPtr(bufferArg, callArg);
