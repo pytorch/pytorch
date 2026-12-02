@@ -10936,6 +10936,26 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 ),
             )
 
+    def test_index_select_scalar_input_validation(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/206976
+        # Inductor must reject empty/multi-element indices for scalar inputs,
+        # matching eager and aot_eager behavior.
+        def select(x, index):
+            return torch.index_select(x, 0, index)
+
+        x = torch.tensor(7)
+        compiled = torch.compile(select, backend="inductor", fullgraph=True)
+        # 1-element index is valid in all modes
+        result = compiled(x, torch.zeros(1, dtype=torch.int64))
+        self.assertEqual(result, x)
+        # 0-element and 2-element indices must raise RuntimeError
+        for count in (0, 2):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"index_select\(\): Index to scalar can have only 1 value",
+            ):
+                compiled(x, torch.zeros(count, dtype=torch.int64))
+
     @skip_if_device(lambda device: device == "cpu", f"requires {GPU_TYPE}")
     @xfail_if_mps_unimplemented
     @skipCUDAIf(not TEST_CUDNN, "CUDNN not available")

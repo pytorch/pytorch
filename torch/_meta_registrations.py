@@ -1121,6 +1121,11 @@ def meta_index_select(self, dim, index):
     result_size = list(self.size())
     if self.dim() > 0:
         result_size[dim] = index.numel()
+    else:
+        torch._check(
+            index.numel() == 1,
+            lambda: f"index_select(): Index to scalar can have only 1 value, got {index.numel()} value(s)",
+        )
     return self.new_empty(result_size)
 
 
