@@ -9,11 +9,14 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor import config
 from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_utils import get_storage
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.testing._internal.common_cuda import tf32_off, tf32_on
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing import FileCheck
 from torch.testing._internal.common_utils import HardwareClassification, parametrize
 
 
@@ -55,14 +58,16 @@ class TestTokenLinearBmm(TestCase):
         counters.clear()
         torch._dynamo.reset()
 
-    def check(self, fn, *args, rewrites, copies_removed=0, dtype=torch.float32):
+    def check(
+        self, fn, *args, rewrites, copies_removed=0, dtype=torch.float32, tol=None
+    ):
         with (
             torch.no_grad(),
             config.patch(token_linear_bmm_rewrite=True, fx_graph_cache=False),
         ):
             actual, code = run_and_get_code(torch.compile(fn), *args)
             expected = fn(*args)
-        self.assertEqual(actual, expected, **TOL[dtype])
+        self.assertEqual(actual, expected, **(tol or TOL[dtype]))
         for a, e in zip(
             *(o if isinstance(o, tuple) else (o,) for o in (actual, expected))
         ):
@@ -86,6 +91,46 @@ class TestTokenLinearBmm(TestCase):
         x = torch.randn(B, N, D, device=device, dtype=dtype)
         code = self.check(mod, x, rewrites=1, dtype=dtype)
         self.assertNotIn("extern_kernels.mm(", code)
+        # the bmm reads the weight through a stride-0 view; no [B, M, N] buffer is materialized
+        FileCheck().check(f"({B}, {M}, {N}), (0, {N}, 1)").check_not(
+            f"empty_strided_cuda(({B}, {M}, {N})"
+        ).run(code)
+
+    def test_training_does_not_fire(self, device):
+        mod = TokenMixer(N, M, bias=True).to(device)
+        x = torch.randn(B, N, D, device=device, requires_grad=True)
+        with config.patch(token_linear_bmm_rewrite=True, force_disable_caches=True):
+            torch.compile(mod)(x).sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertEqual(counters["inductor"]["token_linear_bmm_rewrite"], 0)
+
+    @config.patch(freezing=True)
+    def test_freezing(self, device):
+        mod = TokenMixer(N, M, bias=True).to(device).eval()
+        self.check(mod, torch.randn(B, N, D, device=device), rewrites=1)
+
+    def test_aoti(self, device):
+        mod = TokenMixer(N, M, bias=True).to(device).eval()
+        x = torch.randn(B, N, D, device=device)
+        with (
+            torch.no_grad(),
+            config.patch(token_linear_bmm_rewrite=True, force_disable_caches=True),
+        ):
+            ep = torch.export.export(mod, (x,))
+            path = torch._inductor.aoti_compile_and_package(ep)
+            actual = torch._inductor.aoti_load_package(path)(x)
+            self.assertEqual(actual, mod(x), **TOL[x.dtype])
+        self.assertEqual(counters["inductor"]["token_linear_bmm_rewrite"], 1)
+
+    @parametrize("m", [1000, 1100])
+    def test_byte_model_weight_reads(self, device, m):
+        # Without a bias the byte model fires when the weight re-reads, 2 * N * M / C, cost less than the
+        # copy of x, 2 * N * D, i.e. M < C * D = 1024 here
+        dtype = torch.bfloat16
+        x, _, _ = self.inputs(device, dtype, d=32)
+        w = torch.randn(m, N, device=device, dtype=dtype) / N**0.5
+        fn = lambda x, w: consume(token_linear(x, w))  # noqa: E731
+        self.check(fn, x, w, rewrites=int(m < 1024), dtype=dtype)
 
     @parametrize("bias", [False, True])
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
@@ -137,11 +182,74 @@ class TestTokenLinearBmm(TestCase):
         self.assertEqual(cnt.frame_count, 1)
         self.assertEqual(counters["inductor"]["token_linear_bmm_rewrite"], 1)
 
+    @parametrize("bias", [False, True])
+    def test_dynamic_out_features(self, device, bias):
+        # A symbolic M would need a guard for the bias gate (M <= N) and raw SymInts in the new
+        # nodes' args; the rewrite bails instead, and adds no guard
+        def fn(x, w, b):
+            return consume(token_linear(x, w, b if bias else None))
+
+        x = torch.randn(B, N, D, device=device)
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=cnt)
+        with (
+            torch.no_grad(),
+            config.patch(token_linear_bmm_rewrite=True, force_disable_caches=True),
+        ):
+            for m in (M, N + 8):
+                w = torch.randn(m, N, device=device) / N**0.5
+                b = torch.randn(m, device=device)
+                torch._dynamo.mark_dynamic(w, 0)
+                torch._dynamo.mark_dynamic(b, 0)
+                self.assertEqual(compiled(x, w, b), fn(x, w, b), **TOL[x.dtype])
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["token_linear_bmm_rewrite"], 0)
+
     def test_dynamic_token_dim(self, device):
         x, w, b = self.inputs(device)
         torch._dynamo.mark_dynamic(x, 1)
         torch._dynamo.mark_dynamic(w, 1)
         self.check(lambda x, w, b: consume(token_linear(x, w, b)), x, w, b, rewrites=0)
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_pointwise_producer(self, device, dtype):
+        # The copy of x fuses into the kernel computing x, so the rewrite saves no bytes
+        x, w, b = self.inputs(device, dtype)
+        fn = lambda x, w, b: consume(token_linear(F.gelu(x), w, b))  # noqa: E731
+        self.check(fn, x, w, b, rewrites=0, dtype=dtype)
+
+    def test_pointwise_producer_behind_view(self, device):
+        x, w, b = self.inputs(device)
+
+        def fn(x, w, b):
+            x = F.gelu(x.reshape(B, N * D)).view(B, N, D)
+            return consume(token_linear(x, w, b))
+
+        self.check(fn, x, w, b, rewrites=0)
+
+    def test_reduction_producer(self, device):
+        # Unlike a pointwise producer, a reduction doesn't absorb the copy for free
+        _, w, b = self.inputs(device)
+        x = torch.randn(B, N, D, 8, device=device)
+        fn = lambda x, w, b: consume(token_linear(x.sum(-1), w, b))  # noqa: E731
+        self.check(fn, x, w, b, rewrites=1)
+
+    @parametrize("bias", [False, True])
+    def test_shared_pointwise_producer(self, device, bias):
+        # x also feeds a GEMM, so it is written either way; the fused copy costs its write, N * D.
+        # N * D > 2 * N * M / C holds without a bias, but not with its 1.5 * M * D on top (bf16 keeps
+        # the baddbmm's bias fused).
+        dtype = torch.bfloat16
+        x, _, _ = self.inputs(device, dtype)
+        w = torch.randn(N, N, device=device, dtype=dtype) / N**0.5
+        b = torch.randn(N, device=device, dtype=dtype)
+        w2 = torch.randn(D, D, device=device, dtype=dtype)
+
+        def fn(x, w, b, w2):
+            x = F.gelu(x)
+            return consume(token_linear(x, w, b if bias else None)), x @ w2
+
+        self.check(fn, x, w, b, w2, rewrites=int(not bias), dtype=dtype)
 
     def test_flag_off(self, device):
         x, w, b = self.inputs(device)
@@ -234,10 +342,15 @@ class TestTokenLinearBmm(TestCase):
 
         self.check(fn, x, w, b, w2, rewrites=0)
 
-    def test_pattern_count_without_sites(self, device):
-        # Transpose copies that are not token linears must not show up as pattern matches
+    @parametrize("case", ["no_sites", "dry_run_rejects"])
+    def test_pattern_count_without_rewrite(self, device, case):
+        # Transpose copies that are not token linears, or whose rewrite the dry run rejects (here: the
+        # result is a graph output), must not show up as pattern matches
         x, w, b = self.inputs(device)
-        fn = lambda x, w, b: F.gelu(token_linear(x, w, b).transpose(1, 2))  # noqa: E731
+        if case == "no_sites":
+            fn = lambda x, w, b: F.gelu(token_linear(x, w, b).transpose(1, 2))  # noqa: E731
+        else:
+            fn = token_linear
         matches = []
         for flag in (False, True):
             counters.clear()
@@ -264,19 +377,63 @@ class TestTokenLinearBmm(TestCase):
         def fn(x, w):
             return consume((x.transpose(1, 2).contiguous() @ w.t()).transpose(1, 2))
 
-        x, w, _ = self.inputs(device, d=d)
-        self.check(fn, x, w, rewrites=int(d >= 32))
+        x, w, _ = self.inputs(device, torch.bfloat16, d=d)
+        self.check(fn, x, w, rewrites=int(d >= 32), dtype=torch.bfloat16)
+
+    @parametrize("tf32", [False, True])
+    def test_fp32_cuda_core_feature_dim(self, device, tf32):
+        # Without TF32 an fp32 site needs D to be a multiple of the 64-wide CUDA-core GEMM tile
+        x, w, _ = self.inputs(device, d=96)
+        fn = lambda x, w: consume(token_linear(x, w))  # noqa: E731
+        with tf32_on(self) if tf32 else tf32_off():
+            self.check(fn, x, w, rewrites=int(tf32), tol=TOL[torch.float16])
 
     @parametrize("bias", [False, True])
-    @parametrize("m", [N, N + 1])
-    def test_bias_output_wider_than_tokens(self, device, bias, m):
-        # With a bias, baddbmm writes and re-reads the broadcast bias over its [B, M, D] output, which
-        # loses to the [B, N, D] copy it saves once M > N
+    @parametrize("m", [48, 56])
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_byte_model_bias(self, device, bias, m, dtype):
+        # Where Inductor keeps the baddbmm's bias fused (16-bit), the bias written and re-read over its
+        # [B, M, D] output counts as 1.5 * M * D: 2 * N * D > 2 * N * M / C + 1.5 * M * D holds for
+        # M < 52 here. In fp32 Inductor moves the bias into the pointwise consumer, so it costs nothing.
+        x, _, _ = self.inputs(device, dtype)
+        w = torch.randn(m, N, device=device, dtype=dtype) / N**0.5
+        b = torch.randn(m, device=device, dtype=dtype)
+        fn = lambda x, w, b: consume(token_linear(x, w, b if bias else None))  # noqa: E731
+        fires = not bias or m < 52 or dtype == torch.float32
+        self.check(fn, x, w, b, rewrites=int(fires), dtype=dtype)
+
+    @parametrize("m", [48, 56])
+    def test_fp32_bias_without_pointwise_consumer(self, device, m):
+        # The result feeds a reduction, so Inductor keeps the fp32 baddbmm's bias fused, and it counts
         x, _, _ = self.inputs(device)
         w = torch.randn(m, N, device=device) / N**0.5
         b = torch.randn(m, device=device)
-        fn = lambda x, w, b: consume(token_linear(x, w, b if bias else None))  # noqa: E731
-        self.check(fn, x, w, b, rewrites=int(not bias or m <= N))
+        fn = lambda x, w, b: token_linear(x, w, b).sum(-1)  # noqa: E731
+        self.check(fn, x, w, b, rewrites=int(m < 52))
+
+    def test_views_alias_rewritten_storage(self, device):
+        # y[:, 0, 0] keeps its strides after the rewrite but now views the bmm result. Its fake tensor
+        # must alias the bmm's storage, not the erased mm's: reinplacing decides by storage identity.
+        x, w, _ = self.inputs(device)
+        stale = []
+
+        def check_views(graph):
+            for n in graph.nodes:
+                schema = getattr(n.target, "_schema", None)
+                if schema is None or schema.is_mutable or not schema.returns:
+                    continue
+                if schema.returns[0].alias_info is None:
+                    continue
+                if get_storage(n.meta["val"]) != get_storage(n.args[0].meta["val"]):
+                    stale.append(n.format_node())
+
+        def fn(x, w):
+            y = token_linear(x, w)
+            return y[:, 0, 0] + 1, consume(y)
+
+        with config.patch(post_grad_custom_post_pass=check_views):
+            self.check(fn, x, w, rewrites=1)
+        self.assertEqual(stale, [])
 
     def test_as_strided_user(self, device):
         # as_strided reads the storage of its input, whose layout the rewrite would change

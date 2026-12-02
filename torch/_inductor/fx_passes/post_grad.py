@@ -2767,6 +2767,27 @@ def should_prefer_unfused_addmm(match):
     return all(is_pointwise_use(use) for use in output.users)
 
 
+def keep_bias_fused_for_dtype(inp: torch.fx.Node) -> bool:
+    """Whether addmm / baddbmm keep their bias input fused for its dtype, even when every use is pointwise."""
+    if not (
+        config.keep_addmm_fused_for_half_dtypes
+        and inp.meta["val"].dtype in (torch.bfloat16, torch.float16)
+    ):
+        return False
+    # Narrowing-cast unfuse (PR #183680) is XPU-only: it preserves
+    # precision on XPU pointwise but regresses accuracy on ROCm
+    # (basic_gnn_edgecnn training+amp fails on gfx950 otherwise).
+    if inp.meta["val"].device.type != "xpu":
+        return True
+    return not (
+        inp.op == "call_function"
+        and inp.target is torch.ops.prims.convert_element_type.default
+        and inp.args[0].meta["val"].dtype.is_floating_point
+        and torch.finfo(inp.args[0].meta["val"].dtype).bits
+        > torch.finfo(inp.meta["val"].dtype).bits
+    )
+
+
 def should_prefer_unfused_baddbmm(match):
     inp = match.kwargs["inp"]
     if not is_gpu(inp.meta["val"].device.type):
@@ -2797,23 +2818,8 @@ def should_prefer_unfused_baddbmm(match):
     extra_check=should_prefer_unfused_addmm,
 )
 def unfuse_bias_add_to_pointwise(match: Match, mat1, mat2, *, inp, alpha, beta):
-    if config.keep_addmm_fused_for_half_dtypes and inp.meta["val"].dtype in (
-        torch.bfloat16,
-        torch.float16,
-    ):
-        # Narrowing-cast unfuse (PR #183680) is XPU-only: it preserves
-        # precision on XPU pointwise but regresses accuracy on ROCm
-        # (basic_gnn_edgecnn training+amp fails on gfx950 otherwise).
-        if inp.meta["val"].device.type != "xpu":
-            return
-        if not (
-            inp.op == "call_function"
-            and inp.target is torch.ops.prims.convert_element_type.default
-            and inp.args[0].meta["val"].dtype.is_floating_point
-            and torch.finfo(inp.args[0].meta["val"].dtype).bits
-            > torch.finfo(inp.meta["val"].dtype).bits
-        ):
-            return
+    if keep_bias_fused_for_dtype(inp):
+        return
 
     def repl(inp, x1, x2, alpha, beta):
         mm_result = x1 @ x2
@@ -2841,20 +2847,8 @@ def unfuse_bias_add_to_pointwise(match: Match, mat1, mat2, *, inp, alpha, beta):
     extra_check=should_prefer_unfused_baddbmm,
 )
 def unfuse_bias_baddbmm_to_pointwise(match: Match, mat1, mat2, *, inp, alpha, beta):
-    if config.keep_addmm_fused_for_half_dtypes and inp.meta["val"].dtype in (
-        torch.bfloat16,
-        torch.float16,
-    ):
-        if inp.meta["val"].device.type != "xpu":
-            return
-        if not (
-            inp.op == "call_function"
-            and inp.target is torch.ops.prims.convert_element_type.default
-            and inp.args[0].meta["val"].dtype.is_floating_point
-            and torch.finfo(inp.args[0].meta["val"].dtype).bits
-            > torch.finfo(inp.meta["val"].dtype).bits
-        ):
-            return
+    if keep_bias_fused_for_dtype(inp):
+        return
 
     def repl(inp, x1, x2, alpha, beta):
         bmm_result = torch.bmm(x1, x2)
