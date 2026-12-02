@@ -1199,6 +1199,8 @@ def register_fake(
         implementation runs on fake data and this FakeTensor implementation is
         not used. To run it, register a rule for the operator and subclass with
         :func:`torch.library.register_torch_dispatch` that unwraps the subclass.
+        The rule also runs in eager mode. Rewrap the outputs if the operator
+        should return the subclass.
 
     This API may be used as a decorator (see examples).
 

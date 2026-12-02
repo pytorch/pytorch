@@ -1152,11 +1152,10 @@ from user code:
             TorchRuntimeError,
             lambda: torch.compile(fn, backend="eager", fullgraph=True)(x),
             """\
-Custom op accessed data of a Tensor subclass wrapping FakeTensors
+Custom op accessed a data pointer with a Tensor subclass input
   Explanation: A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.
-  Hint: Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs.
+  Hint: Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.
   Hint: Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.
-  Hint: For a Python custom op, handle subclass inputs that wrap FakeTensors in its implementation.
   Hint: If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data.
 
   Developer debug context: mylib.error_messages_subclass_data_ptr
@@ -1172,13 +1171,19 @@ from user code:
             with self.assertRaisesRegex(TorchRuntimeError, "Tensor subclass wrapping"):
                 torch.compile(fn, backend="eager")(x)
 
+        self.assertIs(type(fn(x)), ScaledTensor)
+
         @foo.register_torch_dispatch(ScaledTensor)
         def _(cls, func, types, args, kwargs):
             return func(args[0]._data)
 
         torch._dynamo.reset()
+        eager_out = fn(x)
+        self.assertIs(type(eager_out), torch.Tensor)
+        self.assertEqual(eager_out, x._data * 2)
         out = torch.compile(fn, backend="eager", fullgraph=True)(x)
-        self.assertEqual(out, x._data * 2)
+        self.assertIs(type(out), torch.Tensor)
+        self.assertEqual(out, eager_out)
 
     def test_custom_op_tensor_subclass_fake_impl_data_ptr(self):
         ScaledTensor = self._make_scaled_tensor_cls(None)
@@ -1201,7 +1206,8 @@ from user code:
         with torch._dynamo.config.patch(suppress_errors=False):
             for fullgraph in (True, False):
                 with self.assertRaisesRegex(
-                    TorchRuntimeError, "fake implementation itself accessed"
+                    TorchRuntimeError,
+                    "Custom op accessed a data pointer with a Tensor subclass input",
                 ):
                     torch.compile(fn, backend="eager", fullgraph=fullgraph)(x)
 
