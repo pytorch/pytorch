@@ -3449,6 +3449,40 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             self.assertEqual("tl.pointer_type(tl.float32)" in code, partials)
 
     @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device() or not meta_ws_enabled(),
+        "Need Blackwell with device-side TMA support and meta WS (2-CTA)",
+    )
+    @parametrize("op", ("matrix_sum", "matrix_sum_offset", "matrix_amax"))
+    # One and three row tiles per batch: an odd count, so the 2-CTA cluster
+    # adds a phantom row tile to each batch; one tile holds a batch's matrix,
+    # three reduce from partials.
+    @parametrize("M", (96, 300))
+    def test_blackwell_bmm_matrix_reduction_two_ctas_phantom_tile(
+        self, op: str, M: int
+    ):
+        """The phantom row tile a 2-CTA cluster adds to a batch with an odd
+        number of row tiles stores no per-batch result or partial: it holds
+        none of the matrix, and its slot belongs to a real tile."""
+        from torch._inductor.select_algorithm import TritonTemplateKernel
+
+        with mock.patch.object(
+            TritonTemplateKernel,
+            "_config_supports_reduction_epilogue",
+            lambda self: True,
+        ):
+            kernels, code = self._run_bmm_reduction(
+                self.BMM_OPS[op],
+                64,
+                M,
+                64,
+                128,
+                BlackwellBMMConfig(128, 128, 64, 4, 8, two_ctas=True),
+                **{"triton.enable_template_tma_store": True},
+            )
+        self.assertEqual(len(kernels), 1, kernels)
+        FileCheck().check("two_ctas=True").run(code)
+
+    @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
