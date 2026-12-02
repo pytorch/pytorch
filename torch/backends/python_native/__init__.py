@@ -23,7 +23,7 @@ Example usage::
 
     # Context manager support
     with pn.triton.disabled():
-        result = some_computation()  # no conditional Triton ops or AOT kernels here
+        result = some_computation()  # Triton's conditional ops off (see disabled())
 
     # Query capabilities
     print(pn.available_dsls)  # ['triton', 'cutedsl']
