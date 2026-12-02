@@ -27,6 +27,7 @@ from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
 from torch.fx.immutable_collections import immutable_dict
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, Identity, ModularIndexing
+from torch.utils._sympy.numbers import is_infinite
 from torch.utils._sympy.symbol import free_symbol_is_type, symbol_is_type, SymT
 
 from ..._dynamo.utils import counters
@@ -86,7 +87,13 @@ from .common import (
     Kernel,
     PythonPrinter,
 )
-from .multi_kernel import MultiKernel, SizeHintMultiKernel
+from .multi_kernel import (
+    BenchmarkedMultiKernel,
+    ConditionalMultiKernel,
+    leaf_kernels,
+    MultiKernelBase,
+    SizeHintMultiKernel,
+)
 from .simd_kernel_features import (
     DisableReduction,
     EnableReduction,
@@ -607,6 +614,17 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         tiling_scores: dict[str, sympy.Expr] | None = None,
         mix_order_reduction: bool = False,
         split_as_grid_reduction: int | None = None,
+        # Force the index dtype (int32 or int64) instead of choosing it from the
+        # sizes. Choosing int32 normally adds a guard that every size fits in int32;
+        # forcing it adds no guard, so the caller has to check the sizes before
+        # launching the kernel (ConditionalMultiKernel does).
+        override_index_dtype: torch.dtype | None = None,
+        # Optimization hints to generate the kernel with instead of the example
+        # inputs' (see SizeVarAllocator.optimization_hint_overrides). Set only for the
+        # int64 kernel that config.dual_index_dtype_kernels builds next to an int32
+        # one: it only runs on sizes past int32, so it is tuned for those
+        # (_int64_kernel_hint_overrides).
+        optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
     ) -> None:
         if pid_cache is None:
             pid_cache = {}
@@ -673,7 +691,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         self.min_xblock: int | None = None
         self.min_rblock: int | None = None
         self.saved_partial_accumulate: list[PartialAccumulate] = []
-        self._index_dtype = self.features.select_index_dtype()
+        self._index_dtype = (
+            override_index_dtype
+            if override_index_dtype is not None
+            else self.features.select_index_dtype()
+        )
+        self.optimization_hint_overrides = optimization_hint_overrides
 
     def codegen_template_body(
         self,
@@ -3056,6 +3079,51 @@ class _SubParentValueResolver(WrapperHandler):  # type: ignore[type-arg]
         return None
 
 
+def _int64_kernel_hint_overrides(
+    int32_conditions: list[sympy.Expr],
+) -> dict[sympy.Symbol, int] | None:
+    """Hints for the int64 kernel of a dual int32/int64 pair: every symbol in
+    int32_conditions (SIMDKernelFeatures.int32_index_conditions) scaled by the
+    smallest power of two at which a condition fails, i.e. the smallest input with
+    the example's proportions that launches that kernel. None if there is none.
+
+    The symbols are scaled together because which dimension grows past int32 is
+    unknown; dimensions that are static in the graph are not symbols, so when only
+    the batch is dynamic, only the batch is scaled."""
+    sizevars = V.graph.sizevars
+    symbols = sorted(
+        OrderedSet(s for cond in int32_conditions for s in cond.free_symbols), key=str
+    )
+    hints = {s: sizevars.optimization_hint(s) for s in symbols}
+    uppers = {s: sizevars.shape_env.bound_sympy(s).upper for s in symbols}
+    factor = 2
+    while factor <= 2**32:
+        values = {
+            s: hint * factor
+            if is_infinite(uppers[s])
+            else min(hint * factor, int(uppers[s]))
+            for s, hint in hints.items()
+        }
+        if any(cond.xreplace(values) is sympy.false for cond in int32_conditions):
+            return values
+        factor *= 2
+    return None
+
+
+class _DualIndexDtypePlan(NamedTuple):
+    """How to build the int32 and int64 versions of one launch: a kernel, or the
+    sub-kernels of a combo kernel (see SIMDScheduling._dual_index_dtype_plan)."""
+
+    # The int32 version is valid when this holds.
+    int32_condition: sympy.Expr
+    # Per (sub-)kernel: whether its int32 fit is unknown. Those get int32 indexing in
+    # the int32 version and int64 indexing in the int64 version; the others are
+    # built the same in both, with the index dtype chosen from their sizes.
+    unknown: list[bool]
+    # The hints to build the int64 version with.
+    int64_hints: dict[sympy.Symbol, int] | None
+
+
 class SIMDScheduling(BaseScheduling):
     """
     Single Instruction Multiple Data parent class used for fusion across
@@ -4256,7 +4324,7 @@ class SIMDScheduling(BaseScheduling):
         nodes_to_mark,
         config_patch_schedule=None,
     ) -> None:
-        MultiKernel.merge_workspaces_inplace(kernels)
+        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
         config_patches = self._collect_config_patches(
             config_patch_schedule or combined_schedule
         )
@@ -4270,8 +4338,8 @@ class SIMDScheduling(BaseScheduling):
             )
             kernel.code_hash = code_hash(src_code)
 
-        final_kernel: SIMDKernel | MultiKernel = (
-            MultiKernel(kernels) if len(kernels) > 1 else kernels[0]
+        final_kernel: SIMDKernel | BenchmarkedMultiKernel = (
+            BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
         )
         with V.set_kernel_handler(final_kernel):
             for sn in nodes_to_mark:
@@ -4861,12 +4929,46 @@ class SIMDScheduling(BaseScheduling):
         Process a kernel by generating code for its node schedule and updating graph state.
         """
         self.codegen_node_schedule_with_kernel(node_schedule, kernel)
+        self._apply_kernel_graph_effects(kernel, node_schedule, only_gen_src_code)
+
+    def _apply_kernel_graph_effects(
+        self,
+        kernel: Any,
+        node_schedule: list[NodeScheduleEntry],
+        only_gen_src_code: bool,
+    ) -> None:
+        """The graph-state part of process_kernel: allocate the nodes' outputs in the
+        wrapper (mark_run, which applies kernel's in-place reuses) and record the
+        buffers kernel removed. Applied once per launch, so when several versions of a
+        kernel are built, they are built without it and then this runs for one of
+        them (_check_same_graph_effects)."""
         if not only_gen_src_code:
             with V.set_kernel_handler(kernel):
                 for node in NodeScheduleMarker.only_nodes(node_schedule):
                     node.mark_run()
         V.graph.removed_buffers |= kernel.removed_buffers
         V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
+
+    def _dual_index_dtype_plan(
+        self, features: list[SIMDKernelFeatures]
+    ) -> _DualIndexDtypePlan | None:
+        """For one launch of the kernels of features (a kernel, or the sub-kernels
+        of a combo kernel): how to build its int32 and int64 versions, or None if a
+        single version suffices. That is the case when every kernel's int32 conditions
+        are empty or None: select_index_dtype then picks int32 or int64 without a
+        guard."""
+        if not self._should_build_int32_and_int64():
+            return None
+        conditions = [f.int32_index_conditions() for f in features]
+        unknown = [bool(conds) for conds in conditions]
+        if not any(unknown):
+            return None
+        all_conditions = [c for conds in conditions if conds for c in conds]
+        return _DualIndexDtypePlan(
+            sympy.And(*all_conditions),
+            unknown,
+            _int64_kernel_hint_overrides(all_conditions),
+        )
 
     def _collect_config_patches(self, node_schedule: list[Any]) -> dict[str, Any]:
         """Collect and merge config_patches from all operations in the node schedule.
@@ -4882,35 +4984,142 @@ class SIMDScheduling(BaseScheduling):
                     merged_patches.update(patches)
         return merged_patches
 
+    @staticmethod
+    def _union_must_keep_buffers(kernels: list[Any]) -> OrderedSet[str] | None:
+        """Versions of a kernel built under different hints can make different
+        persistent or cooperative reduction choices, and so keep different stored
+        buffers (must_keep_buffers) and remove the others. Every version must write
+        the same buffers. If they remove different ones, return every buffer some
+        version keeps, to rebuild the versions that remove one of them; else None."""
+        first = kernels[0]
+        if all(
+            k.removed_buffers == first.removed_buffers
+            and k.inplaced_to_remove == first.inplaced_to_remove
+            for k in kernels[1:]
+        ):
+            return None
+        return OrderedSet(
+            name
+            for kernel in kernels
+            for leaf in leaf_kernels(kernel)
+            for name in leaf.must_keep_buffers
+        )
+
+    @staticmethod
+    def _keeps_all(kernel: Any, buffers: OrderedSet[str]) -> bool:
+        kept = OrderedSet(
+            name for leaf in leaf_kernels(kernel) for name in leaf.must_keep_buffers
+        )
+        return all(name in kept for name in buffers)
+
+    @staticmethod
+    def _check_same_graph_effects(kernels: list[Any]) -> None:
+        for kernel in kernels[1:]:
+            for attr in (
+                "removed_buffers",
+                "inplaced_to_remove",
+                "inplace_update_buffers",
+            ):
+                if getattr(kernel, attr) != getattr(kernels[0], attr):
+                    raise AssertionError(f"kernel versions differ in {attr}")
+
+    def _should_build_int32_and_int64(self) -> bool:
+        """Whether config.dual_index_dtype_kernels applies to this backend's kernels in
+        this graph: build an int32 and an int64 variant of each and launch the int32
+        one only when the sizes fit, instead of a single kernel with a size guard."""
+        from .triton import TritonScheduling
+
+        if not config.dual_index_dtype_kernels:
+            return False
+        skipped_for = (
+            # ConditionalMultiKernel emits Triton launches.
+            "a non-Triton backend"
+            if not isinstance(self, TritonScheduling)
+            # TODO: support the cpp and FX wrappers (they cannot emit the conditional
+            # launch yet).
+            else "the cpp wrapper"
+            if V.graph.cpp_wrapper
+            else "the FX wrapper"
+            if config.fx_wrapper
+            # TODO: support compile-time autotuning (needed for AOTInductor, where it
+            # is on by default): its block launches every captured kernel without
+            # checking the branch conditions.
+            else "triton.autotune_at_compile_time"
+            if config.triton.autotune_at_compile_time
+            # The user asked for int32 indexing (with a guard).
+            else "config.assume_32bit_indexing"
+            if config.assume_32bit_indexing
+            else None
+        )
+        if skipped_for is not None:
+            log.debug("dual_index_dtype_kernels: single kernel for %s", skipped_for)
+        return skipped_for is None
+
     def codegen_node_schedule(self, kernel_features: SIMDKernelFeatures):
         """
         Generate code for one fused scheduler node. kernel_features holds its
         SchedulerNodes in codegen order (node_schedule) and its sizes; every kernel
         built below computes all of them, and one is launched. In three steps:
 
-        1. Build (_create_node_schedule_kernel): pick the tiling, create the kernels
-           (one, or several variants with triton.multi_kernel) and generate each
-           one's body: the Triton lines for the nodes' loads, compute and stores. A
-           kernel has no signature, decorator or name yet, and nothing is written to
-           the wrapper, so this can run more than once.
-        2. Define (_define_node_schedule_kernels), on the kernels from step 1:
-           merge their workspaces, then turn each one into its complete Triton source
+        1. Build (_create_node_schedule_kernel): pick the tiling, create the kernel
+           objects (one, or a multi-kernel wrapping several leaf kernels) and generate
+           each leaf's body: the Triton lines for the nodes' loads, compute and stores.
+           A leaf has no signature, decorator or name yet, and nothing is written to
+           the wrapper, so this can run more than once; the dual index dtype path
+           builds an int32 and an int64 kernel, the int64 one with hints past int32,
+           and wraps them in a ConditionalMultiKernel.
+        2. Define (_define_node_schedule_kernels), on the leaf kernels from step 1:
+           merge their workspaces, then turn each leaf into its complete Triton source
            (decorator with size_hints, signature, setup lines, body) and write its
            definition (`name = async_compile.triton(...)`) into the output module,
-           which sets its kernel_name. This runs once, after every kernel exists,
+           which sets its kernel_name. This runs once, after every leaf exists,
            because the merged workspace size is part of each source.
-        3. Emit: wrap several variants in a MultiKernel, allocate the nodes' output
-           buffers in the wrapper (mark_run) and write the launch.
+        3. Emit: allocate the nodes' output buffers in the wrapper (mark_run) and
+           write the launch of the kernel from step 1.
         """
         node_schedule = kernel_features.node_schedule
-        kernels = self._create_node_schedule_kernel(kernel_features)
-        self._define_node_schedule_kernels(kernels, node_schedule)
-
-        final_kernel: SIMDKernel | MultiKernel
-        if len(kernels) > 1:
-            final_kernel = MultiKernel(kernels)
+        final_kernel: SIMDKernel | MultiKernelBase
+        if (plan := self._dual_index_dtype_plan([kernel_features])) is not None:
+            build = functools.partial(
+                self._create_node_schedule_kernel, kernel_features
+            )
+            int32_kernel = build(torch.int32)
+            int64_kernel = build(
+                torch.int64, optimization_hint_overrides=plan.int64_hints
+            )
+            keep = self._union_must_keep_buffers([int32_kernel, int64_kernel])
+            if keep is not None:
+                # Rebuild only the kernels that remove a buffer in keep; a discarded
+                # build is not a generated kernel.
+                discarded = 0
+                if not self._keeps_all(int32_kernel, keep):
+                    discarded += len(leaf_kernels(int32_kernel))
+                    int32_kernel = build(torch.int32, must_keep_buffers=keep)
+                if not self._keeps_all(int64_kernel, keep):
+                    discarded += len(leaf_kernels(int64_kernel))
+                    int64_kernel = build(
+                        torch.int64,
+                        optimization_hint_overrides=plan.int64_hints,
+                        must_keep_buffers=keep,
+                    )
+                # pyrefly: ignore [bad-assignment]
+                metrics.generated_kernel_count -= discarded
+            self._check_same_graph_effects([int32_kernel, int64_kernel])
+            final_kernel = ConditionalMultiKernel(
+                [(plan.int32_condition, int32_kernel), (sympy.true, int64_kernel)]
+            )
         else:
-            (final_kernel,) = kernels
+            final_kernel = self._create_node_schedule_kernel(kernel_features)
+        kernels = leaf_kernels(final_kernel)
+        num_leaves = len(kernels)
+        self._define_node_schedule_kernels(kernels, node_schedule)
+        if len(kernels) < num_leaves:
+            # _define_node_schedule_kernels dropped optional choices (TMA variants) that
+            # repeat another; only a single-version kernel has them.
+            if len(kernels) > 1:
+                final_kernel = BenchmarkedMultiKernel(kernels)
+            else:
+                (final_kernel,) = kernels
 
         with V.set_kernel_handler(final_kernel):
             for node in kernel_features.scheduler_nodes():
@@ -4950,43 +5159,73 @@ class SIMDScheduling(BaseScheduling):
         return final_kernel
 
     def _create_node_schedule_kernel(
-        self, kernel_features: SIMDKernelFeatures
-    ) -> list[SIMDKernel]:
-        """Build step of codegen_node_schedule: pick the tiling, create the kernels
-        (one, or several variants with triton.multi_kernel) and generate each one's
-        body: the Triton source lines for the nodes' loads, compute and stores, kept
-        in buffers on the kernel.
+        self,
+        kernel_features: SIMDKernelFeatures,
+        index_dtype: torch.dtype | None = None,
+        *,
+        optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
+        must_keep_buffers: OrderedSet[str] | None = None,
+    ) -> SIMDKernel | BenchmarkedMultiKernel:
+        """Build step of codegen_node_schedule: pick the tiling, create the kernel
+        objects (one kernel, or a multi-kernel over several leaf kernels) and generate
+        each leaf's body: the Triton source lines for the nodes' loads, compute and
+        stores, kept in buffers on the leaf.
 
-        Returns those kernels. Nothing is written to the wrapper and no graph state
-        changes, so this can run more than once for one schedule.
+        Returns the kernel (or multi-kernel) whose leaves hold those bodies. Nothing
+        is written to the wrapper and no graph state changes, so this can run more
+        than once for one schedule.
+
+        index_dtype forces the index dtype instead of deriving it (and its guard)
+        from the sizes. optimization_hint_overrides replaces the hints that the
+        heuristics read, here and when _define_node_schedule_kernels renders the
+        kernels: tiling scores included, but not the memory-coalescing analysis, which
+        is computed before codegen. must_keep_buffers are buffers the kernels must
+        write even if they could remove them (_union_must_keep_buffers).
         """
-        node_schedule = kernel_features.node_schedule
-        tiling, tiling_score = self.get_tiling_and_scores(
-            node_schedule,
-            kernel_features.numel,
-            kernel_features.reduction_numel,
-            kernel_features.coalesce_analysis,
-        )
-        kernel_kwargs = {"features": kernel_features, "tiling_scores": tiling_score}
-        # Preserve the 3-arg call when off for out-of-tree SIMDScheduling subclasses.
-        if config.triton.autotune_tensor_descriptor != "off":
-            kernels = self.create_kernel_choices(
-                kernel_features, [tiling], kernel_kwargs, allow_tma_variants=True
+        with V.graph.sizevars.optimization_hint_overrides(optimization_hint_overrides):
+            tiling, tiling_score = self.get_tiling_and_scores(
+                kernel_features.node_schedule,
+                kernel_features.numel,
+                kernel_features.reduction_numel,
+                kernel_features.coalesce_analysis,
             )
-        else:
-            kernels = self.create_kernel_choices(
-                kernel_features, [tiling], kernel_kwargs
-            )
-        for kernel in kernels:
-            self.codegen_node_schedule_with_kernel(node_schedule, kernel)
-        return kernels
+            kernel_kwargs: dict[str, Any] = {
+                "features": kernel_features,
+                "tiling_scores": tiling_score,
+            }
+            if index_dtype is not None:
+                kernel_kwargs["override_index_dtype"] = index_dtype
+            if optimization_hint_overrides is not None:
+                kernel_kwargs["optimization_hint_overrides"] = (
+                    optimization_hint_overrides
+                )
+            # Preserve the 3-arg call when off for out-of-tree SIMDScheduling
+            # subclasses. TODO: TMA pools for the int32 and int64 versions of a kernel.
+            if (
+                config.triton.autotune_tensor_descriptor != "off"
+                and index_dtype is None
+            ):
+                kernels = self.create_kernel_choices(
+                    kernel_features, [tiling], kernel_kwargs, allow_tma_variants=True
+                )
+            else:
+                kernels = self.create_kernel_choices(
+                    kernel_features, [tiling], kernel_kwargs
+                )
+            for kernel in kernels:
+                if must_keep_buffers is not None:
+                    kernel.must_keep_buffers.update(must_keep_buffers)
+                self.codegen_node_schedule_with_kernel(
+                    kernel_features.node_schedule, kernel
+                )
+        return BenchmarkedMultiKernel(kernels) if len(kernels) > 1 else kernels[0]
 
     def _define_node_schedule_kernels(
         self, kernels: list[SIMDKernel], node_schedule: list[NodeScheduleEntry]
     ) -> None:
-        """Define step of codegen_node_schedule, on every kernel built by
+        """Define step of codegen_node_schedule, on every leaf kernel built by
         _create_node_schedule_kernel for one launch: merge their workspaces, then
-        turn each one into its complete Triton source (codegen_kernel adds the
+        turn each leaf into its complete Triton source (codegen_kernel adds the
         decorator with size_hints, the signature and the setup lines around the
         body) and write its definition (`name = async_compile.triton(...)`) into the
         output module, setting its kernel_name and code_hash.
@@ -4995,7 +5234,7 @@ class SIMDScheduling(BaseScheduling):
         each source.
         """
         num_choices = len(kernels)
-        MultiKernel.merge_workspaces_inplace(kernels)
+        BenchmarkedMultiKernel.merge_workspaces_inplace(kernels)
 
         # Collect config_patches from operations (e.g., decomposition ops with
         # coordinate_descent_tuning) and apply during kernel codegen
@@ -5013,12 +5252,20 @@ class SIMDScheduling(BaseScheduling):
         for kernel in list(kernels):
             if has_optional and kernel.optional:
                 _, call_args, _, arg_types = kernel.args.python_argdefs()
-                # MultiKernel.call_kernel passes one set of call args to every choice.
+                # BenchmarkedMultiKernel.call_kernel passes one set of call args to every choice.
                 if baseline_sig is None or (call_args, arg_types) != baseline_sig:
                     raise AssertionError(
                         f"optional kernel takes {call_args}, baseline takes {baseline_sig}"
                     )
-            with V.set_kernel_handler(kernel), config.patch(**config_patches):
+            # Reapply the hints the kernel was built with: codegen_kernel reads hints
+            # too (e.g. for size_hints).
+            with (
+                V.set_kernel_handler(kernel),
+                config.patch(**config_patches),
+                V.graph.sizevars.optimization_hint_overrides(
+                    kernel.optimization_hint_overrides
+                ),
+            ):
                 src_code = kernel.codegen_kernel()
             src_hash = code_hash(src_code)
             # A TMA choice whose accesses all fell back to tl.load repeats an earlier one.
@@ -5037,6 +5284,26 @@ class SIMDScheduling(BaseScheduling):
             # Kernel.__init__ also counted the choices dropped above.
             metrics.generated_kernel_count -= num_choices - len(kernels)
 
+    @staticmethod
+    def _record_other_choices_provenance(kernel, node_schedule) -> None:
+        """codegen_comment records the kernel's provenance under its kernel_name,
+        which for a ConditionalMultiKernel names its first choice. Record the other
+        choices too: they compute the same nodes."""
+        if not isinstance(kernel, ConditionalMultiKernel):
+            return
+        from ..debug import set_kernel_post_grad_provenance_tracing
+
+        wrapper = V.graph.wrapper_code
+        for choice in kernel.kernels[1:]:
+            handle = set_kernel_post_grad_provenance_tracing(
+                node_schedule, choice.kernel_name
+            )
+            if handle is not None:
+                wrapper.make_comment(
+                    f"{wrapper.comment} [Provenance debug handles] "
+                    f"{choice.kernel_name}:{handle}"
+                )
+
     def _launch_kernel_and_cleanup(
         self,
         kernel,
@@ -5045,6 +5312,7 @@ class SIMDScheduling(BaseScheduling):
         free_buffers: bool = True,
     ) -> None:
         self.codegen_comment(base_scheduler_nodes, kernel.kernel_name)
+        self._record_other_choices_provenance(kernel, base_scheduler_nodes)
         with V.graph.wrapper_code.kernel_profile_scope(
             kernel.kernel_name, base_scheduler_nodes
         ):
@@ -5375,7 +5643,7 @@ class SIMDScheduling(BaseScheduling):
             if only_gen_src_code:
                 return "\n\n".join(src_codes)
 
-            MultiKernel.merge_workspaces_inplace(list(kernels.values()))
+            BenchmarkedMultiKernel.merge_workspaces_inplace(list(kernels.values()))
             multi_kernel = SizeHintMultiKernel(kernels)
             node_schedule = [*prologue_nodes, template_node, *epilogue_nodes]
             self.codegen_comment(node_schedule, multi_kernel.kernel_name)
@@ -5431,29 +5699,83 @@ class SIMDScheduling(BaseScheduling):
         node_info: NodeInfo,
         only_gen_src_code: bool,
         is_first_combo_launch: bool,
-    ) -> tuple[str, TritonKernel]:
-        kernel_kwargs: dict[str, Any] = {}
-        if (
-            node_info.features.indexing_node_schedule
-            is not node_info.features.node_schedule
-        ):
-            kernel_kwargs["override_cooperative_reduction"] = False
-        self.kernel_type.apply_feature_required_overrides(
-            node_info.features, kernel_kwargs
+    ) -> tuple[list[str], Any]:
+        """A single-node partition of a combo kernel, built as a regular kernel.
+        Returns the kernel to launch (with config.dual_index_dtype_kernels, possibly a
+        ConditionalMultiKernel over an int32 and an int64 version) and the sources of
+        its leaf_kernels."""
+
+        def create(
+            index_dtype: torch.dtype | None = None,
+            hints: dict[sympy.Symbol, int] | None = None,
+            must_keep_buffers: OrderedSet[str] | None = None,
+        ) -> Any:
+            kernel_kwargs: dict[str, Any] = {}
+            if (
+                node_info.features.indexing_node_schedule
+                is not node_info.features.node_schedule
+            ):
+                kernel_kwargs["override_cooperative_reduction"] = False
+            if index_dtype is not None:
+                kernel_kwargs["override_index_dtype"] = index_dtype
+            if hints is not None:
+                kernel_kwargs["optimization_hint_overrides"] = hints
+            self.kernel_type.apply_feature_required_overrides(
+                node_info.features, kernel_kwargs
+            )
+            apply_grid_split_kernel_kwargs(node_info.features, kernel_kwargs)
+            kernel = self.kernel_type(
+                node_info.tiling,
+                features=node_info.features,
+                tiling_scores=node_info.tiling_scores,
+                **kernel_kwargs,
+            )
+            kernel._from_combo_codegen = True
+            kernel._is_first_combo_launch = is_first_combo_launch
+            if must_keep_buffers is not None:
+                kernel.must_keep_buffers.update(must_keep_buffers)
+            return kernel
+
+        plan = (
+            None
+            if only_gen_src_code
+            else self._dual_index_dtype_plan([node_info.features])
         )
-        apply_grid_split_kernel_kwargs(node_info.features, kernel_kwargs)
-        kernel = self.kernel_type(
-            node_info.tiling,
-            features=node_info.features,
-            tiling_scores=node_info.tiling_scores,
-            **kernel_kwargs,
+        if plan is None:
+            kernel = create()
+            self.process_kernel(kernel, node_info.node_schedule, only_gen_src_code)
+            with V.set_kernel_handler(kernel):
+                return [kernel.codegen_kernel()], kernel
+
+        sizevars = V.graph.sizevars
+        versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
+
+        def build(must_keep_buffers: OrderedSet[str] | None) -> list[Any]:
+            kernels = []
+            for index_dtype, hints in versions:
+                with sizevars.optimization_hint_overrides(hints):
+                    kernel = create(index_dtype, hints, must_keep_buffers)
+                    self.codegen_node_schedule_with_kernel(
+                        node_info.node_schedule, kernel
+                    )
+                kernels.append(kernel)
+            return kernels
+
+        kernels = build(None)
+        if (keep := self._union_must_keep_buffers(kernels)) is not None:
+            kernels = build(keep)
+        self._check_same_graph_effects(kernels)
+        self._apply_kernel_graph_effects(kernels[0], node_info.node_schedule, False)
+        src_codes = []
+        for kernel, (_, hints) in zip(kernels, versions, strict=True):
+            with (
+                V.set_kernel_handler(kernel),
+                sizevars.optimization_hint_overrides(hints),
+            ):
+                src_codes.append(kernel.codegen_kernel())
+        return src_codes, ConditionalMultiKernel(
+            [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
         )
-        kernel._from_combo_codegen = True
-        kernel._is_first_combo_launch = is_first_combo_launch
-        self.process_kernel(kernel, node_info.node_schedule, only_gen_src_code)
-        with V.set_kernel_handler(kernel):
-            src_code = kernel.codegen_kernel()
-        return src_code, kernel
 
     def _probe_subkernel_heuristic(self, node_info: NodeInfo) -> tuple[list[Any], Any]:
         from ..runtime.triton_heuristics import (
@@ -5744,6 +6066,35 @@ class SIMDScheduling(BaseScheduling):
         only_gen_src_code: bool,
     ) -> Any:
         """Build a ComboKernel and its sub-kernels from a list of partition nodes."""
+        kernel = self._create_combo_kernel(
+            fusion_pns,
+            node_schedule_map,
+            enable_autotune,
+            mixed_sizes,
+            per_subkernel_blocks,
+        )
+        for sub_kernel, pn in zip(kernel.sub_kernels, fusion_pns, strict=True):
+            self._apply_kernel_graph_effects(
+                sub_kernel, node_schedule_map[pn].node_schedule, only_gen_src_code
+            )
+        return kernel
+
+    def _create_combo_kernel(
+        self,
+        fusion_pns: list[Any],
+        node_schedule_map: dict[Any, NodeInfo],
+        enable_autotune: bool,
+        mixed_sizes: bool,
+        per_subkernel_blocks: bool,
+        index_dtypes: list[torch.dtype | None] | None = None,
+        hint_overrides: dict[sympy.Symbol, int] | None = None,
+        must_keep_buffers: list[OrderedSet[str] | None] | None = None,
+    ) -> Any:
+        """The build part of _build_combo_kernel, without its graph effects
+        (_apply_kernel_graph_effects). index_dtypes forces each sub-kernel's index
+        dtype (None: chosen from its sizes); hint_overrides replaces the hints the
+        build reads; must_keep_buffers are buffers each sub-kernel must write
+        (_union_must_keep_buffers)."""
         from .triton_combo_kernel import ComboKernel
 
         kernel = ComboKernel(
@@ -5752,22 +6103,75 @@ class SIMDScheduling(BaseScheduling):
             mixed_sizes=mixed_sizes,
             per_subkernel_blocks=per_subkernel_blocks,
         )
-        for pn in fusion_pns:
-            node_info = node_schedule_map[pn]
-            subkernel = ComboKernel.create_triton_kernel(
-                node_info.tiling,
-                features=node_info.features,
-                optimize_mask=not mixed_sizes,
-                triton_kernel_cls=self.kernel_type,
-                tiling_scores=node_info.tiling_scores,
-                per_subkernel_blocks=per_subkernel_blocks,
-            )
-            self.process_kernel(
-                kernel.create_sub_kernel(subkernel),
-                node_info.node_schedule,
-                only_gen_src_code,
-            )
+        with V.graph.sizevars.optimization_hint_overrides(hint_overrides):
+            for i, pn in enumerate(fusion_pns):
+                node_info = node_schedule_map[pn]
+                subkernel = ComboKernel.create_triton_kernel(
+                    node_info.tiling,
+                    features=node_info.features,
+                    optimize_mask=not mixed_sizes,
+                    triton_kernel_cls=self.kernel_type,
+                    tiling_scores=node_info.tiling_scores,
+                    per_subkernel_blocks=per_subkernel_blocks,
+                    override_index_dtype=index_dtypes[i] if index_dtypes else None,
+                    optimization_hint_overrides=hint_overrides,
+                )
+                if must_keep_buffers and (keep := must_keep_buffers[i]) is not None:
+                    subkernel.must_keep_buffers.update(keep)
+                self.codegen_node_schedule_with_kernel(
+                    node_info.node_schedule, kernel.create_sub_kernel(subkernel)
+                )
         return kernel
+
+    def _build_dual_combo_kernel(
+        self,
+        fusion_pns: list[Any],
+        node_schedule_map: dict[Any, NodeInfo],
+        enable_autotune: bool,
+        mixed_sizes: bool,
+        plan: _DualIndexDtypePlan,
+    ) -> tuple[list[str], ConditionalMultiKernel]:
+        """The int32 and int64 versions of a combo kernel, per plan, and their
+        sources. Both are built before the graph effects are applied, once: the
+        sub-kernels of a combo kernel are independent, so they do not depend on each
+        other's effects."""
+        versions = [(torch.int32, None), (torch.int64, plan.int64_hints)]
+
+        def build(keep: list[OrderedSet[str] | None] | None) -> list[Any]:
+            return [
+                self._create_combo_kernel(
+                    fusion_pns,
+                    node_schedule_map,
+                    enable_autotune,
+                    mixed_sizes,
+                    per_subkernel_blocks=False,
+                    index_dtypes=[dtype if u else None for u in plan.unknown],
+                    hint_overrides=hints,
+                    must_keep_buffers=keep,
+                )
+                for dtype, hints in versions
+            ]
+
+        kernels = build(None)
+        keep = [
+            self._union_must_keep_buffers([k.sub_kernels[i] for k in kernels])
+            for i in range(len(fusion_pns))
+        ]
+        if any(k is not None for k in keep):
+            kernels = build(keep)
+        for i, pn in enumerate(fusion_pns):
+            self._check_same_graph_effects([k.sub_kernels[i] for k in kernels])
+            self._apply_kernel_graph_effects(
+                kernels[0].sub_kernels[i], node_schedule_map[pn].node_schedule, False
+            )
+        MultiKernelBase.merge_workspaces_inplace(kernels)
+        src_codes = []
+        for kernel, (_, hints) in zip(kernels, versions):
+            with V.graph.sizevars.optimization_hint_overrides(hints):
+                src_codes.append(kernel.codegen_kernel())
+        return src_codes, ConditionalMultiKernel(
+            [(plan.int32_condition, kernels[0]), (sympy.true, kernels[1])]
+        )
 
     @staticmethod
     def _combo_launch_candidates(winners: list[Any]) -> list[Any]:
@@ -5790,7 +6194,7 @@ class SIMDScheduling(BaseScheduling):
         mixed_sizes: bool,
         only_gen_src_code: bool = False,
         per_subkernel_blocks: bool = False,
-    ) -> list[tuple[str | None, Any, Any]]:
+    ) -> list[tuple[list[str] | None, Any, Any]]:
         """
         Generate kernel code for combo kernel partitions.
 
@@ -5798,7 +6202,9 @@ class SIMDScheduling(BaseScheduling):
         kernel code for each partition. Single-node partitions are generated as
         regular kernels, while multi-node partitions use ComboKernel.
 
-        Returns a list of (src_code, kernel, node_group) tuples.
+        Returns a list of (src_codes, kernel, node_group) tuples: src_codes are the
+        sources of leaf_kernels(kernel), in order (two with
+        config.dual_index_dtype_kernels, where kernel is a ConditionalMultiKernel).
         """
         from .triton import TritonKernel
         from .triton_combo_kernel import ComboKernel
@@ -5893,11 +6299,11 @@ class SIMDScheduling(BaseScheduling):
                     # Skip code generation - caller has cached benchmark results
                     kernel_code_list.append((None, None, node_group))
                 else:
-                    src_code, kernel = self._codegen_standalone_kernel(
+                    src_codes, kernel = self._codegen_standalone_kernel(
                         node_info, only_gen_src_code, not kernel_code_list
                     )
                     # pyrefly: ignore [bad-argument-type]
-                    kernel_code_list.append((src_code, kernel, node_group))
+                    kernel_code_list.append((src_codes, kernel, node_group))
             else:
                 # Compile-time subkernel autotuning is not vetted for deterministic mode.
                 deterministic_compile_time_fallback = (
@@ -5943,18 +6349,18 @@ class SIMDScheduling(BaseScheduling):
                         )
                         src_code = kernel.codegen_kernel()
                         # pyrefly: ignore [bad-argument-type]
-                        kernel_code_list.append((src_code, kernel, fusable_pns))
+                        kernel_code_list.append(([src_code], kernel, fusable_pns))
                     else:
                         # Fewer than two tunable sub-kernels: emit them all standalone.
                         carve_out = list(group)
                     for pn in carve_out:
-                        co_src, co_kernel = self._codegen_standalone_kernel(
+                        co_srcs, co_kernel = self._codegen_standalone_kernel(
                             node_schedule_map[pn],
                             only_gen_src_code,
                             not kernel_code_list,
                         )
                         # pyrefly: ignore [bad-argument-type]
-                        kernel_code_list.append((co_src, co_kernel, [pn]))
+                        kernel_code_list.append((co_srcs, co_kernel, [pn]))
                     continue
                 # Use heuristic block sizes when autotuning is disabled or when
                 # deterministic mode prevents compile-time subkernel benchmarking.
@@ -5990,7 +6396,29 @@ class SIMDScheduling(BaseScheduling):
                 else:
                     fusion_pns = list(node_group)
 
-                if len(fusion_pns) >= 2:
+                plan = None
+                if len(fusion_pns) >= 2 and not only_gen_src_code:
+                    if not per_subkernel_blocks:
+                        features = [node_schedule_map[pn].features for pn in fusion_pns]
+                        plan = self._dual_index_dtype_plan(features)
+                    elif config.dual_index_dtype_kernels:
+                        # TODO: support it (its no-bench and compile-time autotuning
+                        # paths pick configs from the example's sizes).
+                        log.debug(
+                            "dual_index_dtype_kernels: single kernel for "
+                            "combo_kernel_per_subkernel_blocks"
+                        )
+                if plan is not None:
+                    src_codes, kernel = self._build_dual_combo_kernel(
+                        fusion_pns,
+                        node_schedule_map,
+                        enable_autotune,
+                        mixed_sizes,
+                        plan,
+                    )
+                    # pyrefly: ignore [bad-argument-type]
+                    kernel_code_list.append((src_codes, kernel, fusion_pns))
+                elif len(fusion_pns) >= 2:
                     kernel = self._build_combo_kernel(
                         fusion_pns,
                         node_schedule_map,
@@ -6010,16 +6438,16 @@ class SIMDScheduling(BaseScheduling):
 
                     src_code = kernel.codegen_kernel()
                     # pyrefly: ignore [bad-argument-type]
-                    kernel_code_list.append((src_code, kernel, fusion_pns))
+                    kernel_code_list.append(([src_code], kernel, fusion_pns))
 
                 for pn in carve_out_pns:
-                    co_src_code, co_kernel = self._codegen_standalone_kernel(
+                    co_srcs, co_kernel = self._codegen_standalone_kernel(
                         node_schedule_map[pn],
                         only_gen_src_code,
                         not kernel_code_list,
                     )
                     # pyrefly: ignore [bad-argument-type]
-                    kernel_code_list.append((co_src_code, co_kernel, [pn]))
+                    kernel_code_list.append((co_srcs, co_kernel, [pn]))
         # pyrefly: ignore [bad-return]
         return kernel_code_list
 
@@ -6041,9 +6469,16 @@ class SIMDScheduling(BaseScheduling):
             per_subkernel_blocks=per_subkernel_blocks,
         )
 
-        for src_code, kernel, _ in kernel_code_list:
-            kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
+        for src_codes, kernel, _ in kernel_code_list:
+            if src_codes is None:
+                raise AssertionError("src_codes must not be None")
+            for src_code, leaf in zip(src_codes, leaf_kernels(kernel), strict=True):
+                leaf.kernel_name = self.define_kernel(
+                    src_code, [combo_kernel_node], leaf
+                )
+            kernel_name = kernel.kernel_name
             self.codegen_comment(combo_kernel_node.snodes, kernel_name)
+            self._record_other_choices_provenance(kernel, combo_kernel_node.snodes)
             log.debug("ComboKernels: generated kernel %s.", kernel_name)
             with V.graph.wrapper_code.kernel_profile_scope(
                 kernel_name, combo_kernel_node.snodes
@@ -6054,7 +6489,16 @@ class SIMDScheduling(BaseScheduling):
 
     @classmethod
     @functools.lru_cache(32)
-    def candidate_tilings(cls, node, numel, reduction_numel) -> list[CandidateTiling]:
+    def candidate_tilings(
+        cls,
+        node,
+        numel,
+        reduction_numel,
+        hint_overrides_key: frozenset[tuple[sympy.Symbol, int]] | None = None,
+    ) -> list[CandidateTiling]:
+        """Candidate tilings of node, scored from optimization hints.
+        hint_overrides_key is only part of the cache key, so that scores computed
+        under some overrides are not reused under others."""
         is_pointwise = reduction_numel == 1
 
         def tile_ranges(is_pointwise: bool, ranges, rw) -> list[CandidateTiling]:
@@ -6828,15 +7272,15 @@ class SIMDScheduling(BaseScheduling):
                 node_schedule, numel, reduction_numel, coalesce_analysis
             )
 
+        hint_overrides_key = V.graph.sizevars.optimization_hint_overrides_key
         if (not is_pointwise and not config.triton.tile_reductions) or get_max_tiles(
             default=2
         ) <= 1:
             # Emit a perf hint in case we miss an opportunity to tile a reduction.
             if perf_hint_log.level <= logging.WARNING:
                 for node in EnableReduction.filter(node_schedule):
-                    if (
-                        not config.triton.tile_reductions
-                        and len(cls.candidate_tilings(node, numel, reduction_numel)) > 0
+                    if not config.triton.tile_reductions and cls.candidate_tilings(
+                        node, numel, reduction_numel, hint_overrides_key
                     ):
                         perf_hint_log.info(
                             textwrap.dedent(
@@ -6853,7 +7297,9 @@ class SIMDScheduling(BaseScheduling):
         seen_names: OrderedSet[str] = OrderedSet()
         candidate_tiles: Counter[CandidateTiling] = collections.Counter()
         for node in EnableReduction.filter(node_schedule):
-            for candidate_tiling in cls.candidate_tilings(node, numel, reduction_numel):
+            for candidate_tiling in cls.candidate_tilings(
+                node, numel, reduction_numel, hint_overrides_key
+            ):
                 if candidate_tiling.name in seen_names:
                     continue
                 elif candidate_tiling.name is not None:

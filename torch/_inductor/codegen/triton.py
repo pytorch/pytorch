@@ -6327,7 +6327,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.features.select_index_dtype()
+            self.get_index_dtype_as_torch_dtype()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -6804,7 +6804,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.features.select_index_dtype()
+                index_dtype = self.get_index_dtype_as_torch_dtype()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -9912,7 +9912,7 @@ class TritonScheduling(SIMDScheduling):
             )
 
             # pyrefly: ignore [bad-assignment]
-            for src_code, kernel, node_group in kernel_code_list:
+            for src_codes, kernel, node_group in kernel_code_list:
                 fused_node_lists = [node.get_nodes() for node in node_group]
                 names = [n.get_name() for nodes in fused_node_lists for n in nodes]
 
@@ -9925,8 +9925,9 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                if src_code is None:
-                    raise AssertionError("src_code must not be None")
+                if src_codes is None:
+                    raise AssertionError("src_codes must not be None")
+                (src_code,) = src_codes
                 src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
                 mod = PyCodeCache.load(src_code)
 
