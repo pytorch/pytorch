@@ -65,7 +65,7 @@ with torch.cuda.stream(stream):
 Stream transfers can be captured with `torch.cuda.graph`; each replay submits
 a new transfer. Register buffers and warm up transfers before capture. Captured
 memory buffers stay registered until `close`; replaying after `close` terminates
-the process. See [storage](#storage) for captured storage transfers.
+the process. See [storage](#transport-storage) for captured storage transfers.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -145,7 +145,7 @@ cannot interrupt a blocked native call, even when it releases the GIL.
    :members: close_async
 ```
 
-(storage)=
+(transport-storage)=
 ## Storage
 
 Backends that support storage move registered tensors to and from files,
@@ -156,10 +156,11 @@ work for peers and storage. `location` is a path or open file descriptor for
 `"FILE"`, an object key for `"OBJ"`, and a device id for `"BLOCK"`. Keep a
 file descriptor open until the storage is unregistered.
 
-Backends reject `"FILE"`, `"OBJ"`, and `"BLOCK"` descriptors that were not
-registered on the same transport or whose storage was unregistered. Storage descriptors are bearer
-tokens granting access to the storage: never send them to peers. Storage
-transfers cannot carry notifications. Release storage with `unregister_storage`
+Backends that support storage raise `ValueError` for `"FILE"`, `"OBJ"`, and
+`"BLOCK"` descriptors that were not registered on the same transport or whose
+storage was unregistered. Storage descriptors are bearer tokens granting access
+to the storage: never send them to peers. Storage transfers raise `ValueError`
+when given a notification, even on backends without notification support. Release storage with `unregister_storage`
 after its transfers complete; it does not track `read_stream`/`write_stream`
 transfers, so synchronize their streams first. CUDA graphs that captured
 storage transfers must not be replayed after unregistering. A stream or graph
