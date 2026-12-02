@@ -126,8 +126,8 @@ class OutputAliasInfo:
     view_meta_sequence: ViewMetaSequence | None = None
     # alias_of_input outputs that were set_() onto the input rather than viewed
     # from it. In eager they are not autograd views of the input, so the runtime
-    # regenerates them with as_strided() (no view_meta_sequence is recorded) and
-    # detaches the result.
+    # detaches them after regenerating them from the input. Unlike eager, the
+    # detached output still shares the input's version counter.
     set_onto_input: bool = False
 
 

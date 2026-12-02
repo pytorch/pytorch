@@ -257,7 +257,7 @@ class AliasOfInputHandler:
         self.requires_grad = info.requires_grad
         self.view_meta_sequence = info.view_meta_sequence
         self.replay_views = config.view_replay_for_aliased_outputs
-        self.detach = info.set_onto_input
+        self.set_onto_input = info.set_onto_input
 
     def __call__(
         self, orig_inputs: dict[int, Tensor], fw_outs: list[Any], out: Any
@@ -270,7 +270,7 @@ class AliasOfInputHandler:
             self.view_meta_sequence,
             replay_views=self.replay_views,
         )
-        return regenerated.detach() if self.detach else regenerated
+        return regenerated.detach() if self.set_onto_input else regenerated
 
 
 class IsInputHandler:
@@ -1040,7 +1040,7 @@ def _create_runtime_wrapper(
                         if trace_joint
                         else f"fw_outs[{i}]"
                     )
-                    detach = ".detach()" if handler.detach else ""
+                    detach = ".detach()" if handler.set_onto_input else ""
                     buf.writeline(
                         f"ret_outs.append(gen_alias_from_base("
                         f"orig_inputs[{handler.base_idx}], {out_expr}, "

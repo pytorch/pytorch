@@ -253,6 +253,7 @@ def create_synthetic_base_metadata(
             # leave it alone. See OutputAliasInfo.base_idx.
             new_base_idx = o.base_idx
             new_output_type = o.output_type
+            input_merged = False
         else:
             synthetic_base_info_for_output = synthetic_base_info[o.base_idx]
             # If the original input was merged into a synthetic base, then an
@@ -277,7 +278,12 @@ def create_synthetic_base_metadata(
                 base_idx=new_base_idx,  # type: ignore[arg-type]
                 requires_grad=o.requires_grad,
                 requires_grad_for_backward=o.requires_grad_for_backward,
-                view_meta_sequence=o.view_meta_sequence,
+                # view_meta_sequence is recorded against the original input, not
+                # the synthetic base, so replaying it would pick the wrong slice.
+                # Fall back to regenerating from the traced output.
+                view_meta_sequence=None
+                if o.set_onto_input and input_merged
+                else o.view_meta_sequence,
                 set_onto_input=o.set_onto_input,
             )
         )

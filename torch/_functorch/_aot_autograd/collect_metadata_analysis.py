@@ -305,10 +305,10 @@ def run_functionalized_fw_and_collect_metadata(
         # set_() only updates the inner FunctionalTensorWrapper's storage, not the
         # outer FunctionalTensor's, so outputs that were set_() onto an input can
         # only be matched to it through the inner storage.
-        # Inputs that were themselves set_() are excluded: their inner storage is
-        # the new storage, not the one they were passed in with, so matching on it
-        # would create the false alias described in "Why Do We Care If Storage
-        # Changed?" below.
+        # Inputs that were themselves set_() are excluded: their inner storage may
+        # no longer be the one they were passed in with, so matching on it could
+        # create the false alias described in Note [Why Do We Care If Storage
+        # Changed?].
         inp_inner_storage_refs = {
             StorageWeakRef(inpt.elem.untyped_storage()): idx
             for idx, inpt in enumerate(flat_f_args)
@@ -450,7 +450,7 @@ def run_functionalized_fw_and_collect_metadata(
         intermediate_base_tensor_id_to_output_idx: dict[int, int] = {}
         intermediate_bases: list[torch.Tensor] = []
         intermediate_bases_descs: list[AOTInput] = []
-        # Why Do We Care If Storage Changed?
+        # Note [Why Do We Care If Storage Changed?]
         # It's important to understand the implications of storage changes in complex scenarios. Take this example:
         #
         # def f(x):
@@ -580,11 +580,12 @@ alias each other from a multi-output view call"
                 and inner_storage not in set_inp_inner_storages
                 and not o.requires_grad
             ):
-                # o was set_() onto an input (see "Why Do We Care If Storage Changed?"
-                # above). Outputs that require grad are skipped: alias_of_input
-                # regenerates o from the input at runtime, which would replace o's own
-                # grad_fn. They fall through to the remaining classifications and so
-                # don't share the input's storage in compiled mode, unlike eager.
+                # o was set_() onto an input, see Note [Why Do We Care If Storage
+                # Changed?]. Outputs that require grad are skipped: alias_of_input
+                # regenerates o from the input at runtime, which would replace o's
+                # own grad_fn. They fall through to the remaining classifications
+                # and so don't share the input's storage in compiled mode, unlike
+                # eager.
                 # See OutputAliasInfo.set_onto_input for how o is regenerated.
                 base_idx = inp_inner_storage_refs[inner_storage]
                 output_type = OutputType.alias_of_input
@@ -756,7 +757,6 @@ from a multi-output view call"
                 output_type == OutputType.alias_of_input
                 and base_idx is not None
                 and not input_info[base_idx].mutates_metadata
-                and not set_onto_input
             ):
                 if isinstance(o, FunctionalTensor):
                     view_meta_sequence = ViewMetaSequence(o)
