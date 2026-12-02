@@ -105,6 +105,7 @@ Use {func}`torch.compiler.guard_ctx` and
 {func}`torch.compiler.register_guard_filter` to apply a policy to guards from a
 particular region. Labels are compile-time metadata: entering a labeled region
 does not add operations to the FX graph. A label alone does not remove guards.
+A context's label is read-only. Create a new context to use another label.
 
 Register filters before compiling, using unique names for your application or
 library. The following dictionary policy is user-defined; PyTorch does not
@@ -196,7 +197,12 @@ registry before invoking callbacks. Registrations made during a callback affect
 later finalizations. Registration does not change cached artifacts retroactively,
 and callbacks do not run on cache hits. Enter the desired context for the call
 that actually traces; adding a context around an existing cache hit does not
-relabel the saved guards.
+relabel the saved guards. A nested compile region that enters `guard_ctx` in
+its body is traced for each invocation, including when a `reuse_hash_fn` is
+supplied. Enclosing regions are also traced for each invocation. Entering a
+context around calls to a region does not disable subgraph reuse. This
+restriction affects subgraph reuse during tracing; ordinary compiled-frame
+cache hits still reuse their saved artifacts.
 
 ```{warning}
 Dropping a guard transfers responsibility for its assumption to you. If that

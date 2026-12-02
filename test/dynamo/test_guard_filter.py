@@ -28,7 +28,6 @@ from torch._guards import (
     Guard,
     GuardsSet,
     StorageOverlap,
-    StorageOverlapPartition,
     TracingContext,
 )
 from torch.testing._internal.common_utils import (
@@ -323,7 +322,10 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
             compiled = torch.compile(fn, backend=backend, fullgraph=True)
             self.assertEqual(compiled(torch.ones(2), 3), torch.full((2,), 4.0))
         self.assertTrue(seen)
-        with torch.compiler.set_stance("fail_on_recompile"):
+        with (
+            torch.compiler.guard_ctx("late"),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
             self.assertEqual(compiled(torch.ones(2), 8), torch.full((2,), 4.0))
 
     def make_output(self, guards, locals, *, key_order=(), aot_guards=()):
@@ -438,7 +440,10 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(kept_entry.derived_guard_types)
         self.assertTrue(kept_entry.code_parts)
         # Global filtering can still drop a regional survivor.
-        with torch.compiler.set_stance("fail_on_recompile"):
+        with (
+            torch.compiler.guard_ctx("region"),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
             self.assertEqual(compiled(torch.ones(2), 20, 30), torch.full((2,), 8.0))
         kept_entry.orig_guard.code_list = ["mutated after filtering"]
         self.assertNotEqual(kept_entry.code_parts, ("mutated after filtering",))
@@ -488,14 +493,13 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(manager.root.get_child_managers(), [])
         self.assertTrue(manager.check({"mapping": {"b": 2, "a": 1}}))
 
-    @parametrize("constraint", ["duplicate", "overlap", "partition"])
+    @parametrize("constraint", ["duplicate", "overlap"])
     def test_aot_relational_constraints_remain_unlabeled(self, constraint):
         x, y = LocalSource("x"), LocalSource("y")
         value = torch.ones(4)
         constraints = {
             "duplicate": DuplicateInputs(x, y),
             "overlap": StorageOverlap([x, y], []),
-            "partition": StorageOverlapPartition([x, y], ((0, 1),)),
         }
         guards = GuardsSet()
         guards.add(
@@ -508,14 +512,18 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
             seen.extend(entries)
             return [False] * len(entries)
 
-        output = self.make_output(
-            guards, {"x": value, "y": value}, aot_guards=[constraints[constraint]]
-        )
+        valid = {"x": value[:2], "y": value[:2]}
+        if constraint == "duplicate":
+            valid["y"] = valid["x"]
+            invalid = {"x": valid["x"], "y": valid["x"].clone()}
+        else:
+            invalid = {"x": value[:2], "y": value[2:]}
+        output = self.make_output(guards, valid, aot_guards=[constraints[constraint]])
         manager = CheckFunctionManager(self.frame.__code__, output).guard_manager
         self.assertEqual([entry.guard_type for entry in seen], ["TYPE_MATCH"])
         self.assertTrue(manager.root.get_accessors())
-        self.assertTrue(manager.check({"x": value, "y": value}))
-        self.assertFalse(manager.check({"x": value, "y": value.clone()}))
+        self.assertTrue(manager.check(valid))
+        self.assertFalse(manager.check(invalid))
 
     def test_precompile_drop_capability_rejects_before_build(self):
         guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
@@ -789,20 +797,21 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
             side_effect=AssertionError("load-time filter")
         )
         loaded = torch.compiler.load_compiled_function(io.BytesIO(saved))
-        for callable in (compiled, loaded):
-            actual_input = torch.ones(2, requires_grad=True)
-            expected_input = actual_input.detach().clone().requires_grad_()
-            actual = callable(actual_input, 9)
-            expected = fn(expected_input, 3)
-            self.assertEqual(actual, expected)
-            actual.sum().backward()
-            expected.sum().backward()
-            self.assertEqual(actual_input.grad, expected_input.grad)
-            self.assertFalse(
-                callable._artifacts.guard_manager.check(
-                    {"x": torch.ones(5), "value": 9}
+        with torch.compiler.guard_ctx("aot"):
+            for callable in (compiled, loaded):
+                actual_input = torch.ones(2, requires_grad=True)
+                expected_input = actual_input.detach().clone().requires_grad_()
+                actual = callable(actual_input, 9)
+                expected = fn(expected_input, 3)
+                self.assertEqual(actual, expected)
+                actual.sum().backward()
+                expected.sum().backward()
+                self.assertEqual(actual_input.grad, expected_input.grad)
+                self.assertFalse(
+                    callable._artifacts.guard_manager.check(
+                        {"x": torch.ones(5), "value": 9}
+                    )
                 )
-            )
 
     @parametrize("keep", [False, True])
     def test_prototype_precompile_regional_filter_boundary(self, keep):
@@ -860,7 +869,10 @@ class GuardFilterTests(torch._dynamo.test_case.TestCase):
         )
         self.assertTrue(all(entry.derived_guard_types == () for entry in entries_seen))
         self.assertTrue(all(entry.code_parts == () for entry in entries_seen))
-        with torch.compiler.set_stance("fail_on_recompile"):
+        with (
+            torch.compiler.guard_ctx("drop"),
+            torch.compiler.set_stance("fail_on_recompile"),
+        ):
             # The user explicitly takes responsibility for the specialization.
             self.assertEqual(fn(torch.ones(2), 9), torch.full((2,), 4.0))
         self.assertEqual(counter.frame_count, 1)

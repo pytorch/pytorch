@@ -1408,6 +1408,8 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
 
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must not be None")
+        guards_context = tx.output.tracing_context.guards_context
+        guard_context_enter_count = guards_context.guard_context_enter_count
         with dynamo_timed("invoke_subgraph_trace"):
             (
                 p_args,
@@ -1438,6 +1440,12 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
             p_args[0],
             body_name,
             *p_args[1:],
+        )
+
+        # Retrace bodies that enter guard_ctx, including through nested regions,
+        # so each invocation applies its labels without replaying label metadata.
+        reuse = reuse and (
+            guards_context.guard_context_enter_count == guard_context_enter_count
         )
 
         # Subgraph reuse: save entry for future cache hits

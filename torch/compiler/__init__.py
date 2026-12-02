@@ -114,6 +114,7 @@ def guard_ctx(label: str) -> "_GuardContext":
     at actual Guard creation and restore the previous label on exit, including
     across graph breaks and exceptions. Nested traces do not inherit the outer
     trace's label. Context entry and exit add no FX graph operations.
+    A context's label is read-only; create a new context to use another label.
     A graph break may reconstruct the context manager from its label; object
     identity and aliasing are not guaranteed.
 
@@ -122,9 +123,17 @@ def guard_ctx(label: str) -> "_GuardContext":
     creation label. Lazy variable allocation does not itself create guards;
     guards first created during realization receive the label active then.
     Semantically duplicate installations accumulate the union of their labels.
-    Labels are transient metadata and are not saved in serialized artifacts.
+    Labels attached to individual guards are transient metadata and are not
+    saved in serialized artifacts. The ambient label present when a frame
+    starts tracing is saved as a guard fact, and changing it recompiles that
+    frame.
 
-    A context affects newly traced guards, not artifacts reused on cache hits.
+    A context affects guards created while tracing. Reusing a compiled frame
+    requires the same ambient label that was active when it was compiled. A
+    nested compile region that enters
+    guard_ctx in its body is traced for each invocation, including when a
+    reuse_hash_fn is supplied. This also disables reuse of enclosing regions.
+    Entering a context around region calls does not disable subgraph reuse.
     """
     from torch._guards import _GuardContext
 
