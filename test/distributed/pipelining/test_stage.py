@@ -569,8 +569,9 @@ class OutputSlotReleaseTest(TestCase):
 
 class PipelineStageTestBase(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
-        return dist.get_default_backend_for_device(cls.device_type)
+    def backend_str(cls, device) -> str:
+        device_type = torch.device(device).type
+        return dist.get_default_backend_for_device(device_type)
 
     def _rank_device(self, device: str) -> torch.device:
         # `device` is the framework-injected primary device ("{type}:0",
