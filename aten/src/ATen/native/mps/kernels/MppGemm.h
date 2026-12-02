@@ -107,6 +107,7 @@ constant int fc_k_aligned
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::k_aligned))]];
 constant int fc_store
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::store))]];
+constant bool fc_store_runs = fc_store == int(MppGemmStore::Runs);
 
 namespace mpp_gemm {
 
@@ -124,6 +125,7 @@ constant constexpr int kPaceLead = 2;
 constant constexpr int kReduceSlotFloats = kMppGemmReduceSlotFloats;
 constant constexpr int kMaxSimdgroups = kMppGemmMaxSimdgroups;
 constant constexpr int kRowStoreBytes = kMppGemmRowStoreBytes;
+constant constexpr int kRunStoreBytes = kMppGemmRunStoreBytes;
 
 using Ext = dextents<int32_t, 2>;
 using Str = metal::array<int32_t, 2>;
@@ -344,6 +346,82 @@ inline void reduce_groups(
     }
     if (w + slots < parts) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+}
+
+// Host only selects MppGemmStore::Runs when !p.partials and bias is absent or
+// unit-strided along columns, so aligned tiles compile-time dead-code eliminate
+// the fallback cooperative tensor store path.
+template <typename Blk>
+inline bool stores_runs(thread const Blk& blk) {
+  return fc_store_runs && blk.active && blk.inside();
+}
+
+template <typename T, bool BIAS, int W, typename Acc>
+inline bool store_run(
+    thread Acc& acc,
+    ushort e,
+    device T* dst,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  using Run = metal::packed_vec<T, W>;
+  const ushort end = ushort(e + W - 1);
+  if (end >= acc.get_capacity() || !acc.is_valid_element(e) ||
+      !acc.is_valid_element(end)) {
+    return false;
+  }
+  const auto at = acc.get_multidimensional_index(e);
+  const auto last = acc.get_multidimensional_index(end);
+  if (last[1] != at[1] || last[0] != at[0] + W - 1) {
+    return false;
+  }
+  Run v;
+  if constexpr (BIAS) {
+    const Run b = *reinterpret_cast<device const Run*>(
+        bias + int64_t(at[1]) * p.bias_rs + at[0]);
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j] + p.beta * float(b[j]));
+    }
+  } else {
+    for (int j = 0; j < W; ++j) {
+      v[j] = T(p.alpha * acc[e + j]);
+    }
+  }
+  *reinterpret_cast<device Run*>(dst + int64_t(at[1]) * p.ldc + at[0]) = v;
+  return true;
+}
+
+template <typename T, bool BIAS, typename Acc, typename Blk>
+inline void store_runs(
+    thread Acc& acc,
+    thread const Blk& blk,
+    device T* C,
+    device const T* bias,
+    constant MppGemmParams& p) {
+  constexpr int run = kRunStoreBytes / sizeof(T);
+  device T* dst =
+      C + blk.batch * p.c_plane + int64_t(blk.m_off) * p.ldc + blk.n_off;
+  bias += blk.batch * p.bias_plane + int64_t(blk.m_off) * p.bias_rs + blk.n_off;
+  const ushort n = acc.get_capacity();
+  for (ushort i = 0; i < n; i += run) {
+    if (store_run<T, BIAS, run>(acc, i, dst, bias, p)) {
+      continue;
+    }
+    for (ushort e = i; e < min(n, ushort(i + run)); e += 2) {
+      if (run > 2 && store_run<T, BIAS, 2>(acc, e, dst, bias, p)) {
+        continue;
+      }
+      for (ushort s = e; s < min(n, ushort(e + 2)); ++s) {
+        if (acc.is_valid_element(s)) {
+          const auto c = acc.get_multidimensional_index(s);
+          float v = p.alpha * acc[s];
+          if constexpr (BIAS) {
+            v += p.beta * float(bias[int64_t(c[1]) * p.bias_rs + c[0]]);
+          }
+          dst[int64_t(c[1]) * p.ldc + c[0]] = T(v);
+        }
+      }
     }
   }
 }
@@ -581,6 +659,19 @@ kernel void mpp_gemm_stepped(
     steps(min(static_iters, p.k_iters), p.k_iters, false_type());
   }
 
+  // Return before constructing the T cooperative tensor when using run stores.
+  if (stores_runs(blk)) {
+    if (groups > 1) {
+      reduce_groups<TM, TN>(
+          acc, scratch, group, groups, blocks, pos, blk.active, make_acc);
+    }
+    if (group == 0 && p.beta != 0.0f) {
+      store_runs<T, true>(acc, blk, C, bias, p);
+    } else if (group == 0) {
+      store_runs<T, false>(acc, blk, C, bias, p);
+    }
+    return;
+  }
   auto res =
       op.template get_destination_cooperative_tensor<SliceA, SliceB, T>();
   const bool sums = group == 0 && blk.active && !p.partials;
