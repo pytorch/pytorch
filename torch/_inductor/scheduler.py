@@ -8106,6 +8106,10 @@ class Scheduler:
                         )
 
             from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
+            from torch._inductor.template_fusion_heuristic import (
+                order_choices_for_fusion,
+                skip_fusion_by_gate,
+            )
 
             benchmark_template_fusion = (
                 config.benchmark_template_fusion and not needs_real_inputs
@@ -8185,6 +8189,32 @@ class Scheduler:
                 ms2 = node2._get_estimated_runtime()
                 ms2_fused = _estimate_fused_epilogue_runtime(node1, node2, ms2)
 
+            def is_fusible_choice(choice: ir.ChoiceCaller) -> bool:
+                if isinstance(choice, torch._inductor.ir.TritonTemplateCallerBase):
+                    return choice_supports_fusion(choice)
+                # NVGEMM doesn't support producer fusion (consumer_fusion is False
+                # when node1 is the pointwise producer, node2 is the template).
+                return (
+                    isinstance(choice, NVUniversalGemmCaller)
+                    # pyrefly: ignore [missing-attribute]
+                    and choice.supports_epilogue_fusion
+                    and consumer_fusion
+                )
+
+            max_fused_choices = config.max_template_fusion_benchmarked_choices
+            use_heuristic = (
+                config.template_fusion_heuristic and not get_choice_timings_async
+            )
+            if use_heuristic:
+                if benchmark_template_fusion and skip_fusion_by_gate(
+                    ms1, ms2, config.template_fusion_heuristic_gate
+                ):
+                    return FusionResult.fuse(False)
+                choice_timings_iter = order_choices_for_fusion(
+                    choice_timings_iter, is_fusible_choice
+                )
+                max_fused_choices = config.template_fusion_heuristic_topk
+
             future_choices: list[tuple[Any, LambdaFuture | None, ModuleType]] = []
             template_choices = 0
             for choice, unfused_time in choice_timings_iter:
@@ -8193,26 +8223,16 @@ class Scheduler:
                 )
                 is_nvgemm = isinstance(choice, NVUniversalGemmCaller)
 
-                if not is_triton and not is_nvgemm:
-                    continue
-
-                # pyrefly: ignore [missing-attribute]
-                if is_nvgemm and not choice.supports_epilogue_fusion:
-                    continue
-
-                # NVGEMM doesn't support producer fusion. Skip NVGEMM choices in
-                # the producer direction (consumer_fusion is False when node1 is
-                # the pointwise producer, node2 is the template).
-                if is_nvgemm and not consumer_fusion:
-                    continue
-
-                if is_triton and not choice_supports_fusion(choice):
+                if not is_fusible_choice(choice):
                     continue
 
                 if benchmark_template_fusion and unfused_time >= ms1 + ms2:
+                    # choice_timings_iter is sorted by unfused time unless reordered
+                    if use_heuristic:
+                        continue
                     break
 
-                if template_choices >= config.max_template_fusion_benchmarked_choices:
+                if template_choices >= max_fused_choices:
                     break
 
                 try:
