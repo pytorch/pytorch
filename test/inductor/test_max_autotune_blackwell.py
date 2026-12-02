@@ -1575,6 +1575,34 @@ class TestBlackwellAutoWSConfigs(TestCase):
                                 + heuristic.blackwell_persistent_addmm_configs,
                             )
 
+    @parametrize(
+        "m,n,op_name,expected",
+        (
+            (11814396, 384, "mm", True),
+            (1237233, 256, "addmm", True),
+            (2**18 - 1, 384, "mm", False),
+            (11814396, 640, "mm", False),
+            (11814396, 384, "scaled_mm", False),
+        ),
+    )
+    def test_tall_skinny_streaming_config(self, m, n, op_name, expected):
+        # Only tall-skinny mm/addmm outputs get the streaming config.
+        with mock.patch.dict(BaseHeuristicSingleton._instances, clear=True):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+        base = heuristic._generate_autows_configs()
+        with mock.patch.object(
+            heuristic,
+            "preprocess_mm_configs",
+            side_effect=lambda m, n, k, configs, **kwargs: configs,
+        ):
+            configs = heuristic._preprocess_autows_configs(
+                m, n, 128, base, op_name=op_name
+            )
+        self.assertEqual(
+            heuristic._TALL_SKINNY_STREAMING_CONFIG in configs, expected
+        )
+        self.assertEqual(len(configs), len(base) + int(expected))
+
     @parametrize("global_meta_ws", (False, True))
     def test_global_meta_ws_disables_flatten(self, global_meta_ws):
         # Triton's Meta WS knob rewrites every WS kernel, so configs with
