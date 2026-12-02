@@ -504,7 +504,14 @@ class Transport(ABC):
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
-        """Write each local view to its remote buffer as one batch."""
+        """Write each local view to its remote buffer as one batch.
+
+        Backends with native batching may override ``write_batch``/``read_batch``
+        directly (for example, to return a single backend-specific ``Work``), or
+        override ``_submit_batch`` to reuse ``_BatchWork``. Overrides must
+        validate every pair before starting any, honor ``timeout``, and follow
+        the non-atomic batch contract on ``Transport``.
+        """
         return self._transfer_batch(
             "WRITE", transfers, async_op=async_op, timeout=timeout
         )
@@ -516,7 +523,10 @@ class Transport(ABC):
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
-        """Read each remote buffer into its local view as one batch."""
+        """Read each remote buffer into its local view as one batch.
+
+        See ``write_batch`` for backend override requirements.
+        """
         return self._transfer_batch(
             "READ", transfers, async_op=async_op, timeout=timeout
         )
@@ -552,10 +562,12 @@ class Transport(ABC):
     ) -> tuple[list[Work], Exception | None]:
         """Validate every pair, then start each non-empty one.
 
-        Backends with native batches override this. Returns the started Works
-        and the error that stopped dispatch; raises if nothing started.
-        Overrides must run ``_check_transfer`` on every pair before starting any,
-        and must not start a transfer once ``deadline`` has passed.
+        Backends that want to reuse ``_BatchWork`` may override this; backends
+        returning a custom ``Work`` should override ``write_batch``/``read_batch``
+        directly. Returns the started Works and the error that stopped dispatch;
+        raises if nothing started. Overrides must run ``_check_transfer`` on every
+        pair before starting any, and must not start a transfer once ``deadline``
+        has passed.
         """
         mutable = operation == "READ"
         transfer: Callable[..., int | Work] = self.read if mutable else self.write
