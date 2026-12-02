@@ -872,8 +872,12 @@ id<MTLLibrary> MetalShaderLibrary::compileLibrary(const std::string& src) {
 
 std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getLibraryPipelineState(
     const std::string& fname,
-    id<MTLLibrary> lib) {
+    id<MTLLibrary> lib,
+    const std::vector<int32_t>& constants) {
   auto key = lib ? fmt::format("{}:{}", reinterpret_cast<void*>(lib), fname) : fname;
+  if (!constants.empty()) {
+    key += fmt::format(":{}", fmt::join(constants, ","));
+  }
   {
     std::lock_guard guard(cache_mutex);
     auto found_cpl = cplMap.find(key);
@@ -886,7 +890,17 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
     lib = getLibraryForFunc(fname);
   }
   NSError* error = nil;
-  id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
+  auto name = [NSString stringWithUTF8String:fname.c_str()];
+  id<MTLFunction> func = nil;
+  if (constants.empty()) {
+    func = [lib newFunctionWithName:name];
+  } else {
+    auto values = [[MTLFunctionConstantValues new] autorelease];
+    for (const auto i : c10::irange(constants.size())) {
+      [values setConstantValue:&constants[i] type:MTLDataTypeInt atIndex:i];
+    }
+    func = [lib newFunctionWithName:name constantValues:values error:&error];
+  }
   TORCH_CHECK(func, "Failed to create function state object for: ", fname);
   auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
   TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
