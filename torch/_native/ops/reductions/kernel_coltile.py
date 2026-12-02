@@ -157,7 +157,7 @@ def select_ordered_col_config(
     """Return the mapping for an ordered column view, or None: looped plans then take the
     default mapping and split plans decline.
 
-    Entries are keyed by trait type. Single-field split plans (partials > 1) without an
+    Keyed by cc, then trait type. Single-field split plans (partials > 1) without an
     entry take a full-tile fallback on _B200_CCS for _B200_DTYPES that applies to any
     outputs; looped plans take their entry's own full_tiles, and ragged splits are
     clamped regardless.
@@ -626,11 +626,9 @@ class _OrderedColReduce:
             final_batch = partition == partitions - Int32(1)
             remaining = tail if final_batch else Int32(plan.split[1])
             chunk = tail_chunk if final_batch else Int32(plan.split[3])
-            offset = warp * chunk
-            offset = remaining if offset > remaining else offset  # noqa: FURB136 -- no min
+            offset = cutlass.min(warp * chunk, remaining)
             warp_base = split_base + offset
-            end = offset + chunk
-            end = remaining if end > remaining else end  # noqa: FURB136 -- no min
+            end = cutlass.min(offset + chunk, remaining)
             bound = split_base + end
         # A padded or ragged warp can start at its bound; its leaves all mask, so its
         # view starts at most at R - 1. Whole plans' warps all start in bounds.

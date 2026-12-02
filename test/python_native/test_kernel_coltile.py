@@ -1078,7 +1078,7 @@ class TestOrderedColDevice(TestCase):
         if pattern == "ties":
             self.assertEqual(got[0], torch.zeros_like(got[0]))
         elif pattern == "negative_zero":
-            # The identity seed turns -0 sums into +0.
+            # Identity padding (and the looped identity seed) turns -0 sums into +0.
             self.assertFalse(torch.signbit(got[0]).any())
         else:
             signs = torch.signbit(got[0]).unique().numel()
