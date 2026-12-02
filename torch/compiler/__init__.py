@@ -154,17 +154,23 @@ def register_guard_filter(label: str) -> Callable[[F], F]:
             return [True for entry in entries]
 
     Each callback receives a batch containing only entries carrying its label,
-    before C++ guard construction. Return a sequence of the same length with
+    after a preliminary guard build. Return a sequence of the same length with
     one built-in ``bool`` per entry: ``True`` keeps, ``False`` rejects. Every
     matching callback runs and their decisions are ORed. A guard with no
     registered matching label is kept. The global ``guard_filter_fn`` then
-    applies to the survivors with its existing built-entry metadata.
+    applies to the same surviving entries. The final guard tree is built from
+    the resulting survivors; rejected guards can still have been constructed
+    during the preliminary inspection build.
 
     Entries expose ``name``, ``guard_type``, ``is_global``, ``orig_guard``, and
-    all attached ``labels`` as a frozenset. Regional entries have
-    ``has_value=False`` and empty ``derived_guard_types`` and ``code_parts``;
-    source values and built guard code are unavailable at this stage. Guard
-    types and inspection data have no backward compatibility guarantee.
+    all attached ``labels`` as a frozenset. Inspect source classification through
+    ``orig_guard.source`` and the source expression through
+    ``orig_guard.originating_source``. Read ``value`` only when ``has_value`` is
+    true; some guards have no associated value or refer to absent attributes.
+    Regional and global filters share the preliminary build's inspection data.
+    ``derived_guard_types`` and ``code_parts`` are tuple snapshots of that build
+    and may be empty. Guard types and inspection data have no backward
+    compatibility guarantee.
 
     Register unique names before compiling. Registrations are process-global,
     survive compiler resets, and cannot be unregistered through a public API.
@@ -184,8 +190,8 @@ def register_guard_filter(label: str) -> Callable[[F], F]:
     Ordinary AOT and legacy ``caching_precompile`` save/load retain the filtered
     survivors without serializing label metadata or rerunning callbacks on
     load. Prototype ``torch.compiler.precompile.capture`` with ``DynamoTracer``
-    rejects actual regional drops before guard construction; keep-all filters
-    work with that path.
+    rejects actual regional drops after inspection and before the final build;
+    keep-all filters work with that path.
     """
     if not isinstance(label, str):
         raise TypeError("register_guard_filter label must be a non-empty string")

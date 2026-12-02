@@ -175,11 +175,14 @@ At guard finalization, each registered filter whose label appears on at least on
 guard receives one batch containing only entries carrying that label. Each entry
 exposes `name`, `guard_type`, `is_global`,
 the original Guard in `orig_guard`, and all attached labels as a `frozenset` in
-`labels`. This happens **before C++ guard construction**: regional entries have
-`has_value=False`, and `derived_guard_types` and `code_parts` are empty tuples.
-Filter using the available metadata, without relying on source values or built
-guard code. Guard types and inspection data have no backward compatibility
-guarantee.
+`labels`. Regional filters and the global `guard_filter_fn` share the same
+preliminary guard build and inspection data. Inspect source classification
+through `orig_guard.source` and the source expression through
+`orig_guard.originating_source`. Read `value` only when `has_value` is true;
+some guards have no associated value or refer to absent attributes.
+`derived_guard_types` and `code_parts` are tuple snapshots of the preliminary
+build's derived guard kinds and rendered checks, and either can be empty. Guard
+types and inspection data have no backward compatibility guarantee.
 
 Return a sequence with exactly one built-in `bool` per entry: `True` keeps the
 guard and `False` rejects it. Integers and tensor booleans are invalid. Every
@@ -188,7 +191,9 @@ accepted it. Decisions are ORed: the guard is dropped only when **all matching
 filters reject it**. Guards without any registered matching label are kept;
 an unregistered label does not override a matching filter's rejection. The
 compile-wide `options={"guard_filter_fn": ...}` policy then runs on the
-survivors, with its existing built-entry metadata, and can reject them too.
+same surviving entries, with their inspection metadata, and can reject them too.
+Dynamo builds the final guard tree from the resulting survivors. Rejected guards
+can still have been constructed during the preliminary inspection build.
 
 Registrations are process-global and survive `torch.compiler.reset()` and
 `torch._dynamo.reset()`. Registering the same name twice raises `ValueError`;
@@ -220,9 +225,9 @@ regional filtering. Saved artifacts retain the resulting survivor policy;
 creation labels and attached label metadata are transient and are not saved.
 Loading rebuilds those survivors without invoking registered regional callbacks.
 The prototype `torch.compiler.precompile.capture` with `DynamoTracer` rejects
-regional decisions that actually drop a guard, before constructing guards,
-because its safety reporting cannot account for these drops. Keep-all regional
-filters work with that prototype path.
+regional decisions that actually drop a guard, after inspection and before the
+final build, because its safety reporting cannot account for these drops. Keep-all
+regional filters work with that prototype path.
 
 ## 3. Try `use_recursive_dict_tags_for_guards` first
 
