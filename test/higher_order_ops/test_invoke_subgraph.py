@@ -45,6 +45,7 @@ from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
@@ -3674,6 +3675,7 @@ class TestInvokeSubgraphCompileCUDA(TestCase):
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
+@instantiate_parametrized_tests
 class TestInvokeSubgraphReuse(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -3712,6 +3714,42 @@ class TestInvokeSubgraphReuse(TestCase):
             torch.compile(fn, backend="aot_eager", fullgraph=True)(x, y)
 
         self.assertEqual(count(), 1)
+
+    @parametrize("context_location", ["caller", "body", "nested_body"])
+    @parametrize("use_hash_fn", [False, True])
+    def test_guard_context_disables_subgraph_reuse(self, context_location, use_hash_fn):
+        def hash_fn(x):
+            return 0
+
+        def body(x):
+            if context_location == "caller":
+                return x.sin()
+            with torch.compiler.guard_ctx("body"):
+                return x.sin()
+
+        region = nested_compile_region(reuse_hash_fn=hash_fn if use_hash_fn else None)(
+            body
+        )
+        if context_location == "nested_body":
+            inner = region
+
+            @nested_compile_region(reuse_hash_fn=hash_fn if use_hash_fn else None)
+            def region(x):
+                return inner(x) + 1
+
+        def fn(x):
+            with torch.compiler.guard_ctx("caller"):
+                return region(x) + region(x)
+
+        x = torch.randn(3)
+        expected = fn(x)
+        expected_traces = {"caller": 1, "body": 2, "nested_body": 4}[context_location]
+        with self._count_speculate_calls() as count:
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(count(), expected_traces)
+            self.assertEqual(compiled(x), expected)
+            self.assertEqual(count(), expected_traces)
 
     def test_subgraph_reuse_nan_constant(self):
         # nan != nan under IEEE eq; the reuse check must compare constants
