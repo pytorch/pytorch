@@ -109,7 +109,7 @@ class _DecodeProbe:
 class TestKernelGeneral(TestCase):
     def setUp(self):
         super().setUp()
-        # Reruns share the process, so drop earlier recordings and let every call record.
+        # Reruns share the process; dropping earlier recordings makes each key record again.
         kg._REPLAYS.clear()
 
     @unittest.skipIf(
@@ -297,6 +297,19 @@ class TestKernelGeneral(TestCase):
         self.assertEqual(tags, {"gensplit1", "gensplit2"})
         # The worst error over 32 seeds on B200 was 1.1e-3.
         self.assertEqual(got.double(), x.double().sum((1, 2)), atol=5e-3, rtol=0)
+
+    @unittest.skipIf(
+        rt.inner_tree_order_enabled(), "requires unordered reduction order"
+    )
+    def test_split_keys_the_accumulator(self):
+        """Traits that differ only in accumulator share a trait_key without sharing kernels."""
+        x = torch.randn(2, 65538, device="cuda")[:, ::2]
+        kg.reduce_dim(T.SumOps(acc=cutlass.Float32), "split_acc", x, [1], torch.float32)
+        trait = T.SumOps(acc=cutlass.Float64)
+        got = kg.reduce_dim(trait, "split_acc", x, [1], torch.float64)
+        self.assertEqual(got, x.double().sum(1), atol=1e-9, rtol=0)
+        keys = {k[0] for k in kg._PLAN if k[0][1:3] == ("gensplit1", "split_acc")}
+        self.assertEqual(len(keys), 2)
 
     @unittest.skipIf(
         rt.inner_tree_order_enabled(), "requires unordered reduction order"
