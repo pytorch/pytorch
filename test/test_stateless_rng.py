@@ -516,6 +516,15 @@ class TestStatelessRNGDistribution(TestCase):
             self._gen(gen_fn_name, key, (100,))
 
     @parametrize("gen_fn_name", ["normal", "uniform"])
+    def test_error_wrong_self_dtype(self, device, gen_fn_name):
+        gen_ = getattr(random, f"{gen_fn_name}_")
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                out = torch.empty(4, dtype=torch.int64, device=device)
+                with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
+                    gen_(random.key(42, device=device), out)
+
+    @parametrize("gen_fn_name", ["normal", "uniform"])
     def test_error_key_shape(self, device, gen_fn_name):
         key = random.key(42, device=device)
         # Last dim must be 2.
@@ -786,9 +795,14 @@ class TestStatelessRNGDistribution(TestCase):
                 int_out = torch.empty(4, 3, dtype=torch.int64, device=device)
                 with self.assertRaisesRegex(RuntimeError, "self must be a floating"):
                     gen_(key, int_out, **{name0: p0})
+                # Bounds are validated before the key.
+                out = torch.zeros(4, 3, device=device)
+                with self.assertRaisesRegex(RuntimeError, "must be a floating"):
+                    gen_(key.to(torch.int64), out, **{name0: p0.to(torch.int64)})
                 if torch.device(device).type == "cuda":
                     with self.assertRaisesRegex(RuntimeError, "on the same device"):
                         gen(key, (4, 3), **{name0: torch.zeros(4, 1)})
+        # Meta does not mirror eager's pairwise overlap check.
         out = torch.zeros(4, 3, device=device)
         with self.assertRaisesRegex(RuntimeError, "refer to a single memory location"):
             gen_(random.key(42, device=device), out, **{name0: out})
@@ -806,6 +820,54 @@ class TestStatelessRNGDistribution(TestCase):
         expected = getattr(random, op)(key, (4, 3), dtype=dtype, **{arg: param})
         actual = getattr(random, f"{op}_")(key, out, **{arg: out[:, :1]})
         self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal", "randint"])
+    def test_noncontig_key(self, device, op):
+        # A strided or 8-byte-aligned key must give the same values as a contiguous one.
+        gen = getattr(random, op)
+        kwargs = {"low": 0, "high": 100} if op == "randint" else {}
+        keys = random.split(random.key(42, device=device), 4)
+        strided = torch.stack([keys, keys], -1)[..., 0].unsqueeze(1)
+        expected = gen(keys.unsqueeze(1), (4, 33), **kwargs)
+        self.assertEqual(gen(strided, (4, 33), **kwargs), expected, atol=0, rtol=0)
+        for single in (keys.view(-1)[1:3], strided[0, 0]):
+            expected = gen(single.clone(), (33,), **kwargs)
+            self.assertEqual(gen(single, (33,), **kwargs), expected, atol=0, rtol=0)
+        # Batched keys with a unit last-dim stride are read in place.
+        flat = random.split(random.key(7, device=device), 12).view(-1)
+        perm = flat.view(3, 4, 2).transpose(0, 1)
+        batches = (keys[::2], keys[:1].expand(4, 2), flat[1:9].view(4, 2), perm)
+        for batched in batches:
+            k = batched.unsqueeze(-2)
+            shape = (*k.shape[:-2], 33)
+            ref = k.clone(memory_format=torch.contiguous_format)
+            expected = gen(ref, shape, **kwargs)
+            self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
+
+    @parametrize("op", ["uniform", "normal", "randint"])
+    def test_overlapping_output(self, device, op):
+        gen_ = getattr(random, f"{op}_")
+        kwargs = {"low": 0, "high": 100} if op == "randint" else {}
+        dtype = torch.int64 if op == "randint" else torch.float64
+        # Eager and fake both reject an output whose elements share memory.
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                out = torch.zeros(1, 3, dtype=dtype, device=device).expand(4, 3)
+                with self.assertRaisesRegex(RuntimeError, "single memory location"):
+                    gen_(random.key(42, device=device), out, **kwargs)
+        # Only eager rejects an output sharing memory with the key.
+        buf = random.split(random.key(42, device=device), 4)
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            gen_(buf[:2].unsqueeze(1), buf.view(dtype).view(2, 4), **kwargs)
+        # Overlap with a non-dense key goes undetected, so it must still match a separate key.
+        # Key i lies in key i // 16's output, so CUDA threads would race across blocks.
+        buf = random.split(random.key(42, device=device), 4096 * 32)
+        key = buf[::2][:4096].unsqueeze(1)
+        expected = torch.empty(4096, 64, dtype=dtype, device=device)
+        gen_(key.clone(), expected, **kwargs)
+        out = buf.view(dtype).view(4096, 64)
+        gen_(key, out, **kwargs)
+        self.assertEqual(out, expected)
 
     @dtypes(*all_floating_dtypes)
     @parametrize("batched", [False, True])
@@ -1312,10 +1374,17 @@ class TestStatelessRNGInteger(TestCase):
     def test_error_op_empty_range(self, device):
         # low == high is empty, not the full range, even though it would give a
         # zero-width range in the kernel's unsigned arithmetic.
-        key = random.key(42, device=device)
-        result = torch.empty(100, dtype=torch.int64, device=device)
-        with self.assertRaisesRegex(RuntimeError, r"\[low, high\) must be non-empty"):
-            torch.ops.aten._philox_randint_(result, key, 5, 5)
+        msg = r"\[low, high\) must be non-empty"
+        for mode in (contextlib.nullcontext(), FakeTensorMode()):
+            with mode:
+                key = random.key(42, device=device)
+                result = torch.empty(100, dtype=torch.int64, device=device)
+                int32_result = torch.empty(100, dtype=torch.int32, device=device)
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(result, key, 5, 5)
+                # The explicit full int32 range wraps to empty; high=None means full.
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    torch.ops.aten._philox_randint_(int32_result, key, -(2**31), 2**31)
 
     def test_op_resolves_partial_bounds(self, device):
         # The op resolves an absent bound to the dtype's limit, matching what
