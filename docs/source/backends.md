@@ -484,8 +484,8 @@ enable or disable high-performance implementations from various DSLs like Triton
 ### CuTeDSL reductions
 
 On CUDA GPUs with compute capability 10.x and a supported CuTeDSL runtime version
-installed, `torch.sum`, `torch.mean`, `torch.amax`, `torch.amin` and `torch.prod` (with
-`dim`) are overridden by default for float16, bfloat16 and float32 inputs. `sum`, `mean`
+installed, `torch.sum`, `torch.mean`, `torch.amax` and `torch.amin`, and `torch.prod` with
+`dim`, are overridden by default for float16, bfloat16 and float32 inputs. `sum`, `mean`
 and `prod` results can differ bitwise from ATen's, since the kernels accumulate in FP32 in
 a different reduction order; `amax` and `amin` results are equal in value, though the sign
 of zero and NaN payloads can differ. By default the Python `out=` overloads
