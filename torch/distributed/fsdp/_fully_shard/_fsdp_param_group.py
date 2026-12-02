@@ -84,7 +84,8 @@ class FSDPCommContext:
     active_gradient_reduction: _GradientReductionState | None = None
 
     def __init__(self) -> None:
-        # Post-forward order for implicit backward prefetching
+        # Post-forward order for implicit backward prefetching. Clear via
+        # clear_post_forward_order() so _forward_start_indices stays in sync.
         self.post_forward_order: list[FSDPParamGroup] = []  # will cause ref cycles
         # Indices in post_forward_order where each root forward began. Implicit
         # backward prefetch stops at these boundaries so a microbatch never
@@ -128,7 +129,8 @@ class FSDPCommContext:
         # FSDPState._init_shared_state. It lives here, not per group, because
         # reduce_scatter_states is a single shared list governed by one cap.
         self.reduce_scatter_max_input_buffers: int = 1
-        self.clear_post_forward_order()
+        self.post_forward_order = []
+        self._forward_start_indices = set()
 
     def mark_forward_start(self) -> None:
         """Record the start index of a root forward in ``post_forward_order``."""
