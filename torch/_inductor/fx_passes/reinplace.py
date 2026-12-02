@@ -1073,7 +1073,9 @@ def reinplace_inplaceable_ops_core(
                     continue
                 linked = [user for user in alias.users if user.target is wait_tensor]
                 if alias.target is wait_tensor:
-                    linked.append(alias.args[0])
+                    if not isinstance(source := alias.args[0], torch.fx.Node):
+                        return None
+                    linked.append(source)
                 for value in linked:
                     linked_storage = get_node_storage(value)
                     if linked_storage is None:
