@@ -82,8 +82,8 @@ if torch.accelerator.is_available():
     del acc  # avoid exposing a module-level temporary
 
 
-def _device_sleep(ms: int) -> None:
-    """Sleep for ``ms`` milliseconds on the current accelerator.
+def _device_sleep(ms: int, placement_device: str | None = None) -> None:
+    """Sleep for ``ms`` milliseconds on ``placement_device`` (default: ``DEVICE_TYPE``).
 
     Uses the device-side ``_sleep`` when the accelerator's device module
     provides one (keeping the device busy so FSDP stream/overlap logic is
@@ -91,9 +91,10 @@ def _device_sleep(ms: int) -> None:
     This lets delay tests run on any accelerator instead of silently no-op'ing
     on backends that are not hard-coded in the original CUDA/HPU/XPU branches.
     """
-    device_module = torch.get_device_module(DEVICE_TYPE)
+    device_type = placement_device or DEVICE_TYPE
+    device_module = torch.get_device_module(device_type)
     if hasattr(device_module, "_sleep"):
-        device_module._sleep(int(ms * get_cycles_per_ms(DEVICE_TYPE)))
+        device_module._sleep(int(ms * get_cycles_per_ms(device_type)))
     else:
         time.sleep(ms / 1000)
 
@@ -242,8 +243,10 @@ def get_full_params(model: nn.Module, recurse: bool = True):
         return deepcopy(list(model.parameters()))
 
 
-def _move_to_device(model: nn.Module, move_to_device: bool):
-    return model.to(DEVICE_TYPE) if move_to_device else model
+def _move_to_device(
+    model: nn.Module, move_to_device: bool, placement_device: str = DEVICE_TYPE
+):
+    return model.to(placement_device) if move_to_device else model
 
 
 def _maybe_wrap_fsdp(model: nn.Module, wrap_fsdp: bool, *args, **kwargs):
@@ -280,6 +283,8 @@ class TransformerWithSharedParams(FSDPTestModel):
         device_init_mode: DEVICEInitMode,
         add_bn: bool,
         deterministic: bool,
+        *,
+        placement_device: str | None = None,
     ):
         super().__init__()
         self.rank = group.rank()
@@ -312,7 +317,7 @@ class TransformerWithSharedParams(FSDPTestModel):
         self.bs = 2
         self.bn = torch.nn.BatchNorm1d(self.bs) if add_bn else torch.nn.Identity()
         if device_init_mode == DEVICEInitMode.DEVICE_BEFORE:
-            self = self.to(DEVICE_TYPE)
+            self = self.to(placement_device or DEVICE_TYPE)
         if deterministic:
             self.eval()
 
@@ -347,6 +352,8 @@ class TransformerWithSharedParams(FSDPTestModel):
         fsdp_kwargs: dict[str, Any] | None = None,
         deterministic: bool = False,
         add_bn: bool = True,
+        *,
+        placement_device: str | None = None,
     ) -> nn.Module | FSDP:
         """
         Initializes a :class:`TransformerWithSharedParams` instance.
@@ -364,6 +371,8 @@ class TransformerWithSharedParams(FSDPTestModel):
             deterministic (bool): Whether to make the model deterministic
                 across constructions.
             add_bn (bool): Whether to include batch norm in the model.
+            placement_device (Optional[str]): Device type the model is moved to
+                for ``DEVICE_BEFORE``/``DEVICE_AFTER``. Defaults to ``DEVICE_TYPE``.
         """
 
         if fsdp_kwargs is None:
@@ -374,7 +383,11 @@ class TransformerWithSharedParams(FSDPTestModel):
             else:
                 pg = group
             return TransformerWithSharedParams(
-                pg, device_init_mode, add_bn, deterministic
+                pg,
+                device_init_mode,
+                add_bn,
+                deterministic,
+                placement_device=placement_device,
             )
         elif fsdp_init_mode == FSDPInitMode.RECURSIVE:
             # Default to the `ModuleWrapPolicy`
@@ -404,7 +417,11 @@ class TransformerWithSharedParams(FSDPTestModel):
                 tformer_pg = group
 
             m = TransformerWithSharedParams(
-                tformer_pg, device_init_mode, add_bn, deterministic
+                tformer_pg,
+                device_init_mode,
+                add_bn,
+                deterministic,
+                placement_device=placement_device,
             )
             fsdp_model = FSDP(
                 m,
@@ -413,7 +430,7 @@ class TransformerWithSharedParams(FSDPTestModel):
                 **fsdp_kwargs,
             )
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(placement_device or DEVICE_TYPE)
             return fsdp_model
         raise ValueError(f"Unsupported FSDP init mode: {fsdp_init_mode}")
 
@@ -428,12 +445,15 @@ class NestedWrappedModule(FSDPTestModel):
         wrap_fsdp: bool,
         device_init_mode: DEVICEInitMode,
         deterministic: bool,
+        *,
+        placement_device: str | None = None,
         **fsdp_kwargs,
     ):
         super().__init__()
         self.rank = group.rank()
         self.world_size = group.size()
         move_to_device = device_init_mode == DEVICEInitMode.DEVICE_BEFORE
+        placement = placement_device or DEVICE_TYPE
 
         def _maybe_wrap(layer):
             if wrap_fsdp:
@@ -443,15 +463,17 @@ class NestedWrappedModule(FSDPTestModel):
         if deterministic:
             torch.manual_seed(0)
         self.module = nn.Sequential(
-            _move_to_device(nn.Linear(8, 4), move_to_device),
+            _move_to_device(nn.Linear(8, 4), move_to_device, placement),
             _maybe_wrap(
                 nn.Sequential(
-                    _maybe_wrap(_move_to_device(nn.Linear(4, 16), move_to_device)),
-                    _move_to_device(nn.Linear(16, 16), move_to_device),
+                    _maybe_wrap(
+                        _move_to_device(nn.Linear(4, 16), move_to_device, placement)
+                    ),
+                    _move_to_device(nn.Linear(16, 16), move_to_device, placement),
                 ),
             ),
-            _maybe_wrap(_move_to_device(nn.Linear(16, 4), move_to_device)),
-            _move_to_device(nn.Linear(4, 8), move_to_device),
+            _maybe_wrap(_move_to_device(nn.Linear(16, 4), move_to_device, placement)),
+            _move_to_device(nn.Linear(4, 8), move_to_device, placement),
         )
 
     def get_input(self, device):
@@ -475,6 +497,8 @@ class NestedWrappedModule(FSDPTestModel):
         device_init_mode: DEVICEInitMode,
         fsdp_kwargs: dict[str, Any] | None = None,
         deterministic: bool = False,
+        *,
+        placement_device: str | None = None,
     ) -> nn.Module:
         """
         Initializes a :class:`NestedWrappedModule` instance.
@@ -490,6 +514,8 @@ class NestedWrappedModule(FSDPTestModel):
                 forwarded to the FSDP constructor.
             deterministic (bool): Whether to make the model deterministic
                 across constructions.
+            placement_device (Optional[str]): Device type the model is moved to
+                for ``DEVICE_BEFORE``/``DEVICE_AFTER``. Defaults to ``DEVICE_TYPE``.
         """
         if fsdp_kwargs is None:
             fsdp_kwargs = {}
@@ -499,6 +525,7 @@ class NestedWrappedModule(FSDPTestModel):
                 wrap_fsdp=False,
                 device_init_mode=device_init_mode,
                 deterministic=deterministic,
+                placement_device=placement_device,
             )
         elif fsdp_init_mode == FSDPInitMode.RECURSIVE:
             # Does not wrap with top-level FSDP
@@ -507,10 +534,11 @@ class NestedWrappedModule(FSDPTestModel):
                 wrap_fsdp=True,
                 device_init_mode=device_init_mode,
                 deterministic=deterministic,
+                placement_device=placement_device,
                 **fsdp_kwargs,
             )
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(placement_device or DEVICE_TYPE)
             return fsdp_model
         raise ValueError(f"Unsupported FSDP init mode: {fsdp_init_mode}")
 
@@ -523,6 +551,8 @@ class AlwaysWrapNestedWrappedModule(NestedWrappedModule):
         device_init_mode: DEVICEInitMode,
         fsdp_kwargs: dict[str, Any] | None = None,
         deterministic: bool = False,
+        *,
+        placement_device: str | None = None,
     ):
         """
         Initializes a :class:`NestedWrappedModule` instance, but unlike
@@ -538,6 +568,7 @@ class AlwaysWrapNestedWrappedModule(NestedWrappedModule):
             device_init_mode=device_init_mode,
             fsdp_kwargs=fsdp_kwargs,
             deterministic=deterministic,
+            placement_device=placement_device,
         )
         if fsdp_init_mode == FSDPInitMode.NO_FSDP:
             return model
@@ -545,7 +576,7 @@ class AlwaysWrapNestedWrappedModule(NestedWrappedModule):
             fsdp_kwargs = fsdp_kwargs or {}
             fsdp_model = FSDP(model, auto_wrap_policy=always_wrap_policy, **fsdp_kwargs)
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(placement_device or DEVICE_TYPE)
             return fsdp_model
 
 
@@ -654,10 +685,12 @@ class ModuleWithDelay(FSDPTestModel):
         module: nn.Module,
         delay_after_loss_ms: int,
         delay_before_reduction_ms: int,
+        placement_device: str | None = None,
     ):
         super().__init__()
         self.delay_after_loss_ms = delay_after_loss_ms
         self.delay_before_reduction_ms = delay_before_reduction_ms
+        self.placement_device = placement_device
         self.module = module
 
     def get_input(self, device):
@@ -669,7 +702,7 @@ class ModuleWithDelay(FSDPTestModel):
     def get_loss(self, input, output):
         loss = self.module.get_loss(input, output)  # type: ignore[operator]
         if self.delay_after_loss_ms > 0:
-            _device_sleep(self.delay_after_loss_ms)
+            _device_sleep(self.delay_after_loss_ms, self.placement_device)
 
         return loss
 
@@ -678,7 +711,7 @@ class ModuleWithDelay(FSDPTestModel):
 
         def _delayed_reduce_scatter(*args, **kwargs):
             if self.delay_before_reduction_ms > 0:
-                _device_sleep(self.delay_before_reduction_ms)
+                _device_sleep(self.delay_before_reduction_ms, self.placement_device)
             return orig_reduce_scatter(*args, **kwargs)
 
         with mock.patch(
@@ -692,6 +725,7 @@ class ModuleWithDelay(FSDPTestModel):
         *model_args: Any,
         delay_after_loss_ms: int,
         delay_before_reduction_ms: int,
+        placement_device: str | None = None,
         **model_kwargs: Any,
     ):
         """
@@ -704,13 +738,19 @@ class ModuleWithDelay(FSDPTestModel):
                 the optimizer step (in ms).
             delay_before_reduction_ms (int): Delay before reduce-scattering
                 gradients (in ms).
+            placement_device (Optional[str]): Device type the delays run on and
+                that is forwarded to the wrapped module's ``init()``. Defaults
+                to ``DEVICE_TYPE``.
             model_kwargs: Keyword arguments forwarded to the ``module_class``
                 ``init()``.
         """
+        if placement_device is not None:
+            model_kwargs["placement_device"] = placement_device
         return ModuleWithDelay(
             module_class.init(*model_args, **model_kwargs),
             delay_after_loss_ms,
             delay_before_reduction_ms,
+            placement_device,
         )
 
 
@@ -724,6 +764,8 @@ class NestedWrappedModuleWithDelay(ModuleWithDelay):
         deterministic: bool = False,
         delay_after_loss_ms: int = 0,
         delay_before_reduction_ms: int = 0,
+        *,
+        placement_device: str | None = None,
     ):
         return ModuleWithDelay.init(
             NestedWrappedModule,
@@ -734,6 +776,7 @@ class NestedWrappedModuleWithDelay(ModuleWithDelay):
             deterministic=deterministic,
             delay_after_loss_ms=delay_after_loss_ms,
             delay_before_reduction_ms=delay_before_reduction_ms,
+            placement_device=placement_device,
         )
 
 
@@ -759,6 +802,8 @@ class MixtureOfExperts(NestedWrappedModule):
         device_init_mode: DEVICEInitMode,
         delay_before_free_ms: int,
         deterministic: bool,
+        *,
+        placement_device: str | None = None,
         **fsdp_kwargs,
     ):
         super().__init__(
@@ -766,18 +811,23 @@ class MixtureOfExperts(NestedWrappedModule):
             wrap_fsdp=wrap_fsdp,
             device_init_mode=device_init_mode,
             deterministic=deterministic,
+            placement_device=placement_device,
         )
         self.group = group
         self.delay_before_free_ms = delay_before_free_ms
         self.wrap_fsdp = wrap_fsdp
+        self.placement_device = placement_device
         self.move_to_device = device_init_mode == DEVICEInitMode.DEVICE_BEFORE
+        placement = placement_device or DEVICE_TYPE
         if deterministic:
             # Give each rank different expert parameters
             torch.manual_seed(42 + self.rank)
         d_expert = 23
         d_shared = 12
         d_input = 8
-        expert = _move_to_device(nn.Linear(d_expert, d_shared), self.move_to_device)
+        expert = _move_to_device(
+            nn.Linear(d_expert, d_shared), self.move_to_device, placement
+        )
 
         self.num_expert_params = sum(p.numel() for p in expert.parameters())
         for p in expert.parameters():
@@ -787,7 +837,9 @@ class MixtureOfExperts(NestedWrappedModule):
             # Keep all other parameters the same across ranks
             torch.manual_seed(0)
 
-        shared = _move_to_device(nn.Linear(d_shared, d_expert), self.move_to_device)
+        shared = _move_to_device(
+            nn.Linear(d_shared, d_expert), self.move_to_device, placement
+        )
 
         if wrap_fsdp:
             # we create a process group of size 1 for the expert params
@@ -799,10 +851,14 @@ class MixtureOfExperts(NestedWrappedModule):
             shared = FSDP(shared, group, **fsdp_kwargs)  # type: ignore[assignment]
 
         self.module = nn.Sequential(
-            _move_to_device(nn.Linear(d_input, d_shared), self.move_to_device),
+            _move_to_device(
+                nn.Linear(d_input, d_shared), self.move_to_device, placement
+            ),
             shared,
             expert,
-            _move_to_device(nn.Linear(d_shared, d_input), self.move_to_device),
+            _move_to_device(
+                nn.Linear(d_shared, d_input), self.move_to_device, placement
+            ),
         )
 
     def forward(self, x):
@@ -812,7 +868,7 @@ class MixtureOfExperts(NestedWrappedModule):
                 orig_reshard = torch.distributed.fsdp._runtime_utils._reshard
 
                 def _delayed_reshard(*args, **kwargs):
-                    _device_sleep(self.delay_before_free_ms)
+                    _device_sleep(self.delay_before_free_ms, self.placement_device)
                     return orig_reshard(*args, **kwargs)
 
                 # This patch covers any `import torch..._reshard` uses.
@@ -843,6 +899,8 @@ class MixtureOfExperts(NestedWrappedModule):
         fsdp_kwargs: dict[str, Any] | None = None,
         deterministic: bool = False,
         delay_before_free_ms: int = 0,
+        *,
+        placement_device: str | None = None,
     ):
         """
         Initializes a :class:`MixtureOfExperts` instance.
@@ -860,6 +918,9 @@ class MixtureOfExperts(NestedWrappedModule):
                 across constructions.
             delay_before_free_ms (int): Delay before resharding expert
                 parameters in the forward pass (in ms).
+            placement_device (Optional[str]): Device type the model is moved to
+                for ``DEVICE_BEFORE``/``DEVICE_AFTER`` and the resharding delay
+                runs on. Defaults to ``DEVICE_TYPE``.
         """
         if fsdp_kwargs is None:
             fsdp_kwargs = {}
@@ -870,6 +931,7 @@ class MixtureOfExperts(NestedWrappedModule):
                 device_init_mode=device_init_mode,
                 delay_before_free_ms=delay_before_free_ms,
                 deterministic=deterministic,
+                placement_device=placement_device,
             )
         elif fsdp_init_mode == FSDPInitMode.RECURSIVE:
             # Does not wrap with top-level FSDP
@@ -879,10 +941,11 @@ class MixtureOfExperts(NestedWrappedModule):
                 device_init_mode=device_init_mode,
                 delay_before_free_ms=delay_before_free_ms,
                 deterministic=deterministic,
+                placement_device=placement_device,
                 **fsdp_kwargs,
             )
             if device_init_mode == DEVICEInitMode.DEVICE_AFTER:
-                fsdp_model = fsdp_model.to(DEVICE_TYPE)
+                fsdp_model = fsdp_model.to(placement_device or DEVICE_TYPE)
             return fsdp_model
         raise ValueError(f"Unsupported FSDP init mode: {fsdp_init_mode}")
 
