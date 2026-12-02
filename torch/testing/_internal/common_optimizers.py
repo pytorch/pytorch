@@ -212,7 +212,13 @@ class optims(_TestParametrizer):
                 "instantiate_parametrized_tests()"
             )
 
-        for optim_info, dtype in itertools.product(self.optim_info_list, self.dtypes):
+        dtypes = self.dtypes
+        if device_cls.device_type == "mps":
+            # MPS has no double precision, same as MPSTestBase._get_dtypes
+            unsupported = (torch.float64, torch.complex128)
+            dtypes = [d for d in dtypes if d not in unsupported]
+
+        for optim_info, dtype in itertools.product(self.optim_info_list, dtypes):
             # Construct the test name; device / dtype parts are handled outside.
             # See [Note: device and dtype suffix placement]
             test_name = optim_info.name
