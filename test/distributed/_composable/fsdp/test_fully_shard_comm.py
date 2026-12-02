@@ -10,6 +10,7 @@ import unittest
 import warnings
 import weakref
 from collections.abc import Callable
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -189,6 +190,7 @@ class TestFSDPCommContext(TestCase):
             return_value=device_handle,
         ):
             comm_ctx.lazy_init(torch.device("cpu"))
+            stream_calls_after_first = device_handle.Stream.call_count
             streams = (
                 comm_ctx.all_gather_copy_in_stream,
                 comm_ctx.all_gather_stream,
@@ -197,12 +199,14 @@ class TestFSDPCommContext(TestCase):
             )
             sentinel_group = MagicMock()
             sentinel_rs = MagicMock()
-            comm_ctx.post_forward_order.append(sentinel_group)
+            forward_id = comm_ctx.next_forward_id()
+            comm_ctx.record_post_forward(sentinel_group)
             comm_ctx.reduce_scatter_states.append(sentinel_rs)
 
             comm_ctx.lazy_init(torch.device("cpu"))
 
-        self.assertEqual(device_handle.Stream.call_count, 4)
+        self.assertGreater(stream_calls_after_first, 0)
+        self.assertEqual(device_handle.Stream.call_count, stream_calls_after_first)
         self.assertEqual(
             (
                 comm_ctx.all_gather_copy_in_stream,
@@ -213,6 +217,8 @@ class TestFSDPCommContext(TestCase):
             streams,
         )
         self.assertEqual(comm_ctx.post_forward_order, [sentinel_group])
+        self.assertEqual(comm_ctx._post_forward_ids, [forward_id])
+        self.assertEqual(comm_ctx._forward_id, forward_id)
         self.assertEqual(comm_ctx.reduce_scatter_states, [sentinel_rs])
 
 
@@ -2033,6 +2039,38 @@ class TestFullyShardPrefetch(FSDPTest):
     def world_size(self) -> int:
         return min(4, torch.get_device_module(device).device_count())
 
+    @staticmethod
+    def _run_backward_and_record(
+        loss: torch.Tensor,
+        *,
+        prefetch_key: Callable[[FSDPParamGroup], Any] = lambda g: g._module_fqn,
+    ) -> tuple[list[Any], list[str]]:
+        orig_unshard = FSDPParamGroup.unshard
+        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
+        bwd_prefetches: list[Any] = []
+        sharded_unshards: list[str] = []
+
+        def unshard_with_record(group, *args, **kwargs):
+            if group.is_sharded:
+                sharded_unshards.append(group._module_fqn)
+            return orig_unshard(group, *args, **kwargs)
+
+        def prefetch_with_record(target_group, pass_type):
+            if pass_type == "backward":
+                bwd_prefetches.append(prefetch_key(target_group))
+            return orig_prefetch_unshard(target_group, pass_type)
+
+        with (
+            patch_unshard(unshard_with_record),
+            patch.object(
+                FSDPParamGroup,
+                "_prefetch_unshard",
+                staticmethod(prefetch_with_record),
+            ),
+        ):
+            loss.backward()
+        return bwd_prefetches, sharded_unshards
+
     @skip_if_lt_x_gpu(2)
     def test_backward_prefetch_with_gradient_accumulation(self):
         # Gradient accumulation with set_is_last_backward(False): the first
@@ -2041,11 +2079,12 @@ class TestFullyShardPrefetch(FSDPTest):
         # prefetching still fires. Also verify:
         # - explicit backward prefetch on later modules (torchtitan's pattern),
         # - per-microbatch vs deferred reshard_after_backward,
-        # - an unrelated module whose forward has no backward (detached /
-        #   no_grad) does not disable the skip,
-        # - pipelined F,F,B,B still prefetches across microbatches while a
-        #   pending backward remains,
-        # - multi-param-group modules (_num_param_groups > 1).
+        # - an unrelated detached module or outer no-grad eval forward does not
+        #   disable the skip,
+        # - pipelined F0,F1,B0,F2,B1,B2 still prefetches cross-forward targets
+        #   while a pending backward remains,
+        # - multi-param-group modules (_num_param_groups > 1),
+        # - reentrant activation checkpointing (use_reentrant=True).
         self.run_subtests(
             {
                 "explicit_backward_prefetch": [False, True],
@@ -2054,7 +2093,7 @@ class TestFullyShardPrefetch(FSDPTest):
             },
             self._test_backward_prefetch_with_gradient_accumulation,
         )
-        self._test_backward_prefetch_pipelined_ffbb()
+        self._test_backward_prefetch_pipelined_1f1b()
         self._test_backward_prefetch_multi_param_group_grad_accum()
         self._test_backward_prefetch_reentrant_ac()
 
@@ -2091,18 +2130,21 @@ class TestFullyShardPrefetch(FSDPTest):
             model.layers[2].set_modules_to_backward_prefetch([model.layers[1]])
             model.layers[1].set_modules_to_backward_prefetch([model.layers[0]])
         inp = torch.randn((4, dim), device=device.type)
-        orig_unshard = FSDPParamGroup.unshard
-        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
 
         num_microbatches = 3
         for microbatch in range(num_microbatches):
-            if with_unused_module and microbatch == 1:
-                # An outer no-grad eval forward between microbatches must not
-                # record into post_forward_order or re-trigger stale prefetch.
-                with torch.no_grad():
-                    _ = model(inp)
             is_last = microbatch == num_microbatches - 1
             model.run_unused = with_unused_module and microbatch == 0
+            if with_unused_module and microbatch == 1:
+                # An outer no-grad eval forward between microbatches must not
+                # append to post_forward_order or re-trigger stale prefetch.
+                comm_ctx = model._get_fsdp_state()._comm_ctx
+                order_len_before_eval = len(comm_ctx.post_forward_order)
+                with torch.no_grad():
+                    _ = model(inp)
+                self.assertEqual(
+                    len(comm_ctx.post_forward_order), order_len_before_eval
+                )
             model.set_is_last_backward(is_last)
             model.set_reshard_after_backward(
                 True if reshard_after_backward_every_mb else is_last
@@ -2110,70 +2152,51 @@ class TestFullyShardPrefetch(FSDPTest):
             model.set_requires_gradient_sync(is_last)
             loss = model(inp).sum()
 
-            sharded_unshards: list[str] = []
-            bwd_prefetches: list[str] = []
-
-            def unshard_with_record(group, *args, **kwargs):
-                if group.is_sharded:
-                    sharded_unshards.append(group._module_fqn)
-                return orig_unshard(group, *args, **kwargs)
-
-            def prefetch_with_record(target_group, pass_type):
-                if pass_type == "backward":
-                    bwd_prefetches.append(target_group._module_fqn)
-                return orig_prefetch_unshard(target_group, pass_type)
-
-            with (
-                patch_unshard(unshard_with_record),
-                patch.object(
-                    FSDPParamGroup,
-                    "_prefetch_unshard",
-                    staticmethod(prefetch_with_record),
-                ),
-            ):
-                loss.backward()
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(loss)
 
             if with_unused_module and microbatch == 0:
                 # On microbatch 0, `unused` immediately precedes `layers.0` in
-                # post_forward_order and still holds its unpopped index.
+                # the same forward pass and still holds its unpopped index.
                 self.assertEqual(bwd_prefetches, ["layers.1", "layers.0", "unused"])
             else:
                 self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
+            if with_unused_module and not is_last:
+                unused_group = model.unused._get_fsdp_state()._fsdp_param_groups[0]
+                self.assertTrue(unused_group._post_forward_indices)
             if not reshard_after_backward_every_mb:
                 self.assertEqual(sharded_unshards, [])
 
-    def _test_backward_prefetch_pipelined_ffbb(self):
+    def _test_backward_prefetch_pipelined_1f1b(self):
+        # F0, F1, B0, F2, B1, B2: B1's cross-forward prefetch target (`2`) has a
+        # different forward_id from B1's `0` yet still has a pending backward
+        # (B2), so it must still be prefetched; B2 has no remaining pending
+        # backward so `0` skips prefetching.
         dim = 8
         model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(3)))
         for layer in model:
             fully_shard(layer, reshard_after_forward=True)
         fully_shard(model, reshard_after_forward=True)
         inp = torch.randn((4, dim), device=device.type)
-        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
 
         out0 = model(inp)
         out1 = model(inp)
 
-        for out, is_last, expected in [
-            (out0, False, ["1", "0", "2"]),
-            (out1, True, ["1", "0"]),
-        ]:
-            model.set_is_last_backward(is_last)
-            model.set_requires_gradient_sync(is_last)
-            bwd_prefetches: list[str] = []
+        model.set_is_last_backward(False)
+        model.set_requires_gradient_sync(False)
+        bwd_prefetches, _ = self._run_backward_and_record(out0.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0", "2"])
 
-            def prefetch_with_record(target_group, pass_type):
-                if pass_type == "backward":
-                    bwd_prefetches.append(target_group._module_fqn)
-                return orig_prefetch_unshard(target_group, pass_type)
+        out2 = model(inp)
 
-            with patch.object(
-                FSDPParamGroup,
-                "_prefetch_unshard",
-                staticmethod(prefetch_with_record),
-            ):
-                out.sum().backward()
-            self.assertEqual(bwd_prefetches, expected)
+        model.set_is_last_backward(False)
+        model.set_requires_gradient_sync(False)
+        bwd_prefetches, _ = self._run_backward_and_record(out1.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0", "2"])
+
+        model.set_is_last_backward(True)
+        model.set_requires_gradient_sync(True)
+        bwd_prefetches, _ = self._run_backward_and_record(out2.sum())
+        self.assertEqual(bwd_prefetches, ["1", "0"])
 
     def _test_backward_prefetch_multi_param_group_grad_accum(self):
         dim = 8
@@ -2209,9 +2232,6 @@ class TestFullyShardPrefetch(FSDPTest):
         self.assertEqual(len(model[0]._get_fsdp_state()._fsdp_param_groups), 2)
 
         inp = torch.randn((4, dim), device=device.type)
-        orig_unshard = FSDPParamGroup.unshard
-        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
-
         for microbatch in range(2):
             is_last = microbatch == 1
             model.set_is_last_backward(is_last)
@@ -2219,36 +2239,10 @@ class TestFullyShardPrefetch(FSDPTest):
             model.set_requires_gradient_sync(is_last)
             loss = model(inp).sum()
 
-            sharded_unshards: list[str] = []
-            bwd_prefetches: list[str] = []
-
-            def unshard_with_record(group, *args, **kwargs):
-                if group.is_sharded:
-                    sharded_unshards.append(group._module_fqn)
-                return orig_unshard(group, *args, **kwargs)
-
-            def prefetch_with_record(target_group, pass_type):
-                if pass_type == "backward":
-                    bwd_prefetches.append(target_group._module_fqn)
-                return orig_prefetch_unshard(target_group, pass_type)
-
-            with (
-                patch_unshard(unshard_with_record),
-                patch.object(
-                    FSDPParamGroup,
-                    "_prefetch_unshard",
-                    staticmethod(prefetch_with_record),
-                ),
-            ):
-                loss.backward()
-
+            bwd_prefetches, sharded_unshards = self._run_backward_and_record(loss)
             # block 1 prefetches both param groups of block 0; block 0 does not
             # stale-prefetch block 1 from the previous microbatch.
-            self.assertEqual(
-                bwd_prefetches,
-                ["0", "0"],
-                msg=f"microbatch={microbatch}, bwd_prefetches={bwd_prefetches}",
-            )
+            self.assertEqual(bwd_prefetches, ["0", "0"])
             self.assertEqual(sharded_unshards, [])
 
     def _test_backward_prefetch_reentrant_ac(self):
@@ -2273,7 +2267,6 @@ class TestFullyShardPrefetch(FSDPTest):
             fully_shard(layer, reshard_after_forward=True)
         fully_shard(model, reshard_after_forward=True)
         inp = torch.randn((4, dim), device=device.type, requires_grad=True)
-        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
 
         for microbatch in range(2):
             is_last = microbatch == 1
@@ -2281,57 +2274,35 @@ class TestFullyShardPrefetch(FSDPTest):
             model.set_requires_gradient_sync(is_last)
             loss = model(inp).sum()
 
-            bwd_prefetches: list[str] = []
-
-            def prefetch_with_record(target_group, pass_type):
-                if pass_type == "backward":
-                    bwd_prefetches.append(target_group._module_fqn)
-                return orig_prefetch_unshard(target_group, pass_type)
-
-            with patch.object(
-                FSDPParamGroup,
-                "_prefetch_unshard",
-                staticmethod(prefetch_with_record),
-            ):
-                loss.backward()
+            bwd_prefetches, _ = self._run_backward_and_record(loss)
             self.assertEqual(bwd_prefetches, ["layers.1", "layers.0"])
 
     @skip_if_lt_x_gpu(2)
     def test_backward_prefetch_shared_comm_ctx_interleaved_roots(self):
         # Two FSDP roots sharing a comm_ctx without manual _lazy_init() (e.g.
         # interleaved pipeline stages): the second root's first forward must
-        # preserve the first root's post_forward_order entries, and finishing
-        # one root's backward must not break the other root's prefetching or
-        # leave a stale prefetch target for subsequent microbatches.
+        # preserve the first root's post_forward_order entries, and per-forward
+        # ids must skip completed targets from another root regardless of
+        # backward order (B_b -> B_a or B_a -> B_b).
         dim = 8
-        roots = []
-        for _ in range(2):
-            root = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
-            for layer in root:
-                fully_shard(layer, reshard_after_forward=False)
-            fully_shard(root, reshard_after_forward=False)
-            roots.append(root)
-        share_comm_ctx(roots)
-
         inp = torch.randn((4, dim), device=device.type)
-        orig_prefetch_unshard = FSDPParamGroup._prefetch_unshard
 
-        def run_backward_and_record(tensor):
-            targets: list[nn.Module] = []
+        def build_shared_roots() -> list[nn.Sequential]:
+            roots = []
+            for _ in range(2):
+                root = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
+                for layer in root:
+                    fully_shard(layer, reshard_after_forward=False)
+                fully_shard(root, reshard_after_forward=False)
+                roots.append(root)
+            share_comm_ctx(roots)
+            return roots
 
-            def prefetch_with_record(target_group, pass_type):
-                if pass_type == "backward":
-                    targets.append(target_group.modules[0])
-                return orig_prefetch_unshard(target_group, pass_type)
+        def module_key(group: FSDPParamGroup) -> nn.Module:
+            return group.modules[0]
 
-            with patch.object(
-                FSDPParamGroup,
-                "_prefetch_unshard",
-                staticmethod(prefetch_with_record),
-            ):
-                tensor.sum().backward()
-            return targets
-
+        # Case 1: F_a, F_b, B_b, B_a, F_a2, B_a2
+        roots = build_shared_roots()
         for root in roots:
             root.set_is_last_backward(False)
             root.set_reshard_after_backward(False)
@@ -2339,15 +2310,44 @@ class TestFullyShardPrefetch(FSDPTest):
         out_b = roots[1](inp)
 
         # root_b prefetches root_b[0], then root_a[1] (still pending backward).
-        self.assertEqual(run_backward_and_record(out_b), [roots[1][0], roots[0][1]])
-        # root_a still prefetches root_a[0] cleanly without IndexError.
-        self.assertEqual(run_backward_and_record(out_a), [roots[0][0]])
-
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_b.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[1][0], roots[0][1]])
+        # root_a's entries survived root_b's lazy_init and prefetch root_a[0].
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_a.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
         # Subsequent microbatch on root_a must not stale-prefetch root_b[1].
         roots[0].set_is_last_backward(True)
         roots[0].set_reshard_after_backward(True)
         out_a2 = roots[0](inp)
-        self.assertEqual(run_backward_and_record(out_a2), [roots[0][0]])
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_a2.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
+
+        # Case 2: F_a, F_b, B_a, B_b (distinct forward_ids, B_a finishes first)
+        roots = build_shared_roots()
+        for root in roots:
+            root.set_is_last_backward(False)
+            root.set_reshard_after_backward(False)
+        out_a = roots[0](inp)
+        out_b = roots[1](inp)
+
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_a.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[0][0]])
+        # root_a already ran backward and has a different forward_id, so
+        # root_b[0] must not stale-prefetch root_a[1].
+        roots[1].set_is_last_backward(True)
+        roots[1].set_reshard_after_backward(True)
+        bwd_prefetches, _ = self._run_backward_and_record(
+            out_b.sum(), prefetch_key=module_key
+        )
+        self.assertEqual(bwd_prefetches, [roots[1][0]])
 
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_backward_prefetch(self):

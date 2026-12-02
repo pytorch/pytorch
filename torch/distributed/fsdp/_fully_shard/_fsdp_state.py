@@ -22,7 +22,13 @@ from torch.distributed.fsdp._common_utils import collect_grad_tensors
 from torch.distributed.utils import _apply_to_tensors, _to_kwargs
 
 from ._fsdp_api import MixedPrecisionPolicy
-from ._fsdp_common import _cast_fp_tensor, _dynamo_disable, DDPMeshInfo, TrainingState
+from ._fsdp_common import (
+    _cast_fp_tensor,
+    _dynamo_disable,
+    DDPMeshInfo,
+    is_bw,
+    TrainingState,
+)
 from ._fsdp_param_group import _GradientReductionState, FSDPCommContext, FSDPParamGroup
 
 
@@ -157,6 +163,7 @@ class FSDPState(_State):
         logger.debug("FSDP::root_pre_forward")
         self._state_ctx.iter_forward_root = self
         self._state_ctx.iter_forward_grad_enabled = torch.is_grad_enabled()
+        self._comm_ctx.next_forward_id()
         with torch.profiler.record_function("FSDP::root_pre_forward"):
             # Wait for optimizer before implicitly prefetched all-gathers
             if (event := self._state_ctx.post_optim_event) is not None:
@@ -364,13 +371,13 @@ class FSDPState(_State):
             # post-backward hook is responsible for the reshard
             if self._training_state == TrainingState.PRE_BACKWARD:
                 return self._cast_output_dtype(output)
+            record_post_forward = (
+                not is_bw() and self._state_ctx.iter_forward_grad_enabled
+            )
             for fsdp_param_group in self._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(
-                    module,
-                    input,
-                    output,
-                    record_post_forward=self._state_ctx.iter_forward_grad_enabled,
-                )
+                output = fsdp_param_group.post_forward(module, input, output)
+                if record_post_forward:
+                    fsdp_param_group._record_post_forward()
             output = self._register_pre_backward_hook(output)
             self._training_state = TrainingState.IDLE
             if self._state_ctx.iter_forward_root is self:
@@ -408,13 +415,13 @@ class FSDPState(_State):
             if state is self or not state._modules_to_run_forward:
                 continue
             logger.debug("FSDP::force_complete_post_forward")
+            record_post_forward = (
+                not is_bw() and self._state_ctx.iter_forward_grad_enabled
+            )
             for fsdp_param_group in state._fsdp_param_groups:
-                output = fsdp_param_group.post_forward(
-                    None,
-                    None,
-                    output,
-                    record_post_forward=self._state_ctx.iter_forward_grad_enabled,
-                )
+                output = fsdp_param_group.post_forward(None, None, output)
+                if record_post_forward:
+                    fsdp_param_group._record_post_forward()
             output = state._register_pre_backward_hook(output)
             state._training_state = TrainingState.IDLE
             output = state._cast_output_dtype(output)
@@ -469,7 +476,6 @@ class FSDPState(_State):
                             fsdp_param_group.post_backward()
                     fsdp_param_group._training_state = TrainingState.IDLE
                 state._training_state = TrainingState.IDLE
-            self._comm_ctx._backward_epoch += 1
             if self._state_ctx.is_last_backward and not manual_finalization:
                 self.wait_for_gradient_reduction()
             else:
@@ -573,8 +579,7 @@ class FSDPState(_State):
             for fsdp_param_group in state._fsdp_param_groups:
                 fsdp_param_group.finalize_backward()
         self._comm_ctx.release_all_gather_state_on_current_stream()
-        self._comm_ctx.post_forward_order.clear()
-        self._comm_ctx._post_forward_epochs.clear()
+        self._comm_ctx.clear_post_forward_order()
         # Wait on and release any retained reduce-scatter input buffers:
         # the last module's (which no later module's rs_wait clears) and,
         # when set_reduce_scatter_max_input_buffers retains more than
@@ -675,8 +680,7 @@ class FSDPState(_State):
         for event in self._comm_ctx._last_post_reduce_events.values():
             current_stream.wait_event(event)
         self._comm_ctx._last_post_reduce_events.clear()
-        self._comm_ctx.post_forward_order.clear()
-        self._comm_ctx._post_forward_epochs.clear()
+        self._comm_ctx.clear_post_forward_order()
         for state in self._state_ctx.all_states:
             state._modules_to_run_forward.clear()
             state._training_state = TrainingState.IDLE
