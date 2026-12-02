@@ -109,6 +109,12 @@ class TestParityWithDDP(FSDPTest):
             "use_orig_params": [False, True],
         }
 
+    def _require_device_sleep(self, device):
+        device_type = torch.device(device).type
+        device_module = torch.get_device_module(device_type)
+        if not callable(getattr(device_module, "_sleep", None)):
+            self.skipTest(f"{device_type} does not support device-side sleep")
+
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/170373")
     @skip_if_lt_x_gpu(2)
     @parametrize(params, configs, subtest_name)
@@ -202,6 +208,7 @@ class TestParityWithDDP(FSDPTest):
         the optimizer step to exercise the internal CUDA stream usage in that
         the forward pass all-gathers do not start until after the optimizer
         step completes."""
+        self._require_device_sleep(device)
         self.run_subtests(
             self._get_subtest_config(cpu_offload),
             self._test_fsdp_parity,
@@ -227,6 +234,7 @@ class TestParityWithDDP(FSDPTest):
         using a model with a long CUDA delay before the gradient reduce-scatter
         to exercise the internal CUDA stream usage in that the backward pass
         waits for those reductions to finish."""
+        self._require_device_sleep(device)
         self.run_subtests(
             self._get_subtest_config(cpu_offload),
             self._test_fsdp_parity,
@@ -275,6 +283,7 @@ class TestParityWithDDP(FSDPTest):
         cpu_offload: CPUOffload,
         sharding_strategy: ShardingStrategy | None,
     ):
+        self._require_device_sleep(device)
         fsdp_kwargs = {"device_id": torch.device(device).type}
         self.run_subtests(
             self._get_subtest_config(cpu_offload),
