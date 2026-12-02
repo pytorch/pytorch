@@ -2958,6 +2958,12 @@ class CppVecKernel(CppKernel):
                 load_mask_str = f"{self._get_mask_type(torch.float)}::from({load_mask})"
             else:
                 load_mask_str = f"{self._get_mask_cast(load_mask, torch.float)}"
+            if self.tail_size:
+                # Lanes past the tail may lie outside the buffer: keep them masked off.
+                mask_t = self._get_mask_type(torch.float)
+                zero = f"{mask_t}::from(0)"
+                tail = cexpr_index(self.tail_size)
+                load_mask_str = f"{mask_t}::set({zero}, {load_mask_str}, {tail})"
         loadbuf = f"{var} + {cexpr_index(index)}" if index != 0 else var
         if dtype == torch.bool:
             # TODO: should we consider load mask here?

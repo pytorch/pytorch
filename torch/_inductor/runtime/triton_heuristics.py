@@ -2540,6 +2540,18 @@ class CachingAutotuner(KernelInterface):
             )
             asm = binary.asm.get(asm_type, None)
 
+        # AMD LDS is allocated statically since Triton 3.10:
+        # https://github.com/triton-lang/triton/pull/12715
+        # params["shared_mem"] is passed to loadKernel/launchKernel as
+        # dynamic shared memory, so a static-LDS kernel would ask for its
+        # LDS twice. Match StaticallyLaunchedTritonKernel.
+        if (
+            self.device_props.type == "hip"
+            and "hsaco" in binary.asm
+            and get_triton_version() >= (3, 10)
+        ):
+            params["shared_mem"] = 0
+
         CudaKernelParamCache.set(key, params, kernel_binary, bin_type, asm, asm_type)
         self.cuda_kernel_saved = True
 
@@ -2963,7 +2975,7 @@ class CachingAutotuner(KernelInterface):
             # A raw CUfunction on CUDA/HIP, the loaded kernel's capsule on XPU.
             kernel_function = kernel.function
             num_warps = kernel.num_warps
-            shared = kernel.shared
+            shared = 0 if kernel.uses_static_lds else kernel.shared
             arg_tys = kernel.arg_tys
             if kernel_function is None or num_warps is None:
                 return None
@@ -5177,6 +5189,9 @@ def _maybe_filter_configs_for_tma_restrictions(
                 pre_hook=example_config.pre_hook,
             )
         ]
+        # Unraised, the copy would repeat configs[0], which the loop below keeps anyway.
+        if config_block_sizes == example_config.kwargs:
+            new_configs = []
         # Remove configs that will not compile
         for c in configs:
             if all(
