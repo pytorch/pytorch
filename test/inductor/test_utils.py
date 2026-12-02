@@ -79,6 +79,7 @@ from torch.testing._internal.common_device_type import (
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
+    recover_orig_fp32_precision,
     run_tests,
     subtest,
     TestCase,
@@ -828,6 +829,25 @@ class TestDeviceTflopsTritonFallback(TestCase):
         with mock.patch.object(inductor_utils, "datasheet_tops", return_value=None):
             ret = get_device_tflops(torch.float16)
         self.assertGreater(ret, 10.0)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "skip if no device")
+    @recover_orig_fp32_precision
+    def test_get_device_tflops_tracks_tf32_toggle(self):
+        def fake_datasheet_tops(dtype, is_tf32, device_name):
+            return 100.0 if is_tf32 else 10.0
+
+        with (
+            mock.patch.object(
+                inductor_utils, "_get_device_info_key", return_value="fake_gpu"
+            ),
+            mock.patch.object(
+                inductor_utils, "datasheet_tops", side_effect=fake_datasheet_tops
+            ),
+        ):
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            self.assertEqual(get_device_tflops(torch.float32), 10.0)
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+            self.assertEqual(get_device_tflops(torch.float32), 100.0)
 
 
 instantiate_device_type_tests(TestUtils, globals(), allow_xpu=True)
