@@ -10,6 +10,7 @@ Each should also handle single rank scenario.
 from __future__ import annotations
 
 import importlib
+import hashlib
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
@@ -287,7 +288,7 @@ def _check_philox_rng_sync(
 ) -> tuple[dict[Any, set], str]:
     local_state = generator.get_state()
     all_states = [torch.empty_like(local_state) for _ in range(group.size())]
-    torch.distributed.all_gather(all_states, local_state)
+    torch.distributed.all_gather(all_states, local_state, group=group)
     seeds_offsets = [
         (state[:8].view(torch.uint64).item(), state[8:].view(torch.uint64).item())
         for state in all_states
@@ -298,33 +299,57 @@ def _check_philox_rng_sync(
     return seed_offset_ranks, "(Seed, Offset)"
 
 
-def _check_cpu_rng_sync(
+def _state_digest(state: torch.Tensor) -> str:
+    # SHA-256 digest of the raw state bytes, truncated for printability. Unlike
+    # torch.hash_tensor (an XOR of the state bytes), the digest is different
+    # whenever the states differ, so it reliably detects RNG desync. Not viable
+    # to print the whole state vector (size 5k for the CPU MT19937 generator).
+    # Only the digest is exchanged between ranks (see _check_full_state_rng_sync),
+    # so this path must not require numpy or any other optional dependency.
+    state = state.detach().cpu().contiguous().view(torch.uint8).flatten()
+    return hashlib.sha256(bytes(state.tolist())).hexdigest()[:16]
+
+
+def _check_full_state_rng_sync(
     generator: torch.Generator, group: dist.ProcessGroup
 ) -> tuple[dict[Any, set], str]:
-    # seed is returned as uint64_t from C impl, so may not fit in torch int64 tensor directly.
     state_tensor = generator.get_state()
-    all_state_tensors = [torch.empty_like(state_tensor) for _ in range(group.size())]
-    torch.distributed.all_gather(all_state_tensors, state_tensor)
+    if not isinstance(state_tensor, torch.Tensor):
+        raise NotImplementedError(
+            f"Generators whose get_state() does not return a tensor are not "
+            f"supported: got {type(state_tensor)} on device "
+            f"{generator.device.type!r}"
+        )
+    # Each rank summarizes its state locally into a digest and only the
+    # 16-byte digests are all-gathered, so the state tensor's device does not
+    # constrain the check; whether the gather works is a property of the
+    # process group's backend, not of the state's device.
+    local_digest = _state_digest(state_tensor)
+    digest_tensor = torch.tensor(list(local_digest.encode("ascii")), dtype=torch.uint8)
+    all_digests = [torch.empty_like(digest_tensor) for _ in range(group.size())]
+    torch.distributed.all_gather(all_digests, digest_tensor, group=group)
     state_ranks = defaultdict(set)
-    for rank, state_tensor in enumerate(all_state_tensors):
-        # Summarize the state vector of the CPU rng.
-        # The properties that matter most are (1) it's different if there is a state difference, (2) it's printable
-        # (see desync table- not viable to print whole state vector of size 5k)
-        state_ranks[torch.hash_tensor(state_tensor).item()].add(rank)
-    return state_ranks, "Generator state hash"
+    for rank, gathered_digest in enumerate(all_digests):
+        state_ranks[bytes(gathered_digest.tolist()).decode("ascii")].add(rank)
+    return state_ranks, "Generator state digest"
 
 
 def _check_rng_sync_internal(
     generator: torch.Generator, group: dist.ProcessGroup
 ) -> tuple[dict[Any, set], str]:
     if generator.device.type in {"cuda", "xpu"}:
+        # Counter-based RNGs (Philox) whose 16-byte state can be interpreted as
+        # a (seed, offset) pair.
         return _check_philox_rng_sync(generator, group)
-    elif generator.device.type == "cpu":
-        return _check_cpu_rng_sync(generator, group)
     else:
-        raise NotImplementedError(
-            f"Unsupported generator device: {generator.device.type}"
-        )
+        # Every other device (cpu and in-tree mps/mtia as well as
+        # out-of-tree accelerators) falls back to comparing the full generator
+        # state tensors. This requires a generator whose get_state() returns
+        # a CPU uint8 tensor, which is the documented contract and what every
+        # in-tree generator returns, and a process group whose backend can
+        # all-gather CPU tensors; see the error path in
+        # _check_full_state_rng_sync for backends that cannot meet them.
+        return _check_full_state_rng_sync(generator, group)
 
 
 def _desync_table_str(tag: str, value_ranks: dict[Any, set[int]]) -> str:
