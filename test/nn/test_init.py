@@ -532,6 +532,22 @@ class TestNNInit(TestCase):
                     "Expected normal distribution for non-zero elements"
                 )
 
+    def test_sparse_generator(self):
+        # the full tensor must be reproducible from the generator alone
+        w1 = torch.empty(64, 32)
+        init.sparse_(w1, 0.5, generator=torch.Generator().manual_seed(42))
+        w2 = torch.empty(64, 32)
+        init.sparse_(w2, 0.5, generator=torch.Generator().manual_seed(42))
+        self.assertEqual(w1, w2)
+
+        # supplying a generator must not advance the global RNG
+        torch.manual_seed(0)
+        expected = torch.rand(1)
+        torch.manual_seed(0)
+        w3 = torch.empty(8, 8)
+        init.sparse_(w3, 0.5, generator=torch.Generator().manual_seed(1))
+        self.assertEqual(torch.rand(1), expected)
+
     @skipIfNoLapack
     def test_orthogonal(self):
         for use_gain in [True, False]:
