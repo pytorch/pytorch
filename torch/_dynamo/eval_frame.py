@@ -57,7 +57,7 @@ from torch import _guards
 
 # see discussion at https://github.com/pytorch/pytorch/issues/120699
 from torch._C._dynamo.eval_frame import (  # noqa: F401
-    _make_disabled_graph,
+    _call_disabled,
     _set_disabled_region_run_only,
     get_eval_frame_isolate_recompiles_id,
     reset_code,
@@ -1701,7 +1701,7 @@ def _disable_compiled_graph(fn: Callable[..., Any], reason: str) -> Callable[...
     if torch.compiler.is_exporting() or isinstance(fn, torch.nn.Module):
         return disabled
 
-    wrapper = _make_disabled_graph(innermost_fn(disabled))
+    wrapper = functools.partial(_call_disabled, innermost_fn(disabled))
     functools.update_wrapper(wrapper, disabled)
     wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
     return wrapper
