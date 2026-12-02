@@ -99,6 +99,7 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_device_type import (
     dtypes,
+    dtypesIfMPS,
     e4m3_type,
     expectedFailureXPU,
     instantiate_device_type_tests,
@@ -17219,6 +17220,57 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             check_lowp=False,
         )
 
+    @skip_if_cpu
+    @skip_if_cpp_wrapper("checks the Python wrapper's buffer strides")
+    def test_effn_attn_bias_padding(self):
+        batch_size, num_heads, seq_len, head_dim = 2, 32, 512, 128
+
+        def fn(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            input_tensor: torch.Tensor,  # This will be our starting point
+        ):
+            # Input tensor should be [2, 1, 8192, 1] with appropriate strides
+            bias = torch.ops.aten.expand(
+                input_tensor, [2, 32, seq_len, seq_len]
+            )  # Expands with stride pattern [65536, 0, 8, 0]
+
+            return torch.ops.aten._scaled_dot_product_efficient_attention(
+                query,
+                key,
+                value,
+                bias,
+                compute_log_sumexp=True,
+                dropout_p=0.0,
+                is_causal=False,
+                scale=None,
+            )
+
+        query = torch.randn(
+            batch_size, num_heads, seq_len, head_dim, device=self.device
+        )
+        key = torch.randn(batch_size, num_heads, seq_len, head_dim, device=self.device)
+        value = torch.randn(
+            batch_size, num_heads, seq_len, head_dim, device=self.device
+        )
+
+        input_tensor = torch.rand([2, 1, seq_len, 1], device=self.device)
+
+        # dynamic=False keeps literal strides in the dynamic-shape suites
+        compiled = torch.compile(fn, dynamic=False)
+        out, code = run_and_get_code(compiled, query, key, value, input_tensor)
+
+        input_tensor2 = torch.rand([2, 32, seq_len, seq_len], device=self.device).copy_(
+            input_tensor
+        )
+        # even though the last dim is broadcasted, needs stride 1 for alignment
+        # but dim 1 stride can be 0
+        FileCheck().check("buf0").check("(262144, 0, 512, 1").run(code[0])
+
+        # dont check rng state
+        self.assertEqual(out[:2], fn(query, key, value, input_tensor2)[:2])
+
     def test_fft_real_input(self):
         def fn(x):
             return torch.fft.fftn(x)
@@ -22219,10 +22271,18 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
             config.patch(implicit_fallbacks=False, force_disable_caches=True)
         )
 
+    def _check_supported_dtype(self, device, dtype):
+        if (
+            torch.device(device).type == "mps"
+            and dtype == torch.bfloat16
+            and not torch.backends.mps.is_macos_or_newer(14, 0)
+        ):
+            self.skipTest("MPS bfloat16 requires macOS 14 or newer")
+
     def _check_precision_configs(self, device, check):
         configs = (
             ((False, True),)
-            if torch.device(device).type == "cpu"
+            if torch.device(device).type in ("cpu", "mps")
             else ((False, False), (False, True), (True, False), (True, True))
         )
         for strict, upcast in configs:
@@ -22240,15 +22300,17 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
                 check()
 
 
-if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
+if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
     class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
 
         @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64)
+        @dtypesIfMPS(torch.bfloat16, torch.float16, torch.float32)
         @parametrize("emulate,strict", [(False, False), (True, False), (True, True)])
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_literal(self, device, dtype, emulate, strict, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.tensor(
                 [-2048, -256, -0.01, -0.009, 0, 0.009, 0.01, 0.1, 256, 2048],
                 device=device,
@@ -22280,6 +22342,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_rounding_and_tensor_constants(self, device, dtype, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)
             divisor = torch.full_like(x, 6.324555320336759)
 
@@ -22317,6 +22380,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_gradients(self, device, dtype, op):
+            self._check_supported_dtype(device, dtype)
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)
 
             def fn(x):
@@ -22339,11 +22403,16 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda"):
 
             self._check_precision_configs(device, check)
 
-    _scalar_add_sub_devices = (("cpu",) if RUN_CPU else ()) + (
-        ("cuda",) if RUN_GPU and GPU_TYPE == "cuda" else ()
+    _scalar_add_sub_devices = (
+        (("cpu",) if RUN_CPU else ())
+        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
+        + (("mps",) if HAS_MPS else ())
     )
     instantiate_device_type_tests(
-        ScalarAddSubPrecisionTest, globals(), only_for=_scalar_add_sub_devices
+        ScalarAddSubPrecisionTest,
+        globals(),
+        only_for=_scalar_add_sub_devices,
+        allow_mps=True,
     )
 
 
@@ -24187,6 +24256,32 @@ if RUN_GPU:
             code = run_and_get_triton_code(fn_opt, *inps)
             self.assertTrue(len(re.findall(r"in_out_ptr\d+", code)) > 0)
             self.assertEqual(fn_opt(*inps), fn(*inps))
+
+        def test_inplace_arg_without_store_not_mutated(self):
+            # z reuses the bmm output in place (in_out_ptr0), then its store is
+            # removed since only the reductions in the same kernel read it. The
+            # kernel only loads in_out_ptr0, so autotuning must not clone or
+            # back it up. sigmoid(sum) reuses the sum buffer (in_out_ptr1) and
+            # is stored.
+            def fn(a, b, mean, var, gamma, beta, w):
+                y = torch.bmm(a, b)
+                z = torch.relu((y - mean) * torch.rsqrt(var + 1e-5) * gamma + beta)
+                return z.amax(-1), torch.sigmoid((z * w).sum(-1))
+
+            inps = [
+                torch.randn(4, 256, 64, device=GPU_TYPE),
+                torch.randn(4, 64, 512, device=GPU_TYPE),
+                torch.randn(512, device=GPU_TYPE),
+                torch.rand(512, device=GPU_TYPE) + 0.5,
+                torch.randn(512, device=GPU_TYPE),
+                torch.randn(512, device=GPU_TYPE),
+                torch.randn(512, device=GPU_TYPE),
+            ]
+            code = run_and_get_triton_code(torch.compile(fn), *inps)
+            FileCheck().check("'mutated_arg_names': ['in_out_ptr1']").check(
+                "tl.load(in_out_ptr0"
+            ).check("tl.store(in_out_ptr1").run(code)
+            self.assertNotIn("tl.store(in_out_ptr0", code)
 
         @torch._functorch.config.patch("donated_buffer", True)
         # The inplace updating does not happen after we fused the
