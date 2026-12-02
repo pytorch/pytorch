@@ -36,11 +36,24 @@
 #include <torch/headeronly/util/Half.h>
 
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <type_traits>
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
+#endif
+
+// Bits are copied with __builtin_bit_cast (see detail::cast_bits), which needs
+// GCC 11, Clang 9 or MSVC 19.27: every compiler that meets PyTorch's C++20
+// requirement (see ATen.h) has it. Do not replace it for older compilers:
+// kFloatFormat's encodings need a constexpr bit cast, which memcpy and
+// reinterpret_cast are not, and device code cannot call std::bit_cast without
+// nvcc's --expt-relaxed-constexpr.
+#if defined(__has_builtin)
+#if !__has_builtin(__builtin_bit_cast)
+#error "FloatRounding.h needs __builtin_bit_cast (GCC 11, Clang 9, MSVC 19.27)"
+#endif
+#elif !defined(_MSC_VER) || _MSC_VER < 1927
+#error "FloatRounding.h needs __builtin_bit_cast (GCC 11, Clang 9, MSVC 19.27)"
 #endif
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly)
@@ -66,18 +79,14 @@ using Bits = std::conditional_t<
         uint16_t,
         std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>>>;
 
-// std::bit_cast as memcpy, which compilers turn into a register move:
-// torch::headeronly::bit_cast can be std::bit_cast, which device code cannot
-// call without nvcc's --expt-relaxed-constexpr, and __builtin_bit_cast needs
-// GCC 11 or MSVC 19.27, newer than extensions and Inductor's C++ kernels may be
-// compiled with. Not named bit_cast, which argument-dependent lookup would make
-// ambiguous with c10::bit_cast for c10 types.
+// This is std::bit_cast, which needs C++20 and, in device code, nvcc's
+// --expt-relaxed-constexpr (torch::headeronly::bit_cast can be std::bit_cast,
+// or a memcpy, which isn't constexpr). Not named bit_cast, which
+// argument-dependent lookup would make ambiguous with c10::bit_cast for c10
+// types.
 template <typename To, typename From>
-C10_HOST_DEVICE inline To cast_bits(const From& x) {
-  static_assert(sizeof(To) == sizeof(From), "the sizes must match");
-  To to;
-  std::memcpy(&to, &x, sizeof(To));
-  return to;
+C10_HOST_DEVICE constexpr To cast_bits(const From& x) {
+  return __builtin_bit_cast(To, x);
 }
 
 // Whether the default conversion to T saturates to the largest finite value on
@@ -118,7 +127,7 @@ C10_HOST_DEVICE inline int leading_zeros(uint64_t x) {
 
 // A destination format of convert_with_rounding, as values rather than a type,
 // so that one function, convert_to_format, converts to any of them (e.g. in a
-// single GPU kernel for every dtype). FloatFormatOf<T>::value describes T.
+// single GPU kernel for every dtype). kFloatFormat<T> describes T.
 struct FloatFormat {
   // Without the implicit leading 1.
   int mantissa_bits;
@@ -134,45 +143,34 @@ struct FloatFormat {
   uint32_t overflow;
 };
 
-// T is described by its std::numeric_limits and Saturates. T's finite
-// magnitudes, in increasing order, must have consecutive encodings starting at
-// 0, which holds for IEEE-like formats including their subnormals. A static
-// member rather than a factory function: device code (convert_with_rounding)
-// can read a constexpr variable, but not call numeric_limits' constexpr host
-// functions without nvcc's --expt-relaxed-constexpr. convert_with_rounding
-// passes it as a constant, which the compiler folds into convert_to_format. The
-// encodings are the member x of c10's types, as cast_bits isn't constexpr;
-// float, which has none, has its own below.
+// T's format: T is described by its std::numeric_limits and Saturates. T's
+// finite magnitudes, in increasing order, must have consecutive encodings
+// starting at 0, which holds for IEEE-like formats including their subnormals.
+// A variable (the lambda only initializes it) rather than a function: device
+// code (convert_with_rounding) can read a constexpr variable, but not call
+// numeric_limits' constexpr host functions without nvcc's
+// --expt-relaxed-constexpr. convert_with_rounding passes it as a constant,
+// which the compiler folds into convert_to_format.
 template <typename T>
-struct FloatFormatOf {
- private:
+inline constexpr FloatFormat kFloatFormat = [] {
   using L = std::numeric_limits<T>;
   static_assert(
       L::is_specialized && !L::is_integer && L::radix == 2,
       "the destination must be a binary floating-point format");
-  static constexpr bool kHasSubnormals = L::has_denorm == std::denorm_present;
+  constexpr bool has_subnormals = L::has_denorm == std::denorm_present;
   static_assert(
-      kHasSubnormals || L::min().x == 0,
+      has_subnormals || cast_bits<Bits<T>>(L::min()) == 0,
       "a destination without subnormals must have no zero either, so that "
       "encoding 0 is its smallest normal value");
-
- public:
-  static constexpr FloatFormat value{
+  return FloatFormat{
       L::digits - 1,
       L::min_exponent - 1,
-      kHasSubnormals,
+      has_subnormals,
       L::is_signed ? uint32_t{1} << (sizeof(T) * 8 - 1) : 0,
-      L::max().x,
-      L::quiet_NaN().x,
-      overflow_value<T>().x};
-};
-
-// IEEE binary32.
-template <>
-struct FloatFormatOf<float> {
-  static constexpr FloatFormat
-      value{23, -126, true, 0x80000000, 0x7F7FFFFF, 0x7FC00000, 0x7F800000};
-};
+      cast_bits<Bits<T>>(L::max()),
+      cast_bits<Bits<T>>(L::quiet_NaN()),
+      cast_bits<Bits<T>>(overflow_value<T>())};
+}();
 
 // convert_with_rounding to the format dst, which must have fewer mantissa bits
 // than Src: returns the encoding of the result.
@@ -234,7 +232,7 @@ convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
 
   if (!dst_normal && !dst.has_subnormals) {
     // Without subnormals there is no zero either: encoding 0 is the smallest
-    // normal value (see FloatFormatOf).
+    // normal value (see kFloatFormat).
     return 0;
   }
 
@@ -297,7 +295,7 @@ convert_to_format(Src x, FloatFormat dst, RoundingMode mode) {
 //
 // Src is float or double: Half and BFloat16 sources must be converted to float
 // first, which is exact. Dst is float (from double only), Half, BFloat16 or a
-// Float8 type, as described by detail::FloatFormatOf.
+// Float8 type, as described by detail::kFloatFormat.
 template <typename Dst, typename Src>
 C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
   static_assert(
@@ -306,7 +304,7 @@ C10_HOST_DEVICE Dst convert_with_rounding(Src x, RoundingMode mode) {
   static_assert(
       std::numeric_limits<Src>::digits > std::numeric_limits<Dst>::digits,
       "the destination must have fewer mantissa bits than the source");
-  constexpr detail::FloatFormat kDst = detail::FloatFormatOf<Dst>::value;
+  constexpr detail::FloatFormat kDst = detail::kFloatFormat<Dst>;
   const uint32_t bits = detail::convert_to_format(x, kDst, mode);
   return detail::cast_bits<Dst>(static_cast<detail::Bits<Dst>>(bits));
 }
