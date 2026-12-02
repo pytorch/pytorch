@@ -198,6 +198,7 @@ manual_torch_name_rule_map: dict[
     "torch._utils.is_compiling": TorchInGraphFunctionVariable,
     "torch._utils._chunk_or_narrow_cat": UserFunctionVariable,
     "torch._utils._maybe_view_chunk_cat": UserFunctionVariable,
+    "torch.cuda.jiterator._JittedFunction#__call__": UserFunctionVariable,
     "torch.fx._symbolic_trace.is_fx_tracing": TorchInGraphFunctionVariable,
     "torch.fx._symbolic_trace.is_fx_symbolic_tracing": TorchInGraphFunctionVariable,
     "torch.mps.is_available": TorchInGraphFunctionVariable,
