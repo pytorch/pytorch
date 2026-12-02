@@ -1240,6 +1240,21 @@ benchmark_epilogue_fusion: bool = Config(
 # Maximum number of top template choices to benchmark with fusion.
 max_template_fusion_benchmarked_choices: int = 1
 
+# Opt-in: pick which template choices to benchmark with the epilogue fused by raw time x a knob-based
+# fusion penalty (see template_fusion_heuristic.py) instead of raw time alone. The raw-fastest choice is
+# always benchmarked, plus the next best up to template_fusion_heuristic_topk choices in total.
+template_fusion_heuristic: bool = (
+    os.environ.get("TORCHINDUCTOR_TEMPLATE_FUSION_HEURISTIC", "0") == "1"
+)
+template_fusion_heuristic_topk: int = int(
+    os.environ.get("TORCHINDUCTOR_TEMPLATE_FUSION_HEURISTIC_TOPK", "5")
+)
+# Optional with template_fusion_heuristic (0 = off): skip template fusion when the best raw template alone
+# is already >= this fraction of the unfused template + epilogue time.
+template_fusion_heuristic_gate: float = float(
+    os.environ.get("TORCHINDUCTOR_TEMPLATE_FUSION_HEURISTIC_GATE", "0")
+)
+
 # Deprecated compatibility alias for max_template_fusion_benchmarked_choices.
 max_epilogue_benchmarked_choices: int = Config(
     alias="torch._inductor.config.max_template_fusion_benchmarked_choices",
