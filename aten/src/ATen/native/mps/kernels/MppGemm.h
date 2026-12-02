@@ -132,6 +132,7 @@ constant constexpr int kPanelPad = kMppGemmPanelPad;
 constant constexpr int kMaxSimdgroups = kMppGemmMaxSimdgroups;
 constant constexpr int kRowStoreBytes = kMppGemmRowStoreBytes;
 constant constexpr int kRunStoreBytes = kMppGemmRunStoreBytes;
+constant constexpr int kSmallKRows = kMppGemmSmallKRows;
 
 using Ext = dextents<int32_t, 2>;
 using Str = metal::array<int32_t, 2>;
@@ -1513,6 +1514,108 @@ kernel void mpp_gemm_reduce(
   }
 }
 
+// C = alpha A B + beta bias for tiny-K products (outer products and K <= 2).
+// Grid (strips, row groups, planes of C); addbmm sums p.splits planes.
+template <typename T, bool TA, bool TB>
+kernel void mpp_gemm_small_k(
+    device const T* A [[buffer(0)]],
+    device const T* B [[buffer(1)]],
+    device T* C [[buffer(2)]],
+    constant MppGemmParams& p [[buffer(3)]],
+    device const T* bias [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  using namespace mpp_gemm;
+  constexpr int strip = kRowStoreBytes / sizeof(T);
+  struct alignas(kRowStoreBytes) Row {
+    T v[strip];
+  };
+  const int n0 = gid.x * strip, m0 = gid.y * kSmallKRows, batch = gid.z;
+  if (n0 >= p.N || m0 >= p.M) {
+    return;
+  }
+  const int rows = min(kSmallKRows, p.M - m0), cols = min(strip, p.N - n0);
+  using Packed = metal::packed_vec<T, 4>;
+  float acc[kSmallKRows][strip] = {};
+  for (int s = 0; s < p.splits; ++s) {
+    const int plane = batch * p.splits + s;
+    device const T* a = A + int64_t(plane) * p.a_plane_rows * p.lda;
+    device const T* b = B + int64_t(plane) * p.b_plane_rows * p.ldb;
+    for (int k = 0; k < p.K; ++k) {
+      const int n_stride = TB ? p.ldb : 1, m_stride = TA ? 1 : p.lda;
+      device const T* bs =
+          b + (TB ? int64_t(n0) * p.ldb + k : int64_t(k) * p.ldb + n0);
+      device const T* as =
+          a + (TA ? int64_t(k) * p.lda + m0 : int64_t(m0) * p.lda + k);
+      float bk[strip], ak[kSmallKRows];
+      if (n_stride == 1 && cols == strip) {
+        for (int q = 0; q < strip; q += 4) {
+          const Packed v = *reinterpret_cast<const device Packed*>(bs + q);
+          for (int j = 0; j < 4; ++j) {
+            bk[q + j] = float(v[j]);
+          }
+        }
+      } else {
+        for (int j = 0; j < strip; ++j) {
+          bk[j] = j < cols ? float(bs[int64_t(j) * n_stride]) : 0.0f;
+        }
+      }
+      if (m_stride == 1 && rows == kSmallKRows) {
+        for (int q = 0; q < kSmallKRows; q += 4) {
+          const Packed v = *reinterpret_cast<const device Packed*>(as + q);
+          for (int r = 0; r < 4; ++r) {
+            ak[q + r] = float(v[r]);
+          }
+        }
+      } else {
+        for (int r = 0; r < kSmallKRows; ++r) {
+          ak[r] = r < rows ? float(as[int64_t(r) * m_stride]) : 0.0f;
+        }
+      }
+      for (int r = 0; r < kSmallKRows; ++r) {
+        for (int j = 0; j < strip; ++j) {
+          acc[r][j] += ak[r] * bk[j];
+        }
+      }
+    }
+  }
+  device T* c = C + batch * p.c_plane + int64_t(m0) * p.ldc + n0;
+  device const T* bias_c =
+      bias + batch * p.bias_plane + int64_t(m0) * p.bias_rs + n0 * p.bias_cs;
+  for (int r = 0; r < rows; ++r) {
+    float v[strip];
+    for (int j = 0; j < strip; ++j) {
+      v[j] = p.alpha * acc[r][j];
+    }
+    if (p.beta != 0.0f) {
+      for (int j = 0; j < cols; ++j) {
+        v[j] += p.beta * float(bias_c[int64_t(r) * p.bias_rs + j * p.bias_cs]);
+      }
+    }
+    Row out;
+    for (int j = 0; j < strip; ++j) {
+      out.v[j] = T(v[j]);
+    }
+    device T* dst = c + int64_t(r) * p.ldc;
+    if (cols == strip && p.c_aligned) {
+      *reinterpret_cast<device Row*>(dst) = out;
+    } else {
+      for (int j = 0; j < cols; ++j) {
+        dst[j] = out.v[j];
+      }
+    }
+  }
+}
+
+#define INSTANTIATE_MPP_GEMM_SMALL_K(DT, TA, TB)                          \
+  template [[host_name("mpp_gemm_small_k_" #DT "_" #TA #TB)]] kernel void \
+  mpp_gemm_small_k<DT, TA, TB>(                                           \
+      device const DT*,                                                   \
+      device const DT*,                                                   \
+      device DT*,                                                         \
+      constant MppGemmParams&,                                            \
+      device const DT*,                                                   \
+      uint3);
+
 #define INSTANTIATE_MPP_GEMM_STEPPED(DT, TA, TB, TM, TN, KC)               \
   template [[host_name("mpp_gemm_stepped_" #DT "_" #TA #TB "_" #TM "_" #TN \
                        "_" #KC)]] kernel void                              \
@@ -1606,6 +1709,10 @@ kernel void mpp_gemm_reduce(
 
 // Keep in sync with mpp_gemm_plan in operations/GemmHeuristics.cpp.
 #define INSTANTIATE_MPP_GEMM_COMMON(DT)                 \
+  INSTANTIATE_MPP_GEMM_SMALL_K(DT, 0, 0)                \
+  INSTANTIATE_MPP_GEMM_SMALL_K(DT, 0, 1)                \
+  INSTANTIATE_MPP_GEMM_SMALL_K(DT, 1, 0)                \
+  INSTANTIATE_MPP_GEMM_SMALL_K(DT, 1, 1)                \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 32)   \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, 32)   \
   INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, 32)  \
