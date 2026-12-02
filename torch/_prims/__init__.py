@@ -1600,7 +1600,7 @@ def expand_dims(
         new_shape.insert(idx, 1)
 
     broadcast_dimensions = [
-        idx for idx in range(len(new_shape)) if idx not in dimensions
+        idx for idx in range(len(new_shape)) if idx not in dims
     ]
     return broadcast_in_dim(a, new_shape, broadcast_dimensions)
 
