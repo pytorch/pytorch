@@ -68,11 +68,19 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             or inductor_meta.get("max_autotune_pointwise")
         ):
             return [triton_config_fn(size_hints, bs)]
-        return [
+        configs = [
             triton_config_fn(size_hints, bs, num_elements_per_warp=256),
             triton_config_fn(size_hints, bs // 2, num_elements_per_warp=64),
             *hinted_configs,
         ]
+        if inductor_meta.get("atomic_add_found"):
+            # A thread's contiguous atomic adds lower to one vector red each: 4
+            # elements per thread is one 16-byte red.v4.f32. The configs above give
+            # 8 (two reds per thread, much slower on B200) or 2 (red.v2).
+            configs.append(
+                triton_config_fn(size_hints, bs // 2, num_elements_per_warp=128)
+            )
+        return configs
 
     def _configs_2d(
         self, size_hints, bs, hinted_configs, triton_config_fn, tile_hint, inductor_meta
