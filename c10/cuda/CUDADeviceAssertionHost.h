@@ -25,6 +25,7 @@ namespace detail {
 /// Set once any device has an assertion buffer, the only way has_failed() can
 /// return true, so C10_CUDA_CHECK can skip that check on success. Only ever
 /// set, so relaxed accesses are no racier than has_failed()'s own reads.
+/// C10_CUDA_CHECK reads it inline, so it is ABI for extensions.
 C10_CUDA_API extern std::atomic<bool> dsa_buffer_allocated;
 } // namespace detail
 
@@ -108,7 +109,8 @@ class C10_CUDA_API CUDAKernelLaunchRegistry {
   /// is one entry for each possible device the process might work with. Unused
   /// entries are nullptrs. We could also use an unordered_set here, but this
   /// vector design will be faster and the wasted memory is small since we
-  /// expect the number of GPUs per node will always be small
+  /// expect the number of GPUs per node will always be small.
+  /// Filling an entry must set detail::dsa_buffer_allocated.
   std::vector<
       std::unique_ptr<DeviceAssertionsData, void (*)(DeviceAssertionsData*)>>
       uvm_assertions;

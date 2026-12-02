@@ -1375,27 +1375,28 @@ static void aot_set_state(PyObject* module, bool view_replay, bool grad_mode) {
 }
 
 // Training enables view replay and grad mode; inference disables grad mode.
-// Returns the prior state for _aot_runtime_exit to restore.
-static PyObject* aot_runtime_enter(PyObject* self, PyObject* training) {
+// Returns the prior state for _aot_runtime_exit to restore, as a bitmask:
+// bit 0 is view replay, bit 1 is grad mode.
+static PyObject* aot_runtime_enter(PyObject* module, PyObject* training) {
   HANDLE_TH_ERRORS
   auto train = py::handle(training).cast<bool>();
   auto& state = c10::AutogradState::get_tls_state();
   bool prior_view_replay = state.get_view_replay_enabled();
   bool prior_grad_mode = state.get_grad_mode();
   try {
-    aot_set_state(self, train || prior_view_replay, train);
+    aot_set_state(module, train || prior_view_replay, train);
   } catch (...) {
-    aot_set_state(self, prior_view_replay, prior_grad_mode);
+    aot_set_state(module, prior_view_replay, prior_grad_mode);
     throw;
   }
   return THPUtils_packInt32(prior_view_replay | (prior_grad_mode << 1));
   END_HANDLE_TH_ERRORS
 }
 
-static PyObject* aot_runtime_exit(PyObject* self, PyObject* prior) {
+static PyObject* aot_runtime_exit(PyObject* module, PyObject* prior) {
   HANDLE_TH_ERRORS
   auto bits = py::handle(prior).cast<int>();
-  aot_set_state(self, bits & 1, bits & 2);
+  aot_set_state(module, bits & 1, bits & 2);
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
