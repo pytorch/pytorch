@@ -845,7 +845,8 @@ class TestStatelessRNGDistribution(TestCase):
         for batched in batches:
             k = batched.unsqueeze(-2)
             shape = (*k.shape[:-2], 33)
-            expected = gen(k.clone(), shape, **kwargs)
+            ref = k.clone(memory_format=torch.contiguous_format)
+            expected = gen(ref, shape, **kwargs)
             self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal", "randint"])
