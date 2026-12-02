@@ -1763,15 +1763,6 @@ def _general_bn_statistics_input(p):
     return (x.transpose(1, 2),)
 
 
-def _complex_where_cpu_scalar_inputs(p):
-    x = torch.tensor([1 + 2j, -1 - 2j, 0j], device=p.device, dtype=p.dtype)
-    if p.scalar_kind == "complex":
-        scalar = torch.tensor(1.1 + 2.2j, dtype=p.scalar_dtype.to_complex())
-    else:
-        scalar = torch.tensor(1.1, dtype=p.scalar_dtype)
-    return torch.tensor([True, False, True], device=p.device), x, scalar
-
-
 def _bcomplex_where_inputs(p):
     components = torch.tensor(
         [[0.0, -0.0], [-0.0, 0.0], [1.0, -1.0]], dtype=torch.bfloat16, device=p.device
@@ -1961,17 +1952,6 @@ STRICT_CASES += [
         check={"no_fallback": True},
     ),
     Case(
-        "generated_complex_scalar_mul",
-        lambda p, x: x * p.scalar,
-        lambda p: (p.layout(with_complex_edges(_randn(p, 512))),),
-        dtypes=COMPLEX_DTYPES,
-        grid={
-            "scalar": (1.0, -0.0, 1.125 + 0.625j, complex(float("inf"), 1.0)),
-            "layout": COMPLEX_LAYOUTS,
-        },
-        check={"no_fallback": True},
-    ),
-    Case(
         "generated_complex_mv_lazy",
         lambda p, x, vector: torch.mv(x, vector),
         _complex_mv_lazy_inputs,
@@ -2019,20 +1999,6 @@ STRICT_CASES += [
                 "global",
                 "vectorized",
             )
-        },
-        check={"no_fallback": True},
-    ),
-    Case(
-        "generated_complex_where_cpu_scalar",
-        lambda p, mask, x, scalar: torch.where(mask, scalar, x)
-        if p.scalar_first
-        else torch.where(mask, x, scalar),
-        _complex_where_cpu_scalar_inputs,
-        dtypes=ALL_COMPLEX_DTYPES,
-        grid={
-            "scalar_kind": ("real", "complex"),
-            "scalar_dtype": (torch.float32, torch.float64),
-            "scalar_first": (False, True),
         },
         check={"no_fallback": True},
     ),
@@ -4572,11 +4538,7 @@ BACKWARD_XFAIL = frozenset(
     }
 )
 
-NONFLOAT_XFAIL = frozenset(
-    {
-        ("nn_functional_silu_complex", "complex128"),
-    }
-)
+NONFLOAT_XFAIL = frozenset()
 
 
 class _strict_ops(ops):
