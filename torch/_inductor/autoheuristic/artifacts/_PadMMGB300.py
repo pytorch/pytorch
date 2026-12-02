@@ -28,7 +28,7 @@ class PadMMGB300(LearnedHeuristicDecision):
         )
 
     def get_confidence_threshold(self) -> float:
-        return 0.8297872340425532
+        return 0.7881873727087576
 
     def get_choice(self, idx: int) -> Optional[str]:
         if idx < len(self.choices):
@@ -44,312 +44,276 @@ class PadMMGB300(LearnedHeuristicDecision):
 
     def get_best_choices(self, context: AHContext) -> Optional[list[tuple[float, int]]]:
         if str(context.get_value('mat1_innermost_needs_padding')) != 'True':
-            if context.get_value('n_padded_length') <= 3.5:
-                if context.get_value('mat2_stride_1') <= 4096.5:
+            if context.get_value('n') <= 18132.0:
+                if str(context.get_value('mat2_innermost_needs_padding')) != 'True':
                     if context.get_value('n_padded_length') <= 0.5:
-                        if str(context.get_value('mat2_innermost_needs_padding')) != 'True':
-                            if str(context.get_value('prepadded_mat1')) != 'True':
-                                if context.get_value('k*n') <= 39434192.0:
+                        if str(context.get_value('prepadded_mat1')) != 'False':
+                            if context.get_value('m*n') <= 39501760.0:
+                                if context.get_value('mat1_stride_0') <= 2944.0:
+                                    return [(0.909, 0), (0.091, 1)]
+                                else:
+                                    return [(0.818, 0), (0.182, 1)]
+                            else:
+                                if context.get_value('k') <= 1152.0:
+                                    return [(0.735, 0), (0.265, 1)]
+                                else:
+                                    return [(0.529, 0), (0.471, 1)]
+                        else:
+                            if context.get_value('n') <= 10160.0:
+                                if context.get_value('arith_intensity') <= 1284.8092041015625:
                                     return [(1.000, 0), (0.000, 1)]
                                 else:
-                                    return [(0.981, 0), (0.019, 1)]
+                                    return [(0.996, 0), (0.004, 1)]
                             else:
-                                if context.get_value('k*n') <= 4161536.0:
-                                    return [(0.929, 0), (0.071, 1)]
+                                if context.get_value('mat2_stride_0') <= 10272.0:
+                                    return [(0.940, 0), (0.060, 1)]
                                 else:
-                                    return [(0.830, 0), (0.170, 1)]
-                        else:
-                            if context.get_value('arith_intensity') <= 360.19886779785156:
-                                if context.get_value('m*n') <= 1441792.0:
+                                    return [(1.000, 0)]
+                    else:
+                        if context.get_value('m*k') <= 258816.0:
+                            if context.get_value('k*n') <= 132852.0:
+                                return [(1.000, 0)]
+                            else:
+                                if context.get_value('m') <= 448.0:
                                     return [(1.000, 0)]
                                 else:
-                                    return [(0.788, 0), (0.212, 1)]
+                                    return [(0.818, 0), (0.182, 1)]
+                        else:
+                            if context.get_value('m*n') <= 20422656.0:
+                                if str(context.get_value('using_tf32')) != 'not_float_32':
+                                    return [(0.877, 0), (0.123, 1)]
+                                else:
+                                    return [(0.759, 1), (0.241, 0)]
                             else:
                                 if str(context.get_value('using_tf32')) != 'False':
                                     return [(1.000, 1)]
                                 else:
-                                    return [(1.000, 0)]
-                    else:
-                        if str(context.get_value('using_tf32')) != 'False':
-                            if context.get_value('arith_intensity') <= 245.6469268798828:
-                                if context.get_value('k/(m*n)') <= 8.282426279038191e-05:
-                                    return [(0.970, 1), (0.030, 0)]
-                                else:
-                                    return [(0.584, 0), (0.416, 1)]
-                            else:
-                                if context.get_value('n') <= 615.0:
-                                    return [(0.850, 1), (0.150, 0)]
-                                else:
-                                    return [(1.000, 1)]
-                        else:
-                            if context.get_value('m*n') <= 11530240.0:
-                                if context.get_value('m') <= 706560.0:
-                                    return [(0.999, 0), (0.001, 1)]
-                                else:
-                                    return [(0.800, 0), (0.200, 1)]
-                            else:
-                                if str(context.get_value('mat2_innermost_needs_padding')) != 'False':
-                                    return [(0.944, 0), (0.056, 1)]
-                                else:
-                                    return [(0.814, 1), (0.186, 0)]
+                                    return [(0.910, 1), (0.090, 0)]
                 else:
-                    if str(context.get_value('k_multiple_16')) != 'False':
-                        if str(context.get_value('n_multiple_4')) != 'True':
-                            if context.get_value('m*n') <= 209878.5:
-                                if context.get_value('n') <= 136.0:
-                                    return [(1.000, 0)]
+                    if str(context.get_value('using_tf32')) != 'False':
+                        if context.get_value('arith_intensity') <= 323.24632263183594:
+                            if context.get_value('m*n') <= 3125760.0:
+                                if str(context.get_value('k_multiple_8')) != 'True':
+                                    return [(0.786, 0), (0.214, 1)]
                                 else:
-                                    return [(0.800, 0), (0.200, 1)]
+                                    return [(0.583, 1), (0.417, 0)]
                             else:
-                                if context.get_value('k/(m*n)') <= 0.00043236893543507904:
-                                    return [(1.000, 1)]
+                                if context.get_value('arith_intensity') <= 189.71163940429688:
+                                    return [(0.600, 1), (0.400, 0)]
                                 else:
-                                    return [(0.758, 1), (0.242, 0)]
+                                    return [(0.988, 1), (0.012, 0)]
                         else:
-                            if str(context.get_value('prepadded_mat1')) != 'False':
-                                if context.get_value('m*k') <= 4128768.0:
-                                    return [(1.000, 0)]
-                                else:
-                                    return [(0.769, 0), (0.231, 1)]
-                            else:
-                                if str(context.get_value('n_multiple_16')) != 'True':
-                                    return [(0.933, 0), (0.067, 1)]
-                                else:
-                                    return [(1.000, 0)]
-                    else:
-                        if context.get_value('mat1_stride_1') <= 1088.0:
-                            if str(context.get_value('n_multiple_4')) != 'False':
-                                if context.get_value('k_padded_length') <= 2.5:
-                                    return [(0.963, 0), (0.037, 1)]
-                                else:
-                                    return [(0.545, 0), (0.455, 1)]
-                            else:
-                                if context.get_value('arith_intensity') <= 2829.287841796875:
-                                    return [(0.533, 0), (0.467, 1)]
-                                else:
-                                    return [(1.000, 1)]
-                        else:
-                            if str(context.get_value('using_tf32')) != 'False':
-                                if str(context.get_value('k_multiple_4')) != 'False':
-                                    return [(0.985, 1), (0.015, 0)]
-                                else:
-                                    return [(1.000, 1)]
-                            else:
-                                if str(context.get_value('k_multiple_4')) != 'False':
-                                    return [(1.000, 1)]
-                                else:
-                                    return [(1.000, 0)]
-            else:
-                if context.get_value('m') <= 951.0:
-                    if context.get_value('m') <= 432.5:
-                        if str(context.get_value('n_multiple_2')) != 'True':
-                            if str(context.get_value('mat1_iscontig')) != 'False':
-                                return [(1.000, 1)]
-                            else:
-                                if context.get_value('k*n') <= 35520512.0:
-                                    return [(1.000, 1)]
-                                else:
-                                    return [(0.857, 0), (0.143, 1)]
-                        else:
-                            if str(context.get_value('prepadded_mat2')) != 'False':
-                                return [(1.000, 1)]
-                            else:
-                                if context.get_value('k') <= 3584.0:
-                                    return [(0.636, 0), (0.364, 1)]
-                                else:
-                                    return [(0.976, 0), (0.024, 1)]
-                    else:
-                        if context.get_value('m*k') <= 307200.0:
-                            if str(context.get_value('prepadded_mat2')) != 'True':
+                            if context.get_value('arith_intensity') <= 403.10801696777344:
                                 if str(context.get_value('n_multiple_2')) != 'False':
-                                    return [(0.923, 0), (0.077, 1)]
+                                    return [(0.881, 1), (0.119, 0)]
                                 else:
                                     return [(1.000, 1)]
                             else:
-                                return [(1.000, 1)]
-                        else:
-                            if str(context.get_value('k_multiple_16')) != 'False':
-                                if context.get_value('m*n') <= 1222656.0:
-                                    return [(0.829, 1), (0.171, 0)]
-                                else:
+                                if context.get_value('k/(m*n)') <= 0.0014047622680664062:
                                     return [(1.000, 1)]
-                            else:
-                                return [(1.000, 0)]
-                else:
-                    if context.get_value('m*n') <= 1525760.0:
-                        if context.get_value('arith_intensity') <= 219.35354614257812:
-                            if context.get_value('n') <= 576.0:
-                                if context.get_value('m*n') <= 457728.0:
-                                    return [(0.667, 0), (0.333, 1)]
                                 else:
-                                    return [(0.889, 1), (0.111, 0)]
-                            else:
-                                return [(1.000, 0)]
-                        else:
-                            if str(context.get_value('k_multiple_8')) != 'True':
-                                return [(1.000, 0)]
-                            else:
-                                return [(1.000, 1)]
+                                    return [(0.993, 1), (0.007, 0)]
                     else:
-                        if context.get_value('k*n') <= 146778.0:
-                            if context.get_value('mat2_stride_0') <= 255.0:
+                        if context.get_value('m*n') <= 45465600.0:
+                            if context.get_value('k*n') <= 72138752.0:
                                 return [(1.000, 0)]
                             else:
+                                if context.get_value('m*n') <= 2038558.5:
+                                    return [(0.900, 0), (0.100, 1)]
+                                else:
+                                    return [(1.000, 0)]
+                        else:
+                            if context.get_value('num_dims_needs_padding') <= 1.5:
+                                if context.get_value('mat2_stride_0') <= 6311.5:
+                                    return [(0.911, 0), (0.089, 1)]
+                                else:
+                                    return [(0.538, 0), (0.462, 1)]
+                            else:
+                                return [(1.000, 0)]
+            else:
+                if context.get_value('n_padded_length') <= 0.5:
+                    if str(context.get_value('mat2_innermost_needs_padding')) != 'True':
+                        if str(context.get_value('prepadded_mat1')) != 'True':
+                            if str(context.get_value('prepadded_mat2')) != 'True':
+                                if context.get_value('mat1_stride_0') <= 45244.0:
+                                    return [(1.000, 0)]
+                                else:
+                                    return [(0.875, 0), (0.125, 1)]
+                            else:
+                                if context.get_value('k/(m*n)') <= 8.291345238831127e-06:
+                                    return [(1.000, 0)]
+                                else:
+                                    return [(0.692, 0), (0.308, 1)]
+                        else:
+                            if context.get_value('m') <= 34342.5:
+                                return [(0.684, 0), (0.316, 1)]
+                            else:
+                                return [(1.000, 0)]
+                    else:
+                        return [(0.800, 1), (0.200, 0)]
+                else:
+                    if str(context.get_value('using_tf32')) != 'False':
+                        if context.get_value('m*n') <= 24802816.0:
+                            if context.get_value('k/(m*n)') <= 8.237990186898969e-05:
                                 return [(1.000, 1)]
+                            else:
+                                return [(0.812, 1), (0.188, 0)]
                         else:
                             return [(1.000, 1)]
+                    else:
+                        if str(context.get_value('mat2_innermost_needs_padding')) != 'False':
+                            if str(context.get_value('prepadded_mat2')) != 'True':
+                                if context.get_value('mat2_stride_0') <= 110245.0:
+                                    return [(1.000, 0)]
+                                else:
+                                    return [(0.958, 0), (0.042, 1)]
+                            else:
+                                if context.get_value('m*n') <= 640974464.0:
+                                    return [(0.812, 0), (0.188, 1)]
+                                else:
+                                    return [(0.727, 1), (0.273, 0)]
+                        else:
+                            if context.get_value('m') <= 2706.0:
+                                return [(0.944, 0), (0.056, 1)]
+                            else:
+                                return [(1.000, 1)]
         else:
             if str(context.get_value('using_tf32')) != 'False':
-                if context.get_value('arith_intensity') <= 337.37513732910156:
-                    if str(context.get_value('m_multiple_2')) != 'True':
-                        if context.get_value('num_dims_needs_padding') <= 1.5:
-                            if context.get_value('mat1_align_size') <= 6.0:
-                                if context.get_value('m*n') <= 506112.0:
-                                    return [(1.000, 0)]
+                if context.get_value('arith_intensity') <= 350.60479736328125:
+                    if str(context.get_value('m_multiple_2')) != 'False':
+                        if context.get_value('arith_intensity') <= 240.7484359741211:
+                            if context.get_value('mat2_stride_0') <= 1026.0:
+                                if str(context.get_value('k_multiple_2')) != 'False':
+                                    return [(0.788, 0), (0.212, 1)]
                                 else:
-                                    return [(1.000, 1)]
+                                    return [(0.562, 1), (0.438, 0)]
                             else:
-                                if context.get_value('m*n') <= 332032.0:
-                                    return [(0.957, 1), (0.043, 0)]
+                                if context.get_value('mat1_stride_1') <= 193.0:
+                                    return [(0.662, 1), (0.338, 0)]
                                 else:
-                                    return [(1.000, 1)]
-                        else:
-                            if context.get_value('m*n') <= 535040.0:
-                                if context.get_value('k') <= 2304.0:
-                                    return [(1.000, 0)]
-                                else:
-                                    return [(0.500, 0), (0.500, 1)]
-                            else:
-                                if context.get_value('m*k') <= 463427.0:
-                                    return [(1.000, 0)]
-                                else:
-                                    return [(0.950, 1), (0.050, 0)]
-                    else:
-                        if context.get_value('m*n') <= 2643968.0:
-                            if context.get_value('mat2_stride_0') <= 1048.0:
-                                if str(context.get_value('prepadded_mat1')) != 'False':
-                                    return [(0.689, 1), (0.311, 0)]
-                                else:
-                                    return [(0.796, 0), (0.204, 1)]
-                            else:
-                                if context.get_value('k_padded_length') <= 1.5:
-                                    return [(0.911, 1), (0.089, 0)]
-                                else:
-                                    return [(0.591, 1), (0.409, 0)]
-                        else:
-                            if context.get_value('n') <= 258.0:
-                                if context.get_value('mat1_stride_0') <= 280.5:
-                                    return [(0.968, 0), (0.032, 1)]
-                                else:
-                                    return [(0.914, 1), (0.086, 0)]
-                            else:
-                                if context.get_value('m*n') <= 8520704.0:
-                                    return [(0.779, 1), (0.221, 0)]
-                                else:
-                                    return [(0.992, 1), (0.008, 0)]
-                else:
-                    if context.get_value('arith_intensity') <= 402.6019744873047:
-                        if context.get_value('mat1_stride_0') <= 683.5:
-                            if context.get_value('n_padded_length') <= 3.5:
-                                return [(1.000, 1)]
-                            else:
-                                if str(context.get_value('n_multiple_4')) != 'False':
-                                    return [(1.000, 0)]
-                                else:
-                                    return [(1.000, 1)]
+                                    return [(0.979, 1), (0.021, 0)]
                         else:
                             if str(context.get_value('k_multiple_2')) != 'False':
-                                if context.get_value('arith_intensity') <= 383.0489501953125:
-                                    return [(0.786, 1), (0.214, 0)]
+                                if context.get_value('mat1_stride_0') <= 663.0:
+                                    return [(0.884, 1), (0.116, 0)]
                                 else:
-                                    return [(0.778, 0), (0.222, 1)]
+                                    return [(0.683, 0), (0.317, 1)]
                             else:
-                                if str(context.get_value('m_multiple_32')) != 'True':
-                                    return [(0.750, 1), (0.250, 0)]
+                                if context.get_value('m*k') <= 11651205.0:
+                                    return [(0.800, 1), (0.200, 0)]
                                 else:
                                     return [(1.000, 1)]
                     else:
-                        if context.get_value('n') <= 643.5:
-                            if context.get_value('m*n') <= 5219276.0:
-                                if context.get_value('m') <= 8064.0:
-                                    return [(1.000, 1)]
+                        if context.get_value('num_dims_needs_padding') <= 1.5:
+                            if context.get_value('m*n') <= 413696.0:
+                                if context.get_value('k*n') <= 327680.0:
+                                    return [(0.852, 1), (0.148, 0)]
                                 else:
-                                    return [(0.500, 0), (0.500, 1)]
+                                    return [(1.000, 1)]
                             else:
                                 return [(1.000, 1)]
                         else:
-                            if context.get_value('m*k') <= 13112320.0:
-                                if context.get_value('m*k') <= 13064192.0:
-                                    return [(0.997, 1), (0.003, 0)]
+                            if context.get_value('m*n') <= 535040.0:
+                                if context.get_value('k*n') <= 1204224.0:
+                                    return [(1.000, 0)]
                                 else:
-                                    return [(0.917, 1), (0.083, 0)]
-                            else:
-                                return [(1.000, 1)]
-            else:
-                if context.get_value('mat2_stride_1') <= 1369.5:
-                    if context.get_value('k/(m*n)') <= 2.363527073612204e-06:
-                        if context.get_value('mat2_stride_1') <= 9.5:
-                            if context.get_value('mat2_stride_0') <= 35477.0:
-                                return [(1.000, 0)]
-                            else:
-                                if context.get_value('m*n') <= 1833272768.0:
                                     return [(0.700, 0), (0.300, 1)]
+                            else:
+                                if context.get_value('k*n') <= 3830100.0:
+                                    return [(0.692, 1), (0.308, 0)]
+                                else:
+                                    return [(1.000, 1)]
+                else:
+                    if context.get_value('arith_intensity') <= 492.10438537597656:
+                        if context.get_value('k_padded_length') <= 1.5:
+                            if context.get_value('n_padded_length') <= 1.5:
+                                return [(1.000, 1)]
+                            else:
+                                return [(0.800, 1), (0.200, 0)]
+                        else:
+                            if str(context.get_value('k_multiple_2')) != 'True':
+                                return [(1.000, 1)]
+                            else:
+                                if context.get_value('n') <= 544.0:
+                                    return [(0.537, 1), (0.463, 0)]
+                                else:
+                                    return [(0.884, 1), (0.116, 0)]
+                    else:
+                        if context.get_value('arith_intensity') <= 1107.4227294921875:
+                            if context.get_value('m*k') <= 17057792.0:
+                                if context.get_value('mat2_stride_1') <= 14245.5:
+                                    return [(0.996, 1), (0.004, 0)]
+                                else:
+                                    return [(0.900, 1), (0.100, 0)]
+                            else:
+                                if context.get_value('n') <= 636.0:
+                                    return [(0.976, 1), (0.024, 0)]
+                                else:
+                                    return [(1.000, 1)]
+                        else:
+                            return [(1.000, 1)]
+            else:
+                if context.get_value('mat2_stride_1') <= 799.5:
+                    if context.get_value('k/(m*n)') <= 3.5949192351836246e-06:
+                        if context.get_value('mat2_stride_1') <= 9.5:
+                            if context.get_value('mat2_stride_0') <= 35705.0:
+                                if context.get_value('arith_intensity') <= 5.866867780685425:
+                                    return [(0.900, 0), (0.100, 1)]
+                                else:
+                                    return [(1.000, 0)]
+                            else:
+                                if context.get_value('k_padded_length') <= 1.5:
+                                    return [(0.800, 0), (0.200, 1)]
                                 else:
                                     return [(1.000, 0)]
                         else:
-                            if context.get_value('m*n') <= 45932544.0:
-                                if context.get_value('arith_intensity') <= 12.255276203155518:
+                            if context.get_value('m*n') <= 47677440.0:
+                                if context.get_value('m*n') <= 22187008.0:
                                     return [(1.000, 0)]
                                 else:
                                     return [(0.789, 0), (0.211, 1)]
                             else:
-                                if context.get_value('n') <= 144.5:
-                                    return [(0.917, 0), (0.083, 1)]
+                                if context.get_value('m*k') <= 9850880.0:
+                                    return [(0.903, 1), (0.097, 0)]
                                 else:
-                                    return [(0.909, 1), (0.091, 0)]
+                                    return [(0.857, 0), (0.143, 1)]
                     else:
-                        if context.get_value('m*n') <= 9606400.0:
+                        if context.get_value('arith_intensity') <= 169.5480728149414:
                             return [(1.000, 0)]
                         else:
-                            if context.get_value('mat2_stride_1') <= 299.5:
-                                if context.get_value('m*n') <= 9731328.0:
-                                    return [(1.000, 1)]
+                            if context.get_value('m*n') <= 21558784.0:
+                                if context.get_value('m*n') <= 9484992.0:
+                                    return [(0.986, 0), (0.014, 1)]
                                 else:
-                                    return [(0.991, 0), (0.009, 1)]
+                                    return [(0.792, 0), (0.208, 1)]
                             else:
-                                if str(context.get_value('n_multiple_8')) != 'False':
-                                    return [(1.000, 1)]
+                                if str(context.get_value('prepadded_mat1')) != 'False':
+                                    return [(0.953, 0), (0.047, 1)]
                                 else:
-                                    return [(1.000, 0)]
+                                    return [(0.998, 0), (0.002, 1)]
                 else:
-                    if context.get_value('m*n') <= 291379904.0:
-                        if str(context.get_value('prepadded_mat1')) != 'True':
-                            if context.get_value('k/(m*n)') <= 0.0003470288938842714:
-                                if context.get_value('n') <= 7368.5:
-                                    return [(1.000, 0)]
-                                else:
-                                    return [(0.565, 0), (0.435, 1)]
-                            else:
+                    if context.get_value('m*n') <= 290091664.0:
+                        if str(context.get_value('prepadded_mat1')) != 'False':
+                            if context.get_value('mat1_stride_0') <= 17182.0:
                                 return [(1.000, 0)]
+                            else:
+                                return [(0.786, 1), (0.214, 0)]
                         else:
-                            if context.get_value('m*k') <= 41089356.0:
-                                return [(1.000, 0)]
-                            else:
-                                if context.get_value('k*n') <= 778531488.0:
-                                    return [(1.000, 1)]
+                            if context.get_value('arith_intensity') <= 5056.927001953125:
+                                if context.get_value('k') <= 151171.5:
+                                    return [(0.971, 0), (0.029, 1)]
                                 else:
-                                    return [(1.000, 0)]
+                                    return [(0.700, 0), (0.300, 1)]
+                            else:
+                                return [(0.583, 0), (0.417, 1)]
                     else:
                         if str(context.get_value('mat1_iscontig')) != 'False':
-                            if context.get_value('n') <= 8932.0:
-                                if context.get_value('m') <= 35441.0:
-                                    return [(1.000, 1)]
+                            if context.get_value('m*n') <= 423804672.0:
+                                if context.get_value('arith_intensity') <= 6155.49658203125:
+                                    return [(0.650, 1), (0.350, 0)]
                                 else:
-                                    return [(1.000, 0)]
+                                    return [(1.000, 1)]
                             else:
-                                if context.get_value('m*n') <= 352008416.0:
-                                    return [(0.800, 1), (0.200, 0)]
-                                else:
-                                    return [(1.000, 1)]
+                                return [(1.000, 1)]
                         else:
                             return [(1.000, 0)]
