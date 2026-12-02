@@ -565,13 +565,13 @@ def _collect_aliased_input_storage_offsets(
 
     storage_ref_to_idx: dict[StorageWeakRef, list[int]] = collections.defaultdict(list)
     for i, inp in enumerate(example_inputs):
-        if not isinstance(inp, torch.Tensor) or is_traceable_wrapper_subclass(inp):
+        if (
+            not isinstance(inp, torch.Tensor)
+            or is_traceable_wrapper_subclass(inp)
+            or not torch._C._has_storage(inp)
+        ):
             continue
-        try:
-            storage_ref = StorageWeakRef(inp.untyped_storage())
-        except Exception:
-            continue
-        storage_ref_to_idx[storage_ref].append(i)
+        storage_ref_to_idx[StorageWeakRef(inp.untyped_storage())].append(i)
 
     aliased_offsets: list[tuple[tuple[int, int], ...]] = []
     for indices in storage_ref_to_idx.values():

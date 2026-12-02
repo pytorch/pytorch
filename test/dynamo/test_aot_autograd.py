@@ -1738,6 +1738,8 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         self.assertEqual(cnt.frame_count, 2)
 
     def test_synthetic_base_storage_offset_guard_inductor(self):
+        from torch._dynamo.utils import counters
+        from torch._inductor import config as inductor_config
         from torch._inductor.utils import fresh_cache
 
         def f(x, y, c):
@@ -1746,10 +1748,12 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
 
         with (
             fresh_cache(),
+            inductor_config.patch("fx_graph_cache", True),
             torch._functorch.config.patch(
                 enable_autograd_cache=True, strict_autograd_cache=True
             ),
         ):
+            counters.clear()
             torch._dynamo.reset()
             opt_f = torch.compile(f, backend="inductor", fullgraph=True)
 
@@ -1768,8 +1772,9 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
                 f(b2_ref[:4], torch.zeros(4), b2_ref[2:6]),
             )
             self.assertEqual(b2, b2_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
 
-            # Reset Dynamo so the next call loads from AOTAutogradCache, and
+            # Reset Dynamo so the next calls load from AOTAutogradCache, and
             # verify the cached entry re-installs the STORAGE_OFFSET guard.
             torch._dynamo.reset()
             opt_f = torch.compile(f, backend="inductor", fullgraph=True)
@@ -1780,6 +1785,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
                 f(b1_hit_ref[:4], torch.zeros(4), b1_hit_ref[0:4]),
             )
             self.assertEqual(b1_hit, b1_hit_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
             b2_after_hit = torch.arange(8.0)
             b2_after_hit_ref = b2_after_hit.clone()
@@ -1788,6 +1794,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
                 f(b2_after_hit_ref[:4], torch.zeros(4), b2_after_hit_ref[2:6]),
             )
             self.assertEqual(b2_after_hit, b2_after_hit_ref)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for StorageOverlap guard.
