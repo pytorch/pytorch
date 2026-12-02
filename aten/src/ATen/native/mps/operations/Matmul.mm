@@ -24,14 +24,18 @@
 #include <ATen/ops/addmm_native.h>
 #include <ATen/ops/baddbmm_native.h>
 #include <ATen/ops/bmm_native.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <ATen/ops/mm_native.h>
 #include <ATen/ops/mul.h>
 #include <ATen/ops/zeros.h>
 #endif
 
+#include <c10/util/complex.h>
 #include <c10/util/env.h>
 #include <c10/util/safe_conv.h>
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -101,15 +105,47 @@ std::optional<GemvConfig> normalize_gemv_config(GemvConfig config,
                                                 c10::ScalarType dt,
                                                 bool use_t,
                                                 bool matrix_contiguous,
-                                                int64_t align) {
+                                                bool idx64,
+                                                int64_t align,
+                                                int64_t vec_xs,
+                                                int64_t vec_offset) {
+  const int vec16 = static_cast<int>(16 / c10::elementSize(dt));
   if (config.kernel == GemvKernel::T2D) {
-    const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-    if (!use_t || !matrix_contiguous || (align & (t2d_vec - 1))) {
+    if (!use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1))) {
       return std::nullopt;
     }
     return config;
   }
+  if (config.kernel == GemvKernel::NtSk) {
+    if (use_t || !matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      return std::nullopt;
+    }
+    return config;
+  }
+  if (!use_t && config.kernel == GemvKernel::Standard && (config.nsimd == 1 || config.nsimd == 2)) {
+    if (!matrix_contiguous || idx64 || (align & (vec16 - 1)) || vec_xs != 1 || (vec_offset & (vec16 - 1))) {
+      config.nsimd = 4;
+    } else {
+      return config;
+    }
+  }
+  if (use_t && config.kernel == GemvKernel::Standard && config.vec > 2 &&
+      (!matrix_contiguous || idx64 || (align & (config.vec - 1)))) {
+    config.vec = 2;
+  }
   return GemvPolicy::clamp_vec(config, align);
+}
+
+// gemv_nt over the rows of A on Apple7 and Apple8: 4 simdgroups, 8-byte loads
+// (4-byte for 8 rows).
+GemvConfig gemv_nt_rows_config(int64_t rows) {
+  return GemvConfig{4, rows > 4 ? 2 : 4};
+}
+
+constexpr int64_t kGemvRowsMin = 2, kGemvRowsMax = 4;
+
+int64_t gemv_kernel_rows(int64_t rows) {
+  return std::max<int64_t>(kGemvRowsMin, std::bit_ceil(static_cast<uint64_t>(rows)));
 }
 
 std::string gemv_kernel_name(c10::ScalarType dt,
@@ -119,25 +155,33 @@ std::string gemv_kernel_name(c10::ScalarType dt,
                              bool matrix_contiguous,
                              bool idx64,
                              int64_t vec_xs,
-                             int64_t vec_offset) {
+                             int64_t vec_offset,
+                             int64_t rows = 1,
+                             int64_t vec_rs = 0) {
   using namespace std::string_view_literals;
 
   const auto dt_str = scalarToMetalTypeString(dt);
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
-  // Vectorized x loads need x unit-stride and VEC-aligned (nt only).
-  const bool xc = !use_t && config.vec > 1 && vec_xs == 1 && (vec_offset % config.vec) == 0;
+  // Vectorized x loads need x unit-stride and VEC-aligned (nt only), its rows
+  // too when there are several.
+  const bool xc =
+      !use_t && config.vec > 1 && vec_xs == 1 && (vec_offset % config.vec) == 0 && (vec_rs % config.vec) == 0;
   const auto epi_str = epi == GemmEpilogue::Bias ? "ab" : "none";
   const auto matrix_str = matrix_contiguous ? "" : "_strided";
   const auto idx_str = idx64 ? "_i64" : "";
   const auto x_str = xc ? "xc"sv : "xs"sv;
+  const auto rows_str = rows > 1 ? fmt::format("_r{}", use_t ? gemv_kernel_rows(rows) : (rows > 4 ? 8 : 4)) : "";
   if (use_t2d) {
-    return fmt::format("gemv_t2d_{}_{}_{}_{}", dt_str, config.nsimd, config.kq, epi_str);
+    return fmt::format("gemv_t2d_{}_{}_{}_{}{}", dt_str, config.nsimd, config.kq, epi_str, rows_str);
+  }
+  if (!use_t && config.kernel == GemvKernel::NtSk) {
+    return fmt::format("gemv_nt_sk_{}_{}_{}", dt_str, config.nsimd, epi_str);
   }
   if (use_t) {
     return fmt::format("gemv_t_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, matrix_str, idx_str);
   }
   return fmt::format(
-      "gemv_nt_{}_{}_{}_{}_{}{}{}", dt_str, config.nsimd, config.vec, epi_str, x_str, matrix_str, idx_str);
+      "gemv_nt_{}_{}_{}_{}_{}{}{}{}", dt_str, config.nsimd, config.vec, epi_str, x_str, matrix_str, idx_str, rows_str);
 }
 
 GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
@@ -148,13 +192,16 @@ GemvLaunch prepare_gemv_launch(c10::ScalarType dt,
                                bool idx64,
                                int64_t outlen,
                                int64_t vec_xs,
-                               int64_t vec_offset) {
+                               int64_t vec_offset,
+                               int64_t rows = 1,
+                               int64_t vec_rs = 0) {
   const bool use_t2d = use_t && config.kernel == GemvKernel::T2D;
-  auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset);
+  auto kernel = gemv_kernel_name(dt, config, epi, use_t, matrix_contiguous, idx64, vec_xs, vec_offset, rows, vec_rs);
   const int t2d_vec = static_cast<int>(16 / c10::elementSize(dt));
-  const int64_t rows_per_tg = use_t2d ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
-      : use_t                         ? c10::metal::simdgroup_size * config.vec
-                                      : config.nsimd;
+  const int64_t rows_per_tg = use_t2d               ? (c10::metal::simdgroup_size / config.kq) * t2d_vec
+      : !use_t && config.kernel == GemvKernel::NtSk ? 1
+      : use_t                                       ? c10::metal::simdgroup_size * config.vec
+                                                    : config.nsimd;
   auto pso = lib.getPipelineStateForFunc(kernel);
   return {std::move(kernel),
           pso,
@@ -179,8 +226,7 @@ void encode_gemv_launch(at::mps::MPSStream* stream,
   getMPSProfiler().endProfileKernel(launch.pso, stream);
 }
 
-// Rank-1 GEMV launch. Matrix orientation selects gemv_t vs gemv_nt; one
-// GemvDims packing handles all four mat/vec layouts.
+// Rank-1 GEMV launch (or over 2 to 8 rows of A when rows > 1).
 void dispatch_gemv(const Tensor& A,
                    const Tensor& B,
                    const Tensor& out,
@@ -192,12 +238,12 @@ void dispatch_gemv(const Tensor& A,
                    const GemvPolicy& policy,
                    bool m_is_one,
                    int64_t outlen,
-                   bool idx64) {
+                   bool idx64,
+                   int64_t rows = 1) {
   const auto dt = out.scalar_type();
   constexpr int64_t r = 0, c = 1;
   const auto K = A.size(1);
 
-  // gemv_t when the output runs along the matrix's columns; else gemv_nt.
   const bool gemv_use_t = m_is_one ? !matrix.transposed : matrix.transposed;
   const bool matrix_contiguous = matrix.stride == 1;
   const int64_t align = matrix_contiguous ? matrix.ld | matrix.tensor.storage_offset() : 0;
@@ -215,7 +261,6 @@ void dispatch_gemv(const Tensor& A,
     expanded_bias = matrix.tensor; // dummy binding for buffer(4); never dereferenced
   }
 
-  // gemv_t indexes bias at (0,n); gemv_nt indexes it at (row,0).
   GemvDims dims;
   dims.n = outlen;
   dims.K = K;
@@ -224,29 +269,34 @@ void dispatch_gemv(const Tensor& A,
   dims.xs = vec_xs;
   dims.bias_r = gemv_use_t ? 0 : out_stride;
   dims.bias_c = gemv_use_t ? out_stride : 0;
+  dims.rows = rows;
+  dims.xr = rows > 1 ? A.stride(r) : 0;
+  dims.yr = rows > 1 ? out.stride(r) : 0;
+  dims.bias_t = rows > 1 && epi == GemmEpilogue::Bias ? expanded_bias.stride(r) : 0;
   const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
 
   GemvConfig config;
-  if (idx64) {
-    // Offsets overflow int32: such operands are DRAM-bound, so skip the
-    // policy and use the fixed configs the _i64 variants are built at.
+  if (rows > 1) {
+    config = gemv_use_t ? policy.pick_t_rows(dt) : gemv_nt_rows_config(rows);
+  } else if (idx64) {
     config = gemv_use_t ? GemvConfig{16, 2} : GemvConfig{8, dt == at::kFloat ? 4 : 8};
   } else {
     config = gemv_use_t ? policy.pick_t(dt, outlen, K, align) : policy.pick_nt(dt, outlen, K, align);
   }
-  // T2D loads a full 16 bytes per lane; misaligned matrices fall back to the
-  // scalar-column standard kernel.
-  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, align);
+  auto normalized = normalize_gemv_config(config, dt, gemv_use_t, matrix_contiguous, idx64, align, vec_xs, vec_offset);
   if (normalized.has_value()) {
     config = *normalized;
-  } else {
+  } else if (gemv_use_t) {
     config.kernel = GemvKernel::Standard;
     config.vec = matrix_contiguous ? 1 : 2;
+  } else {
+    const GemvTuning t = gemv_tuning(dt);
+    config = GemvPolicy::clamp_vec({t.nt_nsimd_lo, t.nt_vec}, align);
   }
 
   auto stream = getCurrentMPSStream();
-  const auto launch =
-      prepare_gemv_launch(dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset);
+  const auto launch = prepare_gemv_launch(
+      dt, config, epi, gemv_use_t, matrix_contiguous, idx64, outlen, vec_xs, vec_offset, rows, dims.xr);
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       encode_gemv_launch(stream, launch, matrix.tensor, vvec, out, dims, expanded_bias, alpha_beta);
@@ -254,9 +304,56 @@ void dispatch_gemv(const Tensor& A,
   });
 }
 
-// Rank-1 GEMV gate for mm/addmm: dispatch when out is rank-1 (M==1 xor N==1)
-// and unit-stride along its length, otherwise return false to fall back to MPSGraph
-// A=(M,K), B=(K,N).
+constexpr int kGemvRowsSimdgroups = 4;
+constexpr int64_t kGemvRowsLoadBytes = 16;
+
+void dispatch_gemv_rows(const Tensor& A,
+                        const Tensor& out,
+                        const std::optional<Tensor>& bias,
+                        const ResolvedMatrix& matrix,
+                        const Scalar& alpha,
+                        const Scalar& beta,
+                        GemmEpilogue epi) {
+  const auto dt = out.scalar_type();
+  const int64_t rows = A.size(0), K = A.size(1), N = out.size(1);
+  Tensor expanded_bias = matrix.tensor; // dummy binding for buffer(4); never dereferenced
+  if (epi == GemmEpilogue::Bias) {
+    TORCH_INTERNAL_ASSERT(bias.has_value());
+    expanded_bias = bias->expand_as(out);
+  }
+  const GemvDims dims{.n = N,
+                      .K = K,
+                      .ld = matrix.ld,
+                      .ms = 1,
+                      .xs = 1,
+                      .bias_r = epi == GemmEpilogue::Bias ? expanded_bias.stride(1) : 0,
+                      .bias_c = 0,
+                      .rows = rows,
+                      .xr = A.stride(0),
+                      .yr = out.stride(0),
+                      .bias_t = epi == GemmEpilogue::Bias ? expanded_bias.stride(0) : 0};
+  const std::array<float, 2> alpha_beta = {static_cast<float>(alpha.toDouble()), static_cast<float>(beta.toDouble())};
+  const auto name = fmt::format("gemv_rows_{}_{}_{}_{}",
+                                scalarToMetalTypeString(dt),
+                                kGemvRowsSimdgroups,
+                                gemv_kernel_rows(rows),
+                                epi == GemmEpilogue::Bias ? "ab" : "none");
+  const auto pso = lib.getPipelineStateForFunc(name);
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(pso, "gemm_gemv/" + name, {matrix.tensor, A}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, matrix.tensor, A, out, dims, expanded_bias, alpha_beta);
+      [enc dispatchThreadgroups:MTLSizeMake(at::ceil_div(N, int64_t{kGemvRowsCols}), 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kGemvRowsSimdgroups * c10::metal::simdgroup_size, 1, 1)];
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+}
+
+// Rank-1 and few-row GEMV gate for mm/addmm. A=(M,K), B=(K,N).
 bool try_mps_gemv(const Tensor& A,
                   const Tensor& B,
                   const Tensor& out,
@@ -271,21 +368,38 @@ bool try_mps_gemv(const Tensor& A,
   const auto M = A.size(0);
   const auto N = B.size(1);
   const auto K = A.size(1);
-  if (M != 1 && N != 1) {
+  static const bool apple9 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
+  const bool rows_nt = M >= kGemvRowsMin && M <= kGemvRows && N != 1 && K >= 16 &&
+      (apple9 ? M <= kGemvRowsMax : dtype != at::kFloat && (M <= 4 || dtype == at::kBFloat16));
+  const bool rows_t = M >= kGemvRowsMin && M <= kGemvRowsMax && N != 1 && K >= 16;
+  if (M != 1 && N != 1 && !rows_nt && !rows_t) {
     return false;
   }
-  const auto m_is_one = (M == 1);
+  const auto m_is_one = M == 1 || rows_nt || rows_t;
   const auto outlen = m_is_one ? N : M;
-  // Output must be unit-stride along its length for the flat store.
   const auto out_unit = m_is_one ? (out.stride(1) == 1) : (out.stride(0) == 1);
   if (!out_unit) {
     return false;
   }
   const auto matrix = resolve_matrix(m_is_one ? B : A);
-  // Dispatch 64-bit-index variants when numel or storage offsets exceed int32.
   const bool idx64 = !offsetsFitIn<int32_t>(A, B, out) || (bias.has_value() && !offsetsFitIn<int32_t>(*bias));
+  const bool rows = M != 1 && m_is_one;
+  const int64_t rows_vec =
+      apple9 || !matrix.transposed ? kGemvRowsLoadBytes / c10::elementSize(dtype) : gemv_nt_rows_config(M).vec;
+  if (rows &&
+      ((matrix.transposed ? !rows_nt : !rows_t) || matrix.stride != 1 ||
+       (matrix.ld | matrix.tensor.storage_offset()) % rows_vec != 0 || idx64)) {
+    return false;
+  }
+  if (rows && matrix.transposed && apple9) {
+    if (A.stride(1) != 1 || (A.stride(0) | A.storage_offset()) % rows_vec != 0) {
+      return false;
+    }
+    dispatch_gemv_rows(A, out, bias, matrix, alpha, beta, epi);
+    return true;
+  }
   const GemvPolicy policy = GemvPolicy::current();
-  dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64);
+  dispatch_gemv(A, B, out, bias, matrix, alpha, beta, epi, policy, m_is_one, outlen, idx64, rows ? M : 1);
   return true;
 }
 
@@ -355,9 +469,9 @@ Tensor& int_mm_out_mps_impl(const Tensor& self, const Tensor& mat2, Tensor& resu
               func_name,
               ": MPS does not support output of size ",
               result.sizes());
-  const auto m = c10::safe_conv<uint32_t>(self.size(0), "uint32_t");
-  const auto k = c10::safe_conv<uint32_t>(self.size(1), "uint32_t");
-  const auto n = c10::safe_conv<uint32_t>(mat2.size(1), "uint32_t");
+  const auto m = c10::safe_conv<uint32_t>(self.size(0), "self.size(0)");
+  const auto k = c10::safe_conv<uint32_t>(self.size(1), "self.size(1)");
+  const auto n = c10::safe_conv<uint32_t>(mat2.size(1), "mat2.size(1)");
   constexpr const char* mpp_kernel = "int_mm_mpp_64_64_4";
   // MPP integer matmul requires operands with matching signedness, while _int_mm permits uint8 only for self.
   const bool use_mpp = self.scalar_type() == at::kChar && self.stride(1) == 1 && mat2.stride(1) == 1 &&
@@ -634,6 +748,291 @@ bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output)
       other.size(1) >= min_matrix_dim;
 }
 
+// Row- or column-major storage of a 2-D or batched operand: its leading
+// stride, storage rows per batch plane (0 when the batch shares one plane)
+// and whether its rows start 16-byte aligned.
+struct GemmOperand {
+  bool trans;
+  int64_t ld, plane_rows;
+  bool aligned;
+};
+
+std::optional<GemmOperand> resolve_gemm_operand(const Tensor& t, bool batched) {
+  const int64_t rows = t.size(-2), cols = t.size(-1), rs = t.stride(-2), cs = t.stride(-1);
+  const bool row_major = (cs == 1 || cols == 1) && (rs >= cols || rows == 1);
+  const bool col_major = (rs == 1 || rows == 1) && (cs >= rows || cols == 1);
+  const int64_t plane = batched && t.size(0) > 1 ? t.stride(0) : 0;
+  const auto single_ld = [&](int64_t stride, int64_t extent) {
+    return stride < extent || (plane != 0 && plane % stride != 0) ? extent : stride;
+  };
+  const int64_t ld = row_major ? (rows == 1 ? single_ld(rs, cols) : rs) : (cols == 1 ? single_ld(cs, rows) : cs);
+  if ((!row_major && !col_major) || plane % ld) {
+    return std::nullopt;
+  }
+  const int64_t align = 16 / t.element_size();
+  return GemmOperand{!row_major, ld, plane / ld, ((ld | plane | t.storage_offset()) % align) == 0};
+}
+
+std::string mpp_gemm_kernel_name(const MppGemmPlan& plan, const std::string& type, bool trans_a, bool trans_b) {
+  using namespace std::string_view_literals;
+  const auto variant = plan.kernel == MppGemmKernel::Stepped ? "stepped"sv
+      : plan.kernel == MppGemmKernel::WholeK                 ? "whole_k"sv
+      : plan.kernel == MppGemmKernel::Coop                   ? "coop"sv
+                                                             : "staged"sv;
+  auto name = fmt::format("mpp_gemm_{}_{}_{:d}{:d}_{}_{}", variant, type, trans_a, trans_b, plan.tm, plan.tn);
+  if (plan.kernel == MppGemmKernel::Stepped || plan.kernel == MppGemmKernel::Coop) {
+    name += fmt::format("_{}", plan.kc);
+  }
+  return name;
+}
+
+constexpr NSUInteger kElementRowsPerThreadgroup = 4;
+
+MTLSize element_threadgroup() {
+  return MTLSizeMake(c10::metal::simdgroup_size, kElementRowsPerThreadgroup, 1);
+}
+
+MTLSize element_threadgroups(int64_t cols, int64_t rows, int64_t planes) {
+  return MTLSizeMake(at::ceil_div(cols, int64_t{c10::metal::simdgroup_size}),
+                     at::ceil_div(rows, int64_t{kElementRowsPerThreadgroup}),
+                     planes);
+}
+
+void set_operands(MppGemmParams& p,
+                  const Tensor& A,
+                  const Tensor& B,
+                  const Tensor& out,
+                  const Tensor& bias,
+                  float alpha,
+                  float beta,
+                  const GemmOperand& a,
+                  const GemmOperand& b,
+                  bool sum) {
+  const bool batched = A.dim() == 3;
+  p.M = out.size(-2), p.N = out.size(-1), p.K = A.size(-1);
+  p.lda = a.ld, p.ldb = b.ld, p.ldc = p.M > 1 ? out.stride(-2) : p.N;
+  p.a_plane_rows = a.plane_rows, p.b_plane_rows = b.plane_rows;
+  p.c_plane = batched && !sum ? out.stride(0) : 0, p.bias_plane = batched && !sum ? bias.stride(0) : 0;
+  p.bias_rs = p.M > 1 ? bias.stride(-2) : 0, p.bias_cs = p.N > 1 ? bias.stride(-1) : 0;
+  p.alpha = alpha, p.beta = beta, p.bias_is_c = beta != 0.0f && bias.is_alias_of(out);
+  p.c_aligned = (((p.M > 1 ? p.ldc : 0) | p.c_plane | out.storage_offset()) % (16 / out.element_size())) == 0;
+}
+
+void encode_mpp_gemm_small_k(const Tensor& A,
+                             const Tensor& B,
+                             const Tensor& out,
+                             const Tensor& bias,
+                             float alpha,
+                             float beta,
+                             const GemmOperand& a,
+                             const GemmOperand& b,
+                             bool sum) {
+  const int64_t batch = A.dim() == 3 ? A.size(0) : 1;
+  MppGemmParams p{};
+  set_operands(p, A, B, out, bias, alpha, beta, a, b, sum);
+  p.splits = sum ? batch : 1;
+  const auto name = fmt::format("mpp_gemm_small_k_{}_{}{}", scalarToMetalTypeString(out), int(a.trans), int(b.trans));
+  const auto pso = lib.getPipelineStateForFunc(name);
+  const int64_t strip = kMppGemmRowStoreBytes / out.element_size();
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(pso, name, {A, B}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, A, B, out, p, bias);
+      [enc dispatchThreadgroups:element_threadgroups(at::ceil_div(int64_t{p.N}, strip),
+                                                     at::ceil_div(int64_t{p.M}, int64_t{kMppGemmSmallKRows}),
+                                                     sum ? 1 : batch)
+          threadsPerThreadgroup:element_threadgroup()];
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+}
+
+void encode_mpp_gemm(const Tensor& A,
+                     const Tensor& B,
+                     const Tensor& out,
+                     const Tensor& bias,
+                     float alpha,
+                     float beta,
+                     const GemmOperand& a,
+                     const GemmOperand& b,
+                     bool sum) {
+  const auto dt = out.scalar_type();
+  const bool batched = A.dim() == 3;
+  const int64_t M = out.size(-2), N = out.size(-1), K = A.size(-1), batch = batched ? A.size(0) : 1;
+  const int64_t ldc = M > 1 ? out.stride(-2) : 0, c_plane = batched && !sum ? out.stride(0) : 0;
+  const bool c_aligned = ((ldc | c_plane | out.storage_offset()) % (16 / out.element_size())) == 0;
+  const int aligned = int(a.aligned) | int(b.aligned) << 1 | int(c_aligned) << 2;
+  const bool runs_bias_ok = beta == 0.0f || (N > 1 && bias.stride(-1) == 1);
+  const MppGemmShape shape{.M = M,
+                           .N = N,
+                           .K = K,
+                           .batch = batch,
+                           .trans_a = a.trans,
+                           .trans_b = b.trans,
+                           .sum_batches = sum,
+                           .runs_bias_ok = runs_bias_ok,
+                           .direct_ok = alpha == 1.0f && beta == 0.0f,
+                           .dtype = dt};
+  const auto plan = mpp_gemm_plan(shape, aligned);
+  const auto type = scalarToMetalTypeString(dt);
+  const auto name = mpp_gemm_kernel_name(plan, type, a.trans, b.trans);
+  auto p = plan.params;
+  set_operands(p, A, B, out, bias, alpha, beta, a, b, sum);
+  const auto pso = lib.getPipelineStateForFunc(name, plan.spec.constants());
+  TORCH_INTERNAL_ASSERT(plan.threads <= static_cast<int64_t>(pso.maxTotalThreadsPerThreadgroup),
+                        name,
+                        " plans ",
+                        plan.threads,
+                        " threads per threadgroup, over the pipeline's ",
+                        pso.maxTotalThreadsPerThreadgroup);
+  const auto reduce = p.partials ? lib.getPipelineStateForFunc(fmt::format("mpp_gemm_reduce_{}", type)) : nil;
+  const auto partial = reduce ? at::empty({batch * p.splits, M, N}, out.options().dtype(kFloat)) : out;
+  auto r = p;
+  r.splits *= sum ? batch : 1;
+  const int64_t strip = kMppGemmRowStoreBytes / out.element_size();
+  auto stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      getMPSProfiler().beginProfileKernel(pso, name, {A, B}, stream);
+      auto enc = stream->commandEncoder();
+      [enc setComputePipelineState:pso];
+      mtl_setArgs(enc, A, B, out, partial, p, bias);
+      if (plan.tgmem_bytes > 0) {
+        [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(plan.grid[0], plan.grid[1], plan.grid[2])
+          threadsPerThreadgroup:MTLSizeMake(plan.threads, 1, 1)];
+      if (reduce) {
+        [enc setComputePipelineState:reduce];
+        mtl_setArgs(enc, partial, out, r, bias);
+        [enc dispatchThreadgroups:element_threadgroups(at::ceil_div(N, strip), M, sum ? 1 : batch)
+            threadsPerThreadgroup:element_threadgroup()];
+      }
+      getMPSProfiler().endProfileKernel(pso, stream);
+    }
+  });
+}
+
+enum class Halve { Batch, M, N, K };
+
+Halve halving_dim(const Tensor& A, const Tensor& B, const GemmOperand& a, const GemmOperand& b, int64_t batch) {
+  const int64_t M = A.size(-2), N = B.size(-1);
+  if (batch > 1) {
+    return Halve::Batch;
+  }
+  if (!offsetsFitIn<int32_t>(A)) {
+    return a.trans || M == 1 ? Halve::K : Halve::M;
+  }
+  if (!offsetsFitIn<int32_t>(B)) {
+    return b.trans && N > 1 ? Halve::N : Halve::K;
+  }
+  return M > 1 ? Halve::M : Halve::N;
+}
+
+constexpr int64_t kThinACopyRows = 32;
+constexpr int64_t kRowAlignBytes = 64;
+constexpr int64_t kRepackMinSide = 256;
+
+bool rows_aligned(const Tensor& t, const GemmOperand& op) {
+  const int64_t align = kRowAlignBytes / t.element_size();
+  return (op.ld | t.storage_offset() | (op.plane_rows * op.ld)) % align == 0;
+}
+
+Tensor repacked(const Tensor& t, const GemmOperand& op) {
+  if (t.dim() == 3 && op.plane_rows == 0 && t.size(0) > 1) {
+    return repacked(t[0], op).expand_as(t);
+  }
+  const int64_t line = kRowAlignBytes / t.element_size();
+  const auto src = op.trans ? t.mT() : t;
+  auto sizes = src.sizes().vec();
+  const int64_t cols = sizes.back();
+  sizes.back() = at::ceil_div(cols, line) * line;
+  const auto dst = at::empty(sizes, t.options()).narrow(-1, 0, cols);
+  dst.copy_(src);
+  return op.trans ? dst.mT() : dst;
+}
+
+bool try_mpp_gemm(const Tensor& A,
+                  const Tensor& B,
+                  const Tensor& out,
+                  const Tensor& bias = {},
+                  const Scalar& alpha = 1,
+                  const Scalar& beta = 0) {
+  if (!has_mpp()) {
+    return false;
+  }
+  const auto dt = out.scalar_type();
+  if (!supportedFloatingType(dt) || A.scalar_type() != dt || B.scalar_type() != dt) {
+    return false;
+  }
+  const bool batched = A.dim() == 3, sum = batched && out.dim() == 2;
+  const bool add = bias.defined() && beta.toDouble() != 0;
+  const int64_t M = out.size(-2), N = out.size(-1), K = A.size(-1), batch = batched ? A.size(0) : 1;
+  static const bool tensor_units = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
+  const int64_t tile_store_bytes =
+      tensor_units && M > kMppGemmSmallKRows ? kMppGemmRunStoreBytes : kMppGemmRowStoreBytes;
+  const int64_t strip = kMppGemmRowStoreBytes / out.element_size();
+  const bool small_k = (sum ? batch : 1) * K * strip <= tile_store_bytes;
+  if (sum && batch > 1 && !small_k && K < 2 * N) {
+    return try_mpp_gemm(A.transpose(0, 1).reshape({M, -1}), B.reshape({-1, N}), out, bias, alpha, beta);
+  }
+  const auto bias_ = add ? bias.expand_as(out) : out; // out stands in for a bias that is not read
+  const auto with_bias = [&](const Tensor& t) { return add ? t : Tensor(); };
+  if (out.stride(-1) != 1 && N > 1) {
+    if (M == 1 || out.stride(-2) == 1) {
+      return try_mpp_gemm(B.mT(), A.mT(), out.mT(), with_bias(bias_.mT()), alpha, beta);
+    }
+    const auto c = at::empty_like(out, MemoryFormat::Contiguous);
+    try_mpp_gemm(A, B, c, with_bias(bias_), alpha, beta);
+    out.copy_(c);
+    return true;
+  }
+  const auto a = resolve_gemm_operand(A, batched), b = resolve_gemm_operand(B, batched);
+  const bool copy_a = !a || (M <= kThinACopyRows && K % (16 / A.element_size()) == 0 && (a->trans || !a->aligned));
+  if (copy_a || !b) {
+    return try_mpp_gemm(
+        copy_a ? A.clone(MemoryFormat::Contiguous) : A, b ? B : B.contiguous(), out, with_bias(bias_), alpha, beta);
+  }
+  static const bool repacks = !at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_9_PLUS);
+  if (repacks && !small_k && M >= kRepackMinSide && N >= kRepackMinSide) {
+    const bool repack_a = a->trans && !rows_aligned(A, *a), repack_b = !b->trans && !rows_aligned(B, *b);
+    if (repack_a || repack_b) {
+      return try_mpp_gemm(
+          repack_a ? repacked(A, *a) : A, repack_b ? repacked(B, *b) : B, out, with_bias(bias_), alpha, beta);
+    }
+  }
+  if (!offsetsFitIn<int32_t>(A, B, out, bias_)) {
+    const Halve dim = halving_dim(A, B, *a, *b, batch);
+    if (dim == Halve::K || (dim == Halve::Batch && sum)) {
+      const int da = dim == Halve::K ? -1 : 0, db = dim == Halve::K ? -2 : 0;
+      const int64_t n = A.size(da), h = n / 2;
+      try_mpp_gemm(A.narrow(da, 0, h), B.narrow(db, 0, h), out, with_bias(bias_), alpha, beta);
+      return try_mpp_gemm(A.narrow(da, h, n - h), B.narrow(db, h, n - h), out, out, alpha, 1);
+    }
+    const int d = dim == Halve::Batch ? 0 : dim == Halve::M ? -2 : -1;
+    const int64_t n = out.size(d), h = n / 2;
+    for (const int64_t start : {int64_t{0}, h}) {
+      const int64_t len = start ? n - h : h;
+      try_mpp_gemm(dim == Halve::N ? A : A.narrow(d, start, len),
+                   dim == Halve::M ? B : B.narrow(d, start, len),
+                   out.narrow(d, start, len),
+                   with_bias(bias_.narrow(d, start, len)),
+                   alpha,
+                   beta);
+    }
+    return true;
+  }
+  if (small_k) {
+    encode_mpp_gemm_small_k(A, B, out, bias_, alpha.toFloat(), add ? beta.toFloat() : 0.0f, *a, *b, sum);
+    return true;
+  }
+  encode_mpp_gemm(A, B, out, bias_, alpha.toFloat(), add ? beta.toFloat() : 0.0f, *a, *b, sum);
+  return true;
+}
+
 } // anonymous namespace
 
 void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
@@ -655,18 +1054,13 @@ void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
     out.zero_();
     return;
   }
+  if (try_mpp_gemm(a, b, out)) {
+    return;
+  }
   const auto params = matmul_params<uint64_t>(a, b, out);
   const auto bm = matmul_tile_rows(params.m);
-  const bool use_mpp = has_mpp() && params.out_stride_n == 1 && (params.a_stride_m == 1 || params.a_stride_k == 1) &&
-      (params.b_stride_k == 1 || params.b_stride_n == 1) && matmul_mpp_indices_fit(params, bm, kMatmulTileN);
-  const bool use_u32 = !use_mpp && offsetsFitIn<int32_t>(a, b, out);
-  const auto dtype = scalarToMetalTypeString(out);
-  const auto name = use_mpp ? fmt::format("matmul_mpp_{}{}_{}_bm{}",
-                                          params.a_stride_k == 1 ? 'n' : 't',
-                                          params.b_stride_k == 1 ? 't' : 'n',
-                                          dtype,
-                                          bm)
-                            : fmt::format("matmul_simd_{}_bm{}{}", dtype, bm, mtlIdxSuffix(use_u32));
+  const bool use_u32 = offsetsFitIn<int32_t>(a, b, out);
+  const auto name = fmt::format("matmul_simd_{}_bm{}{}", scalarToMetalTypeString(out), bm, mtlIdxSuffix(use_u32));
   const auto pso = lib.getPipelineStateForFunc(name);
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -689,6 +1083,16 @@ void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
   });
 }
 
+void check_matmul_dtype(ScalarType dtype, std::string_view op_name) {
+  TORCH_CHECK_NOT_IMPLEMENTED(
+      supportedFloatingOrComplexType(dtype) || (isIntegralType(dtype, false) && !isBarebonesUnsignedType(dtype)),
+      "\"",
+      op_name,
+      "\" not implemented for '",
+      dtype,
+      "'");
+}
+
 static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& output) {
   using namespace mps;
   using CachedGraph = MPSBinaryCachedGraph;
@@ -709,6 +1113,7 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
   if (output.numel() == 0 || self.size(1) == 0) {
     return output.zero_();
   }
+  check_matmul_dtype(self.scalar_type(), "mm");
 
   // Rank-1 (M==1 xor N==1): route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
@@ -775,9 +1180,6 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
   TORCH_CHECK(batch2.is_mps());
   TORCH_CHECK(result.is_mps());
 
-  TORCH_CHECK(supportedFloatingOrComplexType(batch1) || c10::isIntegralType(batch1.scalar_type(), true),
-              "MPS device does not support addbmm or baddbmm for this input type");
-
   // Reject what the reference rejects; MPSGraph would abort rather than raise. baddbmm is already
   // covered by its meta function.
   TORCH_CHECK(batch1.scalar_type() == batch2.scalar_type(),
@@ -832,6 +1234,15 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
       at::mul_out(result, input, wrapped_scalar_tensor(beta));
     }
     return result;
+  }
+  check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
+
+  if (batch1.size(0) == 1) {
+    const auto out_2d = opType == BADDBMM_OP_TYPE ? result[0] : result;
+    const auto bias_2d = opType == BADDBMM_OP_TYPE ? input.expand_as(result)[0] : input;
+    if (try_mps_gemv(batch1[0], batch2[0], out_2d, bias_2d, alpha, beta, GemmEpilogue::Bias)) {
+      return result;
+    }
   }
 
   // Use Metal kernels for integer and complex types
@@ -956,6 +1367,7 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
     }
     return output;
   }
+  check_matmul_dtype(self.scalar_type(), "addmm");
 
   // Rank-1 (M==1 xor N==1): route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
@@ -1174,6 +1586,11 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
 
   if (batch1.numel() == 0 || batch2.numel() == 0) {
     result.zero_();
+    return result;
+  }
+  check_matmul_dtype(batch1.scalar_type(), "bmm");
+
+  if (batch1.size(0) == 1 && try_mps_gemv(batch1[0], batch2[0], result[0], std::nullopt, 1, 0, GemmEpilogue::None)) {
     return result;
   }
 
