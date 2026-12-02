@@ -102,6 +102,7 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
+    unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
     VariableTracker,
@@ -890,6 +891,9 @@ class UserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -928,14 +932,14 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # Mirrors func_descr_get which calls PyMethod_New to bind
         # the function to an instance, and returns the function itself when
         # there is no instance.
         # https://github.com/python/cpython/blob/3.13/Objects/funcobject.c#L1119
-        if obj.is_constant_none():
+        if obj is None:
             return self
         source = obj.source and AttrSource(obj.source, self.fn.__name__)
         return UserMethodVariable(self, obj, source=source)
@@ -2110,6 +2114,17 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             )
             if reconstructed is not None:
                 return reconstructed
+        if isinstance(self.im_func, FunctionWrapperVariable):
+            # E.g. a classmethod over a torch.compile-wrapped function: binding
+            # it puts the wrapper here, and the inlining below needs has_self,
+            # which FunctionWrapperVariable does not implement. Graph break
+            # instead of failing inside Dynamo.
+            unimplemented(
+                gb_type="Call to a wrapped bound method",
+                context=f"{self.im_func}",
+                explanation="Dynamo does not support calling this wrapped bound method.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
         # method_call calls im_func with im_self prepended. Inline this VT
         # rather than im_func so a nested graph break resumes the bound method;
         # self_args() supplies im_self.
@@ -2119,7 +2134,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def tp_descr_get_impl(
         self,
         tx: "InstructionTranslatorBase",
-        obj: VariableTracker,
+        obj: VariableTracker | None,
         owner: VariableTracker,
     ) -> VariableTracker:
         # method_descr_get: a bound method does not re-bind. Only reached where
@@ -2458,6 +2473,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             getset_set("__module__"),
         ),
         "__closure__": Member(_get_closure, readonly_setter),
+        # func_memberlist marks these READONLY; reads keep the existing path.
+        "__globals__": Member(unmodeled_get, readonly_setter),
+        "__builtins__": Member(unmodeled_get, readonly_setter),
     }
 
     tp_getset = {
@@ -2875,7 +2893,13 @@ class SkipFunctionVariable(VariableTracker):
         source = self.get_source()
         if source is not None:
             install_guard(
-                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name))
+                source.make_guard(functools.partial(GuardBuilder.HASATTR, attr=name)),
+                recompile_hint=(
+                    f"Dynamo traced a lookup for attribute {name!r} on function "
+                    f"{self.value.__qualname__!r} while that attribute was missing. "
+                    "The compiled trace assumes this attribute remains absent; "
+                    "adding it could change the lookup's result."
+                ),
             )
         msg = f"'{type(self.value).__name__}' object has no attribute '{name}'"
         raise_observed_exception(
