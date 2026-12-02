@@ -204,6 +204,8 @@ namespace {
     template <typename T>
     class VecConvertTestsReducedFloat : public ::testing::Test {};
     template <typename T>
+    class VecConvertTests8Bit : public ::testing::Test {};
+    template <typename T>
     class VecMaskTests : public ::testing::Test {};
     using RealFloatTestedTypes = ::testing::Types<vfloat, vdouble>;
     using RealFloatReducedFloatTestedTypes = ::testing::Types<vfloat, vdouble, vBFloat16, vHalf>;
@@ -263,6 +265,8 @@ namespace {
     TYPED_TEST_SUITE(FunctionalTestsReducedFloat, ReducedFloatTestedTypes);
     TYPED_TEST_SUITE(VecConvertTests, RealFloatIntTestedTypes);
     TYPED_TEST_SUITE(VecConvertTestsReducedFloat, ReducedFloatTestedTypes);
+    using Int8TestedTypes = ::testing::Types<VecType<int8_t>, VecType<uint8_t>>;
+    TYPED_TEST_SUITE(VecConvertTests8Bit, Int8TestedTypes);
     TYPED_TEST_SUITE(VecMaskTests, RealFloatIntTestedTypes);
     TYPED_TEST(Memory, UnAlignedLoadStore) {
         using vec = TypeParam;
@@ -2658,6 +2662,28 @@ namespace {
           << "Failure Details:nTest Seed to reproduce: " << seed
           << " x[" << i << "]=" << x[i] << " dst_t=" << dst_t_name;
       }
+    }
+    template <typename vec, int dst_n>
+    void test_convert_8bit_to_float() {
+      using src_t = ValueType<vec>;
+      using dst_vec = at::vec::VectorizedN<float, dst_n>;
+      constexpr int max_value = std::numeric_limits<src_t>::max();
+      CACHE_ALIGN src_t input[vec::size()];
+      CACHE_ALIGN float actual[dst_vec::size()];
+      for (int base = std::numeric_limits<src_t>::min(); base <= max_value; base += dst_vec::size()) {
+        for (const auto i : c10::irange(vec::size())) {
+          input[i] = static_cast<src_t>(std::min(base + i, max_value));
+        }
+        const auto source = at::vec::VectorizedN<src_t, 1>(vec::loadu(input));
+        at::vec::convert<float, dst_n, src_t, 1>(source).store(actual);
+        for (const auto i : c10::irange(dst_vec::size())) {
+          ASSERT_EQ(actual[i], static_cast<float>(input[i])) << "base=" << base << " lane=" << i;
+        }
+      }
+    }
+    TYPED_TEST(VecConvertTests8Bit, ToFloat) {
+      test_convert_8bit_to_float<TypeParam, 1>();
+      test_convert_8bit_to_float<TypeParam, 2>();
     }
     TYPED_TEST(VecConvertTests, Convert) {
       using vec = TypeParam;
