@@ -2986,6 +2986,24 @@ class TestOptimRenewed(TestCase):
         )
 
 
+class TestLBFGSNonContiguousGrads(TestCase):
+    def test_channels_last_grads(self):
+        # channels-last params produce non-contiguous grads; the flat-grad
+        # gather must tolerate them (reshape instead of view)
+        conv = torch.nn.Conv2d(4, 4, 3).to(memory_format=torch.channels_last)
+        x = torch.randn(2, 4, 8, 8).to(memory_format=torch.channels_last)
+        opt = torch.optim.LBFGS(conv.parameters(), lr=1.0, max_iter=2)
+
+        def closure():
+            opt.zero_grad()
+            loss = conv(x).sum()
+            loss.backward()
+            return loss
+
+        final_loss = opt.step(closure)
+        self.assertTrue(torch.isfinite(final_loss))
+
+
 class TestOptimizerLoadStateDictContext(TestCase):
     hw_classification = HardwareClassification.GENERIC
 

@@ -262,7 +262,9 @@ class LBFGS(Optimizer):
             elif p.grad.is_sparse:
                 view = p.grad.to_dense().view(-1)
             else:
-                view = p.grad.view(-1)
+                # grads of channels-last / otherwise non-contiguous params
+                # cannot be viewed; reshape copies when needed
+                view = p.grad.reshape(-1)
             if torch.is_complex(view):
                 view = torch.view_as_real(view).view(-1)
             views.append(view)
