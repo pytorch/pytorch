@@ -31,7 +31,10 @@ from torch.distributed.pipelining._utils import (
     InferenceMode,
     PipeliningMetadataError,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    instantiate_parametrized_tests,
+)
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
