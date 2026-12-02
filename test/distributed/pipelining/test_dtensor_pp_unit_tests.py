@@ -82,7 +82,7 @@ class DTensorPPTestBase(MultiProcContinuousTest):
     # on this base leaves it inherited, so cls refers to the generated
     # device-specific test class when called.
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return dist.get_default_backend_for_device(cls.device_type)
 
     def _rank_device(self, device: str) -> torch.device:
