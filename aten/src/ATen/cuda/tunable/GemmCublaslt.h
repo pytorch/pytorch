@@ -25,7 +25,7 @@
 
 namespace at::cuda::tunable {
 
-namespace {
+namespace detail {
 
 template <typename T>
 int64_t CublasltBatchCount(const GemmParams<T>* /*params*/) {
@@ -944,7 +944,7 @@ GetCublasltHeuristicCandidates(const ProblemT& problem) {
   return ret;
 }
 
-} // anonymous namespace
+} // namespace detail
 
 template <typename ParamsT, typename ProblemFactory>
 class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
@@ -962,11 +962,11 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
     std::vector<std::string> candidate_names{"Default"};
     auto problem = problem_factory_(params);
-    for (auto&& [name, config] : GetCublasltHeuristicCandidates(problem)) {
+    for (auto&& [name, config] : detail::GetCublasltHeuristicCandidates(problem)) {
       if (!this->HasOp(name)) {
         this->RegisterOp(
             name,
-            std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(
+            std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(
                 name, config));
       }
       candidate_names.emplace_back(std::move(name));
@@ -991,12 +991,12 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
     if (this->HasOp(name)) {
       return true;
     }
-    if (!CublasltAlgoConfigFromName(name).has_value()) {
+    if (!detail::CublasltAlgoConfigFromName(name).has_value()) {
       return false;
     }
     this->RegisterOp(
         name,
-        std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
+        std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
     return true;
   }
 
@@ -1011,13 +1011,13 @@ template <typename T, typename ParamsT>
 class CublasltGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltStandardGemmProblemFactory<T>> {};
+          detail::CublasltStandardGemmProblemFactory<T>> {};
 
 template <typename AT, typename BT, typename CT, typename ParamsT>
 class CublasltScaledGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltScaledGemmProblemFactory<CT>> {};
+          detail::CublasltScaledGemmProblemFactory<CT>> {};
 
 } // namespace at::cuda::tunable
 
