@@ -9,6 +9,7 @@ namespace at::native::mps {
 enum class GemvKernel {
   Standard,
   T2D, // 2D lane layout, 16-byte loads; vec is implied, kq = k-sublanes
+  NtSk, // interleaved K-split NT with 16-byte loads, 1 row per threadgroup
 };
 
 struct GemvConfig {
@@ -38,8 +39,7 @@ struct GemvTuning {
 GemvTuning gemv_tuning(c10::ScalarType dt);
 
 // One shape-based launch heuristic shared by every GPU generation; only the
-// device core count scales the occupancy targets. Per-device peak is deferred
-// to an opt-in autotuner (follow-up).
+// device core count scales the occupancy targets.
 class GemvPolicy {
  public:
   explicit GemvPolicy(uint32_t cores);
@@ -56,6 +56,8 @@ class GemvPolicy {
       int64_t outlen,
       int64_t K,
       int64_t align) const;
+  // gemv_t2d over a few rows of x: its 16-byte loads of B feed every row.
+  GemvConfig pick_t_rows(c10::ScalarType dt) const;
 
   // Halves vec until the matrix leading dim and storage offset are aligned.
   static GemvConfig clamp_vec(GemvConfig cfg, int64_t align);
@@ -63,5 +65,8 @@ class GemvPolicy {
  private:
   uint32_t cores_; // scales the occupancy targets with device size
 };
+
+// Rows of A up to which x @ W.t() may run on the multi-row GEMV kernels.
+constexpr int64_t kGemvRows = 8;
 
 } // namespace at::native::mps
