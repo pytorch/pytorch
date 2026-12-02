@@ -5714,6 +5714,136 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
                 if case == "returned_base":
                     self.assertIs(outputs[0]._base, outputs[3])
 
+    @parametrize(
+        "case",
+        [
+            "returned_base",
+            "hidden_base",
+            "zero_prefix",
+            "tensor_prefix",
+            "nested_prefix",
+            "mixed_prefix",
+            "keep_output_stride",
+            "view_replay",
+            "symbolic_view_replay",
+            "inline_hooks",
+        ],
+    )
+    @torch._dynamo.config.patch(suppress_errors=False)
+    @torch._functorch.config.patch(donated_buffer=True)
+    def test_subclass_mutation_output_alias_layouts(self, device, case):
+        def f(mutations, a, b, weight):
+            for tensor in mutations:
+                tensor.mul_(2)
+            params = torch.cat((a, b), 1)
+            conv_input = params.sin() if case == "inline_hooks" else params
+            conv = F.conv2d(conv_input, weight, padding=1)
+            outputs = conv, params[:, :8], params[:, 8:]
+            if case == "hidden_base":
+                return outputs
+            return *outputs, params, params.detach()
+
+        dynamic = case == "symbolic_view_replay"
+        coeffs = (1.0, 0.37, 0.13)
+        hooks = None
+        if case == "inline_hooks":
+            hooks = saved_tensors_hooks_to_gm(
+                lambda x: x * 2,
+                lambda x: x / 2,
+                "subclass_prefix_pack",
+                "subclass_prefix_unpack",
+            )
+        shapes = ((5, 7), (7, 5)) if dynamic else ((5, 7),)
+        with (
+            torch._functorch.config.patch(
+                view_replay_for_aliased_outputs="view_replay" in case,
+                saved_tensors_hooks_filtering_mode="donated",
+            ),
+            torch._inductor.config.patch(
+                layout_optimization=True,
+                force_layout_optimization=True,
+                keep_output_stride=case == "keep_output_stride",
+            ),
+            tf32_off(),
+        ):
+            compiled_f = torch.compile(f, fullgraph=True, dynamic=dynamic)
+            for height, width in shapes:
+                a = torch.randn(2, 8, height, width, device=device, requires_grad=True)
+                b = torch.randn_like(a, requires_grad=True)
+                weight = torch.randn(16, 16, 3, 3, device=device)
+                weight.mul_(0.05).requires_grad_()
+                inputs = (a, b, weight)
+                refs = [x.detach().cpu().double().requires_grad_() for x in inputs]
+                reference = f((), *refs)
+                ref_loss = sum(c * x.square().mean() for c, x in zip(coeffs, reference))
+                ref_grads = torch.autograd.grad(ref_loss, refs)
+                seed = torch.randn_like(a).detach()
+                for fn in (f, compiled_f):
+                    if case == "zero_prefix":
+                        mutations = ()
+                    elif case in ("tensor_prefix", "hidden_base"):
+                        # Subclasses currently reject appended intermediate bases.
+                        mutations = (seed.clone().requires_grad_().clone(),)
+                    else:
+                        if case == "nested_prefix":
+                            subclass = TwoTensor(
+                                TwoTensor(seed.clone(), seed.clone()),
+                                TwoTensor(seed.clone(), seed.clone()),
+                                requires_grad=True,
+                            )
+                        else:
+                            subclass = TwoTensor(
+                                seed.clone(), seed.clone(), requires_grad=True
+                            )
+                        mutations = (subclass.clone(),)
+                        if case == "mixed_prefix":
+                            mutations += (seed.clone().requires_grad_().clone(),)
+                    with (
+                        torch.autograd.graph.saved_tensors_hooks(*hooks)
+                        if hooks
+                        else nullcontext()
+                    ):
+                        outputs = fn(mutations, a, b, weight)
+                    self.assertEqual(outputs[1], a, atol=0, rtol=0)
+                    self.assertEqual(outputs[2], b, atol=0, rtol=0)
+                    for idx in (1, 2):
+                        actual, expected = outputs[idx], reference[idx]
+                        self.assertTensorMetadataEqual(actual, expected)
+                        self.assertEqual(actual.requires_grad, expected.requires_grad)
+                    self.assertEqual(
+                        outputs[0].cpu().double(), reference[0], atol=2e-6, rtol=1e-5
+                    )
+                    self.assertIsNotNone(outputs[1]._base)
+                    self.assertIs(outputs[1]._base, outputs[2]._base)
+                    if case != "hidden_base":
+                        self.assertIs(outputs[1]._base, outputs[3])
+                        for idx in (3, 4):
+                            actual, expected = outputs[idx], reference[idx]
+                            self.assertEqual(
+                                actual.cpu().double(), expected, atol=0, rtol=0
+                            )
+                            self.assertTensorMetadataEqual(actual, expected)
+                            self.assertEqual(
+                                actual.requires_grad, expected.requires_grad
+                            )
+                        self.assertTrue(torch._C._is_alias_of(outputs[3], outputs[4]))
+                    loss = sum(
+                        c * x.cpu().double().square().mean()
+                        for c, x in zip(coeffs, outputs)
+                    )
+                    grads = torch.autograd.grad(loss, inputs)
+                    for actual, expected in zip(grads, ref_grads):
+                        self.assertEqual(
+                            actual.cpu().double(), expected, atol=2e-6, rtol=1e-4
+                        )
+                    components = list(mutations)
+                    while components:
+                        component = components.pop()
+                        if isinstance(component, TwoTensor):
+                            components.extend((component.a, component.b))
+                        else:
+                            self.assertEqual(component, seed * 2, atol=0, rtol=0)
+
     def _compile_autocast(self, device, *, forward_autocast):
         with torch.library._scoped_library("mylib", "FRAGMENT") as m:
             m.define("foo(Tensor x) -> Tensor")
