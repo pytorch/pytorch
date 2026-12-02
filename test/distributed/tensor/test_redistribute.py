@@ -3444,14 +3444,6 @@ DistributeWithStridedShardTestWithLocalTensor = create_local_tensor_test_class(
     DistributeWithStridedShardTest,
     base_class=LocalDTensorContinuousTestBase,
 )
-# Under LocalTensorMode, _StridedShard._to_replicate_tensor builds rank 0's
-# offsets on every rank, and ranks whose logical sizes differ return offset
-# lists that LocalTensor cannot merge.
-DistributeWithStridedShardTestWithLocalTensor.test_strided_shard_redistribution = (
-    unittest.expectedFailure(
-        DistributeWithStridedShardTestWithLocalTensor.test_strided_shard_redistribution
-    )
-)
 
 
 class _CollectiveDtypeTracer(torch.utils._python_dispatch.TorchDispatchMode):
