@@ -2094,11 +2094,9 @@ class TestNestedTensorDeviceType(NestedTensorTestCase):
     @parametrize("layout", [torch.strided, torch.jagged], name_fn=layout_name)
     def test_dropout(self, device, dtype, layout):
         # edge case: empty nested tensor
-        # TODO: support empty NT in jagged layout
-        if layout == torch.strided:
-            nt0 = torch.nested.nested_tensor([], layout=layout)
-            y = torch.nn.functional.dropout(nt0, 0.5)
-            self.assertEqual(nt0, y)
+        nt0 = torch.nested.nested_tensor([], layout=layout, device=device, dtype=dtype)
+        y = torch.nn.functional.dropout(nt0, 0.5)
+        self.assertEqual(nt0, y)
         # normal nested tensor
         ntensors = 4
         if layout == torch.jagged:
@@ -6184,7 +6182,20 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
             (nt * 2).backward(torch.ones_like(nt))
             self.assertEqual(orig_t.grad, torch.ones_like(orig_t) * 2)
 
-    @dtypes(torch.float32)
+    @dtypes(torch.float64)
+    def test_empty_batch_contiguous(self, device, dtype):
+        values = torch.randn(4, 3, device=device, dtype=dtype)
+        offsets = torch.zeros(1, device=device, dtype=torch.int64)
+        nt = torch.nested.nested_tensor_from_jagged(values, offsets, lengths=offsets[:0])
+        self.assertFalse(nt.is_contiguous())
+        result = nt.contiguous()
+        self.assertTrue(result.is_contiguous())
+        self.assertIsNone(result.lengths())
+        self.assertEqual(result.values(), values[:0], exact_device=True)
+        self.assertEqual(result.offsets(), offsets, exact_device=True)
+        self.assertEqual(result.unbind(), ())
+
+    @dtypes(torch.float32, torch.float64)
     def test_construction_from_list(self, device, dtype):
         from torch.fx.experimental.symbolic_shapes import is_nested_int
 
@@ -6210,8 +6221,15 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                     self.assertEqual(d == ragged_dim, is_nested_int(nt.shape[d]))
 
         for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
+            default = constructor([], layout=torch.jagged)
+            reference = torch.empty(0)
+            self.assertEqual(default.values(), reference, exact_device=True)
+            one = constructor([reference], layout=torch.jagged)
+            self.assertEqual(one.size(0), 1)
             empty = constructor([], layout=torch.jagged, device=device, dtype=dtype)
             self.assertEqual(empty.layout, torch.jagged)
+            self.assertEqual(empty.device, torch.empty(0, device=device).device)
+            self.assertEqual(empty.dtype, dtype)
             self.assertEqual(empty.dim(), 2)
             self.assertEqual(empty.size(0), 0)
             self.assertEqual(empty.values(), torch.empty(0, device=device, dtype=dtype))
@@ -6219,6 +6237,9 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                 empty.offsets(), torch.zeros(1, device=device, dtype=torch.int64)
             )
             self.assertEqual(empty.unbind(), ())
+
+        leaf = torch.nested.nested_tensor([], layout=torch.jagged, requires_grad=True)
+        self.assertTrue(leaf.requires_grad)
 
         # error case: list of zero-dim tensors
         with self.assertRaisesRegex(

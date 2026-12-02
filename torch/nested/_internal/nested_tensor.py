@@ -543,10 +543,9 @@ def jagged_from_list(
             offsets.shape != (1,)
             or offsets.dtype != torch.int64
             or offsets.device != values.device
-            or offsets.item() != 0
         ):
-            raise ValueError(
-                "An empty batch requires a single zero int64 offset on the values device"
+            raise RuntimeError(
+                "An empty batch requires one int64 offset on the values device"
             )
         nt = nested_view_from_values_offsets(
             values, offsets, min_seqlen=0, max_seqlen=0

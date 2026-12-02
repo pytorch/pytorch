@@ -39,6 +39,9 @@ def as_nested_tensor(
     If a tensor list is provided, tensors in the list are always copied during construction of
     the nested tensor.
 
+    With jagged layout, an empty list gives shape ``(0, j)`` with a ragged
+    dimension ``j``. Omitted dtype and device use the defaults of :func:`torch.empty`.
+
     Args:
         ts (Tensor or List[Tensor] or Tuple[Tensor]): a tensor to treat as a nested tensor OR a
             list / tuple of tensors with the same ndim
@@ -218,6 +221,9 @@ def nested_tensor(
     r"""
     Constructs a nested tensor with no autograd history (also known as a "leaf tensor", see
     :ref:`Autograd mechanics <autograd-mechanics>`) from :attr:`tensor_list` a list of tensors.
+
+    With jagged layout, an empty list gives shape ``(0, j)`` with a ragged
+    dimension ``j``. Omitted dtype and device use the defaults of :func:`torch.empty`.
 
     Args:
         tensor_list (List[array_like]): a list of tensors, or anything that can be passed to torch.tensor,
