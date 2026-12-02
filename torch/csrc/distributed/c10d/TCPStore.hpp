@@ -67,17 +67,17 @@ struct TCPStoreOptions {
   // a pre-shared key value of 32 to 256 random bytes, which cannot
   // be combined with the certificate options. If no tls* option is set, the
   // matching TORCH_TCPSTORE_TLS_{CERT,KEY,CA,PSK,PSK_FILE,PEER_CERT_OID,
-  // PEER_CERT_VALUE,PEER_CERT_PREFIX} environment
-  // variables are used instead. All empty/unset settings disable TLS; otherwise
-  // empty values are rejected. TORCH_TCPSTORE_TLS_REQUIRE=1 forbids disabled
-  // TLS. NUL bytes are rejected. Never log the PSK value.
+  // PEER_CERT_VALUE,PEER_CERT_PREFIX} environment variables are used instead.
+  // All empty/unset settings disable TLS; otherwise empty values are rejected.
+  // TORCH_TCPSTORE_TLS_REQUIRE=1 forbids disabled TLS. NUL bytes are rejected.
+  // Never log the PSK value.
   std::optional<std::string> tlsCert = std::nullopt;
   std::optional<std::string> tlsKey = std::nullopt;
   std::optional<std::string> tlsCa = std::nullopt;
   std::optional<std::string> tlsPsk = std::nullopt;
   // Owner-only regular file containing the raw PSK; exclusive with tlsPsk.
   std::optional<std::string> tlsPskFile = std::nullopt;
-  // Optional peer identity in a DER UTF8String certificate extension.
+  // Certificate-only identity policy: OID and exactly one value or prefix.
   std::optional<std::string> tlsPeerCertOid = std::nullopt;
   std::optional<std::string> tlsPeerCertValue = std::nullopt;
   // Derive exactly one matching identity from the local certificate.
@@ -194,6 +194,8 @@ class TORCH_API TCPStore : public Store {
     std::optional<std::string> peerCertOid;
     std::optional<std::string> peerCertValue;
     std::optional<std::string> peerCertPrefix;
+
+    void applyTo(TCPStoreOptions& opts) const;
   } tls_;
 };
 

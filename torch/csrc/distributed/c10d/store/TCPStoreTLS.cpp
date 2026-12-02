@@ -83,6 +83,7 @@ constexpr std::string_view kPskIdentity = "torch.distributed.TCPStore.psk.v1";
 constexpr std::array<unsigned char, 2> kTlsAes128GcmSha256 = {0x13, 0x01};
 
 int verifyCertificateIdentity(int preverifyOk, void* storeCtx) {
+  // Never override a chain failure.
   if (!preverifyOk) {
     return 0;
   }
@@ -101,7 +102,6 @@ int verifyCertificateIdentity(int preverifyOk, void* storeCtx) {
           lib.X509_STORE_CTX_get_current_cert(storeCtx))) {
     return 1;
   }
-  // X509_V_ERR_APPLICATION_VERIFICATION. Never override a chain failure.
   lib.X509_STORE_CTX_set_error(storeCtx, kX509VErrApplicationVerification);
   return 0;
 }
@@ -243,10 +243,10 @@ TLSConfig tlsConfig(const TCPStoreOptions& opts) {
         value(opts.tlsCa, "tls_ca"),
         value(opts.tlsPsk, "tls_psk")};
     pskFile = value(opts.tlsPskFile, "tls_psk_file");
-    config.peerCert.oid = value(opts.tlsPeerCertOid, "tls_peer_cert_oid");
-    config.peerCert.value = value(opts.tlsPeerCertValue, "tls_peer_cert_value");
-    config.peerCert.prefix =
-        value(opts.tlsPeerCertPrefix, "tls_peer_cert_prefix");
+    config.peerCert = {
+        value(opts.tlsPeerCertOid, "tls_peer_cert_oid"),
+        value(opts.tlsPeerCertValue, "tls_peer_cert_value"),
+        value(opts.tlsPeerCertPrefix, "tls_peer_cert_prefix")};
   } else {
     auto env = [&](const char* name) {
       return value(c10::utils::get_env(name), name);
@@ -258,9 +258,10 @@ TLSConfig tlsConfig(const TCPStoreOptions& opts) {
         env("TORCH_TCPSTORE_TLS_PSK"),
         /*fromEnv=*/true};
     pskFile = env("TORCH_TCPSTORE_TLS_PSK_FILE");
-    config.peerCert.oid = env("TORCH_TCPSTORE_TLS_PEER_CERT_OID");
-    config.peerCert.value = env("TORCH_TCPSTORE_TLS_PEER_CERT_VALUE");
-    config.peerCert.prefix = env("TORCH_TCPSTORE_TLS_PEER_CERT_PREFIX");
+    config.peerCert = {
+        env("TORCH_TCPSTORE_TLS_PEER_CERT_OID"),
+        env("TORCH_TCPSTORE_TLS_PEER_CERT_VALUE"),
+        env("TORCH_TCPSTORE_TLS_PEER_CERT_PREFIX")};
   }
   if (!config.peerCert.oid.empty() || !config.peerCert.value.empty() ||
       !config.peerCert.prefix.empty()) {
@@ -268,9 +269,8 @@ TLSConfig tlsConfig(const TCPStoreOptions& opts) {
         DistStoreError,
         !config.peerCert.oid.empty() &&
             (config.peerCert.value.empty() != config.peerCert.prefix.empty()) &&
-            !config.cert.empty() && !config.key.empty() && !config.ca.empty() &&
-            config.psk.empty() && pskFile.empty(),
-        "TCPStore TLS: peer certificate policy requires certificate mode, an OID, and exactly one value or prefix; explicit TLS options replace TLS environment settings except TORCH_TCPSTORE_TLS_REQUIRE",
+            !config.cert.empty(),
+        "TCPStore TLS: peer certificate policy requires certificate mode, an OID, and exactly one value or prefix",
         config.fromEnv ? " (from TORCH_TCPSTORE_TLS_* environment variables)"
                        : " (from TCPStore options)");
     TORCH_CHECK_WITH(
@@ -343,53 +343,10 @@ TLSConfig tlsConfig(const TCPStoreOptions& opts) {
 }
 
 namespace {
-using Asn1String = std::unique_ptr<void, void (*)(void*)>;
-
-Asn1String readIdentityExtension(void* cert, const void* oid) {
-  const auto& lib = openssl();
-  if (!cert || !oid) {
-    return {nullptr, lib.ASN1_UTF8STRING_free};
-  }
-  const int index = lib.X509_get_ext_by_OBJ(cert, oid, -1);
-  if (index < 0 || lib.X509_get_ext_by_OBJ(cert, oid, index) >= 0) {
-    return {nullptr, lib.ASN1_UTF8STRING_free};
-  }
-  void* ext = lib.X509_EXTENSION_get_data(lib.X509_get_ext(cert, index));
-  const int size = lib.ASN1_STRING_length(ext);
-  const unsigned char* data = lib.ASN1_STRING_get0_data(ext);
-  if (size <= 0 || !data || *data != kVAsn1Utf8String) {
-    return {nullptr, lib.ASN1_UTF8STRING_free};
-  }
-  const unsigned char* end = data + size;
-  void* value = lib.d2i_ASN1_UTF8STRING(nullptr, &data, size);
-  Asn1String result(value, lib.ASN1_UTF8STRING_free);
-  if (!value || data != end ||
-      lib.i2d_ASN1_UTF8STRING(value, nullptr) != size) {
-    return {nullptr, lib.ASN1_UTF8STRING_free};
-  }
-  // MBSTRING_UTF8 and B_ASN1_UTF8STRING: validate every code point,
-  // without allocating another string. d2i alone accepts invalid UTF-8.
-  const auto* bytes = lib.ASN1_STRING_get0_data(value);
-  const int length = lib.ASN1_STRING_length(value);
-  if (lib.ASN1_mbstring_copy(
-          nullptr, bytes, length, kMbstringUtf8, kBAsn1Utf8String) !=
-      kVAsn1Utf8String) {
-    return {nullptr, lib.ASN1_UTF8STRING_free};
-  }
-  return result;
-}
-
 std::optional<std::string_view> uniqueIdentity(
-    void* value,
+    std::string_view remaining,
     std::string_view selector,
     bool prefix) {
-  if (!value) {
-    return std::nullopt;
-  }
-  const auto& lib = openssl();
-  std::string_view remaining(
-      reinterpret_cast<const char*>(lib.ASN1_STRING_get0_data(value)),
-      lib.ASN1_STRING_length(value));
   if (remaining.find('\0') != std::string_view::npos) {
     return std::nullopt;
   }
@@ -412,6 +369,49 @@ std::optional<std::string_view> uniqueIdentity(
     remaining.remove_prefix(comma + 1);
   }
 }
+
+std::optional<std::string> readIdentityExtension(
+    void* cert,
+    const void* oid,
+    std::string_view selector,
+    bool prefix) {
+  const auto& lib = openssl();
+  if (!cert || !oid) {
+    return std::nullopt;
+  }
+  const int index = lib.X509_get_ext_by_OBJ(cert, oid, -1);
+  if (index < 0 || lib.X509_get_ext_by_OBJ(cert, oid, index) >= 0) {
+    return std::nullopt;
+  }
+  void* ext = lib.X509_EXTENSION_get_data(lib.X509_get_ext(cert, index));
+  const int size = lib.ASN1_STRING_length(ext);
+  const unsigned char* data = lib.ASN1_STRING_get0_data(ext);
+  if (size <= 0 || !data || *data != kVAsn1Utf8String) {
+    return std::nullopt;
+  }
+  const unsigned char* end = data + size;
+  void* value = lib.d2i_ASN1_UTF8STRING(nullptr, &data, size);
+  std::unique_ptr<void, void (*)(void*)> owner(value, lib.ASN1_UTF8STRING_free);
+  if (!value || data != end ||
+      lib.i2d_ASN1_UTF8STRING(value, nullptr) != size) {
+    return std::nullopt;
+  }
+  // MBSTRING_UTF8 and B_ASN1_UTF8STRING: validate every code point,
+  // without allocating another string. d2i alone accepts invalid UTF-8.
+  const auto* bytes = lib.ASN1_STRING_get0_data(value);
+  const int length = lib.ASN1_STRING_length(value);
+  if (lib.ASN1_mbstring_copy(
+          nullptr, bytes, length, kMbstringUtf8, kBAsn1Utf8String) !=
+      kVAsn1Utf8String) {
+    return std::nullopt;
+  }
+  const auto identity = uniqueIdentity(
+      {reinterpret_cast<const char*>(bytes), static_cast<size_t>(length)},
+      selector,
+      prefix);
+  return identity ? std::make_optional(std::string(*identity)) : std::nullopt;
+}
+
 } // namespace
 
 std::shared_ptr<TLSContext> TLSContext::fromConfig(
@@ -537,16 +537,20 @@ std::shared_ptr<TLSContext> TLSContext::fromConfig(
     res->peerCertPrefix_ = config.peerCert.prefix;
     res->peerCertValue_ = config.peerCert.value;
     if (!config.peerCert.prefix.empty()) {
-      auto extension = readIdentityExtension(
-          ssl.SSL_CTX_get0_certificate(ctx), res->peerCertOid_);
-      auto identity =
-          uniqueIdentity(extension.get(), config.peerCert.prefix, true);
+      auto identity = readIdentityExtension(
+          ssl.SSL_CTX_get0_certificate(ctx),
+          res->peerCertOid_,
+          config.peerCert.prefix,
+          true);
+      ssl.ERR_clear_error();
       TORCH_CHECK_WITH(
           DistStoreError,
           identity,
           "TCPStore TLS: local certificate must contain exactly one identity matching ",
           config.fromEnv ? "TORCH_TCPSTORE_TLS_PEER_CERT_PREFIX"
-                         : "tls_peer_cert_prefix");
+                         : "tls_peer_cert_prefix",
+          ": ",
+          config.cert);
       res->peerCertValue_ = *identity;
     }
   }
@@ -559,9 +563,9 @@ std::shared_ptr<TLSContext> TLSContext::fromConfig(
 }
 
 bool TLSContext::verifyPeerCertificate(void* cert) const {
-  auto extension = readIdentityExtension(cert, peerCertOid_);
-  const auto identity = uniqueIdentity(
-      extension.get(),
+  const auto identity = readIdentityExtension(
+      cert,
+      peerCertOid_,
       peerCertPrefix_.empty() ? peerCertValue_ : peerCertPrefix_,
       !peerCertPrefix_.empty());
   return identity && *identity == peerCertValue_;
