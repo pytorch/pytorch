@@ -25172,12 +25172,6 @@ python_ref_db = [
         # For simpler indexing, we flatten target indices, then reshape the result tensor.
         # This creates inconsistent view state with reference impl.
         validate_view_consistency=False,
-        skips=(
-            # RuntimeError: It appears that you're trying to get value out of a tracing tensor - erroring out!
-            DecorateInfo(
-                unittest.expectedFailure, 'TestCommon', 'test_python_ref_executor', device_type=("cuda", "xpu")
-            ),
-        ),
     ),
     PythonRefInfo(
         "_refs.nn.functional.huber_loss",
