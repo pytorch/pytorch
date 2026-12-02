@@ -663,6 +663,28 @@ class TestTritonHeuristics(TestCase):
             expected_max_configs,
         )
 
+    def test_pointwise_atomic_add_offers_four_elements_per_thread(self):
+        from torch._inductor.runtime import triton_heuristics
+
+        triton_meta = {"device": self._fake_cuda_device_properties()}
+
+        def configs(meta):
+            return [
+                (c.kwargs["XBLOCK"], c.num_warps)
+                for c in triton_heuristics.pointwise(
+                    {"x": 1 << 30},
+                    triton_meta,
+                    inductor_meta=meta,
+                    return_configs=True,
+                )
+            ]
+
+        plain = configs({})
+        atomic = configs({"atomic_add_found": True})
+        # 512 elements over 4 warps = 4 contiguous elements per thread.
+        self.assertNotIn((512, 4), plain)
+        self.assertEqual(atomic, plain + [(512, 4)])
+
     def test_max_autotune_reduction_false_keeps_default_reduction_configs(self):
         from torch._inductor.runtime import triton_heuristics
 
