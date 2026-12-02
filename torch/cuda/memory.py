@@ -1851,7 +1851,9 @@ class _LocalizationMemPool(MemPool):
     them as free, so nothing else may allocate from ``cudagraph_pool``; every
     other execution, eager or compiled, uses this pool itself.
 
-    ``tree_manager`` is the one tree manager that manages ``cudagraph_pool``.
+    ``tree_manager`` is the one tree manager that manages ``cudagraph_pool``. A
+    manager that takes over a pool replaces ``cudagraph_pool`` with a fresh one,
+    so it never holds blocks of an earlier manager.
     """
 
     def __init__(
@@ -1860,8 +1862,12 @@ class _LocalizationMemPool(MemPool):
         cudagraph_allocator: _cuda_CUDAAllocator | None = None,
     ) -> None:
         super().__init__(allocator)
+        self._cudagraph_allocator = cudagraph_allocator
         self.cudagraph_pool = MemPool(cudagraph_allocator)
         self.tree_manager: weakref.ReferenceType[Any] | None = None
+
+    def _renew_cudagraph_pool(self) -> None:
+        self.cudagraph_pool = MemPool(self._cudagraph_allocator)
 
 
 class HostMemPool(_HostMemPool):

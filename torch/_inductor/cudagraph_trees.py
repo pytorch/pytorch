@@ -2360,8 +2360,8 @@ def check_memory_pool(
     """Validate managed-pool allocations vs tracked live storages, surfacing leaks.
 
     ``pool_ids`` is the private capture pool followed by the cudagraph_pool of each
-    localization pool the manager uses; a tracked live storage is valid if it
-    lives in any one of them.
+    localization pool the manager uses, all allocated from by this manager alone; a
+    tracked live storage is valid if it lives in any one of them.
     """
     if not all(isinstance(elem, StorageWeakRefWrapper) for elem in live_storages_ptrs):
         raise AssertionError(
@@ -2372,9 +2372,8 @@ def check_memory_pool(
     }
 
     # check if there is a divergence first, then do the expensive snapshot call after
-    # we know it will error. If the private pool (pool_ids[0]) holds exactly the
-    # tracked storages, the other pools cannot make the check below fail either,
-    # as only the private pool reports leaks.
+    # we know it will error. This fast check covers the private pool (pool_ids[0])
+    # only, so it passes when all tracked outputs are there.
     allocator = tree_backend.get_allocator_interface()
     if allocator.check_pool_live_allocations(device, pool_ids[0], unique_storages):
         return
@@ -2386,20 +2385,14 @@ def check_memory_pool(
 
     allocated_not_in_live_storages = {}
 
-    # pool_ids[0] is the private capture pool, which only this manager allocates
-    # from, so every live block in it must be a tracked output. A localization
-    # cudagraph_pool outlives tree managers and may still hold live outputs of a
-    # reset manager that this one does not track, so it only satisfies tracked
-    # storages and does not report leaks.
-    for i, pool_id in enumerate(pool_ids):
-        is_exclusive_pool = i == 0
+    for pool_id in pool_ids:
         for segment in get_cudagraph_segments(pool_id):
             addr = segment["address"]
             for block in segment["blocks"]:
                 if block["state"] == "active_allocated":
                     if addr in unique_storages:
                         unique_storages.remove(addr)
-                    elif is_exclusive_pool:
+                    else:
                         allocated_not_in_live_storages[addr] = block
 
                 addr = tree_backend.DataPtr(addr + block["size"])
@@ -3118,13 +3111,19 @@ class CUDAGraphTreeManager:
             pool_id = pool.cudagraph_pool.id
             if pool_id in self.external_pools:
                 continue
-            owner = pool.tree_manager() if pool.tree_manager is not None else None
+            previous = pool.tree_manager
+            owner = previous() if previous is not None else None
             if owner is not None and owner is not self and owner.graph is not None:
                 raise RuntimeError(
                     "A localization MemPool is already used by the CUDA graphs of "
                     "another thread. torch.cuda.localize supports running a "
                     "localized model's CUDA graphs from a single thread only."
                 )
+            if previous is not None:
+                # Live outputs of a previous manager stay in the old pool, which the
+                # allocator frees once they die; this manager records into a new one.
+                pool._renew_cudagraph_pool()
+                pool_id = pool.cudagraph_pool.id
             pool.tree_manager = weakref.ref(self)
             self.external_pools[pool_id] = pool
         id = self.new_func_id()

@@ -683,6 +683,37 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             blocks = [b["state"] for s in segments for b in s["blocks"]]
             self.assertNotIn("active_allocated", blocks)
 
+        def test_managed_mempool_renewed_for_new_manager(self):
+            # An output of a reset manager that dies after a new manager checkpointed
+            # must not leave its block allocated when the checkpoint is restored.
+            pool = _LocalizationMemPool()
+            x = torch.ones(1024, device="cuda")
+            y = torch.compile(self._add_one_in_pool, mode="reduce-overhead")(pool, x)
+            old_pool = pool.cudagraph_pool
+            torch._inductor.cudagraph_trees.reset_cudagraph_trees()
+            torch._dynamo.reset()
+
+            g = torch.compile(self._add_one_in_pool, mode="reduce-overhead")
+            fns = [
+                torch.compile(lambda t: t.sin(), mode="reduce-overhead"),
+                torch.compile(lambda t: t.cos(), mode="reduce-overhead"),
+            ]
+            with self._cudagraph_asserts(True):
+                for i in range(8):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    b = g(pool, x)
+                    if i == 1:
+                        self.assertEqual(y, x + 1)
+                        del y
+                    c = fns[i % 2](x)
+                    self.assertEqual(b, x + 1)
+                self.assertIsNot(pool.cudagraph_pool, old_pool)
+                del b, c
+                gc.collect()
+                for p in (old_pool, pool.cudagraph_pool):
+                    blocks = [b["state"] for s in p.snapshot() for b in s["blocks"]]
+                    self.assertNotIn("active_allocated", blocks)
+
         def test_managed_mempool_cudagraphs_backend(self):
             # Only Inductor hands a graph's pools to cudagraph trees, so the
             # cudagraphs backend runs a graph using a localization pool eagerly.
