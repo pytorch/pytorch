@@ -790,6 +790,8 @@ class OutputGraph(OutputGraphCommon):
         # Different exact types rule out memo hits for objects held by one owner. IDs taken in copy
         # or on dict/list coexist with the input key (owner=None). Unknown IDs need a memo check.
         self.deepcopy_id_types: dict[VariableTracker, tuple[type, Source | None]] = {}
+        self.ordered_dict_namespaces: dict[Source, tuple[object, VariableTracker]] = {}
+        self.dict_alias_sources: dict[VariableTracker, set[Source]] = {}
         self.builtin_method_keys = BuiltinMethodKeyTracker()
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
@@ -803,11 +805,6 @@ class OutputGraph(OutputGraphCommon):
         self.compile_id: int = next(_compile_id_counter)
         # Set of globals installed via install_global* APIs
         self.installed_globals: set[str] = set()
-        # Names deleted in this trace, keyed by id() of the globals dict they
-        # were deleted from; the entry keeps the dict alive so the id cannot
-        # be reused. Later module-object or module-__dict__ accesses to those
-        # names graph-break (see check_deleted_global_access).
-        self.deleted_globals_by_dict: dict[int, tuple[Any, set[str]]] = {}
 
         # TODO: maybe should just pass the entire f_code in here?  Not
         # sure...
@@ -1117,7 +1114,7 @@ class OutputGraph(OutputGraphCommon):
     def check_deleted_global_access(self, globals_dict: Any, name: str | None) -> None:
         """Graph-break if this trace deleted `name` from `globals_dict`; with
         name=None (a view of the whole dict), if it deleted any name."""
-        entry = self.deleted_globals_by_dict.get(id(globals_dict))
+        entry = self.side_effects.deleted_globals_by_dict.get(id(globals_dict))
         if entry is not None and (name is None or name in entry[1]):
             self.deleted_global_access_unsupported(f"name: {name}")
 
@@ -2840,6 +2837,8 @@ class OutputGraph(OutputGraphCommon):
             self.side_effects.prune_dead_object_new(tx)
         self.raise_pending_event_record_violations_if_escaping(tx, all_stack_values)
 
+        if self.ordered_dict_namespaces:
+            variables.OrderedDictVariable.guard_namespace_mutations(tx)
         self.builtin_method_keys.install_alias_guard()
         return all_stack_locals_metas
 
@@ -4013,6 +4012,8 @@ class OutputGraph(OutputGraphCommon):
         self.tracing_context.clear()
         self.input_source_to_var.clear()
         self.deepcopy_id_types.clear()
+        self.ordered_dict_namespaces.clear()
+        self.dict_alias_sources.clear()
         self.builtin_method_keys.clear()
         self.leaf_var_creation_order.clear()
         self.unspec_variable_map.clear()
