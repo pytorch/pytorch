@@ -190,20 +190,11 @@ bool can_use_mem_efficient_attention(
     }
   }
   if (has_for_nested_inputs(params)) {
-    constexpr auto nested_constraints =
-        std::to_array<bool (*)(sdp::sdp_params const&, bool)>(
-            {sdp::check_requires_grad_and_nested,
-             sdp::check_batch_size_nested,
-             sdp::check_for_seq_len_0_nested_tensor});
-    for (auto& constraint : nested_constraints) {
-      if (!constraint(params, debug)) {
-        return false;
-      }
-    }
     // The XPU nested mem-efficient fallback broadcasts the operands and runs
-    // the math kernel per constituent, forward-only. Keep causal and dropout
-    // inputs on the paths they used before the nested registration existed;
-    // the flash nested branch rejects them as well.
+    // the math kernel per constituent, forward-only. Reject causal and
+    // dropout inputs like the nested flash branch does; with the default
+    // context they stay on math, and with math disabled they raise instead
+    // of running the fallback.
     if (params.is_causal) {
       if (debug) {
         TORCH_WARN(
@@ -217,6 +208,16 @@ bool can_use_mem_efficient_attention(
             "Mem efficient attention XPU nested fallback does not support dropout.");
       }
       return false;
+    }
+    constexpr auto nested_constraints =
+        std::to_array<bool (*)(sdp::sdp_params const&, bool)>(
+            {sdp::check_requires_grad_and_nested,
+             sdp::check_batch_size_nested,
+             sdp::check_for_seq_len_0_nested_tensor});
+    for (auto& constraint : nested_constraints) {
+      if (!constraint(params, debug)) {
+        return false;
+      }
     }
   }
   if (has_only_dense_inputs(params)) {

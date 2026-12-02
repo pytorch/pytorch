@@ -36,6 +36,7 @@ from torch.testing._internal.common_device_type import (
 import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
+    IS_WINDOWS,
     TEST_WITH_ROCM,
     isRocmArchAnyOf,
     MI350_ARCH,
@@ -80,7 +81,11 @@ from torch.testing._internal.common_cuda import (
     tf32_on_and_off,
     tf32_enabled,
 )
-from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
+from torch.testing._internal.common_xpu import (
+    PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
+    Xe2_Or_Later,
+)
+from torch.xpu._utils import XPUCodename, get_xpu_codename
 
 SdpaShape = namedtuple('Sdpa_Shape', ['batch', 'num_heads', 'seq_len', 'head_dim'])
 Tolerances = namedtuple('Tolerances', ['atol', 'rtol'])
@@ -7388,7 +7393,14 @@ class TestSDPAXpuOnly(NNTestCase):
         q = make_tensor(size).transpose(1, 2)
         k = make_tensor(size).transpose(1, 2)
         v = make_tensor(size).transpose(1, 2)
-        if dropout == 0.0 and not is_causal and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
+        # The C++ flash gate accepts PVC and Xe2+ hardware on non-Windows
+        # XPU builds (check_flash_attention_hardware_support +
+        # is_flash_attention_available); PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
+        # is Xe2+-only, so mirror the gate directly.
+        flash_xpu = not IS_WINDOWS and (
+            Xe2_Or_Later or get_xpu_codename() == XPUCodename.PVC
+        )
+        if dropout == 0.0 and not is_causal and flash_xpu:
             expected = SDPBackend.FLASH_ATTENTION
         else:
             expected = SDPBackend.MATH
@@ -7409,12 +7421,14 @@ class TestSDPAXpuOnly(NNTestCase):
         k = make_tensor(size).transpose(1, 2)
         v = make_tensor(size).transpose(1, 2)
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
 
     def test_fused_inputs_dim_3_xpu(self, device):
