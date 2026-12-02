@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, cast, TYPE_CHECKING, TypeVar
 from typing_extensions import ParamSpec
+from unittest.mock import patch
 
 import torch
 import torch._inductor as inductor
@@ -908,9 +909,13 @@ def decompose_map_to_while_loop(gm: torch.fx.GraphModule):
         lower_to_while_loop_args, tree_spec = pytree.tree_flatten(
             (fx_xs, fx_additional_inputs, fx_shape_symbols)
         )
-        match.replace_by_example(
-            lower_to_while_loop, lower_to_while_loop_args, run_functional_passes=False
-        )
+        # Tracing the generated loop also replays its internal counter's .item().
+        with patch.object(V.fake_mode, "allow_scalar_outputs", True):
+            match.replace_by_example(
+                lower_to_while_loop,
+                lower_to_while_loop_args,
+                run_functional_passes=False,
+            )
 
     graph_pass.apply(gm)
 
@@ -1141,11 +1146,13 @@ def decompose_scan_to_while_loop(gm: torch.fx.GraphModule):
                 _unbound_shape_symbol_bindings(gm.graph, cur_node),
             )
         )
-        match.replace_by_example(
-            lower_to_while_loop,
-            lower_to_while_loop_args,
-            run_functional_passes=False,
-        )
+        # Tracing the generated loop also replays its internal counter's .item().
+        with patch.object(V.fake_mode, "allow_scalar_outputs", True):
+            match.replace_by_example(
+                lower_to_while_loop,
+                lower_to_while_loop_args,
+                run_functional_passes=False,
+            )
 
     graph_pass.apply(gm)
 
