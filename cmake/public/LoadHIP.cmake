@@ -142,6 +142,14 @@ if(CMAKE_LINKER_TYPE AND NOT DEFINED CMAKE_HIP_USING_LINKER_${CMAKE_LINKER_TYPE}
   endif()
 endif()
 
+if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 4.5)
+  # C/CXX and HIP deliberately use different Clang frontends here (clang-cl
+  # and clang++). CMake 4.5+ re-runs its same-frontend check in
+  # enable_language(HIP) and rejects that, so make the internal check a no-op.
+  function(__verify_same_language_values)
+  endfunction()
+endif()
+
 enable_language(HIP)
 message(STATUS "HIP language enabled with compiler: ${CMAKE_HIP_COMPILER}")
 message(STATUS "HIP architectures: ${CMAKE_HIP_ARCHITECTURES}")
