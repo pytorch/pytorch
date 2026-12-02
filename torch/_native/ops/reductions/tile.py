@@ -670,7 +670,7 @@ def ragged_vector_width(N: int, itemsize: int, order: str | None, use_tma: bool)
     if N < 1:
         raise ValueError(f"ragged vectors require nonempty rows, got {N=}")
     if order == "inner_tree":
-        raise ValueError("ragged vectors require the linear order")
+        raise ValueError("ragged vectors reject the inner-tree order")
     if use_tma:
         raise ValueError("ragged vectors cannot use TMA")
     return TRANSFER_ALIGNMENT // itemsize
@@ -1186,6 +1186,12 @@ class TileReduce:
                 raise ValueError(
                     f"staged combine plans require at most {WARP} threads per block, got {threads_per_block}"
                 )
+            tile_n, group = itree.combine_tile, WARP * itree.combine_grp
+            if staged and (tile_n % group or itree.split[0] % tile_n):
+                # Partial copies and weight rows fill whole tiles a warp group at a time.
+                raise ValueError(
+                    f"staged combine tiles must be whole warp groups dividing the partials, got {tile_n=} {itree.combine_grp=} {itree.split=}"
+                )
             if staged:
                 # The async transpose needs every lane even for a short row group.
                 threads_per_block = max(WARP, threads_per_block)
@@ -1339,7 +1345,8 @@ class TileReduce:
             self.combine,
             self.batched_col,
             self.pc,
-            self.trait.nfields,
+            # Field dtypes, not just their count: trait_key need not fix the accumulator.
+            self.trait.fdtypes,
             self.row_chains,
             self.N if self.use_tma else 0,
             self.npairs_red,
