@@ -1464,8 +1464,9 @@ def _is_noop_guard_type(guard_type: str) -> bool:
 # any type added to GuardBuilder after this list -- is KEPT unconditionally
 # until someone classifies it, so a new value-pinning guard can never become
 # silently droppable. Guards installed outside GuardBuilder (the root manager's
-# DuplicateInputs and StorageOverlap exprs, the dimension-marking lambda) never
-# reach the guard filter and are outside the policy as well.
+# AOTAutograd DuplicateInputs/StorageOverlap/StorageOverlapPartition exprs, the
+# dimension-marking lambda) never reach the guard filter and are outside the
+# policy as well.
 _INVARIANT_DROPPABLE_GUARD_TYPES = _IDENTITY_GUARD_TYPES | frozenset({"BUILTIN_MATCH"})
 
 
@@ -2323,30 +2324,44 @@ class PrecompileSession(Generic[_P, _R]):
         recorded, so run the session under ``with_fresh_cache()`` (``capture()``
         does) to keep it to this session's compiles.
         """
-        from torch._functorch._aot_autograd.aot_autograd_result import (
-            BundledAOTAutogradCacheArtifact,
-        )
-        from torch._inductor.output_code import CompiledFxGraph
-        from torch._precompile import (
-            _build_multigraph_artifact,
-            _called_op_names,
-            _custom_op_modules,
-            _custom_ops,
-            _device_kernel_keys,
-            _KERNEL_KEYS,
-            _multigraph_frames,
-            _served_modules,
-            _warn_unregistered_ops,
-        )
+        from torch._precompile import _build_multigraph_artifact
 
         summary = self._gated_summary(
             require_complete=require_complete,
             require_no_risky_drops=require_no_risky_drops,
         )
         backends = self._collect_backends()
+        op_devices = self._op_devices(backends)
+        entry = self._served_entry()[0]
+        modules, ops, keys = self._custom_op_sections(entry, op_devices)
+        options = None if isinstance(self._backend, str) else self._backend.config
+        return _build_multigraph_artifact(
+            entry,
+            backends,
+            summary,
+            self._backend_name,
+            self._fn,
+            custom_op_modules=modules,
+            custom_ops=ops,
+            custom_op_keys=keys,
+            inductor_options=options,
+        )
+
+    def _op_devices(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[tuple[str, str], set[str]]:
+        """Each op the captured frames run, with the device types it runs on.
+
+        A graph-break op runs eagerly on its inputs' devices, or on those of any
+        compiled frame, and a graph's ops on the graph's devices.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+        from torch._precompile import _called_op_names
+
         package = self._package
-        # Each op's devices: a graph-break op runs eagerly on its inputs' devices, or
-        # on those of any compiled frame, and a graph's ops on the graph's devices.
         op_devices: dict[tuple[str, str], set[str]] = {
             n: set(package._device_types) for n in package.graph_break_op_names
         }
@@ -2367,7 +2382,33 @@ class PrecompileSession(Generic[_P, _R]):
                 op_devices.setdefault(n, set()).update(
                     package.device_types.get(backend_id, ())
                 )
-        entry = self._served_entry()[0]
+        return op_devices
+
+    def _custom_op_sections(
+        self,
+        entry: _DynamoCacheEntry,
+        op_devices: dict[tuple[str, str], set[str]],
+    ) -> tuple[
+        tuple[str, ...],
+        tuple[tuple[str, str], ...],
+        dict[tuple[str, str], tuple[str, ...]],
+    ]:
+        """The artifact's custom op sections: the modules to import, the custom
+        ops among ``op_devices`` and the kernel keys checked for each.
+
+        Warns about unregistered ops, but only those no earlier snapshot of this
+        session warned about.
+        """
+        from torch._precompile import (
+            _custom_op_modules,
+            _custom_ops,
+            _device_kernel_keys,
+            _KERNEL_KEYS,
+            _multigraph_frames,
+            _served_modules,
+            _warn_unregistered_ops,
+        )
+
         ops = _custom_ops(op_devices)
         # An op no compiled graph names a device for is checked on every key.
         keys = {
@@ -2390,17 +2431,7 @@ class PrecompileSession(Generic[_P, _R]):
         if not warned <= self._warned_ops:
             self._warned_ops |= warned
             _warn_unregistered_ops(found, tuple(sorted(served - set(found.modules))))
-        sections = dict(custom_op_modules=modules, custom_ops=ops, custom_op_keys=keys)
-        options = None if isinstance(self._backend, str) else self._backend.config
-        return _build_multigraph_artifact(
-            entry,
-            backends,
-            summary,
-            self._backend_name,
-            self._fn,
-            inductor_options=options,
-            **sections,
-        )
+        return modules, ops, keys
 
 
 def precompile_capture(
