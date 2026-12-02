@@ -405,6 +405,10 @@ class TORCH_API Context {
   void setAllowTF32CuBLAS(bool /*b*/);
   Float32MatmulPrecision float32MatmulPrecision() const;
   Float32Precision float32Precision(Float32Backend backend, Float32Op op) const;
+  // The setting as stored, before inheritance is resolved (may be NONE or
+  // DEFAULT), so that it can be saved and restored exactly.
+  Float32Precision rawFloat32Precision(Float32Backend backend, Float32Op op)
+      const;
   // Returns a cached float32Precision(Float32Backend::CUDA, Float32Op::MATMUL),
   // without the map lookups, for hot paths in Dynamo's global state guard.
   Float32Precision float32PrecisionCudaMatmul() const {
@@ -421,7 +425,9 @@ class TORCH_API Context {
   bool allowFP16AccumulationCuBLAS() const;
   void setAllowFP16AccumulationCuBLAS(bool /*b*/);
   bool rocmAllowGroupGemmCk() const;
-  bool rocmAllowGroupGemmCkTile() const;
+  // ROCM_ALLOW_GROUP_GEMM_CK_TILE: true forces CK-tile grouped GEMM, false
+  // disables it, nullopt (unset) lets a heuristic pick per call.
+  std::optional<bool> rocmAllowGroupGemmCkTile() const;
   bool preferCublasltGroupedGemm() const;
   void setPreferCublasltGroupedGemm(bool /*b*/);
 
