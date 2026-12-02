@@ -1358,12 +1358,23 @@ class TestInductorDynamic(DynamicShapesTestCase):
         def fn(x):
             return x.sum(-1), x.argmax(-1)
 
+        from torch._inductor.codegen.multi_kernel import MultiKernelCall
+
+        run = MultiKernelCall.run
+
+        def run_without_binding(self, *args, **kwargs):
+            # Once its pick is final, MultiKernelCall binds the picked sub-kernel's run,
+            # which later launches would take without going through _record_launches.
+            run(self, *args, **kwargs)
+            self._bound_run = None
+
         # A static reduction size keeps the reduction persistent, so multi_kernel
         # adds a looped variant on each side of the int32/int64 dispatch.
         compiled = torch.compile(fn)
         with (
             config.patch({"dual_index_dtype_kernels": True, "triton.multi_kernel": 1}),
             _lowered_int32_limit(),
+            unittest.mock.patch.object(MultiKernelCall, "run", run_without_binding),
         ):
             x = torch.randn(64, 512, device=device)
             torch._dynamo.mark_dynamic(x, 0)
