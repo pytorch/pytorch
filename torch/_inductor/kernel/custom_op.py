@@ -1371,5 +1371,6 @@ def register_custom_op_autotuning(
     )
 
     # Register in user_lowerings which takes priority over built-in lowerings
-    # The dispatch in graph.py checks user_lowerings first with recursion guard
+    # The dispatch in graph.py checks user_lowerings, after the lowerings of a
+    # device backend (register_device_backend), with a recursion guard
     user_lowerings[op_overload] = lowering_fn

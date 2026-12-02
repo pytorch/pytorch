@@ -75,6 +75,7 @@ from torch._inductor import config, config_comms, exc, metrics
 from torch._inductor.codegen.common import (
     custom_backend_codegen_configs,
     custom_backend_passes,
+    device_backends,
     device_op_overrides_dict,
     init_backend_registration,
 )
@@ -120,6 +121,7 @@ from torch._inductor.utils import (
     determine_aoti_mmap_flags,
     fp32_matmul_precision_key,
     get_cpp_wrapper_header_device,
+    get_current_backend,
     is_linux,
     is_windows,
     parallel_num_threads,
@@ -1241,6 +1243,15 @@ class CacheabilityValidator:
         for p in config._fuse_ddp_communication_passes:
             if callable(p) and not isinstance(p, CustomGraphPass):
                 self.bypass("Unsupported _fuse_ddp_communication_pass")
+        for (device, name), backend in device_backends.items():
+            if get_current_backend(device) != name:
+                continue
+            if not backend.uuid:
+                self.bypass("Device backend without a uuid")
+            p = backend.custom_pre_pass
+            valid = isinstance(p, CustomGraphModulePass) and p.uuid()
+            if p is not None and not valid:
+                self.bypass("Unsupported device backend custom pre-pass")
 
     def _check_nested_region_inductor_config_patches(self) -> None:
         # Nested region config patches are hashed by pickling their raw value
@@ -1826,6 +1837,11 @@ class FxGraphHashDetails:
         self.aten_c_shim_ops = json.dumps(shim_tables, sort_keys=True)
         self.custom_backend_passes = tuple(
             map(self._get_custom_pass_detail, custom_backend_passes.values())
+        )
+        self.device_backends = sorted(
+            (key, backend.uuid, self._get_custom_pass_detail(backend.custom_pre_pass))
+            for key, backend in device_backends.items()
+            if get_current_backend(key[0]) == key[1]
         )
 
         # Save custom inductor codegen configs

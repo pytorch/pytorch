@@ -77,6 +77,7 @@ if TYPE_CHECKING:
 
     _T = TypeVar("_T")
     SchedulingConstructor = Callable[[Scheduler | None], BaseScheduling]
+    LoweringDict = dict[torch._ops.OpOverload, Callable[..., Any]]
     WrapperConstructor = type[PythonWrapperCodegen]
     SymbolLike = str | sympy.Symbol
 
@@ -525,6 +526,55 @@ def register_backend_for_device(
                 f"{device_custom_config=} cannot be the same as the default inductor config {config=}"
             )
     custom_backend_codegen_configs[device] = device_custom_config
+
+
+class DeviceBackend(NamedTuple):
+    lowerings: LoweringDict
+    custom_pre_pass: CustomGraphModulePass | None
+    uuid: Any
+
+
+# Keyed by (device, name of a backend in the device's backend option)
+device_backends: dict[tuple[str, str], DeviceBackend] = {}
+
+
+def register_device_backend(
+    device: str,
+    name: str,
+    *,
+    uuid: Any,
+    lowerings: LoweringDict | None = None,
+    custom_pre_pass: CustomGraphModulePass | None = None,
+) -> None:
+    """
+    Register lowerings and a post-grad pass that apply while the backend option
+    of ``device`` (get_current_backend) selects ``name``; registering the same
+    device and name again replaces them.
+
+    The lowerings come before user_lowerings and Inductor's lowerings, under the
+    same recursion guard, when GraphLowering.call_function lowers an op whose
+    output (the first tensor in its node's "val") is on the device; nodes marked
+    to fall back to eager, and those Inductor falls back on without calling it,
+    never reach them. They get Inductor IR arguments after the op's layout
+    constraint, without register_lowering's type promotion and broadcasting. For
+    an op Inductor does not lower, the fallback Inductor makes for a missing
+    lowering, if any, is registered first (process-wide, with its layout
+    constraint), even for an op Inductor decomposes. One that returns None,
+    which it must do before changing anything, leaves the op to the others, to
+    that fallback, or to the missing-lowering error. custom_pre_pass runs with
+    the post-grad passes, on every graph with a node on the device, after
+    post_grad_custom_pre_pass and before the pattern passes; nodes it adds need
+    a "val". ``uuid``, which must be picklable, identifies the implementation of
+    the lowerings: it and custom_pre_pass.uuid() are part of the FX graph cache
+    key, and a falsy one turns the cache off. A compile that applies a
+    registration does not run in a subprocess (fx_compile_mode).
+    """
+    lowerings = dict(lowerings or {})
+    device_backends[(device, name)] = DeviceBackend(lowerings, custom_pre_pass, uuid)
+
+
+def get_device_backend(device: str) -> DeviceBackend | None:
+    return device_backends.get((device, get_current_backend(device)))
 
 
 class BackendFeature(Enum):

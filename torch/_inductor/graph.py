@@ -21,6 +21,7 @@ from sympy import Expr
 import torch
 import torch._logging
 import torch.fx
+import torch.utils._pytree as pytree
 from torch import device, Tensor
 from torch._decomp import get_decompositions
 from torch._dynamo.utils import defake, dynamo_timed
@@ -69,9 +70,11 @@ from . import config, ir
 from .codegen.common import (
     _uses_gpu_cpp_wrapper,
     BackendFeature,
+    device_backends,
     DeviceOpOverrides,
     FileBackedGraphModule,
     get_backend_features,
+    get_device_backend,
     get_device_op_overrides,
     get_wrapper_codegen_for_device,
     init_backend_registration,
@@ -1501,6 +1504,7 @@ class GraphLowering(torch.fx.Interpreter):
             # passthrough lowerings from .pattern_matcher
             return target(*args, **kwargs)
 
+        backend_lowerings = self._device_backend_lowerings(self.current_node)
         if target not in lowerings:
             if not isinstance(target, torch._ops.OpOverload):
                 raise AssertionError(f"{target} is not an OpOverload")
@@ -1553,8 +1557,11 @@ class GraphLowering(torch.fx.Interpreter):
                     target,
                     layout_constraint=decided_constraint,
                     get_decomp_fn=self.get_decomp_fn,
+                    override_decomp=target in backend_lowerings,
                 )
 
+            elif target in backend_lowerings:
+                pass  # raised below if the backend's lowering declines
             elif get_decompositions([target]):
                 # There isn't a good way to dynamically patch this in
                 # since AOT Autograd already ran.  The error message tells
@@ -1564,7 +1571,8 @@ class GraphLowering(torch.fx.Interpreter):
                 raise MissingOperatorWithoutDecomp(target, args, kwargs)
 
         try:
-            log.debug("  via %s", lowerings[target])  # type: ignore[index]
+            via = backend_lowerings.get(target) or lowerings.get(target)
+            log.debug("  via %s", via)
 
             n = self.current_node
             layout_constraints = maybe_layout_constraints(target)
@@ -1615,10 +1623,21 @@ class GraphLowering(torch.fx.Interpreter):
                 out = None
 
                 if (
-                    target in user_lowerings
+                    target in backend_lowerings
                     and target not in V.active_user_lowering_ops
                 ):
-                    # User-registered lowering takes priority, with recursion guard
+                    V.active_user_lowering_ops.add(target)
+                    try:
+                        out = backend_lowerings[target](*args, **kwargs)
+                    finally:
+                        V.active_user_lowering_ops.discard(target)
+
+                if (
+                    out is None
+                    and target in user_lowerings
+                    and target not in V.active_user_lowering_ops
+                ):
+                    # User-registered lowering takes priority over Inductor's, with recursion guard
                     V.active_user_lowering_ops.add(target)
                     try:
                         # pyrefly: ignore[bad-index]
@@ -1626,10 +1645,16 @@ class GraphLowering(torch.fx.Interpreter):
                     finally:
                         V.active_user_lowering_ops.discard(target)
 
-                # If no user_lowering, or it returned None fall back to normal lowering
+                # If no backend or user lowering, or they returned None, fall back to normal lowering
                 if out is None:
                     if target in lowerings:
                         out = lowerings[target](*args, **kwargs)
+                    elif target in backend_lowerings:
+                        raise (
+                            MissingOperatorWithDecomp
+                            if get_decompositions([target])
+                            else MissingOperatorWithoutDecomp
+                        )(target, args, kwargs)
                     else:
                         # Fallback for ops not in lowerings (e.g., custom ops during recursion)
                         out = fallback_handler(target, add_to_fallback_set=False)(
@@ -1655,6 +1680,15 @@ class GraphLowering(torch.fx.Interpreter):
             raise LoweringException(
                 e, target, args, kwargs, stack_trace=stack_trace
             ).with_traceback(e.__traceback__) from None
+
+    @staticmethod
+    def _device_backend_lowerings(n: torch.fx.Node) -> dict[Any, Callable[..., Any]]:
+        if device_backends:
+            for val in pytree.tree_leaves(n.meta.get("val")):
+                if isinstance(val, torch.Tensor):
+                    backend = get_device_backend(val.device.type)
+                    return backend.lowerings if backend is not None else {}
+        return {}
 
     @staticmethod
     def can_inline_constant(t: torch.Tensor) -> bool:

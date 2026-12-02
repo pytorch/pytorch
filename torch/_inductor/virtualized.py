@@ -529,7 +529,7 @@ class _V:
 
     @property
     def active_user_lowering_ops(self) -> OrderedSet[Any]:
-        """Set of ops currently being lowered via user_lowerings (for recursion guard)."""
+        """Set of ops being lowered via user_lowerings or a device backend's (recursion guard)."""
         return _active_user_lowering_ops._get_handler()
 
 
