@@ -33,7 +33,6 @@ from .aot_compile_types import (
     BundledAOTAutogradSerializableCallable,
     SerializableCallable,
 )
-from .graph_bytecode_inputs import install_captured_registry
 from .hooks import Hooks
 from .symbolic_convert import UNNAMED_SCOPE_PREFIX as _UNNAMED_SCOPE_PREFIX
 
@@ -1332,8 +1331,6 @@ def aot_compile_fullgraph(
         graph_capture_output = capture_output.graph_capture_output
         if graph_capture_output.output_graph is None:
             raise AssertionError("output_graph must not be None")
-        # The backend runs below, after capture reset the user object table.
-        install_captured_registry(graph_capture_output.user_objects)
 
         if not hooks.guard_filter_fn:
             from torch._dynamo.types import GuardFilterEntry
