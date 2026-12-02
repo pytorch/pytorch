@@ -928,17 +928,44 @@ def _dynamo_alias_module(global_name: str) -> types.ModuleType | None:
     return sys.modules.get(tail.replace("_dot_", "."))
 
 
+def _guarded_modules(
+    entries: Sequence[GuardFilterEntry],
+) -> dict[str, tuple[Source, types.ModuleType]]:
+    """
+    Every module a compile's guards reach from a global, keyed by the source
+    name holding it. Dynamo guards every module it walks through, so the path
+    down to ``F.gelu`` is guarded module by module, which is what lets an
+    attribute read be recognised as coming off a namespace rather than off an
+    object a config could have swapped.
+    """
+    modules = {
+        e.orig_guard.originating_source.name: (e.orig_guard.originating_source, e.value)
+        for e in entries
+        if isinstance(e.value, types.ModuleType)
+        and isinstance(_source_root(e.orig_guard.originating_source), GlobalSource)
+    }
+    # Dynamo guards the attributes it reads off an import alias but never the
+    # bare alias, so a real model produces G['__import_torch'].Tensor with no
+    # module-valued entry for G['__import_torch'] to anchor it. The alias name
+    # encodes its module, so recover it rather than treating torch.Tensor as a
+    # config-swappable slot.
+    for e in entries:
+        root = _source_root(e.orig_guard.originating_source)
+        if isinstance(root, GlobalSource) and root.name not in modules:
+            aliased = _dynamo_alias_module(root.global_name)
+            if aliased is not None:
+                modules[root.name] = (root, aliased)
+    return modules
+
+
 def _module_namespaces(
     entries: Sequence[GuardFilterEntry],
 ) -> dict[str, types.ModuleType]:
     """
     Sources holding a module whose binding config cannot repoint, mapped to the
-    module itself. Dynamo guards every module it walks through, so the path
-    down to ``F.gelu`` is guarded module by module, which is what lets an
-    attribute read be recognised as coming off a namespace rather than off an
-    object a config could have swapped. The module comes back with the name
-    because whether a read off a namespace is safe depends on which module it
-    is -- see ``_is_risky_drop``.
+    module itself, out of those ``_guarded_modules`` finds. The module comes
+    back with the name because whether a read off a namespace is safe depends
+    on which module it is -- see ``_is_risky_drop``.
 
     TRUSTED is the load-bearing half and is deliberately narrow. A module is
     that if torch or the stdlib owns it, if it is bound under its own name --
@@ -962,23 +989,7 @@ def _module_namespaces(
     ``__import_x`` alias included). Keys are source names, and the consumer
     looks a read's ``source.base.name`` up exactly, never by prefix.
     """
-    modules = {
-        e.orig_guard.originating_source.name: (e.orig_guard.originating_source, e.value)
-        for e in entries
-        if isinstance(e.value, types.ModuleType)
-        and isinstance(_source_root(e.orig_guard.originating_source), GlobalSource)
-    }
-    # Dynamo guards the attributes it reads off an import alias but never the
-    # bare alias, so a real model produces G['__import_torch'].Tensor with no
-    # module-valued entry for G['__import_torch'] to anchor it. The alias name
-    # encodes its module, so recover it rather than treating torch.Tensor as a
-    # config-swappable slot.
-    for e in entries:
-        root = _source_root(e.orig_guard.originating_source)
-        if isinstance(root, GlobalSource) and root.name not in modules:
-            aliased = _dynamo_alias_module(root.global_name)
-            if aliased is not None:
-                modules[root.name] = (root, aliased)
+    modules = _guarded_modules(entries)
     trusted: dict[str, bool] = {}
 
     def is_trusted(name: str) -> bool:
