@@ -2,6 +2,7 @@ import contextlib
 import functools
 import itertools
 import logging
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -65,9 +66,9 @@ def _is_kernel_compile_failure(e: BaseException) -> bool:
     """Whether e is a kernel failing to compile, not a bug in lowering or codegen.
 
     A kernel compiled in a pool worker fails with SubprocException; one compiled
-    in process fails with a Triton CompilationError or OutOfResources. Anything
-    else (e.g. an AssertionError or KeyError in the subgraph's lowering) is a
-    bug and should still fail the compile.
+    in process fails with a Triton CompilationError. Anything else (e.g. an
+    AssertionError or KeyError in the subgraph's lowering) is a bug and should
+    still fail the compile.
     """
     from torch._inductor.compile_worker.subproc_pool import SubprocException
 
@@ -76,12 +77,9 @@ def _is_kernel_compile_failure(e: BaseException) -> bool:
         # own failures (e.g. a result it could not deliver) carry no traceback and
         # are not a failure of this kernel, so they propagate.
         return e.details.startswith("Traceback (most recent call last):")
-    try:
-        from triton.compiler.errors import CompilationError
-        from triton.runtime.errors import OutOfResources
-    except ImportError:
-        return False
-    return isinstance(e, (CompilationError, OutOfResources))
+    # e can only be a Triton exception if Triton's errors module is loaded.
+    errors = sys.modules.get("triton.compiler.errors")
+    return errors is not None and isinstance(e, errors.CompilationError)
 
 
 class SubgraphChoiceCaller(ir.ChoiceCaller):

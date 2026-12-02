@@ -2139,7 +2139,10 @@ class TestMaxAutotune(TestCase):
             "triton.num_decompose_k_splits": 10,
         }
     )
-    def test_max_autotune_decompose_k_compile_failure(self):
+    @parametrize("in_pool", [True, False])
+    def test_max_autotune_decompose_k_compile_failure(self, in_pool):
+        from triton.compiler.errors import CompilationError
+
         from torch._inductor.codegen.subgraph import SubgraphChoiceCaller
         from torch._inductor.compile_worker.subproc_pool import (
             SubprocException,
@@ -2161,13 +2164,19 @@ class TestMaxAutotune(TestCase):
             raise RuntimeError("injected compile failure")
 
         info = SubprocMain.do_job(NoPickle(), 0, job)
+        # A kernel failing in a pool worker, or in process.
+        exc = (
+            SubprocException(info.details, "triton_tem_fused_0")
+            if in_pool
+            else CompilationError(None, None, "injected compile failure")
+        )
         a, b = self._make_matrices(
             32, 32768, 32, dtype=torch.float32, device=GPU_TYPE, requires_grad=False
         )
         with mock.patch.object(
             SubgraphChoiceCaller,
             "_compile_for_benchmarking",
-            side_effect=SubprocException(info.details, "triton_tem_fused_0"),
+            side_effect=exc,
         ) as compile_mock:
             out, code = run_and_get_code(torch.compile(lambda a, b: a @ b), a, b)
         self.assertTrue(compile_mock.called)
