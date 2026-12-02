@@ -61,6 +61,7 @@ from torch.testing._internal.common_cuda import SM70OrLater
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    onlyAccelerator,
     skipCUDAIf,
     skipIf,
 )
@@ -3137,6 +3138,7 @@ class TestSchedulerAccelerator(TestCase):
     @dtypes(torch.float, torch.float16)
     @skipCUDAIf(not SM70OrLater, "GPU capability is < SM70")
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     def test_disable_get_estimated_runtime_logging(self, device, dtype):
         tc = _test_cases(device, dtype)
         # turn off logging of inductor metrics so that they don't get logged
@@ -3202,6 +3204,7 @@ class TestSchedulerAccelerator(TestCase):
         torch._logging.set_logs()
 
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     def test_index_add_fusion_prevented(self, device):
         """
         Test that index_add_ (scatter with atomic_add mode) is not fused with
@@ -3241,6 +3244,7 @@ class TestSchedulerAccelerator(TestCase):
         )
 
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     def test_atomic_add_no_fusion_correctness(self, device):
         """
         Test that atomic_add operations produce correct results.
@@ -3270,6 +3274,7 @@ class TestSchedulerAccelerator(TestCase):
         )
 
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     def test_expand_reuse_does_not_realize_before_reduction(self, device):
         def fn(icrd1, icrd2, wcrd, ocrd, meta, input1, input2, weight, output):
             input1_selected = torch.index_select(input1, 2, icrd1)
@@ -3339,6 +3344,7 @@ class TestSchedulerAccelerator(TestCase):
         self.assertEqual(metrics.generated_kernel_count, 1)
 
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     @parametrize("width,kernel_count", [(32, 1), (512, 2)])
     def test_wide_broadcast_realizes_expensive_producer(
         self, device, width, kernel_count
@@ -3362,6 +3368,7 @@ class TestSchedulerAccelerator(TestCase):
         self.assertEqual(metrics.generated_kernel_count, kernel_count)
 
     @xfailIfNoAcceleratorTriton
+    @onlyAccelerator
     def test_expand_reuse_realizes_in_deterministic_mode(self, device):
         def fn(a, b, c, d, e):
             x = a * b * c * d * e
@@ -3676,9 +3683,7 @@ class TestScoreFusionMemory(TestCase):
         self.assertEqual(metrics.generated_kernel_count, 2)
 
 
-instantiate_device_type_tests(
-    TestSchedulerAccelerator, globals(), except_for="cpu", allow_xpu=True
-)
+instantiate_device_type_tests(TestSchedulerAccelerator, globals(), allow_xpu=True)
 
 instantiate_device_type_tests(TestSchedulerCuda, globals(), only_for="cuda")
 
