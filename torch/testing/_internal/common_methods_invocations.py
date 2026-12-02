@@ -792,6 +792,8 @@ def sample_inputs_pow(op, device, dtype, requires_grad, **kwargs):
     yield from sample_inputs_elementwise_binary(op, device, dtype, requires_grad, **kwargs)
     if dtype.is_complex and not requires_grad:
         yield SampleInput(torch.zeros(2, device=device, dtype=dtype), torch.tensor([1j, 2], device=device, dtype=dtype))
+
+
 def reference_inputs_rpow(op, device, dtype, requires_grad, **kwargs):
     for sample in reference_inputs_elementwise_binary(op, device, dtype, requires_grad, **kwargs):
         # Integer tensor exponents may be negative; Python integer exponents may not.
