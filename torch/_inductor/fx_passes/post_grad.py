@@ -1882,9 +1882,7 @@ def _storage_base(node: torch.fx.Node) -> torch.fx.Node:
     return node
 
 
-def _depends_on_storage_offset(
-    node: torch.fx.Node, *, strict_cuda_pointwise: bool = False
-) -> bool:
+def _depends_on_storage_offset(node: torch.fx.Node) -> bool:
     """Whether a user of ``node``, or of a view of it, depends on where it sits in its storage.
 
     This is a denylist of consumers known to observe placement: ``as_strided``, whose
@@ -1893,22 +1891,7 @@ def _depends_on_storage_offset(
     descriptor on the host or on the device. Other opaque consumers, such as custom
     ops and extern fallback kernels, are intentionally not included. Views are
     followed through single- and multi-output view ops.
-
-    ``strict_cuda_pointwise`` checks native CUDA iteration masks, which observe
-    runtime pointer alignment when selecting fused arithmetic.
     """
-    if strict_cuda_pointwise:
-        return any(
-            user.target == inductor_prims.cuda_pointwise_iteration
-            and all(
-                isinstance(arg, torch.fx.Node)
-                and isinstance(value := arg.meta.get("val"), torch.Tensor)
-                and value.dtype in (torch.float64, torch.complex64, torch.complex128)
-                and is_strict_cuda_triton(value.device)
-                for arg in cast(list[torch.fx.Node], user.args[0])
-            )
-            for user in _storage_users(node)
-        )
     return any(
         user.target is aten.as_strided.default
         or is_user_kernel_functional_hop(user.target)
@@ -2119,14 +2102,6 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 )
                 if isinstance(native_source, torch.Tensor):
                     native_src_storage = native_source.untyped_storage()._cdata
-            # Native iteration masks observe fresh allocation alignment even when
-            # the source is aligned while tracing; later calls can change its pointer.
-            if (
-                config.strict_pointwise
-                and not node_is_view
-                and _depends_on_storage_offset(node, strict_cuda_pointwise=True)
-            ):
-                continue
             if (
                 not node_is_view
                 and node_storage in output_storages
