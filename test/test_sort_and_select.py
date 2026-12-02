@@ -1,5 +1,6 @@
 # Owner(s): ["module: tests"]
 
+import math
 import random
 from itertools import permutations, product
 
@@ -602,16 +603,16 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             expected_inverse_empty = torch.tensor([], dtype=torch.long, device=device)
             expected_counts_empty = torch.tensor([], dtype=torch.long, device=device)
             if dtype in floating_types_and(torch.float16, torch.bfloat16):
+                # NaNs sort last and are never equal to each other, as in
+                # torch.unique without dim. The NaNs tie in the sort, so which
+                # NaN gets which output slot is unspecified.
                 expected_unique_nan = torch.tensor(
-                    [float("nan"), 0, float("nan"), float("nan"), 1],
+                    [0, 1, float("nan"), float("nan"), float("nan")],
                     dtype=dtype,
                     device=device,
                 )
-                expected_inverse_nan = torch.tensor(
-                    [0, 1, 1, 2, 3, 4], dtype=torch.long, device=device
-                )
                 expected_counts_nan = torch.tensor(
-                    [1, 2, 1, 1, 1], dtype=torch.long, device=device
+                    [2, 1, 1, 1, 1], dtype=torch.long, device=device
                 )
             # dim0
             x_unique = torch.unique(x, dim=0)
@@ -706,7 +707,9 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
                     x_nan, return_inverse=True, return_counts=True, dim=0
                 )
                 self.assertEqual(expected_unique_nan, x_unique)
-                self.assertEqual(expected_inverse_nan, x_inverse)
+                self.assertEqual(x_nan, x_unique[x_inverse])
+                self.assertEqual(x_inverse[[1, 2, 5]].tolist(), [0, 0, 1])
+                self.assertEqual(sorted(x_inverse[[0, 3, 4]].tolist()), [2, 3, 4])
                 self.assertEqual(expected_counts_nan, x_counts)
 
             # test not a well formed tensor
@@ -825,6 +828,100 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
         run_test(device, torch.long)
         run_test(device, torch.uint8)
         run_test(device, torch.bool)
+
+    @dtypes(torch.float, torch.double, torch.half, torch.bfloat16)
+    def test_unique_dim_nan_inf_signed_zero(self, device, dtype):
+        nan, inf = float("nan"), float("inf")
+
+        def check_matches_reference(x):
+            # Reference: rows sorted lexicographically with NaN after every
+            # other value; a row containing NaN never equals another row.
+            def key(v):
+                return (math.isnan(v), 0.0 if math.isnan(v) else v)
+
+            rows = [list(map(float, r)) for r in x.view(x.size(0), -1).tolist()]
+            order = sorted(range(len(rows)), key=lambda i: [key(v) for v in rows[i]])
+            groups = []
+            for i in order:
+                if groups and rows[groups[-1][0]] == rows[i]:
+                    groups[-1].append(i)
+                else:
+                    groups.append([i])
+            expected_inverse = [0] * len(rows)
+            for g, members in enumerate(groups):
+                for i in members:
+                    expected_inverse[i] = g
+
+            for consecutive in (False, True):
+                if consecutive:
+                    out, inverse, counts = torch.unique_consecutive(
+                        x, return_inverse=True, return_counts=True, dim=0
+                    )
+                    # Rows with NaN never merge, other equal neighbours do.
+                    self.assertEqual(x, out[inverse])
+                    continue
+                out, inverse, counts = torch.unique(
+                    x, return_inverse=True, return_counts=True, dim=0
+                )
+                self.assertEqual(out, x[[g[0] for g in groups]])
+                self.assertEqual(counts.tolist(), [len(g) for g in groups])
+                self.assertEqual(x, out[inverse])
+                # NaN rows tie in the sort, so only rows without NaN have a
+                # fixed inverse index.
+                for i, r in enumerate(rows):
+                    if not any(math.isnan(v) for v in r):
+                        self.assertEqual(inverse[i].item(), expected_inverse[i])
+                self.assertEqual(out, torch.unique(x, dim=0, return_inverse=False))
+
+        x = torch.tensor(
+            [1.0, nan, 0.0, -0.0, nan, 1.0, inf, -inf, -1.0, inf, nan, -inf],
+            dtype=dtype,
+            device=device,
+        )
+        check_matches_reference(x)
+        # 1-D unique(dim=0) gives the same values and counts as unique().
+        out, counts = torch.unique(x, dim=0, return_counts=True)
+        ref_out, ref_counts = torch.unique(x, return_counts=True)
+        self.assertEqual(out, ref_out)
+        self.assertEqual(counts, ref_counts)
+        self.assertEqual(out.tolist()[:5], [-inf, -1.0, 0.0, 1.0, inf])
+        self.assertTrue(out[5:].isnan().all())
+
+        # -0.0 and 0.0 are the same value.
+        out, counts = torch.unique(
+            torch.tensor([0.0, -0.0, -0.0], dtype=dtype, device=device),
+            dim=0,
+            return_counts=True,
+        )
+        self.assertEqual(out.tolist(), [0.0])
+        self.assertEqual(counts.tolist(), [3])
+
+        # Rows: NaN in an early column must not hide later columns.
+        rows = torch.tensor(
+            [
+                [nan, 2.0],
+                [0.0, 1.0],
+                [nan, 1.0],
+                [-0.0, 1.0],
+                [inf, nan],
+                [nan, 1.0],
+                [-inf, 3.0],
+                [inf, 0.0],
+                [0.0, -inf],
+            ],
+            dtype=dtype,
+            device=device,
+        )
+        check_matches_reference(rows)
+        check_matches_reference(rows.t().contiguous().t())
+        # Many NaNs mixed with values: enough rows for the parallel sorts.
+        torch.manual_seed(0)
+        big = torch.randint(-3, 4, (3000, 2), device=device).to(dtype)
+        big[torch.rand(3000, 2, device=device) < 0.2] = nan
+        big[torch.rand(3000, 2, device=device) < 0.05] = inf
+        big[torch.rand(3000, 2, device=device) < 0.05] = -0.0
+        check_matches_reference(big)
+        check_matches_reference(big[:, 0].contiguous())
 
     def _test_topk_dtype(self, device, dtype, integral, size):
         if integral:
