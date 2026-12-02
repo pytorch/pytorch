@@ -307,6 +307,12 @@ class GuardManager:
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
     ) -> None: ...
+    def add_mro_identity_guard(
+        self,
+        mro_ids: list[int],
+        verbose_code_parts: list[str],
+        user_stack: traceback.StackSummary | None,
+    ) -> None: ...
     def add_not_none_guard(
         self,
         verbose_code_parts: list[str],

@@ -2277,6 +2277,41 @@ class ID_MATCH : public LeafGuard {
   intptr_t _expected;
 };
 
+class MRO_IDENTITY : public LeafGuard {
+ public:
+  MRO_IDENTITY(
+      RootGuardManager* root_guard_manager,
+      py::object mro_ids,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _expected(py::cast<std::vector<intptr_t>>(std::move(mro_ids))) {}
+
+  bool check_nopybind(PyObject* value) override { // borrowed ref
+    if (!PyType_Check(value)) {
+      return false;
+    }
+    PyObject* mro = ((PyTypeObject*)value)->tp_mro;
+    if (mro == nullptr || !PyTuple_CheckExact(mro) ||
+        PyTuple_GET_SIZE(mro) < static_cast<Py_ssize_t>(_expected.size())) {
+      return false;
+    }
+    for (const auto i : c10::irange(_expected.size())) {
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
+      if (PyTuple_GET_ITEM(mro, i) != (PyObject*)_expected[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  std::vector<intptr_t> _expected;
+};
+
 class NONE_MATCH : public LeafGuard {
  public:
   NONE_MATCH(
@@ -8184,6 +8219,10 @@ PyObject* torch_c_dynamo_guards_init() {
   py::class_<ID_MATCH, LeafGuard, std::shared_ptr<ID_MATCH>>(py_m, "ID_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
       .def("__call__", &ID_MATCH::check);
+  py::class_<MRO_IDENTITY, LeafGuard, std::shared_ptr<MRO_IDENTITY>>(
+      py_m, "MRO_IDENTITY")
+      .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
+      .def("__call__", &MRO_IDENTITY::check);
   py::class_<NONE_MATCH, LeafGuard, std::shared_ptr<NONE_MATCH>>(
       py_m, "NONE_MATCH")
       .def(py::init<RootGuardManager*, py::list, py::object>())
@@ -8562,6 +8601,20 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(value),
                 std::move(verbose_code_parts),
                 std::move(user_stack)));
+          })
+      .def(
+          "add_mro_identity_guard",
+          [](GuardManager& self,
+             py::object mro_ids,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("MRO_IDENTITY");
+            self.add_leaf_guard(
+                std::make_shared<MRO_IDENTITY>(
+                    self.get_root(),
+                    std::move(mro_ids),
+                    std::move(verbose_code_parts),
+                    std::move(user_stack)));
           })
       .def(
           "add_none_match_guard",
