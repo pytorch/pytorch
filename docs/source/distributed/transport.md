@@ -206,8 +206,8 @@ their own `"FILE"`, `"OBJ"`, and `"BLOCK"` descriptors that were not registered
 on the same transport or whose storage was unregistered. Storage descriptors
 are bearer tokens granting access to the storage: never send them to peers.
 Storage transfers raise `ValueError` when given a notification. Release storage
-with `unregister_storage` after its transfers complete; it does not track `read_stream`/`write_stream`
-transfers, so synchronize their streams first. CUDA graphs that captured
+with `unregister_storage` after its transfers complete; it does not track
+`read_stream`/`write_stream` transfers, so synchronize their streams first. CUDA graphs that captured
 storage transfers must not be replayed after unregistering. A stream or graph
 transfer that runs after unregistering fails and terminates the process.
 
