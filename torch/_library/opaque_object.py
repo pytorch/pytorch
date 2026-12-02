@@ -179,7 +179,7 @@ def _resolve_opaque_type_names_in_schema(schema: str) -> str:
             # getattr_static so a module's lazy __getattr__ can't import anything
             for attr in parts[i:]:
                 obj = inspect.getattr_static(obj, attr, None)
-            info = _resolve_opaque_type_info(obj)
+            info = _resolve_opaque_type_info(obj) if isinstance(obj, type) else None
             if info is not None and f"{obj.__module__}.{obj.__qualname__}" == name:
                 return info.class_name
             break

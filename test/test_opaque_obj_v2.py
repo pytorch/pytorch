@@ -3941,6 +3941,13 @@ class GraphModule(torch.nn.Module):
         with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
             self.lib.define(f"bad(Tensor x, {__name__}.TestOpaqueObject s) -> Tensor")
 
+        # So are dotted names of objects that aren't classes, even unhashable ones.
+        from unittest.mock import patch
+
+        with patch(f"{__name__}.shifts", {Shift.UP}, create=True):
+            with self.assertRaisesRegex(RuntimeError, "unknown type specifier"):
+                self.lib.define(f"bad2(Tensor x, {__name__}.shifts s) -> Tensor")
+
     def test_enum_subclass_in_custom_op_schema(self):
         @torch.library.custom_op(
             "_TestOpaqueObject::shift_op",
