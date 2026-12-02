@@ -29,6 +29,7 @@ from torch.distributed.tensor._ops.utils import (
 )
 from torch.distributed.tensor.placement_types import (
     _defer_symbolic_equality_assert,
+    _MaskPartial,
     _StridedShard,
     Partial,
     Placement,
@@ -650,6 +651,11 @@ dim_maps: dict[Callable[..., torch.Tensor], Callable[..., DimMap]] = {
     torch.view_as_real: lambda input: dim_view_as_real(input.shape),
 }
 
+# Non-strict view ops whose output need not alias their input. Only these
+# fall back to redistributing reshaped dims (see propagate_shape_and_sharding);
+# aliasing ones such as view_as_real must not return a redistributed copy.
+_COPYING_VIEW_OPS = (aten.view_copy.default, aten.reshape.default)
+
 
 def propagate_shape_and_sharding(
     input_src_placements: Sequence[Placement],
@@ -657,6 +663,8 @@ def propagate_shape_and_sharding(
     rule: DimMap,
     mesh_sizes: Shape,
     strict_view: bool = False,
+    *,
+    allow_copy: bool = False,
 ) -> tuple[Sequence[Placement], Sequence[Placement]]:
     """
     Determine input target sharding and output sharding based on
@@ -668,15 +676,46 @@ def propagate_shape_and_sharding(
       the first sharded dim stays as Shard, non-first sharded dims become _StridedShard
     - An output dimension that is a split of the input dimension can only be sharded
       if the leftmost split size is divisible by the mesh dimension
+
+    With ``strict_view``, a shard the rule cannot keep raises, except for the replicate
+    fallbacks the rule records; otherwise it is redistributed. With ``allow_copy`` (an
+    op whose output need not alias its input), without ``strict_view`` and without a
+    ``_MaskPartial`` (whose mask has the input's local shape), an analysis that raises
+    a KeyError or RuntimeError (data-dependent guard errors included) is replaced by
+    redistributing every shard of an input dim that a Flatten or Split reshapes,
+    keeping only the shards of dims the view passes through.
     """
-    propagator = _ViewShardingPropagator(
-        input_src_placements, global_input_shape, rule, mesh_sizes, strict_view
+
+    def propagate(
+        placements: Sequence[Placement],
+    ) -> tuple[Sequence[Placement], Sequence[Placement]]:
+        propagator = _ViewShardingPropagator(
+            placements, global_input_shape, rule, mesh_sizes, strict_view
+        )
+        input_tgt_placements, input_to_output_tensor_dims = propagator.analyze()
+        output_placements = propagator.rewrite_output_placements(
+            input_tgt_placements, input_to_output_tensor_dims
+        )
+        return input_tgt_placements, output_placements
+
+    may_copy = (
+        allow_copy
+        and not strict_view
+        and not any(isinstance(p, _MaskPartial) for p in input_src_placements)
     )
-    input_tgt_placements, input_to_output_tensor_dims = propagator.analyze()
-    output_placements = propagator.rewrite_output_placements(
-        input_tgt_placements, input_to_output_tensor_dims
+    try:
+        return propagate(input_src_placements)
+    except (KeyError, RuntimeError):
+        if not may_copy:
+            raise
+    reshaped = _ViewShardingPropagator._input_dims_in_rule(
+        tuple(cmd for cmd in rule if isinstance(cmd, Flatten | Split))
     )
-    return input_tgt_placements, output_placements
+    passthrough_placements = [
+        Replicate() if isinstance(p, Shard | _StridedShard) and p.dim in reshaped else p
+        for p in input_src_placements
+    ]
+    return propagate(passthrough_placements)
 
 
 class _ViewShardingPropagator:
@@ -1401,6 +1440,7 @@ def register_op_strategy_map(
                 rules,
                 mesh.shape,
                 strict_view,
+                allow_copy=aten_op_overload in _COPYING_VIEW_OPS,
             )
 
             # TODO: optimize this. we shouldn't simply blindly replicate

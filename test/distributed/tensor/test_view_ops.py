@@ -430,6 +430,102 @@ class TestViewOps(DTensorContinuousTestBase):
                 strict_view=True,
             )
 
+    def test_non_strict_view_rule_redistributes_when_the_analysis_raises(self):
+        """Copying view rules redistribute reshaped dims when the analysis raises.
+
+        Each case is (input shape, output shape, mesh sizes, input placements,
+        expected placements), where the expected placements are both the
+        redistributed input placements and the output placements: every shard
+        of a dim that the view flattens or splits is redistributed, and only
+        dims the view passes through stay sharded.
+        """
+        s0, r = Shard(0), Replicate()
+        two_strided = [
+            _StridedShard(0, split_factor=4),
+            _StridedShard(1, split_factor=2),
+        ]
+        cases = {
+            "flatten_three_nested_uneven": (
+                (10, 2),
+                (20,),
+                (2, 3, 2),
+                [s0] * 3,
+                [r] * 3,
+            ),
+            "split_flatten_two_strided": ((6, 4), (4, 6), (2, 2), two_strided, [r, r]),
+            "strided_flatten_keeps_passthrough": (
+                (4, 2, 36),
+                (4, 72),
+                (2, 2),
+                [s0, _StridedShard(2, split_factor=3)],
+                [s0, r],
+            ),
+            "uneven_strided_in_other_group": (
+                (4, 6, 4, 6),
+                (3, 8, 24),
+                (2, 2, 2),
+                [_StridedShard(d, split_factor=3) for d in (2, 0, 1)],
+                [r, r, r],
+            ),
+            "strided_in_split_flatten": (
+                (4, 6, 12, 2),
+                (24, 2, 12),
+                (2, 2, 2),
+                [
+                    _StridedShard(2, split_factor=3),
+                    Shard(3),
+                    _StridedShard(1, split_factor=2),
+                ],
+                [r, r, r],
+            ),
+        }
+        for name, case in cases.items():
+            in_shape, out_shape, mesh_sizes, placements, expected = case
+            with self.subTest(name):
+                input_tgt, output = propagate_shape_and_sharding(
+                    placements,
+                    in_shape,
+                    view_groups(in_shape, out_shape),
+                    mesh_sizes,
+                    allow_copy=True,
+                )
+                self.assertEqual(list(input_tgt), expected)
+                self.assertEqual(list(output), expected)
+
+    def test_non_strict_view_rule_keeps_valid_strided_shards(self):
+        """Copying view rules keep a _StridedShard the analysis maps correctly.
+
+        A _StridedShard of the first flatten dim stays even though another one of
+        the flatten group is redistributed, as long as the rest of the analysis
+        maps it to the output; each case is (input shape, output shape, mesh
+        sizes, input placements, expected input placements, expected output
+        placements).
+        """
+        r = Replicate()
+        ss0, ss1 = _StridedShard(0, split_factor=2), _StridedShard(1, split_factor=2)
+        cases = [
+            (
+                (4, 16),
+                (2, 32),
+                (2, 2, 2),
+                [ss0, Shard(1), ss1],
+                [ss0, r, r],
+                [Shard(1), r, r],
+            ),
+            ((4, 8), (32,), (2, 2, 2), [ss0, ss1, Shard(1)], [ss0, r, r], [ss0, r, r]),
+        ]
+        for in_shape, out_shape, mesh_sizes, placements, input_tgt, output in cases:
+            with self.subTest(in_shape=in_shape, out_shape=out_shape):
+                got_input_tgt, got_output = propagate_shape_and_sharding(
+                    placements,
+                    in_shape,
+                    view_groups(in_shape, out_shape),
+                    mesh_sizes,
+                    allow_copy=True,
+                )
+                self.assertEqual(list(got_input_tgt), input_tgt)
+                self.assertEqual(list(got_output), output)
+
     def test_view_ops(self):
         mesh_shape = (dist.get_world_size() // 2, 2)
         self.device_mesh = init_device_mesh(
@@ -796,6 +892,62 @@ class TestViewOps(DTensorContinuousTestBase):
         result_pmax = torch.view_as_complex(inp_dt_pmax)
         # P(max) should NOT propagate - output should be Replicate
         self.assertIsInstance(result_pmax.placements[0], Replicate)
+
+    def test_view_copy_redistributes_strided_shards_it_cannot_map(self):
+        """view_copy and reshape redistribute _StridedShard inputs the rule cannot map.
+
+        Each case is (mesh, input shape, placements, shape of a strict view
+        applied first or None, view_copy shape): a _StridedShard on a non-first
+        flatten dim, alone or with another _StridedShard of the same flatten,
+        also when the flattened dim is split again. Values and grads match.
+        """
+        aten = torch.ops.aten
+        n = self.world_size
+        m = n // 2
+        mesh = init_device_mesh(self.device_type, (n,))
+        mesh_2d = init_device_mesh(self.device_type, (m, 2))
+        mesh_2d_t = init_device_mesh(self.device_type, (2, m))
+        two_strided = [
+            _StridedShard(0, split_factor=3),
+            _StridedShard(1, split_factor=2),
+        ]
+        cases = [
+            (mesh, (2, 3, 2 * n), [Shard(2)], [2, 6 * n], [-1]),
+            (mesh_2d_t, (4, 6), two_strided, None, [-1]),
+            (mesh_2d, (4, 6, 5), two_strided[::-1], None, [24, -1]),
+            (mesh_2d_t, (4, 6), two_strided, None, [3, -1]),
+            (mesh_2d, (4, 6), two_strided[::-1], None, [3, -1]),
+            (mesh_2d_t, (4, 12), two_strided, None, [3, -1]),
+        ]
+        for case_mesh, shape, placements, pre_shape, target in cases:
+            with self.subTest(shape=shape, placements=placements, target=target):
+                x = torch.arange(math.prod(shape), dtype=torch.float).reshape(shape)
+                x.requires_grad_()
+                dt = distribute_tensor(x, case_mesh, placements)
+                self.assertEqual(dt.full_tensor(), x)
+                src = dt if pre_shape is None else dt.view(pre_shape)
+                expected = x.reshape(target)
+                result = aten.view_copy.default(src, target)
+                self.assertEqual(result.full_tensor(), expected)
+                grad = torch.randn(expected.shape)
+                result.backward(distribute_tensor(grad, case_mesh, result.placements))
+                self.assertEqual(dt.grad.full_tensor(), grad.reshape(shape))
+                with torch.inference_mode():
+                    self.assertEqual(src.reshape(target).full_tensor(), expected)
+
+    def test_non_strict_view_rule_raises_unless_it_may_copy(self):
+        """The rule raises the analysis's error for a layout it cannot map unless it
+        may copy: without allow_copy, and for a strict view even with allow_copy."""
+        two_strided = [
+            _StridedShard(0, split_factor=4),
+            _StridedShard(1, split_factor=2),
+        ]
+        rule = view_groups((6, 4), (4, 6))
+        for kwargs in ({}, {"strict_view": True, "allow_copy": True}):
+            with self.subTest(**kwargs), self.assertRaises(KeyError):
+                propagate_shape_and_sharding(
+                    two_strided, (6, 4), rule, (2, 2), **kwargs
+                )
 
     def test_dtensor_view_op_uneven(self):
         """
