@@ -485,15 +485,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 pytree._deregister_pytree_node(cls)
 
         def register(cls):
-            # The name is only a registry key here, so the <locals> in it is
-            # harmless; it must be unique because nameless registrations share
-            # one slot of SERIALIZED_TYPE_TO_PYTHON_TYPE, so the first
-            # deregistration deletes it and the next raises KeyError after it has
-            # already dropped its class from SUPPORTED_NODES.
-            name = f"{__name__}.{cls.__qualname__}"
-            pytree.register_pytree_node(
-                cls, lambda n: ([], None), lambda c, _: cls(), serialized_type_name=name
-            )
+            pytree.register_pytree_node(cls, lambda n: ([], None), lambda c, _: cls())
             self.addCleanup(deregister, cls)
 
         class Node:
@@ -536,6 +528,10 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         # ID_MATCH that is kept because it pickles as the global typing.Any.
         any_is_class = isinstance(pytree.Any, type)
         class_matches, id_matches = (2, 2) if any_is_class else (1, 3)
+        # The code checks are on the traced pytree functions (tree_flatten,
+        # tree_is_leaf, _get_node_type and dict's flatten_fn) and on TreeSpec's
+        # __init__ and __post_init__, which run on the TreeSpec built during
+        # tracing and are resolved through its class's MRO.
         self.assertEqual(
             counts - control_counts,
             {
@@ -543,7 +539,7 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
                 "MODULE_MATCH": 1,
                 "CLASS_MATCH": class_matches,
                 "ID_MATCH": id_matches,
-                "FUNCTION_CODE_MATCH": 4,
+                "FUNCTION_CODE_MATCH": 6,
             },
         )
         self.assertEqual(control_counts - counts, {})
