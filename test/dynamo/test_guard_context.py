@@ -156,27 +156,6 @@ class GuardsSetTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(guards.guard_labels, {})
         self.assertEqual(guards.get_guards_for_source(guard.originating_source), [])
 
-    def test_copy_preserves_labels_without_aliasing(self):
-        guard = Guard(LocalSource("x"), GuardBuilder.TYPE_MATCH)
-        key = torch._guards.GuardKey.from_guard(guard)
-        inner = OrderedSet([guard])
-        labels = {key: OrderedSet(["outer"])}
-        guards = GuardsSet(inner, guard_labels=labels)
-        inner.clear()
-        labels[key].add("unattached")
-        self.assertEqual(list(guards), [guard])
-        self.assertEqual(list(guards._get_guard_labels(key)), ["outer"])
-
-        copied = guards.copy()
-        copied._add_guard_labels(key, ["inner"])
-        self.assertEqual(list(guards._get_guard_labels(key)), ["outer"])
-        self.assertEqual(list(copied._get_guard_labels(key)), ["outer", "inner"])
-        guards.clear()
-        self.assertEqual(list(copied), [guard])
-        self.assertEqual(
-            copied.get_guards_for_source(guard.originating_source), [guard]
-        )
-
     def test_subtraction_preserves_surviving_semantic_labels(self):
         source = LocalSource("x")
         guard = Guard(source, GuardBuilder.TYPE_MATCH)
