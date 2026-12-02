@@ -3,6 +3,7 @@
 #include <ATen/Dispatch_v2.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/ThrustAllocator.h>
+#include <ATen/WrapDimUtils.h>
 
 #include <c10/util/Load.h>
 #include <utility>
@@ -208,6 +209,14 @@ _unique2_cuda(const Tensor& self, const bool sorted, const bool return_inverse, 
 
 std::tuple<Tensor, Tensor, Tensor>
 unique_dim_cuda(const Tensor& self, const int64_t dim, const bool sorted, const bool return_inverse, const bool return_counts) {
+  if (self.dim() == 1 && at::isIntegralType(self.scalar_type(), /*includeBool=*/false)) {
+    // On a 1-D tensor, unique along dim 0 is plain unique, and _unique2 gives
+    // identical outputs for integer dtypes with one host sync instead of
+    // several. Floating types are excluded because the two paths order NaNs
+    // and pick -0.0/0.0 differently; bool takes a separate _unique2 path.
+    maybe_wrap_dim(dim, self.dim());
+    return _unique2_cuda(self, /*sorted=*/true, return_inverse, return_counts);
+  }
   return AT_DISPATCH_V2(self.scalar_type(), "unique_dim", AT_WRAP([&] {
     return unique_dim_cuda_template<scalar_t>(self, dim, false, return_inverse, return_counts);
   }), AT_EXPAND(AT_ALL_TYPES), kBool, kBFloat16, kHalf, AT_EXPAND(AT_BAREBONES_UNSIGNED_TYPES));
