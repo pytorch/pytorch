@@ -292,7 +292,7 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         for mapping in mappings:
             torch._dynamo.reset()
-            reason = "container iterator" if mapping is None else "write to 'second'"
+            reason = "possible alias of a namespace with a pending write to 'second'"
             (keys,) = self._run_iterator(fn, x, obj, mapping, reason=reason)
             self.assertEqual(
                 list(keys), list(namespace if mapping is None else mapping)
@@ -316,7 +316,11 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         if namespace:
             owner = NamespaceOwner()
             owner.first = 1
-            backing, key, reason = vars(owner), "second", "live container iterator"
+            backing, key, reason = (
+                vars(owner),
+                "second",
+                r"possible alias of modified mapping L\['target'\]",
+            )
         else:
             backing = owner = kind({1: 1, 2: 2})
             key, reason = 3, r"pending mutation of L\['target'\]"
@@ -330,18 +334,33 @@ class TestIterators(torch._dynamo.test_case.TestCase):
             self.assertEqual(key in backing, alias)
 
     def test_escape_iterator_aliasing_optimizer_state(self):
-        @torch.compile(backend="eager")
         def fn(x, mapping, optimizer):
             optimizer.state["b"] = 1
             return x + 1, iter(mapping)
 
         x = torch.ones(1)
         optimizer = torch.optim.SGD([x], lr=0.1)
-        for alias in (False, True):
-            optimizer.state = {"a": 1}
-            mapping = optimizer.state if alias else optimizer.state.copy()
-            result, keys = fn(x, mapping, optimizer)
-            self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
+        for strict in (True, False):
+            torch._dynamo.reset()
+            run = torch.compile(fn, backend="eager", fullgraph=strict)
+            for alias in (False, True):
+                optimizer.state = {"a": 1}
+                mapping = optimizer.state if alias else optimizer.state.copy()
+                if strict:
+                    reason = (
+                        "pending mutation" if alias else "cannot guard against an alias"
+                    )
+                    self.assertRaisesRegex(
+                        Unsupported,
+                        reason + r" of L\['optimizer'\]\.state",
+                        run,
+                        x,
+                        mapping,
+                        optimizer,
+                    )
+                else:
+                    result, keys = run(x, mapping, optimizer)
+                    self.assertEqual((result, list(keys)), (x + 1, list(mapping)))
 
     @make_dynamo_test
     def test_list_iteration(self):
