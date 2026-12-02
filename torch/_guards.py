@@ -686,7 +686,10 @@ class GuardsSet:
         *,
         guard_labels: dict[GuardKey, OrderedSet[str]] | None = None,
     ) -> None:
-        self.inner: OrderedSet[Guard] = OrderedSet(inner)
+        if inner is None:
+            self.inner: OrderedSet[Guard] = OrderedSet()
+        else:
+            self.inner = inner
         self.guard_labels: dict[GuardKey, OrderedSet[str]] = {}
         # Map from source to list of guards with that source. Incrementally
         # built in `add` method.
@@ -725,9 +728,6 @@ class GuardsSet:
     # added guards between checkpoints for higher order ops
     def __sub__(self, other: GuardsSet) -> GuardsSet:
         return GuardsSet(self.inner - other.inner, guard_labels=self.guard_labels)
-
-    def copy(self) -> GuardsSet:
-        return GuardsSet(self.inner, guard_labels=self.guard_labels)
 
     def __bool__(self) -> bool:
         return bool(self.inner)
@@ -768,7 +768,7 @@ class GuardsSet:
             ):
                 self._remove_guard_labels(key)
 
-    def update(self, *others: Iterable[Guard]) -> None:
+    def update(self, *others: set[Guard]) -> None:
         for o in others:
             for g in o:
                 self.add(g, skip=1)
@@ -778,7 +778,7 @@ class GuardsSet:
 
     def get_guards_for_source(self, source: Source) -> list[Guard]:
         """Return all guards with the given originating_source."""
-        return list(self.source_to_guards.get(source, ()))
+        return list(self.source_to_guards[source])
 
     def remove_guards_with_source(self, source: Source) -> None:
         """Delete all guards that contain a given source"""
@@ -840,6 +840,7 @@ class GuardsContext(Checkpointable[GuardsCheckpointState]):
         )
 
     def restore_graphstate(self, state: GuardsCheckpointState) -> None:
+        # NB: "steals" the passed in state
         if not isinstance(state, GuardsCheckpointState):
             raise AssertionError(f"expected GuardsCheckpointState, got {type(state)}")
         self.dynamo_guards = GuardsSet(
@@ -1477,8 +1478,12 @@ def tracing(
 
 class _GuardContext(_DecoratorContextManager):
     def __init__(self, label: str) -> None:
-        self.label = label
+        self._label = label
         self._local = threading.local()
+
+    @property
+    def label(self) -> str:
+        return self._label
 
     def clone(self) -> _GuardContext:
         return self.__class__(self.label)
