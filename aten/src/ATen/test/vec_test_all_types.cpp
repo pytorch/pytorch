@@ -124,6 +124,22 @@ namespace {
             }
         }
     }
+    TEST(NeonUint8, RightShiftBoundaries) {
+        using vec = VecType<uint8_t>;
+        const uint8_t counts[] = {0, 1, 7, 8, 9, 127, 128, 255};
+        CACHE_ALIGN uint8_t input[vec::size()];
+        CACHE_ALIGN uint8_t shifts[vec::size()];
+        CACHE_ALIGN uint8_t actual[vec::size()];
+        for (const auto i : c10::irange(vec::size())) {
+            input[i] = static_cast<uint8_t>(128 + i * 7);
+            shifts[i] = counts[i % 8];
+        }
+        (vec::loadu(input) >> vec::loadu(shifts)).store(actual);
+        for (const auto i : c10::irange(vec::size())) {
+            const auto expected = shifts[i] >= 8 ? 0 : unsigned(input[i]) >> shifts[i];
+            EXPECT_EQ(actual[i], expected) << "lane=" << i;
+        }
+    }
 #endif
     template <typename T>
     class Memory : public ::testing::Test {};

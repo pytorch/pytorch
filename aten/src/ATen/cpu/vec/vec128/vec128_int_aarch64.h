@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
+#include <ATen/cpu/vec/vec128/vec128_int_common.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
@@ -451,7 +452,7 @@ Vectorized<int64_t> inline operator*(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return map_binary_scalar(a, b, [](int64_t x, int64_t y) {
+  return int_elementwise_binary_128(a, b, [](int64_t x, int64_t y) {
     return static_cast<int64_t>(
         static_cast<uint64_t>(x) * static_cast<uint64_t>(y));
   });
@@ -467,7 +468,7 @@ Vectorized<int64_t> inline operator/(
     const Vectorized<int64_t>& a,
     const Vectorized<int64_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return map_binary_scalar(a, b, std::divides<int64_t>());
+  return int_elementwise_binary_128(a, b, std::divides<int64_t>());
 #else
   int64x2_t x = a;
   int64x2_t y = b;
@@ -480,7 +481,7 @@ Vectorized<int32_t> inline operator/(
     const Vectorized<int32_t>& a,
     const Vectorized<int32_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return map_binary_scalar(a, b, std::divides<int32_t>());
+  return int_elementwise_binary_128(a, b, std::divides<int32_t>());
 #else
   int32x4_t x = a;
   int32x4_t y = b;

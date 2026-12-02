@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/cpu/vec/intrinsics.h>
+#include <ATen/cpu/vec/vec128/vec128_int_common.h>
 #include <ATen/cpu/vec/vec_base.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/irange.h>
@@ -312,11 +313,7 @@ Vectorized<uint8_t> inline operator>>(
   uint8x16_t x = a;
   uint8x16_t bound = vdupq_n_u8(8);
   uint8x16_t z = vminq_u8(b, bound);
-#if defined(_M_ARM64) && !defined(__clang__)
   return vshlq_u8(x, vnegq_s8(vreinterpretq_s8_u8(z)));
-#else
-  return x >> z;
-#endif
 }
 
 template <>
@@ -376,7 +373,7 @@ Vectorized<uint8_t> inline operator/(
     const Vectorized<uint8_t>& a,
     const Vectorized<uint8_t>& b) {
 #if defined(_M_ARM64) && !defined(__clang__)
-  return map_binary_scalar(a, b, std::divides<uint8_t>());
+  return int_elementwise_binary_128(a, b, std::divides<uint8_t>());
 #else
   uint8x16_t x = a;
   uint8x16_t y = b;

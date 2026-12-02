@@ -788,21 +788,6 @@ struct Vectorized {
   }
 };
 
-template <typename T, typename Op>
-inline Vectorized<T> map_binary_scalar(
-    const Vectorized<T>& a,
-    const Vectorized<T>& b,
-    Op op) {
-  __at_align__ T left[Vectorized<T>::size()];
-  __at_align__ T right[Vectorized<T>::size()];
-  a.store(left);
-  b.store(right);
-  for (const auto i : c10::irange(Vectorized<T>::size())) {
-    left[i] = op(left[i], right[i]);
-  }
-  return Vectorized<T>::loadu(left);
-}
-
 template <typename T>
 struct VecBoolType {
   using type = Vectorized<T>;
