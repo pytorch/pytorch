@@ -30,6 +30,10 @@ struct MatmulParams {
   idx_t b_stride_n;
   idx_t out_stride_m;
   idx_t out_stride_n;
+  idx_t bias_stride_m;
+  idx_t bias_stride_n;
+  idx_t a_batch, b_batch, out_batch, bias_batch; // batch strides
+  float alpha, beta; // beta == 0: bias is not read
 };
 
 #ifdef __METAL__
@@ -54,10 +58,11 @@ struct MatmulTile {
   uint32_t rows;
   uint32_t cols;
   uint32_t k;
+  device const T* bias;
 };
 
-// simdgroup-matrix tile GEMM: accumulates out[:rows, :cols] = A[:rows, :k] *
-// B[:k, :cols] in fp32 and writes the tile back.
+// simdgroup-matrix tile GEMM: out[:rows, :cols] = alpha * A[:rows, :k] *
+// B[:k, :cols] + beta * bias[:rows, :cols], accumulated in fp32.
 template <typename T, int BM, typename idx_t>
 inline void matmul_tile_gemm(
     thread const MatmulTile<T>& tile,
@@ -183,10 +188,16 @@ inline void matmul_tile_gemm(
         const uint32_t tile_col =
             warp_n + j * kMatmulFragDim + frag_n + element;
         if (tile_col < tile_cols) {
+          float v = params.alpha * accum[i][j].thread_elements()[element];
+          if (params.beta != 0) {
+            v += params.beta *
+                float(tile.bias
+                          [tile_row * params.bias_stride_m +
+                           tile_col * params.bias_stride_n]);
+          }
           tile.out
               [tile_row * params.out_stride_m +
-               tile_col * params.out_stride_n] =
-              static_cast<T>(accum[i][j].thread_elements()[element]);
+               tile_col * params.out_stride_n] = static_cast<T>(v);
         }
       }
     }
