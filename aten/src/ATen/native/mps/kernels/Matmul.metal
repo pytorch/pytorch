@@ -9,6 +9,9 @@
 
 using namespace metal;
 #include <ATen/native/mps/kernels/Gemv.h>
+#if C10_METAL_HAS_MPP
+#include <ATen/native/mps/kernels/MppGemm.h>
+#endif
 
 constant uint TILE_DIM = 16;
 
@@ -69,45 +72,6 @@ kernel void matmul_simd(
 INSTANTIATE_MATMUL_SIMD_DTYPE(float);
 INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
-
-#if C10_METAL_HAS_MPP
-template <typename T, int BM, bool TA, bool TB>
-[[max_total_threads_per_threadgroup(
-    matmul_simdgroups(BM, kMatmulTileN) * simdgroup_size)]]
-kernel void matmul_mpp(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    constant MatmulParams<uint64_t>& params [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]]) {
-  auto tile = matmul_tile<T, BM>(a, b, out, params, tgid);
-  matmul_mpp_gemm<T, BM, kMatmulTileN, TA, TB>(tile, params);
-}
-
-#define INSTANTIATE_MATMUL_MPP(T, BM, TA, TB, LAYOUT)                        \
-  template [[host_name("matmul_mpp_" #LAYOUT "_" #T "_bm" #BM)]] kernel void \
-  matmul_mpp<T, BM, TA, TB>(                                                 \
-      device const T*,                                                       \
-      device const T*,                                                       \
-      device T*,                                                             \
-      constant MatmulParams<uint64_t>&,                                      \
-      uint2)
-
-#define INSTANTIATE_MATMUL_MPP_BM(T, BM)           \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, false, nn); \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, true, nt);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, false, tn);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, true, tt)
-
-#define INSTANTIATE_MATMUL_MPP_DTYPE(T) \
-  INSTANTIATE_MATMUL_MPP_BM(T, 16);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 32);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 64)
-
-INSTANTIATE_MATMUL_MPP_DTYPE(float);
-INSTANTIATE_MATMUL_MPP_DTYPE(half);
-INSTANTIATE_MATMUL_MPP_DTYPE(bfloat);
-#endif
 
 template <typename T1, typename T2, typename TA>
 inline TA matmul_inner(
