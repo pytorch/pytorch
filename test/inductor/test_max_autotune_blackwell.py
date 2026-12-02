@@ -4877,6 +4877,51 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("tma_store", (False, True))
+    def test_blackwell_bmm_template_default_2cta_configs(self, tma_store: bool):
+        # The default 2CTA configs are offered only where paired CTAs run;
+        # elsewhere they are dropped rather than run with one CTA.
+        a = torch.randn(4, 256, 512, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(4, 512, 256, device=GPU_TYPE, dtype=torch.bfloat16)
+        offered = []
+
+        def lowering(a_node, b_node):
+            choices = V.choices.get_template_configs(
+                MMKernelInputs([a_node, b_node]),
+                [blackwell_ws_persistent_tma_bmm_template],
+                "bmm",
+            )
+            offered.extend(choices)
+            return choices[0].output_node()
+
+        with (
+            mock.patch.dict(
+                lowerings,
+                {torch.ops.inductor_test.blackwell_bmm.default: lowering},
+            ),
+            config.patch(
+                compile_threads=1,
+                **{"triton.enable_template_tma_store": tma_store},
+            ),
+        ):
+            torch.compile(blackwell_bmm, fullgraph=True)(a, b)
+
+        configs = CUDABlackwellBMMTemplateConfigHeuristic.bmm_configs
+        two_cta = sum(c.two_ctas for c in configs)
+        self.assertGreater(two_cta, 0)
+        paired = meta_ws_enabled() and has_two_ctas() and tma_store
+        self.assertEqual(
+            len(offered), len(configs) - (0 if paired else two_cta), offered
+        )
+        self.assertEqual(
+            sum("TWO_CTAS=True" in c.description for c in offered),
+            two_cta if paired else 0,
+        )
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
     def test_blackwell_bmm_template_flat_output_rejects_m_tail(self) -> None:
         bsz, m, k, n = 3, 200, 256, 136
         a = torch.randn(bsz, m, k, device=GPU_TYPE, dtype=torch.bfloat16)
