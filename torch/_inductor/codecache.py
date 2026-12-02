@@ -26,7 +26,7 @@ import textwrap
 import threading
 import warnings
 from bisect import bisect_right
-from collections.abc import Set as AbstractSet
+from collections.abc import Mapping, Set as AbstractSet
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -157,7 +157,11 @@ from .cache_key import (
     FX_GRAPH_CACHE_KEY_STRATEGY,
     SYSTEM_CACHE_KEY_STRATEGY,
 )
-from .output_code import CompiledFxGraph
+from .output_code import (
+    annotate_fx_graph_runnable,
+    CompiledFxGraph,
+    fx_graph_runnable_metadata,
+)
 from .remote_cache import cache_stats, create_cache
 from .runtime import autotune_cache
 from .runtime.autotune_cache import AutotuneCacheBundler
@@ -1648,6 +1652,7 @@ class FxGraphHashDetails:
             triton_kernel_wrapper_mutation,
         )
         from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_specialization,
             user_defined_triton_kernel_transitive_closure_source_code,
         )
 
@@ -1685,11 +1690,20 @@ class FxGraphHashDetails:
                             kernel
                         )
                     )
+                    do_not_specialize, alignment_exclusions = (
+                        user_defined_triton_kernel_specialization(kernel)
+                    )
                     constant_args = kernel_side_table.get_constant_args(
                         node.kwargs["constant_args_idx"]
                     )
                     self.user_defined_triton_source.append(
-                        (kernel_source, constant_args, configs)
+                        (
+                            kernel_source,
+                            do_not_specialize,
+                            alignment_exclusions,
+                            constant_args,
+                            configs,
+                        )
                     )
 
         no_tensor_inputs = not any(isinstance(x, torch.Tensor) for x in example_inputs)
@@ -1759,22 +1773,6 @@ class FxGraphHashDetails:
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         self.compile_on_one_rank = _coor_enabled()
-
-        # Include cudagraph annotation in cache key only when it changes
-        # behavior. When both fwd and bwd are overridden to the same value,
-        # normalize to a simple boolean (equivalent to flipping the config).
-        # When fwd and bwd differ, include the full annotation.
-        if gm is not None:
-            annotation = gm.meta.get("cudagraph_annotation")
-            if annotation is not None:
-                default = config.triton.cudagraphs
-                if annotation.fwd == annotation.bwd and annotation.fwd is not None:
-                    if annotation.fwd != default:
-                        self.cudagraph_override = annotation.fwd
-                elif (annotation.fwd is not None and annotation.fwd != default) or (
-                    annotation.bwd is not None and annotation.bwd != default
-                ):
-                    self.cudagraph_annotation = annotation
 
         # Also hash on various system info (including the triton compiler version).
         self.torch_version = torch_key()
@@ -2259,6 +2257,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
         constants: CompiledFxGraphConstants,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Cache specific post compile steps that need to run if we find a graph in the cache
@@ -2311,14 +2310,17 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
 
         output_code_log.debug("Output code: \n%s", code)
         output_code_log.debug("Output code written to: %s", artifact_path)
-        # On cache hit, use artifact path as filename
+        current_fx_kwargs = cast(
+            "_CompileFxKwargs",
+            {**graph.fx_kwargs, "graph_id": None, **(fx_kwargs or {})},
+        )
+        graph.fx_kwargs = current_fx_kwargs
         trace_structured(
             "artifact",
-            metadata_fn=lambda: {
-                "name": "fx_graph_runnable",
-                "encoding": "string",
-            },
-            payload_fn=lambda: graph.runnable_graph_str,
+            metadata_fn=lambda: fx_graph_runnable_metadata(current_fx_kwargs),
+            payload_fn=lambda: annotate_fx_graph_runnable(
+                graph.runnable_graph_str, current_fx_kwargs
+            ),
         )
         trace_structured(
             "inductor_post_grad_graph",
@@ -2366,6 +2368,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup a compiled graph in the cache by key. On a hit, return the
@@ -2421,7 +2424,9 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 "fx graph cache key %s post-load guards: %s", key, shape_env.guards
             )
 
-        return FxGraphCache.cache_hit_post_compile(graph, cache_info, constants)
+        return FxGraphCache.cache_hit_post_compile(
+            graph, cache_info, constants, fx_kwargs
+        )
 
     @staticmethod
     def _current_extern_libs_key() -> str | None:
@@ -2594,6 +2599,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         constants: CompiledFxGraphConstants,
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
+        fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup the graph with the given key, and return results and metadata.
@@ -2601,7 +2607,13 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         differently from FXGraphCache.
         """
         compiled_graph, cache_info = FxGraphCache._lookup_graph(
-            key, example_inputs, local, remote_cache, constants, evaluate_guards
+            key=key,
+            example_inputs=example_inputs,
+            local=local,
+            remote_cache=remote_cache,
+            constants=constants,
+            evaluate_guards=evaluate_guards,
+            fx_kwargs=fx_kwargs,
         )
         cache_info: CacheInfo = {
             **cache_info,
