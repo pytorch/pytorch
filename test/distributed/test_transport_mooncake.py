@@ -615,8 +615,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         file = self._temp_file(size)
         source = torch.arange(size, dtype=torch.uint8)
         destination = torch.zeros_like(source)
-        source_view = transport.register_memory(source).to_view()
-        destination_view = transport.register_memory(destination).to_mutable_view()
+        source_memory = transport.register_memory(source)
+        destination_memory = transport.register_memory(destination)
+        source_view = source_memory.to_view()
+        destination_view = destination_memory.to_mutable_view()
         storage = transport.register_storage("FILE", file.name, size)
         self.assertIsInstance(storage, MooncakeStorage)
         remote = storage.to_remote_buffer()
@@ -652,6 +654,10 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             forged = replace(remote, memory_type=memory_type, device_id=0)
             with self.assertRaisesRegex(ValueError, "not registered"):
                 transport.read(destination_view, forged)
+        for memory_type in ("OBJ", "BLOCK"):
+            relabeled = replace(remote, memory_type=memory_type)
+            with self.assertRaisesRegex(ValueError, "not registered"):
+                transport.read(destination_view, relabeled)
         with patch.object(transport, "_cuda_stream") as cuda_stream:
             transport.write_stream(source_view, remote, stream=MagicMock())
             transport.read_stream(destination_view, remote, stream=MagicMock())
@@ -662,12 +668,16 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
             self._tent_transport().unregister_storage(storage)
         transport.unregister_storage(storage)
         transport.unregister_storage(storage)
-        # Open storage fds keep the transport alive until close.
-        self.assertIn(transport, _mooncake._live_transports)
         with self.assertRaisesRegex(ValueError, "not registered"):
             transport.read(destination_view, remote)
         with self.assertRaisesRegex(RuntimeError, "unregistered"):
             storage.to_remote_buffer()
+        # Open storage fds keep the transport alive until close.
+        transport.unregister_memory(source_memory)
+        transport.unregister_memory(destination_memory)
+        self.assertIn(transport, _mooncake._live_transports)
+        transport.close()
+        self.assertNotIn(transport, _mooncake._live_transports)
 
     def test_file_storage_validation(self):
         file = self._temp_file(16)
@@ -818,7 +828,7 @@ class TestMooncakeTransportIntegration(TransportTestMixin, TestCase):
     def test_file_storage(self):
         transport = self._new_transport()
         if not transport._tent:
-            self.skipTest("set MC_USE_TENT=1")
+            self.skipTest("set MC_USE_TENT=1 or MC_USE_TEV1=1")
         size = 1 << 20
         with tempfile.NamedTemporaryFile() as file:
             os.ftruncate(file.fileno(), size)

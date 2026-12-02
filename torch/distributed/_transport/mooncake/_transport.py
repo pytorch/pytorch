@@ -547,6 +547,8 @@ class MooncakeTransport(Transport):
         remote_buffer = cast(MooncakeRemoteBuffer, remote_buffer)
         if remote_buffer.endpoint != self._endpoint:
             return None
+        if remote_buffer.memory_type != "FILE":
+            return None
         return self._storage.get(remote_buffer.device_id)
 
     def _is_storage(self, remote_buffer: RemoteBuffer) -> bool:
