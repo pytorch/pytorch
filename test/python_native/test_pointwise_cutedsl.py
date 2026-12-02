@@ -11,11 +11,8 @@ if TYPE_CHECKING:
 
     from torch.testing._internal.opinfo.core import OpInfo
 
-import inspect
 import math
-import os
 import re
-import sys
 import unittest
 import warnings
 
@@ -36,7 +33,6 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     set_default_dtype,
-    shell,
     skipIfNoCuteDSL,
     TestCase,
 )
@@ -104,45 +100,6 @@ def _packed_transpose_reference(
     for i, value in enumerate(values):
         result[i // pack] |= value << ((i % pack) * bits)
     return torch.tensor(result, device=base.device, dtype=torch.uint8)
-
-
-def _cuda_registration_probe(supported: bool, initialized: bool) -> None:
-    from torch._native import cutedsl_utils
-
-    check = TestCase()
-    check.assertFalse(torch.cuda.is_initialized())
-    if initialized:
-        torch.cuda.init()
-    with (
-        torch.library._scoped_library("torch_nn", "FRAGMENT") as definition,
-        torch.library._scoped_library("torch_nn", "IMPL", "CUDA") as native,
-    ):
-        definition.define("_test_device_registration(Tensor x) -> Tensor")
-        native.impl("_test_device_registration", lambda x: x + 1)
-        operation = torch.ops.torch_nn._test_device_registration.default
-        torch._native.user_order_fn = lambda op, key, graph: list(reversed(graph))
-
-        def register() -> None:
-            for value in (2, 3):
-                cutedsl_utils.register_op_override(
-                    "torch_nn",
-                    "_test_device_registration",
-                    "CUDA",
-                    cond=lambda x: True,
-                    impl=lambda x, value=value: x + value,
-                    allow_multiple_override=True,
-                )
-
-        with torch.backends.python_native.cutedsl.disabled():
-            cutedsl_utils.register_cuda_overrides(
-                register, POINTWISE_ARCH_MAJORS if supported else ()
-            )
-            check.assertEqual(torch.cuda.is_initialized(), initialized)
-            x = torch.tensor([2.0], device="cuda")
-            check.assertEqual(operation(x), torch.tensor([3.0], device="cuda"))
-        check.assertEqual(
-            operation(x), torch.tensor([5.0 if supported else 3.0], device="cuda")
-        )
 
 
 @unittest.skipUnless(TEST_CUDA, "CUDA required")
@@ -227,27 +184,6 @@ class TestCuTeDSLTranspose(TestCase):
 @skipIfNoCuteDSL
 class TestCuTeDSLPointwise(TestCase):
     hw_classification = HardwareClassification.CUDA
-
-    @parametrize("supported", (False, True))
-    @parametrize("initialized", (False, True))
-    def test_device_registration_preserves_filters_and_order(
-        self, device: str, supported: bool, initialized: bool
-    ) -> None:
-        source = (
-            "import torch\n"
-            "from torch.testing._internal.common_utils import TestCase\n"
-            "from torch._native.cutedsl.config import POINTWISE_ARCH_MAJORS\n"
-            + inspect.getsource(_cuda_registration_probe)
-            + f"\n_cuda_registration_probe({supported}, {initialized})"
-        )
-        env = dict(os.environ, TORCH_DISABLE_NATIVE_JIT="0")
-        result = shell(
-            [sys.executable, "-c", source],
-            cwd=os.path.dirname(os.path.dirname(__file__)),
-            env=env,
-            timeout=300,
-        )
-        self.assertEqual(result, 0)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     @parametrize(

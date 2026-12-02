@@ -9,19 +9,16 @@ import torch
 import torch._subclasses.fake_tensor
 
 
-def is_traced(t: torch.Tensor, *, device: torch.device | None = None) -> bool:
+def is_traced(t: torch.Tensor) -> bool:
     # Fake and meta tensors have no launchable storage. The exact-type check is faster than
     # is_fake() (0.52 vs 1.01us), but C++ dispatch-key wrappers can also be exact tensors.
     if type(t) is torch.Tensor:
         return (
-            (t.device if device is None else device).type == "meta"
+            t.device.type == "meta"
             or torch._is_functional_tensor(t)
             or torch._C._is_fake_tensor(t)
         )
-    return (
-        torch._subclasses.fake_tensor.is_fake(t)
-        or (t.device if device is None else device).type == "meta"
-    )
+    return torch._subclasses.fake_tensor.is_fake(t) or t.device.type == "meta"
 
 
 @functools.cache

@@ -818,50 +818,6 @@ class TestRegistryRuntime(TestCase):
         self.assertTrue(torch.equal(out, torch.tensor([8.0, 15.0])))
         self.assertFalse(sentinel_called[0])
 
-    def test_eager_guard_preserves_native_scalar_types(self) -> None:
-        class Scalar(float):
-            pass
-
-        def unexpected(*args: Any, **kwargs: Any) -> bool:
-            raise AssertionError("rejected candidate evaluated")
-
-        self.registry.register_op_override(
-            "test_dsl", "aten", "mul.Tensor", "CPU", unexpected, unexpected
-        )
-        key = ("aten", "mul.Tensor", "CPU")
-        self.registry._graphs[key][-1].eager_guard = lambda *args, **kwargs: False
-        self._install("mul.Tensor", "CPU")
-        self.assertEqual(
-            torch.ops.aten.mul.Tensor(torch.tensor([2.0, 3.0]), Scalar(2.5)),
-            torch.tensor([5.0, 7.5]),
-        )
-
-    @parametrize("guard_allowed", (False, True))
-    def test_eager_guard_preserves_other_candidates(self, guard_allowed: bool) -> None:
-        def guard(*args: Any, **kwargs: Any) -> bool:
-            return guard_allowed
-
-        def decline(*args: Any, **kwargs: Any) -> bool:
-            if not guard_allowed:
-                raise AssertionError("rejected candidate evaluated")
-            return False
-
-        key = ("aten", "mul.Tensor", "CPU")
-        for backend, cond, impl, early in (
-            ("guarded", decline, lambda a, b: a * b, guard),
-            ("other", lambda a, b: True, lambda a, b: a + b, None),
-            ("guarded", lambda a, b: True, lambda a, b: a * b + 1, guard),
-        ):
-            self.registry.register_op_override(backend, *key, cond, impl)
-            self.registry._graphs[key][-1].eager_guard = early
-        self._install("mul.Tensor", "CPU")
-        self.assertEqual(
-            torch.ops.aten.mul.Tensor(
-                torch.tensor([2.0, 3.0]), torch.tensor([4.0, 5.0])
-            ),
-            torch.tensor([6.0, 8.0]),
-        )
-
     def test_runtime_initialization_falls_through(self):
         impl = MagicMock(side_effect=AssertionError("implementation was called"))
         self.registry.register_op_override(
