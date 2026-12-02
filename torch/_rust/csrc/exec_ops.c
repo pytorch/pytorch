@@ -164,6 +164,23 @@ PyObject* tr_names_get(PyObject* d, PyObject* name) {
   return v;
 }
 
+// THE ENGINE'S ONE DOOR TO _PyType_Lookup. On a miss of its cache CPython's
+// lookup takes an exception that is pending for one of its own: it answers
+// "nothing" and clears it (typeobject.c find_name_in_mro, _PyType_Lookup).
+// The engine also asks where an exception of the program's is pending (a
+// frame that ends by one, a death in an unwind), so that exception is put
+// aside for the lookup and put back: the answer is the class's, and what
+// was pending still is. Borrowed, or NULL. Runs no Python code.
+static PyObject* type_lookup(PyTypeObject* tp, PyObject* name) {
+  if (!PyErr_Occurred()) {
+    return _PyType_Lookup(tp, name);
+  }
+  PyObject* pending = PyErr_GetRaisedException();
+  PyObject* found = _PyType_Lookup(tp, name);
+  PyErr_SetRaisedException(pending);
+  return found;
+}
+
 // What the class tp, with the classes it resolves names in, has under
 // `name` (borrowed), or NULL; *refused where the engine does not ask. Runs
 // no Python code.
@@ -174,7 +191,7 @@ static PyObject* class_lookup(PyTypeObject* tp, PyObject* name, int* refused) {
     return NULL;
   }
   *refused = 0;
-  return _PyType_Lookup(tp, name);
+  return type_lookup(tp, name);
 }
 
 // The same for C code of the engine in another file (calls_slots.c).
@@ -2606,10 +2623,60 @@ int tr_attr_home(PyObject* obj, PyObject* name, PyObject** dict, int direct) {
   return has ? 2 : 1;
 }
 
+// Whether tp's version tag says that no class tp resolves names in was
+// changed. CPython takes a class's tag away when that class or a base of
+// it is changed (typeobject.c PyType_Modified, down tp_subclasses), and
+// from no other class. A class whose metaclass has its own mro() can
+// resolve names in a class that is no base of it, and so can a class
+// whose MRO was put together from such a class's; CPython 3.12 gives them
+// a tag all the same (assign_version_tag, at the next lookup), which a
+// change of the foreign class never takes. So: the metaclass's `mro` is
+// type's own, and every class of the MRO behind tp is a base of a class in
+// front of it (which a metaclass that lost its mro(), a class given
+// another metaclass, and a class given such a class as a base are not
+// told by the first). Runs no Python code.
+static int class_of_bases(PyTypeObject* tp) {
+  PyObject* mro = tp->tp_mro;
+  if (mro == NULL || !PyTuple_Check(mro) || PyTuple_GET_SIZE(mro) == 0 || PyTuple_GET_ITEM(mro, 0) != (PyObject*)tp) {
+    return 0;
+  }
+  for (Py_ssize_t i = 1; i < PyTuple_GET_SIZE(mro); i++) {
+    int found = 0;
+    for (Py_ssize_t j = i - 1; j >= 0 && !found; j--) {
+      PyObject* front = PyTuple_GET_ITEM(mro, j);
+      PyObject* bases = PyType_Check(front) ? ((PyTypeObject*)front)->tp_bases : NULL;
+      for (Py_ssize_t k = 0; bases != NULL && PyTuple_Check(bases) && k < PyTuple_GET_SIZE(bases) && !found; k++) {
+        found = PyTuple_GET_ITEM(bases, k) == PyTuple_GET_ITEM(mro, i);
+      }
+    }
+    if (!found) {
+      return 0;
+    }
+  }
+  PyTypeObject* meta = Py_TYPE(tp);
+  if (meta == &PyType_Type) {
+    return 1;
+  }
+  PyObject* name = ID(mro);
+  if (name == NULL) {
+    PyErr_Clear();
+    return 0;
+  }
+  // type's own `mro`, through class_lookup: where a namespace of type holds
+  // a key that is no str, no key is compared, and tp has no tag to go by.
+  int refused;
+  PyObject* own = class_lookup(&PyType_Type, name, &refused);
+  // The metaclass's `mro`: class_of_names(meta) stands in front of the lookup
+  // in the one expression, and where it does not hold tp has no tag either.
+  return own != NULL && class_of_names(meta) && type_lookup(meta, name) == own;
+}
+
 // tp's version tag, which CPython changes when tp or one of its bases is
-// modified; 0 if tp can't have one. An immutable type's never changes.
+// modified; 0 if tp can't have one, or has one that does not say so
+// (class_of_bases): whoever goes by a remembered tag asks such a class
+// the long way every time. An immutable type's never changes.
 unsigned int tr_type_version(PyTypeObject* tp) {
-  return PyUnstable_Type_AssignVersionTag(tp) ? tp->tp_version_tag : 0;
+  return class_of_bases(tp) && PyUnstable_Type_AssignVersionTag(tp) ? tp->tp_version_tag : 0;
 }
 
 int tr_type_version_is(PyTypeObject* tp, unsigned int tag) {
@@ -2659,6 +2726,99 @@ uint64_t tr_dict_version(PyObject* d) {
 PyObject* tr_instance_dict(PyObject* obj) {
   PyObject** at = _PyObject_GetDictPtr(obj);
   return at == NULL ? NULL : *at;
+}
+
+// A READ OF obj.__dict__ BY THE CLASS'S OWN DESCRIPTOR, ASKED AGAIN CHEAPLY.
+// A region's entry asks every `obj.__dict__` its trace read through a C
+// descriptor again (src/exec/reads.rs `Read::holds`; nn.Module.__getattr__
+// reads one for every parameter and submodule a forward names, hundreds per
+// entry of a model), each by PyObject_GenericGetAttr. For an object of a
+// class whose `__dict__` is the getset CPython gives a class that a class
+// statement makes, and none of whose bases is a class of C with a dict of
+// its own, that lookup is PyObject_GenericGetDict: the dict the object has
+// in memory. The functions below answer for such a class without the
+// lookup, and say "ask the long way" for every other.
+
+// How often a read of an object's `__dict__` was answered where the dict
+// is (tr_dict_slot_now), for the process: for tests.
+static uint64_t dict_slots_plain;
+
+uint64_t tr_dict_slots_plain(void) {
+  return dict_slots_plain;
+}
+
+// The getter of the getset the class tp has under `__dict__` (as a load of
+// the attribute finds it: the first along the MRO), or NULL: something else
+// is there, or nothing. Runs no Python code.
+void* tr_dict_getter(PyTypeObject* tp) {
+  // Not asked here: the caller in this file asks class_of_names(tp) in front
+  // of the call; the crate's hands a class it made, which has the name itself.
+  PyObject* descr = type_lookup(tp, ID(__dict__));
+  if (descr == NULL || !Py_IS_TYPE(descr, &PyGetSetDescr_Type)) {
+    return NULL;
+  }
+  return (void*)((PyGetSetDescrObject*)descr)->d_getset->get;
+}
+
+// Whether reading `name` of an object of class tp by PyObject_GenericGetAttr
+// is, for as long as tp keeps its version tag, reading the dict the object
+// has (see above): `name` is the str "__dict__" itself, every namespace of
+// tp is asked by name (class_of_names), what tp has under it is the getset
+// whose getter is `plain` (the one of a class made by a call of `type`:
+// interp.rs made_by_type; NULL: no class is plain), and no base of tp that
+// is no heap class has a dict (typeobject.c get_builtin_base_with_dict,
+// which that getter would hand the read to). In *tag the tag the answer,
+// yes or no, was found under: it stands for as long as tp has that tag
+// (0: tp has none to go by, the answer is no, and is to be asked for
+// again). Runs no Python code.
+int tr_dict_slot_plain(PyTypeObject* tp, PyObject* name, void* plain, unsigned int* tag) {
+#if PY_VERSION_HEX >= 0x030D0000
+  // (Where the dict is beside the object is CPython 3.12's.)
+  *tag = 0;
+  return 0;
+#else
+  *tag = tr_type_version(tp);
+  if (*tag == 0 || plain == NULL || name != ID(__dict__) || !class_of_names(tp) || tr_dict_getter(tp) != plain) {
+    return 0;
+  }
+  for (PyTypeObject* t = tp; t->tp_base != NULL; t = t->tp_base) {
+    if (t->tp_dictoffset != 0 && !(t->tp_flags & Py_TPFLAGS_HEAPTYPE)) {
+      return 0;
+    }
+  }
+  return 1;
+#endif
+}
+
+// For a class tr_dict_slot_plain said yes to under `tag`: 1 and in *dict
+// (borrowed) what `obj.__dict__` gives now, if obj is of that very class,
+// the class still has that tag (no class it resolves names in was changed
+// since: tr_type_version gives a tag only where the tag says so),
+// and obj has a dict in memory whose keys are all str (what the long way
+// asks before it looks: tr_names_asks_object). 0: ask the long way (another
+// class, a class changed since, an object whose attributes are kept in the
+// object or that has no dict yet: the long way makes one). Makes nothing
+// and runs no Python code.
+int tr_dict_slot_now(PyObject* obj, PyTypeObject* tp, unsigned int tag, PyObject** dict) {
+  if (Py_TYPE(obj) != tp || !tr_type_version_is(tp, tag)) {
+    return 0;
+  }
+  PyObject* own = NULL;
+  if (tp->tp_flags & Py_TPFLAGS_MANAGED_DICT) {
+    // (As in tr_names_asks_object: the dict, or with the low bit set the
+    // values kept in the object.)
+    uintptr_t word = (uintptr_t)((PyObject**)obj)[-3];
+    own = (word & 1) ? NULL : (PyObject*)word;
+  } else {
+    PyObject** at = _PyObject_GetDictPtr(obj);
+    own = at == NULL ? NULL : *at;
+  }
+  if (own == NULL || !dict_of_names(own)) {
+    return 0;
+  }
+  dict_slots_plain++;
+  *dict = own;
+  return 1;
 }
 
 // One holder of what a region's trace read, as the region's entry walks

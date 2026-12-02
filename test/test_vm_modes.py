@@ -3448,14 +3448,14 @@ MODES_LOOPS = {
 def modes_front(fn, compiled):
     """What the trace of the block (or the span) that the first line of
     ``fn``'s body is in came to, how often its region ran, and why it is
-    none."""
+    none. Where the code was planned again and that block is another now:
+    the same of each plan's block, as a list."""
     line = fn.__code__.co_firstlineno
     rows = [r for r in vm.regions(compiled) if r["function"] == fn.__name__]
     spans = [r for r in rows if r["kind"] == "span"]
-    (row,) = spans or [
-        r for r in rows if r["kind"] == "block" and r["lines"][0] == line
-    ]
-    return row["state"], row["runs"], row["why"]
+    found = spans or [r for r in rows if r["kind"] == "block" and r["lines"][0] == line]
+    fronts = [(r["state"], r["runs"], r["why"]) for r in found]
+    return fronts[0] if len(fronts) == 1 else fronts
 
 
 def modes_compare(test, case, device):
@@ -3859,7 +3859,16 @@ MODES_OBJECTS = {
         state=lambda h, out: h.n,
     ),
     # A class that hands out its objects itself is called behind the region.
-    "handed_out_by_its_class": ModesLoop(modes_object_handed_out, lambda d: None),
+    # (The call is in the block that is planned first: the `__new__` of the
+    # class and the stores of its `__init__` are judged as their frames run.
+    # Its trace finds among the outputs an object that `object.__new__` gave,
+    # which no region builds anew; the code is planned again with the call
+    # behind the block, whose region runs from one call later.)
+    "handed_out_by_its_class": ModesLoop(
+        modes_object_handed_out,
+        lambda d: None,
+        front=[("refused", 0, "an output is a ModesPooled"), ("region", 8, None)],
+    ),
     # A namedtuple or an OrderedDict is built of what it holds, each by its
     # own rule: a list in it that was there before is the object itself.
     "node_holding_a_known_list": ModesLoop(
@@ -3902,14 +3911,21 @@ MODES_OBJECTS = {
         lambda d: modes_numbers(40),
         front=modes_method_refused("list_iterator"),
     ),
+    # (The method stores through its first parameter into an object that was
+    # there before the run. Such a store is taken for one into an object
+    # the run makes and drops until the trace of its block finds otherwise:
+    # that trace is refused, the code is planned again, and the region in
+    # front runs from one call later.)
     "method_of_a_known_object": ModesLoop(
         modes_method_of_held,
         lambda d: ModesCounter(),
+        front=("region", 8, None),
         state=lambda h, out: h.n,
     ),
     "method_that_was_there_before": ModesLoop(
         modes_method_that_is_kept,
         lambda d: ModesCounter(),
+        front=("region", 8, None),
         state=lambda h, out: h.n,
     ),
     "method_of_a_known_list": ModesLoop(
@@ -4426,7 +4442,8 @@ MODES_VALUE_READS = {
     "int_item": (modes_value_int_item, 6),
     "tolist": (modes_value_tolist, 5),
     "equal": (modes_value_equal, 5),
-    "assert": (modes_value_assert, 10),
+    # (`torch.isfinite` is one operation: the four its kernel runs are below it.)
+    "assert": (modes_value_assert, 7),
     "in_callee": (modes_value_in_callee, 7),
     # A tensor with no dimensions as an index: torch reads its value.
     "index": (modes_value_index, 7),
@@ -4641,7 +4658,8 @@ class TestVmValueReads(TestCase):
         rows = vm.regions(compiled)
         step = [r for r in rows if r["function"] == "modes_value_step"]
         forward = [r for r in step if r["state"] == "region"]
-        self.assertEqual([r["ops"] for r in forward], [8], msg=f"{step}")
+        # The layer is one operation (`linear`), and six behind it.
+        self.assertEqual([r["ops"] for r in forward], [7], msg=f"{step}")
         self.assertGreater(forward[0]["runs"], 30)
 
 
@@ -6457,8 +6475,9 @@ class TestVmModuleHooks(TestCase):
         self.same(self.calls(net, compiled, device, install), want)
         # The region of the calls before runs again once the module is as
         # it was; while it is not, every call is a miss of that region.
+        # (The layer and the six operations behind it.)
         first = next(
-            r for r in vm.regions(compiled) if r["state"] == "region" and r["ops"] == 8
+            r for r in vm.regions(compiled) if r["state"] == "region" and r["ops"] == 7
         )
         self.assertEqual(first["misses"], {miss: 8}, msg=f"{first}")
         self.assertEqual(first["runs"], 12, msg=f"{first}")
@@ -7549,16 +7568,14 @@ class ModesDroppedCalled(ModesDropped):
 
 MODES_STALE_READ = None
 MODES_FOREIGN = "a frame that is not the body's ran under it"
-MODES_FOREIGN_AT_THE_DROP = "between two instructions"
 MODES_FOREIGN_LET_GO = "when the trace let go of what it held"
-
-
-def modes_foreign_dropped(moment):
-    """What a trace says that ModesDropped's finalizer ran under."""
-    line = ModesDropped.__del__.__code__.co_firstlineno
-    return (
-        f"{MODES_FOREIGN} (ModesDropped.__del__ of {__name__}, line {line}, {moment})"
-    )
+# A trace gives up where an instruction shows it an object of a class with a
+# finalizer (exec/made.rs): here, where its run makes one. Its records let go
+# there, and the object dies where the run drops it.
+MODES_FOREIGN_SHOWN = "whose death runs code of the program's"
+# The refusals of a trace under which an object dies, or would have died,
+# whose death runs code of the program's.
+MODES_FOREIGN_REFUSED = (MODES_FOREIGN, MODES_FOREIGN_SHOWN)
 
 
 def modes_stale_reading(x):
@@ -8213,11 +8230,12 @@ class TestVmStaleReads(TestCase):
         self.assertEqual(self.log(device, what, compiled), want, atol=0, rtol=0)
         rows = [r for r in vm.regions(compiled) if r["function"] == reading.__name__]
         why = [str(r.get("why") or "") for r in rows if r["state"] == "refused"]
-        # The traced call is an ordinary run: the finalizer's frame ends the
-        # trace where it runs, before anything the call read is compared.
-        held = drop != "at_the_drop"
-        moment = MODES_FOREIGN_LET_GO if held else MODES_FOREIGN_AT_THE_DROP
-        self.assertEqual(why, [modes_foreign_dropped(moment)], msg=str(rows))
+        # The traced call is an ordinary run: its trace gives up where the
+        # run makes the object with a finalizer (or where the __init__ of
+        # its class stores into it), before anything the call read is
+        # compared, whichever record would have held the object.
+        self.assertEqual(len(why), 1, msg=str(rows))
+        self.assertIn(MODES_FOREIGN_SHOWN, why[0], msg=str(rows))
 
     def log_again(self, device, what, fn):
         global MODES_STALE_READ
@@ -8249,10 +8267,10 @@ class TestVmStaleReads(TestCase):
         name = modes_stale_reading_again.__name__
         rows = [r for r in vm.regions(compiled) if r["function"] == name]
         why = [str(r.get("why") or "") for r in rows if r["state"] == "refused"]
-        # The first finalizer's frame ends the trace in front of the second
-        # read.
-        said = modes_foreign_dropped(MODES_FOREIGN_AT_THE_DROP)
-        self.assertEqual(why, [said], msg=str(rows))
+        # The trace gives up where the run makes the first object with a
+        # finalizer, in front of the second read.
+        self.assertEqual(len(why), 1, msg=str(rows))
+        self.assertIn(MODES_FOREIGN_SHOWN, why[0], msg=str(rows))
 
     @parametrize("what", list(MODES_VIEWS))
     @isolated
@@ -8877,16 +8895,16 @@ class TestVmOwnWrites(TestCase):
                     third=third,
                     state=read["state"],
                 )
-                # The finalizer's frame ends a trace that holds the drop
-                # before anything the call read is compared: no trace says
-                # a read is stale, and with the Effects pass, where the body
-                # is one block, its trace says the frame.
+                # A trace that holds the drop gives up where the run makes
+                # the object with a finalizer, before anything the call read
+                # is compared: no trace says a read is stale, and with the
+                # Effects pass, where the body is one block, its trace says
+                # the object.
                 stale = any(MODES_OWN_STALE in r for r in reasons)
                 self.assertFalse(stale, msg=f"{name}: {reasons}")
                 if passes == "effects":
-                    foreign = [r for r in reasons if r.startswith(MODES_FOREIGN)]
+                    foreign = [r for r in reasons if MODES_FOREIGN_SHOWN in r]
                     self.assertEqual(len(foreign), 1, msg=f"{name}: {reasons}")
-                    self.assertIn(MODES_FOREIGN_AT_THE_DROP, foreign[0])
                 # The calls compared were not all the interpreter's.
                 self.assertGreater(region_runs(compiled), 0, msg=name)
 
@@ -8953,11 +8971,14 @@ class TestVmOwnWrites(TestCase):
         if passes == "effects" and refused is not None:
             stale = any(MODES_OWN_STALE in r for r in reasons)
             if refused in ("frame", "drop"):
-                held = refused == "frame"
-                moment = MODES_FOREIGN_LET_GO if held else MODES_FOREIGN_AT_THE_DROP
-                foreign = [r for r in reasons if MODES_FOREIGN in r]
+                # "frame": what a store replaced dies when the trace lets go
+                # of it. "drop": the run makes the object with a finalizer,
+                # and the trace gives up there.
+                said = (
+                    MODES_FOREIGN_LET_GO if refused == "frame" else MODES_FOREIGN_SHOWN
+                )
+                foreign = [r for r in reasons if said in r]
                 self.assertEqual(len(foreign), 1, msg=f"{reasons}\n{source}")
-                self.assertIn(moment, foreign[0])
                 self.assertFalse(stale, msg=f"{reasons}\n{source}")
             else:
                 self.assertEqual(stale, refused, msg=f"{reasons}\n{source}")
@@ -8974,8 +8995,10 @@ instantiate_device_type_tests(TestVmOwnWrites, globals())
 # program does before each call, the lines of the call, its parameters and
 # its extra arguments), the pass lists under which it dies inside a traced
 # block (a store ends a block under the default list: there the object dies
-# between two blocks, in the program's own run), and `left_out`: the planner
-# leaves the instruction out of every traced block whatever the code does.
+# between two blocks, in the program's own run), `left_out`: the planner
+# leaves the instruction out of every traced block whatever the code does,
+# and `refused_before`: what the trace is refused for before the object dies
+# under it (the code then runs behind a trace that is no region already).
 # `MODES_FOREIGN`: the refusal of a trace such code ran under.
 # `MODES_FOREIGN_OUTSIDE`: how the planner says that an instruction is in no
 # block that is traced, because the runs before the trace entered such code
@@ -9077,12 +9100,15 @@ MODES_FOREIGN_DROPS = {
         "body": "H['h'] = None",
         "passes": MODES_FOREIGN_STORE,
     },
-    # Held by the record of the call's own store of it, which a second
-    # store replaced (a dataclass: a region could make it again).
+    # Stored by the call, and replaced by a second store. (A dataclass,
+    # which a region makes again from its fields where calling the class
+    # does nothing else: not one with a finalizer. The trace gives up
+    # where the __init__ of the class stores into the object, and says so.)
     "stored_then_replaced": {
         "setup": "@dataclasses.dataclass\nclass Dropped:\n    w: float\n\n    def __del__(self):\n        change()\n\n\nH = {'h': None}",
         "body": "H['h'] = Dropped(1.0)\n    H['h'] = None",
         "passes": MODES_FOREIGN_STORE,
+        "refused_before": "it stores an object, or stores into one, whose death runs code of the program's (a finalizer): when such code runs inside a call is not a region's to say",
     },
     "weakref_callback": {
         "setup": MODES_FOREIGN_HELD,
@@ -9235,7 +9261,7 @@ class TestVmForeignFrames(TestCase):
             # The death is under no trace that became a region: its trace
             # was refused, or the planner left the instruction out of every
             # traced block.
-            refused = any(MODES_FOREIGN in r for r in reasons)
+            refused = any(o in r for r in reasons for o in MODES_FOREIGN_REFUSED)
             outside = any(o in r for r in reasons for o in MODES_FOREIGN_OUTSIDE)
             with self.subTest(program=name):
                 self.assertTrue(refused or outside, msg=f"{reasons}\n{programs[name]}")
@@ -9263,7 +9289,11 @@ class TestVmForeignFrames(TestCase):
             body=how["body"],
         )
         reasons, _ = self.reasons(device, passes, {drop: source}, how.get("args"))[drop]
-        said = MODES_FOREIGN_OUTSIDE if how.get("left_out") else (MODES_FOREIGN,)
+        if "refused_before" in how:
+            # The function has one row, and it is this refusal.
+            self.assertEqual(reasons, [how["refused_before"]], msg=source)
+            return
+        said = MODES_FOREIGN_OUTSIDE if how.get("left_out") else MODES_FOREIGN_REFUSED
         refused = any(o in r for r in reasons for o in said)
         self.assertTrue(refused, msg=f"{reasons}\n{source}")
 
@@ -9283,7 +9313,7 @@ class TestVmForeignFrames(TestCase):
             body=body,
         )
         reasons, runs = self.reasons(device, "effects", {table: source})[table]
-        said = (MODES_FOREIGN, *MODES_FOREIGN_OUTSIDE)
+        said = (*MODES_FOREIGN_REFUSED, *MODES_FOREIGN_OUTSIDE)
         found = any(o in r for r in reasons for o in said)
         self.assertEqual(found, refused, msg=f"{reasons}\n{source}")
         if not refused:

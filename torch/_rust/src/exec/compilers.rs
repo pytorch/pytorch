@@ -41,10 +41,10 @@
 //     code asks (torchvision's operators before every call), and as a
 //     compiler's code each such call would end a region; what torch.jit
 //     compiles runs outside Python;
-//   - torch.fx: its tracer is the region tracer's own machinery while a
-//     body is traced (see tracer_code), and outside a trace the file names
-//     of torch.fx do not tell its tracer from what runs the modules it made
-//     (GraphModule's call, Interpreter), which is the program's tensor code.
+//   - torch.fx: the file names of torch.fx do not tell its tracer from
+//     what runs the modules it made (GraphModule's call, Interpreter),
+//     which is the program's tensor code. Under a traced body its frames
+//     are the body's, like any other.
 
 use std::ffi::c_void;
 

@@ -334,7 +334,14 @@ struct Scope(*mut Recorder);
 impl Drop for Scope {
     fn drop(&mut self) {
         unsafe {
+            // An activation that ends by an exception of the program's:
+            // it is put aside for the commit (which looks at the classes
+            // of plain tensors, and forgives what it raises itself).
+            let raised = ffi::PyErr_GetRaisedException();
             (*self.0).commit();
+            if !raised.is_null() {
+                ffi::PyErr_SetRaisedException(raised);
+            }
             set_current((*self.0).prev);
         }
     }

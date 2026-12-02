@@ -138,6 +138,13 @@ struct Act<'a> {
     // What the instr of the step that is running takes with it, if it owns
     // its operands (live.rs THE INVARIANT; slow_step); else nothing.
     dying: *const [ValueId],
+    // What an instruction raised, from the moment it returns (exec) until
+    // who takes its failure puts it back (unwind; put_back): owned, or
+    // null. In between nothing is pending, so nothing the engine asks
+    // behind a failed instruction (its recorders, the look at the classes
+    // of plain tensors, the table of floats, the call lists) can take the
+    // program's exception for its own, clear it or replace it.
+    raised: *mut PyObject,
 }
 
 // A block's params, held from before its version is selected for the run
@@ -351,6 +358,7 @@ pub unsafe fn run(c: &Compiled, prep: &Prepared, f: *mut Frame, start: Start) ->
             under_body: reads::entered_by_body(),
             shadow,
             dying: &[],
+            raised: std::ptr::null_mut(),
         };
         // Between this frame's instrs no instr is running (the caller puts
         // back what was, once the frame is gone).
@@ -405,6 +413,7 @@ pub unsafe fn run_graph(prep: &Prepared, inputs: &[*mut PyObject]) -> Result<Vec
         under_body: false,
         shadow: 0,
         dying: &[],
+        raised: std::ptr::null_mut(),
     };
     for (obj, p) in inputs.iter().zip(&prep.cfg[ENTRY].params) {
         act.set(*p, xincref(*obj));
@@ -429,6 +438,23 @@ impl Act<'_> {
     unsafe fn traceback_here(&self) {
         if !self.f.is_null() {
             tr_traceback_here(self.f);
+        }
+    }
+
+    // The instruction that just returned failed: what it raised is the
+    // activation's until put_back (see `raised`).
+    #[cold]
+    unsafe fn put_aside(&mut self) {
+        let before = std::mem::replace(&mut self.raised, ffi::PyErr_GetRaisedException());
+        debug_assert!(before.is_null(), "a failure nobody took");
+        ffi::Py_XDECREF(before);
+    }
+
+    // What put_aside took is pending again: for who takes the failure.
+    unsafe fn put_back(&mut self) {
+        let raised = std::mem::replace(&mut self.raised, std::ptr::null_mut());
+        if !raised.is_null() {
+            ffi::PyErr_SetRaisedException(raised);
         }
     }
 
@@ -682,6 +708,7 @@ impl Act<'_> {
                 operands.iter().for_each(|o| super::floats::came(*o));
             }
             if self.exec(v, &cfg[v]).is_err() {
+                self.put_back();
                 ffi::PyErr_Clear();
                 return false;
             }
@@ -887,6 +914,8 @@ impl Act<'_> {
             for (i, v) in ver.body.iter().enumerate() {
                 this.set_instr(cfg[*v].origin as c_int);
                 if let Err(how) = this.exec(*v, &cfg[*v]) {
+                    // (The tracer this runs under hands the exception on.)
+                    this.put_back();
                     failed = Some((i, how));
                     return Outcome::Error;
                 }
@@ -1006,6 +1035,7 @@ impl Act<'_> {
                 under_body: self.under_body,
                 shadow,
                 dying: &[],
+                raised: std::ptr::null_mut(),
             };
             for (obj, q) in params.into_iter().zip(&origin.cfg[ENTRY].params) {
                 sub.set(*q, obj);
@@ -1152,6 +1182,14 @@ impl Act<'_> {
     unsafe fn unwind(&mut self, b: BlockId, ver: usize, at: usize, how: Exc) -> Unwound {
         if self.shadow != 0 {
             super::calls::record::unseen("an exception was raised under the body: which handler takes it is a later unit");
+        }
+        self.put_back();
+        // A failure that left nothing pending (C code of the program's that
+        // fails and sets no exception) is the error CPython's loop makes
+        // of it (ceval.c `error:`), with the same words: what follows reads
+        // the pending exception, and reads no traceback of nothing.
+        if ffi::PyErr_Occurred().is_null() {
+            ffi::PyErr_SetString(ffi::PyExc_SystemError, c"error return without exception set".as_ptr());
         }
         if how != Exc::Reraise {
             // A failure replaces the pending exception, which is what CPython
@@ -1340,11 +1378,14 @@ impl Act<'_> {
             let traceable = first == 0 && vi + 1 == blk.versions.len() && blk.origin.is_some() && self.c.is_some();
             if traceable && !super::region::tracing() && super::foreign::closing() {
                 // A trace is being closed on this thread, and this is code
-                // that the death of an object ran from its gate: no trace
-                // begins (foreign::Closing), the block runs as written, and
-                // says so should no later call trace it.
+                // that the death of an object ran from its gate, or that
+                // the tracer's own code entered in front of the body or
+                // behind it (a pass of the program that calls a compiled
+                // function): no trace begins (foreign::Closing), the block
+                // runs as written, and says so should no later call trace
+                // it.
                 let c = self.c.expect("a place has its code");
-                super::note_untraced(self.block_name(c, b, vi), "not yet", "it was entered while another trace was being closed, from code that the death of an object ran: it ran as written".into());
+                super::note_untraced(self.block_name(c, b, vi), "not yet", "it was entered while another trace was being closed, from code that the death of an object ran or that a pass called: it ran as written".into());
             }
             if traceable && !super::region::engaged() {
                 if self.program().observing() {
@@ -1508,10 +1549,10 @@ impl Act<'_> {
     // region::Variants) that takes the call. As region::Variant::enter:
     // None if there is none.
     unsafe fn place_call(&self, variants: &super::region::Variants, args: &[*mut PyObject]) -> Result<Option<Vec<*mut PyObject>>, ()> {
-        let mut key = None;
+        let (mut key, mut shape) = (None, None);
         let mut i = 0;
         let home = super::region::namespaces(self.f);
-        while let Some(v) = variants.candidate(args, &mut key, i) {
+        while let Some(v) = variants.candidate(args, &mut key, &mut shape, i) {
             i += 1;
             match v.enter(args, &home, &|c, o| self.check(c, o)) {
                 // (One whose reads found an object gone is dropped when
@@ -1574,6 +1615,7 @@ impl Act<'_> {
                 e.print(py);
             }
         } else {
+            self.put_back();
             pyo3::PyErr::fetch(py);
         }
         for v in &src.body {
@@ -2381,6 +2423,11 @@ impl Act<'_> {
             CHECK_EXC_MATCH => reads::matched(a(0), a(1)),
             // `not x` is the truth test of x.
             UNARY_NOT => reads::truth(a(0)),
+            // The entry of a `with` reads the manager's class under two
+            // names and nothing the manager holds: its row has recorded
+            // that before it ran (rules/managers.rs), and the frame it
+            // entered records its own reads.
+            BEFORE_WITH => {}
             // An import hands on the module it found: what it reads of it
             // is the import rows' to say (rules/imports.rs).
             IMPORT_NAME | IMPORT_FROM => {
@@ -2431,15 +2478,25 @@ impl Act<'_> {
     #[inline]
     unsafe fn exec(&mut self, v: ValueId, ins: &Instr) -> R {
         if !self.reading {
-            return self.exec_instr(v, ins);
+            let r = self.exec_instr(v, ins);
+            if r.is_err() {
+                self.put_aside();
+            }
+            return r;
         }
         // What a frame entered under the instruction
         // is held against (foreign.rs). A traced run's values hold every
         // operand until the instruction is over.
         let named: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
+        // (Between two instructions: where the record of what the run made
+        // lets go of what the run dropped, made.rs.)
+        super::made::before((tr_frame_code(self.f) as usize, ins.origin), &ins.op, &named);
         let _flight = super::foreign::InFlight::begin(&named);
         let outer = reads::set_in_instr(true);
         let r = self.exec_instr(v, ins);
+        if r.is_err() {
+            self.put_aside();
+        }
         reads::set_in_instr(outer);
         r
     }
@@ -2808,7 +2865,7 @@ impl Act<'_> {
         self.set(v, obj);
         if self.reading {
             let operands: Vec<*mut PyObject> = ins.args.iter().map(|x| self.val(*x)).collect();
-            super::made::result(&ins.op, &operands, obj);
+            super::made::result((tr_frame_code(self.f) as usize, ins.origin), &ins.op, &operands, obj);
         }
         Ok(())
     }

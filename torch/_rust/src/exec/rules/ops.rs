@@ -7,7 +7,7 @@
 //     globals, moves on the stack, new exact containers that only hold their
 //     operands, identity tests, the handler's bookkeeping;
 //   - LINES by the class of an operand, where a family of such rules is
-//     written (truth.rs: the truth test);
+//     written (truth.rs: the truth test; managers.rs: the entry of a `with`);
 //   - AS the kinds an opcode is lowered to (cfg/interp.rs), which have their
 //     own entries;
 //   - LATER, with the family that takes it (imports.rs has the two import
@@ -206,7 +206,11 @@ const OPCODES: &[(&[u8], Taken)] = &[
     (&[STORE_GLOBAL, DELETE_GLOBAL, STORE_NAME, DELETE_NAME, LOAD_NAME, LOAD_LOCALS, LOAD_FROM_DICT_OR_GLOBALS, SETUP_ANNOTATIONS], Taken::Stop(NAMESPACE)),
     (&[LOAD_BUILD_CLASS], Taken::Stop("it begins a class statement, which runs a metaclass and the class body")),
     (&[IMPORT_NAME, IMPORT_FROM], Taken::Later("imports")),
-    (&[BEFORE_WITH, BEFORE_ASYNC_WITH, WITH_EXCEPT_START], Taken::Stop(WITH)),
+    // The entry of a `with` over a manager of a listed class has a row; of
+    // any other class it has no line, which is a stop. The way out of a
+    // `with` by a raise stays one for every class: no traced run takes it.
+    (&[BEFORE_WITH], Taken::Lines(super::managers::LINES)),
+    (&[BEFORE_ASYNC_WITH, WITH_EXCEPT_START], Taken::Stop(WITH)),
     (&[GET_AWAITABLE, GET_AITER, GET_ANEXT, END_ASYNC_FOR, CLEANUP_THROW, GET_YIELD_FROM_ITER], Taken::Stop(AWAIT)),
     (&[CHECK_EG_MATCH], Taken::Stop("it splits an exception group through its split method, which a subclass may define")),
     (&[CALL_INTRINSIC_1, CALL_INTRINSIC_2], Taken::Stop(INTRINSIC)),

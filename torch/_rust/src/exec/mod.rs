@@ -3,15 +3,18 @@
 // of CPython's bytecode loop. A frame that is not the executor's to run is
 // handed to CPython as it arrived (see who_runs and own.rs).
 
+mod alone;
 pub mod ambient;
 mod asked;
 pub mod autograd;
 mod backward;
 pub mod cells;
+pub mod clock;
 pub mod built;
 pub mod calls;
 mod compilers;
 pub(crate) mod covered;
+pub mod dropped;
 pub mod effects;
 pub mod exact;
 pub mod ffi;
@@ -28,7 +31,7 @@ mod kinds;
 pub mod left;
 pub mod live;
 pub mod locks;
-mod made;
+pub mod made;
 pub mod names;
 pub mod oplog;
 pub mod oplog_door;
@@ -1086,46 +1089,6 @@ unsafe fn gc_callback(frame: *mut Frame) -> bool {
     (0..n).any(|i| tr_bound_function(pyo3::ffi::PyList_GET_ITEM(list, i)) == func)
 }
 
-// How a frame of `code` runs while a region's body is traced, if `code`
-// belongs to what traces rather than to the body: Some(true) on CPython with
-// everything it calls (torch._ops and torch._library: the operator objects
-// the dispatcher looks up from inside an operator), Some(false) on CPython
-// with the frames it enters being the executor's again (torch.fx,
-// torch.overrides and the region tracer: fx's stand-ins for a module's call
-// and attribute lookup and the handlers of the function modes call the body
-// back).
-unsafe fn tracer_code(code: *mut pyo3::ffi::PyObject) -> Option<bool> {
-    let py = Python::assume_attached();
-    let Ok(f) = Bound::from_borrowed_ptr(py, code).getattr("co_filename").and_then(|f| f.extract::<String>()) else {
-        pyo3::ffi::PyErr_Clear();
-        return None;
-    };
-    // The import machinery, which the interpreter runs for an import (a
-    // relative one asks its module's spec for the parent): an import that
-    // finds its module there does nothing a later call would miss.
-    if f.starts_with("<frozen importlib") {
-        return Some(true);
-    }
-    // The standard library's context managers, which torch.overrides uses
-    // around a function mode's handler: their code only passes control to
-    // the generator it wraps, whose frames are the executor's again.
-    if f.ends_with("/contextlib.py") {
-        return Some(false);
-    }
-    let at = f.rfind("/torch/")?;
-    let rest = &f[at + 7..];
-    if rest == "_ops.py" || rest.starts_with("_library/") {
-        Some(true)
-    } else if rest == "utils/weak.py" {
-        // The trace's table of tensors, when one of them goes.
-        Some(true)
-    } else if rest.starts_with("fx/") || rest == "overrides.py" || rest.starts_with("_rust_inductor/") {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 // Who runs a frame that arrived at the hook.
 enum Runs<'a> {
     // _PyEval_EvalFrameDefault, the frame as it arrived; `deep`: with every
@@ -1213,7 +1176,24 @@ unsafe extern "C" fn eval_frame(
 
 #[inline]
 unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwflag: c_int) -> *mut pyo3::ffi::PyObject {
-    let prev: EvalFrameFn = std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
+    let cpython: EvalFrameFn = std::mem::transmute(PREV_EVAL_FRAME.load(Ordering::Acquire));
+    // An exception thrown into the frame (a generator's throw or close) is
+    // put aside while the entry decides: what the entry asks must find
+    // nothing pending (a question that fails and is forgiven would take the
+    // thrown exception with it). It is pending again for whoever runs the
+    // frame: `prev` puts it back in front of CPython's loop, and so does
+    // the entry where it has decided.
+    let thrown = Cell::new(if throwflag != 0 { pyo3::ffi::PyErr_GetRaisedException() } else { std::ptr::null_mut() });
+    let throw = || {
+        let thrown = thrown.replace(std::ptr::null_mut());
+        if !thrown.is_null() {
+            pyo3::ffi::PyErr_SetRaisedException(thrown);
+        }
+    };
+    let prev = |tstate, frame, throwflag| {
+        throw();
+        cpython(tstate, frame, throwflag)
+    };
     locks::entering_python();
     // Code of the program entered under a borrow of one of the engine's own
     // cells (cells.rs): it runs as written, with every frame it enters,
@@ -1243,6 +1223,25 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         }
         names::entered();
         return outside_executor(|| prev(tstate, frame, throwflag));
+    }
+    // The executor's own empty function, by which CPython's loop handles
+    // what the interpreter has pending where the executor looks
+    // (trampoline.rs): a collection that is due, a signal, another
+    // thread's request for the lock. WHEN something is pending is nothing
+    // a run decides, so this frame is told to NOTHING that counts or
+    // judges the frames of a run (the witness and the operator log below,
+    // foreign.rs, reads.rs FRAMES and floats.rs UNSEEN through who_runs):
+    // no instruction entered it and it has no instruction to show. What
+    // runs UNDER it (a signal's handler, the finalizer of garbage the
+    // collector found, a collection's callback) arrives here as a frame
+    // of its own and is asked like any.
+    if trampoline::is_breaker(tr_frame_func(frame)) {
+        // (The call-list recorder counts how often it was looked.)
+        if calls::record::recording() {
+            calls::record::frame(frame, true);
+        }
+        let _under = foreign::InFlight::unjudged();
+        return prev(tstate, frame, throwflag);
     }
     let deciding = names::Deciding::start();
     calls::witness::frame_entered();
@@ -1280,12 +1279,12 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
             }
         }
     }
-    // TORCH_RUST_TRACE=log: a frame inside an instruction in flight that
-    // the instruction does not name, and that is neither the executor's
-    // own function, nor of the code CPython runs for a trace, nor a hook
+    // A frame inside an instruction in flight that the instruction does
+    // not name, and that is neither the executor's own function nor a hook
     // the interpreter itself calls for an event (who_runs), abandons the
-    // window before it runs (foreign.rs).
-    if foreign::in_flight(true) && !foreign::called(frame, gen_frame) && !trampoline::is_own(tr_frame_func(frame)) && tracer_code(tr_frame_code(frame)).is_none() && (gen_frame || tr_event_hook(tr_frame_func(frame)) == 0) {
+    // window before it runs (foreign.rs). Whatever file its code was
+    // written in: no code is the trace's own by its name.
+    if foreign::in_flight(true) && !foreign::called(frame, gen_frame) && !trampoline::is_own(tr_frame_func(frame)) && (gen_frame || tr_event_hook(tr_frame_func(frame)) == 0) {
         // Not the kernel that torch._native's registry gives an operator,
         // where the dispatcher runs it for an operator of the body's own
         // log and it holds nothing but PyTorch's own (router.rs): that is
@@ -1299,17 +1298,13 @@ unsafe fn enter(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame, throwf
         }
         foreign::uncalled(frame);
     }
-    // An exception thrown into the frame is put aside while the entry
-    // decides: what the entry calls must find nothing pending (a lookup
-    // that fails and is forgiven would take the thrown exception with it).
-    let thrown = if throwflag != 0 { pyo3::ffi::PyErr_GetRaisedException() } else { std::ptr::null_mut() };
     let runs = who_runs(tstate, frame, gen_frame, own, throwflag != 0);
-    if !thrown.is_null() {
-        if matches!(runs, Runs::Failed) {
-            pyo3::ffi::Py_DECREF(thrown);
-        } else {
-            pyo3::ffi::PyErr_SetRaisedException(thrown);
-        }
+    // (A decision that failed raised its own error in the thrown one's
+    // place.)
+    if matches!(runs, Runs::Failed) {
+        pyo3::ffi::Py_XDECREF(thrown.replace(std::ptr::null_mut()));
+    } else {
+        throw();
     }
     // None of its instructions is told to a traced body's table of floats.
     if matches!(runs, Runs::CPython { .. } | Runs::Hook) {
@@ -1425,12 +1420,6 @@ unsafe fn who_runs<'a>(tstate: *mut pyo3::ffi::PyThreadState, frame: *mut Frame,
             trace_switch::abandon("a callback of the collector ran while its body ran: its operators are none of the body's", false);
         }
         return Runs::CPython { deep: true };
-    }
-    if tracing && let Some(deep) = tracer_code(code) {
-        if NEXT_CLONE.get().0 == code as usize {
-            NEXT_CLONE.set((0, 0, 0));
-        }
-        return Runs::CPython { deep };
     }
     // A tool set through sys.settrace, sys.setprofile or sys.monitoring is
     // told of what CPython's evaluator runs, and the executor emits no
@@ -1581,11 +1570,21 @@ unsafe fn run_frame(
             }
             c.sweep();
         } else if value_reads::again(c) {
-            // A trace of its code was given up for a value the run read
-            // from a tensor: planned again, its regions end at that read.
+            // A trace of its code found an instruction that no region
+            // holds after all (value_reads.rs): planned again, its regions
+            // end at that instruction. The regions of the plan that goes
+            // are told (their places are no part of the new plan), and a
+            // bypass of the program's cold code is taken back.
+            let before = Using::new(c.plan());
             if let Some(e) = outside_executor(|| optimize_now(py, c, None, true)).err().and_then(|e| left::compiled(py, c, e)) {
                 interrupt = not_planned(py, e);
             }
+            if !std::ptr::eq(before.0, c.plan()) {
+                let cfg = &before.0.prep.cfg;
+                cfg.regions.iter().map(|place| &place.variants).chain(cfg.spans.iter().map(|span| &span.state.regions)).for_each(|variants| variants.went());
+            }
+            warm(&c.program);
+            drop(before);
             c.sweep();
         }
         // The program's own exception, taken while its code was planned:
@@ -1870,6 +1869,7 @@ pub fn _cfg_plan_stats() -> Vec<(&'static str, usize)> {
         ("instrs of origins", in_origins),
         ("bytes of text", bytes),
         ("unlicensed calls", built::remembered()),
+        ("unlicensed stores", dropped::remembered()),
         ("plans asked again", value_reads::remembered()),
         ("codes refused for", covered::remembered()),
     ]
@@ -1975,6 +1975,15 @@ pub(crate) fn bypass_cold(of: &Arc<program::Program>) -> usize {
     n
 }
 
+// A plan of a code of program `of` was made again for what a trace found:
+// if the program's cold code was bypassed, every code of it is warm again
+// (see program.rs `warm`; the bypass is done again by call_with_cfg_execution).
+fn warm(of: &Arc<program::Program>) {
+    if of.warm() {
+        registered().into_iter().filter(|c| Arc::ptr_eq(&c.program, of)).for_each(|c| c.cold.store(false, Ordering::Relaxed));
+    }
+}
+
 /// Optimize every block of the CFG the executor runs for `code` again, from
 /// its unoptimized CFG, with everything observed so far (see reoptimize).
 #[pyfunction]
@@ -2024,6 +2033,7 @@ fn optimize_now(py: Python<'_>, c: &Compiled, block: Option<BlockId>, again: boo
     };
     PURE_DEBUG_CODE.write(|q| *q = format!("{}@{}", c.qualname, c.depth));
     TOP_NARGS.set(arg_slots(&unsafe { Bound::from_borrowed_ptr(py, c.code as *mut pyo3::ffi::PyObject) }));
+    TOP_CODE.set(c.code);
     PURE_DEBUG_LINES.write(|l| l.clone_from(&c.lines));
     IMPURE_NOW.write(|m| m.clear());
     let (mut movable, aten, pinnable, nulls) = observed_ops(py, &plan.prep, c.code, &blocks, Some(&current.prep.clones));
@@ -2626,7 +2636,7 @@ fn add_region_to(c: &Compiled, prep: usize, b: BlockId, traced: region::Traced) 
     }
     let mut cfg = (*plan.prep.cfg).clone();
     let vi = cfg[b].versions.len() - 1;
-    let handler = region_handler(&cfg, b, vi).map_err(pyo3::exceptions::PyNotImplementedError::new_err)?;
+    let handler = region_handler(&cfg, b, vi, &|x| listed_manager(&plan.prep, x)).map_err(pyo3::exceptions::PyNotImplementedError::new_err)?;
     let blk = &cfg[b];
     let from = &blk.versions[vi];
     let guard = from.guard.clone();
@@ -2662,7 +2672,14 @@ fn add_region_to(c: &Compiled, prep: usize, b: BlockId, traced: region::Traced) 
 // the one handler vi's ops raise into, taking only what the block was given.
 // A landing block that only stores pending locals and re-raises out of the
 // frame counts as propagating (a region's raise leaves those locals stale).
-fn region_handler(cfg: &Cfg, b: BlockId, vi: usize) -> Result<crate::cfg::ir::Handler, String> {
+// So does the handler a `with` of the block's own has for its body, where
+// the manager is of a listed class (`listed`, of the BEFORE_WITH) and what
+// the handler does not suppress leaves the frame (with_exit): it calls the
+// manager's __exit__ with the exception and raises it again. The region
+// makes no manager and enters none; its trace ran the two functions of the
+// manager's class under the rules, as code that leaves nothing behind which
+// the region does not leave (rules/managers.rs).
+fn region_handler(cfg: &Cfg, b: BlockId, vi: usize, listed: &dyn Fn(ValueId) -> bool) -> Result<crate::cfg::ir::Handler, String> {
     use crate::cfg::ir::{Handler, TermUnwind};
     let blk = &cfg[b];
     let from = &blk.versions[vi];
@@ -2673,11 +2690,20 @@ fn region_handler(cfg: &Cfg, b: BlockId, vi: usize) -> Result<crate::cfg::ir::Ha
             && matches!(&h.term, Terminator::Reraise { unwind: TermUnwind::Propagate, .. })
     };
     let given = |args: &[ValueId]| args.iter().all(|a| blk.params.contains(a) || from.inputs.contains(a) || a.is_reserved());
+    // The bound __exit__ the handler is handed is the one a BEFORE_WITH of
+    // this version made, on a manager of a listed class.
+    let own_with = |k: usize, args: &[ValueId]| {
+        with_exit(cfg, blk.handlers[k]).and_then(|at| args.get(at)).is_some_and(|exit| {
+            let made = &cfg[*exit];
+            matches!(made.op, Op::Project(0)) && made.args.first().is_some_and(|x| from.body.contains(x) && matches!(cfg[*x].op, Op::Bytecode { opcode: opcodes::BEFORE_WITH, .. }) && listed(*x))
+        })
+    };
     let mut out: Option<Handler> = None;
     for seg in &from.unwind {
         let h = match &seg.handler {
             Handler::Propagate => Handler::Propagate,
             Handler::Block(k, _) if landing(*k) => Handler::Propagate,
+            Handler::Block(k, args) if own_with(*k, args) => Handler::Propagate,
             Handler::Block(_, args) | Handler::Outer(_, args) if given(args) => seg.handler.clone(),
             _ => return Err("it raises into a handler taking values it made".into()),
         };
@@ -2687,6 +2713,66 @@ fn region_handler(cfg: &Cfg, b: BlockId, vi: usize) -> Result<crate::cfg::ir::Ha
         }
     }
     Ok(out.unwrap_or(Handler::Propagate))
+}
+
+// Whether block h is the handler the compiler gives the body of a `with`,
+// and what that handler does not suppress leaves the frame. Some(the
+// position, among h's explicit params, of the bound __exit__ it calls).
+// The handler proper begins with PUSH_EXC_INFO and WITH_EXCEPT_START on one
+// of its explicit params; h is that block, or a landing block in front of
+// it (stores of pending locals, then the exception raised again into it).
+// "Leaves the frame": every block the exception can come to from there,
+// by a jump, by the branch not taken when __exit__ returns something true,
+// by a raise of the handler's own or by the exception raised again, only
+// tests that result, pops the handled exception or stores pending locals,
+// and ends by raising out of the frame. None for any other block: a `with`
+// inside a `try` or inside another `with` of the frame among them, whose
+// handler hands the exception to more code of the frame.
+fn with_exit(cfg: &Cfg, h: BlockId) -> Option<usize> {
+    use crate::cfg::ir::{Handler, TermUnwind};
+    let blk = &cfg[h];
+    let [ver] = blk.versions.as_slice() else { return None };
+    let explicit = cfg.explicit_params(h);
+    let ops: Vec<&Op> = ver.body.iter().map(|v| &cfg[*v].op).collect();
+    if let [Op::Bytecode { opcode: opcodes::PUSH_EXC_INFO, .. }, Op::Bytecode { opcode: opcodes::WITH_EXCEPT_START, .. }, ..] = ops.as_slice() {
+        let exit = cfg[ver.body[1]].args.first()?;
+        let at = explicit.iter().position(|p| p == exit)?;
+        // Every block behind the two instructions, each once.
+        let (mut seen, mut work) = (HashSet::from([h]), vec![h]);
+        while let Some(b) = work.pop() {
+            let blk = &cfg[b];
+            let [ver] = blk.versions.as_slice() else { return None };
+            let own = if b == h { &ver.body[2..] } else { &ver.body[..] };
+            let only_leaves = own.iter().all(|v| matches!(cfg[*v].op, Op::ToBool | Op::StoreLocal { .. } | Op::Project(_) | Op::Bytecode { opcode: opcodes::POP_EXCEPT, .. }));
+            if !only_leaves || seen.len() > 16 {
+                return None;
+            }
+            let mut next: Vec<BlockId> = ver.unwind.iter().filter_map(|seg| if let Handler::Block(k, _) = &seg.handler { Some(blk.handlers[*k]) } else { None }).collect();
+            if ver.unwind.iter().any(|seg| matches!(seg.handler, Handler::Outer(..))) {
+                return None;
+            }
+            match &blk.term {
+                Terminator::Jump(Exit::Block(edge)) => next.push(edge.target),
+                // (What __exit__ returns is tested once: the branch taken
+                // for something true is the one way that stays.)
+                Terminator::Branch { else_: Exit::Block(edge), .. } => next.push(edge.target),
+                Terminator::Reraise { unwind: TermUnwind::Propagate, .. } => {}
+                Terminator::Reraise { unwind: TermUnwind::Block(k, _), .. } => next.push(blk.handlers[*k]),
+                _ => return None,
+            }
+            work.extend(next.into_iter().filter(|b| seen.insert(*b)));
+        }
+        return Some(at);
+    }
+    // A landing block in front of the handler proper.
+    let Terminator::Reraise { unwind: TermUnwind::Block(k, outs), .. } = &blk.term else { return None };
+    if !ops.iter().all(|op| matches!(op, Op::StoreLocal { .. })) || !ver.unwind.is_empty() {
+        return None;
+    }
+    let proper = blk.handlers[*k];
+    let begins = cfg[proper].versions.first().and_then(|v| v.body.first()).is_some_and(|v| matches!(cfg[*v].op, Op::Bytecode { opcode: opcodes::PUSH_EXC_INFO, .. }));
+    let handed = ver.outputs.get(*outs.get(if begins { with_exit(cfg, proper)? } else { return None })? as usize)?;
+    explicit.iter().position(|p| p == handed)
 }
 
 // A check a region's trace asks for (torch._rust_inductor._plan), given as a
@@ -2709,7 +2795,10 @@ pub(crate) fn parse_check_tuple(t: &Bound<'_, PyTuple>) -> PyResult<Parsed> {
         "no_saved_tensor_hooks" => (None, Check::NoSavedTensorHooks),
         "plain_tensor" => (arg()?, Check::PlainTensor),
         "null" => (arg()?, Check::Null),
-        "tensor" => (arg()?, Check::Tensor(Box::new(unsafe { tensor_key::TensorKey::of(t.get_item(2)?.as_ptr()) }.ok_or_else(bad)?))),
+        // The key the tracer took of the tensor before the body ran: never
+        // the tensor's key now (the trace is over, and its body may have
+        // changed the key in place). A check without one is no check.
+        "tensor" => (arg()?, Check::Tensor(Box::new(t.get_item(3)?.cast::<tensor_key::TensorKey>().map_err(|_| bad())?.get().clone()))),
         "value" => (arg()?, Check::Value(lit(&t.get_item(2)?).ok_or_else(bad)?)),
         "ints" => (arg()?, Check::Ints(t.get_item(2)?.extract()?, t.get_item(3)?.extract()?)),
         "is" => return Ok(Parsed::Is(t.get_item(1)?.extract()?, t.get_item(2)?.unbind())),
@@ -3656,7 +3745,7 @@ fn fresh_container(py: Python<'_>, prep: &Prepared, x: ValueId, own: &Own, seen:
         }
         Op::Call { .. } => {
             let callees = unsafe { &*prep.callees.get() };
-            callees.get(&x).and_then(|c| c.get(py)).is_some_and(|f| makers().contains(&(f.as_ptr() as usize)))
+            callees.get(&x).and_then(|c| c.get(py)).is_some_and(|f| makers().contains(&(f.as_ptr() as usize)) || dropped::makes(f.as_ptr(), &cfg[x].op))
         }
         // What an in-place operator gives back is its left operand.
         Op::Binary(k) if k >= 13 => fresh_container(py, prep, cfg[x].args[0], own, seen),
@@ -3798,10 +3887,14 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
             } => own_container(ins.args[0]),
             _ => false,
         };
+    // A store that is taken for one into an object the run made and dropped
+    // (dropped.rs: three forms and nothing else), until a trace finds that
+    // it is not: the trace is told of each, and decides.
+    let dropped = depth > 0 && dropped::form(py, prep, v) && dropped::licensed(TOP_CODE.get(), code, ins.origin);
     if writes::left(code, ins.origin) {
         return Err(format!("{} is left as a boundary by a cfg pass", here()));
     }
-    if writes(&ins.op) && !local && !writes::taken(prep, code, ins) {
+    if writes(&ins.op) && !local && !dropped && !writes::taken(prep, code, ins) {
         return Err(format!("{} writes", here()));
     }
     // An in-place operator on a container is a change to it, as a method of
@@ -3809,12 +3902,18 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
     if changes_operand(prep, v) && !(depth > 0 && own_container(ins.args[0])) {
         return Err(format!("{} changes its left operand in place", here()));
     }
+    // The entry of a `with` has a row for a manager of a listed class and
+    // for no other (rules/managers.rs): the verdict goes by the classes the
+    // manager was seen to be of. What the instruction entered is judged
+    // below, as the frames of any instruction are.
+    let with = matches!(ins.op, Op::Bytecode { opcode: opcodes::BEFORE_WITH, .. });
+    if with && !listed_manager(prep, v) {
+        return Err(format!("{}: BEFORE_WITH stops a trace: {}", here(), rules::managers::UNLISTED));
+    }
     // CALL_INTRINSIC_1's unary + (5) and list-to-tuple (6) only compute.
     if let Op::Bytecode { opcode, arg } = ins.op
-        && (matches!(
-            opcode,
-            opcodes::BEFORE_WITH | opcodes::BEFORE_ASYNC_WITH | opcodes::WITH_EXCEPT_START | opcodes::SETUP_ANNOTATIONS | opcodes::LOAD_BUILD_CLASS | opcodes::CALL_INTRINSIC_2
-        ) || (opcode == opcodes::CALL_INTRINSIC_1 && arg != 5 && arg != 6))
+        && (matches!(opcode, opcodes::BEFORE_ASYNC_WITH | opcodes::WITH_EXCEPT_START | opcodes::SETUP_ANNOTATIONS | opcodes::LOAD_BUILD_CLASS | opcodes::CALL_INTRINSIC_2)
+            || (opcode == opcodes::CALL_INTRINSIC_1 && arg != 5 && arg != 6))
     {
         return Err(format!("{} isn't pure", here()));
     }
@@ -3905,6 +4004,11 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
             }
         };
     }
+    // C code reads nothing of a listed manager but what its class has
+    // under two names, which the row records.
+    if with {
+        return Ok(());
+    }
     // What C code did to the operands (see shown.rs): of an instruction
     // that is no call, and of a builtin whether or not torch ops ran in it.
     if !is_call(&ins.op) {
@@ -3943,8 +4047,10 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
     } else if partial && indirect && f.is_instance_of::<pyo3::types::PyFunction>() {
         // A Python function, whose frames were judged above.
         Ok(())
-    } else if plain_class(py, &f) {
-        // A new object, whose __init__ (if Python's) entered a frame judged above.
+    } else if plain_class(py, &f) || (itself && python_new_class(py, &f)) {
+        // A new object, whose __init__ (if Python's) entered a frame judged
+        // above; or what a __new__ written in Python gave, a frame judged
+        // above too.
         Ok(())
     } else if depth > 0 && !partial && raises::made(prep, v, f.as_ptr()) {
         // An exception that the frame is left with at once: where C code
@@ -3957,15 +4063,41 @@ fn pure_instr(py: Python<'_>, prep: &Prepared, code: usize, v: ValueId, clones: 
     } else if depth > 0 && !partial && mutators().contains(&(f.as_ptr() as usize)) && ins.args.len() > 1 && own_container(ins.args[1]) {
         // A method changing a container this frame made (CALL's [method, self, ...]).
         Ok(())
+    } else if !partial && dropped {
+        // object.__setattr__ on the function's first parameter (dropped.rs).
+        Ok(())
+    } else if itself && sets_grad(f.as_ptr()) && ambient::form(prep, v) && dropped::licensed(TOP_CODE.get(), code, ins.origin) {
+        // The grad mode set to what it is (ambient.rs): the trace is asked
+        // before the call runs, and decides.
+        Ok(())
+    } else if itself && dropped::makes(f.as_ptr(), &ins.op) {
+        // An empty OrderedDict: a container the run made (dropped.rs).
+        Ok(())
     } else {
         Err(format!("{} called {}", here(), unsafe { reads::said(f.as_ptr()) }))
     }
+}
+
+// Whether the manager of the `with` that instr v of `prep` (a BEFORE_WITH)
+// enters was seen, and only ever seen to be of a class on the list of
+// context managers (rules/groups.rs).
+fn listed_manager(prep: &Prepared, v: ValueId) -> bool {
+    let types = unsafe { &*prep.types.get() };
+    let seen = prep.cfg[v].args.first().and_then(|a| types.get(a.idx())).and_then(|t| t.ty.as_ref()).and_then(types::Ty::kinds);
+    seen.is_some_and(|ks| !ks.is_empty() && ks.iter().all(|k| matches!(k, types::Kind::Object(c) if rules::groups::listed_manager(|tp| c.is(tp)))))
 }
 
 thread_local! {
     // How many frame slots the arguments of the code being optimized take:
     // what is in them is not its own (see Own).
     static TOP_NARGS: Cell<usize> = const { Cell::new(0) };
+}
+
+thread_local! {
+    // The code whose places the verdicts being made are for (dropped.rs
+    // keeps what a trace found by it): the code being optimized, or the
+    // code whose place is traced where a verdict is asked again (judge).
+    static TOP_CODE: Cell<usize> = const { Cell::new(0) };
 }
 
 thread_local! {
@@ -4047,6 +4179,30 @@ fn asked_attr<'py>(o: &Bound<'py, PyAny>, name: &str) -> Option<Bound<'py, PyAny
         return None;
     }
     o.getattr(name).ok()
+}
+
+// Whether `f` is a class, called by `type` itself, whose __new__ is a Python
+// function and whose __init__ is object's or a Python function: a call of
+// it does what those two frames do, which are judged as frames, and nothing
+// else. (Whether the object it gives is new is not said here: made.rs sees
+// the call of object.__new__ in the __new__, and dropped.rs holds the
+// stores of the __init__ to it.)
+fn python_new_class(py: Python<'_>, f: &Bound<'_, PyAny>) -> bool {
+    let object = py.get_type::<pyo3::types::PyAny>();
+    let function = |name: &str| asked_attr(f, name).is_some_and(|m| m.is_instance_of::<pyo3::types::PyFunction>());
+    f.is_instance_of::<pyo3::types::PyType>()
+        && f.get_type().is(py.get_type::<pyo3::types::PyType>())
+        && function("__new__")
+        && (function("__init__") || asked_attr(f, "__init__").is_some_and(|m| object.getattr("__init__").is_ok_and(|n| m.is(&n))))
+}
+
+// torch._C._set_grad_enabled, by address: the one setter of the thread's
+// state that a region may hold a call of (ambient.rs: where it sets what is
+// set).
+static SET_GRAD: Table<usize> = Table::new(|py| Ok(crate::exec::interp::module(py, "torch._C")?.getattr("_set_grad_enabled")?.as_ptr() as usize));
+
+pub(crate) fn sets_grad(f: *mut pyo3::ffi::PyObject) -> bool {
+    SET_GRAD.made().is_some_and(|at| *at == f as usize)
 }
 
 // Whether `f` is a class whose objects object.__new__ makes and object's or
@@ -4209,6 +4365,12 @@ fn pure_compiled(py: Python<'_>, c: &Compiled, own: Own, depth: u32, memo: &mut 
             (cfg[*v].origin, kinds::seen(prep, *v, taker), f)
         };
         covered::judged(py, c, judged.iter().flat_map(|b| cfg[*b].versions.first()).flat_map(|ver| ver.body.iter()).map(unit));
+        // The stores among them that passed as stores into what the run
+        // made and dropped (dropped.rs): a trace is told of each before it
+        // runs. (An __init__'s store into the object its class call made
+        // passed by that, and is none of them.)
+        let by_rule = |v: &&ValueId| !(own.fresh_self && matches!(cfg[**v].op, Op::StoreAttr(_))) && dropped::form(py, prep, **v);
+        covered::dropped(c, judged.iter().flat_map(|b| cfg[*b].versions.first()).flat_map(|ver| ver.body.iter()).filter(by_rule).map(|v| cfg[*v].origin).collect());
     }
     memo.insert(key, r.clone());
     r
@@ -4223,6 +4385,7 @@ fn judge(py: Python<'_>, c: &Compiled) -> Option<bool> {
     }
     let code = unsafe { Bound::from_borrowed_ptr(py, c.code as *mut pyo3::ffi::PyObject) };
     let own = Own { nargs: arg_slots(&code), free: vec![], fresh_self: false };
+    TOP_CODE.set(value_reads::traced());
     Some(pure_compiled(py, c, own, 1, &mut HashMap::new()).is_ok())
 }
 
@@ -4240,6 +4403,7 @@ fn judge_site(py: Python<'_>, c: &Compiled, unit: u32, op: &Op) -> Result<(), St
     let own = Own { nargs: arg_slots(&code), ..Own::default() };
     let current = c.plan();
     let _using = Using::new(current);
+    TOP_CODE.set(value_reads::traced());
     pure_instr(py, prep, c.code, v, &current.prep.clones, 0, &own, &mut HashMap::new())?;
     let callees = unsafe { &*prep.callees.get() };
     let taker = callees.get(&v).and_then(|k| k.get(py)).is_some_and(|f| shown::takes(f.as_ptr()));
@@ -4526,6 +4690,7 @@ fn make_tables(py: Python<'_>) -> PyResult<()> {
     PURE_BUILTINS.ready(py)?;
     TORCH_VALUE_TYPES.ready(py)?;
     FUNCTION_APPLY.ready(py)?;
+    SET_GRAD.ready(py)?;
     reads::ready(py)?;
     writes::ready(py)?;
     value_reads::ready(py)?;
@@ -4551,6 +4716,9 @@ pub fn call_with_cfg_execution<'py>(
     unsafe { ends.leave() };
     if !made? {
         return func.call(args, kwargs);
+    }
+    if let Some(program) = program::bypass_due() {
+        bypass_cold(&program);
     }
     region::next_call();
     let _guard = ExecGuard::new();

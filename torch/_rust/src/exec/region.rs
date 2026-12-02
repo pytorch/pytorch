@@ -54,7 +54,7 @@
 
 use crate::exec::cells::{Borrows, ThreadCell};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -94,6 +94,157 @@ static CHECK_READS: AtomicBool = AtomicBool::new(true);
 #[pyfunction]
 pub fn _set_cfg_region_reads(on: bool) {
     CHECK_READS.store(on, Ordering::Relaxed);
+}
+
+// Whether a place finds its variants by the shape of a call's arguments
+// (see shape_atom and Table::by_shape), and whether every atom is the same
+// number (for tests: every variant then shares one bucket and is asked and
+// turned down by its own checks, as without the index).
+static SHAPE_INDEX: AtomicBool = AtomicBool::new(true);
+static SHAPE_COLLIDE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a place with several variants asks only those traced for the
+/// shape of the call's arguments (see exec/region.rs's shape_atom). On,
+/// except to compare with the walk it replaces: off, every variant under
+/// the call's key is asked in turn, the newest first. `collide`: every
+/// shape is taken for the same one (what a collision of two hashes is), so
+/// the index holds every variant in one bucket.
+#[pyfunction]
+#[pyo3(signature = (on, collide=false))]
+pub fn _set_cfg_shape_index(on: bool, collide: bool) {
+    SHAPE_INDEX.store(on, Ordering::Relaxed);
+    SHAPE_COLLIDE.store(collide, Ordering::Relaxed);
+}
+
+// How deep the containers of an argument are looked into, and how many
+// objects of one argument are looked at (a tuple of 5: 6; a dict of 20
+// tensors: 21; a cache of 2 tensors for each of 12, 28, 48 layers: 37, 85,
+// 145).
+const SHAPE_DEPTH: usize = 6;
+const SHAPE_NODES: u32 = 256;
+// What stands for everything a shape does not tell apart.
+const SHAPE_OTHER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+// THE SHAPE of an argument (borrowed, NULL allowed), as one number: what
+// every check of it that a variant makes holds to its trace's, and nothing
+// else. Taken of a variant's arguments when its trace begins (trace_log,
+// before the body runs: a body may change a tensor's sizes in place) and of
+// a call's arguments when its place is entered, by this one function, so
+// that a variant whose checks of an argument would hold has the call's
+// number there:
+//   - a tensor with a key (tensor_key.rs): its key, hashed; every field a
+//     variant compares of a tensor is in it;
+//   - an exact tuple, list or dict: its class, its length and the shapes of
+//     its items in order (a dict's values; its keys are not looked at: a
+//     variant holds them to its trace's in the same order);
+//   - None, an exact bool, int or str: its value (compared as that class);
+//   - anything else (a float, an object, a function, a tensor without a
+//     key, a container of another class, what lies deeper than
+//     SHAPE_DEPTH): one constant. Such an argument tells no two variants
+//     apart here; their own checks do.
+// THE WORK IS BOUNDED: an argument of which more than SHAPE_NODES objects
+// would be looked at (every path counts: a list that holds one list a
+// hundred times is a hundred and one), or that holds a container inside
+// itself, is as a whole "anything else". Both are told by what a variant's
+// check of the argument holds fixed (the classes and lengths of its
+// containers; a check walks the same paths, and none is made of a
+// container inside itself), so two calls that one variant would take still
+// have one number.
+// Two arguments with one number may still differ (a collision, or in what
+// the constant stands for): the variants under that number are asked as
+// before. Runs no Python code (the hash of an exact int or str runs none).
+pub unsafe fn shape_atom(x: *mut PyObject) -> u64 {
+    if SHAPE_COLLIDE.load(Ordering::Relaxed) {
+        return SHAPE_OTHER;
+    }
+    shape_within(x, &mut SHAPE_NODES.clone(), &mut [std::ptr::null_mut(); SHAPE_DEPTH], 0).unwrap_or(SHAPE_OTHER)
+}
+
+// The shape of `x`, one of `left` objects that may still be looked at,
+// inside the `depth` containers `inside`. None: the argument is over its
+// bound, or holds a container inside itself.
+unsafe fn shape_within(x: *mut PyObject, left: &mut u32, inside: &mut [*mut PyObject; SHAPE_DEPTH], depth: usize) -> Option<u64> {
+    *left = left.checked_sub(1)?;
+    if x.is_null() {
+        return Some(1);
+    }
+    let tuple = ffi::PyTuple_CheckExact(x) != 0;
+    let list = !tuple && ffi::PyList_CheckExact(x) != 0;
+    if tuple || list || ffi::PyDict_CheckExact(x) != 0 {
+        if inside[..depth].contains(&x) {
+            return None;
+        }
+        if depth >= SHAPE_DEPTH {
+            return Some(SHAPE_OTHER);
+        }
+        inside[depth] = x;
+        let mut h;
+        if tuple || list {
+            let n = if tuple { ffi::PyTuple_GET_SIZE(x) } else { ffi::PyList_GET_SIZE(x) };
+            h = mix(if tuple { 11 } else { 12 }, n as u64);
+            for i in 0..n {
+                let item = if tuple { ffi::PyTuple_GET_ITEM(x, i) } else { ffi::PyList_GET_ITEM(x, i) };
+                h = mix(h, shape_within(item, left, inside, depth + 1)?);
+            }
+        } else {
+            h = mix(13, ffi::PyDict_Size(x) as u64);
+            let (mut at, mut key, mut value) = (0, std::ptr::null_mut(), std::ptr::null_mut());
+            while ffi::PyDict_Next(x, &mut at, &mut key, &mut value) != 0 {
+                h = mix(h, shape_within(value, left, inside, depth + 1)?);
+            }
+        }
+        return Some(h);
+    }
+    if x == ffi::Py_None() {
+        return Some(mix(14, 0));
+    }
+    if x == ffi::Py_True() || x == ffi::Py_False() {
+        return Some(mix(15, u64::from(x == ffi::Py_True())));
+    }
+    if ffi::PyLong_CheckExact(x) != 0 {
+        return Some(mix(2, ffi::PyObject_Hash(x) as u64));
+    }
+    if ffi::PyUnicode_CheckExact(x) != 0 {
+        return Some(mix(3, ffi::PyObject_Hash(x) as u64));
+    }
+    Some(match super::tensor_key::TensorKey::of(x) {
+        Some(key) => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut hasher);
+            mix(16, hasher.finish())
+        }
+        None => SHAPE_OTHER,
+    })
+}
+
+/// For tests: the shape of ``x`` as a place's second index takes it (see
+/// exec/region.rs's shape_atom): one number for what every check of an
+/// argument holds to its trace's.
+#[pyfunction]
+pub fn _shape_atom(x: &Bound<'_, PyAny>) -> u64 {
+    unsafe { shape_atom(x.as_ptr()) }
+}
+
+// Asked when a trace begins (torch/_rust_inductor/logtrace.py `begin`), and
+// the trace is closed under that answer: a region keeps what it runs.
+static REGION_LOG: AtomicBool = AtomicBool::new(true);
+
+/// Whether a region whose execution no block pass takes over runs the graph
+/// of its trace's operator log: one call per record, the record's own
+/// overload on its own arguments, none dropped (torch/_rust_inductor's
+/// build.py `build`). On, except to compare with what ran before: off, such
+/// a region runs the graph that is rebuilt from the log on stand-in tensors
+/// (build.py `normalize`).
+#[pyfunction]
+pub fn _set_cfg_region_log(on: bool) {
+    REGION_LOG.store(on, Ordering::Relaxed);
+}
+
+/// What `_set_cfg_region_log` set.
+#[pyfunction]
+pub fn _cfg_region_log() -> bool {
+    REGION_LOG.load(Ordering::Relaxed)
 }
 
 /// Compile pure blocks into regions (see exec/region.rs) once a version has
@@ -150,8 +301,8 @@ thread_local! {
     static TRACING: Cell<bool> = const { Cell::new(false) };
 }
 
-// Whether a trace is running on this thread: its tracer records what the
-// body does.
+// Whether the body of a trace is running on this thread: the executor
+// records what it reads and asks about every instruction under it.
 #[inline]
 pub fn tracing() -> bool {
     TRACING.get()
@@ -205,11 +356,18 @@ pub struct Variant {
     // The objects of the facts, each for as long as the program keeps it:
     // an atom that is an address is compared only while they all live.
     pins: Vec<Pin>,
+    // The shape (shape_atom) its trace's arguments had when the trace
+    // began, at the positions where it checks a tensor or a container
+    // (sorted): a call with another shape there is one its checks turn
+    // down.
+    shape: Vec<(u32, u64)>,
     // The globals and the builtins of the frame it was traced in (see
     // namespace): the dicts its reads of globals are checked in.
     home: [Pin; 2],
     // Whether it ever ran.
     ran: AtomicBool,
+    // What its entries cost the host (clock.rs), read by `enter` alone.
+    clock: Py<super::clock::Clock>,
     // The call of the program it was traced in.
     born: u64,
 }
@@ -250,6 +408,9 @@ impl Variant {
     // `args` (borrowed): the place's args, in a frame with the namespaces
     // `home`. Some(the place's outputs, owned), or Err with an exception set.
     pub unsafe fn enter(&self, args: &[*mut PyObject], home: &[*mut PyObject; 2], check: &dyn Fn(&Check, *mut PyObject) -> bool) -> Result<Option<Vec<*mut PyObject>>, ()> {
+        // (The executor's clock: this entry is a run to it if `run` says
+        // its checks are passed, and turned away by any other way out.)
+        let mut timed = self.clock.get().enter();
         // (A check that the engine did not make, where a key of a namespace
         // is no str, has no answer: a miss, behind the last check.)
         let asked = super::names::count();
@@ -300,7 +461,7 @@ impl Variant {
             debug("miss on a namespace with a key that is no str");
             return Ok(None);
         }
-        run(spec, self.word, args)
+        run(spec, self.word, args, &mut timed)
     }
 
     // THE GATE'S QUESTION (asked by `trace`, once, behind every release of
@@ -430,6 +591,25 @@ struct Table {
     closed: bool,
     // It takes no variant any more (see SETTLED).
     shut: bool,
+    // THE SECOND INDEX, which only says which variants are asked: the
+    // positions every variant has a shape for, and the variants by their
+    // key (0 without one) and their shapes there, in order. A call asks the
+    // variants under its own key and shapes, the newest first: every other
+    // variant under its key has a check that the call fails (shape_atom),
+    // so the variant that takes the call is the one the walk through all of
+    // them would reach. What a place may hold (room) counts by `by_key`
+    // alone.
+    shape_at: Vec<u32>,
+    by_shape: HashMap<(u64, u64), Vec<u32>>,
+    // THE LOOK FOR A DEATH, for the variants the second index leaves
+    // unasked (see Variants::candidate): every object whose death one of
+    // the variants lets go by (reads::Reads::watch), once, by a pin that
+    // counts nothing; the weak references they go by (`seen`); and whether
+    // one of them was dead when the list was made (a death no look has
+    // acted on yet).
+    watched: Vec<Pin>,
+    seen: HashSet<usize>,
+    unseen: bool,
 }
 
 impl Table {
@@ -442,6 +622,42 @@ impl Table {
         self.at.iter().fold(0, |h, p| mix(h, v.facts.iter().find(|f| f.0 == *p).map_or(0, |f| f.1)))
     }
 
+    // A variant's shapes at `shape_at`, as one number, and a call's.
+    fn shape(&self, v: &Variant) -> u64 {
+        self.shape_at.iter().fold(0, |h, p| mix(h, v.shape.iter().find(|s| s.0 == *p).map_or(0, |s| s.1)))
+    }
+
+    unsafe fn shape_of(&self, args: &[*mut PyObject]) -> u64 {
+        self.shape_at.iter().fold(0, |h, p| mix(h, shape_atom(args.get(*p as usize).copied().unwrap_or(std::ptr::null_mut()))))
+    }
+
+    // The second index, anew (behind every change of `all` or of `at`).
+    fn reshape(&mut self) {
+        self.shape_at = match self.all.first() {
+            Some(first) => first.shape.iter().map(|s| s.0).filter(|p| self.all.iter().all(|v| v.shape.iter().any(|s| s.0 == *p))).collect(),
+            None => vec![],
+        };
+        self.by_shape.clear();
+        if !self.shape_at.is_empty() {
+            for j in 0..self.all.len() {
+                let k = (self.key(&self.all[j]), self.shape(&self.all[j]));
+                self.by_shape.entry(k).or_default().push(j as u32);
+            }
+        }
+    }
+
+    // What is watched, anew (behind a death, and behind every variant that
+    // is dropped): the objects that live. Whether one is dead already.
+    unsafe fn rewatch(&mut self) -> bool {
+        self.watched.clear();
+        self.seen.clear();
+        let mut died = false;
+        for v in &self.all {
+            died |= v.spec.reads.get().watch(&mut self.seen, &mut self.watched);
+        }
+        died
+    }
+
     // Drops the variants that never ran. `settled`: because most of those
     // that had the time never ran again; otherwise because every call brought
     // a key the place didn't have.
@@ -452,7 +668,8 @@ impl Table {
 
     // Drops the variants that can never run again because an object they
     // were traced for died. Asked when the place is entered: a pin per fact
-    // of each variant, and what the reads of the variants asked since found.
+    // of each variant, and what the reads of the variants asked since found
+    // (or the place's own look for a death: Variants::candidate).
     unsafe fn reap(&mut self) {
         if self.all.iter().any(|v| v.dead()) {
             // One that never ran, after MAX_BARREN calls in a row that each
@@ -505,6 +722,8 @@ impl Table {
                 self.by_key.entry(k).or_default().push(j as u32);
             }
         }
+        self.reshape();
+        self.unseen |= unsafe { self.rewatch() };
     }
 }
 
@@ -531,17 +750,57 @@ impl Variants {
         unsafe { (*self.0.get()).by_key.len().max(1) }
     }
 
+    // The plan the place is part of went for one made again (mod.rs),
+    // which the place is no part of: its variants go, and the record of
+    // each one's trace says so.
+    pub fn went(&self) {
+        unsafe { (*self.0.get()).drop_where(|_| true, |_| "planned") }
+    }
+
     // The i-th variant to ask for a call with these args (the newest first):
-    // with a key, only those under the call's (computed once, into `key`).
-    // One variant alone is asked without a key.
-    pub unsafe fn candidate(&self, args: &[*mut PyObject], key: &mut Option<u64>, i: usize) -> Option<Arc<Variant>> {
+    // with a key, only those under the call's (computed once, into `key`),
+    // and of those only the ones traced for the shapes of the call's
+    // arguments (computed once, into `shape`; see Table::by_shape and
+    // _set_cfg_shape_index). One variant alone is asked without either.
+    //
+    // A variant that a call passes over by its shape alone is not asked,
+    // so its reads are not looked at either. What `Reads::check` does when
+    // an object died that a variant read from or expects to find (it finds
+    // a variant dead that can hold for no call again, for `reap` to drop at
+    // the next entry, and drops the entries of a holder that died, with
+    // what they still count) is done here in its place. The place looks
+    // once per entry whether an object any of its variants watches died
+    // (`watched`: a pointer test each), and at its first entry after a
+    // death EVERY variant of the place, under every key, is asked that
+    // (reads::Reads::sweep): no variant is found dead, dropped or made to
+    // let go later than the walk through all of them did, which asked only
+    // the variants in front of the one that took the call. Linear in the
+    // place's variants at that entry only.
+    pub unsafe fn candidate(&self, args: &[*mut PyObject], key: &mut Option<u64>, shape: &mut Option<u64>, i: usize) -> Option<Arc<Variant>> {
         let t = &mut *self.0.get();
         if i == 0 {
             t.enter();
             t.reap();
         }
         let n = t.all.len();
-        let j = if n <= 1 || t.at.is_empty() {
+        let keyed = n > 1 && !t.at.is_empty();
+        if n > 1 && !t.shape_at.is_empty() && SHAPE_INDEX.load(Ordering::Relaxed) {
+            let k = if keyed { *key.get_or_insert_with(|| t.key_of(args)) } else { 0 };
+            let s = *shape.get_or_insert_with(|| t.shape_of(args));
+            let mut swept = vec![];
+            if i == 0 && (std::mem::take(&mut t.unseen) | t.watched.iter().any(Pin::dead)) {
+                t.rewatch();
+                swept = t.all.clone();
+            }
+            let found = t.by_shape.get(&(k, s)).and_then(|under| under.len().checked_sub(i + 1).map(|at| t.all[under[at] as usize].clone()));
+            // Behind every use of the table: letting go may run code of the
+            // program's (a finalizer), which may enter this place.
+            for v in swept {
+                v.spec.reads.get().sweep();
+            }
+            return found;
+        }
+        let j = if !keyed {
             n.checked_sub(i + 1)?
         } else {
             let k = *key.get_or_insert_with(|| t.key_of(args));
@@ -615,6 +874,7 @@ impl Variants {
     pub fn push(&self, v: Variant) {
         let t = unsafe { &mut *self.0.get() };
         let at: Vec<Pos> = if t.all.is_empty() { v.facts.iter().map(|f| f.0).collect() } else { t.at.iter().copied().filter(|p| v.facts.iter().any(|f| f.0 == *p)).collect() };
+        t.unseen |= unsafe { v.spec.reads.get().watch(&mut t.seen, &mut t.watched) };
         t.all.push(Arc::new(v));
         if at != t.at {
             // A variant without one of the positions: the keys are of those
@@ -623,6 +883,7 @@ impl Variants {
             t.by_key.clear();
         }
         if t.at.is_empty() {
+            t.reshape();
             return;
         }
         let from = if t.by_key.is_empty() { 0 } else { t.all.len() - 1 };
@@ -636,6 +897,7 @@ impl Variants {
                 t.new_key = true;
             }
         }
+        t.reshape();
     }
 }
 
@@ -744,7 +1006,8 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
         })
         .collect::<PyResult<Vec<_>>>()?;
     let tracer = super::interp::module(py, "torch._rust_inductor.logtrace")?;
-    TRACING.set(true);
+    // The arguments' shapes as the call hands them over (see shape_atom).
+    let shapes: Vec<u64> = objs.iter().map(|o| shape_atom(*o)).collect();
     super::trace_switch::begin();
     super::reads::begin();
     super::backward::init();
@@ -757,6 +1020,12 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
         if open.is_none() {
             return Ok(open);
         }
+        // A trace runs on this thread from here until the body's window is
+        // closed, and no longer: the tracer's `begin` and `end` run with no
+        // executor active, and a frame the executor is handed under them
+        // (a pass of the program that calls a compiled function) is none of
+        // a traced body's: it runs as written, as at the gate.
+        TRACING.set(true);
         let (outs, log) = {
             let _exec = super::ExecGuard::new();
             let _recording = super::reads::Recording::start();
@@ -769,11 +1038,15 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
                 super::floats::open(&objs);
             }
             let outs = (*body)(&objs);
+            // (The body is over: what its run dropped is let go of in front
+            // of the tracer's own work, made.rs.)
+            super::made::sweep(true);
             if let Ok(outs) = &outs {
                 outs.iter().for_each(|o| super::floats::output(*o));
             }
             (outs, window.ok().map(super::oplog::Window::close))
         };
+        TRACING.set(false);
         // (Taken on every way out: the table holds floats of the run.)
         let floats = super::floats::take(py);
         let gone = super::trace_switch::why();
@@ -811,8 +1084,7 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
     let made = {
         let _releasing = super::foreign::Releasing::start();
         super::reads::end();
-        TRACING.set(false);
-        let made = r.and_then(|r| traced(name, r, n_args, span, f, word));
+        let made = r.and_then(|r| traced(name, r, n_args, span, f, word, &shapes));
         drop(args);
         made
     };
@@ -866,7 +1138,7 @@ unsafe fn trace_log(name: &str, args: &[*mut PyObject], types: &[Slot], unread: 
 
 // The region the tracer's result `r` is (None: no region). `word`: the
 // thread's word when the trace began.
-unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: *mut Frame, word: Option<tffi::Word>) -> PyResult<Option<Traced>> {
+unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: *mut Frame, word: Option<tffi::Word>, shapes: &[u64]) -> PyResult<Option<Traced>> {
     if r.is_none() {
         return Ok(None);
     }
@@ -880,7 +1152,7 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
         return Ok(None);
     };
     #[allow(clippy::type_complexity)]
-    let (func, outputs, objects, checks, reads, quick, keys, writes): (
+    let (func, outputs, objects, checks, reads, quick, keys, writes, shaped, clock): (
         Bound<'_, PyAny>,
         Vec<Bound<'_, PyAny>>,
         Vec<Bound<'_, PyAny>>,
@@ -889,6 +1161,8 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
         Vec<Bound<'_, PyTuple>>,
         Vec<Bound<'_, PyTuple>>,
         Vec<Bound<'_, PyAny>>,
+        Vec<u32>,
+        Py<super::clock::Clock>,
     ) = r.extract()?;
     let Some(reads) = reads else { return Ok(None) };
     let writes = writes.iter().map(parse_out).collect::<PyResult<Vec<_>>>()?;
@@ -897,6 +1171,10 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
     // A span's region makes the checks itself (func, and the quick ones).
     let checks = if span { vec![] } else { checks.iter().map(|c| parse_own(c, n_args)).collect::<PyResult<Vec<_>>>()? };
     let (facts, held) = parse_facts(&keys)?;
+    // (Ascending: the positions of its checks of a tensor or a container.)
+    let mut shape: Vec<(u32, u64)> = shaped.iter().filter_map(|i| shapes.get(*i as usize).map(|s| (*i, *s))).collect();
+    shape.sort_unstable();
+    shape.dedup_by_key(|s| s.0);
     Ok(Some(Traced {
         variant: Variant {
             checks,
@@ -912,8 +1190,10 @@ unsafe fn traced(name: &str, r: Bound<'_, PyAny>, n_args: usize, span: bool, f: 
             word,
             facts,
             pins: held,
+            shape,
             home: namespaces(f).map(|dict| namespace(dict)),
             ran: AtomicBool::new(false),
+            clock,
             born: super::program::now(),
         },
     }))
@@ -1029,8 +1309,9 @@ pub fn _region_entry_door(door: Option<Py<PyAny>>) {
 // must pass, under the word `word`, which it reads once more: Some(the
 // block's outputs, owned), None if the thread is no longer under that word
 // or the region's own checks failed (run the version it was traced from),
-// or Err with an exception set.
-unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject]) -> Result<Option<Vec<*mut PyObject>>, ()> {
+// or Err with an exception set. `timed`: the entry to the executor's clock,
+// told in front of the function's call and where the function says None.
+unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject], timed: &mut super::clock::Entry<'_>) -> Result<Option<Vec<*mut PyObject>>, ()> {
     let py = Python::assume_attached();
     // A lowering bound to the region's constants is bound anew first if the
     // data of one moved (see reads.rs).
@@ -1065,6 +1346,7 @@ unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject]) -> Re
         }
         return Ok(None);
     }
+    timed.checked();
     // The compiled graph's Python wrappers run on CPython.
     let r = super::outside_executor(|| ffi::PyObject_CallOneArg(spec.func.as_ptr(), list));
     ffi::Py_DECREF(list);
@@ -1073,6 +1355,7 @@ unsafe fn run(spec: &RegionSpec, word: tffi::Word, args: &[*mut PyObject]) -> Re
     }
     if r == ffi::Py_None() {
         ffi::Py_DECREF(r);
+        timed.turned_away();
         return Ok(None);
     }
     let outs = if ffi::PyList_CheckExact(r) != 0 || ffi::PyTuple_CheckExact(r) != 0 { r } else { ffi::PySequence_Fast(r, c"region outputs".as_ptr()) };

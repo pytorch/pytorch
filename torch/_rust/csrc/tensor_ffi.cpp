@@ -697,14 +697,12 @@ bool key_is(
       std::equal(st.begin(), st.end(), strides, strides + rank);
 }
 
-// Whether the keys of obj's __dict__ are exactly the `n` names packed at
-// `want` (distinct; each its length, then its UTF-8 bytes), each key an
-// exact str: with no __dict__, whether there is no name. As many keys as
-// names, the keys of a dict are distinct and so are the names: they are
-// the same if every key is one of the names.
-bool own_names_are(PyObject* obj, const uint8_t* want, size_t n) {
-  PyObject** at = _PyObject_GetDictPtr(obj);
-  PyObject* d = at == nullptr ? nullptr : *at;
+// Whether the keys of d, an object's __dict__ (nullptr: it has none), are
+// exactly the `n` names packed at `want` (distinct; each its length, then
+// its UTF-8 bytes), each key an exact str: with no __dict__, whether there
+// is no name. As many keys as names, the keys of a dict are distinct and
+// so are the names: they are the same if every key is one of the names.
+static bool names_are(PyObject* d, const uint8_t* want, size_t n) {
   if (d == nullptr) {
     return n == 0;
   }
@@ -738,6 +736,53 @@ bool own_names_are(PyObject* obj, const uint8_t* want, size_t n) {
     if (!found) {
       return false;
     }
+  }
+  return true;
+}
+
+// names_are of obj's __dict__, for an object asked again and again (a
+// region's constants at every entry): `seen` (two words, or nullptr) keeps the
+// `__dict__` the object had when its names were last found to be these,
+// and that dict's version tag. A dict that is the same object under the
+// same tag has not been changed since (CPython 3.12 gives a dict a tag no
+// dict of the interpreter had before at every change of its keys through
+// its C functions, dictobject.c; an attribute of an object that has a dict
+// is stored through them), so its keys are those names still, and they
+// are not read again. Anything else is asked as before, and a dict that
+// passes is the one remembered from then on.
+static uint64_t names_remembered;
+
+extern "C" uint64_t tr_names_remembered(void) {
+  return names_remembered;
+}
+
+bool own_names_seen(PyObject* obj, const uint8_t* want, size_t n, size_t* seen) {
+#if PY_VERSION_HEX >= 0x030D0000
+  // (A later CPython stores an attribute beside a dict that the object
+  // has, under the dict's old tag.)
+  seen = nullptr;
+#endif
+  // (Where the object's __dict__ is, is asked once.)
+  PyObject** at = _PyObject_GetDictPtr(obj);
+  PyObject* d = at == nullptr ? nullptr : *at;
+  if (seen == nullptr || d == nullptr || !PyDict_Check(d)) {
+    return names_are(d, want, n);
+  }
+  const uint64_t tag = reinterpret_cast<PyDictObject*>(d)->ma_version_tag;
+  if (tag != 0 && seen[0] == reinterpret_cast<size_t>(d) && seen[1] == tag) {
+    names_remembered++;
+    return true;
+  }
+  seen[0] = 0;
+  seen[1] = 0;
+  if (!names_are(d, want, n)) {
+    return false;
+  }
+  // (names_are runs nothing and changes nothing: the names were read
+  // under this tag.)
+  if (reinterpret_cast<PyDictObject*>(d)->ma_version_tag == tag) {
+    seen[0] = reinterpret_cast<size_t>(d);
+    seen[1] = tag;
   }
   return true;
 }
@@ -793,7 +838,8 @@ size_t tensor_keys_hold(
     ::rust::Slice<const int64_t> dims,
     ::rust::Slice<const uint8_t> names,
     ::rust::Slice<const size_t> classes,
-    ::rust::Slice<size_t> homes) noexcept {
+    ::rust::Slice<size_t> homes,
+    ::rust::Slice<size_t> seen) noexcept {
   // (What a slice answers is asked once: each answer is a call.)
   const size_t n = objs.size();
   const size_t* const obj_at = objs.data();
@@ -803,9 +849,11 @@ size_t tensor_keys_hold(
   const uint8_t* const name_at = names.data();
   const size_t name_bytes = names.size();
   size_t* const home_at = homes.empty() ? nullptr : homes.data();
+  size_t* const seen_at = seen.empty() ? nullptr : seen.data();
   size_t held = 0;
   if (rows.size() != n || classes.size() != 2 ||
-      (home_at != nullptr && homes.size() != 2 * n)) {
+      (home_at != nullptr && homes.size() != 2 * n) ||
+      (seen_at != nullptr && seen.size() != 2 * n)) {
     return held;
   }
   const size_t plain[2] = {classes[0], classes[1]};
@@ -827,7 +875,11 @@ size_t tensor_keys_hold(
           row.names_at > name_bytes ||
           reinterpret_cast<size_t>(Py_TYPE(obj)) !=
               plain[row.parameter ? 1 : 0] ||
-          !own_names_are(obj, name_at + row.names_at, row.names) ||
+          !own_names_seen(
+              obj,
+              name_at + row.names_at,
+              row.names,
+              seen_at == nullptr ? nullptr : seen_at + 2 * held) ||
           !THPVariableClass ||
           !PyType_IsSubtype(Py_TYPE(obj), (PyTypeObject*)THPVariableClass)) {
         return false;

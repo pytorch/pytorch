@@ -21,6 +21,11 @@
 //   - that a group says anything about the instance but its class: an exact
 //     list may hold anything.
 //
+// THE GROUP OF A `with` (ListedManager) is a closed list of classes, each
+// told by its address and by the lookup BEFORE_WITH itself does on the
+// class (_PyType_Lookup of `__enter__` and `__exit__`, in C): a listed class
+// is a member only while both give what they gave when ready() looked.
+//
 // THE GROUPS OF A TRUTH TEST follow what PyObject_IsTrue does with an object
 // of the type: the type's own slot for truth, else its slot for a length,
 // else true. For a class written in Python those slots look `__bool__`,
@@ -96,6 +101,10 @@ pub enum Group {
     // `__len__`, and no slot for a truth or a length; no metaclass written
     // in Python.
     NoTruth,
+    // Exactly one of the context managers the engine lists (CLASSES), by
+    // the address of the class, while the class has under `__enter__` and
+    // under `__exit__` the functions it had when ready() looked.
+    ListedManager,
 }
 
 pub const GROUPS: &[Group] = &[
@@ -115,6 +124,7 @@ pub const GROUPS: &[Group] = &[
     Group::FixedSubclass,
     Group::SizedSubclass,
     Group::NoTruth,
+    Group::ListedManager,
 ];
 
 // What the groups compare with that is not a type of the interpreter's C
@@ -125,6 +135,13 @@ struct Made {
     // `__bool__` and `__len__`, interned.
     truth: usize,
     len: usize,
+    // `__enter__` and `__exit__`, interned.
+    enter: usize,
+    exit: usize,
+    // The listed context managers: the class, and what it had under
+    // `__enter__` and under `__exit__` when this was made (exact Python
+    // functions: a class that had anything else there is not on the list).
+    managers: Vec<[usize; 3]>,
 }
 
 // The classes and names below. (Classes of modules that stay loaded: they
@@ -132,28 +149,65 @@ struct Made {
 // snippet is the caller's; a name it did not bind is 0 (see made()).
 static MADE: Table<Made> = Table::new(|py| unsafe {
     let g = pyo3::types::PyDict::new(py);
-    super::super::interp::run(py, CLASSES, &["collections", "torch._rust_inductor"], &g)?;
+    super::super::interp::run(py, CLASSES, &["collections", "contextlib", "torch._rust_inductor"], &g)?;
     let class = |name: &CStr| super::super::reads::dict_get(g.as_ptr(), ffi::PyUnicode_InternFromString(name.as_ptr())) as usize;
+    let (enter, exit) = (ffi::PyUnicode_InternFromString(c"__enter__".as_ptr()), ffi::PyUnicode_InternFromString(c"__exit__".as_ptr()));
+    let mut managers = vec![];
+    let listed = class(c"managers") as *mut PyObject;
+    if !listed.is_null() && !enter.is_null() && !exit.is_null() && ffi::PyTuple_CheckExact(listed) != 0 {
+        for k in 0..ffi::PyTuple_GET_SIZE(listed) {
+            let tp = ffi::PyTuple_GET_ITEM(listed, k) as *mut ffi::PyTypeObject;
+            let found = [tr_type_lookup(tp, enter), tr_type_lookup(tp, exit)];
+            if ffi::PyType_Check(tp as *mut PyObject) != 0 && tr_type_heap(tp) != 0 && !python_metaclass(tp) && found.iter().all(|f| function(*f)) {
+                managers.push([tp as usize, found[0] as usize, found[1] as usize]);
+            }
+        }
+    }
     let made = Made {
         ordered_dict: class(c"ordered"),
         stand_in: class(c"stand_in"),
         truth: ffi::PyUnicode_InternFromString(c"__bool__".as_ptr()) as usize,
         len: ffi::PyUnicode_InternFromString(c"__len__".as_ptr()) as usize,
+        enter: enter as usize,
+        exit: exit as usize,
+        managers,
     };
     ffi::PyErr_Clear();
     Ok(made)
 });
 
-// The two classes, by a snippet of Python that names them: `ordered` and
-// `stand_in` in its namespace.
+// The classes, by a snippet of Python that names them: `ordered`,
+// `stand_in` and `managers` in its namespace. MANAGERS, the closed list of
+// context managers whose `with` has a row (rules/managers.rs): a class that
+// is not written down here has none, a subclass of a member too.
+// torch.inference_mode is not on it: its __new__ is a Python function with
+// a branch and its __enter__ makes a C guard object.
 const CLASSES: &CStr = c"
 ordered = collections.OrderedDict
 stand_in = torch._rust_inductor._Scalar
+managers = (contextlib.nullcontext, torch.no_grad, torch.enable_grad, torch.set_grad_enabled, torch.autocast)
 ";
 
 // What ready() made, if it found all of it.
 fn made() -> Option<&'static Made> {
-    MADE.made().filter(|m| m.ordered_dict != 0 && m.stand_in != 0 && m.truth != 0 && m.len != 0)
+    MADE.made().filter(|m| m.ordered_dict != 0 && m.stand_in != 0 && m.truth != 0 && m.len != 0 && m.enter != 0 && m.exit != 0)
+}
+
+// `__enter__` and `__exit__`, interned (NULL unless ready() made them).
+pub fn manager_names() -> [*mut PyObject; 2] {
+    made().map_or([std::ptr::null_mut(); 2], |m| [m.enter as *mut PyObject, m.exit as *mut PyObject])
+}
+
+// Whether `is` holds of the class of a listed context manager.
+pub fn listed_manager(is: impl Fn(*const ffi::PyTypeObject) -> bool) -> bool {
+    made().is_some_and(|m| m.managers.iter().any(|m| is(m[0] as *const ffi::PyTypeObject)))
+}
+
+// What the listed context manager at `tp` had under `__enter__` and under
+// `__exit__` when ready() looked (borrowed: the classes are of modules that
+// stay loaded); None for a class that is not on the list.
+pub fn manager_functions(tp: *mut ffi::PyTypeObject) -> Option<[*mut PyObject; 2]> {
+    made()?.managers.iter().find(|m| m[0] == tp as usize).map(|m| [m[1] as *mut PyObject, m[2] as *mut PyObject])
 }
 
 // Finds the classes and names above. Runs Python code (the snippet): called
@@ -253,6 +307,10 @@ impl Group {
             Group::FixedSubclass => tp != &raw mut ffi::PyBool_Type && !Group::StandIn.holds(tp) && builtin_truth(tp, &[&raw mut ffi::PyTuple_Type, &raw mut ffi::PyLong_Type, &raw mut ffi::PyUnicode_Type]),
             Group::SizedSubclass => !Group::ExactOrderedDict.holds(tp) && builtin_truth(tp, &[&raw mut ffi::PyDict_Type, &raw mut ffi::PyList_Type, &raw mut ffi::PySet_Type]),
             Group::NoTruth => !python_metaclass(tp) && truth_lookups(tp).is_some_and(|found| found[0].is_null() && found[1].is_null()) && no_truth_slot(tp),
+            Group::ListedManager => {
+                let names = manager_names();
+                manager_functions(tp).is_some_and(|first| names.iter().zip(first).all(|(name, was)| !name.is_null() && tr_type_lookup(tp, *name) == was))
+            }
         }
     }
 
@@ -277,6 +335,7 @@ impl Group {
             Group::FixedSubclass => one("a subclass of tuple, int or str, not bool, that has under __bool__ and under __len__ exactly what that builtin has (a namedtuple, a member of an IntEnum, torch.Size): its truth is the builtin's own C code over a value that never changes"),
             Group::SizedSubclass => one("a subclass of dict, list or set, not exactly collections.OrderedDict, that has under __bool__ and under __len__ exactly what that builtin has (a defaultdict, a Counter, a dict subclass with no truth of its own): its truth is the builtin's own length"),
             Group::NoTruth => one("a class, no metaclass written in Python, that has nothing under __bool__ and under __len__ and no slot for a truth or a length: every instance is true, and nothing of the instance is read"),
+            Group::ListedManager => one("exactly contextlib.nullcontext, torch.no_grad, torch.enable_grad, torch.set_grad_enabled or torch.autocast: a context manager, while its class has under __enter__ and under __exit__ the exact Python functions it had when the engine first looked (the lookup a `with` does, in C): a class that was given another function under either name is in no group"),
         }
     }
 }

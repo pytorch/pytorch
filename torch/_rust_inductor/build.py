@@ -62,6 +62,8 @@ from torch.fx.experimental.proxy_tensor import (
     track_tensor_tree,
 )
 
+from . import forms as _forms
+
 
 # Why a log is no graph. Each is told from the log alone.
 REASONS = (
@@ -77,6 +79,10 @@ REASONS = (
     "reads-value",
     # A result whose size follows from data.
     "data-sized",
+    # An operator whose call on stand-ins (forms.py) raised a warning that
+    # the program has raised as an error: its form is not shown on this
+    # trace, and is asked again at its next sight.
+    "stand-in-warned",
     # An operator of the collectives' namespaces.
     "collective",
     # A result that is not strided.
@@ -114,7 +120,22 @@ _FILL = (
     ("aten::detach_", ""),
 )
 _COLLECTIVE = ("c10d::", "_c10d_functional::")
-_DATA_SIZED = frozenset({"torchvision::nms", "aten::_pack_padded_sequence"})
+_NO_BACKWARD = "a stand-in of torch.vm's graph builder has no backward"
+# Operators known to size their results by an operand's memory with no tag in
+# the log (the second: where only one overload does). The lists are not what
+# holds such an operator out where a graph runs as built: ``shown`` does
+# (forms.py), for every operator.
+_DATA_SIZED = frozenset(
+    {
+        "torchvision::nms",
+        "aten::_pack_padded_sequence",
+        "aten::_pad_packed_sequence",
+        "aten::_reshape_from_tensor",
+    }
+)
+_DATA_SIZED_OVERLOADS = frozenset(
+    {torch.ops.aten.tensor_split.tensor_indices_or_sections}
+)
 _MASKS = (torch.bool, torch.uint8)
 # What a tensor's record says of it that changes only where an operator
 # returns the tensor, and what an operator may also change of a tensor it is
@@ -220,9 +241,18 @@ class Built:
     floats: list[tuple[int, int, float]]
     # How many operators ran inside the records.
     below: int
+    # Per placeholder: what the records leave of the tensor (``_Builder.end``),
+    # None for an input no record names.
+    ends: list[tuple[dict[str, Any], bool, bool] | None]
     # Per node of a call that is no operator: how its result was made up
     # (``shape``) and the records of the tensors in it.
     calls: dict[torch.fx.Node, tuple[Any, list[dict[str, Any]]]]
+    # The storages of inputs and constants that a record wrote, as the log
+    # names storages (a record's "storage"): the memory a run of the graph
+    # may write that it did not make. And how many storages the records
+    # wrote in all, the graph's own included.
+    written: frozenset[int]
+    writes: int
     # The scalar inputs (placeholders ``s0``.. behind the tensors'): their
     # values in the logged run, and per node that takes one, (the place
     # among its operator's arguments, the input).
@@ -233,6 +263,17 @@ class Built:
     # Filled by ``normalize``: the scalar inputs its graph does not show in
     # the place the log has them.
     lost: list[int] = dataclasses.field(default_factory=list)
+    # Filled by ``normalize``: per output, whether its stand-in required grad
+    # when the graph had run on the stand-ins; None for an input no operator
+    # took, whose stand-in says nothing.
+    grads: list[bool | None] = dataclasses.field(default_factory=list)
+    # Filled by ``normalize``: per input, the sizes, the strides and whether
+    # it requires grad of its stand-in when the graph had run on the
+    # stand-ins (what the graph's operators leave in a tensor that comes as
+    # the log first read it); None for an input no operator took.
+    left: list[tuple[tuple[int, ...], tuple[int, ...], bool] | None] = (
+        dataclasses.field(default_factory=list)
+    )
 
 
 class _Stop(Exception):
@@ -268,11 +309,12 @@ class _Builder:
     tensor a log's data names) is kept by a cycle once ``build`` returns."""
 
     def __init__(
-        self, log, inputs, led, python_allowed: bool, calls, scalars, values
+        self, log, inputs, led, python_allowed: bool, calls, scalars, values, shown
     ) -> None:
         ident = torch._rust._oplog_id
         self.word = log["word"]
         self.python_allowed = python_allowed
+        self.shown = shown
         self.calls = calls
         self.called: dict[torch.fx.Node, tuple[Any, list[dict[str, Any]]]] = {}
         self.graph = torch.fx.Graph()
@@ -285,6 +327,13 @@ class _Builder:
         self.last: dict[int, dict[str, Any]] = {}
         self.since: dict[int, int] = {}
         self.took: dict[int, int] = {}
+        # By a storage's id: the last operator that took a tensor of it at a
+        # place it writes. By a tensor's id: the last operator that took it
+        # at such a place and did not hand it back. And the tensors a call
+        # that is no operator was handed or returned.
+        self.wrote: dict[int, int] = {}
+        self.unreturned: dict[int, int] = {}
+        self.called_with: set[int] = set()
         self.entry = [ident(t) for t in inputs]
         self.first: dict[int, dict[str, Any]] = {}
         for k, key in enumerate(self.entry):
@@ -404,6 +453,7 @@ class _Builder:
             )
         for t in mine:
             self.took[t["storage"]] = at
+        self.called_with.update(v[1]["id"] for v in (*handed, *outs))
         made = self.graph.call_function(
             target, _filled(args, nodes), _filled(kwargs, nodes)
         )
@@ -487,6 +537,7 @@ class _Builder:
             raise _Stop("not-strided", f"{name} takes a tensor that is not strided")
         if (
             name in _DATA_SIZED
+            or target in _DATA_SIZED_OVERLOADS
             or (
                 "data_sized" in flags
                 # With integer indices a result has the indices' size.
@@ -519,7 +570,18 @@ class _Builder:
             raise _Stop(
                 "filled-without-operator", f"{name} reads a tensor no operator filled"
             )
+        # Last of what can stop a record, behind every refusal the log
+        # itself gives: the operator's form on stand-ins (forms.py).
+        if self.shown:
+            try:
+                sized = _forms.data_sized(target, op["args"])
+            except _forms.Warned as warned:
+                raise _Stop("stand-in-warned", f"{name}: {warned}") from None
+            if sized:
+                raise _Stop("data-sized", name)
         self.unfilled.difference_update(written)
+        for storage in written:
+            self.wrote[storage] = at
         if written & self.outside:
             self.writes_inputs.append(at)
         if "draws" in flags:
@@ -536,10 +598,37 @@ class _Builder:
             for k, v in enumerate(outs):
                 item = self.graph.call_function(operator.getitem, (made, k))
                 self.returned(v, item, at)
+        if written:
+            back = {t["id"] for _, t in _tensors(outs)}
+            for k, t in mine:
+                if k in op["writes"] and t["id"] not in back:
+                    self.unreturned[t["id"]] = at
         if name.startswith(_UNFILLED):
             self.unfilled.update(
                 t["storage"] for _, t in _tensors(outs) if t["storage"] not in written
             )
+
+    def end(self, key) -> tuple[dict[str, Any], bool, bool] | None:
+        """What the records leave of the tensor ``key``, for a caller that
+        holds the tensor against it once the run is over: its LAST record
+        (an argument is read in front of its operator's kernel, a result
+        behind it: an operator that changes a tensor in place hands it
+        back); whether that record still says if the tensor requires grad
+        (no operator since took a tensor of the same storage at a place it
+        writes: a write through a view makes the base require grad); and
+        whether the records do NOT say what was done to it last (it is the
+        argument of an operator that writes it and does not hand it back,
+        or a call that is no operator took or returned it). None: no record
+        names it."""
+        t = self.last.get(key)
+        if t is None:
+            return None
+        since = self.since[key]
+        return (
+            t,
+            self.wrote.get(t["storage"], -1) < since,
+            self.unreturned.get(key) == since or key in self.called_with,
+        )
 
 
 def fill_facts(ops, word) -> dict[str, Any] | None:
@@ -583,6 +672,7 @@ def build(
     scalars=None,
     values=(),
     fills=(),
+    shown=False,
 ) -> Built | Refused:
     """See the module. ``inputs``, ``outputs`` and ``led`` are tensors:
     the place's inputs in order, what the graph hands on in order, and what
@@ -600,11 +690,15 @@ def build(
     Python numbers (exec/built.rs), (from, to, tensor): the records of the
     log that are the call's, and a tensor of the caller's own that equals
     what the call made (``_Builder.fill``). The records of a fill are not
-    read one by one."""
+    read one by one. ``shown``: the graph may be run as it is built, each
+    record's operator called again on a later call's tensors: every
+    operator record is then asked whether its form runs on stand-ins
+    (forms.py), and one that does not, a kernel that sizes its results by
+    an operand's memory, is ``data-sized`` like one the log tags."""
     if log["abandoned"] is not None:
         return Refused("abandoned", None, log["abandoned"])
     ident = torch._rust._oplog_id
-    b = _Builder(log, inputs, led, python_allowed, calls, scalars or {}, values)
+    b = _Builder(log, inputs, led, python_allowed, calls, scalars or {}, values, shown)
     at = None
     try:
         # Before the records are read in order: the forward of such a
@@ -654,27 +748,40 @@ def build(
         python=b.python,
         floats=b.floats,
         below=sum(op["below"] for op in log["ops"]),
+        ends=[b.end(key) for key in b.entry],
         calls=b.called,
+        written=frozenset(b.wrote).intersection(b.outside),
+        writes=len(b.wrote),
         values=list(values),
         takes=b.takes,
     )
 
 
 def _fake(facts):
-    """A tensor of a fake mode with what a record says of a tensor."""
+    """A tensor of a fake mode with what a record says of a tensor: its
+    sizes, strides, dtype and device, whether it requires grad, and whether
+    it is a leaf. A kernel asks its operands whether they require grad (see
+    ``normalize``), and one that requires grad is written in place only
+    where it is no leaf."""
     if facts is None:
         # An input no operator took: nothing reads its stand-in.
         return torch.empty(0)
     if facts["sizes"] is None or facts["strides"] is None:
         raise AssertionError("a graph was built of a tensor whose sizes were not read")
-    grad = facts["requires_grad"] and not facts["grad_fn"]
-    return torch.empty_strided(
+    made = torch.empty_strided(
         facts["sizes"],
         facts["strides"],
         dtype=facts["dtype"],
         device=facts["device"],
-        requires_grad=grad,
+        requires_grad=facts["requires_grad"],
     )
+    if facts["requires_grad"] and facts["grad_fn"]:
+        # A node of its own, as torch's conversion of a tensor that is no
+        # leaf to a fake one gives it (MetaConverter): the same sizes and
+        # strides, no view, whatever the grad mode is.
+        with torch.enable_grad():
+            made = torch._C._functions.DelayedError(_NO_BACKWARD, 1)(made)
+    return made
 
 
 class _Call:
@@ -758,7 +865,22 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     and where that call traced exactly ONE node of the same operator that
     holds the float bit for bit in the same argument, that argument
     becomes the placeholder. Anywhere else the input is in ``built.lost``
-    and the result is not to be used: the caller builds again without it."""
+    and the result is not to be used: the caller builds again without it.
+
+    WHETHER A TENSOR REQUIRES GRAD is asked by kernels that run above
+    autograd: ``scaled_dot_product_attention`` has its kernel compute what
+    its backward reads only where an operand requires grad, ``matmul``
+    folds a batch into a matrix where the smaller operand does. The call
+    such a kernel makes is a node of the result, so every stand-in says of
+    it what the log read of the tensor it stands for (``_fake``), a tensor
+    with a node included: the nodes are then the calls the logged run made.
+    ``built.grads`` has what came of it per output, for the caller to hold
+    against the outputs of the logged run.
+
+    WHAT THE GRAPH LEAVES IN ITS INPUTS: an operator that changes a tensor's
+    sizes, strides or ``requires_grad`` in place does so to its stand-in
+    here. ``built.left`` has them per input when the graph has run, for the
+    caller to hold against the key the input began with."""
     n = len(built.inputs)
     m = len(built.values)
     source = built.gm.graph
@@ -779,12 +901,27 @@ def normalize(built: Built) -> torch.fx.GraphModule:
     flat_gm = torch.fx.GraphModule(torch.nn.Module(), flat)
     watched = {env[x]: taken for x, taken in built.takes.items()}
     traced: dict[torch.fx.Node, list[torch.fx.Node]] = {}
+    handed = next(iter(flat.find_nodes(op="output"))).args[0]
+    unsaid = {
+        env[x]
+        for x, facts in zip(source.find_nodes(op="placeholder"), built.inputs)
+        if facts is None
+    }
 
     def run(*xs):
         if built.calls or watched:
             # (A stand-in is no name the graph's own code could call.)
-            return _Walk(flat_gm, watched, traced).run(*xs)
-        return flat_gm.forward(*xs)
+            out = _Walk(flat_gm, watched, traced).run(*xs)
+        else:
+            out = flat_gm.forward(*xs)
+        built.grads = [
+            None if x in unsaid else t.requires_grad for x, t in zip(handed, out)
+        ]
+        built.left = [
+            None if facts is None else (tuple(x.shape), x.stride(), x.requires_grad)
+            for x, facts in zip(xs, built.inputs)
+        ]
+        return out
 
     with FakeTensorMode():
         fakes = [_fake(f) for f in built.inputs]

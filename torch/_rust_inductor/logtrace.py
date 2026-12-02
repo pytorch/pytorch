@@ -11,8 +11,9 @@ into it.
 
 What ``begin`` reads, off the arguments as the call hands them over: what
 the region will check of a later call's arguments (``_plan`` with floats as
-values to compare, ``_inputs``), and what was there before the run (the
-containers among the arguments and what they hold). What it holds of the
+values to compare, ``_inputs``; each tensor's KEY among it, which the body
+may change in place: ``_End.rekeyed``), and what was there before the run
+(the containers among the arguments and what they hold). What it holds of the
 program's is counted by the engine until the trace's gate (exec/foreign.rs).
 
 WHICH ARGUMENT AN OUTPUT IS. ``begin`` is given the executor's word on it:
@@ -50,16 +51,51 @@ scalar inputs (``_End.graph``, ``Floats.at_entry``).
 
 THE STEPS. ``begin``: the allow-list, the neutral thread, the word,
 ``_plan`` / ``_inputs`` / ``_span_checks``, ``given``, ``pinned`` / ``old`` /
-``placed`` / ``roots``, autocast, ``before``. ``_End.settle``:
-``_region_settled``, ``written.record``, the change of a container it was
+``placed`` / ``roots``, autocast, ``before``, and the two things a close is
+decided by: the block passes of the function whose call the trace is in
+(``torch._rust_inductor.running``, the thread's) and the switch of what a
+region runs. ``_End.settle``:
+``_region_settled``, ``written.record``, what a store taken for the run's
+own went into (``_region_own``), the change of a container it was
 given, the length of the executor's word on the outputs, ``_held``,
 ``_shared_container``, the outputs' names (that word, or ``_template``),
 ``written.plan``, ``_one_object``.
-``_End.graph``: the reads, the graph built from the log, dead code, unread
-inputs, the count of operators. ``_End.region`` calls ``_region_of_graph``
+``_End.graph``: the reads, the graph built from the log, the inputs' keys
+held against what its operators leave (``rekeyed``), its unread inputs and
+the count of its calls; where a block pass is to be handed a graph, the
+graph rebuilt from the log on stand-ins, with the calls of the program that
+nothing reads (``_kept``).
+``_End.region`` calls ``_region_of_graph``
 in ``__init__.py`` (constants, where the results were, ``_overlap``,
 ``_compile``, the reads' pins, ``forget``, ``_lost`` and ``unreachable``,
 the thread's state, the place's row, ``func``).
+
+WHAT A REGION RUNS. The graph ``build`` makes of the log: the records in
+their order, each the recorded overload on the recorded arguments that are
+no tensors and on this call's tensors, under the thread's own grad mode and
+autocast state (both are in the word a region is entered under). No record
+is dropped, merged or taken apart: a call nobody reads the result of raises,
+warns and draws as the program's does, and what a composite operator does on
+the call's tensors is what its kernel does on them. Whether a trace is a
+region is told from the log (``build``'s refusals, what it writes and draws)
+and the executor's records. The graph that ``normalize`` rebuilds by calling
+the logged operators again on stand-ins is made only for a list with block
+passes, which are handed it with the calls nobody reads the result of
+(``_kept``); a list whose passes all hand it back as given leaves the
+region on its log, and one that takes the execution over runs what it
+made. ``torch._rust._set_cfg_region_log(False)`` puts the rebuilt
+graph in the log's place everywhere, to compare.
+
+WHAT THE LOG'S GRAPH DOES NOT HOLD BY ITSELF. Each call of it is right for
+the call's tensors; what the trace took for fixed AROUND a call (a size
+Python read off a result, how many results there are) is right only where
+the operator sizes its results by the keys of its arguments. A kernel that
+reads an operand's memory for a size does not, and the log has no tag for
+it where nothing is dispatched under the record. So wherever the log's
+graph may run, ``build`` asks of every record whether its operator, in the
+form it was called in, runs on stand-ins that have keys and no memory
+(forms.py: once per form and process), and stops the trace at one that
+does not as at an operator the log tags ``data_sized``.
 """
 
 from __future__ import annotations
@@ -76,7 +112,7 @@ import torch._rust_inductor as _t
 import torch.fx
 from torch.vm import _writes
 
-from . import build as _build, floats as _floats, stays as _stays
+from . import build as _build, floats as _floats
 
 
 class _Open:
@@ -98,6 +134,9 @@ class _Open:
         self.own_checks: list[Any] = []
         self.plan: list[Any] = []
         self.example: list[Any] = []
+        # The key of each tensor of ``example`` before the body ran: what
+        # the region's entry compares (``_plan``).
+        self.keys: list[Any] = []
         # The args as the call found them (a list among them: a copy).
         self.given: tuple[Any, ...] = ()
         self.pinned: set[int] = set()
@@ -116,6 +155,13 @@ class _Open:
         # The containers among the args with what they held.
         self.before: dict[int, Any] = {}
         self.autocast: Any = None
+        # The block passes of the function whose call the trace began in
+        # (``torch._rust_inductor.running``), and whether a region runs its
+        # log (exec/region.rs ``_set_cfg_region_log``): both as they were
+        # when the trace began. The close asks the trace, never the thread
+        # or the process again.
+        self.pipeline: Any = None
+        self.on_log = True
 
 
 # While a body runs under its window: what ``build`` needs of each call that
@@ -202,6 +248,7 @@ def begin(
     if example is None:
         raise AssertionError(f"region {name}: the inputs don't match their own trace")
     o.example = example
+    o.keys = [rust.TensorKey.of(t) for t in example]
     # An argument the body does not read gains no check, and nothing the
     # body hands on is found among the arguments as its object: nothing the
     # body builds or stores can hold what no instruction took. (`return y,
@@ -227,6 +274,8 @@ def begin(
     o.before = _t._contents(args)
     keep((o.old, unpinned, o.roots, o.placed, o.before))
     o.autocast = _t.autocast_on()
+    o.pipeline = _t.running.pipeline
+    o.on_log = rust._cfg_region_log()
     _calls.set([])
     return o
 
@@ -282,6 +331,57 @@ def _more(n: torch.fx.Node) -> int:
     return 0
 
 
+def _unread(gm: torch.fx.GraphModule, example) -> list[int]:
+    """The inputs of ``gm``, by position, that nothing of its graph takes
+    (one tensor given twice is its first placeholder)."""
+    pairs = list(zip(gm.graph.find_nodes(op="placeholder"), example))
+    used = {id(x) for n, x in pairs if n.users}
+    return [i for i, (_, x) in enumerate(pairs) if id(x) not in used]
+
+
+# The operators of which a call that nothing reads leaves a rebuilt graph:
+# the two that the rebuilding itself puts there. Autograd calls ``detach``
+# on every result it saves for a backward where the result is a stand-in,
+# and a batch norm's kernel makes an ``empty`` tensor of no elements.
+# Neither can raise by a value it is handed (``detach`` reads no element,
+# ``empty`` is handed no tensor), and neither writes or draws.
+UNREAD_GO = frozenset(
+    {torch.ops.aten.detach.default, torch.ops.aten.empty.memory_format}
+)
+
+
+def _kept(n: torch.fx.Node, on_log: bool) -> bool:
+    """Whether ``n`` stays in a rebuilt graph where nothing reads it. A
+    CALL STAYS: the program made it, and whether it raises can follow from
+    the values it is handed (an index out of range, an integer division by
+    zero, a target that is no class), which a later call's need not be what
+    the traced call's were. What goes: a call of an operator of UNREAD_GO,
+    the taking of one result of a call that returned several, and a
+    constant (not ``on_log``). Whatever is not named here stays."""
+    if n.op == "get_attr":
+        return on_log
+    if n.op != "call_function":
+        return True
+    if n.target is operator.getitem:
+        of = n.args[0]
+        made = of.meta.get("val") if isinstance(of, torch.fx.Node) else None
+        return not isinstance(made, (tuple, list))
+    return n.target not in UNREAD_GO
+
+
+def _trim(gm: torch.fx.GraphModule, on_log: bool) -> None:
+    """Takes out of a graph that ``build.normalize`` rebuilt from a log,
+    for the block passes, what nothing reads and ``_kept`` does not keep.
+    ``on_log``: a constant stays, because the log's graph, whose inputs and
+    constants the region has, is to run in this one's place."""
+    gm.graph.eliminate_dead_code(lambda n: _kept(n, on_log))
+    gm.recompile()
+    read = {n.target for n in gm.graph.find_nodes(op="get_attr")}
+    for k in [*gm._parameters, *gm._buffers]:
+        if k not in read:
+            delattr(gm, k)
+
+
 class _End:
     """One ``end``: its steps in order, each None or the reason the place
     has no region."""
@@ -311,9 +411,18 @@ class _End:
         self.tensor_outs: list[Any] = []
         self.handed: list[torch.Tensor] = []
         self.reads: Any = None
+        # The graph the pipeline is given, and its inputs that nothing of
+        # it takes.
         self.gm: Any = None
-        self.repeatable = False
         self.unread: list[int] = []
+        # The graph of the log with its unread inputs, where the region
+        # runs it (``graph``); None: the switch is off.
+        self.logged: tuple[torch.fx.GraphModule, list[int]] | None = None
+        self.repeatable = False
+        # The log as ``build`` read it, where the region runs it: what a
+        # trial of the region rebuilds a graph for its passes from
+        # (bench.py). Its records hold no tensor (``_live``).
+        self.built: Any = None
         self.n_ops = 0
         # What a place's minimum counts: see ``_more``.
         self.kernels = 0
@@ -350,9 +459,21 @@ class _End:
         alive, self.handed = _live(self.log, o.example)
         # The trace's own tensors: its inputs, whether or not an operator
         # took them, and what its operators were handed and returned.
-        rust._region_settled([*o.example, *alive])
+        rust._region_settled([*o.example, *alive], list(zip(o.example, o.keys)))
         del alive
         written.record(rust._region_writes())
+        # A store that the optimizer took for one into an object the run
+        # made and dropped (exec/dropped.rs) went into something that is
+        # still there: asking marks the instructions, and this trace is no
+        # region. Also where the region could build the object anew for its
+        # result: an object that a call makes and hands back is for a pass
+        # that carries stores, under which no store is taken at that guess
+        # (the engine notes none: nothing is asked for here).
+        outlived = [
+            type(target).__name__
+            for _, target, _ in written.recorded
+            if rust._region_own(target)
+        ]
         for x, items in o.before.values():
             if id(x) not in written.targets and _t._contents([x])[id(x)][1] != items:
                 return f"it changes a {type(x).__name__} it was given"
@@ -409,6 +530,102 @@ class _End:
         # word too, and against every argument, read or not: as before the
         # word was heard.
         self.one = _t._one_object(o.args, (self.outputs, written.templates))
+        if outlived:
+            return (
+                f"it stores into a {outlived[0]} that was taken for an object its run "
+                "makes and drops, and that was there before the run or outlives it: "
+                "the store is no part of a region from now on"
+            )
+        return None
+
+    def rekeyed(self, built, rebuilt: bool) -> str | None:
+        """THE ENTRY COMPARES THE KEY AN INPUT HAD BEFORE THE BODY RAN
+        (``_Open.keys``), so a run of the region must leave in the call's
+        tensor what the traced body left in the trace's. It does where the
+        operators the region runs made the change, and only those: held
+        here, per input, against what the region will run.
+
+        THE REGION RUNS ITS OPERATOR LOG (``rebuilt`` False), every record
+        as the call the program made, on the call's own tensors (an
+        ``out=`` is resized and written by the kernel itself), and no graph
+        is asked. Only the log's operators changed the tensor where its
+        LAST record says what is there now (``build``'s ``Built.ends``; the
+        records in between are held to each other by ``build``): its sizes
+        and strides, and whether it requires grad unless an operator wrote
+        a tensor of its storage since. A record that does not say what its
+        operator left (the operator writes the tensor and does not hand it
+        back; a call that is no operator) is none to move a key by.
+
+        A GRAPH REBUILT FROM THE LOG ON STAND-INS MAY RUN IN THE LOG'S
+        PLACE (``rebuilt``: the switch is off, or a block pass is handed
+        the graph and may take the execution over, or the graph is
+        lowered): an input that is left with another key than it began
+        with is no region. The nodes of that graph are what the kernels
+        did on stand-ins, and a kernel may take another way there than on
+        a tensor (the one of ``linalg.matrix_rank`` writes its ``out=``
+        only where its operand is a plain tensor), on ANY of its tensors:
+        nothing that is asked of the input whose key moved says that a run
+        of the graph leaves in every tensor of the call what the run left.
+        (A trace that moves no key has one key to be entered by, the
+        begin's or the end's.) Nor is it one where the graph moved the key
+        of an input's stand-in (``build.normalize``, ``Built.left``) and
+        the run left the tensor's alone: that graph is not its run's.
+
+        Both: the first record of an input must have found it as the trace
+        began with it. Anything else changed the tensor by a way that is no
+        operator of what runs (``requires_grad_``, an attribute of its
+        own), or between the trace's start and the first operator that took
+        it: no region. A tensor that is read from STATE and whose key an
+        operator moved is no region either (below)."""
+        o, key_of = self.o, _t._rust().TensorKey.of
+        left: dict[int, Any] = {}
+        if rebuilt:
+            for t, facts, said in zip(o.example, built.inputs, built.left, strict=True):
+                if facts is not None:
+                    # (One tensor given twice is its first placeholder.)
+                    left.setdefault(id(t), said)
+        rows = zip(o.example, o.keys, built.inputs, built.ends, strict=True)
+        for k, (t, began, facts, end) in enumerate(rows):
+            if began is None:
+                return f"input {k} has no key"
+            if facts is not None:
+                seen = (facts["sizes"], facts["strides"], facts["requires_grad"])
+                if None in seen or began.moved(*seen) != began:
+                    return f"input {k} was not as its trace began with it when the first operator took it, and no operator of its graph made the change"
+            if not rebuilt:
+                unsaid = False
+                if end is None:
+                    want = began
+                else:
+                    last, grad_held, unsaid = end
+                    grad = last["requires_grad"] if grad_held else t.requires_grad
+                    seen = (last["sizes"], last["strides"], grad)
+                    if None in seen:
+                        return f"input {k} is left with sizes, strides or requires_grad that its operator log does not say"
+                    want = began.moved(*seen)
+                if key_of(t) != want:
+                    return f"input {k} is left with a class, sizes, strides, requires_grad or attributes of its own that the last operator of its log to take the tensor did not leave it with: something that is no operator of the region changed the tensor in place"
+                if want != began and unsaid:
+                    return f"its run moves the key of input {k} in place, and the last to take the tensor is an operator that writes it and does not hand it back, or a call that is no operator: its log does not say what that left"
+                continue
+            if key_of(t) != began:
+                return f"its run leaves input {k} with another class, sizes, strides, requires_grad or attributes of its own than it began with, and a graph rebuilt from its operator log on stand-ins may run in the log's place: only the log's own calls leave in a call's tensors what the run left"
+            said = left.get(id(t))
+            if said is not None and began.moved(*said) != began:
+                return f"the graph rebuilt from its operator log on stand-ins changes the sizes, strides or requires_grad of input {k} in place, and its run left the tensor as it came: the graph is not its run's"
+        # A tensor the graph reads from state is compared as it is when the
+        # trace is over (``Reads.constants``; one the body asked about also
+        # as it was first asked: exec/reads.rs ``Keyed``, and a call that is
+        # handed a tensor asks behind itself). That is the key the trace
+        # first saw only where no operator moved it: the first operator
+        # that took the tensor found what is there now.
+        for k, (t, facts) in enumerate(
+            zip(built.consts, built.const_facts, strict=True)
+        ):
+            now = key_of(t)
+            seen = (facts["sizes"], facts["strides"], facts["requires_grad"])
+            if now is not None and (None in seen or now.moved(*seen) != now):
+                return f"a tensor it reads from outside its arguments (constant {k}) is left with other sizes, strides or requires_grad than the first operator that took it found: its entry would compare what the run left there"
         return None
 
     def graph(self) -> str | None:
@@ -429,6 +646,22 @@ class _End:
         floats.shown(self.log)
         floats.settle()
         fills = [(a, b, self.filled(a, b, numbers)) for a, b, numbers in self.fills]
+        # WHAT THE REGION RUNS (the switch: exec/region.rs
+        # ``_set_cfg_region_log``): the graph ``build`` makes of the log, one
+        # call per record, the record's own overload on its own arguments
+        # and this call's tensors, wherever no pass takes the execution
+        # over. The log's records are the calls the run made; what
+        # ``normalize`` rebuilds of them on stand-in tensors is what those
+        # calls come to on tensors that are not the run's, and is made only
+        # where a block pass is to be handed a graph.
+        on_log, pipeline = o.on_log, o.pipeline
+        rebuild = not (on_log and pipeline is not None and pipeline.as_traced)
+        # Where the log's graph may run, its operators' forms are shown
+        # (forms.py), under the thread's state: so only on a thread that is
+        # as the trace found it. On any other no region comes of this trace
+        # (``_region_of_graph``'s last question, which the executor asks
+        # again where it takes a region).
+        own = rust._not_neutral() is None and rust._ambient_word() == o.word
         while True:
             built = _build.build(
                 self.log,
@@ -439,10 +672,13 @@ class _End:
                 scalars=floats.at,
                 values=floats.values(),
                 fills=fills,
+                shown=on_log and own,
             )
             if isinstance(built, _build.Refused):
                 at = "" if built.at is None else f" at operator {built.at}"
                 return f"the operator log of its run is no graph{at}: {built.reason} ({built.detail})"
+            if not rebuild:
+                break
             gm = _build.normalize(built)
             if not built.lost:
                 break
@@ -450,14 +686,34 @@ class _End:
             # log has it is known by value, and the graph is built again
             # (each round takes at least one input away).
             floats.lost(built.lost)
+        # The rebuilt graph's nodes are the calls the kernels made under
+        # stand-ins that say what the log read of the run's tensors
+        # (build.py ``normalize``). Held to where it shows: a result that
+        # requires grad after the one run and not after the other is the
+        # result of another graph (asked of the run's results as results.py
+        # asks).
+        grads = zip(self.tensor_outs, built.grads, strict=True) if rebuild else ()
+        for k, (t, said) in enumerate(grads):
+            if said is not None and said != t.requires_grad:
+                mine, its = (
+                    ("requires", "does not") if said else ("does not require", "does")
+                )
+                return f"the graph built from its operator log is not its run's: output {k} {mine} grad there, and the run's {its}"
+        moved = self.rekeyed(built, rebuild)
+        if moved is not None:
+            return moved
         # The arguments the body only computed with: the entry reads each as
         # a float of whatever value (``_inputs``) where it compared a value.
+        # (A span's own checks lose those and are not made anew: the one of
+        # its tensors holds the keys they had before the body ran.)
         read = set(floats.arguments())
         if read:
             o.checks = [c for c in o.checks if not (c[0] == "value" and c[1] in read)]
             for i in read:
                 o.plan[i] = ("float", None)
-            o.own_checks = _t._span_checks(o.checks) if o.span else []
+            o.own_checks = [
+                c for c in o.own_checks if not (c[0] == "value" and c[1] in read)
+            ]
         # Whether the place's code may run in the region's stead when its
         # graph raises: not where the run wrote what outlives it or drew (a
         # write no schema declares is only in the rule table's rows), nor
@@ -465,23 +721,25 @@ class _End:
         self.repeatable = not (
             self.wrote or built.writes_inputs or built.draws or built.calls
         )
-        # (A call that writes to an argument its schema does not mark is not
-        # dead when nothing reads its results: stays.UNDECLARED.)
-        gm.graph.eliminate_dead_code(lambda n: n.is_impure() or _stays.unmarked(n))
-        gm.recompile()
-        read = {n.target for n in gm.graph.find_nodes(op="get_attr")}
-        for k in [*gm._parameters, *gm._buffers]:
-            if k not in read:
-                delattr(gm, k)
-        pairs = list(zip(gm.graph.find_nodes(op="placeholder"), o.example))
-        used = {id(x) for n, x in pairs if n.users}
-        self.unread = [i for i, (_, x) in enumerate(pairs) if id(x) not in used]
-        ops = [n for n in gm.graph.nodes if n.op == "call_function"]
+        if on_log:
+            # NO RECORD IS DROPPED: one nothing reads still raises, warns
+            # and draws as the program's call does.
+            self.logged = (built.gm, _unread(built.gm, o.example))
+            self.built = built
+        if rebuild:
+            _trim(gm, on_log)
+            self.gm, self.unread = gm, _unread(gm, o.example)
+        else:
+            self.gm, self.unread = self.logged
+        ops = [n for n in self.gm.graph.nodes if n.op == "call_function"]
         if any(n.target in _t._SKIP_OPS for n in ops):
             return "it reads a tensor's value"
+        # What the place is counted by: the calls of its log where the
+        # region runs it.
+        if on_log:
+            ops = [n for n in built.gm.graph.nodes if n.op == "call_function"]
         self.n_ops = sum(1 for n in ops if n.target is not operator.getitem)
         self.kernels = self.n_ops + sum(_more(n) for n in ops)
-        self.gm = gm
         return None
 
     def region(self):
@@ -501,12 +759,16 @@ class _End:
             "objects": self.objects,
             "values": values,
             "repeatable": self.repeatable,
+            "built": self.built,
+            "wrote": self.wrote,
             # The graph's scalar inputs from the float arguments of a call.
             "floats": self.floats.at_entry if self.floats.inputs else None,
         }
         return _t._region_of_graph(
             name=o.name,
             gm=self.gm,
+            logged=self.logged,
+            pipeline=o.pipeline,
             example=[*o.example, *self.floats.values()],
             n_tensors=len(o.example),
             args=o.args,

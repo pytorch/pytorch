@@ -63,7 +63,12 @@
 //     entries inside it.
 //     A FRAME THE EXECUTOR DOES NOT RUN shows none of its instructions:
 //     every entry the instruction in flight was handed, directly or inside
-//     a container, is touched, whatever the instruction is.
+//     a container, is touched, whatever the instruction is. (Not the
+//     executor's own empty function, by which CPython handles a collection,
+//     a signal or a thread switch that is pending while the instruction is
+//     in flight: it has no instruction, and mod.rs `enter` counts it
+//     nowhere. Which floats a region compares does not depend on when the
+//     interpreter has something pending.)
 //     Any other object (an instance, a cell, a generator) is not looked
 //     into: no move puts an entry there, so an entry's object that sits in
 //     one was stored by an instruction that touched it, or sat there

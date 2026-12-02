@@ -454,7 +454,7 @@ fn has(prep: &Prepared, x: ValueId, flag: u8) -> bool {
 
 // What a call hands its callee: CALL's operands are (NULL, callable, args)
 // or (method, self, args), and which it was is seen in the first one's kind.
-fn handed(prep: &Prepared, call: ValueId) -> &[ValueId] {
+pub(super) fn handed(prep: &Prepared, call: ValueId) -> &[ValueId] {
     let args = &prep.cfg[call].args;
     let types = unsafe { &*prep.types.get() };
     let null = |a: &ValueId| matches!(types.get(a.idx()).and_then(|t| t.ty.as_ref()).and_then(|ty| ty.kinds()), Some([Kind::Null]));

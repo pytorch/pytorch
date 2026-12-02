@@ -164,6 +164,18 @@ impl Pin {
         }
     }
 
+    // For a look at many pins that asks each object once (region.rs
+    // Table::watched): a pin that is dead exactly when this one is and
+    // counts nothing, with the address of the weak reference both go by
+    // (an object has one such reference). None: the pin counts its object
+    // and never dies.
+    pub fn watcher(&self) -> Option<(usize, Pin)> {
+        match &self.0 {
+            Held::Counted(_) => None,
+            Held::Weak(weak) | Held::DictOf(weak) | Held::DictAt(weak, _) => Some((weak.as_ptr() as usize, Pin(Held::Weak(weak.clone_ref(unsafe { Python::assume_attached() }))))),
+        }
+    }
+
     // The reference it counts, if it counts one.
     pub fn counts(&self) -> Option<&Py<PyAny>> {
         match &self.0 {

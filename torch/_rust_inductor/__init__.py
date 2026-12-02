@@ -29,6 +29,7 @@ import gc
 import itertools
 import logging
 import os
+import threading
 import types
 import weakref
 from typing import Any, TYPE_CHECKING, TypeGuard
@@ -38,7 +39,13 @@ import torch.fx
 import torch.utils._pytree as pytree
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from . import results as _results, stays as _stays
+from . import (
+    bench as _bench,
+    forgotten as _forgotten,
+    results as _results,
+    stays as _stays,
+    whole as _whole,
+)
 
 
 if TYPE_CHECKING:
@@ -69,9 +76,23 @@ MIN_OPS = int(os.environ.get("TORCH_RUST_REGION_MIN_OPS", "4"))
 DEBUG = bool(os.environ.get("TORCH_RUST_REGION_DEBUG"))
 COUNT = bool(os.environ.get("TORCH_RUST_REGION_COUNT"))
 counts: dict[str, int] = {}
-# Set by torch.vm: the block passes of the function it's running (a
-# torch.vm._pipeline.Pipeline); None compiles with Inductor.
-block_pipeline: Any = None
+
+
+class _Running(threading.local):
+    """Of the call of a function of torch.vm that this thread is in: the
+    function's block passes (a torch.vm._pipeline.Pipeline). torch.vm sets
+    it for the call and puts back what it found when the call leaves, so a
+    function that calls another has its own again behind that call. A trace
+    takes it when it begins (logtrace.py ``begin``) and is closed under it:
+    what a trace's close asks of a pass list it asks of the trace's, never
+    of a setting another call or another thread may have changed since.
+    None: the thread is in no such call (the executor was entered without a
+    program), and a trace compiles with Inductor."""
+
+    pipeline: Any = None
+
+
+running = _Running()
 
 _PLAIN = (torch.Tensor, torch.nn.Parameter)
 
@@ -441,8 +462,20 @@ class Trace:
     runs: int = 0
     misses: dict[str, int] = dataclasses.field(default_factory=dict)
     # The writes the region does again on every run, in order, as text
-    # ("setattr .grid of a YOLOLayer").
+    # ("setattr 'grid' of a Head").
     effects: list[str] = dataclasses.field(default_factory=list)
+    # A region's: what its entries cost the host, kept by the executor
+    # (exec/clock.rs); `clock.read()` gives the sums.
+    clock: Any = None
+    # Kernel times on request (torch/vm/_kernel_times.py): `timed` while
+    # runs of the region are still to be made under the profiler (asked by
+    # _run_graph for every run, None otherwise), `kernels` what the timed
+    # runs gave.
+    timed: Any = None
+    kernels: Any = None
+    # A weak reference to the region's bench (bench.py: what it runs, and
+    # what a trial of it needs), which lives as long as its function.
+    bench: Any = None
 
 
 # The traces of this process, in the order they were made.
@@ -553,7 +586,12 @@ def _run_graph(record: Trace, repeatable: bool, call, *args):
     written and raises there what eager raises, into the handlers eager
     runs. Any other graph raises to the block's caller, as before: running
     its block again would write or draw twice, and the error of what a pass
-    made (a kernel it swapped in, a lowering) is the pass's to show."""
+    made (a kernel it swapped in, a lowering) is the pass's to show.
+
+    While kernel times are asked for (``record.timed``), the same one call
+    is made under the profiler (torch/vm/_kernel_times.py)."""
+    if record.timed is not None:
+        call = record.timed.around(call)
     if not repeatable:
         record.runs += 1
         return call(*args)
@@ -649,7 +687,9 @@ def _leaf_check(leaf, where):
 
 def _plan(args, unused, span=False):
     """What the guard checks (Rust) and what func reads and checks (Python),
-    by arg: ("tensor",), ("equal", type, value) for
+    by arg, read off the args as they are when it is called (the tracer
+    calls it before the body runs: a tensor's key, here and in the leaves
+    of a tree, is the one the call brought): ("tensor",), ("equal", type, value) for
     an immutable value that isn't a number, ("tree", spec, leaf
     checks, a TreeChecks or None: see rust.TreeChecks) or None (nothing). Args at `unused` the block doesn't read, or
     only passes on. (("float", None), a float argument the entry reads
@@ -666,9 +706,10 @@ def _plan(args, unused, span=False):
             plan.append(None)
         elif isinstance(a, torch.Tensor):
             # The guard compares the key of this tensor (the class in it:
-            # what Python code reads of the tensor is no part of the graph).
-            _meta(a, f"arg {i}")
-            checks.append(("tensor", i, a))
+            # what Python code reads of the tensor is no part of the graph):
+            # the key it has NOW, before the body runs, which the check
+            # carries. The body may change it in place.
+            checks.append(("tensor", i, a, _meta(a, f"arg {i}")))
             plan.append(("tensor",))
         elif type(a) in _SCALARS:
             checks.append(("value", i, a))
@@ -892,24 +933,64 @@ def _template(o, args, tensor_outs, objects, old):
                 f"it hands on a {type(o).__name__} that its run is not seen to make "
                 "and that none of its reads leads to"
             )
+        # What makes calling the class the way to make the object again is
+        # read of the class: one that changes is no longer the class of this
+        # region.
+        _rust()._region_class_has(type(o), [*_CLASS_FACTS, *names])
+        # And of the class of whatever sits under a field's name: one that
+        # is given a ``__set__`` or a ``__delete__`` later takes the store.
+        for name in names:
+            under = _class_has(type(o), name)
+            if under is not None:
+                _rust()._region_class_has(type(under), ["__set__", "__delete__"])
+        # And of the class of whatever sits under a field's name: one that
+        # is given a ``__set__`` or a ``__delete__`` later takes the store.
+        for name in names:
+            under = _class_has(type(o), name)
+            if under is not None:
+                _rust()._region_class_has(type(under), ["__set__", "__delete__"])
         objects.append(functools.partial(_dataclass, type(o), names))
         return (
             "call",
             len(objects) - 1,
-            [_template(getattr(o, n), args, tensor_outs, objects, old) for n in names],
+            [_template(vars(o)[n], args, tensor_outs, objects, old) for n in names],
         )
     if _is_tree(o):
+        if old.get(id(o)) is o:
+            # The program's own tuple of a class whose objects can hold more
+            # than their items (see _held, whole.py): the object, with what
+            # it holds, and nothing a region makes of its items.
+            objects.append(o)
+            return ("obj", len(objects) - 1)
+        if _whole.roomy(o):
+            # Not entered by _held as the program's own, and the record of
+            # what a run makes (exec/made.rs) names no tuple: never made
+            # again on the guess that the run made it.
+            raise _Refused(
+                f"it hands on a {type(o).__name__} that its run is not seen to make "
+                "and that none of its reads leads to"
+            )
         # What a region hands back is made by pytree from what the node
         # holds, one level at a time: a list in a namedtuple goes by the
         # rules above (one that was there before is the object itself). Only
         # where that makes an object of the output's own class (pytree does
-        # not know a subclass of a container).
+        # not know a subclass of a container) that holds beside its items
+        # what the output holds (whole.py: no region makes an object again
+        # that holds more than the leaves it is made from).
         node = pytree.SUPPORTED_NODES.get(pytree._get_node_type(o))
         held, context = node.flatten_fn(o) if node is not None else ((), None)
-        if node is None or type(node.unflatten_fn(held, context)) is not type(o):
+        again = node.unflatten_fn(held, context) if node is not None else None
+        if type(again) is not type(o):
             raise _Refused(
                 f"an output is a {type(o).__name__}, which a region cannot make again"
             )
+        if not _whole.alike(again, o):
+            raise _Refused(
+                f"it hands on a {type(o).__name__} that holds more than its items "
+                "(an attribute of its own) and that none of its reads leads to: a "
+                "region makes an object again from its items alone"
+            )
+        del again
         objects.append(functools.partial(_unflatten, node.unflatten_fn, context))
         return (
             "call",
@@ -1068,19 +1149,91 @@ def _dataclass(cls, names, items):
     return cls(**dict(zip(names, items)))
 
 
+# What a class is to have under these names for ``_init_fields``: asked as
+# ``type`` looks a name up, and read by the trace where a region builds an
+# object of the class anew (``_template``).
+_CLASS_FACTS = (
+    "__init__",
+    "__new__",
+    "__post_init__",
+    "__setattr__",
+    "__delattr__",
+    "__getattribute__",
+    "__del__",
+    "__dataclass_fields__",
+)
+
+
+def _class_has(cls, name):
+    """What ``type`` finds under ``name`` for the class ``cls``, or None:
+    the namespaces of its bases in order, nothing of the program asked."""
+    for base in type.__dict__["__mro__"].__get__(cls):
+        held = type.__dict__["__dict__"].__get__(base)
+        if name in held:
+            return held[name]
+    return None
+
+
+def _generated(f) -> bool:
+    """Whether ``dataclasses`` made the function ``f``."""
+    code = getattr(f, "__code__", None) if isinstance(f, types.FunctionType) else None
+    return code is not None and "__create_fn__" in code.co_qualname
+
+
 def _init_fields(o) -> list[str] | None:
-    """The fields of dataclass instance o, if its class's generated __init__
-    sets only those."""
+    """The fields of dataclass instance o, if calling its class with them
+    makes an object that is o again: a call of the class is then
+    ``object.__new__`` and one plain store per field, and nothing else.
+    That is so only for a class that ``type`` calls (no metaclass), with
+    object's ``__new__``, the ``__init__`` that ``dataclasses`` generated
+    and no ``__post_init__``, whose fields are all parameters of that
+    ``__init__`` and no ``InitVar``, whose ``__setattr__`` and
+    ``__delattr__`` are object's or the ones ``dataclasses`` generates for
+    ``frozen=True``, with object's ``__getattribute__``, no ``__del__``, and
+    nothing under a field's name that takes a store (a property, a
+    descriptor with ``__set__`` or ``__delete__``, a slot); and for an
+    object that holds exactly the fields, in their order, in its
+    ``__dict__``. Anything else is None: a region does not make such an
+    object."""
     cls = type(o)
-    if not dataclasses.is_dataclass(cls) or hasattr(cls, "__post_init__"):
+    if type(cls) is not type:
         return None
-    code = getattr(cls.__init__, "__code__", None)
-    if code is None or "__create_fn__" not in code.co_qualname:
+    described = _class_has(cls, "__dataclass_fields__")
+    if type(described) is not dict:
         return None
-    names = [f.name for f in dataclasses.fields(cls)]
-    if any(not f.init for f in dataclasses.fields(cls)) or set(
-        getattr(o, "__dict__", ())
-    ) != set(names):
+    plain = {
+        "__new__": object.__dict__["__new__"],
+        "__getattribute__": object.__dict__["__getattribute__"],
+        "__post_init__": None,
+        "__del__": None,
+    }
+    if not _generated(_class_has(cls, "__init__")) or any(
+        _class_has(cls, name) is not what for name, what in plain.items()
+    ):
+        return None
+    for name in ("__setattr__", "__delattr__"):
+        how = _class_has(cls, name)
+        if how is not object.__dict__[name] and not _generated(how):
+            return None
+    names = []
+    for name, f in described.items():
+        kind = getattr(f, "_field_type", None)
+        if kind is dataclasses._FIELD_CLASSVAR:  # type: ignore[attr-defined]
+            continue
+        if kind is not dataclasses._FIELD or not f.init or type(name) is not str:  # type: ignore[attr-defined]
+            return None
+        under = _class_has(cls, name)
+        if under is not None and any(
+            _class_has(type(under), how) is not None
+            for how in ("__set__", "__delete__")
+        ):
+            return None
+        names.append(name)
+    try:
+        held = object.__getattribute__(o, "__dict__")
+    except AttributeError:
+        return None
+    if type(held) is not dict or list(held) != names:
         return None
     return names
 
@@ -1203,10 +1356,10 @@ def inputs_written(gm: torch.fx.GraphModule, tensors: list[Any]) -> set[int]:
     return {i for i, n in enumerate(placeholders) if memory[n] in written}
 
 
-def _unwritten(consts):
+def _unwritten(consts, pipeline):
     """For each constant under a torch.vm.Unwritten that holds, the version
-    counter it is to keep; None for the others."""
-    if block_pipeline is None:
+    counter it is to keep; None for the others. ``pipeline``: the trace's."""
+    if pipeline is None:
         return [None] * len(consts)
     from torch.vm._unwritten import watched
 
@@ -1399,7 +1552,7 @@ def _input_types(args, plan, types, consts):
     return out + floats + [_types.exact(c, const=True) for c in consts]
 
 
-def _overlap(tensors, consts, gm, lowered, unlowered=None):
+def _overlap(tensors, consts, gm, lowered, unlowered, pipeline):
     """How the tensors of a traced call stand to one another in memory (see
     exec/overlap.rs): every region is entered only by a call whose tensors
     stand so again, whatever runs for its graph, and what is made of a graph
@@ -1411,8 +1564,9 @@ def _overlap(tensors, consts, gm, lowered, unlowered=None):
     a node's arguments (stays.py): what is made of a graph is handed its
     tensors' own elements. The graph as traced hands every operator the
     call's own tensors, whose storages are all there (so does one whose
-    results only the graph as traced makes, ``unlowered``: see results.py)."""
-    passed = lowered and _passed(gm, unlowered)
+    results only the graph as traced makes, ``unlowered``: see results.py).
+    ``pipeline``: the trace's."""
+    passed = lowered and _passed(gm, unlowered, pipeline)
     named = _stays.names(gm) if passed else None
     if named is not None:
         raise _Refused(
@@ -1424,13 +1578,14 @@ def _overlap(tensors, consts, gm, lowered, unlowered=None):
     return overlap
 
 
-def _passed(gm, unlowered) -> bool:
+def _passed(gm, unlowered, pipeline) -> bool:
     """Whether block passes are given the graph of a trace that is not on a
     list that runs every graph as traced. ``unlowered``: why not, if the
-    results of the traced call are what no lowering hands back (results.py)."""
-    if block_pipeline is None:
+    results of the traced call are what no lowering hands back (results.py).
+    ``pipeline``: the trace's."""
+    if pipeline is None:
         return True
-    return unlowered is None and block_pipeline.lowers(gm)
+    return unlowered is None and pipeline.lowers(gm)
 
 
 # What a graph's code spells out: a node's argument of one of these classes
@@ -1465,17 +1620,32 @@ def _named(gm):
     return named
 
 
-def _compile(name, gm, example, consts, args, plan, types, shares, unlowered=None):
+def _compile(
+    name,
+    gm,
+    example,
+    consts,
+    input_types,
+    shares,
+    pipeline,
+    unlowered=None,
+    logged=None,
+):
     """What a region runs for its graph, and whether
     a lowering has taken the execution over (Pipeline.__call__: the one
-    place that says so; without a pipeline Inductor has). ``shares``:
+    place that says so; without a pipeline Inductor has). ``pipeline``: the
+    block passes of the trace's own function (``running``), which are
+    handed ``input_types`` (_input_types). ``shares``:
     how the traced call's tensors stand in memory, as a key (_overlap).
     ``unlowered``: why
     block passes are not given the graph, if the results of the traced call
-    are what no lowering hands back (results.py)."""
+    are what no lowering hands back (results.py). ``logged``: the graph of
+    the trace's operator log, with ``gm``'s inputs, where ``gm`` is rebuilt
+    from that log for the block passes: what runs where no pass takes the
+    execution over (Pipeline.__call__)."""
     from torch._inductor.compile_fx import compile_fx
 
-    if block_pipeline is None:
+    if pipeline is None:
         named = _named(gm)
         key = (
             gm.code,
@@ -1494,11 +1664,22 @@ def _compile(name, gm, example, consts, args, plan, types, shares, unlowered=Non
         else:
             stats["reused"] += 1
         return _compiled[key][0], True
-    types = _input_types(args, plan, types, consts)
-    return _compile_vm(name, gm, example, consts, types, shares, unlowered)
+    return _compile_vm(
+        name, gm, example, consts, input_types, shares, pipeline, unlowered, logged
+    )
 
 
-def _compile_vm(name, gm, example, consts, input_types, shares, unlowered=None):
+def _compile_vm(
+    name,
+    gm,
+    example,
+    consts,
+    input_types,
+    shares,
+    pipeline,
+    unlowered=None,
+    logged=None,
+):
     # Regions with the same graph and input metadata share the passes' output,
     # unless a pass read a weight's value. Those traced in the same autocast
     # state: a lowering compiles for the state it is called in (AOT Autograd
@@ -1509,10 +1690,14 @@ def _compile_vm(name, gm, example, consts, input_types, shares, unlowered=None):
     # moment), which is the word of the trace that makes it, and a region is
     # entered only under the word of its trace.
     # The same graph: the same code, naming the same objects (see _named),
-    # and given to block passes or not for the same reason.
+    # and given to block passes or not for the same reason. And the same
+    # graph of the log that runs where no pass takes the execution over:
+    # two logs may be rebuilt to one graph.
     named = _named(gm)
+    if logged is not None:
+        named += _named(logged)
     key = (
-        block_pipeline,
+        pipeline,
         gm.code,
         tuple(
             _meta(t, "an input") if isinstance(t, torch.Tensor) else float
@@ -1524,19 +1709,20 @@ def _compile_vm(name, gm, example, consts, input_types, shares, unlowered=None):
         shares,
         tuple(map(id, named)),
         unlowered,
+        None if logged is None else logged.code,
     )
     own = (*key, tuple(map(id, consts)))
     for k in (key, own):
         # What a pass kept under torch.vm.Unwritten stands while those guards do.
-        if k in _compiled and _compiled[k][2] == _unwritten(consts):
+        if k in _compiled and _compiled[k][2] == _unwritten(consts, pipeline):
             stats["reused"] += 1
             return _compiled[k][0], _compiled[k][4]
-    compiled, const_read, taken_over = block_pipeline(
-        name, gm, example + consts, input_types, unlowered
+    compiled, const_read, taken_over = pipeline(
+        name, gm, example + consts, input_types, unlowered, logged
     )
     # Keeps the constants, and what the code names, alive while their ids key
     # the entry.
-    entry = (compiled, consts, _unwritten(consts), named, taken_over)
+    entry = (compiled, consts, _unwritten(consts, pipeline), named, taken_over)
     _compiled[own if const_read else key] = entry
     stats["compiled"] += 1
     return compiled, taken_over
@@ -1719,6 +1905,7 @@ _DROPPED = {
     "settled": "most regions traced at its place never ran again (each call differs in what a region is traced for: a size, an object, a value), so those that never ran were dropped and the place takes no new one",
     "barren": "it is found by which object (or value) an argument is, and that was another on every call: its regions never ran, so they were dropped and the place takes no new one",
     "gone": "an object it was traced for (an argument it is found by, or something its trace read by identity) no longer exists, so it can never run again and was dropped",
+    "planned": "its code was planned again for an instruction that a later trace of it found no region can hold, and the place is no part of the new plan: the region went with the plan it was part of",
 }
 
 
@@ -1728,11 +1915,15 @@ def _dropped(func, why: str) -> None:
     ran, and neither did the regions traced after it, each for another
     object or value where the place tells its regions apart; "settled": it
     never ran again, like most regions of its place that had the time to;
-    "gone": an object it is found or checked by died. Its trace is no region
+    "gone": an object it is found or checked by died; "planned": the plan
+    of its code went for one made again that its place is no part of
+    (exec/mod.rs, where value_reads::again is asked). Its trace is no region
     any more, and what the trace read is let go."""
     record = func.record
     record.state = "refused"
     record.why = _DROPPED[why]
+    if why == "planned":
+        record.why += f", after {record.runs} run(s)"
     record.reads = None
     stats["refused"] += 1
 
@@ -1811,7 +2002,14 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None, hidden=()) -> list
     judged the same way: the list or the dict it loops over is the
     program's own or one the run made, never a copy of one that was there
     before. A tuple is built anew, of its items by their rules: one inside
-    an argument is another tuple on every call.
+    an argument is another tuple on every call. Not a tuple of a class whose
+    objects have a ``__dict__`` (whole.py ``roomy``: a subclass of tuple or
+    of a namedtuple): the program can give it an attribute at any time, so
+    one the reads lead to from what was there before is the program's own
+    like a list, handed back as the object it is and returned here. One
+    that no read leads to raises _Refused like a list that is not seen
+    made: the record of what a run makes names no tuple, so nothing shows
+    whose it is, and a region does not make it again on a guess.
 
     A bound method is the trace's own object wherever a region hands it on.
     One that was there before (a read leads to the method itself) is the
@@ -1856,7 +2054,8 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None, hidden=()) -> list
             continue
         plain = isinstance(x, (list, dict, set)) or type(x) in _LOOPS
         names = None if plain else _init_fields(x)
-        if plain or names:
+        roomy = not plain and not names and _whole.roomy(x)
+        if plain or names or roomy:
             if id(x) in seen or id(x) in old:
                 # One a region finds at a place (an argument, a path).
                 placed = type(old.get(id(x))) is tuple or any(x is a for a in args)
@@ -1868,14 +2067,19 @@ def _held(outs, old, given, args=(), pinned=(), rebuilt=None, hidden=()) -> list
                 continue
             seen.add(id(x))
             if not made(x):
-                if not known(x, given):
-                    raise _Refused(
-                        f"it hands on a {type(x).__name__} that its run is not seen to make "
-                        "and that none of its reads leads to"
-                    )
-                old[id(x)] = True
-                held.append(x)
-                continue
+                if known(x, given):
+                    # (A tuple is entered as the object: _template asks
+                    # for it by more than its address.)
+                    old[id(x)] = x if roomy else True
+                    held.append(x)
+                    continue
+                # (Also a tuple of whole.py: no instruction is seen to
+                # make one, so one that no read leads to is neither shown
+                # to be the run's nor the program's, and nothing is guessed.)
+                raise _Refused(
+                    f"it hands on a {type(x).__name__} that its run is not seen to make "
+                    "and that none of its reads leads to"
+                )
             if names and rebuilt is not None:
                 rebuilt.append(x)
         if isinstance(x, (list, tuple, set)):
@@ -1935,6 +2139,10 @@ def _shared_container(outs, old=()) -> bool:
             if id(x) in seen:
                 return True
             seen.add(id(x))
+        elif old and old.get(id(x)) is x:
+            # The program's own tuple (_held): the object it is, with what
+            # it holds; a region makes nothing of that.
+            continue
         if isinstance(x, (list, tuple, set)):
             todo.extend(x)
         elif isinstance(x, dict):
@@ -1950,6 +2158,8 @@ def _region_of_graph(
     *,
     name,
     gm,
+    logged,
+    pipeline,
     example,
     n_tensors,
     args,
@@ -1981,12 +2191,32 @@ def _region_of_graph(
     graph's scalar inputs computed from a call's float arguments, or None:
     a miss; logtrace.py). ``handed_on``: the objects that were there before
     the run and that the region hands back as the objects they are (_held).
+    ``logged``: the graph of the trace's operator log (one call per record)
+    and its inputs that no record takes, or None. THE REGION RUNS IT
+    wherever no pass takes the execution over, on the call's own tensors
+    and under the thread's own state, autocast included: it is ``gm``
+    itself where no block pass is handed a graph, and where one is, ``gm``
+    is what build.py's ``normalize`` rebuilds of the log for the passes,
+    with the same inputs and constants. None: ``gm`` is the rebuilt graph
+    and runs as before the log did (below autocast, whose casts are nodes
+    of it).
+    ``pipeline``: the block passes of the trace's own function, as the
+    trace took them when it began (``running``); nothing here asks which
+    function the thread is calling now.
     The other
     arguments are what the trace read before its body ran, by the names
     logtrace.py has for them."""
-    lowered = block_pipeline is None or not block_pipeline.as_traced
+    lowered = pipeline is None or not pipeline.as_traced
     try:
         consts = _lift_constants(gm)
+        second = None
+        if logged is not None and logged[0] is not gm:
+            second = logged[0]
+            if list(map(id, _lift_constants(second))) != list(map(id, consts)):
+                # The two are called with one list of inputs.
+                raise _Refused(
+                    "the graph rebuilt from its operator log has other constants than the log's"
+                )
         where = "a tensor it reads from outside its arguments"
         keys = [_meta(const, where) for const in consts]
         if lowered:
@@ -2003,10 +2233,12 @@ def _region_of_graph(
             try:
                 handed = _results.places(result["tensors"], example + consts)
             except _results.Unlowered as e:
-                if block_pipeline is None:
+                if pipeline is None:
                     raise _Refused(f"{e}, and its graph is lowered") from None
                 unlowered = f"{e}, which only the graph as traced makes"
-        overlap = _overlap(example[:n_tensors], consts, gm, lowered, unlowered)
+        overlap = _overlap(
+            example[:n_tensors], consts, gm, lowered, unlowered, pipeline
+        )
     except _Refused as e:
         stats["refused"] += 1
         _traced(name, "refused", str(e))
@@ -2014,13 +2246,32 @@ def _region_of_graph(
             print(f"region {name}: refused: {e}")
         return None
     shares = overlap.key()
+    input_types = None
+    if pipeline is not None:
+        input_types = _input_types(args, plan, types, consts)
     compiled, taken_over = _compile(
-        name, gm, example, consts, args, plan, types, shares, unlowered
+        name,
+        gm,
+        example,
+        consts,
+        input_types,
+        shares,
+        pipeline,
+        unlowered,
+        second,
     )
+    # Where the results were, for whatever takes the execution over: the
+    # function's own passes now, a trial's candidate later (bench.py).
+    places = handed
     if not taken_over:
         # Operators run the graph, as traced or as passes rewrote it: its
         # results are where they made them.
         handed = None
+        if logged is not None:
+            # They are the operators of the log, each called as the run
+            # called it: under the thread's autocast state, which is part
+            # of the entry's word.
+            unread, below_autocast = logged[1], False
     if overlap.two_storages and lowered:
         # What is made of a graph knows shared memory by its storage.
         stats["refused"] += 1
@@ -2030,6 +2281,7 @@ def _region_of_graph(
     checked = False
     bound: Any = None
     identity: Any = None
+    pins: list[Any] = []
     if reads is not None:
         # A constant the program binds anew (`m.seen = m.seen + y`) is no
         # longer what the body would read: its home is one of the reads,
@@ -2040,24 +2292,38 @@ def _region_of_graph(
         # structure, on every call. What the run read of an object it made
         # is no check: every run of the region makes its own.
         its_dicts = [vars(o) for o in rebuilt if hasattr(o, "__dict__")]
-        holders = _tree_holders(args, plan)
-        unled = reads.forget([*holders, *rebuilt, *its_dicts])
+        # What the region hands back as the object it is. (An object that is
+        # itself an argument is handed back as the argument of the call.)
+        kept = [x for x in handed_on if not any(x is a for a in args)]
+        # Of the holders only what func's walk compares (forgotten.py).
+        holders, partly, pins = _forgotten.split(reads, args, plan, placed, unplaced)
+        # A tuple among ``kept`` that the walk finds by its structure is
+        # that object on a call that has it at its place (whole.py).
+        whole = [x for x in kept if _whole.roomy(x)]
+        pins = _forgotten.hold(pins, whole, placed, unplaced)
+        unled = reads.forget([*holders, *rebuilt, *its_dicts], partly)
         # What is forgotten is forgotten of an object: of one the run came
         # by a second way, the reads of that way are gone with it, and are
         # the argument's only on a call that brings that object.
+        # (Not asked of the holders of an argument that is pinned whole:
+        # nothing of them is forgotten, func compares the argument itself by
+        # identity, and every read the run made on its way into it is an
+        # entry check. Those reads lead to its holders, so the question
+        # would refuse every such argument.)
         if unled is None:
-            unled, identity = _one_or_two(reads, holders, placed, unplaced)
+            walked = [*holders, *partly]
+            unled, identity = _one_or_two(reads, walked, placed, unplaced)
         if unled is None:
             # An object the region holds itself (one it hands back, the
             # target of a write) is the one the code would come by only on
             # a call whose checks lead to it. Asked HERE, of the reads as
             # the entry compares them: what was read from an argument that
             # is found by its structure is forgotten just above, and such
-            # an argument is no start of the walk. (An object that is itself
-            # an argument is handed back as the argument of the call.)
+            # an argument is no start of the walk, unless func compares it,
+            # or the object at a place of it, by identity (a pin). (The
+            # target of a write is not looked for from a pin: as before.)
             compared = _compared(plan, checks)
-            kept = [x for x in handed_on if not any(x is a for a in args)]
-            unled = _lost(reads, kept, compared)
+            unled = _lost(reads, kept, [*compared, *_forgotten.pinned(pins)])
             unled = unled or written.unreachable(reads, compared)
             hidden = _tree_holders(args, plan, True)
             unled = unled or written.unseen(h for h in hidden if id(h) in unplaced)
@@ -2071,16 +2337,16 @@ def _region_of_graph(
         # with the reads. Where every constant is checked, a lowering that
         # asked for it is bound to them, and hears when one's memory moved.
         bind = getattr(compiled, "bind", None)
-        checked = reads.constants(consts, _unwritten(consts)) == len(consts)
+        checked = reads.constants(consts, _unwritten(consts, pipeline)) == len(consts)
         if checked and bind is not None:
             from torch.vm._bound import Binding
 
             bound = Binding(bind, consts)
-            reads.bound(bound.rebind)
     if reads is not None:
         # After `forget`: an input the body also read from somewhere is the
         # one tensor the graph has for both.
         overlap.also_read(example[:n_tensors], reads.values(example[:n_tensors]))
+    relation = overlap
     if not overlap.needed:
         overlap = None
     elif checked:
@@ -2107,6 +2373,7 @@ def _region_of_graph(
         reads=reads,
         effects=written.text,
         values=result.get("values", []),
+        clock=_rust().Clock(),
     )
     for key in [key for key, entry in _made.items() if entry[0]() is None]:
         del _made[key]
@@ -2133,9 +2400,49 @@ def _region_of_graph(
     targets = [(w, cls) for w, cls in written.classes if w[0] in ("arg", "obj")]
     scalars = result.get("floats")
     # The graph as traced: what a pass made of it raises errors of its own.
-    as_traced = block_pipeline is not None and block_pipeline.as_traced
+    as_traced = pipeline is not None and pipeline.as_traced
     repeatable = as_traced and result.get("repeatable", False)
     lent = _results.lent
+    # WHAT THE REGION RUNS is one object, read at every entry: a trial of
+    # the region (torch.vm.trial) puts a candidate in its place and takes
+    # it out again, and has the region keep the inputs of its next runs
+    # (bench.py). ``bench`` lives with ``func``; the place's row refers to
+    # it weakly, so a region that is dropped lets go of its graph.
+    of_log = pipeline is not None and logged is not None
+    bench = _bench.Bench(
+        name=name,
+        pipeline=pipeline,
+        form=_bench.Form(
+            compiled, bound, handed, below_autocast, unread, repeatable, "as built"
+        ),
+        consts=consts,
+        n_inputs=len(example),
+        n_tensors=n_tensors,
+        input_types=input_types,
+        log=logged[0] if of_log else None,
+        log_unread=logged[1] if of_log else [],
+        built=result.get("built") if of_log else None,
+        # (The graph the function's own block passes were handed, where
+        # that is another than the log's.)
+        gm=gm if logged is None or logged[0] is not gm else None,
+        lowered=lowered,
+        places=places,
+        unlowered=unlowered,
+        overlap=relation,
+        word=word,
+        autocast=autocast,
+        repeatable=result.get("repeatable", False),
+        wrote=result.get("wrote", True),
+        grads=any(
+            isinstance(t, torch.Tensor) and t.requires_grad for t in result["tensors"]
+        ),
+        reads=reads,
+        checked=checked,
+    )
+    if bound is not None:
+        reads.bound(bench.rebind)
+        bench.told = True
+    record.bench = weakref.ref(bench)
 
     def func(region_args):
         if own_checks and not _span_holds(own_checks, region_args):
@@ -2149,6 +2456,8 @@ def _region_of_graph(
             region_args[j] is not region_args[i] for i, j in one
         ):
             inputs, why = None, ["which of its arguments' objects are one object"]
+        if inputs is not None and pins and not _forgotten.same(pins, region_args):
+            inputs, why = None, ["an object it knows by which object it is"]
         if inputs is not None and any(
             type(region_args[k] if kind == "arg" else held[k]) is not cls()
             for (kind, k), cls in targets
@@ -2165,8 +2474,14 @@ def _region_of_graph(
                 inputs, why = None, ["a number its arithmetic does not take"]
             else:
                 inputs = inputs[:n_tensors] + made
+        form = bench.form
+        entry = None
         if inputs is not None:
-            for i in unread:
+            if bench.keeping is not None:
+                # Before anything of the region runs, and before an input
+                # is handed over detached: the call as the program made it.
+                entry = bench.keep(inputs)
+            for i in form.unread:
                 inputs[i] = inputs[i].detach()
         if COUNT:
             key = name if inputs is not None else f"{name} MISS"
@@ -2181,7 +2496,8 @@ def _region_of_graph(
             if DEBUG:
                 print(f"region {name}: miss on {what}")
             return None
-        call, rest = (compiled, consts) if bound is None else (bound.call, ())
+        binding, handed, again = form.bound, form.handed, form.repeatable
+        call, rest = (form.call, consts) if binding is None else (binding.call, ())
         # A region that copies its results out is one more of the thread
         # that holds a lowering's memory, until it has copied or leaves
         # another way (results.py, "Whose turn it is").
@@ -2189,14 +2505,16 @@ def _region_of_graph(
         try:
             if turn is not None:
                 lent.depth = turn + 1
-            if not below_autocast:
-                out = _run_graph(record, repeatable, call, *inputs, *rest)
+            if not form.below_autocast:
+                out = _run_graph(record, again, call, *inputs, *rest)
             else:
                 with torch._C._ExcludeDispatchKeyGuard(autocast):
-                    out = _run_graph(record, repeatable, call, *inputs, *rest)
-            if handed is None or out is None:
-                return out
-            return _results.hand_out(out, (*inputs, *consts), handed)
+                    out = _run_graph(record, again, call, *inputs, *rest)
+            if handed is not None and out is not None:
+                out = _results.hand_out(out, (*inputs, *consts), handed)
+            if entry is not None and out is not None:
+                entry.ran = True
+            return out
         finally:
             if turn is not None:
                 lent.depth = turn
@@ -2205,6 +2523,12 @@ def _region_of_graph(
     func.record = record  # type: ignore[attr-defined]
     quick = _quick(given, plan, own_checks)
     keys = _keys(given, plan, checks)
+    # The arguments of which the region checks a tensor or a container: a
+    # call whose shape there is another than the trace began with is one
+    # these checks turn down (exec/region.rs shape_atom).
+    shaped = [
+        i for i, p in enumerate(plan) if p is not None and p[0] in ("tensor", "tree")
+    ]
     return (
         func,
         result["outputs"],
@@ -2214,4 +2538,6 @@ def _region_of_graph(
         quick,
         keys,
         written.templates,
+        shaped,
+        record.clock,
     )

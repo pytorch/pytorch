@@ -106,6 +106,11 @@ unsafe extern "C" {
     pub fn PyDict_AddWatcher(callback: unsafe extern "C" fn(c_int, *mut PyObject, *mut PyObject, *mut PyObject) -> c_int) -> c_int;
     pub fn PyDict_Watch(watcher: c_int, dict: *mut PyObject) -> c_int;
     pub fn tr_instance_dict(obj: *mut PyObject) -> *mut PyObject;
+    pub fn tr_dict_slots_plain() -> u64;
+    pub fn tr_names_remembered() -> u64;
+    pub fn tr_dict_getter(tp: *mut pyo3::ffi::PyTypeObject) -> *mut std::ffi::c_void;
+    pub fn tr_dict_slot_plain(tp: *mut pyo3::ffi::PyTypeObject, name: *mut PyObject, plain: *mut std::ffi::c_void, tag: *mut std::ffi::c_uint) -> c_int;
+    pub fn tr_dict_slot_now(obj: *mut PyObject, tp: *mut pyo3::ffi::PyTypeObject, tag: std::ffi::c_uint, dict: *mut *mut PyObject) -> c_int;
     pub fn tr_holders_tagged(rows: *const HolderRow, from: isize, n: isize) -> isize;
     pub fn tr_view_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_proxy_dict(o: *mut PyObject) -> *mut PyObject;

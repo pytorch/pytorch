@@ -123,7 +123,7 @@ class Match:
         it replaces do not write."""
         if writes:
             raise NotImplementedError(
-                "replace(writes=...): effect nodes need cfg.merge_across, which isn't implemented yet"
+                "replace(writes=...): effect nodes (vm.effect) aren't implemented yet"
             )
         if collectives not in ("same", "changes"):
             raise ValueError(f"collectives is 'same' or 'changes', not {collectives!r}")
@@ -833,11 +833,10 @@ def run_until(gm: torch.fx.GraphModule, node: torch.fx.Node) -> Any:
 
 
 def effect(fn: Callable) -> Callable:
-    """An opaque call as a graph node, ordered by the tensors it writes. Needs
-    ``cfg.merge_across``, which isn't implemented yet."""
-    raise NotImplementedError(
-        "vm.effect needs vm.Cfg.merge_across, which isn't implemented yet"
-    )
+    """An opaque call as a graph node, ordered by the tensors it writes. Not
+    implemented yet. (A call that ``cfg.merge_across`` keeps is a node of
+    its region's graph without it.)"""
+    raise NotImplementedError("vm.effect isn't implemented yet")
 
 
 # Joint graphs (what passes between vm.passes.Autograd and Partition see):
@@ -1484,12 +1483,34 @@ def swap_checked(
     if last:
         with torch.no_grad(), torch._C._ExcludeDispatchKeyGuard(autocast_on()):
             Run(gm).run(*inputs)
+    return put(gm, kernels, why, rtol or SWAP_RTOL)
+
+
+def put(
+    gm: torch.fx.GraphModule,
+    kernels: Sequence[Kernel],
+    why: Sequence[str | None] | None = None,
+    rtol: float = 0.0,
+) -> list[torch.fx.Node | None]:
+    """Puts each kernel in the place of its nodes and compares nothing:
+    for whoever checks what the graph then computes (``swap_checked`` has,
+    on the traced call; ``torch.vm.trial`` does, on later calls of the
+    program). ``why``: per kernel, the reason it is left out, None for one
+    that goes in; without it a kernel is left out only where a value
+    inside the run it replaces is used elsewhere. A kernel that is left out
+    has a row in ``torch.vm.explain``. ``rtol``: how far a kernel without an
+    ``rtol`` of its own is recorded to be from its nodes (0: not at all).
+    Returns the new node of each kernel, None where the nodes stayed."""
     out: list[torch.fx.Node | None] = []
     # An argument that an earlier kernel of the list stood in for is that
     # kernel's node by now.
     stands: dict[torch.fx.Node, torch.fx.Node] = {}
-    for k, reason in zip(kernels, why):
+    for i, k in enumerate(kernels):
         name = getattr(k.target, "__name__", type(k.target).__name__)
+        inside = set(k.nodes)
+        reason = why[i] if why is not None else None
+        if why is None and any(u not in inside for n in k.nodes[:-1] for u in n.users):
+            reason = "a value inside the run it replaces is used elsewhere"
         if reason is not None:
             note(
                 gm,
@@ -1505,7 +1526,7 @@ def swap_checked(
         stands[k.nodes[-1]] = new
         for n in reversed(k.nodes):
             gm.graph.erase_node(n)
-        _replacements(gm).append((k.target, 0.0, k.rtol or rtol or SWAP_RTOL, "same"))
+        _replacements(gm).append((k.target, 0.0, k.rtol or rtol, "same"))
         out.append(new)
     if any(n is not None for n in out):
         gm.graph.lint()

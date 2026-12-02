@@ -20,6 +20,7 @@ import dataclasses
 import functools
 import logging
 import os
+import time
 import warnings
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -45,6 +46,8 @@ from torch.vm._types import exact, TensorType, Type
 log = logging.getLogger(__name__)
 
 VERIFY = bool(os.environ.get("TORCH_VM_VERIFY"))
+# How many outputs of passes a region remembers for its trials (``_apply``).
+OUTPUTS = 16
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,6 +88,11 @@ class Report:
     # A pass read a weight's value: what the passes made is for these
     # weights only.
     const_read: bool = False
+    # (pass, seconds) of every block pass that was called for the region.
+    seconds: list[tuple[str, float]] = dataclasses.field(default_factory=list)
+    # The runs a trial's candidate made in the region's place while it was
+    # kept, once the trial is taken out (torch.vm.trial).
+    trial_runs: int = 0
 
     def weight_read(self) -> None:
         self.const_read = True
@@ -141,6 +149,12 @@ class Pipeline:
         self.step_begins = [
             p.step_begin for p in block_passes if hasattr(p, "step_begin")
         ]
+        # For a trial's candidate (torch/_rust_inductor/bench.py ``lower``
+        # sets it for the one call): what each forward pass made of each
+        # graph it was handed in an earlier trial of the region, used again
+        # for the same pass and the same graph (``_output_key``). None:
+        # every pass is called.
+        self.outputs: dict[Any, Any] | None = None
 
     def lowers(self, gm: torch.fx.GraphModule) -> bool:
         """Whether block passes are given ``gm``: not on a list that runs a
@@ -155,6 +169,7 @@ class Pipeline:
         inputs: list[Any],
         input_types: list[Type],
         as_traced: str | None = None,
+        logged: torch.fx.GraphModule | None = None,
     ) -> tuple[Callable, bool, bool]:
         """The region's function of its inputs, whether a pass read a
         weight's value (so it's only for these weights), and whether the
@@ -173,7 +188,14 @@ class Pipeline:
         that left the graph as it was (they looked at it, marked its
         nodes, added guards). ``as_traced``: why no block pass is given
         this graph, if the tracer has a reason (the results of the traced
-        call share memory, or one has a conjugate or negative bit)."""
+        call share memory, or one has a conjugate or negative bit).
+        ``logged``: the graph of the operator log that ``gm`` was rebuilt
+        from, with ``gm``'s inputs: the program's operators as the traced
+        call called them, one call per record. Where the execution is not
+        taken over, every version runs it in the place of ``gm``'s code
+        (the versions keep their guards and their hits). A function that
+        is taken over in one version runs what the passes made in all of
+        them, ``gm`` as it was rebuilt included."""
         if name in self.reports:
             name = f"{name} #{sum(1 for k in self.reports if k.startswith(name))}"
         report = Report(name, input_types)
@@ -258,6 +280,9 @@ class Pipeline:
                 taken_over = taken_over or not as_traced
         if self.verify:
             self._verify(versions, inputs, report, gm)
+        if logged is not None and not taken_over:
+            for v in versions:
+                v.run = logged.forward
         return _dispatch(versions), report.const_read, taken_over
 
     def _apply(self, p, gm, input_types, inputs, report, stage="forward", last=False):
@@ -266,25 +291,56 @@ class Pipeline:
         an operator that may write to an input ``gm`` does not write (its
         edits dropped). ``last``: no block pass of the list is given what p
         returns."""
-        from torch.vm.passes import Inductor
+        from torch.vm.passes import Inductor, InductorSegments
 
         work = _copy(gm)
         # For vm.passes.Inductor, and only where the pass is Inductor's own
         # call: whether nothing but the region's function calls what it
         # lowers to. A pass that wraps Inductor and hands it this graph is
         # not told so.
-        work.meta["vm_last_pass"] = last and type(p).__call__ is Inductor.__call__
+        own = (Inductor.__call__, InductorSegments.__call__)
+        work.meta["vm_last_pass"] = last and type(p).__call__ in own
         # What the pass says about the region (vm.note): rows of explain,
         # whether its graph is taken or not.
         said = work.meta["vm_notes"] = Notes()
+        key = made = None
+        outputs = self.outputs if stage == "forward" else None
+        if outputs is not None:
+            key = _output_key(p, work, inputs)
+            made = outputs.get(key)
+        read = report.const_read
         try:
-            new = p(work, input_types)
+            if made is not None:
+                from torch._rust_inductor import bench
+
+                # The graph as the pass returned it then, with this call's
+                # example inputs: the pass is not called.
+                new = _copy(made[0])
+                new.meta["vm_example_inputs"] = gm.meta["vm_example_inputs"]
+                said.extend(made[1])
+                said.append(
+                    "what it made of this graph in an earlier trial is used again"
+                )
+                bench.counts["outputs"] += 1
+            else:
+                began = time.perf_counter()
+                try:
+                    new = p(work, input_types)
+                finally:
+                    report.seconds.append((_name(p), time.perf_counter() - began))
             if not isinstance(new, torch.fx.GraphModule):
                 raise TypeError(
                     f"a block pass returns a GraphModule, not {type(new).__name__} (vm.lower_to wraps a callable)"
                 )
             new.meta.pop("vm_notes", None)
             new.meta.pop("vm_last_pass", None)
+            if outputs is not None and made is None and report.const_read == read:
+                # (Not of a pass that read a weight's value: what it made
+                # is for those values. The key holds what it names by
+                # address.)
+                outputs[key] = (_copy(new), list(said))
+                while len(outputs) > OUTPUTS:
+                    del outputs[next(iter(outputs))]
             lifted = _guards.lift(new, raw(gm))
         except Exception as e:
             report.notes.extend(f"{_name(p)} ({stage}): {text}" for text in said)
@@ -456,6 +512,54 @@ class Pipeline:
                 want = got
 
 
+def _output_key(p: Any, gm: torch.fx.GraphModule, inputs: list[Any]) -> Any:
+    """What a block pass's output is remembered by in the trials of one
+    region: the pass (the object, or one equal to it where it compares by
+    its parameters), the code of the graph it is handed and the objects
+    that code names (the operators and callables of its nodes, by
+    identity), the key of every example input (shape, strides, dtype,
+    device, requires_grad; exec/tensor_key.rs), which inputs are constants,
+    the tolerances recorded with replacements so far, whether the pass is
+    the last, and the thread's grad mode and autocast keys. NOT in it: the
+    code behind a callable the graph names. A pass is taken to be a
+    function of what the key holds; one that reads a weight's value is not
+    remembered (``Report.const_read``)."""
+    from torch._rust_inductor import _named, _rust, autocast_on
+
+    key_of = _rust().TensorKey.of
+    named = _named(gm)
+    try:
+        hash(p)
+        who = p
+    except TypeError:
+        who = id(p)
+    return (
+        who,
+        gm.code,
+        tuple(map(id, named)),
+        tuple(key_of(x) if isinstance(x, torch.Tensor) else type(x) for x in inputs),
+        tuple(gm.meta.get("vm_const_inputs", ())),
+        tuple(r[1:] for r in gm.meta.get("vm_replacements", ())),
+        gm.meta.get("vm_last_pass"),
+        torch.is_grad_enabled(),
+        autocast_on().raw_repr(),
+        _Held((p, named)),
+    )
+
+
+class _Held:
+    """Keeps alive what a key names by address; equal to every other."""
+
+    def __init__(self, what: Any) -> None:
+        self.what = what
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Held)
+
+    def __hash__(self) -> int:
+        return 0
+
+
 class _Never(_guards.Check):
     dynamic = True
 
@@ -483,6 +587,9 @@ def _dispatch(versions: list[Version]) -> Callable:
         base.hits += 1
         return run_base(*inputs)
 
+    # For a trial of the region (torch/vm/_trial.py), whose runs of this
+    # function are none of the region's: it puts the counters back.
+    run.versions = versions  # type: ignore[attr-defined]
     # For torch._rust_inductor._region_of_graph, which binds per region.
     calls = [run_base, *(call for _, call in guarded)]
     if any(isinstance(call, BoundLowering) for call in calls):
@@ -528,5 +635,9 @@ def explain(
                 lines.append(f"    guard {c!r} on {_target(ph, i)}")
             if view == "fx":
                 lines.extend(f"    {line}" for line in v.gm.code.strip().splitlines())
+        if r.trial_runs:
+            lines.append(
+                f"  and {r.trial_runs} run(s) of a trial's candidate that was kept here and taken out"
+            )
         lines.extend(f"  note: {n}" for n in r.notes)
     return "\n".join(lines)

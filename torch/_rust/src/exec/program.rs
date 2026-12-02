@@ -61,6 +61,12 @@ pub struct Program {
     // Whether its cold code was bypassed (see _cfg_bypass_cold): code it
     // first enters from then on is cold too.
     bypassed: AtomicBool,
+    // The call its codes were last warm from (0, or where `warm` took a
+    // bypass back), how many calls its schedule then gave them up to the
+    // bypass, and the call the bypass is due again at (0: none).
+    since: AtomicU64,
+    given: AtomicU64,
+    again_at: AtomicU64,
     // How many times it was entered from outside: what "a call" is to its
     // places.
     calls: AtomicU64,
@@ -77,6 +83,9 @@ impl Program {
             max_regions: AtomicUsize::new(4),
             max_keys: AtomicUsize::new(64),
             bypassed: AtomicBool::new(false),
+            since: AtomicU64::new(0),
+            given: AtomicU64::new(0),
+            again_at: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             alive: AtomicBool::new(true),
         }
@@ -131,6 +140,27 @@ impl Program {
 
     pub fn set_bypassed(&self) {
         self.bypassed.store(true, Ordering::Relaxed);
+        self.given.store(self.calls.load(Ordering::Relaxed) - self.since.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.again_at.store(0, Ordering::Relaxed);
+    }
+
+    // A plan of one of its codes was made again for what a trace found
+    // (value_reads.rs). Which code is cold was judged on the plans of the
+    // bypass, and a plan made again ends regions elsewhere: the operators
+    // a region held may be those of code below it now, which was cold
+    // because that region held them. So a bypass is taken back: code the
+    // program enters is planned and traced as before the bypass, and the
+    // bypass is due again as many calls from here as the schedule gave the
+    // program's codes before it. Whether there was one to take back (the
+    // caller then takes the cold marks off: mod.rs `warm`).
+    pub fn warm(&self) -> bool {
+        if !self.bypassed.swap(false, Ordering::Relaxed) && self.again_at.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let now = self.calls.load(Ordering::Relaxed);
+        self.since.store(now, Ordering::Relaxed);
+        self.again_at.store(now + self.given.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+        true
     }
 
     #[inline]
@@ -176,6 +206,14 @@ pub fn is_current(p: &Arc<Program>) -> bool {
 // A call of the thread's program begins (call_with_cfg_execution).
 pub fn next_call() {
     current().calls.fetch_add(1, Ordering::Relaxed);
+}
+
+// The thread's program, if the bypass of its cold code that `warm` put off
+// is due at the call that begins.
+pub fn bypass_due() -> Option<Arc<Program>> {
+    let program = current();
+    let at = program.again_at.load(Ordering::Relaxed);
+    (at != 0 && program.calls.load(Ordering::Relaxed) >= at).then_some(program)
 }
 
 // Which call of the thread's program this is. A place asks from a frame of

@@ -34,7 +34,7 @@ use std::cell::Cell;
 
 use pyo3::prelude::*;
 
-use super::ffi::tr_names_refused;
+use super::ffi::{tr_names_refused, tr_type_lookup};
 
 // As a refusal says it: of a lookup the engine did not make, and of code
 // that ran under a question of the frame hook's.
@@ -112,4 +112,22 @@ pub fn entered() {
 pub fn _names_deciding(py: Python<'_>, probe: Py<PyAny>) -> PyResult<()> {
     let _deciding = Deciding::start();
     probe.call0(py).map(drop)
+}
+
+/// For the tests of the engine's lookup in a class (csrc/exec_ops.c
+/// type_lookup): what ``cls`` has under ``name`` where the lookup is made
+/// with ``pending`` raised and not handled, as where a frame ends by an
+/// exception; and whether ``pending`` was still the raised exception
+/// behind it. (None: nothing, or a class the engine does not ask.)
+#[pyfunction]
+pub fn _names_lookup_under(py: Python<'_>, cls: Bound<'_, pyo3::types::PyType>, name: Bound<'_, pyo3::types::PyString>, pending: Bound<'_, pyo3::exceptions::PyBaseException>) -> (Option<Py<PyAny>>, bool) {
+    unsafe {
+        pyo3::ffi::PyErr_SetRaisedException(pending.clone().into_ptr());
+        let found = tr_type_lookup(cls.as_ptr().cast(), name.as_ptr());
+        let found = (!found.is_null()).then(|| Py::from_borrowed_ptr(py, found));
+        let raised = pyo3::ffi::PyErr_GetRaisedException();
+        let kept = raised == pending.as_ptr();
+        pyo3::ffi::Py_XDECREF(raised);
+        (found, kept)
+    }
 }

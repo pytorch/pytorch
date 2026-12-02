@@ -106,6 +106,31 @@
 // an object, of the bases of a class) is held to the first in the same
 // way, at the read.
 //
+// WHILE THE TRACE RUNS the entries let go of what nobody but the trace's
+// records refers to, at the sweeps of made.rs (THE THREE RECORDS; `swept`).
+// Such an object is one the program has dropped: no instruction of the run
+// comes by it again, and no later call does. So what was read FROM it (its
+// items, its length, all of it, its slots, its class, its __dict__, its
+// code and defaults) is settled there as it would be when the body is over,
+// by the first of the two rules above: nothing can change it, so there is
+// nothing to check, and the entry is dropped; and no table answers for the
+// object's address any more (an object made later at that address is
+// another): the tables keyed by an address alone are told of every object
+// that went, those keyed by an address and a name are looked through
+// where an entry or a logged write of such an object went, which is where
+// one of them can name it (`swept`). A sweep looks at the entries
+// recorded since a number of sweeps ago (made.rs GENERATIONS), each kind
+// in the order recorded. One comparison is made for a dropped object as
+// the end makes it
+// for every object: that its class is the class it was first seen with.
+// What was read from a container the run made and still has is no entry
+// either (the second rule), so an item of it, or its whole content, that
+// holds an object only the records refer to is dropped too: the container
+// no longer holds that object. An object that an entry of anything else
+// expects to FIND (an item of a container that was there before the run,
+// what a cell or a slot held) stays counted, as before: that entry is a
+// check of the region, which names the object.
+//
 // The writes of the traced run to what outlives it are recorded by writes.rs:
 // a region makes them again, in order, on every run. Here is what they mean
 // for the reads. What the run reads of an item after it wrote that item is
@@ -274,11 +299,16 @@ struct Group {
     late_at: String,
     // A namespace a global was loaded from: there before any run.
     root: bool,
+    // The sweeps the trace had made when the entry was recorded (made.rs
+    // GENERATIONS): the same of every `born` below. A sweep looks at the
+    // entries of a kind from a stamp on; they are in the order recorded.
+    born: u32,
 }
 
 struct Typed {
     obj: Pin,
     class: Pin,
+    born: u32,
 }
 
 // A class and the tuple it resolves its bases in.
@@ -306,6 +336,15 @@ struct Read {
     at: String,
     after: usize,
     left: Option<Left>,
+    // For a slot: the object's class, that class's version tag, and
+    // whether the read is the object's `__dict__` under the plain getset of
+    // a heap class, as a check last found it (tr_dict_slot_plain); tag 0:
+    // not asked, or the class has no tag to go by. While the object is of
+    // that class and the class has that tag the answer stands: for a yes
+    // `holds` reads the dict the object has without the lookup
+    // (tr_dict_slot_now), for a no it is not asked for again.
+    plain: Cell<(usize, u32, bool)>,
+    born: u32,
 }
 
 // A Python function a frame of which ran under the traced body: the code
@@ -316,6 +355,7 @@ struct Function {
     code: Pin,
     defaults: Option<Pin>,
     kwdefaults: Option<Pin>,
+    born: u32,
 }
 
 // An object and the __dict__ its attributes were read from: the items read
@@ -323,6 +363,7 @@ struct Function {
 struct Dicted {
     obj: Pin,
     dict: Pin,
+    born: u32,
 }
 
 // A tensor the traced run found by a read (an item, a cell, an attribute:
@@ -330,9 +371,10 @@ struct Dicted {
 // it requires grad, its length, its class, a method. The answer is in the
 // region as a constant or as the path taken, and the block's guard covers the
 // region's arguments only: the region is entered while the tensor has the
-// key it had when it was first asked. It lives as long as an entry that
-// leads to the tensor (see led): the read that found it says it is still
-// the one.
+// key it had when it was first asked (one that is also among what the place
+// was entered with: the key it had when the trace began, see
+// _region_settled). It lives as long as an entry that leads to the tensor
+// (see led): the read that found it says it is still the one.
 struct Keyed {
     obj: Pin,
     key: TensorKey,
@@ -426,10 +468,6 @@ struct Trace {
     // containers it changed.
     written: HashSet<(usize, usize)>,
     changed: HashSet<usize>,
-    // The containers the trace keeps its own records in (which tensor is
-    // which proxy): what is read from them or written to them while the body
-    // runs (the entry of a tensor that died is taken out) is not the body's.
-    own: HashSet<usize>,
     // The defaultdicts a load of the traced run stored a missing key into,
     // with where.
     filled: HashMap<usize, String>,
@@ -551,7 +589,8 @@ thread_local! {
     static TRACE: ThreadCell<Option<Trace>> = const { ThreadCell::new(None) };
     // Whether the frames running now are the traced body's.
     static ON: Cell<bool> = const { Cell::new(false) };
-    // Frames the eval-frame hook has seen on this thread.
+    // Frames the eval-frame hook has seen on this thread (the program's:
+    // not the executor's own empty function, mod.rs `enter`).
     static FRAMES: Cell<u64> = const { Cell::new(0) };
     // Whether an instr of the traced body (or of a frame under it) is
     // running: a frame entered then is one the body called. One entered
@@ -693,6 +732,36 @@ fn with(f: impl FnOnce(&mut Trace)) {
     });
 }
 
+// The trace on this thread was shown an object whose death runs code of the
+// program's, going where a record of it would keep that object alive
+// (made.rs WHEN A DEATH RUNS CODE). It is no region, and its records (the
+// reads, the writes, what the run made) let go of all they hold HERE and
+// not at its gate: what the run drops from here on dies where the run drops
+// it. Nothing of the program's dies of this that the run had not let go of
+// already.
+pub(super) fn gives_up(why: String) {
+    if super::region::tracing() {
+        super::trace_switch::abandon(&why, false);
+    }
+    let had = TRACE.write(|t| t.as_mut().map(|t| std::mem::replace(t, Trace { refused: Some(why), ..Trace::default() })));
+    super::writes::gives_up();
+    drop(had);
+    super::made::quiet();
+}
+
+// The record of what the run made let go of the object at `at` (made.rs
+// `forget`): nothing here answers for that address from now on. The two
+// tables of iterators are the ones that name an object the run made by its
+// address with no reference of an entry's to it.
+pub(super) fn forgot(at: usize) {
+    TRACE.write(|t| {
+        if let Some(t) = t.as_mut() {
+            t.gives_values.remove(&at);
+            t.gives_pairs.remove(&at);
+        }
+    });
+}
+
 // " (in QUALNAME, line N)" for the frame running now.
 unsafe fn place() -> String {
     let f = tr_current_frame(ffi::PyThreadState_Get());
@@ -711,6 +780,12 @@ pub fn refuse(why: String) {
 unsafe fn exact_scalar(o: *mut PyObject) -> bool {
     let tp = ffi::Py_TYPE(o);
     tp == &raw mut ffi::PyLong_Type || tp == &raw mut ffi::PyFloat_Type || tp == &raw mut ffi::PyUnicode_Type
+}
+
+// An exact int, float, str or bytes, None or a bool: an object that holds
+// no other and that no death of runs code (as Left::Exact has them).
+pub(super) unsafe fn exact_value(o: *mut PyObject) -> bool {
+    exact_scalar(o) || ffi::PyBytes_CheckExact(o) != 0 || o == ffi::Py_None() || ffi::PyBool_Check(o) != 0
 }
 
 // A key the engine may look up itself: a str or an int, and no instance of a
@@ -806,7 +881,7 @@ impl Left {
         if put.is_null() {
             return Left::Nothing;
         }
-        if exact_scalar(put) || ffi::PyBytes_CheckExact(put) != 0 || put == ffi::Py_None() || ffi::PyBool_Check(put) != 0 {
+        if exact_value(put) {
             return Left::Exact(own(put));
         }
         let weak = ffi::PyWeakref_NewRef(put, std::ptr::null_mut());
@@ -1286,7 +1361,7 @@ impl Read {
     unsafe fn put(&self, log: &wrote::Log) -> Since {
         let obj = self.obj.as_ptr();
         match &self.name {
-            None => log.cell(obj, self.after).map_or(Since::Nothing, Since::Put),
+            None => log.cell(obj, self.after),
             Some(name) => log.slot(obj, self.after, name.as_ptr()),
         }
     }
@@ -1322,11 +1397,36 @@ impl Read {
         match &self.name {
             None => same(PyCell_Get_borrowed(self.obj.as_ptr()), self.want, self.value.as_ref()),
             Some(name) => {
+                let obj = self.obj.as_ptr();
+                // An object's `__dict__` under the plain getset of a heap
+                // class is the dict the object has: read where it is.
+                let (class, tag, plain) = self.plain.get();
+                let class = class as *mut ffi::PyTypeObject;
+                let mut asked = false;
+                if tag != 0 {
+                    if plain {
+                        let mut dict = std::ptr::null_mut();
+                        if tr_dict_slot_now(obj, class, tag, &mut dict) != 0 {
+                            return same(dict, self.want, self.value.as_ref());
+                        }
+                    } else {
+                        asked = ffi::Py_TYPE(obj) == class && tr_type_version_is(class, tag) != 0;
+                    }
+                    if !asked {
+                        self.plain.set((0, 0, false));
+                    }
+                }
                 // The data descriptor's own answer: no __getattribute__ of
                 // the class runs.
-                let now = generic_get(self.obj.as_ptr(), name.as_ptr());
+                let now = generic_get(obj, name.as_ptr());
                 let ok = same(now, self.want, self.value.as_ref());
                 ffi::Py_XDECREF(now);
+                if ok && !asked {
+                    let tp = ffi::Py_TYPE(obj);
+                    let mut tag = 0;
+                    let plain = tr_dict_slot_plain(tp, name.as_ptr(), B.made().map_or(0, |b| b.dict_getter) as *mut std::ffi::c_void, &mut tag) != 0;
+                    self.plain.set((tp as usize, tag, plain));
+                }
                 ok
             }
         }
@@ -1346,7 +1446,7 @@ impl Trace {
         let i = match self.group_of.get(&(holder as usize)) {
             Some(i) => *i,
             None => {
-                self.entries.groups.push(Group { holder: counted(holder), kind, version: Cell::new(0), items: vec![], whole: None, len: None, len_after: 0, len_left: None, late: false, late_at: String::new(), root: false });
+                self.entries.groups.push(Group { holder: counted(holder), kind, version: Cell::new(0), items: vec![], whole: None, len: None, len_after: 0, len_left: None, late: false, late_at: String::new(), root: false, born: super::made::clock() });
                 self.group_of.insert(holder as usize, self.entries.groups.len() - 1);
                 self.entries.groups.len() - 1
             }
@@ -1360,9 +1460,6 @@ impl Trace {
     // noted at once (see _region_settled), whatever the run writes there
     // afterwards.
     unsafe fn item(&mut self, holder: *mut PyObject, kind: Holder, key: *mut PyObject, want: Want, value: *mut PyObject) {
-        if self.own.contains(&(holder as usize)) {
-            return;
-        }
         if kind == Holder::Dict && !self.looks_up(holder, key) {
             // No item, which a check could not find again: the dict whole,
             // which is compared by what it holds, in order, and looks
@@ -1551,9 +1648,6 @@ impl Trace {
     // is to find what the first found with the run's own writes since made
     // on it, as a later read of an item is (see item).
     unsafe fn whole(&mut self, holder: *mut PyObject, kind: Holder) {
-        if self.own.contains(&(holder as usize)) {
-            return;
-        }
         if let Some(w) = self.group_of.get(&(holder as usize)).and_then(|i| self.entries.groups[*i].whole.as_ref()) {
             if !w.settled(&self.wrote, holder, kind) {
                 let what = format!("a {} whole{}, which holds something else", type_name(holder), w.at);
@@ -1582,9 +1676,6 @@ impl Trace {
     }
 
     unsafe fn length(&mut self, holder: *mut PyObject, kind: Holder) {
-        if self.own.contains(&(holder as usize)) {
-            return;
-        }
         if self.changed.contains(&(holder as usize)) {
             let at = place();
             let g = self.group(holder, kind);
@@ -1760,7 +1851,7 @@ impl Trace {
     // may have. Anything else `o` holds is not looked at: an object of a
     // Python class answers C code by frames, which record what they read.
     unsafe fn through(&mut self, o: *mut PyObject, kind: Option<Holder>) {
-        if self.count > MAX_ENTRIES || self.own.contains(&(o as usize)) || !self.walked.insert(o as usize) {
+        if self.count > MAX_ENTRIES || !self.walked.insert(o as usize) {
             return;
         }
         let items = match kind {
@@ -1894,7 +1985,7 @@ impl Trace {
         if self.seen.insert((obj as usize, 0)) {
             self.count += 1;
             self.typed_as.insert(obj as usize, tp as usize);
-            self.entries.typed.push(Typed { obj: counted(obj), class: counted(tp as *mut PyObject) });
+            self.entries.typed.push(Typed { obj: counted(obj), class: counted(tp as *mut PyObject), born: super::made::clock() });
         } else if self.typed_as.get(&(obj as usize)) != Some(&(tp as usize)) {
             self.refused = Some(format!("the class of a {} changed while it was traced", type_name(obj)));
         }
@@ -2073,7 +2164,7 @@ impl Trace {
         let (code, defaults, kwdefaults) = ((*o).func_code, (*o).func_defaults, (*o).func_kwdefaults);
         let held = |p: *mut PyObject| (!p.is_null()).then(|| counted(p));
         self.count += 1;
-        self.entries.functions.push(Function { func: counted(f), code: counted(code), defaults: held(defaults), kwdefaults: held(kwdefaults) });
+        self.entries.functions.push(Function { func: counted(f), code: counted(code), defaults: held(defaults), kwdefaults: held(kwdefaults), born: super::made::clock() });
         if !kwdefaults.is_null() && ffi::PyDict_Check(kwdefaults) != 0 {
             self.whole(kwdefaults, Holder::Dict);
         }
@@ -2083,7 +2174,7 @@ impl Trace {
     unsafe fn dicted(&mut self, obj: *mut PyObject, dict: *mut PyObject) {
         if !dict.is_null() && self.seen.insert((obj as usize, 2)) {
             self.count += 1;
-            self.entries.dicted.push(Dicted { obj: counted(obj), dict: counted(dict) });
+            self.entries.dicted.push(Dicted { obj: counted(obj), dict: counted(dict), born: super::made::clock() });
         }
     }
 
@@ -2154,7 +2245,7 @@ impl Trace {
                     if self.seen.insert((obj as usize, n as usize)) {
                         self.count += 1;
                         self.read_at.insert((obj as usize, n as usize), self.entries.reads.len());
-                        self.entries.reads.push(Read { obj: counted(obj), name: Some(own(n)), want: Want::Is, value: Some(counted(v)), at: place(), after: self.wrote.len(), left: None });
+                        self.entries.reads.push(Read { obj: counted(obj), name: Some(own(n)), want: Want::Is, value: Some(counted(v)), at: place(), after: self.wrote.len(), left: None, plain: Cell::new((0, 0, false)), born: super::made::clock() });
                     }
                     if ffi::PyDict_Check(v) != 0 {
                         self.whole(v, Holder::Dict);
@@ -2201,7 +2292,7 @@ impl Trace {
         if self.seen.insert(at) {
             self.count += 1;
             self.read_at.insert(at, self.entries.reads.len());
-            self.entries.reads.push(Read { obj: counted(obj), name: Some(own(name)), want, value: held, at: place(), after, left: None });
+            self.entries.reads.push(Read { obj: counted(obj), name: Some(own(name)), want, value: held, at: place(), after, left: None, plain: Cell::new((0, 0, false)), born: super::made::clock() });
         } else if let Some(r) = self.read_at.get(&at).and_then(|i| self.entries.reads.get_mut(*i)).filter(|r| r.obj.as_ptr() == obj && r.name.as_ref().is_some_and(|n| n.as_ptr() == name)) {
             let stale = (!r.settled(&self.wrote, value)).then(|| format!("was {}", shown(r.value.as_ref().map_or(std::ptr::null_mut(), |v| v.as_ptr()))));
             valued((&mut r.want, &mut r.value, &mut r.after), want, held, after);
@@ -2744,6 +2835,9 @@ struct Builtins {
     // __init__ are functions of Python: a call of it enters a frame (see
     // made_in_c).
     frames: [usize; 2],
+    // The getter of the `__dict__` a class made by a class statement has
+    // (0: not told): what Read::holds reads without the lookup.
+    dict_getter: usize,
 }
 
 // Makes the tables of this file and of asked.rs: where a function goes
@@ -2758,7 +2852,7 @@ static B: super::locks::Table<Builtins> = super::locks::Table::new(|py| {
     // 0 where the module is not there to import: any other failure is the
     // making's, and nothing is published.
     let absent = |e: PyErr| if e.is_instance_of::<pyo3::exceptions::PyImportError>(py) { Ok(0) } else { Err(e) };
-    let [new, init, dealloc] = super::interp::made_by_type(py)?;
+    let [new, init, dealloc, dict_getter] = super::interp::made_by_type(py)?;
     let uses = |flags: &str| Use { apart: flags.contains('T'), calls: flags.contains('C'), iterates: flags.contains('I'), compares: flags.contains('H'), moves: flags.contains('M'), yields: flags.contains('Y'), pairs: flags.contains('P'), ..Use::default() };
     Ok(Builtins {
         partial: at(c"__import__('functools').partial")?,
@@ -2787,11 +2881,20 @@ static B: super::locks::Table<Builtins> = super::locks::Table::new(|py| {
         numbers: [at(c"__import__('numpy').number").or_else(absent)?, at(c"__import__('numpy').bool_").or_else(absent)?],
         frames: [new, init],
         dealloc,
+        dict_getter,
     })
 });
 
 fn builtins() -> &'static Builtins {
     B.get_or_make()
+}
+
+// How often, in this process, a region's entry answered a read of an
+// object's `__dict__` where the dict is (Read::holds), and took the own
+// names of a constant as remembered (tensor_key.rs Keys::hold): for tests.
+#[pyfunction]
+pub fn _entry_trims() -> (u64, u64) {
+    unsafe { (tr_dict_slots_plain(), tr_names_remembered()) }
 }
 
 // ---- For writes.rs: what the run's own writes mean for its reads -----------
@@ -2863,27 +2966,117 @@ pub(super) fn sweep_trace() {
     });
 }
 
-// Every reference the running trace's entries hold, reported to `hold`.
-pub(super) fn held_by_trace(hold: &mut impl FnMut(&Py<PyAny>)) {
+// Every reference the reads of the running trace own, each once, for the
+// count of a sweep (made.rs): those of the entries and those of the log of
+// the run's writes, recorded since sweep `from`.
+pub(super) fn owns(from: u32, count: &mut impl FnMut(*mut PyObject)) {
     TRACE.read(|t| {
         if let Some(t) = t {
-            held(&t.entries, hold);
+            held(&t.entries, from, &mut |o: &Py<PyAny>| count(o.as_ptr()));
+            t.wrote.each_from(from, count);
         }
     });
 }
 
-pub(super) fn owned(container: *mut PyObject) -> bool {
-    TRACE.read(|t| t.as_ref().is_some_and(|t| t.own.contains(&(container as usize)))).unwrap_or_default()
+// A sweep (made.rs) found that nobody but the trace's records refers to the
+// objects at `gone`, by the records made since sweep `from`, and the record
+// of the writes let go of those recorded as `tokens` (see the head, WHILE
+// THE TRACE RUNS). Returns how many entries and references went, and how
+// many places of the tables by address it looked at. Each goes where
+// nothing here is borrowed, under the caller's `Releasing`.
+pub(super) fn swept(from: u32, gone: &HashSet<usize>, tokens: &HashSet<usize>) -> (usize, u64) {
+    let went = TRACE.write(|t| {
+        let t = t.as_mut()?;
+        let at = |p: &Pin| gone.contains(&(p.as_ptr() as usize));
+        let e = &mut t.entries;
+        // (Compared for every object when the body is over, whatever became
+        // of it: _region_settled.)
+        if t.refused.is_none()
+            && let Some(c) = e.typed.iter().find(|c| c.born >= from && at(&c.obj) && unsafe { ffi::Py_TYPE(c.obj.as_ptr()) } as *mut PyObject != c.class.as_ptr())
+        {
+            t.refused = Some(format!("the class of a {} changed while it was traced", unsafe { type_name(c.obj.as_ptr()) }));
+        }
+        // (Most sweeps find none of a kind: its entries stay where they
+        // are. An entry of before `from` holds none of these objects: its
+        // reference was not counted, and the object would have stayed.)
+        fn part<T>(all: &mut Vec<T>, young: impl Fn(&T) -> bool, gone: impl Fn(&T) -> bool) -> Vec<T> {
+            let start = all.partition_point(|x| !young(x));
+            if !all[start..].iter().any(&gone) {
+                return vec![];
+            }
+            let mut tail = all.split_off(start);
+            let out = parked::part(&mut tail, gone);
+            all.append(&mut tail);
+            out
+        }
+        let from_gone = Entries {
+            typed: part(&mut e.typed, |x| x.born >= from, |x| at(&x.obj)),
+            reads: part(&mut e.reads, |x| x.born >= from, |r| at(&r.obj)),
+            groups: part(&mut e.groups, |x| x.born >= from, |g| at(&g.holder)),
+            functions: part(&mut e.functions, |x| x.born >= from, |f| at(&f.func)),
+            dicted: part(&mut e.dicted, |x| x.born >= from, |d| at(&d.obj)),
+            ..Entries::default()
+        };
+        let (mut items, mut wholes) = (vec![], vec![]);
+        let start = e.groups.partition_point(|g| g.born < from);
+        for g in e.groups[start..].iter_mut() {
+            let item = |i: &Item| i.value.as_ref().is_some_and(&at);
+            let whole = g.whole.as_ref().is_some_and(|w| w.items.iter().any(&at));
+            if (whole || g.items.iter().any(item)) && super::made::is(g.holder.as_ptr()) {
+                items.extend(parked::part(&mut g.items, item));
+                wholes.extend(g.whole.take_if(|_| whole));
+            }
+        }
+        let (log, were) = t.wrote.forget(from, tokens, gone);
+        let entries = from_gone.typed.len() + from_gone.reads.len() + from_gone.groups.len() + from_gone.functions.len() + from_gone.dicted.len() + items.len() + wholes.len();
+        // Nothing answers for the address of an object that went. The
+        // tables keyed by an address alone: of every object at `gone`.
+        for a in gone.iter().chain(&were) {
+            t.changed.remove(a);
+        }
+        for a in gone {
+            t.filled.remove(a);
+            t.plain.remove(a);
+            t.typed_as.remove(a);
+        }
+        // Those keyed by an address and a name are looked through where
+        // one can have such an address: an entry of the object went (what
+        // `seen` and a stale note name is, or was, an entry that holds the
+        // object), or a logged write to it did (`written`).
+        let mut looked = 0;
+        if entries > 0 || !were.is_empty() {
+            looked = (t.seen.len() + t.written.len() + t.stale.len()) as u64;
+            let written = |a: &usize| gone.contains(a) || were.contains(a);
+            t.seen.retain(|(a, _)| !gone.contains(a));
+            t.written.retain(|(a, _)| !written(a));
+            // (What a class has under a name stays an entry: see sweep.)
+            t.stale.retain(|(kind, a, _)| matches!(kind, Stale::Class) || !gone.contains(a));
+        }
+        if !from_gone.groups.is_empty() {
+            looked += t.entries.groups.len() as u64;
+            t.group_of = t.entries.groups.iter().enumerate().map(|(i, g)| (g.holder.as_ptr() as usize, i)).collect();
+        }
+        if !from_gone.reads.is_empty() {
+            looked += t.entries.reads.len() as u64;
+            t.read_at = t.entries.reads.iter().enumerate().map(|(i, r)| ((r.obj.as_ptr() as usize, r.name.as_ref().map_or(0, |n| n.as_ptr() as usize)), i)).collect();
+        }
+        Some((entries + log.len(), looked, from_gone, items, wholes, log))
+    });
+    let Some(Some((n, looked, from_gone, items, wholes, log))) = went else { return (0, 0) };
+    drop((from_gone, items, wholes, log));
+    (n, looked)
 }
 
-/// These containers are the running trace's own (they live as long as it
-/// does): what the body's run reads from them or writes to them is neither a
-/// read nor a write of the body.
-#[pyfunction]
-pub fn _region_own(objs: Vec<Bound<'_, PyAny>>) {
-    TRACE.write(|t| {
+// Whether the reads of this thread are a trace's (see Owner).
+pub(super) fn of_trace() -> bool {
+    OWNER.get() == Owner::Trace
+}
+
+// Every reference the running trace's entries hold, reported to `hold`.
+pub(super) fn held_by_trace(hold: &mut impl FnMut(&Py<PyAny>)) {
+    TRACE.read(|t| {
         if let Some(t) = t {
-            t.own.extend(objs.iter().map(|o| o.as_ptr() as usize));
+            held(&t.entries, 0, hold);
         }
     });
 }
@@ -3057,7 +3250,7 @@ pub unsafe fn cell(cell: *mut PyObject, value: *mut PyObject) {
         if t.seen.insert((cell as usize, 0)) {
             t.count += 1;
             t.read_at.insert((cell as usize, 0), t.entries.reads.len());
-            t.entries.reads.push(Read { obj: counted(cell), name: None, want: want_of(value), value: Some(counted(value)), at: String::new(), after: t.wrote.len(), left: None });
+            t.entries.reads.push(Read { obj: counted(cell), name: None, want: want_of(value), value: Some(counted(value)), at: String::new(), after: t.wrote.len(), left: None, plain: Cell::new((0, 0, false)), born: super::made::clock() });
         } else if let Some(r) = t.read_at.get(&(cell as usize, 0)).and_then(|i| t.entries.reads.get(*i)).filter(|r| r.name.is_none() && r.obj.as_ptr() == cell) {
             // A later read is to find what the first found, or what the
             // run's own last store since put there (see Trace::item).
@@ -3500,7 +3693,7 @@ unsafe impl Sync for Reads {}
 unsafe fn sweep(e: &mut Entries) {
     for _ in 0..SWEEP_ROUNDS {
         let mut mine: HashMap<usize, isize> = HashMap::new();
-        held(e, &mut |o: &Py<PyAny>| *mine.entry(o.as_ptr() as usize).or_insert(0) += 1);
+        held(e, 0, &mut |o: &Py<PyAny>| *mine.entry(o.as_ptr() as usize).or_insert(0) += 1);
         // Judged before any entry goes: one that goes lets go of what it
         // holds, and the counts above would no longer be the entries' (an
         // object with as many other owners as entries that went before it
@@ -3639,47 +3832,53 @@ unsafe fn unfound(e: &mut Entries) -> bool {
 
 impl parked::Holds for Entries {
     fn each(&self, f: &mut dyn FnMut(*mut PyObject)) {
-        held(self, &mut |o: &Py<PyAny>| f(o.as_ptr()));
+        held(self, 0, &mut |o: &Py<PyAny>| f(o.as_ptr()));
     }
 }
 
-// Every reference the entries count, reported to `hold`.
-fn held(e: &Entries, hold: &mut impl FnMut(&Py<PyAny>)) {
+// Every reference the entries count, reported to `hold`: of the entries
+// recorded since sweep `from` (made.rs GENERATIONS; 0: of all). What a
+// class has under a name, an order of bases and the key of a tensor are
+// let go of by no sweep, and are reported with all only.
+fn held(e: &Entries, from: u32, hold: &mut impl FnMut(&Py<PyAny>)) {
     let mut pin = |p: &Pin| p.counts().into_iter().for_each(&mut *hold);
-    for t in &e.typed {
+    let (typed, reads, groups) = (&e.typed[e.typed.partition_point(|x| x.born < from)..], &e.reads[e.reads.partition_point(|x| x.born < from)..], &e.groups[e.groups.partition_point(|x| x.born < from)..]);
+    for t in typed {
         pin(&t.obj);
         pin(&t.class);
     }
-    for c in &e.classes {
-        pin(&c.class);
-        c.names.iter().filter_map(|(_, had)| had.as_ref()).for_each(&mut pin);
-    }
-    for r in &e.reads {
+    for r in reads {
         pin(&r.obj);
         r.value.iter().for_each(&mut pin);
     }
-    for f in &e.functions {
+    for f in &e.functions[e.functions.partition_point(|x| x.born < from)..] {
         pin(&f.func);
         pin(&f.code);
         f.defaults.iter().chain(&f.kwdefaults).for_each(&mut pin);
     }
-    for d in &e.dicted {
+    for d in &e.dicted[e.dicted.partition_point(|x| x.born < from)..] {
         pin(&d.obj);
         pin(&d.dict);
     }
-    e.mros.iter().for_each(|m| pin(&m.class));
-    e.keyed.iter().for_each(|k| pin(&k.obj));
-    for g in &e.groups {
+    for g in groups {
         pin(&g.holder);
         g.items.iter().filter_map(|i| i.value.as_ref()).for_each(&mut pin);
         g.whole.iter().flat_map(|w| &w.items).for_each(&mut pin);
     }
-    for c in &e.classes {
-        c.names.iter().for_each(|(n, _)| hold(n));
+    if from == 0 {
+        for c in &e.classes {
+            pin(&c.class);
+            c.names.iter().filter_map(|(_, had)| had.as_ref()).for_each(&mut pin);
+        }
+        e.mros.iter().for_each(|m| pin(&m.class));
+        e.keyed.iter().for_each(|k| pin(&k.obj));
+        for c in &e.classes {
+            c.names.iter().for_each(|(n, _)| hold(n));
+        }
+        e.mros.iter().for_each(|m| hold(&m.mro));
     }
-    e.reads.iter().filter_map(|r| r.name.as_ref()).for_each(&mut *hold);
-    e.mros.iter().for_each(|m| hold(&m.mro));
-    e.groups.iter().flat_map(|g| &g.items).for_each(|i| hold(&i.key));
+    reads.iter().filter_map(|r| r.name.as_ref()).for_each(&mut *hold);
+    groups.iter().flat_map(|g| &g.items).for_each(|i| hold(&i.key));
 }
 
 // The trace is over: from now on the entries hold by pin.rs, so that the
@@ -3773,15 +3972,30 @@ fn lost(e: &mut Entries) -> Entries {
     }
 }
 
+// The objects an entry is read from: one that died takes its entries with
+// it (`lost`).
+fn holders(e: &Entries) -> impl Iterator<Item = &Pin> {
+    let groups = e.groups.iter().map(|g| &g.holder);
+    let objs = e.typed.iter().map(|t| &t.obj).chain(e.reads.iter().map(|r| &r.obj)).chain(e.dicted.iter().map(|d| &d.obj)).chain(e.keyed.iter().map(|k| &k.obj));
+    let classes = e.classes.iter().map(|c| &c.class).chain(e.mros.iter().map(|m| &m.class));
+    groups.chain(objs).chain(classes).chain(e.functions.iter().map(|f| &f.func))
+}
+
+// What the entries expect to find by identity, each with the holder it is
+// to be found in.
+fn expects(e: &Entries) -> impl Iterator<Item = (&Pin, &Pin)> {
+    let groups = e.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| i.value.as_ref()).chain(g.whole.iter().flat_map(|w| &w.items)).map(move |v| (&g.holder, v)));
+    let typed = e.typed.iter().map(|t| (&t.obj, &t.class));
+    let classes = e.classes.iter().flat_map(|c| c.names.iter().filter_map(|(_, had)| had.as_ref()).map(move |v| (&c.class, v)));
+    let reads = e.reads.iter().filter_map(|r| r.value.as_ref().map(|v| (&r.obj, v)));
+    let functions = e.functions.iter().flat_map(|f| std::iter::once(&f.code).chain(&f.defaults).chain(&f.kwdefaults).map(move |v| (&f.func, v)));
+    groups.chain(typed).chain(classes).chain(reads).chain(functions)
+}
+
 // Whether an object the entries expect to find, in a holder that lives,
 // died: it is found nowhere again.
 fn expects_dead(e: &Entries) -> bool {
-    let gone = |v: &Option<Pin>| v.as_ref().is_some_and(Pin::dead);
-    e.groups.iter().any(|g| !g.holder.dead() && (g.items.iter().any(|i| gone(&i.value)) || g.whole.iter().flat_map(|w| &w.items).any(Pin::dead)))
-        || e.typed.iter().any(|t| !t.obj.dead() && t.class.dead())
-        || e.classes.iter().any(|c| !c.class.dead() && c.names.iter().any(|(_, had)| gone(had)))
-        || e.reads.iter().any(|r| !r.obj.dead() && gone(&r.value))
-        || e.functions.iter().any(|f| !f.func.dead() && (f.code.dead() || gone(&f.defaults) || gone(&f.kwdefaults)))
+    expects(e).any(|(holder, value)| !holder.dead() && value.dead())
 }
 
 impl Reads {
@@ -3808,6 +4022,48 @@ impl Reads {
     // for exec/identity.rs, which asks once, when the trace is over.
     pub(super) unsafe fn led_now(&self) -> HashSet<usize> {
         led(&*self.entries.get(), Start::Entries)
+    }
+
+    // For a place that finds its regions by an index, so that most are not
+    // asked (region.rs Table::watched): the pins whose death this region
+    // lets go by, each a holder (`lost`) or what an entry expects to find
+    // (`expects_dead`); those that live and go by a weak reference, once
+    // per object over all the regions of the place (`seen`). Whether one of
+    // them is dead already.
+    pub unsafe fn watch(&self, seen: &mut HashSet<usize>, out: &mut Vec<Pin>) -> bool {
+        let e = &*self.entries.get();
+        let mut died = false;
+        for pin in holders(e).chain(expects(e).map(|(_, value)| value)) {
+            if pin.dead() {
+                died = true;
+            } else if let Some((at, watcher)) = pin.watcher()
+                && seen.insert(at)
+            {
+                out.push(watcher);
+            }
+        }
+        died
+    }
+
+    // For a region of such a place, at the place's first entry after an
+    // object that one of its regions watches died: what `check` does about
+    // a death, for a region that is not asked. A region that expects to
+    // find an object that died is dead (its check holds for no call again:
+    // `same`), as a check that failed finds it, and its place drops it
+    // whole at its next entry. Of any other the entries of a holder that
+    // died are dropped, with what they still count (which may run code of
+    // the program's: a finalizer). Nothing is compared, no miss is counted.
+    pub unsafe fn sweep(&self) {
+        let e = &*self.entries.get();
+        if expects_dead(e) {
+            self.dead.set(true);
+        } else if holders(e).any(Pin::dead) {
+            self.lost.set(false);
+            *self.rows.get() = None;
+            let gone = lost(&mut *self.entries.get());
+            self.hot.set(0);
+            drop(gone);
+        }
     }
 
     // Whether everything the trace read is as it was. No Python code runs
@@ -4080,7 +4336,7 @@ impl Reads {
         let i = match e.groups.iter().position(|g| g.holder.is(holder.as_ptr())) {
             Some(i) => i,
             None => {
-                e.groups.push(Group { holder: unsafe { Pin::weak(holder.as_ptr()) }, kind: Holder::Dict, version: Cell::new(0), items: vec![], whole: None, len: None, len_after: 0, len_left: None, late: false, late_at: String::new(), root: false });
+                e.groups.push(Group { holder: unsafe { Pin::weak(holder.as_ptr()) }, kind: Holder::Dict, version: Cell::new(0), items: vec![], whole: None, len: None, len_after: 0, len_left: None, late: false, late_at: String::new(), root: false, born: super::made::clock() });
                 e.groups.len() - 1
             }
         };
@@ -4162,20 +4418,49 @@ impl Reads {
 
     /// Drops what was read from these containers and objects: the region
     /// checks them itself (its arguments, by structure), or makes them anew.
+    /// Of ``partly`` only what a walk of the structure compares: the items of
+    /// a container and which class the object is of. What the entries hold
+    /// of such an object's own state (see ``own``) stays.
     /// Returns why the region cannot be, if it can't: a tensor the run asked
     /// about was found only by what is dropped, and is neither an input of
     /// the trace (the guard's to compare) nor a result of it.
-    fn forget(&self, holders: Vec<Bound<'_, PyAny>>) -> Option<&'static str> {
+    #[pyo3(signature = (holders, partly=vec![]))]
+    fn forget(&self, holders: Vec<Bound<'_, PyAny>>, partly: Vec<Bound<'_, PyAny>>) -> Option<&'static str> {
         // (Called before the trace's gate: see foreign.rs.)
         let _releasing = super::foreign::Releasing::start();
         let e = unsafe { &mut *self.entries.get() };
         unsafe { *self.rows.get() = None };
         let given = |o: &Pin| holders.iter().any(|h| o.is(h.as_ptr()));
-        e.groups.retain(|g| !given(&g.holder));
-        e.typed.retain(|t| !given(&t.obj));
+        let walked = |o: &Pin| given(o) || partly.iter().any(|h| o.is(h.as_ptr()));
+        e.groups.retain(|g| !walked(&g.holder));
+        e.typed.retain(|t| !walked(&t.obj));
         e.reads.retain(|r| !given(&r.obj));
         e.dicted.retain(|d| !given(&d.obj));
         unsafe { unfound(e) }.then_some(UNLED)
+    }
+
+    /// What the entries hold of each of ``objects`` that is the object's own
+    /// state and no item of it, by place: of its ``__dict__`` nothing (0),
+    /// only which dict it has and names that are not in it (1), or something
+    /// that is in it, its content or its length (2); and the names of its
+    /// attributes that a descriptor of C gave. Asked before ``forget``: the
+    /// tracer hands over whole only the objects of which a region's own
+    /// check compares all that is named here
+    /// (torch/_rust_inductor/forgotten.py). Nothing of the program runs: the
+    /// dict an object has is read where it is.
+    fn own(&self, py: Python<'_>, objects: Vec<Bound<'_, PyAny>>) -> Vec<(u8, Vec<Py<PyAny>>)> {
+        let e = unsafe { &*self.entries.get() };
+        let of = |o: &Bound<'_, PyAny>| {
+            let (obj, dict) = (o.as_ptr(), unsafe { tr_instance_dict(o.as_ptr()) });
+            let absent = |g: &Group| g.whole.is_none() && g.len.is_none() && g.items.iter().all(|i| i.want == Want::Absent);
+            let mut read = e.groups.iter().filter(|g| g.holder.is(dict)).map(|g| if absent(g) { 1 } else { 2 }).max().unwrap_or(0);
+            if e.dicted.iter().any(|d| d.obj.is(obj)) {
+                read = read.max(1);
+            }
+            let names = e.reads.iter().filter(|r| r.obj.is(obj)).filter_map(|r| r.name.as_ref().map(|n| n.clone_ref(py)));
+            (read, names.collect())
+        };
+        objects.iter().map(of).collect()
     }
 
     /// The entries as text, for debugging.
@@ -4235,11 +4520,23 @@ pub(super) unsafe fn instance_dict(obj: *mut PyObject) -> *mut PyObject {
     d
 }
 
-/// Whether the run of the trace on this thread made the list, dict or set
-/// ``obj`` (see made.rs): a region builds it anew on every call.
+/// Whether the run of the trace on this thread made ``obj``, a list, dict,
+/// set, iterator or an object of a class, in a way a region makes again
+/// (see made.rs): a region builds it anew on every call.
 #[pyfunction]
 pub fn _region_made(obj: &Bound<'_, PyAny>) -> bool {
-    super::made::is(obj.as_ptr())
+    super::made::anew(obj.as_ptr())
+}
+
+/// What the class ``cls`` has under each of ``names`` decided what the
+/// tracer makes of the trace on this thread (whether calling the class
+/// with an object's fields makes that object again): reads of the trace,
+/// as those of its run. A region is for the class as it is.
+#[pyfunction]
+pub fn _region_class_has(cls: &Bound<'_, PyAny>, names: Vec<Bound<'_, PyAny>>) {
+    if unsafe { ffi::PyType_Check(cls.as_ptr()) } != 0 {
+        with(|t| names.iter().for_each(|n| unsafe { t.looked(cls.as_ptr() as *mut ffi::PyTypeObject, n.as_ptr()) }));
+    }
 }
 
 /// Whether the trace running on this thread came by the container ``obj``
@@ -4274,8 +4571,13 @@ pub fn _region_known(obj: &Bound<'_, PyAny>, given: Vec<Bound<'_, PyAny>>) -> bo
 /// ``ours``: the tensors that are the trace's inputs or the results of the
 /// operators it recorded, as far as they are alive; of the tensors the run
 /// asked about, those are the guard's to compare or the graph's to make.
+/// ``began``: the tensors the place was entered with, each with the key it
+/// had before the body ran. The trace first saw such a tensor THEN, so that
+/// is the key it was first asked with, whenever the body first asked it
+/// (through a second name, after an operator had changed the key in place).
 #[pyfunction]
-pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
+#[pyo3(signature = (ours, began=vec![]))]
+pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>, began: Vec<(Bound<'_, PyAny>, Bound<'_, TensorKey>)>) {
     // WHAT THE COMPARISONS HERE REST ON. This is the one moment every kind
     // of read is compared with what is there, and it is not the last moment
     // code of the program's can run under the trace: behind it the trace
@@ -4300,8 +4602,10 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
     // changes there is found by the gate's own comparison (Variant::parted),
     // and a frame it runs makes the trace no region.
     let _releasing = super::foreign::Releasing::start();
-    // The run stands: its records no longer count what its stores replaced.
+    // The run stands: its records no longer count what its stores replaced,
+    // nor what the run made (made.rs holds each until here).
     super::writes::let_go();
+    super::made::settled();
     parked::settle();
     // A slot, or another attribute a descriptor of C gives, is asked for
     // where the trace is not borrowed (were the descriptor replaced by one
@@ -4319,6 +4623,13 @@ pub fn _region_settled(ours: Vec<Bound<'_, PyAny>>) {
     let mut unsettled: Vec<(usize, bool)> = vec![];
     let log = TRACE.write(|t| {
         let t = t.as_mut()?;
+        for (o, key) in &began {
+            if let Some(i) = t.asked_at.get(&(o.as_ptr() as usize))
+                && unsafe { ffi::PyWeakref_GetObject(t.asked_of[*i].weak.as_ptr()) } == o.as_ptr()
+            {
+                t.asked_of[*i].key = Some(key.get().clone());
+            }
+        }
         unsafe {
             for a in t.asked_of.iter_mut() {
                 let o = ffi::PyWeakref_GetObject(a.weak.as_ptr());
@@ -4602,7 +4913,7 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
         // An object the entries alone held would die where they let go of
         // it: every reference they count is parked first.
         let mut counted_now: Vec<Py<PyAny>> = vec![];
-        held(&e, &mut |o: &Py<PyAny>| counted_now.push(o.clone_ref(py)));
+        held(&e, 0, &mut |o: &Py<PyAny>| counted_now.push(o.clone_ref(py)));
         weaken(&mut e);
         parked::park(counted_now);
     }
@@ -5050,7 +5361,8 @@ pub unsafe fn settle_for_recorder(ours: &[*mut PyObject], cells: &[*mut PyObject
     let settled = if own_cell {
         Err("it reads a cell that the body's frame made: every call has its own".to_string())
     } else {
-        _region_settled(ours.iter().map(|o| Bound::from_borrowed_ptr(py, *o)).collect());
+        // (A recording says what its entries began with itself: calls/.)
+        _region_settled(ours.iter().map(|o| Bound::from_borrowed_ptr(py, *o)).collect(), vec![]);
         match region_reads(py, Vec::new()) {
             Ok((Some(reads), _)) => Ok(reads),
             Ok((None, why)) => Err(why.unwrap_or_else(|| "the reads of the run are gone".into())),
@@ -5090,7 +5402,7 @@ impl Reads {
     // the program's alive (the call-list recorder's lists).
     pub unsafe fn counts_other_than(&self, plain: &dyn Fn(*mut PyObject) -> bool) -> Option<String> {
         let mut found = None;
-        held(&*self.entries.get(), &mut |o: &Py<PyAny>| {
+        held(&*self.entries.get(), 0, &mut |o: &Py<PyAny>| {
             if found.is_none() && !plain(o.as_ptr()) {
                 found = Some(type_name(o.as_ptr()).to_string());
             }

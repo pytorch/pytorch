@@ -80,6 +80,7 @@ pub mod callees;
 pub mod dump;
 pub mod groups;
 pub mod imports;
+pub mod managers;
 pub mod ops;
 pub mod torch;
 pub mod truth;
@@ -335,7 +336,7 @@ pub const DEFAULTS: &[(&str, &str, &str)] = &[
 // function that is on no family's list is shown as UNNAMED, and a test
 // fails for it.
 pub type Says = (Before, &'static str, &'static str);
-pub const BEFORES: &[(&str, &[Says])] = &[("ops", truth::BEFORES), ("imports", imports::BEFORES), ("torch", torch::BEFORES)];
+pub const BEFORES: &[(&str, &[Says])] = &[("ops", truth::BEFORES), ("ops", managers::BEFORES), ("imports", imports::BEFORES), ("torch", torch::BEFORES)];
 
 // The name of a row's `before` for the dump: "-" where it has none, UNNAMED
 // for a function that is on no family's list.
@@ -395,7 +396,7 @@ pub unsafe fn names(row: &Row, what: &What, site: &Site) -> [*mut PyObject; 2] {
 // For each `before` of a row that enters Python code it names: the function
 // that says which.
 pub type Namer = unsafe fn(&Row, &What, &Site) -> [*mut PyObject; 2];
-const NAMERS: &[(Before, Namer)] = &[(truth::python_truth, truth::enters)];
+const NAMERS: &[(Before, Namer)] = &[(truth::python_truth, truth::enters), (managers::listed, managers::enters)];
 
 // What a call taken at another's word may run without a rule being heard:
 // the families of rules that are not written yet, by the name an entry of

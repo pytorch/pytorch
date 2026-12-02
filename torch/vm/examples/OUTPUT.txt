@@ -1,0 +1,1245 @@
+=== inventory
+torch.vm.DEFAULT_PASSES: yes
+torch.vm.FAST: yes
+torch.vm.passes.Effects: yes
+torch.vm.passes.Inductor: yes
+torch.vm.passes.static_parameters: yes
+torch.vm.passes.Autograd: yes
+torch.vm.passes.Partition: yes
+torch.vm.passes.Skip: yes
+torch.vm.passes.Elide: yes
+torch.vm.swap: yes
+torch.vm.swap_checked: yes
+torch.vm.Kernel: yes
+torch.vm.note: yes
+torch.vm.tolerance: yes
+torch.vm.lower_to: yes
+torch.vm.Unwritten: yes
+torch.vm.keep_unwritten: yes
+torch.vm.cudnn_fused.fuse_convolutions: yes
+torch.vm.cudnn_fused.cascade_pools: yes
+torch.vm.kernels.fuse_attention: yes
+torch.vm.kernels.fuse_linears: yes
+torch.vm.hints.HINTS: yes
+torch.vm.SKILL: yes
+vm.Cfg.writes: yes
+vm.Cfg.take_write: yes
+vm.Cfg.leave_write: yes
+vm.Cfg.merge_across: yes
+vm.Cfg.merge_blocks: yes
+vm.Cfg.split: yes
+vm.compile_now: NotImplementedError: vm.compile_now isn't implemented yet
+vm.effect: NotImplementedError: vm.effect isn't implemented yet
+the stock schedule: regions are traced from call 24 (types observed over the 4 calls before), after 5 purity rounds; code without regions runs on CPython from call 35; a place holds 16 variants per key and 128 keys
+=== diagnose
+region      step:bb1 lines 35-38: 5 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+region      step:bb3 lines 40-44: 9 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+region      decode:bb1 lines 30-32: 6 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+too small   step:bb6 lines 45-45: 1 op, fewer than 2
+refused     step:bb9 lines 46-50: it stores into something that outlives it (line 46: %54 StoreAttr(10)), so it runs as it is
+not movable step line 37: %9 Call { argc: 1, kw_names: Some(2) } called <built-in function print>
+not movable step line 44: %43 ToBool ran aten::is_nonzero, which reads a tensor's value
+=== effects default
+default: 0 of 60 calls differ from eager (results and what the heads hold); region runs per call 2.0; operators in the regions that ran: 7
+region      CellHead.locate:bb3 lines 50-54: 7 ops, 1 inputs, 0 constants, 2 variant(s), 70 runs
+region      CellHead.forward:bb7 lines 62-65: 11 ops, 1 inputs, 2 constants, 32 variant(s), 0 runs misses {'read: a namespace or a container': 880}
+too small   CellNet.forward:bb1 lines 82-84: 3 ops, fewer than 4
+too small   CellNet.forward:bb7 lines 84-86: 3 ops, fewer than 4
+too small   CellHead.forward:bb3 lines 58-60: 3 ops, fewer than 4
+too small   Module._wrapped_call_impl:bb4 lines 1787-1787: 1 ops, fewer than 4
+too small   Module._call_impl:bb122 lines 1798-1798: 1 ops, fewer than 4
+too small   CellNet.forward:bb26 lines 89-90: 1 op, fewer than 2
+not movable call line 39: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._call_impl line 1798: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 85: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 86: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 86: %41 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+not movable CellHead.forward line 57: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellHead.locate line 49: %16 StoreAttr(1) writes
+not movable CellHead.locate line 49: %18 StoreAttr(2) writes
+not movable CellHead.locate line 54: %71 StoreAttr(10) writes
+not movable Module._wrapped_call_impl line 1787: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._wrapped_call_impl line 1787: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._wrapped_call_impl line 1787: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._call_impl line 1798: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._call_impl line 1798: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellHead.forward line 58: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._call_impl line 1798: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable Module._wrapped_call_impl line 1787: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+the cfg pass took writes of: []
+=== effects effects
+effects: 0 of 60 calls differ from eager (results and what the heads hold); region runs per call 1.0; operators in the regions that ran: 52
+  effects of call:bb1 lines 38-39: ["setattr 'rows' of a CellHead", "setattr 'cols' of a CellHead", "setattr 'cell_xy' of a CellHead", "setattr 'rows' of a CellHead", "setattr 'cols' of a CellHead", "setattr 'cell_xy' of a CellHead"]
+region      call:bb1 lines 38-39: 52 ops, 1 inputs, 21 constants, 1 variant(s), 31 runs
+the cfg pass took writes of: []
+=== effects order
+ValueError: cfg pass effects comes after block pass Inductor: cfg passes change what a region is, so they come first
+=== effects take_write
+take_write: 0 of 60 calls differ from eager (results and what the heads hold); region runs per call 1.0; operators in the regions that ran: 52
+  effects of call:bb1 lines 38-39: ["setattr 'rows' of a CellHead", "setattr 'cols' of a CellHead", "setattr 'cell_xy' of a CellHead", "setattr 'rows' of a CellHead", "setattr 'cols' of a CellHead", "setattr 'cell_xy' of a CellHead"]
+region      call:bb1 lines 38-39: 52 ops, 1 inputs, 21 constants, 1 variant(s), 31 runs
+not movable CellNet.forward line 86: %41 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+the cfg pass took writes of: ['CellHead.locate', 'Module.__setattr__']
+=== constructs with_no_grad
+with_no_grad: 0 of 24 calls differ from eager; region runs per call 1.0
+region      with_no_grad:bb1 lines 60-64: 13 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs with_no_grad grad
+with_no_grad (grad mode on): 0 of 24 calls differ from eager; region runs per call 3.0
+region      with_no_grad:bb1 lines 60-62: 5 ops, 1 inputs, 0 constants, 1 variant(s), 13 runs
+region      with_no_grad:bb3 lines 62-63: 4 ops, 1 inputs, 0 constants, 1 variant(s), 13 runs
+region      with_no_grad:bb5 lines 64-64: 4 ops, 1 inputs, 0 constants, 1 variant(s), 13 runs
+refused     with_no_grad:bb1 lines 60-64: it calls torch._C._set_grad_enabled at line 188 of set_grad_enabled.__init__ with another mode than the thread has: a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of a region of this code from now on
+not movable with_no_grad line 62: %9 Call { argc: 0, kw_names: None } entered torch.autograd.grad_mode.no_grad.__init__ indirectly: %20 StoreAttr(5) writes
+not movable with_no_grad line 62: ... rg: 0 } entered torch.autograd.grad_mode.no_grad.__enter__ indirectly: %11 Call { argc: 1, kw_names: None } entered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+not movable with_no_grad line 62: %20 Call { argc: 2, kw_names: None } -> no_grad.__exit__: %7 Call { argc: 1, kw_names: None } entered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+=== constructs with_own_manager
+with_own_manager: 0 of 24 calls differ from eager; region runs per call 3.0
+region      body:bb1 lines 54-55: 5 ops, 1 inputs, 0 constants, 1 variant(s), 14 runs
+region      tail:bb1 lines 57-58: 4 ops, 1 inputs, 0 constants, 2 variant(s), 28 runs
+refused     with_own_manager:bb1 lines 73-75: an output is a Scope
+refused     with_own_manager:bb3 lines 75-77: an object it is found by is gone when its trace has let go of everything it held: no call enters it again
+not movable with_own_manager line 75: %9 Bytecode { opcode: 53, arg: 0 }: BEFORE_WITH stops a trace: it looks up and calls __enter__ or __exit__ of an object whose class is not one of the listed context managers
+=== constructs decorator_no_grad
+decorator_no_grad: 0 of 24 calls differ from eager; region runs per call 1.0
+region      decorator_no_grad:bb1 lines 83-84: 13 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs with_autocast_off
+with_autocast_off: 0 of 24 calls differ from eager; region runs per call 3.0
+region      with_autocast_off:bb1 lines 86-88: 5 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      with_autocast_off:bb3 lines 88-89: 5 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      with_autocast_off:bb5 lines 90-90: 4 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+not movable with_autocast_off line 88: %11 Call { argc: 2, kw_names: Some(3) } entered torch.amp.autocast_mode.autocast.__init__ indirectly: %13 Call { argc: 1, kw_names: None } called <built-in function get_autocast_dtype>
+not movable with_autocast_off line 88: %12 Bytecode { opcode: 53, arg: 0 } entered torch.amp.autocast_mode.autocast.__enter__ indirectly: %19 Call { argc: 0, kw_names: None } called <built-in function is_autocast_cache_enabled>
+not movable with_autocast_off line 88: %26 Call { argc: 2, kw_names: None } -> autocast.__exit__: %13 Call { argc: 0, kw_names: None } called <built-in function autocast_decrement_nesting>
+=== constructs sliced_modulelist
+sliced_modulelist: 0 of 24 calls differ from eager; region runs per call 1.0
+region      sliced_modulelist:bb1 lines 104-105: 15 ops, 1 inputs, 6 constants, 2 variant(s), 12 runs misses {'read: a class registered with an ABC': 1}
+=== constructs contextvar_set
+contextvar_set: 0 of 24 calls differ from eager; region runs per call 3.0
+region      contextvar_set:bb5 lines 132-132: 4 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      body:bb1 lines 54-55: 5 ops, 1 inputs, 0 constants, 1 variant(s), 14 runs
+region      tail:bb1 lines 57-58: 4 ops, 1 inputs, 0 constants, 1 variant(s), 14 runs
+refused     contextvar_set:bb1 lines 127-129: an output is a ContextVar
+refused     contextvar_set:bb3 lines 130-131: an output is a ContextVar
+not movable contextvar_set line 129: %12 Call { argc: 1, kw_names: None } called <method 'set' of '_contextvars.ContextVar' objects>
+not movable contextvar_set line 131: %23 Call { argc: 1, kw_names: None } called <method 'reset' of '_contextvars.ContextVar' objects>
+=== constructs forward_hook
+forward_hook: 0 of 24 calls differ from eager; region runs per call 2.0
+region      forward_hook:bb1 lines 190-191: 5 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      forward_hook:bb3 lines 191-191: 4 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+too small   Hooked.forward:bb3 lines 185-185: 1 op, fewer than 2
+too small   Hooked.forward:bb5 lines 185-185: 1 op, fewer than 2
+not movable forward_hook line 191: ... -> Hooked.forward: %16 Call { argc: 1, kw_names: None } -> Module._wrapped_call_impl: %12 Bytecode { opcode: 142, arg: 1 } -> Module._call_impl (own): %67 Call { argc: 0, kw_names: None } -> Module._call_impl.<locals>.inner: %162 StoreDeref { slot: 15 } writes
+not movable Hooked.forward line 185: %16 Call { argc: 1, kw_names: None } -> Module._wrapped_call_impl: %12 Bytecode { opcode: 142, arg: 1 } -> Module._call_impl (own): %67 Call { argc: 0, kw_names: None } -> Module._call_impl.<locals>.inner: %162 StoreDeref { slot: 15 } writes
+not movable Hooked.forward line 185: %18 Call { argc: 1, kw_names: None } -> Module._wrapped_call_impl: %12 Bytecode { opcode: 142, arg: 1 } -> Module._call_impl (own): %67 Call { argc: 0, kw_names: None } -> Module._call_impl.<locals>.inner: %162 StoreDeref { slot: 15 } writes
+=== constructs print_between
+print_between: 0 of 24 calls differ from eager; region runs per call 2.0
+region      print_between:bb1 lines 193-195: 5 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      print_between:bb3 lines 196-196: 4 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+not movable print_between line 195: %9 Call { argc: 1, kw_names: Some(2) } called <built-in function print>
+=== constructs item
+item: 0 of 24 calls differ from eager; region runs per call 3.0
+region      body:bb1 lines 54-55: 5 ops, 1 inputs, 0 constants, 1 variant(s), 14 runs
+region      tail:bb1 lines 57-58: 4 ops, 1 inputs, 0 constants, 2 variant(s), 28 runs
+refused     item:bb1 lines 163-166: the operator log of its run is no graph at operator 10: reads-value (aten::item)
+=== constructs item_split
+item_split: 0 of 24 calls differ from eager; region runs per call 2.0
+region      _front:bb1 lines 168-169: 9 ops, 1 inputs, 0 constants, 1 variant(s), 14 runs
+region      _back:bb1 lines 171-172: 7 ops, 2 inputs, 0 constants, 1 variant(s), 14 runs
+refused     item_split:bb1 lines 174-177: the operator log of its run is no graph at operator 10: reads-value (aten::item)
+=== constructs branch
+branch: 0 of 24 calls differ from eager; region runs per call 2.0
+region      branch:bb1 lines 157-159: 11 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+region      branch:bb7 lines 161-161: 6 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+too small   branch:bb4 lines 160-160: 1 op, fewer than 2
+not movable branch line 159: %16 ToBool ran aten::is_nonzero, which reads a tensor's value
+=== constructs subscript_store
+subscript_store: 0 of 24 calls differ from eager; region runs per call 1.0
+region      subscript_store:bb1 lines 140-144: 19 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs list_handed_out
+list_handed_out: 0 of 24 calls differ from eager; region runs per call 1.0
+region      list_handed_out:bb1 lines 153-155: 19 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+not movable _parts line 150: %27 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== constructs dataclass_dropped
+dataclass_dropped: 0 of 24 calls differ from eager; region runs per call 1.0
+region      dataclass_dropped:bb1 lines 115-116: 13 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs dataclass_returned
+dataclass_returned: 0 of 24 calls differ from eager; region runs per call 1.0
+region      dataclass_returned:bb1 lines 118-119: 9 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs dict_dropped
+dict_dropped: 0 of 24 calls differ from eager; region runs per call 1.0
+region      dict_dropped:bb1 lines 121-123: 14 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs import_inside
+import_inside: 0 of 24 calls differ from eager; region runs per call 1.0
+region      import_inside:bb1 lines 134-138: 10 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== constructs kwargs_call
+kwargs_call: 0 of 24 calls differ from eager; region runs per call 1.0
+region      kwargs_call:bb1 lines 198-199: 10 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+=== loop_frames for_in_frame
+for_in_frame: 0 of 24 calls differ from eager; region runs per call 12.0 (12 steps per call)
+region      for_in_frame:bb7 lines 38-38: 9 ops, 2 inputs, 1 constants, 12 variant(s), 180 runs
+not movable for_in_frame line 38: %18 Call { argc: 1, kw_names: None } ran aten::is_nonzero, which reads a tensor's value
+=== loop_frames while_in_frame
+while_in_frame: 0 of 24 calls differ from eager; region runs per call 12.0 (12 steps per call)
+region      while_in_frame:bb4 lines 44-44: 9 ops, 2 inputs, 1 constants, 1 variant(s), 15 runs
+region      while_in_frame:bb12 lines 44-44: 9 ops, 2 inputs, 1 constants, 11 variant(s), 165 runs
+not movable while_in_frame line 44: %13 Call { argc: 1, kw_names: None } ran aten::is_nonzero, which reads a tensor's value
+not movable while_in_frame line 44: %27 Call { argc: 1, kw_names: None } ran aten::is_nonzero, which reads a tensor's value
+=== loop_frames own_frame
+own_frame: 0 of 24 calls differ from eager; region runs per call 12.0 (12 steps per call)
+region      _more:bb1 lines 48-49: 9 ops, 2 inputs, 1 constants, 1 variant(s), 191 runs
+not movable own_frame line 54: %7 Call { argc: 1, kw_names: None } -> _more: %7 Call { argc: 1, kw_names: None } ran aten::is_nonzero, which reads a tensor's value
+not movable _more line 49: %7 Call { argc: 1, kw_names: None } ran aten::is_nonzero, which reads a tensor's value
+=== steps_per_region 1
+K = 1: 0 of 30 decodes differ from eager; region runs per decode of 12 steps: 12.0; operators per region [7], variants [1]
+~ K = 1: 81.3 microseconds per step (median of nine rounds; 80.6 to 82.9)
+=== steps_per_region 4
+K = 4: 0 of 30 decodes differ from eager; region runs per decode of 12 steps: 3.0; operators per region [25], variants [1]
+~ K = 4: 41.5 microseconds per step (median of nine rounds; 41.3 to 42.4)
+=== steps_per_region 12
+K = 12: 0 of 30 decodes differ from eager; region runs per decode of 12 steps: 1.0; operators per region [73], variants [1]
+~ K = 12: 29.8 microseconds per step (median of nine rounds; 29.5 to 30.7)
+=== rows_running mask
+mask: 0 of 30 decodes differ from eager; region runs per step 1.0
+region      mask:bb1 lines 31-33: 6 ops, 2 inputs, 1 constants, 1 variant(s), 356 runs
+=== rows_running count
+count: 0 of 30 decodes differ from eager; region runs per step 1.0
+region      count:bb1 lines 35-38: 8 ops, 2 inputs, 1 constants, 1 variant(s), 356 runs
+=== rows_running sliced
+sliced: 0 of 30 decodes differ from eager; region runs per step 1.0
+region      sliced:bb1 lines 40-42: 7 ops, 1 inputs, 1 constants, 6 variant(s), 351 runs
+=== library_greedy mask
+mask: 0 of 40 decodes differ from the stock loop; region runs per call 2.55
+driver      calls 40, as written 0, steps 504 in 63 runs of the step function, moves 0, states [(16, 64, 64, 16, 32)]
+note        88 of 88 kernel(s) put in, each handed the mask const_38 of 16 rows
+region      Greedy._chunk: 95 ops, 1 variant(s)
+region      Greedy._more: 849 ops, 1 variant(s)
+=== library_greedy buckets
+buckets: 0 of 40 decodes differ from the stock loop; region runs per call 4.85
+driver      calls 40, as written 0, steps 400 in 100 runs of the step function, moves 28, states [(1, 64, 64, 16, 64), (8, 64, 64, 16, 64), (16, 64, 64, 16, 32)]
+note        16 one-row bmm written as sums
+region      Greedy._chunk: 95 ops, 2 variant(s)
+region      Greedy._more: 425 ops, 3 variant(s)
+region      Greedy._moved: 29 ops, 2 variant(s)
+region      _back: 4 ops, 2 variant(s)
+=== library_greedy stock
+stock: 0 of 40 decodes differ from the stock loop; region runs per call 10.6
+region      Module._call_impl: 63 ops, 16 variant(s)
+region      Module._wrapped_call_impl: 27 ops, 36 variant(s)
+region      TinyLM.forward: 63 ops, 16 variant(s)
+region      TinyLM.hidden: 27 ops, 32 variant(s)
+region      stock_greedy: 4 ops, 16 variant(s)
+=== library_greedy kernels masked
+kernels masked: 0 of 12 decodes differ from eager
+note        3 of 3 kernel(s) put in, each handed the mask const_5 of 8 rows
+region      masked: 14 ops, 1 variant(s)
+=== library_greedy kernels read
+kernels read: 0 of 12 decodes differ from eager
+note        the graph is left as it is: a row that does not run may be read: sum_1 (aten::sum): an operator takes the rows of a value together
+region      read: 16 ops, 1 variant(s)
+=== library_greedy gpt2
+gpt2: 0 of 70 decodes differ from the stock loop; region runs per call 3.0
+driver      calls 70, as written 0, states [(16, 64, 64, 16, 32)]
+note        72 of 72 kernel(s) put in, each handed the mask const_38 of 16 rows
+region      Greedy._chunk: 105 ops, 1 variant(s)
+region      Greedy._more: 913 ops, 1 variant(s)
+=== entry_cost 4
+N = 4: one region of 8 operators, 8 weights, 433 reads, 1 variant(s)
+~ N = 4: 18.2 microseconds per call with the region's graph replaced by a stub (median of nine rounds; 18.1 to 18.7)
+=== entry_cost 16
+N = 16: one region of 32 operators, 32 weights, 889 reads, 1 variant(s)
+~ N = 16: 23.1 microseconds per call with the region's graph replaced by a stub (median of nine rounds; 22.2 to 23.7)
+=== entry_cost 64
+N = 64: one region of 128 operators, 128 weights, 2713 reads, 1 variant(s)
+~ N = 64: 35.3 microseconds per call with the region's graph replaced by a stub (median of nine rounds; 35.1 to 36.8)
+=== entry_cost 16 after_other_shape
+N = 16 after another shape: one region of 32 operators, 32 weights, 1778 reads, 2 variant(s)
+~ N = 16 after another shape: 23.8 microseconds per call with the region's graph replaced by a stub (median of nine rounds; 23.0 to 25.5)
+=== schedule one_round
+one_round: 12 calls, 0 region(s), 12 place(s) too small
+too small   Module._wrapped_call_impl:bb4 lines 1787-1787: 1 ops, fewer than 4
+too small   Module._call_impl:bb122 lines 1798-1798: 1 ops, fewer than 4
+too small   Layer.forward:bb1 lines 38-39: 3 ops, fewer than 4
+too small   Tower.forward:bb1 lines 46-47: 0 ops, fewer than 4
+too small   call:bb1 lines 54-57: 1 op, fewer than 2
+too small   Tower.forward:bb7 lines 48-48: 1 op, fewer than 2
+=== schedule five_rounds
+five_rounds: 14 calls, 1 region(s), 0 place(s) too small
+region      call:bb1 lines 54-57: 15 ops, 1 inputs, 30 constants, 1 variant(s), 5 runs
+=== schedule stock
+stock: 40 calls, 1 region(s), 0 place(s) too small
+region      call:bb1 lines 54-57: 15 ops, 1 inputs, 30 constants, 1 variant(s), 15 runs
+=== two_programs
+rows of the first function's report: 2; of the second's: 2; the same list: True
+region      f:bb1 lines 19-21: 9 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+region      h:bb1 lines 23-24: 7 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+=== profiler
+on CPython | every function | N frames arrived while a tool was set through sys.settrace, sys.setprofile or sys.monitoring: CPython ran them, so that the tool was told of them
+region      f:bb1 lines 22-24: 9 ops, 1 inputs, 0 constants, 1 variant(s), 2 runs
+=== rows literal
+literal is lines 43 to 46 of this file
+region      literal:bb1 lines 43-46: 11 ops, 1 inputs, 1 constants, 1 variant(s), 5 runs
+=== rows store
+store is lines 48 to 51 of this file
+region      body:bb1 lines 37-38: 5 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+region      tail:bb1 lines 40-41: 4 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+refused     store:bb1 lines 48-51: it stores into something that outlives it (line 50: %12 StoreAttr(3)), so it runs as it is
+=== rows iadd
+iadd is lines 53 to 57 of this file
+region      iadd:bb1 lines 53-56: 5 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+region      iadd:bb3 lines 57-57: 4 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+not movable iadd line 56: %13 Binary(13) changes its left operand in place
+=== rows with_block
+with_block is lines 59 to 62 of this file
+region      with_block:bb3 lines 60-61: 5 ops, 1 inputs, 0 constants, 1 variant(s), 3 runs
+region      with_block:bb5 lines 62-62: 4 ops, 1 inputs, 0 constants, 1 variant(s), 3 runs
+refused     with_block:bb1 lines 59-62: ...  has: a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of a region of this code from now on
+refused     with_block:bb1 lines 59-60: an output is a no_grad
+refused     no_grad.__enter__:bb1 lines 81-83: it stores into something that outlives it (line 82: %7 StoreAttr(2)), so it runs as it is
+too small   no_grad.__exit__:bb1 lines 85-86: 1 op, fewer than 2
+too small   no_grad.__init__:bb1 lines 76-77: 1 op, fewer than 2
+not movable with_block line 60: %5 Call { argc: 0, kw_names: None } entered torch.autograd.grad_mode.no_grad.__init__ indirectly: %20 StoreAttr(5) writes
+not movable with_block line 60: ... tered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+not movable with_block line 60: ... tered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+=== reasons tensor_attr
+refused     tensor_attr:bb1 lines 33-34: it reads a tensor's .scale (in tensor_attr, line 34)
+=== reasons out_range
+refused     out_range:bb1 lines 36-38: an output is a range
+=== reasons nonzero
+region      nonzero:bb1 lines 40-44: 10 ops, 1 inputs, 0 constants, 1 variant(s), 6 runs
+not movable nonzero line 44: %15 Call { argc: 1, kw_names: None }: torch.nonzero stops a trace: the count or the sizes of its results follow the data of its operands, not only their keys (measured: data(44)@56)
+=== reasons mask_index
+refused     mask_index:bb1 lines 46-48: the operator log of its run is no graph at operator 10: data-sized (aten::index)
+=== reasons stand_in
+region      stand_in:bb3 lines 56-56: 6 ops, 2 inputs, 0 constants, 1 variant(s), 6 runs
+refused     stand_in:bb1 lines 50-55: the operator log of its run is no graph at operator 5: data-sized (aten::geqrf)
+not movable stand_in line 55: %11 Bytecode { opcode: 92, arg: 2 } has for an operand a torch.return_types.geqrf (not shown to be only read)
+=== reasons tolist
+region      tolist:bb1 lines 58-60: 10 ops, 1 inputs, 0 constants, 1 variant(s), 6 runs
+too small   tolist:bb3 lines 60-60: 1 op, fewer than 2
+not movable tolist line 60: %18 Call { argc: 0, kw_names: None } reads a tensor's value
+=== reasons autograd_function
+region      autograd_function:bb1 lines 78-81: 5 ops, 1 inputs, 0 constants, 1 variant(s), 6 runs
+region      autograd_function:bb3 lines 81-81: 4 ops, 1 inputs, 0 constants, 1 variant(s), 6 runs
+not movable autograd_function line 81: %11 Call { argc: 1, kw_names: None } called <method 'apply' of 'torch._C._FunctionBase' objects>
+=== reasons changing_int
+refused     changing_int:bb1 lines 83-86: it is found by which object (or value) an argument is, and that was another on every call: its regions never ran, so they were dropped and the place takes no new one
+=== reasons changing_size
+refused     changing_size:bb1 lines 88-91: most regions traced at its place never ran again (each call differs in what a region is traced for: a size, an object, a value), so those that never ran were dropped and the place takes no new one
+=== reasons float_compared
+region      float_compared:bb1 lines 93-97: 5 ops, 1 inputs, 0 constants, 3 variant(s), 6 runs values ['arg 1 (float) == 0.5', 'arg 1 (float) == 0.75', 'arg 1 (float) == 1.0']
+region      float_compared:bb7 lines 99-99: 4 ops, 1 inputs, 0 constants, 1 variant(s), 8 runs
+=== reasons global_read
+region      global_read:bb1 lines 101-104: 10 ops, 1 inputs, 0 constants, 2 variant(s), 5 runs misses {'read: a namespace or a container': 1}
+=== reasons function_mode
+refused     function_mode:bb1 lines 106-107: a torch function mode is on
+=== reasons backward
+region      backward:bb1 lines 62-66: 7 ops, 1 inputs, 1 constants, 1 variant(s), 6 runs
+refused     backward:bb81 lines 398-400: it hands C code a torch._C._TensorMeta, whose state no check covers (in _make_grads, line 101)
+too small   backward:bb42 lines 368-368: 1 op, fewer than 2
+too small   backward:bb50 lines 369-369: 1 op, fewer than 2
+too small   backward.<locals>.<genexpr>:bb3 lines 376-376: 1 op, fewer than 2
+too small   backward:bb3 lines 67-67: 1 op, fewer than 2
+too small   _engine_run_backward:bb1 lines 1100-1106: 1 op, fewer than 2
+not movable backward line 66: %17 Call { argc: 0, kw_names: None } -> Tensor.backward (own): %42 Call { argc: 6, kw_names: Some(4) } -> backward (own): %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable Tensor.backward line 646: %42 Call { argc: 6, kw_names: Some(4) } -> backward (own): %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable backward line 376: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable backward line 376: %118 Call { argc: 1, kw_names: None } resumed torch.autograd.backward.<locals>.<genexpr>: its code is unknown
+not movable backward line 377: %125 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable backward line 377: %126 Call { argc: 1, kw_names: None } resumed torch.autograd.backward.<locals>.<genexpr>: its code is unknown
+not movable backward line 406: %206 Call { argc: 8, kw_names: Some(18) } -> _engine_run_backward (own): %26 Call { argc: 0, kw_names: None } called <built-in function copy_context>
+not movable backward.<locals>.<genexpr> line 376: %6 IterNext has for an operand a tuple_iterator (an iterator this code did not make: taking its items advances it)
+not movable backward.<locals>.<genexpr> line 376: %18 Yield isn't pure
+not movable backward.<locals>.<genexpr> line 377: %6 IterNext has for an operand a tuple_iterator (an iterator this code did not make: taking its items advances it)
+not movable _engine_run_backward line 1110: %26 Call { argc: 0, kw_names: None } called <built-in function copy_context>
+not movable _engine_run_backward line 1110: %27 Call { argc: 2, kw_names: None } called <built-in method _stash_obj_in_tls of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7f51fcdacbd0>
+not movable _engine_run_backward line 1113: %30 LoadAttr(12) has for an operand a torch._C._EngineBase (not shown to be only read)
+not movable _engine_run_backward line 1113: %39 Bytecode { opcode: 142, arg: 1 } runs a backward, which writes .grad and frees the graph it went through
+not movable _engine_run_backward line 1123: %52 Call { argc: 1, kw_names: None } called <built-in method _remove_obj_from_tls of pybind11_builtins.pybind11_detail_function_record_v1_system_libstdcpp_gxx_abi_1xxx_use_cxx11_abi_1 object at 0x7f51fcdacc30>
+not movable Tensor.backward line 646: %42 Call { argc: 6, kw_names: Some(4) } -> torch.autograd.backward (own): %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable backward line 406: %206 Call { argc: 8, kw_names: Some(18) } -> torch.autograd.graph._engine_run_backward (own): %26 Call { argc: 0, kw_names: None } called <built-in function copy_context>
+=== variants_keys layers
+12 layers, keys=128 (default):
+region      stack:bb7 lines 32-34: 5 ops, 1 inputs, 1 constants, 12 variant(s), 48 runs
+not movable stack line 33: %36 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== variants_keys keys
+12 layers, keys=5:
+region      stack:bb7 lines 32-34: 5 ops, 1 inputs, 1 constants, 5 variant(s), 20 runs
+not movable stack line 33: %36 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== variants_keys sizes
+9 input sizes, variants=2:
+region      shift:bb1 lines 38-39: 5 ops, 1 inputs, 0 constants, 2 variant(s), 0 runs
+=== pure_calls plain
+plain:
+too small   counted:bb1 lines 29-31: 2 ops, fewer than 4
+refused     counted:bb3 lines 31-32: ... which object (or value) an argument is, and that was another on every call: its regions never ran, so they were dropped and the place takes no new one
+not movable counted line 31: ... ll { argc: 1, kw_names: None } called <built-in function id>: what it gives is which object its operand is, and the region is not found by that object
+=== pure_calls pure
+pure:
+region      counted:bb1 lines 29-32: 7 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+=== fast_vs_default default
+default = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold']
+bit for bit eager's: True; largest difference 0
+f:bb1 lines 27-29: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [traced graph]  hits 6
+=== fast_vs_default fast
+fast = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
+bit for bit eager's: False; largest difference 9.54e-07
+f:bb1 lines 27-29: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [static_parameters, Inductor({'triton.cudagraphs': True})]  hits 6
+=== fast_vs_default inductor
+inductor = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'Inductor()']
+bit for bit eager's: False; largest difference 9.54e-07
+f:bb1 lines 27-29: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [Inductor()]  hits 6
+=== block_pass
+the pass sees inputs [f32[2, 3, 16, 16]] and 2 pool node(s)
+the pass leaves 4 pool node(s)
+nine calls bit for bit equal to eager
+spp:bb1 lines 64-68: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[2, 3, 16, 16]]
+  version v1  [separable_max_pool]  hits 5
+=== pass_helpers
+vm.kind(tour): block
+inputs: [('arg0_1', 'f32[4, 8]', 'TensorType'), ('arg1_1', 'float', 'FloatType'), ('const_0', 'f32[8, 8] const', 'TensorType')]
+a weight's type gives the tensor itself: const is net.w: True
+vm.placeholder(gm, 0): arg0_1 | dims of its type: (4, 8) | dim 0 seen/lo/hi: (4, 4, 4)
+vm.materialize(type of input 0): (4, 8) torch.float32
+vm.type_of(gm, input_types, tanh node): f32[4, 8]
+vm.type_of(gm, input_types, input 0): f32[4, 8] | vm.nbytes(tanh node): 128
+vm.run_until(gm, tanh node): the traced run's value, shape (4, 8)
+vm.match(gm, rms): 1 match; its eps constant: 1e-06 | nodes: ['pow_1', 'mean', 'add', 'rsqrt', 'mul_1']
+vm.segments(gm, split_at=[fused_rms]): [3, 4] nodes before and after the replaced run
+Net.forward:bb1 lines 25-28: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], float, f32[8, 8] const]
+  version v1  [tour]  hits 5
+    def forward(self, arg0_1, arg1_1, const_0):
+        mm = torch.ops.aten.mm.default(arg0_1, const_0);  arg0_1 = const_0 = None
+        tanh = torch.ops.aten.tanh.default(mm);  mm = None
+        mul = torch.ops.aten.mul.Tensor(tanh, arg1_1);  tanh = arg1_1 = None
+        fused_rms = __main___fused_rms(mul, 1e-06);  mul = None
+        relu = torch.ops.aten.relu.default(fused_rms)
+        sigmoid = torch.ops.aten.sigmoid.default(fused_rms);  fused_rms = None
+        add_1 = torch.ops.aten.add.Tensor(relu, sigmoid);  relu = sigmoid = None
+        sum_1 = torch.ops.aten.sum.dim_IntList(add_1, [-1]);  add_1 = None
+        return (sum_1,)
+=== pass_shared plain
+plain: the pass ran 1 time(s) for 6 layers; 0 of 8 calls differ from eager
+=== pass_shared const
+const: the pass ran 6 time(s) for 6 layers; 0 of 8 calls differ from eager
+=== pass_shared example
+example: the pass ran 6 time(s) for 6 layers; 0 of 8 calls differ from eager
+=== guards held
+f:bb1 lines 27-28: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [held]  hits 8
+  note: held (forward): Dim(0, {4}) on arg0_1, Dtype(float32) on arg0_1 holds for every input this region runs on; merged
+host time at the regions' entries (microseconds):
+~   f:bb1 lines 27-28: 8 runs, 74.8 us a run (checks 10.9, call 63.9)
+version 1: passes ('held',), guards (), hits 8, misses {}
+=== guards never
+f:bb1 lines 27-28: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [traced graph]  hits 8
+  note: never (forward): Dim(0, {5}) on arg0_1 doesn't hold for this region's inputs; dropped
+host time at the regions' entries (microseconds):
+~   f:bb1 lines 27-28: 8 runs, 78.6 us a run (checks 12.2, call 66.5)
+version 1: passes (), guards (), hits 8, misses {}
+=== guards aligned
+f:bb1 lines 27-28: v0 = origin, plus 2 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v2  [aligned]  hits 4, misses {'Aligned(64)': 4}
+    guard Aligned(64) on arg0_1
+  version v1  [traced graph]  hits 4
+host time at the regions' entries (microseconds):
+~   f:bb1 lines 27-28: 8 runs, 86.2 us a run (checks 12.0, call 74.1)
+version 1: passes (), guards (), hits 4, misses {}
+version 2: passes ('aligned',), guards (('arg0_1', Aligned(64)),), hits 4, misses {'Aligned(64)': 4}
+=== guards intermediate
+f:bb1 lines 27-28: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [traced graph]  hits 8
+  note: intermediate (forward): raised NotImplementedError: Aligned(64) on mm: guards that vary between calls go on the block's inputs (placeholders) for now; dropped
+regions with a hint:
+  f:bb1 lines 27-28: 1 variant(s), 8 runs, misses {}
+      hint: fix the pass: a pass that silently never applied looks like one that does not help (python -m torch.vm: section 6, rule 7)
+
+host time at the regions' entries (microseconds):
+~   f:bb1 lines 27-28: 8 runs, 75.6 us a run (checks 12.1, call 63.5)
+version 1: passes (), guards (), hits 8, misses {}
+=== unwritten read
+read: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy']
+region: 1 variant(s), misses {}
+=== unwritten write
+write: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy', 'cannot guard: Unwritten() on const_0: it was written to, or its address handed out, under the guard']
+region: 2 variant(s), misses {'read: a constant that was to stay unwritten': 1}
+=== unwritten data
+data: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy', 'cannot guard: Unwritten() on const_0: it was written to, or its address handed out, under the guard']
+region: 2 variant(s), misses {'read: a constant that was to stay unwritten': 1}
+=== unwritten swap
+swap: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy', 'cannot guard: Unwritten() on const_0: it was written to, or its address handed out, under the guard']
+region: 2 variant(s), misses {'read: a constant that was to stay unwritten': 1}
+=== unwritten bump
+bump: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy', 'kept a copy']
+region: 2 variant(s), misses {'read: a constant that was to stay unwritten': 1}
+=== unwritten data_ptr
+data_ptr: equal to eager per call YYYYYYYYYYYY
+the pass noted: ['kept a copy', 'cannot guard: Unwritten() on const_0: it was written to, or its address handed out, under the guard']
+region: 2 variant(s), misses {'read: a constant that was to stay unwritten': 1}
+=== unwritten poke
+poke: equal to eager per call YYYYYYYNNNNN
+the pass noted: ['kept a copy']
+region: 1 variant(s), misses {}
+=== swap right
+call 0: kernel ran 0 time(s), close to eager: True
+call 1: kernel ran 0 time(s), close to eager: True
+call 2: kernel ran 0 time(s), close to eager: True
+call 3: kernel ran 0 time(s), close to eager: True
+call 4: kernel ran 1 time(s), close to eager: True
+call 5: kernel ran 1 time(s), close to eager: True
+call 6: kernel ran 1 time(s), close to eager: True
+call 7: kernel ran 1 time(s), close to eager: True
+call 8: kernel ran 1 time(s), close to eager: True
+model:bb1 lines 29-32: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [swap_rms_norm]  hits 5
+=== swap wrong
+call 0: kernel ran 0 time(s), close to eager: True
+call 1: kernel ran 0 time(s), close to eager: True
+call 2: kernel ran 0 time(s), close to eager: True
+call 3: kernel ran 0 time(s), close to eager: True
+call 4: vm.Mismatch: rms_norm: result 0 differs by up to 0.734 on call 1 (the ops it replaced were run on the same inputs)
+model:bb1 lines 29-32: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8]]
+  version v1  [swap_rms_norm]  hits 1
+=== checked_swap plain
+plain: the counter after 12 calls: eager 12, torch.vm 12; calls whose result differs from eager: 0 of 12
+=== checked_swap checked
+the pass asked for 1 kernel(s); 1 put in
+checked: the counter after 12 calls: eager 12, torch.vm 12; calls whose result differs from eager: 0 of 12
+=== checked_swap before_write
+the pass asked for 1 kernel(s); 0 put in
+before_write: the counter after 12 calls: eager 12, torch.vm 12; calls whose result differs from eager: 0 of 12
+vm.explain: note: same_sin (forward): sin is not put in the place of sin (1 nodes from sin), which run as traced: it depends on what the input const_0 held before the graph wrote to it in place: the traced run's write is in const_0 by now
+=== trial right
+the region: Normed.forward:bb1 lines 44-48, 13 operators, 1 runs
+while armed the trial holds {'cpu': 32} (bytes of copies, by device)
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put] (takes the execution over); the region runs [as built]
+  RIGHT, bit for bit (nothing of the candidate says it is not exact): 1 result(s) and 1 written tensor(s) per entry against the region's recorded operators; largest difference 0
+  8 of 8 entries used
+~ time per run: present 97.2 us (min 92.7, max 128.2; 40 runs); candidate 96.4 us (min 93.6, max 139.3; 40 runs); candidate / present 0.99
+~ seconds: the graph for the passes 0.02, the present form's proof 0.01, the timed rounds 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 324 bytes on cpu above what it held armed (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 119 us; the trial took 0.05 s
+~ no call of a compiled function from another thread waited while this trial settled
+  keep() puts the candidate in; nothing is changed yet
+right: True; held now: {}
+vm.explain: kept trials:
+vm.explain: Normed.forward:bb1 lines 44-48 (region 1 of 1): runs a kept trial: [kernels_put], right on 8 entries (bit for bit); before it: [as built]
+kept: calls whose result differs from eager: 0 of 12; the counter: eager 26, torch.vm 26
+the region runs what it ran before: calls whose result differs from eager: 0 of 6; the counter: eager 32, torch.vm 32
+=== trial wrong
+the region: Normed.forward:bb1 lines 44-48, 13 operators, 1 runs
+while armed the trial holds {'cpu': 32} (bytes of copies, by device)
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put] (takes the execution over); the region runs [as built]
+  WRONG (bit for bit): entry 5, result 0: element (0,): 152.3462677001953 where the recorded operators give 152.33309936523438 (differs by 0.0132)
+  the largest differences, by tensor:
+    result 0: 0.0132 (entry 5, element (0,): 152.3462677001953 where the recorded operators give 152.33309936523438)
+  8 of 8 entries used
+  not timed: a candidate that is not right is not run again
+~ seconds: the graph for the passes 0.02, the present form's proof 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 324 bytes on cpu above what it held armed (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 117 us; the trial took 0.04 s
+~ no call of a compiled function from another thread waited while this trial settled
+  nothing is changed; keep() refuses
+right: False; held now: {}
+keep() refused: the candidate is not right on the kept entries (entry 5, result 0: element (0,): 152.3462677001953 where the recorded operators give 152.33309936523438 (differs by 0.0132)): it is not kept
+the region runs what it ran before: calls whose result differs from eager: 0 of 6; the counter: eager 20, torch.vm 20
+=== trial unseen
+the region: Normed.forward:bb1 lines 44-48, 13 operators, 1 runs
+while armed the trial holds {'cpu': 32} (bytes of copies, by device)
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put] (takes the execution over); the region runs [as built]
+  RIGHT, bit for bit (nothing of the candidate says it is not exact): 1 result(s) and 1 written tensor(s) per entry against the region's recorded operators; largest difference 0
+  8 of 8 entries used
+~ time per run: present 93.1 us (min 87.6, max 111.8; 40 runs); candidate 111.1 us (min 105.4, max 133.9; 40 runs); candidate / present 1.19
+~ seconds: the graph for the passes 0.02, the present form's proof 0.01, the timed rounds 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 324 bytes on cpu above what it held armed (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 117 us; the trial took 0.05 s
+~ no call of a compiled function from another thread waited while this trial settled
+  keep() puts the candidate in; nothing is changed yet
+right: True; held now: {}
+vm.explain: kept trials:
+vm.explain: Normed.forward:bb1 lines 44-48 (region 1 of 1): runs a kept trial: [kernels_put], right on 8 entries (bit for bit); before it: [as built]
+kept: calls whose result differs from eager: 0 of 12; the counter: eager 26, torch.vm 26
+a later call with an input the entries did not have: differs from eager: True
+the region runs what it ran before: calls whose result differs from eager: 0 of 6; the counter: eager 33, torch.vm 33
+=== trial bound
+the region: Normed.forward:bb1 lines 44-48, 13 operators, 1 runs
+while armed the trial holds {'cpu': 32} (bytes of copies, by device)
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put, bound] (takes the execution over); the region runs [as built]
+  RIGHT, within 0.0001 (float32) of the largest magnitude (the candidate is a lowering to one call): 1 result(s) and 1 written tensor(s) per entry against the region's recorded operators; largest difference 0
+  8 of 8 entries used
+  112 replay(s) in the program's own memory (a form bound to constants the region writes: the entry's state written in, the program's bytes and version counters put back) and 8 on the trial's scratch
+~ time per run: present 97.8 us (min 94.6, max 113.7; 40 runs); candidate 91.6 us (min 89.3, max 146.8; 40 runs); candidate / present 0.94
+~ seconds: the passes 0.01, the present form's proof 0.01, the candidate's proof 0.01, the timed rounds 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 328 bytes on cpu above what it held armed (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 125 us; the trial took 0.04 s
+~ no call of a compiled function from another thread waited while this trial settled
+  keep() puts the candidate in; nothing is changed yet
+right: True; held now: {}
+vm.explain: kept trials:
+vm.explain: Normed.forward:bb1 lines 44-48 (region 1 of 1): runs a kept trial: [kernels_put, bound], right on 8 entries (within 0.0001 (float32) of the largest magnitude); before it: [as built]
+kept: calls whose result differs from eager: 0 of 12; the counter: eager 26, torch.vm 26
+the region runs what it ran before: calls whose result differs from eager: 0 of 6; the counter: eager 32, torch.vm 32
+=== trial judge
+the region: Normed.forward:bb1 lines 44-48, 13 operators, 1 runs
+while armed the trial holds {'cpu': 32} (bytes of copies, by device)
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put] (takes the execution over); the region runs [as built]
+  WRONG (bit for bit): entry 3, result 0: element (0,): 124.63479614257812 where the recorded operators give 124.6347885131836 (differs by 7.63e-06)
+  the largest differences, by tensor:
+    result 0: 3.05e-05 (entry 4, element (2,): 138.4830322265625 where the recorded operators give 138.48306274414062)
+  8 of 8 entries used
+  not timed: a candidate that is not right is not run again
+~ seconds: the graph for the passes 0.02, the present form's proof 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 324 bytes on cpu above what it held armed (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 136 us; the trial took 0.04 s
+~ no call of a compiled function from another thread waited while this trial settled
+  nothing is changed; keep() refuses
+right: False; held now: {}
+trial of Normed.forward:bb1 lines 44-48: 1 of 1 region(s) of the place tried
+  candidate [kernels_put] (takes the execution over); the region runs [as built]
+  RIGHT, by the judge no_worse(factor=4): 1 result(s) and 1 written tensor(s) per entry against the region's recorded operators; largest difference 3.05e-05 (entry 6, result 0)
+  the candidate's form is one the region remembered (the same passes, as objects): no pass ran; fresh=True lowers again
+  the largest differences, by tensor:
+    result 0: 3.05e-05 (entry 6, element (0,): 264.2496032714844 where the recorded operators give 264.24957275390625)
+  judge: errors against a float64 run of the recorded operators; the largest ratio to the present form's: 1.63 (root mean square error of result 0, entry 6: 1.53e-05 against the present form's 9.4e-06)
+  8 of 8 entries used
+~ time per run: present 94.5 us (min 90.7, max 105.5; 40 runs); candidate 96.2 us (min 92.3, max 109.5; 40 runs); candidate / present 1.02
+~ seconds: the wide runs 0.01, the candidate's proof 0.02, the timed rounds 0.01
+  held while armed: 32 bytes on cpu in copies (the storages the region writes); all released
+  while it settled: 364 bytes on cpu above what it held armed, of which a judge's wide run 40 (counted: the trial's own tensors at its fullest; not what an operator, a pass or a kernel took while it ran)
+~ an entry cost the program's call 93 us; the trial took 0.04 s
+~ no call of a compiled function from another thread waited while this trial settled
+  keep() puts the candidate in; nothing is changed yet
+right by the judge: True
+vm.explain: kept trials:
+vm.explain: Normed.forward:bb1 lines 44-48 (region 1 of 1): runs a kept trial: [kernels_put], right on 8 entries (by the judge no_worse(factor=4)); before it: [as built]
+kept: 12 calls, each within 1e-4 of eager: True; the counter: eager 34, torch.vm 34
+the region runs what it ran before: calls whose result differs from eager: 0 of 6; the counter: eager 40, torch.vm 40
+=== check sound
+torch.vm.check: step against the program as written (step), 8 call(s) per change; compared within vm.tolerance of each dtype (its list lowers)
+warm-up: 7 call(s) of the compiled function
+  nothing changed     same  [region runs per call 1.0]
+  weight_in_place     same  [region runs per call 1.0 -> 1.0]
+  weight_data         same  [region runs per call 1.0 -> 1.0]
+  parameter_replaced  same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  load_state_dict     same  [region runs per call 1.0 -> 1.0]
+  requires_grad_off   same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  buffer_replaced     not applicable: the model has no buffer
+  forward_hook        same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  forward_pre_hook    same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  modules_swapped     not applicable: no two sibling submodules of one class with state of equal shapes
+  module_replaced     not applicable: the model has no submodule with parameters
+  train_eval          same  [region runs per call 1.0 -> 1.0]
+  half_float          same  [region runs per call 1.0 -> 1.0]
+  batch_size          same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  length              not applicable: the program as written raises under it (RuntimeError: mm: mat1 and mat2 shapes cannot be multiplied (4x4 and 8x8))
+  non_contiguous      same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  input_overwritten   same  [region runs per call 1.0 -> 1.0]
+  integer_input       not applicable: the program as written raises under it (RuntimeError: expected m1 and m2 to have the same dtype, but got: long int != float)
+  no_grad             same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  inference_mode      same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  autocast            same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  second_function     same  [region runs per call 1.0 -> 1.0]
+  gc_between          same  [region runs per call 1.0 -> 1.0]
+  back_to_back        same  [region runs per call 1.0 -> 1.0]
+RIGHT under 18 of 18 changes (5 not applicable)
+ok: True; changes on the standard list: 23
+differs under: []
+the weights and their version counters are as they were: True
+~ the check took 2.1 s
+=== check stale_weight
+torch.vm.check: step against the program as written (step), 8 call(s) per change; compared within vm.tolerance of each dtype (its list lowers)
+warm-up: 7 call(s) of the compiled function
+  nothing changed     same  [region runs per call 1.0]
+  weight_in_place     DIFFERS at call 1: result element (0, 0): 0.5438827276229858 where the program as written gives 0.5431947112083435 (...  [region runs per call 1.0 -> 1.0]
+  weight_data         DIFFERS at call 1: result element (0, 0): 0.5438827276229858 where the program as written gives 0.5447338223457336 (...  [region runs per call 1.0 -> 1.0]
+  parameter_replaced  same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  load_state_dict     DIFFERS at call 1: result element (0, 0): 0.5438827276229858 where the program as written gives 0.543520450592041 (d...  [region runs per call 1.0 -> 1.0]
+  requires_grad_off   same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  buffer_replaced     not applicable: the model has no buffer
+  forward_hook        same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  forward_pre_hook    same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  modules_swapped     not applicable: no two sibling submodules of one class with state of equal shapes
+  module_replaced     not applicable: the model has no submodule with parameters
+  train_eval          same  [region runs per call 1.0 -> 1.0]
+  half_float          same  [region runs per call 1.0 -> 1.0]
+  batch_size          same; as written: 1 of 8 calls  [region runs per call 1.0 -> 0.9]
+  length              not applicable: the program as written raises under it (RuntimeError: mm: mat1 and mat2 shapes cannot be multiplied (4x4 and 8x8))
+  non_contiguous      same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  input_overwritten   same  [region runs per call 1.0 -> 1.0]
+  integer_input       not applicable: the program as written raises under it (RuntimeError: expected m1 and m2 to have the same dtype, but got: long int != float)
+  no_grad             same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  inference_mode      same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  autocast            same; as written: 8 of 8 calls  [region runs per call 1.0 -> 0.0]
+  second_function     same  [region runs per call 1.0 -> 1.0]
+  gc_between          same  [region runs per call 1.0 -> 1.0]
+  back_to_back        same  [region runs per call 1.0 -> 1.0]
+WRONG: right under 15 of 18 changes (5 not applicable); the first difference: weight_in_place, call 1: result element (0, 0): 0.5438827276229858 where the program as written gives 0.5431947112083435 (differs by 0.000688)
+ok: False; changes on the standard list: 23
+differs under: ['weight_in_place', 'weight_data', 'load_state_dict']
+the weights and their version counters are as they were: True
+~ the check took 2.2 s
+=== check hook
+torch.vm.check: step against the program as written (step), 8 call(s) per change; compared bit for bit (its list lowers nothing)
+warm-up: 7 call(s) of the compiled function
+  nothing changed     same  [region runs per call 1.0]
+  forward_hook        same; as written: 3 of 8 calls  [region runs per call 1.0 -> 0.6]
+RIGHT under 1 of 1 changes
+ok: True; changes on the standard list: 23
+differs under: []
+the weights and their version counters are as they were: True
+~ the check took 1.0 s
+=== lower_bind
+call 0: no region yet
+call 1: no region yet
+call 2: no region yet
+inputs of the graph: [('arg0_1', 'input'), ('const_0', 'weight'), ('const_1', 'weight')]
+call 3: bind(2 weights)
+call 4: call(1 input)
+call 5: call(1 input)
+call 6: call(1 input)  <- net.w.add_(1) before this call
+call 7: call(1 input)
+call 8: call(1 input)
+call 9: bind(2 weights), call(1 input)  <- net.w.data = ... before this call
+call 10: call(1 input)
+call 11: call(1 input)
+=== segments
+vm.passes.InductorSegments: lowered in pieces: 94 nodes in 8 pieces of 3 kinds (6 of them one block of 15 nodes): 3 compiled now, 0 remembered; 32 kernel calls, where the code for the whole graph makes 28
+its pieces: 3 compiled, 0 remembered; graphs lowered in pieces 1, whole 0
+calls 13 to 24: equal to vm.passes.Inductor bit for bit: 12 of 12; within 1e-4 of eager: 12 of 12
+the layers' caches and counters after 24 calls are the whole lowering's: True and their version counters moved alike over calls 13 to 24: True
+~ the call that built the region: vm.passes.Inductor 3.18 s, vm.passes.InductorSegments 1.62 s (it compiled the whole graph too, for the count)
+a second stack of six other layers: lowered in pieces: 94 nodes in 8 pieces of 3 kinds (6 of them one block of 15 nodes): 0 compiled now, 3 remembered; 32 kernel calls
+its pieces: 0 compiled, 3 remembered
+layers that differ: lowered whole, as vm.passes.Inductor lowers it: no block is repeated 2 times in a row
+=== cfg_pass look
+cfg of small: Cfg(small: 3 blocks, 0 spans)
+  bb0 (lines 32-34, 9 instrs, -> [1, 2]): seen True, ends in branch, 0 instruction(s) not movable
+  bb1 (lines 35-35, 4 instrs, -> [2]): seen True, ends in jump, 0 instruction(s) not movable
+  bb2 (lines 36-36, 1 instrs, -> []): seen True, ends in return, 0 instruction(s) not movable
+  call %7 = call TensorBase.sin  (line 33): movable True; why opaque: None
+  the engine's spans: []
+too small   small:bb1 lines 32-34: 1 op, fewer than 2
+too small   small:bb4 lines 35-35: 1 op, fewer than 2
+cfg notes: []
+=== cfg_pass blocks
+region      small:span bb0: 2 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+cfg notes: ['small: ask: merge_blocks bb0 -> return']
+=== cfg_pass across
+cfg of step: Cfg(step: 1 blocks, 0 spans)
+  bb0 (lines 41-44, 35 instrs, -> []): seen True, ends in return, 1 instruction(s) not movable
+  call %7 = call TensorBase.sin  (line 42): movable True; why opaque: None
+  call %13 = call TensorBase.cos  (line 42): movable True; why opaque: None
+  call %19 = call TensorBase.tanh  (line 42): movable True; why opaque: None
+  call %23 = call note  (line 43): movable False; why opaque: %23 Call { argc: 1, kw_names: None } -> __main__.note (own): %5 StoreAttr(1) writes
+  call %30 = call TensorBase.relu  (line 44): movable True; why opaque: None
+  call %35 = call TensorBase.sigmoid  (line 44): movable True; why opaque: None
+  the engine's spans: []
+the store was made, with that call's value, on 9 of 9 calls
+region      step:bb1 lines 41-44: 10 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+step:bb1 lines 41-44: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8]]
+  version v1  [traced graph]  hits 5
+    def forward(self, in0):
+        sin_default = torch.ops.aten.sin.default(in0);  in0 = None
+        mul_tensor = torch.ops.aten.mul.Tensor(sin_default, 2);  sin_default = None
+        cos_default = torch.ops.aten.cos.default(mul_tensor);  mul_tensor = None
+        add_tensor = torch.ops.aten.add.Tensor(cos_default, 1, alpha = 1);  cos_default = None
+        tanh_default = torch.ops.aten.tanh.default(add_tensor);  add_tensor = None
+        opaque_note_0 = torch._rust_inductor.opaque_note_0(tanh_default);  opaque_note_0 = None
+        mul_tensor_1 = torch.ops.aten.mul.Tensor(tanh_default, 3)
+        relu_default = torch.ops.aten.relu.default(mul_tensor_1);  mul_tensor_1 = None
+        sigmoid_default = torch.ops.aten.sigmoid.default(tanh_default);  tanh_default = None
+        add_tensor_1 = torch.ops.aten.add.Tensor(relu_default, sigmoid_default, alpha = 1);  relu_default = sigmoid_default = None
+        return (add_tensor_1,)
+cfg notes: ['step: keep_note: merge_across %23 = call note  (line 43)']
+=== merge_across_limits object_arg
+object_arg:
+  refused object_arg:bb1 lines 46-49: 0 ops, 0 variant(s), 0 runs, misses {}, why it holds a call that a pass merged into it to be run as it is, and the call is handed a Box
+=== merge_across_limits readback
+readback:
+  region readback:bb1 lines 51-54: 11 ops, 2 variant(s), 0 runs, misses {'read: a namespace or a container': 1}, why None
+=== merge_across_limits inductor
+inductor:
+  refused inductor:bb1 lines 56-59: 0 ops, 0 variant(s), 0 runs, misses {}, why its graph calls opaque('note'), which is no operator, and what a lowering makes has its tensors' own elements
+=== skip_elide plain
+plain:
+region      f:bb1 lines 33-34: 9 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+=== skip_elide skip
+skip:
+region      f:bb3 lines 34-34: 4 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+not movable f line 34: %6 Call { argc: 1, kw_names: None } called <function body at 0x7f7e0f6305e0>
+=== skip_elide elide
+elide:
+region      f:bb1 lines 33-34: 9 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+=== rewrite_stores original
+original: 0 of 40 calls differ from the model's own forward (results and stores)
+region      CellHead.locate:bb3 lines 50-54: 7 ops, 1 inputs, 0 constants, 2 variant(s), 30 runs
+region      CellHead.forward:bb7 lines 62-65: 11 ops, 1 inputs, 2 constants, 32 variant(s), 0 runs misses {'read: a namespace or a container': 240}
+too small   CellNet.forward:bb1 lines 82-84: 3 ops, fewer than 4
+too small   CellNet.forward:bb7 lines 84-86: 3 ops, fewer than 4
+too small   CellHead.forward:bb3 lines 58-60: 3 ops, fewer than 4
+too small   CellNet.forward:bb26 lines 89-90: 1 op, fewer than 2
+not movable <lambda> line 142: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 85: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 86: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellNet.forward line 86: %41 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+not movable CellHead.forward line 57: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+not movable CellHead.locate line 49: %16 StoreAttr(1) writes
+not movable CellHead.locate line 49: %18 StoreAttr(2) writes
+not movable CellHead.locate line 54: %71 StoreAttr(10) writes
+not movable CellHead.forward line 58: ... h.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+=== rewrite_stores rewritten
+rewritten: 0 of 40 calls differ from the model's own forward (results and stores)
+region      _make.<locals>.call:bb8 lines 78-80: 48 ops, 1 inputs, 21 constants, 1 variant(s), 15 runs
+too small   _make.<locals>.call:bb3 lines 77-77: 1 op, fewer than 2
+not movable _make.<locals>.call line 81: %42 StoreAttr(5) writes
+not movable _make.<locals>.call line 81: %44 StoreAttr(6) writes
+not movable _make.<locals>.call line 82: %47 StoreAttr(7) writes
+not movable _net line 68: %85 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== rewrite_stores probes
+uncompiled forward, probes that failed: []
+probes: 0 of 40 calls differ from the model's own forward (results and stores)
+compiled forward, probes that failed: []
+region      _make.<locals>.call:bb8 lines 78-80: 48 ops, 1 inputs, 21 constants, 5 variant(s), 18 runs misses {'read: a class': 5, 'read: a namespace or a container': 9}
+too small   _make.<locals>.call:bb3 lines 77-77: 1 op, fewer than 2
+not movable _make.<locals>.call line 81: %42 StoreAttr(5) writes
+not movable _make.<locals>.call line 81: %44 StoreAttr(6) writes
+not movable _make.<locals>.call line 82: %47 StoreAttr(7) writes
+not movable _net line 68: %85 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== rewrites lru_cache before
+lru_cache before: 0 of 12 calls differ from eager
+region      body:bb1 lines 26-27: 5 ops, 1 inputs, 0 constants, 1 variant(s), 7 runs
+region      tail:bb1 lines 29-30: 4 ops, 1 inputs, 0 constants, 1 variant(s), 7 runs
+refused     lru_cache_before:bb1 lines 37-39: an output is a _lru_cache_wrapper
+too small   lru_cache_before:bb3 lines 39-39: 1 op, fewer than 2
+not movable lru_cache_before line 39: %15 Call { argc: 1, kw_names: None } called a function behind functools.lru_cache, whose cache no region checks
+=== rewrites lru_cache after
+lru_cache after: 0 of 12 calls differ from eager
+region      lru_cache_after:bb1 lines 46-48: 12 ops, 1 inputs, 0 constants, 1 variant(s), 8 runs
+=== rewrites own_list before
+own_list before: 0 of 12 calls differ from eager
+region      own_list_before:bb1 lines 59-60: 26 ops, 1 inputs, 0 constants, 1 variant(s), 8 runs
+not movable layers line 55: %33 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== append_list lost
+lost: every call equals eager
+region      lost:bb3 lines 36-36: 4 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+refused     lost:bb1 lines 33-35: its outputs share a container
+not movable lost line 35: %12 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+not movable lost line 36: %20 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== append_list raises
+raises: every call equals eager
+region      raises:bb3 lines 42-42: 4 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+refused     raises:bb1 lines 39-41: its outputs share a container
+too small   raises:bb5 lines 43-43: 1 op, fewer than 2
+not movable raises line 41: %12 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+not movable raises line 42: %20 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== append_list ok_literal
+ok_literal: every call equals eager
+region      ok_literal:bb1 lines 45-46: 9 ops, 1 inputs, 0 constants, 1 variant(s), 5 runs
+=== append_list ok_loop
+ok_loop: every call equals eager
+too small   ok_loop:bb7 lines 51-51: 1 op, fewer than 2
+not movable ok_loop line 51: %23 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== append_list lost stock
+lost: every call equals eager
+region      lost:bb3 lines 36-36: 4 ops, 1 inputs, 0 constants, 1 variant(s), 15 runs
+refused     lost:bb1 lines 33-35: its outputs share a container
+not movable lost line 35: %12 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+not movable lost line 36: %20 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+=== unseen_code branch
+branch: the store was made 7 time(s) on torch.vm, 7 time(s) in eager, over 10 calls
+refused     branch:bb1 lines 42-43: it runs line 39 of count, which no call before it ran, and which did more than compute when it was observed
+=== unseen_code vmap
+vmap: 0 of 10 calls differ from eager (largest difference 0)
+=== timeline original
+original: regions run per call: 2.0
+~ original: a call takes 1069 us (nine rounds: 1067 us to 1168 us, spread 10% of the median); eager 639 us
+~   inside regions 164 us; outside (Python between regions, entry checks) 905 us
+~   in the last call: a region of 7 graph nodes started 331 us after the call began and took 80 us
+~   in the last call: a region of 7 graph nodes started 778 us after the call began and took 79 us
+=== timeline rewritten
+rewritten: regions run per call: 1.0
+~ rewritten: a call takes 761 us (nine rounds: 756 us to 798 us, spread 6% of the median); eager 612 us
+~   inside regions 665 us; outside (Python between regions, entry checks) 96 us
+~   in the last call: a region of 53 graph nodes started 37 us after the call began and took 657 us
+=== autograd_stages
+the gradients of nine calls are eager's (rtol 1e-4)
+stages the pass was called on: ['forward', 'joint', 'forward_graph', 'backward']
+loss:bb1 lines 33-35: v0 = origin, plus 1 version(s); tried highest first
+  input_types: [f32[4, 8], f32[8, 8] const]
+  version v1  [stage]  hits 5
+  note: stage ran on the joint graph
+  note: stage ran on the forward_graph graph
+  note: stage ran on the backward graph
+=== training written
+written: the weights differ from the same step under eager bit for bit after 0 of 60 steps (largest difference 0); region runs per step 1.0; regions that ran (place, operators): [('sgd:bb63', 4)]
+refused     written:bb1 lines 49-51: an output is a local function Optimizer.zero_grad
+too small   written:bb7 lines 54-54: 1 op, fewer than 2
+not movable <lambda> line 118: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable written line 51: ... e_dynamo.<locals>.inner (own): %24 Call { argc: 3, kw_names: Some(4) } -> torch._dynamo.decorators.disable (own): ValueError: it is code of a compiler or of a function transform, which runs on CPython
+not movable written line 52: ... w_names: None } -> Tensor.backward (own): %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable written line 53: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+not movable written line 51: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable written line 52: ... : 0, kw_names: None } -> Tensor.backward: %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable written line 53: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+=== training split
+split: the weights differ from the same step under eager bit for bit after 0 of 60 steps (largest difference 0); region runs per step 2.0; regions that ran (place, operators): [('sgd:bb63', 4), ('loss_of:bb1', 4)]
+region      loss_of:bb1 lines 56-57: 4 ops, 2 inputs, 4 constants, 1 variant(s), 34 runs
+refused     split:bb1 lines 59-61: an output is a local function Optimizer.zero_grad
+too small   split:bb7 lines 64-64: 1 op, fewer than 2
+not movable <lambda> line 118: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable split line 61: ... e_dynamo.<locals>.inner (own): %24 Call { argc: 3, kw_names: Some(4) } -> torch._dynamo.decorators.disable (own): ValueError: it is code of a compiler or of a function transform, which runs on CPython
+not movable split line 62: ... w_names: None } -> Tensor.backward (own): %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable split line 63: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+not movable split line 61: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable split line 62: ... : 0, kw_names: None } -> Tensor.backward: %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable split line 63: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+=== training grads
+grads: the gradients through the region differ from eager's bit for bit on 0 of 60 calls; region runs per call 1.0; regions that ran (place, operators): [('<lambda>:bb1', 4)]
+region      <lambda>:bb1 lines 116-116: 4 ops, 2 inputs, 4 constants, 1 variant(s), 35 runs
+=== training split_fast
+split_fast: the weights differ from the same step under eager bit for bit after 34 of 60 steps (largest difference 2.98e-08); region runs per step 1.0; regions that ran (place, operators): [('loss_of:bb1', 4)]
+region      loss_of:bb1 lines 56-57: 4 ops, 2 inputs, 4 constants, 1 variant(s), 34 runs notes ['Inductor() ran on the forward_graph graph', 'Inductor() ran on the backward graph']
+refused     split:bb1 lines 59-61: an output is a local function Optimizer.zero_grad
+too small   split:bb7 lines 64-64: 1 op, fewer than 2
+not movable <lambda> line 118: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable split line 61: ... e_dynamo.<locals>.inner (own): %24 Call { argc: 3, kw_names: Some(4) } -> torch._dynamo.decorators.disable (own): ValueError: it is code of a compiler or of a function transform, which runs on CPython
+not movable split line 62: ... w_names: None } -> Tensor.backward (own): %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable split line 63: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+not movable split line 61: ... s: None } -> _disable_dynamo.<locals>.inner: %34 Bytecode { opcode: 142, arg: 1 } -> DisableContext.__call__.<locals>._fn: %6 Call { argc: 1, kw_names: None } called <built-in function set_eval_frame>
+not movable split line 62: ... : 0, kw_names: None } -> Tensor.backward: %42 Call { argc: 6, kw_names: Some(4) } -> backward: %117 Call { argc: 0, kw_names: None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+not movable split line 63: ... ode: 25, arg: 0 } entered typing._tp_cache.<locals>.decorator.<locals>.inner indirectly: %11 Bytecode { opcode: 142, arg: 1 } called a function behind functools.lru_cache, whose cache no region checks
+=== training autograd_grad
+autograd_grad: the weights differ from the same step under eager bit for bit after 0 of 60 steps (largest difference 0); region runs per step 1.0; regions that ran (place, operators): [('autograd_grad:bb1', 4)]
+region      autograd_grad:bb1 lines 66-68: 4 ops, 2 inputs, 4 constants, 1 variant(s), 33 runs
+refused     autograd_grad:bb5 lines 70-71: ... enabled.__init__ with another mode than the thread has: a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of a region of this code from now on
+too small   autograd_grad:bb11 lines 71-72: 2 ops, fewer than 4
+refused     autograd_grad:bb15 lines 70-73: ... enabled.__init__ with another mode than the thread has: a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of a region of this code from now on
+refused     autograd_grad:bb5 lines 70-70: an output is a no_grad
+too small   autograd_grad:bb13 lines 71-72: 2 ops, fewer than 4
+too small   autograd_grad:bb17 lines 73-73: 1 op, fewer than 2
+not movable <lambda> line 118: ... .Module._named_members (own): %15 Call { argc: 2, kw_names: Some(1) } -> torch.nn.modules.module.Module.named_modules (own): %20 Call { argc: 1, kw_names: None } called <method 'add' of 'set' objects>
+not movable autograd_grad line 68: ... .Module._named_members (own): %15 Call { argc: 2, kw_names: Some(1) } -> torch.nn.modules.module.Module.named_modules (own): %20 Call { argc: 1, kw_names: None } called <method 'add' of 'set' objects>
+not movable autograd_grad line 68: ... .Module._named_members (own): %15 Call { argc: 2, kw_names: Some(1) } -> torch.nn.modules.module.Module.named_modules (own): %20 Call { argc: 1, kw_names: None } called <method 'add' of 'set' objects>
+not movable autograd_grad line 69: %24 Call { argc: 2, kw_names: None } -> grad (own): %125 Call { argc: 0, kw_names: None } entered torch.autograd.grad.<locals>.<genexpr> but has no clone
+not movable autograd_grad line 69: %24 Call { argc: 2, kw_names: None } -> grad: %125 Call { argc: 0, kw_names: None } entered torch.autograd.grad.<locals>.<genexpr> but has no clone
+not movable autograd_grad line 70: %28 Call { argc: 0, kw_names: None } entered torch.autograd.grad_mode.no_grad.__init__ indirectly: %20 StoreAttr(5) writes
+not movable autograd_grad line 70: ... ndirectly: %11 Call { argc: 1, kw_names: None } entered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+not movable autograd_grad line 70: ... d.__exit__: %7 Call { argc: 1, kw_names: None } entered torch.autograd.grad_mode.set_grad_enabled.__init__ indirectly: %17 Call { argc: 1, kw_names: None } called <built-in function _set_grad_enabled>
+=== training manual
+manual: the weights differ from the same step under eager bit for bit after 0 of 60 steps (largest difference 0); region runs per step 1.0; regions that ran (place, operators): [('manual:bb1', 40)]
+region      manual:bb1 lines 79-98: 40 ops, 2 inputs, 4 constants, 1 variant(s), 35 runs
+not movable <lambda> line 118: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+not movable manual line 78: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+not movable manual line 78: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+=== training manual_fast
+manual_fast: the weights differ from the same step under eager bit for bit after 35 of 60 steps (largest difference 2.98e-08); region runs per step 1.0; regions that ran (place, operators): [('manual:bb1', 40)]
+region      manual:bb1 lines 79-98: 40 ops, 2 inputs, 4 constants, 1 variant(s), 35 runs
+not movable <lambda> line 118: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+not movable manual line 78: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+not movable manual line 78: ...  torch.nn.modules.container.Sequential.__getitem__ indirectly: %36 Call { argc: 2, kw_names: None } -> Sequential._get_item_by_idx: %31 Call { argc: 1, kw_names: None } called <built-in function next>
+=== opaque fsdp_wrapped
+fsdp_wrapped: one step dispatches 140 operators under eager (below the composite ones); in regions that ran: 0 as the step calls them (a composite one counted once), region runs per step 0
+  the loss differs from the wrapped model's under eager, bit for bit, on 0 of 60 steps; largest difference of a weight after them: 0
+  rows that end regions, by the class or function they are in: {'FSDPParamGroup': 59, 'FSDPState': 25, 'Signature': 15, 'backward': 10, 'Tensor': 9, 'Optimizer': 9, 'SGD': 9, '_use_grad_for_differentiable': 8}
+    FSDPParamGroup: 6 x ... taking its items advances it)
+    FSDPParamGroup: 5 x ... it looks up and calls __enter__ or __exit__ of an object whose class is not one of the listed context managers
+    FSDPParamGroup: 5 x ... %42 LoadMethod(13) has for an operand a torch._C._distributed_c10d.ProcessGroup (not shown to be only read)
+    FSDPState: 6 x ... taking its items advances it)
+    FSDPState: 5 x ... None } called <built-in function next>
+    FSDPState: 4 x ... it looks up and calls __enter__ or __exit__ of an object whose class is not one of the listed context managers
+    Signature: 3 x ... None } called <method 'values' of 'mappingproxy' objects>
+    Signature: 2 x ... what it gives is which object its operand is, and the region is not found by that object
+    Signature: 2 x ... taking its items advances it)
+=== opaque fsdp_plain
+fsdp_plain: one step dispatches 86 operators under eager (below the composite ones); in regions that ran: 6 as the step calls them (a composite one counted once), region runs per step 1.0
+  in regions of loss_of: 6 operators per step
+  the loss differs from the wrapped model's under eager, bit for bit, on 0 of 60 steps; largest difference of a weight after them: 0
+  the gradient the optimizer is given against the wrapped model's: largest difference 0
+  rows that end regions, by the class or function they are in: {'PlainShards': 20, 'plain_step': 11, 'backward': 10, 'Optimizer': 10, 'SGD': 9, '_use_grad_for_differentiable': 8, 'all_gather_single': 8, 'record_function': 7}
+    PlainShards: 8 x ... %9 Compare(2) has for an operand a torch._C._distributed_c10d.ProcessGroup (not shown to be only read)
+    PlainShards: 2 x ... None } called <built-in function _set_grad_enabled>
+    PlainShards: 1 x ... a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of
+    plain_step: 2 x ... %9 Compare(2) has for an operand a torch._C._distributed_c10d.ProcessGroup (not shown to be only read)
+    plain_step: 2 x ... None } called <built-in function set_eval_frame>
+    plain_step: 2 x ... None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+    backward: 2 x ... None } entered torch.autograd.backward.<locals>.<genexpr> but has no clone
+    backward: 2 x ... its code is unknown
+    backward: 2 x ... None } called <built-in function copy_context>
+=== hinted diagnose
+too small step:bb6 lines 43-43: 1 op, fewer than 2
+    hint: nothing. If EVERY layer is too small and there is no region above: the look was too early (40 calls on the stock schedule); `cfg.merge_blocks` if it must be a region
+    see:  section 1
+refused step:bb9 lines 44-46: it stores into something that outlives it (line 45: %52 StoreAttr(10)), so it runs as it is
+    hint: `passes=(vm.passes.Effects(), *vm.FAST)`: every region carries its writes and makes them again after its graph; or `cfg.take_write` for one write; or a forward that stores nothing
+    see:  section 1, case A; section 6, rule 2
+not movable step line 40: %9 Call { argc: 1, kw_names: Some(2) } called <built-in function print>
+    hint: `pure_calls={"pure": (f,)}` if it only computes; else nothing
+    see:  section 1
+not movable step line 42: %31 ToBool ran aten::is_nonzero, which reads a tensor's value
+    hint: nothing for one read; in a loop keep the state in tensors and read once every K steps
+    see:  section 3, a loop driver
+vm.explain prints the hints too: True
+=== hinted stores
+too small CellNet.forward:bb1 lines 82-84: 3 ops, fewer than 4
+    hint: nothing. If EVERY layer is too small and there is no region above: the look was too early (40 calls on the stock schedule); `cfg.merge_blocks` if it must be a region
+    see:  section 1
+region CellHead.forward:bb7 lines 62-65: 32 variant(s), 0 runs, misses {'read: a namespace or a container': 240}
+    hint: compute that value into a local (a rewrite), or let the region carry the store: `vm.passes.Effects()` in front of the list
+    see:  section 1, case A; section 7
+not movable <lambda> line 57: ... tered torch.nn.parameter._ParameterMeta.__instancecheck__ indirectly: %28 Call { argc: 1, kw_names: None } called <method '__instancecheck__' of 'type' objects>
+    hint: `passes=(vm.passes.Effects(), *vm.FAST)`: every region carries its writes and makes them again after its graph; or `cfg.take_write` for one write; or a forward that stores nothing
+    see:  section 1, case A; section 6, rule 2
+not movable CellNet.forward line 86: %41 Call { argc: 1, kw_names: None } called <method 'append' of 'list' objects>
+    hint: nothing if a caller holds the region (look at the regions' lines)
+    see:  reference rewrites (what not to rewrite)
+vm.explain prints the hints too: True
+=== profile default
+effects default under TORCH_VM_PROF: files ['prof.json', 'prof.md']
+NEXT: 38 of 52 operators per call run outside regions -> `passes=(vm.passes.Effects(), *vm.FAST)` (C1; skill section 1, case A)
+## 1. The step: call (effects.py:38), passes (*vm.DEFAULT_PASSES); 60 calls, calls 40 to 59 measured
+per call: 2 region runs, 0.2 traces, 31.7 misses
+operators per call: 52 as written; 14 in regions that ran (27%); as dispatched, below the composite operators: 57
+~ host time inside regions: 371 us per call (their checks 29.7, their calls 230, entries turned away 111); outside regions: 19,874 us (the calls' mean time less
+~ host: 130 us a run (checks 14.9, call 115); 260 us per call
+operators as written: the records of the operator log of call 2, the unit of a region's `ops` (a composite operator is one); calls 1 to 2 ran as written under
+## 6. Against the last report: none at this path
+=== profile move
+effects default under TORCH_VM_PROF: files ['prof.json', 'prof.md']
+NEXT: 38 of 52 operators per call run outside regions -> `passes=(vm.passes.Effects(), *vm.FAST)` (C1; skill section 1, case A)
+## 1. The step: call (effects.py:38), passes (*vm.DEFAULT_PASSES); 60 calls, calls 40 to 59 measured
+per call: 2 region runs, 0.2 traces, 31.7 misses
+operators per call: 52 as written; 14 in regions that ran (27%); as dispatched, below the composite operators: 57
+~ host time inside regions: 389 us per call (their checks 31.9, their calls 237, entries turned away 120); outside regions: 21,664 us (the calls' mean time less
+~ host: 135 us a run (checks 16.0, call 119); 269 us per call
+operators as written: the records of the operator log of call 2, the unit of a region's `ops` (a composite operator is one); calls 1 to 2 ran as written under
+## 6. Against the last report: none at this path
+effects effects under TORCH_VM_PROF: files ['prof.json', 'prof.md', 'prof.md.prev.json']
+~ NEXT: the entry of R8 costs the host 20,377 us of the step's 20,410 us (a run: checks 29.4 us, call 20,348 us) -> TORCH_VM_PROF_KERNELS=3 on the same start: the kernels inside the call, by their time in the step (R8; skill section 2)
+## 1. The step: call (effects.py:38), passes (Effects, *vm.DEFAULT_PASSES); 60 calls, calls 40 to 59 measured
+per call: 1 region runs, 0 traces, 0 misses
+operators per call: 52 as written; 52 in regions that ran (100%); as dispatched, below the composite operators: 57
+~ host time inside regions: 20,377 us per call (their checks 29.4, their calls 20,348, entries turned away 0.0); outside regions: 33.2 us (the calls' mean time
+~ host: 20,377 us a run (checks 29.4, call 20,348); 20,377 us per call
+operators as written: the records of the operator log of call 2, the unit of a region's `ops` (a composite operator is one); calls 1 to 2 ran as written under
+## 6. Against the report before, at the same path
+~ time per call 21,670 -> 20,184 us (-7%); call to call 42,149 -> 41,003 us (-3%); host inside regions 389 -> 20,377 us (+5135%); host outside regions 21,664 -> 33.2 us (-100%)
+region runs per call 2 -> 1; traces 0.2 -> 0; misses 31.7 -> 0
+operators per call as written 52 -> 52; in regions that ran 14 -> 52; share in regions 27% -> 100%
+regions gained (1): R8 call:bb1+0 (52 operators)
+regions lost (2): R2 CellHead.forward:bb7+6 (11 operators); R3 CellHead.locate:bb3+4 (7 operators)
+cuts gone (6): C2 stale-read at _cellnet.py:62; C5 too-small at _cellnet.py:58; C1 store at _cellnet.py:49,54; C3 append at _cellnet.py:86; C4 too-small at _cellnet.py:82,84; C6 too-small at _cellnet.py:29
+cuts new: none
+=== profile kernels
+profile step under TORCH_VM_PROF: files ['prof.json', 'prof.md']
+~ NEXT: the entry of R1 costs the host 3,835 us of the step's 3,852 us (a run: checks 11.4 us, call 3,823 us) -> TORCH_VM_PROF_KERNELS=3 on the same start: the kernels inside the call, by their time in the step (R1; skill section 2)
+## 1. The step: _step.<locals>.product (profile.py:48), passes vm.DEFAULT_PASSES (none named); 60 calls, calls 40 to 59 measured
+per call: 1 region runs, 0 traces, 0 misses
+operators per call: 6 as written; 6 in regions that ran (100%)
+~ host time inside regions: 3,835 us per call (their checks 11.4, their calls 3,823, entries turned away 0.0); outside regions: 17.4 us (the calls' mean time
+~ host: 3,835 us a run (checks 11.4, call 3,823); 3,835 us per call
+operators as written: the records of the operator log of call 2, the unit of a region's `ops` (a composite operator is one); calls 1 to 2 ran as written under
+## 6. Against the last report: none at this path
+profile step under TORCH_VM_PROF and TORCH_VM_PROF_KERNELS=3: files ['prof.json', 'prof.md', 'prof.md.prev.json']
+~ NEXT: kernel aten::mm in R1: 1 launch, 2,531 us a run, 61% of the kernels' time (self CPU time by operator; 3 timed runs; their sum 4,156 us fits the call's 3,827 us) -> a kernel of your own for it, tried on this region with vm.trial (R1; skill sections 3 and 4)
+## 1. The step: _step.<locals>.product (profile.py:48), passes vm.DEFAULT_PASSES (none named); 60 calls, calls 40 to 59 measured
+per call: 1 region runs, 0 traces, 0 misses
+operators per call: 6 as written; 6 in regions that ran (100%)
+~ host time inside regions: 3,838 us per call (their checks 11.4, their calls 3,827, entries turned away 0.0); outside regions: 17.7 us (the calls' mean time
+~ host: 3,838 us a run (checks 11.4, call 3,827); 3,838 us per call
+kernels (self CPU time by operator; 3 runs), the largest first: aten::mm
+~ kernels (self CPU time by operator; 3 runs; 4,156 us a run): aten::mm 2,531 us 61% in 1 launch; aten::tanh 762 us 18% in 1 launch; aten::mul 386 us 9% in 1
+operators as written: the records of the operator log of call 2, the unit of a region's `ops` (a composite operator is one); calls 1 to 2 ran as written under
+## 6. Against the report before, at the same path
+KERNEL TIMING IN ONE OF THE TWO ONLY (this report: TORCH_VM_PROF_KERNELS): on the CPU the times of the two starts compare (the timed runs are not among the measured calls)
+~ time per call 3,846 -> 3,847 us (+0%); call to call 3,854 -> 3,859 us (+0%); host inside regions 3,835 -> 3,838 us (+0%); host outside regions 17.4 -> 17.7 us (+1%)
+region runs per call 1 -> 1; traces 0 -> 0; misses 0 -> 0
+operators per call as written 6 -> 6; in regions that ran 6 -> 6; share in regions 100% -> 100%
+~ R1 host a run: checks 11.4 -> 11.4 us, call 3,823 -> 3,827 us
+regions gained, regions lost, cuts gone, cuts new: none
+=== library_decode recipe
+passes: split, pin_calls, use_aten, lift_guard, pure_calls, spans, regions, bypass_cold, fuse_cache_attention, fuse_skinny_linear, fuse_attention_step, fuse_layer_products, fuse_counters, static_parameters, one_cuda_graph
+the default list: region runs in the last call: 1; calls further from eager than vm.tolerance: 0 of 40
+the recipe: region runs in the last call: 1; calls further from eager than vm.tolerance: 0 of 40
+explain: 2 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 2 attention(s) are one launch of cache_attention each
+explain: 8 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 15 product(s) are 9 launch(es) of multi_linear
+explain: 2 attention(s) with their cache writes, normalizations and rotations are one launch of attention_step each
+explain: of 9 product launch(es): 2 also compute silu(a) * b, 4 scale their rows by a normalization whose squares the product in front of it leaves (linear_residual), 0 normalize in front, 0 add a residual; 1 stay multi_linear
+explain: 2 counter(s) advance in one launch of increment_ per 32
+explain: the region goes to vm.passes.Inductor with CUDA graphs, not to one bound CUDA graph: an input is no CUDA tensor
+passes(max_rows=9): max_rows=9: max_rows is a whole number from 1 to 8
+=== library_decode plain_lm
+needs(model): []
+as written: region runs in the last call: 1; calls further from eager than vm.tolerance: 0 of 40
+plain: region runs in the last call: 1; calls further from eager than vm.tolerance: 0 of 40
+needs(a GPT-2): GPT2LMHeadModel has no decoder at `.model` (the function is for the pattern XForCausalLM -> XModel -> decoder layers)
+needs(a GPT-2): its decoder (GPT2Model) has no module `embed_tokens` (the function calls embed_tokens, every module of layers and norm, and reads the frequencies of rotary_emb)
+needs(a GPT-2): its decoder (GPT2Model) has no module `layers` (the function calls embed_tokens, every module of layers and norm, and reads the frequencies of rotary_emb)
+needs(a GPT-2): its decoder (GPT2Model) has no module `norm` (the function calls embed_tokens, every module of layers and norm, and reads the frequencies of rotary_emb)
+needs(a GPT-2): its decoder (GPT2Model) has no module `rotary_emb` (the function calls embed_tokens, every module of layers and norm, and reads the frequencies of rotary_emb)
+=== library_decode cache_attention
+passes: DEEP, then fuse_cache_attention(loads=4, threads=512, share_mask=True, fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 2 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 2 attention(s) are one launch of cache_attention each
+the library's operators in the region's graph: cache_attention 2
+=== library_decode skinny_linear
+passes: DEEP, then fuse_skinny_linear(max_rows=8, group=4, alone_up_to=4096, warps=2048, fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 8 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 15 product(s) are 9 launch(es) of multi_linear
+the library's operators in the region's graph: multi_linear 9
+=== library_decode attention_step
+passes: DEEP, then fuse_cache_attention(loads=4, threads=512, share_mask=True, fallback=True), fuse_attention_step(loads=4, block_warps=16, head_dims=(16,), fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 2 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 2 attention(s) are one launch of cache_attention each
+explain: 2 attention(s) with their cache writes, normalizations and rotations are one launch of attention_step each
+the library's operators in the region's graph: attention_step 2
+=== library_decode layer_products
+passes: DEEP, then fuse_skinny_linear(max_rows=8, group=4, alone_up_to=4096, warps=2048, fallback=True), fuse_layer_products(swiglu=True, split_norm=True, fuse_norm=False, fuse_residual=False, at_once=16, warps=2048, fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 8 kernel(s) are compared with the operators they stand for on tensors of the traced shapes that the pass makes itself, and not on the traced run's own values, which cannot be computed a second time (it depends on what the input const_1 held before the graph wrote to it in place: the traced run's write is in const_1 by now); torch.vm.trial proves them on the program's calls
+explain: 15 product(s) are 9 launch(es) of multi_linear
+explain: of 9 product launch(es): 2 also compute silu(a) * b, 4 scale their rows by a normalization whose squares the product in front of it leaves (linear_residual), 0 normalize in front, 0 add a residual; 1 stay multi_linear
+the library's operators in the region's graph: multi_linear 1, fused_linear 4, linear_residual 4
+=== library_decode counters
+passes: DEEP, then fuse_counters(at_least=2, fallback=True)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: 2 counter(s) advance in one launch of increment_ per 32
+the library's operators in the region's graph: increment_ 1
+=== library_decode one_cuda_graph
+passes: DEEP, then static_parameters, one_cuda_graph({}, sightings=3, places=8)
+40 calls; region runs in the last call: 1
+calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
+explain: the region goes to vm.passes.Inductor with CUDA graphs, not to one bound CUDA graph: an input is no CUDA tensor
+=== library_catalog page
+the catalogue: 44 entries under 7 needs
+  the model's own code as the engine can capture it: 5
+  a loop on the device: 3
+  a lowering: 6
+  kernels for a regime: 14
+  what to try first: 8
+  a kernel nobody wrote yet: 6
+  the device's constants: 2
+the page: 59 lines, the longest 150 wide (one screen: at most 70 by 150)
+python -m torch.vm library prints the page of this build's entries: True
+the table that ships is what the library's modules list: True
+every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 142 of 142
+entries whose example is a run of python -m torch.vm.examples: 44 of 44
+=== library_catalog as_written
+as_written() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
+the names of vm.FAST: True
+as_written(stores=True, lower=False, regions=..., pure_calls=1) = ['effects', 'split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold']
+12 calls: differ from eager 0; region runs per call 1.0
+=== library_catalog convolution_inference
+convolution_inference() = ['effects', 'split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'cascade_pools', 'fuse_convolutions', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
+stores=True, lower=False, on the CPU: 12 calls, differ from eager (results and the grid the head keeps) 0; region runs per call 1.0
+  note: fuse_convolutions (forward): the graph is left as it is: no convolution of it is on CUDA, and the kernel is cuDNN's
+  max pools in the region's graph: 6 (the model has 3)
+stores=False, lower=False, on the CPU: 12 calls, differ from eager (results and the grid the head keeps) 0; region runs per call 0.0
+=== library_catalog decode_step
+decode_step() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'fuse_cache_attention', 'fuse_skinny_linear', 'fuse_attention_step', 'fuse_layer_products', 'fuse_counters', 'static_parameters', 'one_cuda_graph']
+the list of torch.vm.library.decode_step.passes(): True
+decode_step(fallback=True, head_dims=(16,), max_rows=4, regions=...): fuse_skinny_linear(max_rows=4, group=4, alone_up_to=4096, warps=2048, fallback=True); regions at call 8
+an unknown keyword: TypeError: decode_step.passes has no keyword no_such_knob
+on the CPU, every kernel's fallback: 40 steps, further from eager than vm.tolerance 0; region runs in the last call 1
+  2 attention(s) with their cache writes, normalizations and rotations are one launch of attention_step each
+  15 product(s) are 9 launch(es) of multi_linear
+=== library_catalog greedy_decode
+greedy_decode() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'rows.Kernels(linear=True, vocab=True, attention=True, max_rows=16, min_columns=256)', 'split_addmm', 'row_times_matrix', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
+the list of torch.vm.library.greedy_decode.passes(): True
+greedy_decode(running_rows=None, lower=None, regions=...) = ['split_addmm', 'row_times_matrix'] behind the engine's passes; regions at call 3
+a value a keyword does not have: ValueError: lower is 'inductor' or None; got 'other'
+=== library_catalog kernels
+behind the engine's passes: ['fuse_attention', 'fuse_linears']
+on the CPU: 15 steps, differ from eager (logits and the cache) 0; region runs per call 1.0
+  note: fuse_attention (forward): the graph is left as it is: no attention of it is on CUDA, and the kernel is a CUDA kernel
+  note: fuse_linears (forward): the graph is left as it is: no product of it is on CUDA, and the kernel is a CUDA kernel
+=== library_catalog suggest
+a detector: try first: torch.vm.library.presets.convolution_inference(): 3 convolution(s) and 2 batch norm(s)
+a decode step: try first: torch.vm.library.presets.decode_step(): its forward takes a cache (`cache`) and its modules have an embedding
+a function over two Linear layers: none: start as written (torch.vm.library.presets.as_written()): no preset for its modules (Linear, Sequential, Tanh)
+the profile's lookup: cuts ['store'], kernels [] -> None
+the profile's lookup: cuts [], kernels ['aten::cudnn_convolution'] -> convolution_inference
+the profile's lookup: cuts [], kernels ['aten::scaled_dot_product_attention'] -> decode_step
+the profile's lookup: cuts ['changing-size'], kernels [] -> greedy_decode
+with the piece in the pass list: None
+=== library_catalog numbers
+measured on cpu: entry.4, entry.100, entry.2000, kernel.1mb, kernel.8mb, kernel.64mb, alone.8mb, build.first, build.variant, profiler.operator, profiler.first
+rows with one sentence each: 11 of 11; rules among them: 2
+left out without a device: 3
+~ # torch.vm numbers: this machine, measured in 14 s: cpu, 36 thread(s) on 1 of 192 cores
+~ # KEY: the median of its runs (lowest to highest; the runs), then one sentence. As data: torch.vm.library.numbers()
+~ entry.4: checks 6.7 us, call 36.0 us, as written 11.8 us (35.8 to 37.6 us; call, over 5 batches of 40 runs)
+~     A region of 4 operators (the stock list's smallest) on cpu, per run: `checks` before the call, `call` up to the results; `as written`: the function uncompiled.
+~ entry.100: checks 7.1 us, call 521 us, as written 288 us (519 to 523 us; call, over 5 batches of 40 runs)
+~     A region of 100 operators on cpu, per run: `checks` before the call, `call` up to the results; `as written`: the function uncompiled.
+~ entry.2000: checks 23.4 us, call 10,251 us, as written 5,767 us (10,207 to 10,538 us; call, over 5 batches of 10 runs)
+~     A region of 2,000 operators on cpu, per run: `checks` before the call, `call` up to the results; `as written`: the function uncompiled.
+~ kernel.1mb: kernel 32.0 us (28.4 to 63.5 us; 30 runs)
+~     One product of 1 row with a float32 weight of 1 MB on cpu: the host's time of the call.
+~ kernel.8mb: kernel 178 us (175 to 189 us; 30 runs)
+~     One product of 1 row with a float32 weight of 8 MB on cpu: the host's time of the call.
+~ kernel.64mb: kernel 3,081 us (2,972 to 3,221 us; 30 runs)
+~     One product of 1 row with a float32 weight of 64 MB on cpu: the host's time of the call; at 1, 8 and 64 MB: 32.0, 22.2 and 48.1 us per MB.
+~ alone.8mb: alone 170 us, in a step 428 us (414 to 467 us; in a step; alone 168.3 to 210.3)
+~     RULE: a kernel timed alone is not its time in a step: the 8 MB product back to back, and behind a product that reads 64 MB of other weights (2.53 times).
+~ build.first: build 5.47 s (one call; a call behind it 928 us)
+~     One call traced a region of 5 operators and lowered it with vm.FAST on cpu: a process's first build, with an empty compile cache.
+~ build.variant: build 2.29 s (one call; 2 variants then, a call behind it 903 us)
+~     RULE: a compiled variant per size costs a build each: the same region traced and lowered again for 8 rows in the place of 4.
+~ profiler.operator: reads 0.6 us, costs 0.4 us (0.6 to 0.7 us; reads, 5 sessions of 160 operators)
+~     An operator on an empty tensor under PyTorch's profiler: what the profiler reads for it, and what it adds to the host's time per operator.
+~ profiler.first: session 1.0 ms (one session)
+~     The profiler's first session in a process, with nothing in it: paid once.
+~ left out: replay.N: a recorded CUDA graph's replay by its launches (this process has no CUDA device)
+~ left out: synchronize.idle, launch.small: the wait for a device (this process has no CUDA device)
+~ left out: kernel.Nmb as a device's time per launch: the rows above are the CPU's kernel (this process has no CUDA device)
+=== kit
+written: scale_kernel.py, scale_pass.py, scale_test.py, scale_trial.py
+a second kit of the same name: FileExistsError, nothing overwritten
+python scale_test.py: Ran 4 tests; OK (skipped=1)
+python scale_trial.py: candidate [scale_pass] (takes the execution over); the region runs [as built]
+python scale_trial.py: RIGHT, within 0.0001 of the largest magnitude (a pass recorded a replacement with that tolerance): 1 result(s) and 0 written tensor(s) per entry against the region's recorded operators; largest difference 0
+python scale_trial.py: KEPT: the region runs the candidate (trial.revert() takes it out)
+THE EXPRESSION of the fallback edited to x * a - b: 1 place
+python scale_trial.py: candidate [scale_pass] (runs the region's operators); the region runs [as built]
+python scale_trial.py: pass: scale_pass (forward): scale.default is not put in the place of add (2 nodes from mul), which run as traced: its result differs by up to 2
+python scale_trial.py: NOT IN: the pass left the kernel out (its line `pass:` above says why); nothing is kept

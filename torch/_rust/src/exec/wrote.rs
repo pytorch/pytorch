@@ -36,6 +36,20 @@
 //! of an item store; for an attribute store the object, whose `__dict__`
 //! is the target here.) That the keys of two classes are two items:
 //! `d[True]`, `d[1.0]` and `d[1]` are one.
+//!
+//! AT A SWEEP of the trace's records (made.rs, THE THREE RECORDS) the log
+//! lets go of what nobody but those records refers to (`forget`), and no
+//! answer changes for it. A write that went with its target, and a store
+//! into a cell that went, is none: nothing reads that target again, and
+//! no object made later at its address is taken for it. A value that only
+//! the records hold is no longer where it was written to (the holder had a
+//! reference to it): the write stays in its place, with its key and by how
+//! much the target grew, and says `Since::Unplaced` wherever it would have
+//! been the last word on an item: if a later write is to the item, that
+//! one is; if none is, something the log has no record of took the value
+//! out, which explains no read, as before. Made on a container read whole
+//! it leaves NULL, which is what nothing holds. A member a set was given or
+//! lost is counted on (it is the write, by its value).
 
 use std::collections::{HashMap, HashSet};
 
@@ -73,6 +87,25 @@ struct Wrote {
     key: Option<Py<PyAny>>,
     value: Option<Py<PyAny>>,
     grew: isize,
+    // It put a value that a sweep let go of (see the head): `value` is None
+    // and the write is no deletion.
+    swept: bool,
+    // The sweeps the trace had made when it was recorded (made.rs
+    // GENERATIONS).
+    born: u32,
+}
+
+impl Wrote {
+    // What it put, as the last write to an item.
+    fn put(&self) -> Since {
+        if self.swept { Since::Unplaced } else { Since::Put(ptr(&self.value)) }
+    }
+
+    // What it put, made on a container read whole: None for nothing (a
+    // deletion), NULL for a value a sweep let go of.
+    fn made(&self) -> Option<*mut PyObject> {
+        if self.swept { Some(std::ptr::null_mut()) } else { self.value.as_ref().map(|v| v.as_ptr()) }
+    }
 }
 
 // What the run's recorded writes since a read say of the item read.
@@ -147,16 +180,22 @@ fn ptr(o: &Option<Py<PyAny>>) -> *mut PyObject {
 
 impl Holds for Log {
     fn each(&self, f: &mut dyn FnMut(*mut PyObject)) {
-        for w in &self.all {
-            w.key.each(f);
-            w.value.each(f);
-        }
+        self.each_from(0, f);
     }
 }
 
 impl Log {
     pub fn len(&self) -> usize {
         self.all.len()
+    }
+
+    // The references the writes recorded since sweep `from` count (see
+    // Holds, and made.rs GENERATIONS).
+    pub fn each_from(&self, from: u32, f: &mut dyn FnMut(*mut PyObject)) {
+        for w in &self.all[self.all.partition_point(|w| w.born < from)..] {
+            w.key.each(f);
+            w.value.each(f);
+        }
     }
 
     // `key` and `value` borrowed, NULL for none. Returns what an earlier
@@ -169,8 +208,45 @@ impl Log {
         let own = |o: *mut PyObject| (!o.is_null()).then(|| Py::from_borrowed_ptr(Python::assume_attached(), o));
         self.targets.insert(target as usize);
         let over = if how == How::Cell { self.cells.insert(target as usize, self.all.len()).and_then(|n| self.all[n].value.take()) } else { None };
-        self.all.push(Wrote { target: target as usize, token, how, key: own(key), value: own(value), grew });
+        self.all.push(Wrote { target: target as usize, token, how, key: own(key), value: own(value), grew, swept: false, born: super::made::clock() });
         over
+    }
+
+    // A sweep (see the head): the writes recorded as `tokens` went with
+    // their target, and the objects at `gone` are the trace's records'
+    // alone, by the writes recorded since sweep `from` (a write and its
+    // entry here are recorded under one instruction). Returns what the
+    // log counted of them, for the caller to drop where no record is
+    // borrowed, and the addresses the writes that went were to. (A cell
+    // that went is found by its last store, whenever that was recorded:
+    // the stores before it hold nothing, and no read made later is asked
+    // about them.)
+    #[must_use]
+    pub fn forget(&mut self, from: u32, tokens: &HashSet<usize>, gone: &HashSet<usize>) -> (Vec<Py<PyAny>>, Vec<usize>) {
+        let (mut out, mut were) = (vec![], vec![]);
+        let start = self.all.partition_point(|w| w.born < from);
+        let cells: Vec<usize> = gone.iter().filter_map(|c| self.cells.get(c).copied()).filter(|n| *n < start).collect();
+        for n in cells {
+            let w = &mut self.all[n];
+            self.cells.remove(&w.target);
+            were.push(std::mem::take(&mut w.target));
+            w.grew = 0;
+            out.extend(w.key.take().into_iter().chain(w.value.take()));
+        }
+        for w in self.all[start..].iter_mut().filter(|w| w.target != 0) {
+            if (w.token != 0 && tokens.contains(&w.token)) || (w.how == How::Cell && gone.contains(&w.target)) {
+                if w.how == How::Cell {
+                    self.cells.remove(&w.target);
+                }
+                were.push(std::mem::take(&mut w.target));
+                w.grew = 0;
+                out.extend(w.key.take().into_iter().chain(w.value.take()));
+            } else if !matches!(w.how, How::Add | How::Discard) && w.value.as_ref().is_some_and(|v| gone.contains(&(v.as_ptr() as usize))) {
+                out.extend(w.value.take());
+                w.swept = true;
+            }
+        }
+        (out, were)
     }
 
     // The write recorded last, as `token`, raised: it is none.
@@ -195,7 +271,7 @@ impl Log {
                 return Since::Unplaced;
             }
             match self::key(ptr(&w.key), key) {
-                Key::Same => last = Since::Put(ptr(&w.value)),
+                Key::Same => last = w.put(),
                 Key::Other => {}
                 Key::Maybe => return Since::Unplaced,
             }
@@ -214,9 +290,9 @@ impl Log {
         }
         let mut last = Since::Nothing;
         for (n, w) in self.all.iter().enumerate().filter(|(_, w)| w.target == target as usize && w.how != How::Slot) {
-            match (w.how, &w.value) {
+            match (w.how, w.made()) {
                 (How::Index(_), None) => return Since::Unplaced,
-                (How::Index(i), Some(v)) if n >= after && i == at => last = Since::Put(v.as_ptr()),
+                (How::Index(i), Some(_)) if n >= after && i == at => last = w.put(),
                 (How::Index(_), Some(_)) | (How::Append, _) => {}
                 _ => return Since::Unplaced,
             }
@@ -239,15 +315,15 @@ impl Log {
                 return Since::Unplaced;
             }
             if exact::same(wrote, name) {
-                last = Since::Put(ptr(&w.value));
+                last = w.put();
             }
         }
         last
     }
 
     // What the last store into the cell `target` put there.
-    pub fn cell(&self, target: *mut PyObject, after: usize) -> Option<*mut PyObject> {
-        self.of(target, after).filter(|w| w.how == How::Cell).last().map(|w| ptr(&w.value))
+    pub fn cell(&self, target: *mut PyObject, after: usize) -> Since {
+        self.of(target, after).filter(|w| w.how == How::Cell).last().map_or(Since::Nothing, Wrote::put)
     }
 
     // By how many items `target` grew.
@@ -268,10 +344,10 @@ impl Log {
             // items than this makes of it, and the caller's comparison
             // fails.)
             let at = (0..all.len()).step_by(2).find(|i| exact::same(all[*i], key));
-            match (at, &w.value) {
-                (Some(i), Some(v)) => all[i + 1] = v.as_ptr(),
+            match (at, w.made()) {
+                (Some(i), Some(v)) => all[i + 1] = v,
                 (Some(i), None) => drop(all.drain(i..i + 2)),
-                (None, Some(v)) => all.extend([key, v.as_ptr()]),
+                (None, Some(v)) => all.extend([key, v]),
                 // A key that was not there when the dict was read.
                 (None, None) => return None,
             }
@@ -282,12 +358,12 @@ impl Log {
     // The items, in order, of the list `target` that held `all`.
     pub fn list(&self, target: *mut PyObject, after: usize, mut all: Vec<*mut PyObject>) -> Option<Vec<*mut PyObject>> {
         for w in self.of(target, after) {
-            match (w.how, &w.value) {
+            match (w.how, w.made()) {
                 (How::Index(i), v) if i >= 0 && (i as usize) < all.len() => match v {
-                    Some(v) => all[i as usize] = v.as_ptr(),
+                    Some(v) => all[i as usize] = v,
                     None => drop(all.remove(i as usize)),
                 },
-                (How::Append, Some(v)) => all.push(v.as_ptr()),
+                (How::Append, Some(v)) => all.push(v),
                 _ => return None,
             }
         }

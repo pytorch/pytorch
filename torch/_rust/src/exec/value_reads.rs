@@ -62,9 +62,12 @@ static MARKED: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 // The Compileds to plan again, by address.
 static PLAN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-// The Compileds, by address, that were planned again for an instruction a
-// verdict was wrong about, with that instruction (see plan_again).
-static REPLANNED: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
+// The plans asked again: the Compiled (by address) that ran the trace and
+// the instruction its plan was wrong about (a code and a code unit), with
+// how many traces asked (see plan_again).
+static REPLANNED: Mutex<Vec<((usize, usize, u32), u32)>> = Mutex::new(Vec::new());
+// How many plans a Compiled is given again for one instruction.
+const PLANS_AGAIN: u32 = 1;
 
 thread_local! {
     // The code and the Compiled of the trace running on this thread, the
@@ -128,6 +131,12 @@ pub(super) fn begin(code: usize, compiled: usize) {
     READ.write(|r| r.clear());
 }
 
+// The code whose block or span was last traced on this thread (0: none),
+// for dropped.rs: what a trace finds of a store is kept by it.
+pub(super) fn traced() -> usize {
+    TRACE.get().0
+}
+
 // The instruction at code unit `unit` of the traced body itself is about to
 // run.
 pub(super) fn at(unit: u32) {
@@ -146,40 +155,52 @@ pub fn _region_value_read() {
 /// now on. Whether one of them is newly so: the code is then planned again.
 #[pyfunction]
 pub fn _region_value_needed() -> bool {
-    let (code, compiled) = TRACE.get();
+    let (code, _) = TRACE.get();
     let units = READ.out();
     if code == 0 || units.is_empty() {
         return false;
     }
-    let newly = MARKED.locked(|marked| {
+    let newly: Vec<u32> = MARKED.locked(|marked| {
         let before = marked.len();
         for unit in units {
             if !marked.contains(&(code, unit)) {
                 marked.push((code, unit));
             }
         }
-        marked.len() != before
+        marked[before..].iter().map(|m| m.1).collect()
     });
-    if !newly {
-        return false;
-    }
-    ANY.store(true, Ordering::Relaxed);
-    PLAN.locked(|plan| plan.push(compiled));
-    true
+    newly.into_iter().fold(false, |any, unit| plan_again((code, unit)) || any)
 }
 
 // The code whose block or span is traced on this thread was planned on a
 // verdict that no longer holds for the instruction `site` (a code and a
 // code unit; built.rs: a call that was taken to only compute by its
-// callee): again() is true once for the Compiled that runs the trace, which
-// plans the code again when its frame is over. ONCE per Compiled and site:
-// a trace it runs that meets the site again asks for no plan. (While the
-// pair is among the newest REMEMBERED, see mod.rs: for one that went, one
-// more plan.)
-pub(super) fn plan_again(site: (usize, u32)) {
+// callee; dropped.rs: a store, a call that sets the grad mode; above: a
+// float the run needed in Python): again() is true once for the Compiled
+// that runs the trace, which plans the code again when its frame is over.
+// THE ONE PLACE a plan is asked again from, and its bound: the asks of a
+// Compiled for one instruction are counted, and the first PLANS_AGAIN of
+// them are granted; a trace that meets the site again asks for no plan.
+// Whether this one was granted. (The count is kept while the pair is among
+// the newest REMEMBERED, see mod.rs: for one that went, one more plan.)
+pub(super) fn plan_again(site: (usize, u32)) -> bool {
     let (code, compiled) = TRACE.get();
-    if code == 0 || !REPLANNED.locked(|pairs| super::remember(pairs, (compiled, site.0, site.1))) {
-        return;
+    if code == 0 {
+        return false;
+    }
+    let key = (compiled, site.0, site.1);
+    let asked = REPLANNED.locked(|pairs| match pairs.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, n)) => {
+            *n = n.saturating_add(1);
+            *n
+        }
+        None => {
+            super::remember(pairs, (key, 1));
+            1
+        }
+    });
+    if asked > PLANS_AGAIN {
+        return false;
     }
     PLAN.locked(|plan| {
         if !plan.contains(&compiled) {
@@ -187,11 +208,21 @@ pub(super) fn plan_again(site: (usize, u32)) {
         }
     });
     ANY.store(true, Ordering::Relaxed);
+    true
 }
 
 // How many pairs REPLANNED holds.
 pub(super) fn remembered() -> usize {
     REPLANNED.locked(|pairs| pairs.len())
+}
+
+/// The plans asked again so far (see plan_again), one entry per plan of a
+/// code and instruction its trace found wrong: the address of the code
+/// object the instruction is in, its code unit, how many traces asked, and
+/// how many of those asks were granted a plan.
+#[pyfunction]
+pub fn _cfg_plans_again() -> Vec<(usize, u32, u32, u32)> {
+    REPLANNED.locked(|pairs| pairs.iter().map(|((_, code, unit), n)| (*code, *unit, *n, (*n).min(PLANS_AGAIN))).collect())
 }
 
 // Whether `c`, whose frame is over, is to be planned again (asked once).

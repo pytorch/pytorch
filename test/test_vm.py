@@ -1613,14 +1613,17 @@ class TestVmGivenUpTraces(TestCase):
     @isolated
     def test_error_of_the_trace_caught_by_a_function_the_block_calls(self, device):
         # Eager quantizes, and so does the traced call: it is an ordinary
-        # run, no tracer raises anything under the program's handler, and
-        # the block is a region from the fifth call on.
+        # run, and no tracer raises anything under the program's handler.
+        # The block is no region: `dequantize` takes a quantized tensor, of
+        # which no stand-in can be made to show that the operator sizes its
+        # results by its arguments' keys (torch/_rust_inductor/forms.py),
+        # so the trace stops there and every call runs as written.
         rows = self.against_eager(
             caught_trace_error, device, lambda call: torch.zeros(1)
         )
-        self.assertEqual(
-            [(r["state"], r["runs"]) for r in rows], [("region", 6)], msg=str(rows)
-        )
+        self.assertEqual([r["state"] for r in rows], ["refused"], msg=str(rows))
+        why = NO_GRAPH.format(7, "data-sized (aten::dequantize)")
+        self.assertEqual(rows[0]["why"], why)
 
     @isolated
     def test_error_that_depends_on_the_data_caught_while_traced(self, device):
@@ -1957,6 +1960,22 @@ class TestVmUnseenCode(TestCase):
         self.assertIn(why, rows[0]["why"])
         return rows
 
+    def stored_through_its_first_parameter(self, helper, device, state):
+        # A store through a function's first parameter is taken for one into
+        # an object the call made and dropped until a trace finds that it is
+        # not (exec/dropped.rs): the fourth call's trace leaves the place
+        # open, the next one runs the store, finds the box there before the
+        # run and refuses; the code is planned again with the store where a
+        # region ends, and no region of the place holds it.
+        rows = self.calls(helper, device, state)
+        self.assertEqual(rows[0]["state"], "refused", msg=str(rows))
+        self.assertIn("taken for an object its run makes and drops", rows[0]["why"])
+        self.assertEqual(
+            [t[0] for t in rows[0]["traces"]][:2], ["not yet", "refused"], msg=str(rows)
+        )
+        self.assertNotIn("region", [r["state"] for r in rows], msg=str(rows))
+        return rows
+
     def a_call_later(self, helper, device):
         # The fourth call's trace is given up and leaves the place open; the
         # fifth call runs as written and is observed; the sixth is traced
@@ -1971,17 +1990,15 @@ class TestVmUnseenCode(TestCase):
 
     @isolated
     def test_attribute_stored_in_a_branch_first_taken_by_the_traced_call(self, device):
-        rows = self.no_region(unseen_stores, device, lambda box: box.n)
-        # Observed as the fourth call went on, and found to store: the
-        # fifth call's trace closes the place.
-        self.assertEqual(
-            [t[0] for t in rows[0]["traces"]], ["not yet", "refused"], msg=str(rows)
+        self.stored_through_its_first_parameter(
+            unseen_stores, device, lambda box: box.n
         )
-        self.assertIn("did more than compute", rows[0]["why"])
 
     @isolated
     def test_tensor_kept_in_a_branch_first_taken_by_the_traced_call(self, device):
-        self.no_region(unseen_keeps, device, lambda box: box.last)
+        self.stored_through_its_first_parameter(
+            unseen_keeps, device, lambda box: box.last
+        )
 
     @isolated
     def test_counter_advanced_in_a_branch_first_taken_by_the_traced_call(self, device):
@@ -1999,11 +2016,11 @@ class TestVmUnseenCode(TestCase):
 
     @isolated
     def test_loop_whose_body_first_runs_in_the_traced_call(self, device):
-        self.no_region(unseen_loops, device, lambda box: box.n)
+        self.stored_through_its_first_parameter(unseen_loops, device, lambda box: box.n)
 
     @isolated
     def test_function_first_called_by_the_traced_call(self, device):
-        self.no_region(unseen_picks, device, lambda box: box.n)
+        self.stored_through_its_first_parameter(unseen_picks, device, lambda box: box.n)
 
     @isolated
     def test_builtin_first_called_by_the_traced_call(self, device):
@@ -6725,8 +6742,7 @@ class TestVmEffects(TestCase):
     @isolated
     def test_pass_leaves_a_write_as_a_boundary(self, device):
         # The default list, and a cfg pass that leaves the store where it
-        # is: no region holds it, and the work around it still runs in
-        # regions.
+        # is: no region holds it.
         passes = (*WITH_EFFECTS, effects_leaves_the_store)
         rows = self.run_both(
             device, EffectsLast, lambda call: torch.rand(4, 8), passes=passes
@@ -6735,7 +6751,16 @@ class TestVmEffects(TestCase):
         self.assertEqual(
             [r["effects"] for r in regions if r["effects"]], [], msg=str(regions)
         )
-        self.assertGreaterEqual(sum(r["runs"] for r in regions), 8, msg=str(rows))
+        # The work in front of the store is three calls (`linear`, `relu`,
+        # `mul`): a place is counted by the operators the program called,
+        # and is too small with three (rebuilt on stand-ins they were four:
+        # `t`, `addmm`, `relu`, `mul`). What is behind the store reads a
+        # tensor with a node. No region runs.
+        front = [r for r in rows if r["where"].startswith("EffectsLast.forward:bb1 ")]
+        self.assertEqual(
+            [(r["state"], r["ops"]) for r in front], [("too small", 3)], msg=str(rows)
+        )
+        self.assertEqual(sum(r["runs"] for r in regions), 0, msg=str(rows))
 
     @isolated
     def test_backward_behind_the_stores_runs_once(self, device):
@@ -6802,8 +6827,17 @@ class TestVmEffects(TestCase):
         self.assertEqual(
             [r["effects"] for r in rows if r["effects"]], [], msg=str(rows)
         )
-        self.assertGreaterEqual(
-            sum(r["runs"] for r in rows if r["state"] == "region"), 8, msg=str(rows)
+        # The work in front of the store is three calls (`linear`, `relu`,
+        # `mul`): a place is counted by the operators the program called,
+        # and is too small with three (rebuilt on stand-ins they were four:
+        # `t`, `addmm`, `relu`, `mul`). What is behind the store reads a
+        # tensor with a node. No region runs.
+        front = [r for r in rows if r["where"].startswith("EffectsLast.forward:bb1 ")]
+        self.assertEqual(
+            [(r["state"], r["ops"]) for r in front], [("too small", 3)], msg=str(rows)
+        )
+        self.assertEqual(
+            sum(r["runs"] for r in rows if r["state"] == "region"), 0, msg=str(rows)
         )
 
     @isolated
@@ -10307,6 +10341,19 @@ class TestVmRegions(TestCase):
                 self.assertEqual(compiled([1, 2], x), fn([1, 2], x))
 
 
+SCALE_K = SCALE_V = SCALE_F = None
+
+
+def scale_attend(q):
+    return (
+        (q * SCALE_F)
+        .matmul(SCALE_K.transpose(-2, -1) * SCALE_F)
+        .softmax(-1)
+        .matmul(SCALE_V)
+        .tanh()
+    )
+
+
 @unittest.skipUnless(HAS_VM, "needs the torch._rust extension and CPython 3.12")
 class TestVmGraphResults(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -10366,6 +10413,63 @@ class TestVmGraphResults(TestCase):
         compiled = vm(fn, passes=passes)
         for _ in range(4):
             self.assertEqual(compiled(*args), expected, rtol=1e-05, atol=1e-06)
+
+    @isolated
+    def test_inductor_leaves_a_small_graph_as_traced(self, device):
+        # Inductor(min_operators=N): a graph with fewer operators is not
+        # compiled; its region runs the program's operators, the pass says
+        # so, and the results are eager's bit for bit.
+        def small(x):
+            return (x.sin() + 1).cos() * 2
+
+        lowering = vm.passes.Inductor(min_operators=100)
+        compiled = vm(small, passes=(*EARLY, lowering))
+        x = torch.randn(4, 8, device=device)
+        for _ in range(6):
+            self.assertEqual(compiled(x), small(x), atol=0, rtol=0)
+        rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
+        self.assertTrue(rows, msg=str(vm.regions(compiled)))
+        self.assertIn("runs as traced", str(vm.explain(compiled)))
+        self.assertEqual(lowering.own_graphs, 0)
+        self.assertFalse(lowering.compiled_with_cuda_graphs)
+
+    @isolated
+    def test_split_addmm_gives_the_sum_of_the_product_and_the_bias(self, device):
+        # vm.passes.split_addmm: addmm(bias, x, w) as add(mm(x, w), bias).
+        torch.manual_seed(0)
+        w = torch.randn(8, 5, device=device)
+        b = torch.randn(5, device=device)
+
+        def layers(x):
+            return torch.addmm(b, x, w).tanh().cos().sin() + torch.addmm(b, x * 2, w)
+
+        compiled = vm(layers, passes=(*EARLY, vm.passes.split_addmm))
+        for call in range(6):
+            x = torch.randn(4, 8, generator=torch.Generator().manual_seed(call)).to(
+                device
+            )
+            self.assertEqual(compiled(x), layers(x), rtol=1e-5, atol=1e-6)
+        rows = [r for r in vm.regions(compiled) if r["state"] == "region"]
+        self.assertTrue(rows, msg=str(vm.regions(compiled)))
+        self.assertIn("addmm written as mm and add", str(vm.explain(compiled)))
+
+    @isolated
+    def test_scale_query_only_gives_the_attention(self, device):
+        # vm.passes.scale_query_only: matmul(q * f, k.transpose(-2, -1) * f),
+        # as scaled_dot_product_attention's own operators have it, with the
+        # whole scale on the query.
+        global SCALE_K, SCALE_V, SCALE_F
+        torch.manual_seed(0)
+        SCALE_K = torch.randn(2, 3, 7, 8, device=device)
+        SCALE_V = torch.randn(2, 3, 7, 8, device=device)
+        SCALE_F = torch.scalar_tensor(0.25, device=device).sqrt()
+        compiled = vm(scale_attend, passes=(*EARLY, vm.passes.scale_query_only))
+        for call in range(6):
+            q = torch.randn(
+                2, 3, 5, 8, generator=torch.Generator().manual_seed(call)
+            ).to(device)
+            self.assertEqual(compiled(q), scale_attend(q), rtol=1e-5, atol=1e-6)
+        self.assertIn("put on the query", str(vm.explain(compiled)))
 
     @isolated
     def test_a_graph_is_for_the_dtype_autocast_casts_to(self, device):
@@ -12873,6 +12977,186 @@ class TestVmCheckedSwaps(TestCase):
 
 
 instantiate_device_type_tests(TestVmCheckedSwaps, globals())
+
+
+class EntryNet(torch.nn.Module):
+    """Names a parameter and a submodule in its forward: nn.Module's
+    ``__getattr__`` reads the module's ``__dict__`` for each."""
+
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.weight = torch.nn.Parameter(torch.ones(8))
+        self.scale = 2.0
+
+    def forward(self, x):
+        return (self.lin(x).sin() * self.weight * self.scale).tanh().cos().exp()
+
+
+class EntryNetOther(EntryNet):
+    def forward(self, x):
+        return (self.lin(x).cos() * self.weight * self.scale).tanh().sin().exp()
+
+
+@unittest.skipUnless(HAS_VM, "needs the torch._rust extension and CPython 3.12")
+class TestVmEntryReads(TestCase):
+    """What a region's entry asks again without the long way: an object's
+    ``__dict__`` read through the plain getset of a heap class (the dict the
+    object has is read where it is), and the own names of a constant (not
+    read again while its ``__dict__`` is the same dict, unchanged). Every
+    call gives what eager gives, and a region is passed over exactly where
+    the long way passes it over: another ``__dict__``, another class, a class
+    changed, other names in the same dict, another dict. ``trimmed`` holds
+    what ``torch._rust._entry_trims`` counted in each call: the reads of a
+    ``__dict__`` answered where the dict is, the constants whose names were
+    taken as remembered."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def follows(self, g, fn, device, steps):
+        import torch._rust_inductor as ri
+
+        ri.COUNT = True
+        runs, self.trimmed = [], []
+        for call, step in enumerate(steps):
+            if step is not None:
+                step()
+            x = torch.randn(4, 8, device=device)
+            before, trims = region_runs(), torch._rust._entry_trims()
+            with torch.no_grad():
+                got = g(x)
+                self.assertEqual(got, fn(x), atol=0, rtol=0, msg=f"call {call}")
+            runs.append(region_runs() - before)
+            now = torch._rust._entry_trims()
+            self.trimmed.append((now[0] - trims[0], now[1] - trims[1]))
+        return runs
+
+    @isolated
+    def test_module_given_another_dict(self, device):
+        net = EntryNet().to(device)
+        g = vm_early(lambda x: net(x))
+        first = net.__dict__
+
+        def other():
+            net.__dict__ = dict(first, scale=5.0)
+
+        def back():
+            net.__dict__ = first
+
+        steps = [None] * 6 + [other, None, None] + [back, None, None]
+        runs = self.follows(g, lambda x: net(x), device, steps)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual(runs[6], 0)
+        self.assertEqual((runs[9], runs[11]), (runs[5], runs[5]))
+        # The entry that finds the other dict found it where it is, and so
+        # did the entries behind the first of the dict put back.
+        self.assertGreater(self.trimmed[6][0], 0)
+        self.assertGreater(self.trimmed[11][0], 0)
+
+    @isolated
+    def test_submodule_given_another_dict_with_the_same_items(self, device):
+        net = EntryNet().to(device)
+        g = vm_early(lambda x: net(x))
+        first = net.lin.__dict__
+
+        def other():
+            net.lin.__dict__ = dict(first)
+
+        def back():
+            net.lin.__dict__ = first
+
+        steps = [None] * 6 + [other, None, None] + [back, None, None]
+        runs = self.follows(g, lambda x: net(x), device, steps)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual(runs[6], 0)
+        self.assertEqual(runs[9], runs[5])
+
+    @isolated
+    def test_module_given_another_class(self, device):
+        net = EntryNet().to(device)
+        g = vm_early(lambda x: net(x))
+
+        def other():
+            net.__class__ = EntryNetOther
+
+        def back():
+            net.__class__ = EntryNet
+
+        steps = [None] * 6 + [other, None, None] + [back, None, None]
+        runs = self.follows(g, lambda x: net(x), device, steps)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual(runs[6], 0)
+        self.assertEqual(runs[9], runs[5])
+
+    @isolated
+    def test_class_changed_then_another_dict(self, device):
+        net = EntryNet().to(device)
+        g = vm_early(lambda x: net(x))
+        forward = EntryNet.forward
+
+        def other():
+            EntryNet.forward = EntryNetOther.forward
+
+        def back():
+            EntryNet.forward = forward
+
+        def another_dict():
+            net.__dict__ = dict(net.__dict__, scale=3.0)
+
+        steps = [None] * 6 + [other, None, None] + [back, None, None]
+        steps += [another_dict, None]
+        try:
+            runs = self.follows(g, lambda x: net(x), device, steps)
+        finally:
+            EntryNet.forward = forward
+        self.assertGreater(runs[5], 0)
+        self.assertEqual((runs[6], runs[12]), (0, 0))
+
+    @isolated
+    def test_constant_with_other_names_in_the_same_dict(self, device):
+        net = EntryNet().to(device)
+        net.weight.note = 1
+        g = vm_early(lambda x: net(x))
+
+        def renamed():
+            # The same dict, as many names, another name.
+            del net.weight.note
+            net.weight.other = 1
+
+        def back():
+            del net.weight.other
+            net.weight.note = 2
+
+        def more():
+            net.weight.second = 1
+
+        steps = [None] * 6 + [renamed, None, None] + [back, None, None]
+        steps += [more, None]
+        runs = self.follows(g, lambda x: net(x), device, steps)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual((runs[6], runs[12]), (0, 0))
+        self.assertEqual((runs[9], runs[11]), (runs[5], runs[5]))
+
+    @isolated
+    def test_constant_given_another_dict(self, device):
+        net = EntryNet().to(device)
+        net.weight.note = 1
+        g = vm_early(lambda x: net(x))
+
+        def same_names():
+            net.weight.__dict__ = {"note": 7}
+
+        def other_names():
+            net.weight.__dict__ = {"other": 7}
+
+        steps = [None] * 6 + [same_names, None, None] + [other_names, None]
+        runs = self.follows(g, lambda x: net(x), device, steps)
+        self.assertGreater(runs[5], 0)
+        self.assertEqual(runs[6], runs[5])
+        self.assertEqual(runs[9], 0)
+
+
+instantiate_device_type_tests(TestVmEntryReads, globals())
 
 
 if __name__ == "__main__":

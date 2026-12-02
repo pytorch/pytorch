@@ -341,7 +341,8 @@ unsafe fn record(py: Python<'_>) -> PyResult<*mut PyTypeObject> {
 // What CPython gives every class that a class statement makes with a
 // `__new__` and an `__init__` that are not C code's: the functions that
 // make, set up and let go of an object of it (tp_new, tp_init, tp_dealloc;
-// 0: none), for reads.rs (frames, dealloc). Read from a class made here
+// 0: none), and the getter of the getset it has under `__dict__` (0: none),
+// for reads.rs (frames, dealloc, dict_getter). Read from a class made here
 // and let go of at once: the functions are the interpreter's. `type` is
 // called with a namespace of the engine's: `__module__` (so that no
 // frame's globals are asked for their name) and None under `__new__` and
@@ -349,7 +350,7 @@ unsafe fn record(py: Python<'_>) -> PyResult<*mut PyTypeObject> {
 // look the name up and call what is there, as for a function of Python. No
 // source is evaluated, no code of a program runs (type's own, on a str and
 // None), and the class is in no namespace.
-pub fn made_by_type(py: Python<'_>) -> PyResult<[usize; 3]> {
+pub fn made_by_type(py: Python<'_>) -> PyResult<[usize; 4]> {
     let space = PyDict::new(py);
     space.set_item("__module__", "torch.vm")?;
     space.set_item("__new__", py.None())?;
@@ -358,7 +359,7 @@ pub fn made_by_type(py: Python<'_>) -> PyResult<[usize; 3]> {
     unsafe {
         let class = Bound::from_owned_ptr_or_err(py, ffi::PyObject_Call((&raw mut ffi::PyType_Type).cast(), args.as_ptr(), std::ptr::null_mut()))?;
         let tp = class.as_ptr() as *mut PyTypeObject;
-        Ok([(*tp).tp_new.map_or(0, |f| f as usize), (*tp).tp_init.map_or(0, |f| f as usize), (*tp).tp_dealloc.map_or(0, |f| f as usize)])
+        Ok([(*tp).tp_new.map_or(0, |f| f as usize), (*tp).tp_init.map_or(0, |f| f as usize), (*tp).tp_dealloc.map_or(0, |f| f as usize), super::ffi::tr_dict_getter(tp) as usize])
     }
 }
 

@@ -78,10 +78,10 @@
 //     function inside a map object or an lru_cache wrapper, the generator
 //     inside a zip). An instruction without operands names nothing;
 //   - nothing of the program runs for the answer.
-//   - the executor's own functions (trampoline.rs) and the code CPython
-//     runs for a trace (mod.rs tracer_code: importlib, contextlib, torch's
-//     operator objects) are asked of nothing: they are no code of the
-//     program's;
+//   - the executor's own functions (trampoline.rs) are asked of nothing:
+//     they are no code of the program's. No other code is exempt by the
+//     file it was written in: the import machinery, contextlib, torch's
+//     operator objects and torch.fx are judged like any frame;
 //   - a hook the interpreter calls for the events it reports (one installed
 //     with sys.addaudithook: reading a function's __code__ raises such an
 //     event) is asked of nothing either: the interpreter calls it, as it
@@ -89,9 +89,9 @@
 //     runs on CPython with the window paused (mod.rs who_runs): what it
 //     runs is in no log, and the trace goes on;
 // What it does not see
-//   - a frame entered under a frame that CPython runs for the executor
-//     (contextlib, torch.overrides, torch.fx: mod.rs tracer_code): it is
-//     taken for one that frame called;
+//   - a frame entered under a frame that CPython runs under the body
+//     (the executor's trampoline, a generator function's prologue, a frame
+//     the trace was refused for): it is taken for one that frame called;
 //   - a function the instruction names that C code ran for a death all the
 //     same (a callback that is also a method of an operand's class);
 //   - C code run by a death: no frame is entered.
@@ -184,16 +184,13 @@ pub fn judged(active: bool) -> bool {
 }
 
 // A frame was entered while `judged`: unless the collector or the
-// interpreter runs it (mod.rs), the trace is no region.
+// interpreter runs it (mod.rs), the trace is no region. (The executor's
+// own empty function, by which CPython's loop handles what is pending,
+// never comes here: mod.rs `enter` tells it to nobody. What runs UNDER it,
+// a signal's handler or the finalizer of garbage the collector found, is
+// judged like any frame.)
 pub unsafe fn entered(frame: *mut Frame) {
     let func = tr_frame_func(frame);
-    // The executor's own empty function, by which CPython's loop handles
-    // what is pending between two instructions (trampoline.rs): no code of
-    // the program's. What runs UNDER it (a signal's handler, the finalizer
-    // of garbage the collector found) is judged like any frame.
-    if super::trampoline::is_breaker(func) {
-        return;
-    }
     // (As mod.rs asks it: not of a generator's frame, which may be entered
     // with an exception pending.)
     if tr_frame_owned_by_generator(frame) == 0 && (super::gc_callback(frame) || tr_event_hook(func) != 0) {
@@ -219,10 +216,12 @@ pub unsafe fn entered(frame: *mut Frame) {
             *found = Some(format!("a frame that is not the body's ran under it ({} of {of}, line {line}, {when})", super::reads::text(tr_frame_qualname(frame))));
         }
     });
-    // While the body runs: the window is abandoned
+    // While the body runs, and where a sweep of the trace's records lets go
+    // between two of its instructions or behind its last (made.rs: the
+    // body's window is still open there): the window is abandoned
     // before the frame runs, so that no operator of code that is not the
     // body's is in the body's log. (The gate's answer stays what it is.)
-    if RELEASING.get() == 0 {
+    if RELEASING.get() == 0 || super::region::tracing() {
         let why = FOUND.read(|found| found.clone()).unwrap_or_default();
         super::trace_switch::abandon(why.as_deref().unwrap_or("a frame that is not the body's ran under it"), false);
     }

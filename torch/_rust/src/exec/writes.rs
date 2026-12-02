@@ -51,10 +51,45 @@
 //     made itself, whose write is then not recorded:
 //     no region makes it again. (The read of a defaultdict, which records
 //     no write, asks as the reads do: load_item.)
+//   - A write that nothing can see is left out, but for one that a store
+//     the optimizer took for the run's own made into an object the run did
+//     not make (dropped.rs): the tracer is handed it.
 //   - Nothing a trace wrote is taken back, whatever becomes of the trace.
 //   - No record of a write is dropped between the body's last instruction
 //     and the trace's gate: what a store replaced and a write nothing can
 //     see are parked (parked.rs) and let go of at the gate.
+//   - WHILE THE BODY RUNS the records let go of what nobody but the
+//     trace's records refers to, at the sweeps of made.rs (THE THREE
+//     RECORDS; `swept`), each settled as the end would settle it:
+//       - a write whose TARGET is such an object is none, by the very
+//         judgment _region_writes makes when the body is over: nothing can
+//         see it, now or later (but a target that dropped.rs keeps, which
+//         the tracer must be handed);
+//       - what a store REPLACED (`undo`) is counted for nothing but the
+//         moment of its death, which is not promised: it goes;
+//       - a stored VALUE that is such an object is no longer where it was
+//         stored: the target had a reference to it. A recorded write to
+//         the same key, index or name took its place or took it out, or
+//         the target is the run's own, of which no write is made again. So
+//         the object reaches nothing that outlives the run, and the region
+//         needs no way to make it. The write itself stays, with None for
+//         the value: the writes behind it name their items by key and by
+//         position, and each means what it meant only if this one is made
+//         (`del d[k]` of a key the run added raises without it; an index
+//         of a list and the order of a dict's keys shift). The member a
+//         set is given or loses is its value and stays counted, as a key
+//         does.
+//       - such a store that the next recorded write to what holds its
+//         item stores over is none (`stored_over`): the two are calls of
+//         the same C code on the same target under the same key, with no
+//         write to that target or to its `__dict__` between them, so the
+//         second alone leaves what both left (the key's place in a dict's
+//         order too: nothing was added in between). The log of the writes
+//         keeps its entry of it: what the run read in between is held to
+//         what was there then.
+//     A sweep looks at the writes recorded since a number of sweeps ago
+//     (made.rs GENERATIONS): each carries the sweeps made when it was
+//     recorded.
 //   - replay() builds what every write takes before it makes the first: a
 //     region that raises before then has written nothing.
 //
@@ -63,9 +98,9 @@
 //   - that the target is the same object on a later call: the tracer says
 //     how the target is found, and the reads decide whether it is the one;
 //   - that a value can be made again: the tracer refuses the trace if not;
-//   - that everything that runs under the trace is the body: the trace's
-//     own records change too (reads::owned), and what a call the optimizer
-//     did not look into writes (covered::Trusted: one the pass list says
+//   - that everything that runs under the trace is the body: what a call
+//     the optimizer did not look into writes (covered::Trusted: one the
+//     pass list says
 //     only computes, a torch function another tracer keeps whole) is taken
 //     to be its own, as before there were writes to record: neither
 //     recorded nor refused.
@@ -354,6 +389,12 @@ unsafe fn writer(f: *mut PyObject) -> Option<Writer> {
     named.iter().find(|(x, _)| x.as_ptr() == f).map(|(_, what)| *what).or_else(|| dict_slot(f))
 }
 
+// Whether `f` is object.__setattr__ itself (for dropped.rs, which names the
+// calls of it that the optimizer takes for stores into the run's own).
+pub(super) fn is_setattr(f: *mut PyObject) -> bool {
+    writers().setattr.as_ptr() == f
+}
+
 // The __setitem__ or __delitem__ of dict or of a C subclass of it (an
 // OrderedDict's), if descriptor `f` is one.
 unsafe fn dict_slot(f: *mut PyObject) -> Option<Writer> {
@@ -372,13 +413,23 @@ unsafe fn dict_slot(f: *mut PyObject) -> Option<Writer> {
 
 // A write of the traced run: `how` called with the target and `args`, and
 // under `undo` what the store replaced (with the call that would put it
-// back, which nothing makes): held until the body is over (let_go), so that
-// a replaced value dies at the trace's gate.
+// back, which nothing makes): held until the body is over (let_go) or a
+// sweep finds it the records' alone (swept).
 struct Write {
+    // What the write is known by to whoever recorded it: the tokens of a
+    // trace count up, and no write that is let go of changes another's.
+    token: Token,
     how: Py<PyAny>,
     target: Py<PyAny>,
     args: Vec<Py<PyAny>>,
+    // Which of `args` is the value of a store that names its item by a key,
+    // an index or a name (see the head, WHILE THE BODY RUNS).
+    stored: Option<usize>,
     undo: Option<(Py<PyAny>, Vec<Py<PyAny>>)>,
+    // The sweeps the trace had made when it was recorded (made.rs
+    // GENERATIONS), and whether a sweep let go of what it stored.
+    born: u32,
+    let_go: bool,
 }
 
 impl parked::Holds for Write {
@@ -394,6 +445,8 @@ thread_local! {
     // The writes of the trace on this thread, in order: from begin() until
     // _region_writes takes them.
     static WRITES: ThreadCell<Vec<Write>> = const { ThreadCell::new(Vec::new()) };
+    // The token of the write recorded last on this thread.
+    static LAST: std::cell::Cell<Token> = const { std::cell::Cell::new(0) };
 }
 
 // A token of a write recorded before it is made: 0 for none.
@@ -403,12 +456,22 @@ pub type Token = usize;
 pub fn begin() {
     // Looked up here, outside the executor: not a read of the body's.
     writers();
+    LAST.set(0);
     // (Behind the borrow: a record may hold the last reference to an object.)
     drop(WRITES.out());
 }
 
+// (A trace that was abandoned records nothing more: what its records held
+// may have been let go of where it gave up, see reads::gives_up.)
 fn recording() -> bool {
-    reads::on() && !covered::trusted()
+    reads::on() && !covered::trusted() && !(super::region::tracing() && super::trace_switch::gone())
+}
+
+// The trace gave up where a record of it would have kept alive an object
+// whose death runs code of the program's (made.rs): the records of its
+// writes are let go of here.
+pub(super) fn gives_up() {
+    drop(WRITES.out());
 }
 
 // The trace cannot make this write again: the trace is abandoned, and the
@@ -418,17 +481,25 @@ fn refused(why: String) -> Token {
     0
 }
 
-unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], undo: Option<(&Py<PyAny>, Vec<*mut PyObject>)>) -> Token {
+// `stored`: the place among `args` of the value of a store (see Write).
+unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], stored: Option<usize>, undo: Option<(&Py<PyAny>, Vec<*mut PyObject>)>) -> Token {
     let py = Python::assume_attached();
+    let token = LAST.get() + 1;
     let w = Write {
+        token,
         how: how.clone_ref(py),
         target: reads::own(target),
         args: args.iter().map(|a| reads::own(*a)).collect(),
+        stored,
         undo: undo.map(|(f, a)| (f.clone_ref(py), a.into_iter().map(|x| reads::own(x)).collect())),
+        born: made::clock(),
+        let_go: false,
     };
+    // (Default: no record, no token.)
     WRITES.write(|ws| {
         ws.push(w);
-        ws.len()
+        LAST.set(token);
+        token
     }).unwrap_or_default()
 }
 
@@ -436,7 +507,7 @@ unsafe fn push(how: &Py<PyAny>, target: *mut PyObject, args: &[*mut PyObject], u
 pub fn done(token: Token, ok: bool) {
     if token != 0 && !ok {
         // (The record is let go of behind the borrow.)
-        let last = WRITES.write(|ws| if ws.len() == token { ws.pop() } else { None }).unwrap_or_default();
+        let last = WRITES.write(|ws| if ws.last().is_some_and(|w| w.token == token) { ws.pop() } else { None }).unwrap_or_default();
         if last.is_some() {
             reads::unwrote(token);
         }
@@ -455,11 +526,11 @@ unsafe fn store(holder: *mut PyObject, how: How, target: *mut PyObject, key: *mu
         return 0;
     }
     let token = if value.is_null() {
-        push(delete.0, target, &[key], Some((set.1, vec![key, old])))
+        push(delete.0, target, &[key], None, Some((set.1, vec![key, old])))
     } else if old.is_null() {
-        push(set.0, target, &[key, value], Some((delete.1, vec![key])))
+        push(set.0, target, &[key, value], Some(1), Some((delete.1, vec![key])))
     } else {
-        push(set.0, target, &[key, value], Some((set.1, vec![key, old])))
+        push(set.0, target, &[key, value], Some(1), Some((set.1, vec![key, old])))
     };
     reads::wrote(holder, token, how, key, value, old.is_null() as isize - value.is_null() as isize);
     token
@@ -532,7 +603,7 @@ pub unsafe fn store_attr(obj: *mut PyObject, name: *mut PyObject, value: *mut Py
 // run, by `how` if a C method was called for it (then no code of the
 // container's class runs, whatever the class defines).
 pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *mut PyObject, how: Option<*mut PyObject>) -> Token {
-    if !recording() || reads::tensor(container) || reads::owned(container) {
+    if !recording() || reads::tensor(container) {
         return 0;
     }
     let w = writers();
@@ -593,7 +664,7 @@ pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *m
             reads::wrote_item(container, key);
         }
         changes(container);
-        let token = if del { push(&w.list_delitem, container, &[key], Some((&w.list_insert, vec![key, old]))) } else { push(&w.list_setitem, container, &[key, value], Some((&w.list_setitem, vec![key, old]))) };
+        let token = if del { push(&w.list_delitem, container, &[key], None, Some((&w.list_insert, vec![key, old]))) } else { push(&w.list_setitem, container, &[key, value], Some(1), Some((&w.list_setitem, vec![key, old]))) };
         reads::wrote(container, token, How::Index(i), std::ptr::null_mut(), value, -(del as isize));
         return token;
     }
@@ -609,7 +680,7 @@ pub unsafe fn store_item(container: *mut PyObject, key: *mut PyObject, value: *m
 // the code of a Python class runs under the executor. Into anything else it
 // is a write no region makes again: the trace is refused.
 pub unsafe fn store_slice(container: *mut PyObject) -> Token {
-    if !recording() || reads::tensor(container) || reads::owned(container) || made::is(container) || tr_python_setitem(ffi::Py_TYPE(container), 0) != 0 {
+    if !recording() || reads::tensor(container) || made::is(container) || tr_python_setitem(ffi::Py_TYPE(container), 0) != 0 {
         return 0;
     }
     refused(format!("stores a slice of a {}, which a region cannot do again", reads::type_name(container)))
@@ -620,7 +691,7 @@ pub unsafe fn store_slice(container: *mut PyObject) -> Token {
 // no region makes again, and none to record. The reads are told (see
 // reads::fills): a region is entered only where the key is there.
 pub unsafe fn load_item(container: *mut PyObject, key: *mut PyObject) -> Token {
-    if !recording() || ffi::PyDict_Check(container) == 0 || ffi::PyDict_CheckExact(container) != 0 || reads::owned(container) || made::is(container) {
+    if !recording() || ffi::PyDict_Check(container) == 0 || ffi::PyDict_CheckExact(container) != 0 || made::is(container) {
         return 0;
     }
     let w = writers();
@@ -706,22 +777,14 @@ pub unsafe fn write_call(callee: *mut PyObject, args: &[*mut PyObject], keywords
             if ffi::PyList_Check(all[0]) == 0 {
                 return refused(format!("calls {name} on a {}", of(all[0])));
             }
-            // The trace's own record (make_fx's): no write of the body's.
-            if reads::owned(all[0]) {
-                return 0;
-            }
             changes(all[0]);
-            let token = push(&w.list_append, all[0], &[all[1]], Some((&w.list_pop, vec![])));
+            let token = push(&w.list_append, all[0], &[all[1]], Some(0), Some((&w.list_pop, vec![])));
             reads::wrote(all[0], token, How::Append, std::ptr::null_mut(), all[1], 1);
             token
         }
         Writer::Add | Writer::Discard => {
             if ffi::PySet_Check(all[0]) == 0 {
                 return refused(format!("calls {name} on a {}", of(all[0])));
-            }
-            // The trace's own record (make_fx's): no write of the body's.
-            if reads::owned(all[0]) {
-                return 0;
             }
             if let Some(why) = unaskable(all[0], all[1]) {
                 // A set the run made is the run's own (see store_item).
@@ -738,7 +801,7 @@ pub unsafe fn write_call(callee: *mut PyObject, args: &[*mut PyObject], keywords
             changes(all[0]);
             let add = what == Writer::Add;
             let undo = if add == (had == 1) { None } else if add { Some((&w.set_discard, vec![all[1]])) } else { Some((&w.set_add, vec![all[1]])) };
-            let token = push(if add { &w.set_add } else { &w.set_discard }, all[0], &[all[1]], undo);
+            let token = push(if add { &w.set_add } else { &w.set_discard }, all[0], &[all[1]], None, undo);
             let grew = if add == (had == 1) { 0 } else if add { 1 } else { -1 };
             reads::wrote(all[0], token, if add { How::Add } else { How::Discard }, std::ptr::null_mut(), all[1], grew);
             token
@@ -750,6 +813,99 @@ pub unsafe fn write_call(callee: *mut PyObject, args: &[*mut PyObject], keywords
 // executor then asks write_call before it makes the call.
 pub unsafe fn writes_call(callee: *mut PyObject) -> bool {
     writer(tr_bound_function(callee)).is_some()
+}
+
+// ---- At a sweep, while the body runs ----------------------------------------
+
+// Every reference the records of the running trace's writes own to an
+// object of the program's, each once, for the count of a sweep (made.rs):
+// of the writes stamped `from` or later.
+// (Not `how` and what `undo` calls: C code of the interpreter's, of which
+// nothing is let go.)
+pub(super) fn owns(from: u32, count: &mut impl FnMut(*mut PyObject)) {
+    WRITES.read(|ws| {
+        for w in &ws[ws.partition_point(|w| w.born < from)..] {
+            count(w.target.as_ptr());
+            w.args.iter().chain(w.undo.iter().flat_map(|(_, old)| old)).for_each(|o| count(o.as_ptr()));
+        }
+    });
+}
+
+// A sweep (made.rs) found that nobody but the trace's records refers to the
+// objects at `gone`, by the records stamped `from` or later: see the head,
+// WHILE THE BODY RUNS. Returns the tokens of the writes that went with
+// their target, for the reads' log of them, and how many references went.
+// Each goes where no record is borrowed, under the caller's `Releasing`.
+pub(super) fn swept(from: u32, gone: &HashSet<usize>) -> (HashSet<usize>, usize) {
+    let at = |o: &Py<PyAny>| gone.contains(&(o.as_ptr() as usize));
+    let none = unsafe { reads::own(ffi::Py_None()) };
+    let py = unsafe { Python::assume_attached() };
+    let mut went: Vec<Py<PyAny>> = vec![];
+    let dead = WRITES.write(|ws| {
+        let mut young = ws.split_off(ws.partition_point(|w| w.born < from));
+        // (Not one that a store taken for the run's own went into and that
+        // the run did not make: as in _region_writes.)
+        let dead = if young.iter().any(|w| at(&w.target)) { parked::part(&mut young, |w| at(&w.target) && !super::dropped::kept(w.target.as_ptr())) } else { vec![] };
+        for w in young.iter_mut() {
+            if let Some(i) = w.stored.take_if(|i| at(&w.args[*i])) {
+                went.push(std::mem::replace(&mut w.args[i], none.clone_ref(py)));
+                w.let_go = true;
+            }
+            if let Some((_, old)) = w.undo.take_if(|(_, old)| old.iter().any(&at)) {
+                went.extend(old);
+            }
+        }
+        ws.append(&mut young);
+        dead
+    }).unwrap_or_default();
+    let tokens = dead.iter().map(|w| w.token).collect();
+    let n = dead.len() + went.len();
+    drop((dead, went));
+    (tokens, n)
+}
+
+// What holds the item a write is to, by address: the `__dict__` of the
+// object an attribute is stored on (where it has one), else the target.
+unsafe fn holder(w: &Write) -> usize {
+    let attribute = [&writers().setattr, &writers().delattr].iter().any(|f| f.as_ptr() == w.how.as_ptr());
+    let dict = if attribute { reads::instance_dict(w.target.as_ptr()) } else { std::ptr::null_mut() };
+    if dict.is_null() { w.target.as_ptr() as usize } else { dict as usize }
+}
+
+// The stores a sweep let go of the value of that the next recorded write
+// to their holder stores over (see the head): they are none. Among the
+// writes stamped `from` or later, and while the body runs never by the
+// write recorded last (which may yet be taken back: `done`); `over`: the
+// body is over. Returns how many went; each goes where no record is
+// borrowed, under the caller's `Releasing`.
+pub(super) fn stored_over(from: u32, over: bool) -> usize {
+    let stored = WRITES.write(|ws| {
+        let start = ws.partition_point(|w| w.born < from);
+        if !ws[start..].iter().any(|w| w.let_go) {
+            return vec![];
+        }
+        // A keyed store: `how(target, key, value)`.
+        let store = |w: &Write| w.args.len() == 2;
+        let mut young = ws.split_off(start);
+        let mut last: HashMap<usize, usize> = HashMap::new();
+        let mut gone: HashSet<usize> = HashSet::new();
+        for i in 0..young.len().saturating_sub(usize::from(!over)) {
+            let w = &young[i];
+            if let Some(a) = last.insert(unsafe { holder(w) }, i).map(|j| &young[j]).filter(|a| a.let_go && store(a) && store(w))
+                && a.how.as_ptr() == w.how.as_ptr()
+                && a.target.as_ptr() == w.target.as_ptr()
+                && a.args[0].as_ptr() == w.args[0].as_ptr()
+            {
+                gone.insert(a.token);
+            }
+        }
+        let out = if gone.is_empty() { vec![] } else { parked::part(&mut young, |w| gone.contains(&w.token)) };
+        ws.append(&mut young);
+        out
+    }).unwrap_or_default();
+    let n = stored.len();
+    drop(stored);
+    n
 }
 
 // ---- When the body is over -------------------------------------------------
@@ -797,7 +953,9 @@ pub fn _region_writes(py: Python<'_>) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>, Py<
             reads::held_by_trace(&mut hold);
         }
         parked::settle();
-        let dead: HashSet<usize> = ws.iter().map(|w| w.target.as_ptr() as usize).filter(|p| unsafe { parked::refs(*p as *mut PyObject) } == mine[p]).collect();
+        // (Not one that a store taken for the run's own went into and that
+        // the run did not make: the tracer is handed it, and refuses.)
+        let dead: HashSet<usize> = ws.iter().map(|w| w.target.as_ptr() as usize).filter(|p| unsafe { parked::refs(*p as *mut PyObject) } == mine[p] && !super::dropped::kept(*p as *mut PyObject)).collect();
         if dead.is_empty() {
             break;
         }

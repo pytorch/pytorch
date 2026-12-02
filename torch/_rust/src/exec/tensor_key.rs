@@ -43,6 +43,22 @@
 //! for all tensors, those a region is given and those it makes, with the
 //! state a region is traced and entered under (ambient.rs `region_state`).
 //!
+//! WHEN A KEY IS TAKEN. A region is entered by the key a tensor had when
+//! its trace first saw the tensor, never by the one the traced body left:
+//! for what the place is entered with (the arguments of a block or a span,
+//! the tensors inside a container among them) that is before the body's
+//! first instruction (torch/_rust_inductor's `_plan`, which the tracer
+//! calls from `begin`; the guard's check is handed that key). A body may
+//! change the key of such a tensor in place (`transpose_`, an `out=` that
+//! is resized): the next call is compared with what the trace found, as
+//! the place's index by shape is (region.rs `shape_atom`), and the graph
+//! makes the change again (logtrace.py `_End.rekeyed` holds the two
+//! together). A tensor the body reads from state is compared as the trace
+//! leaves it, which is as the trace first saw it or the trace is no
+//! region: one that is not as it was first asked (reads.rs `Keyed`), or
+//! not as the first operator that took it found it (`_End.rekeyed`: a call
+//! that is handed a tensor asks behind itself), is refused.
+//!
 //! May not assume: anything a key does not name. Which object the tensor
 //! is, where its data is and what it shares with other tensors
 //! (overlap.rs), its version counter, whether it is a leaf and what its
@@ -76,6 +92,10 @@ pub struct Keys {
     rows: Vec<tffi::KeyRow>,
     dims: Vec<i64>,
     names: Vec<u8>,
+    // Two words per object: the `__dict__` it had when its own names were
+    // last found to be its key's, and that dict's version tag (0: none
+    // yet). See own_names_seen of csrc/tensor_ffi.cpp.
+    seen: Vec<usize>,
 }
 
 impl Keys {
@@ -87,14 +107,15 @@ impl Keys {
         self.dims.extend(&key.sizes);
         self.dims.extend(&key.strides);
         self.names.extend(&key.names);
+        self.seen.extend([0, 0]);
     }
 
     /// How many of the objects, from the first on, each have their key now:
     /// all of them, or the place of the first that does not. With `homes`
     /// (two per object; or empty) the home and the storage (tensor_home) of
     /// each of those that hold are put there.
-    pub unsafe fn hold(&self, homes: &mut [usize]) -> usize {
-        tffi::tensor_keys_hold(&self.objs, &self.rows, &self.dims, &self.names, &super::plain_tensor_types(), homes)
+    pub unsafe fn hold(&mut self, homes: &mut [usize]) -> usize {
+        tffi::tensor_keys_hold(&self.objs, &self.rows, &self.dims, &self.names, &super::plain_tensor_types(), homes, &mut self.seen)
     }
 }
 
@@ -164,7 +185,7 @@ impl TensorKey {
             &many
         };
         let row = tffi::KeyRow { facts: self.facts, parameter: self.parameter, rank, dims_at: 0, names: self.own.len(), names_at: 0 };
-        tffi::tensor_keys_hold(&[obj as usize], &[row], dims, &self.names, &super::plain_tensor_types(), &mut []) == 1
+        tffi::tensor_keys_hold(&[obj as usize], &[row], dims, &self.names, &super::plain_tensor_types(), &mut [], &mut []) == 1
     }
 }
 
@@ -201,6 +222,17 @@ impl TensorKey {
     #[getter]
     fn marked(&self) -> bool {
         self.facts.bits & 6 != 0
+    }
+
+    /// This key with other sizes, strides and ``requires_grad``, and every
+    /// other field as it is: the key of a tensor of this key once operators
+    /// have changed those of it in place (what an operator can change of
+    /// the tensor it is handed and returns).
+    fn moved(&self, sizes: Vec<i64>, strides: Vec<i64>, requires_grad: bool) -> TensorKey {
+        let mut key = self.clone();
+        (key.sizes, key.strides) = (sizes, strides);
+        key.facts.bits = (key.facts.bits & !1) | u8::from(requires_grad);
+        key
     }
 
     fn __repr__(&self) -> String {

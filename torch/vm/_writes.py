@@ -51,7 +51,15 @@ Guarantees
 
 May not assume
   - that a target is one of the region's arguments;
-  - that a written value is a tensor, or that it can be made again.
+  - that a written value is a tensor, or that it can be made again;
+  - that a written value is the object the run stored: a store whose value
+    nothing but the trace's own records referred to any more (it was stored
+    over, deleted or popped again inside the run) is in the record with
+    ``None`` for the value. The region makes that store too, because the
+    writes behind it name their items by key and by position; but where
+    the write recorded next to what holds its item is a store over it (the
+    same call on the same target under the same key), it is not in the
+    record: the second alone leaves what both left.
 """
 
 import weakref

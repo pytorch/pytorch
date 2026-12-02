@@ -10,7 +10,8 @@
 // What it is given
 //   - by the optimizer (mod.rs's pure_compiled): the instructions of a code
 //     it judged to only compute, by their code units, and for a call the
-//     callee its visits called (judged);
+//     callee its visits called (judged); and those of them it passed as
+//     stores into an object the run made and dropped (dropped);
 //   - by the executor (run.rs), before a place is traced: how many traces
 //     of that place were refused here and left it open (place); and for
 //     each instruction that a traced body or a frame under it is about to
@@ -124,6 +125,9 @@ pub struct Units {
     called: Mutex<HashMap<u32, Vec<Py<PyAny>>>>,
     // The kinds of operands a verdict saw at a code unit.
     shown: kinds::Shown,
+    // The code units of the stores a verdict passed as stores into an
+    // object the run made and dropped (dropped.rs).
+    dropped: Mutex<Vec<u32>>,
     // While frames of the code are observed again: one more than the code
     // unit a trace was refused for (0: none), and how many more frames.
     wanted: AtomicU32,
@@ -213,6 +217,30 @@ pub fn judged(py: Python<'_>, c: &Compiled, units: impl Iterator<Item = (u32, Op
         });
         drop(known_before);
     }
+}
+
+// The optimizer judged the stores at `units` of c's code to go into an object
+// the run made and dropped (dropped.rs). Kept as judged() keeps its units.
+pub fn dropped(c: &Compiled, units: Vec<u32>) {
+    if units.is_empty() {
+        return;
+    }
+    let o = unsafe { own(c) };
+    for at in [Some(c), (!std::ptr::eq(o, c)).then_some(o)].into_iter().flatten() {
+        at.covered.dropped.locked(|kept| {
+            for u in &units {
+                if !kept.contains(u) {
+                    kept.push(*u);
+                }
+            }
+        });
+    }
+}
+
+// Whether a verdict passed the store at code unit `unit` of c's code so.
+fn passed_dropped(c: &Compiled, unit: u32) -> bool {
+    let at = |c: &Compiled| c.covered.dropped.locked(|kept| kept.contains(&unit));
+    at(c) || at(unsafe { own(c) })
 }
 
 // The optimizer's verdict on one instruction of the code `c` runs passes it
@@ -474,6 +502,22 @@ pub unsafe fn step(c: Option<&Compiled>, under: bool, ins: &Instr, site: &rules:
     if trusted {
         raises::over();
         return Ok(false);
+    }
+    // A call of the setter of the grad mode, which a verdict passed as one
+    // that sets the mode to what it is (ambient.rs): asked before it runs.
+    if let Some(why) = callee.filter(|f| super::sets_grad(*f)).and_then(|f| super::ambient::sets_another(ins, f, operands, site.kwnames)) {
+        AGAIN.set(false);
+        let at = c.map_or(String::new(), |c| {
+            super::dropped::found((c.code, ins.origin));
+            format!(" at line {} of {}", c.line(ins.origin), c.qualname)
+        });
+        return Err(format!("it calls torch._C._set_grad_enabled{at} {why}: a region holds such a call only where it sets the grad mode to what the thread has, and the call is no part of a region of this code from now on"));
+    }
+    // A store that a verdict passed as one into an object the run made and
+    // dropped: dropped.rs is told what it stores into before it runs, and
+    // the tracer asks when the body is over.
+    if let Some(c) = c.filter(|c| under && passed_dropped(c, ins.origin)) {
+        super::dropped::note(c.code, ins, callee, operands);
     }
     // kinds.rs is asked about the instructions it names only.
     let operands = if kinds::asked(&ins.op) { operands } else { &[] };

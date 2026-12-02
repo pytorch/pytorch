@@ -170,7 +170,8 @@ size_t tensor_keys_hold(
     ::rust::Slice<const int64_t> dims,
     ::rust::Slice<const uint8_t> names,
     ::rust::Slice<const size_t> classes,
-    ::rust::Slice<size_t> homes) noexcept;
+    ::rust::Slice<size_t> homes,
+    ::rust::Slice<size_t> seen) noexcept;
 
 // These two may throw (a nested tensor, symbolic sizes; a Python-dispatch
 // tensor answers in Python): fallible in the bridge.

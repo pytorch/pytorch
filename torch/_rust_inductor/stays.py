@@ -163,15 +163,6 @@ UNMEASURED = (
 UNDECLARED = frozenset(MEASURED + UNMEASURED)
 
 
-def unmarked(n):
-    """Whether the node calls one of UNDECLARED: an operator that writes to
-    an argument its schema does not mark. Such a call is no dead code when
-    nothing reads its results, and the order of reads and writes that the
-    schemas of a graph tell is not the program's where it is."""
-    schema = getattr(n.target, "_schema", None) if n.op == "call_function" else None
-    return schema is not None and schema.name.partition("::")[2] in UNDECLARED
-
-
 # The arguments that an operator of UNDECLARED writes and does not mark.
 STATISTICS = ("running_mean", "running_var")
 

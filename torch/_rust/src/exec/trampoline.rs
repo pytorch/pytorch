@@ -104,7 +104,8 @@ fn trampolines() -> &'static Trampolines {
 // scheduled GC, GIL drop requests, async exceptions; not exported) at the
 // RESUME starting each function, so calling an empty function through its
 // loop runs exactly that. Returns false with an exception set if a handler
-// raised.
+// raised. The hook lets that frame through to CPython and tells nobody of
+// it (mod.rs `enter`): it is no frame of the run in flight.
 pub unsafe fn eval_breaker() -> bool {
     Python::attach(|py| match trampolines().breaker.bind(py).call0() {
         Ok(_) => true,

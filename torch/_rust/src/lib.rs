@@ -83,7 +83,6 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_cfg_region_stats, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_set_cfg_regions, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_cfg_region_passed_over, m)?)?;
-    m.add_function(wrap_pyfunction!(exec::reads::_region_own, m)?)?;
     m.add_function(wrap_pyfunction!(exec::foreign::_region_keep, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_bound, m)?)?;
     m.add_function(wrap_pyfunction!(exec::writes::_region_writes, m)?)?;
@@ -92,6 +91,11 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_cfg_plan_stats, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_set_cfg_region_observe, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_set_cfg_region_reads, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_set_cfg_shape_index, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_shape_atom, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_set_cfg_region_log, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_cfg_region_log, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::reads::_entry_trims, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_spans, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pure_calls, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pure_callables, m)?)?;
@@ -109,7 +113,12 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_locks, m)?)?;
     m.add_function(wrap_pyfunction!(exec::cells::_cells, m)?)?;
     m.add_function(wrap_pyfunction!(exec::names::_names_deciding, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::names::_names_lookup_under, m)?)?;
     m.add_function(wrap_pyfunction!(exec::parked::_parked_owned, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::made::_made_swept, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::made::_sweep_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::made::_sweep_alone, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::made::_sweep_judged, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pass_hook, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_cfg_opaque_site, m)?)?;
@@ -125,12 +134,15 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<exec::program::Token>()?;
     m.add_function(wrap_pyfunction!(exec::value_reads::_region_value_read, m)?)?;
     m.add_function(wrap_pyfunction!(exec::value_reads::_region_value_needed, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::value_reads::_cfg_plans_again, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_reads, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_settled, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_known, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_made, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::reads::_region_class_has, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_read_misses, m)?)?;
     m.add_class::<exec::reads::Reads>()?;
+    m.add_class::<exec::clock::Clock>()?;
     m.add_class::<exec::overlap::Overlap>()?;
     m.add_class::<exec::identity::Identity>()?;
     m.add_function(wrap_pyfunction!(exec::graph::_run_aten_graph, m)?)?;
@@ -166,6 +178,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::trace_switch::_trace_mode, m)?)?;
     m.add_function(wrap_pyfunction!(exec::unlogged::_unlogged, m)?)?;
     m.add_function(wrap_pyfunction!(exec::built::_built_fills, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::dropped::_region_own, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_abandon, m)?)?;
     m.add_function(wrap_pyfunction!(exec::oplog_door::_oplog_id, m)?)?;

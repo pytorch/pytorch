@@ -89,7 +89,7 @@ pub fn _bridge_answers<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResul
     let dims: Vec<i64> = sizes.iter().flatten().chain(strides.iter().flatten()).copied().collect();
     let row = ffi::KeyRow { facts, parameter: false, rank: sizes.as_ref().map_or(0, Vec::len), dims_at: 0, names: 0, names_at: 0 };
     let class = unsafe { pyo3::ffi::Py_TYPE(obj.as_ptr()) } as usize;
-    out.set_item("tensor_keys_hold", ffi::tensor_keys_hold(&[p], &[row], &dims, &[], &[class, class], &mut [0; 2]) == 1)?;
+    out.set_item("tensor_keys_hold", ffi::tensor_keys_hold(&[p], &[row], &dims, &[], &[class, class], &mut [0; 2], &mut []) == 1)?;
     out.set_item("tensor_sizes", sizes)?;
     out.set_item("tensor_strides", strides)?;
     out.set_item("tensor_span", ffi::tensor_span(t, &mut ffi::TensorSpan::default()))?;

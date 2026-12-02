@@ -277,6 +277,8 @@ exclude = [
     # Docs and editor / dev metadata that scikit-build-core's package walk
     # picks up but legacy setup.py omitted.
     "**/*.md",
+    "!torch/vm/SKILL.md",  # torch.vm.SKILL, python -m torch.vm
+    "!torch/vm/reference/*.md",  # python -m torch.vm PAGE
     "**/.gitignore",
     "**/*.vim",
     # Lint-tool input only (consumed by tools/linter/adapters/header_only_linter.py),
