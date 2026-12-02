@@ -2094,6 +2094,64 @@ class _GuardLedger:
         )
 
 
+class _CapturedBackends:
+    """The backend artifacts a capture's calls compiled, by backend id."""
+
+    def __init__(self, package: _CapturePackage, backend_name: str) -> None:
+        self._package = package
+        self._backend_name = backend_name
+        self._artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
+
+    def take(self) -> None:
+        """Move this capture's backend artifacts out of the process-global list.
+
+        The AOTAutograd cache records a bundled entry under each graph's backend
+        id as the graph compiles; taking them after every call keeps another
+        capture's ``PrecompileContext.clear()`` between calls from losing them.
+        """
+        from torch._dynamo.precompile_context import PrecompileContext
+
+        for backend_id in self._package.cache_entry().backend_ids:
+            if backend_id not in self._artifacts:
+                artifact = PrecompileContext.take_artifact(backend_id)
+                if artifact is not None:
+                    self._artifacts[backend_id] = artifact
+
+    def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
+        """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.output_graph import noop_graph_call
+        from torch._dynamo.precompile_context import EagerCacheArtifact
+
+        self.take()
+        entry = self._package.cache_entry()
+        collected: dict[str, BackendCacheArtifact[Any]] = {}
+        missing: list[_BackendId] = []
+        for backend_id in sorted(entry.backend_ids):
+            artifact = self._artifacts.get(backend_id)
+            backend = self._package.cached_backends.get(backend_id)
+            if artifact is None and backend is not None:
+                # An eager "backend" is an fx graph with no compiled artifact of
+                # its own, and output_graph short-circuits an empty graph to
+                # noop_graph_call without filing anything under its id, which
+                # the bytecode still names; both are carried as-is.
+                if self._backend_name == "eager" or backend is noop_graph_call:
+                    artifact = EagerCacheArtifact(key=backend_id, content=backend)
+            if artifact is None:
+                missing.append(backend_id)
+            else:
+                collected[str(backend_id)] = artifact
+        if missing:
+            raise PackageError(
+                f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
+                f"{len(missing)} of them recorded no serializable artifact: "
+                f"{missing}. The {self._backend_name!r} backend reaches the artifact "
+                f"through the AOTAutograd cache (bundled_autograd_cache); a graph "
+                f"that cache bypassed cannot be served. Check TORCH_LOGS=+aot for "
+                f"the bypass reason."
+            )
+        return collected
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -2138,8 +2196,8 @@ class PrecompileSession(Generic[_P, _R]):
         self._custom_guard_filter = guard_filter_fn is not None
         self._guards = _GuardLedger()
         self._capture_errors: list[str] = []
-        self._backend_artifacts: dict[_BackendId, BackendCacheArtifact[Any]] = {}
         self._package = _CapturePackage(fn)
+        self._backends = _CapturedBackends(self._package, self._backend_name)
         self._guard_filter_fn = self._recording_filter(
             default_guard_filter_fn if guard_filter_fn is None else guard_filter_fn
         )
@@ -2219,60 +2277,11 @@ class PrecompileSession(Generic[_P, _R]):
                 self._capture_errors.append(message)
             raise
         finally:
-            self._take_backend_artifacts()
+            self._backends.take()
 
     def __exit__(self, *exc: object) -> None:
         self._finished = True
         self._compiled = None
-
-    def _take_backend_artifacts(self) -> None:
-        """Move this capture's backend artifacts out of the process-global list.
-
-        The AOTAutograd cache records a bundled entry under each graph's backend
-        id as the graph compiles; taking them after every call keeps another
-        capture's ``PrecompileContext.clear()`` between calls from losing them.
-        """
-        from torch._dynamo.precompile_context import PrecompileContext
-
-        for backend_id in self._package.cache_entry().backend_ids:
-            if backend_id not in self._backend_artifacts:
-                artifact = PrecompileContext.take_artifact(backend_id)
-                if artifact is not None:
-                    self._backend_artifacts[backend_id] = artifact
-
-    def _collect_backends(self) -> dict[str, BackendCacheArtifact[Any]]:
-        """The compiled subgraphs this capture produced, keyed by backend id."""
-        from torch._dynamo.output_graph import noop_graph_call
-        from torch._dynamo.precompile_context import EagerCacheArtifact
-
-        self._take_backend_artifacts()
-        entry = self._package.cache_entry()
-        collected: dict[str, BackendCacheArtifact[Any]] = {}
-        missing: list[_BackendId] = []
-        for backend_id in sorted(entry.backend_ids):
-            artifact = self._backend_artifacts.get(backend_id)
-            backend = self._package.cached_backends.get(backend_id)
-            if artifact is None and backend is not None:
-                # An eager "backend" is an fx graph with no compiled artifact of
-                # its own, and output_graph short-circuits an empty graph to
-                # noop_graph_call without filing anything under its id, which
-                # the bytecode still names; both are carried as-is.
-                if self._backend_name == "eager" or backend is noop_graph_call:
-                    artifact = EagerCacheArtifact(key=backend_id, content=backend)
-            if artifact is None:
-                missing.append(backend_id)
-            else:
-                collected[str(backend_id)] = artifact
-        if missing:
-            raise PackageError(
-                f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
-                f"{len(missing)} of them recorded no serializable artifact: "
-                f"{missing}. The {self._backend_name!r} backend reaches the artifact "
-                f"through the AOTAutograd cache (bundled_autograd_cache); a graph "
-                f"that cache bypassed cannot be served. Check TORCH_LOGS=+aot for "
-                f"the bypass reason."
-            )
-        return collected
 
     def _served_entry(
         self,
@@ -2362,7 +2371,7 @@ class PrecompileSession(Generic[_P, _R]):
             require_complete=require_complete,
             require_no_risky_drops=require_no_risky_drops,
         )
-        backends = self._collect_backends()
+        backends = self._backends.collect()
         op_devices = self._op_devices(backends)
         entry = self._served_entry()[0]
         modules, ops, keys = self._custom_op_sections(entry, op_devices)
