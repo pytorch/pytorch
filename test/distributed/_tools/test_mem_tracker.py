@@ -161,6 +161,10 @@ class TestMemTracker(TestCase):
         accuracy = tracker_max / acc_max
         self.assertAlmostEqual(accuracy, 1.0, delta=0.1)
 
+    @unittest.skipIf(
+        _PYTORCH_MIN_ALLOCATE == 1,
+        "Caching allocator disabled; allocation rounding is a no-op",
+    )
     def test_mem_consumed_rounding(self):
         """
         Tests that ``_WeakRefInfo._calculate_mem_consumed`` applies the 512-byte
@@ -168,11 +172,6 @@ class TestMemTracker(TestCase):
         (cuda and the current accelerator), and reports the exact byte count
         for all other devices.
         """
-        if _PYTORCH_MIN_ALLOCATE == 1:
-            raise unittest.SkipTest(
-                "Caching allocator disabled; allocation rounding is a no-op"
-            )
-
         # CPU storages must never be rounded, regardless of accelerator
         # availability or allocator settings.
         numels, element_size = 3, 4
@@ -213,6 +212,65 @@ class TestMemTracker(TestCase):
             aligned_numels + 1, element_size, accelerator, _MemRefType.PARAM
         )
         self.assertEqual(winfo.mem_consumed, 2 * _PYTORCH_MIN_ALLOCATE)
+
+    @unittest.skipIf(
+        _PYTORCH_MIN_ALLOCATE == 1,
+        "Caching allocator disabled; allocation rounding is a no-op",
+    )
+    def test_mem_consumed_rounding_mocked_accelerator(self):
+        """
+        Tests the per-storage rounding without accelerator hardware: with a
+        non-CUDA accelerator registered as the current one, cuda storages
+        keep their rounding and storages on the accelerator's device are
+        rounded too, so the check cannot depend on the process-wide
+        accelerator alone (it must consult each storage's own device).
+        """
+        from unittest import mock
+
+        import torch.distributed._tools.mem_tracker as mem_tracker_module
+
+        numels, element_size = 3, 4
+
+        def _restore_cache():
+            mem_tracker_module._get_caching_allocator_device_types.cache_clear()
+
+        self.addCleanup(_restore_cache)
+        _restore_cache()  # don't inherit a cached set from earlier tests
+
+        with mock.patch.object(
+            torch.accelerator,
+            "current_accelerator",
+            return_value=torch.device("xpu"),
+        ):
+            _restore_cache()
+            # cpu storages are never rounded
+            winfo = _WeakRefInfo(
+                numels, element_size, torch.device("cpu"), _MemRefType.ACT
+            )
+            self.assertEqual(winfo.mem_consumed, numels * element_size)
+            # cuda storages are rounded even though the current accelerator
+            # is not cuda (this fails on the pre-PR process-wide check)
+            winfo = _WeakRefInfo(
+                numels, element_size, torch.device("cuda"), _MemRefType.ACT
+            )
+            self.assertEqual(winfo.mem_consumed, _PYTORCH_MIN_ALLOCATE)
+            # storages on the current accelerator's device are rounded too
+            winfo = _WeakRefInfo(
+                numels, element_size, torch.device("xpu"), _MemRefType.PARAM
+            )
+            self.assertEqual(winfo.mem_consumed, _PYTORCH_MIN_ALLOCATE)
+            # aligned sizes stay unchanged; one element above rounds to the
+            # next 512-byte multiple
+            aligned_numels = _PYTORCH_MIN_ALLOCATE // element_size
+            for device in (torch.device("cuda"), torch.device("xpu")):
+                winfo = _WeakRefInfo(
+                    aligned_numels, element_size, device, _MemRefType.PARAM
+                )
+                self.assertEqual(winfo.mem_consumed, aligned_numels * element_size)
+                winfo = _WeakRefInfo(
+                    aligned_numels + 1, element_size, device, _MemRefType.PARAM
+                )
+                self.assertEqual(winfo.mem_consumed, 2 * _PYTORCH_MIN_ALLOCATE)
 
     def test_tracker_attribution(self):
         """

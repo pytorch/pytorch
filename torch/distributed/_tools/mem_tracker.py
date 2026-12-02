@@ -28,8 +28,10 @@ from torch.utils.weak import WeakIdKeyDictionary, weakref
 if TYPE_CHECKING:
     from torch.utils.hooks import RemovableHandle
 
-# This value is hard-coded here:
-# https://github.com/pytorch/pytorch/blob/5fba5d83f0703ff8077ab65448a998e9ad6598fd/c10/cuda/CUDACachingAllocator.cpp#L117
+# The minimum block size the CUDA/XPU caching allocators round allocations up
+# to (c10::kMinBlockSize in c10/core/AllocatorConfig.h). PYTORCH_NO_CUDA_MEMORY_CACHING=1
+# only disables the CUDA caching allocator, but is reused here as the signal to
+# turn off MemTracker's rounding emulation wholesale; see _calculate_mem_consumed.
 _PYTORCH_MIN_ALLOCATE = (
     2**9 if int(os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING", 0)) == 0 else 1
 )
@@ -40,17 +42,23 @@ __all__ = ["MemTracker"]
 
 @cache
 def _get_caching_allocator_device_types() -> frozenset[str]:
-    """Return the device types whose storages are served by a caching allocator
-    with the 512-byte minimum allocation granularity
-    (:data:`_PYTORCH_MIN_ALLOCATE`).
+    """Return the device types whose storages this build can round.
 
-    This covers ``"cuda"`` (the in-tree CUDA caching allocator's
-    ``c10::kMinBlockSize``, which also applies to ROCm builds, where tensors
-    report ``device.type == "cuda"``) plus the device type of the current
-    accelerator, so each storage is classified by its own device rather than
-    by the process-wide accelerator alone. The accelerator type is fixed at
-    build time, so it is safe to cache this query instead of issuing it for
-    every tracked tensor storage.
+    The set covers ``"cuda"`` unconditionally: on CUDA/ROCm builds the in-tree
+    CUDA caching allocator serves those storages with the 512-byte minimum
+    block size, and on non-CUDA builds the same rounding applies to CUDA
+    storages emulated via fake tensors. The device type of the current
+    accelerator is added on top, so each storage is classified by its own
+    device rather than by the process-wide accelerator alone.
+
+    The result is cached: this runs per tracked tensor storage, while
+    out-of-tree backends register their accelerator before any real tensor
+    exists, well before tracking starts. Callers that can register a backend
+    mid-process should call ``.cache_clear()`` first.
+
+    Note the rounding is exact for the in-tree CUDA/XPU caching allocators;
+    for an out-of-tree accelerator whose allocator uses a different
+    granularity, the 512-byte emulation is an approximation.
     """
     types = {"cuda"}
     accelerator = torch.accelerator.current_accelerator()
