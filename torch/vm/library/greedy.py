@@ -50,6 +50,19 @@ shapes at every step, for every batch size and prompt length of a bucket:
   (``torch.vm.library.rows``: the state's ``alive`` tensor is declared, and
   the kernels of that module leave the other rows out): one variant serves
   every count.
+- ``moves=False``: a batch stays in the bucket it starts in (the row
+  buckets are then sizes for batches of few prompts, whose prompt pass
+  and steps have fewer rows; with the kernels for running rows a move
+  gains little, and it is a read of the device in front of every call of
+  the step function);
+- ``ahead=True`` (no moves: one row bucket, or ``moves=False``): the driver does not wait
+  for the device between two calls of the step function. Whether a row
+  still runs is written to the state behind a call's steps, copied to
+  pinned memory behind them, and read once the NEXT call's steps are queued
+  (an event behind the copy is waited for, not the stream): the device
+  always has the next steps to go on with. The steps queued behind the
+  last row's end write nothing for any sequence; no call is queued beyond
+  the ``max_new_tokens``.
 
 Where the layout does not apply (the decoder refuses the model, gradients
 are enabled, the positions would pass the model's limit, the stop tokens are
@@ -86,6 +99,8 @@ CATALOG = [
             "row_buckets": "row counts with tensors of their own, 1 to 1024 each; running rows move into the next smaller one ((16, 8, 1))",
             "start_rows": "no batch starts in a bucket of fewer rows, 1 to 1024 (8)",
             "running_rows": "None, or 'mask': the state's alive tensor is declared to torch.vm.library.rows (None)",
+            "moves": "running rows move into the next smaller bucket once they fit (True); False: a batch stays where it starts",
+            "ahead": "the next call of the step function is queued before the exit of the one before is read (one row bucket or moves=False; False)",
             "prompt_chunk": "prompt positions per pass through the blocks; divides length_bucket; 0: one piece (32)",
             "chunk_rows": "a state of fewer rows takes its prompts in one piece, 1 to 1024 (16)",
             "length_bucket": "prompt lengths and numbers of new tokens are padded up to multiples of it, 1 to 4096 (64)",
@@ -144,6 +159,13 @@ class _State:
         self.chunk_index = torch.arange(chunk, device=device)
         # For report(): the steps made by the calls that started here.
         self.made = torch.zeros((), **long)
+        # Whether any row runs behind the last call of the step function,
+        # for a driver that reads it later (``ahead``); ``ready`` is a
+        # tensor of the host that is always True; ``notes`` is how the
+        # host reads ``flag`` without waiting for what is queued behind it.
+        self.flag = torch.zeros((), dtype=torch.bool, device=device)
+        self.ready = torch.ones((), dtype=torch.bool)
+        self.notes: Any = None
 
 
 def _choose(st: _State, logits: torch.Tensor) -> None:
@@ -203,6 +225,48 @@ def _steps(decoder: Any, model: Any, st: _State, count: int) -> torch.Tensor:
     return st.alive.any()
 
 
+class _Notes:
+    """Values read off a device without holding it up. ``take(i, flag)``
+    queues a copy of ``flag`` (a bool of the device) to pinned memory
+    behind the work queued so far, and an event behind the copy;
+    ``read(i)`` waits for that event (not for what was queued behind it)
+    and returns the value. On the host there is nothing to wait for: the
+    copy is the value."""
+
+    def __init__(self, count: int, device: torch.device) -> None:
+        self.cuda = device.type == "cuda"
+        self.device = device
+        self.host = torch.zeros(count, dtype=torch.bool)
+        if self.cuda:
+            self.host = self.host.pin_memory()
+        self.slots = [self.host[i] for i in range(count)]
+        self.events = [torch.cuda.Event() for _ in range(count)] if self.cuda else []
+        self.count = count
+
+    def take(self, i: int, flag: torch.Tensor) -> None:
+        self.slots[i].copy_(flag, non_blocking=True)
+        if self.cuda:
+            # Behind the copy: on the stream of the flag's device, which
+            # need not be the current device's.
+            self.events[i].record(torch.cuda.current_stream(self.device))
+
+    def read(self, i: int) -> bool:
+        if self.cuda:
+            self.events[i].synchronize()
+        return bool(self.slots[i])
+
+
+def _steps_unread(decoder: Any, model: Any, st: _State, count: int) -> torch.Tensor:
+    """COUNT steps; whether any row still runs behind them is also written
+    to the state (``st.flag``), for a caller that goes on without the
+    device and reads it later."""
+    for _ in range(count):
+        _step(decoder, model, st)
+    more = st.alive.any()
+    st.flag.copy_(more)
+    return more
+
+
 def _move(decoder: Any, st: _State, small: _State) -> torch.Tensor:
     """The rows of ST that still run (at most as many as SMALL has rows)
     into the first rows of SMALL, a state of fewer rows and the same
@@ -257,6 +321,8 @@ class Greedy:
         chunk_rows: int = 16,
         length_bucket: int = 64,
         stop_bucket: int = 16,
+        ahead: bool = False,
+        moves: bool = True,
     ) -> None:
         if decoder is None:
             raise TypeError(
@@ -290,6 +356,14 @@ class Greedy:
         if running_rows not in (None, "mask"):
             raise ValueError(f"running_rows is None or 'mask'; got {running_rows!r}")
         self.running_rows = running_rows
+        if type(ahead) is not bool:
+            raise ValueError(f"ahead is True or False; got {ahead!r}")
+        if type(moves) is not bool:
+            raise ValueError(f"moves is True or False; got {moves!r}")
+        self.moves = moves and len(row_buckets) > 1
+        # Without moves nothing has to be read between two calls of the
+        # step function but the exit.
+        self.ahead = ahead and not self.moves
         self.length_bucket = _whole("length_bucket", length_bucket, 1, 4096)
         self.stop_bucket = _whole("stop_bucket", stop_bucket, 1, 4096)
         _whole("prompt_chunk", prompt_chunk, 0, length_bucket)
@@ -383,6 +457,10 @@ class Greedy:
             # whatever mode those run in.
             with torch.inference_mode(False), torch.no_grad():
                 st = _State(self.decoder, model, *key[:5], self.steps_per_run, chunk)
+            if self.ahead:
+                # One read per call of the step function at most.
+                runs = -(-(st.new + self.steps_per_run) // self.steps_per_run)
+                st.notes = _Notes(runs, st.flag.device)
             if self.running_rows == "mask":
                 from torch.vm.library import rows as rows_library
 
@@ -448,7 +526,9 @@ class Greedy:
             return self._as_written(prompts, "the bucket's tensors are in use")
         st.busy = True
         try:
-            return self._decode_into(st, settings, model, prompts, new, stop_ids)
+            if st.notes is None:
+                return self._decode_into(st, settings, model, prompts, new, stop_ids)
+            return self._decode_into_ahead(st, settings, model, prompts, new, stop_ids)
         finally:
             st.busy = False
 
@@ -475,6 +555,29 @@ class Greedy:
         # the bucket's, read once.
         return tokens.clone(), lengths.clone()
 
+    def _decode_into_ahead(self, st, settings, model, prompts, new, stop_ids):
+        """``_decode_into`` for a driver that does not wait for the device
+        (``ahead``): the prompt's chunks are queued first (they read the
+        prompts and their length only), and the loop's state is written
+        while they run."""
+        rows, length = prompts.shape
+        stops = stop_ids.shape[0]
+        st.prompts[:rows, :length] = prompts
+        st.prompt_length.fill_(length)
+        self._chunks(model, st, length)
+        st.stop_ids.fill_(-1)
+        st.stop_ids[:stops] = stop_ids
+        st.tokens.fill_(settings.pad_id)
+        st.pad.fill_(settings.pad_id)
+        st.lengths.zero_()
+        st.step.zero_()
+        st.limit.fill_(new)
+        torch.lt(st.row_index, rows, out=st.alive)
+        tokens, lengths = st.tokens[:rows, :new], st.lengths[:rows]
+        self._loop_ahead(model, st, new)
+        st.made.add_(st.step)
+        return tokens.clone(), lengths.clone()
+
     def _chunks(self, model, st, length):
         """The prompts but for their last token through the blocks, as many
         chunks as LENGTH needs, each from a frame of its own."""
@@ -482,7 +585,10 @@ class Greedy:
         while offset < length - 1:
             st.chunk_offset.fill_(offset)
             st.chunk_tokens.copy_(st.prompts[:, offset : offset + st.chunk])
-            self._chunk(model, st)
+            if st.notes is None:
+                self._chunk(model, st)
+            else:
+                self._chunk_unread(model, st)
             offset += st.chunk
             self._counts["chunk_runs"] += 1
         if offset == 0:
@@ -495,6 +601,34 @@ class Greedy:
         length, where a chunk starts) differ from call to call."""
         return bool(_prompt_chunk(self.decoder, model, st))
 
+    def _chunk_unread(self, model, st):
+        """One chunk, not waited for: the read at its end (which keeps this
+        call out of what a compiler makes of the caller's frames) is of a
+        tensor of the host."""
+        _prompt_chunk(self.decoder, model, st)
+        return bool(st.ready)
+
+    def _unread(self, model, st):
+        """The next steps, not waited for (see ``_chunk_unread``): what
+        they hand out is dropped, the state has it (``st.flag``)."""
+        _steps_unread(self.decoder, model, st, self.steps_per_run)
+        return bool(st.ready)
+
+    def _loop_ahead(self, model, st, new):
+        """The steps, with the device kept busy: a call of the step
+        function is queued, then the exit of the call BEFORE it is read
+        (``_Notes``). At most as many calls as NEW tokens need: behind
+        them no row runs (the state counts the steps), so the last one
+        needs no read, and no step is queued that would pass the state's
+        spare columns and slots."""
+        notes = st.notes
+        runs = min(-(-new // self.steps_per_run), notes.count)
+        for i in range(runs):
+            self._unread(model, st)
+            notes.take(i, st.flag)
+            if i and not notes.read(i - 1):
+                break
+
     def _loop(self, model, st):
         """The steps. Nothing that is another object or another number from
         call to call or from step to step is in the frames below: the state
@@ -505,7 +639,7 @@ class Greedy:
         moved = []
         try:
             while True:
-                if st.rows > self.row_buckets[-1]:
+                if self.moves and st.rows > self.row_buckets[-1]:
                     small = self._smaller(model, st)
                     if small is not None:
                         self._moved(st, small)

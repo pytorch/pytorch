@@ -239,9 +239,9 @@ region      read: 16 ops, 1 variant(s)
 === library_greedy gpt2
 gpt2: 0 of 70 decodes differ from the stock loop; region runs per call 3.0
 driver      calls 70, as written 0, states [(16, 64, 64, 16, 32)]
-note        72 of 72 kernel(s) put in, each handed the mask const_38 of 16 rows
-region      Greedy._chunk: 105 ops, 1 variant(s)
-region      Greedy._more: 913 ops, 1 variant(s)
+note        72 of 72 kernel(s) put in, each handed the mask const_36 of 16 rows
+region      _prompt_chunk: 113 ops, 1 variant(s)
+region      _steps_unread: 978 ops, 1 variant(s)
 === entry_cost 4
 N = 4: one region of 8 operators, 8 weights, 433 reads, 1 variant(s)
 ~ N = 4: 18.2 microseconds per call with the region's graph replaced by a stub (median of nine rounds; 18.1 to 18.7)
@@ -1150,7 +1150,7 @@ passes: DEEP, then static_parameters, one_cuda_graph({}, sightings=3, places=8)
 calls whose result is further from eager than vm.tolerance: 0 of 40; the caches within it: True; the counters equal: True
 explain: the region goes to vm.passes.Inductor with CUDA graphs, not to one bound CUDA graph: an input is no CUDA tensor
 === library_catalog page
-the catalogue: 44 entries under 7 needs
+the catalogue: 46 entries under 8 needs
   the model's own code as the engine can capture it: 5
   a loop on the device: 3
   a lowering: 6
@@ -1158,11 +1158,12 @@ the catalogue: 44 entries under 7 needs
   what to try first: 8
   a kernel nobody wrote yet: 6
   the device's constants: 2
-the page: 59 lines, the longest 150 wide (one screen: at most 70 by 150)
+  the host's own time: 2
+the page: 62 lines, the longest 150 wide (one screen: at most 70 by 150)
 python -m torch.vm library prints the page of this build's entries: True
 the table that ships is what the library's modules list: True
-every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 142 of 142
-entries whose example is a run of python -m torch.vm.examples: 44 of 44
+every name is a callable; knobs that are parameters of it, keywords it hands on or settings of its module: 151 of 151
+entries whose example is a run of python -m torch.vm.examples: 46 of 46
 === library_catalog as_written
 as_written() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'static_parameters', "Inductor({'triton.cudagraphs': True})"]
 the names of vm.FAST: True
@@ -1177,7 +1178,7 @@ stores=False, lower=False, on the CPU: 12 calls, differ from eager (results and 
 === library_catalog decode_step
 decode_step() = ['split', 'pin_calls', 'use_aten', 'lift_guard', 'pure_calls', 'spans', 'regions', 'bypass_cold', 'fuse_cache_attention', 'fuse_skinny_linear', 'fuse_attention_step', 'fuse_layer_products', 'fuse_counters', 'static_parameters', 'one_cuda_graph']
 the list of torch.vm.library.decode_step.passes(): True
-decode_step(fallback=True, head_dims=(16,), max_rows=4, regions=...): fuse_skinny_linear(max_rows=4, group=4, alone_up_to=4096, warps=2048, fallback=True); regions at call 8
+decode_step(fallback=True, head_dims=(16,), max_rows=4, regions=...): fuse_skinny_linear(max_rows=4, group=4, alone_up_to=262144, warps=2048, fallback=True); regions at call 8
 an unknown keyword: TypeError: decode_step.passes has no keyword no_such_knob
 on the CPU, every kernel's fallback: 40 steps, further from eager than vm.tolerance 0; region runs in the last call 1
   2 attention(s) with their cache writes, normalizations and rotations are one launch of attention_step each
@@ -1232,6 +1233,11 @@ left out without a device: 3
 ~ left out: replay.N: a recorded CUDA graph's replay by its launches (this process has no CUDA device)
 ~ left out: synchronize.idle, launch.small: the wait for a device (this process has no CUDA device)
 ~ left out: kernel.Nmb as a device's time per launch: the rows above are the CPU's kernel (this process has no CUDA device)
+=== library_catalog host
+huge_pages() twice: two reports of HugePages; whole huge pages asked for: True; no more in huge pages than asked for: True; a sentence each: True
+after_calls(3), a report behind each of four calls: [False, False, True, True]
+where the kernel's setting is never: asked for 0 bytes; said: nothing was asked: transparent huge pages are set to never
+~ here: asked for 392 MB in 14 range(s); 238 MB are in huge pages now
 === kit
 written: scale_kernel.py, scale_pass.py, scale_test.py, scale_trial.py
 a second kit of the same name: FileExistsError, nothing overwritten

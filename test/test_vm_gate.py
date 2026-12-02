@@ -27364,6 +27364,12 @@ LOCKS_PY_KNOWN = {
     # package, which it finds on the package's path and imports by name
     # (its own modules; `resolve` imports the module an entry's name is in).
     ("vm/library/__init__.py", "import_module("): 3,
+    # torch.vm.library.host: madvise of the C library, called through
+    # ctypes (the GIL is given up around the call; the kernel runs no
+    # Python code). A program calls it between two calls of a compiled
+    # function; nothing of the engine or of a pass does.
+    ("vm/library/host.py", "import ctypes"): 1,
+    ("vm/library/host.py", "ctypes.CDLL"): 1,
     ("vm/examples/__main__.py", "concurrent"): 2,
     ("vm/examples/inventory.py", "import_module("): 1,
     ("vm/examples/unwritten.py", "import ctypes"): 1,
@@ -67109,14 +67115,34 @@ class TestVmLibraryDecodeStep(TestCase):
             names,
             [
                 "fuse_cache_attention(loads=2, threads=512, share_mask=True, fallback=False)",
-                "fuse_skinny_linear(max_rows=8, group=4, alone_up_to=4096, warps=1024, fallback=False)",
+                "fuse_skinny_linear(max_rows=8, group=4, alone_up_to=262144, warps=1024, fallback=False)",
                 "fuse_attention_step(loads=2, block_warps=16, head_dims=(64, 128), fallback=False)",
                 "fuse_layer_products(swiglu=True, split_norm=True, fuse_norm=False, fuse_residual=False, at_once=16, warps=1024, fallback=False)",
                 "fuse_counters(at_least=4, fallback=False)",
-                "one_cuda_graph({}, sightings=3, places=0)",
+                "one_cuda_graph({'realize_opcount_threshold': 6}, sightings=3, places=0)",
             ],
         )
         self.assertIs(made[-2], vm.passes.static_parameters)
+        # The recipe's own two defaults give way to a caller's values: the
+        # passes' own defaults are those keywords.
+        self.assertEqual(
+            decode_step.DEFAULTS,
+            {"alone_up_to": 262144, "config": {"realize_opcount_threshold": 6}},
+        )
+        made = decode_step.passes(alone_up_to=4096, config=None)
+        self.assertEqual(
+            (repr(made[len(vm.DEFAULT_PASSES) + 1]), repr(made[-1])),
+            (
+                "fuse_skinny_linear(max_rows=8, group=4, alone_up_to=4096, warps=2048, fallback=False)",
+                "one_cuda_graph({}, sightings=3, places=8)",
+            ),
+        )
+        # (Each list has a dict of its own.)
+        decode_step.passes()[-1].config["benchmark_kernel"] = True
+        self.assertEqual(
+            repr(decode_step.passes()[-1]),
+            "one_cuda_graph({'realize_opcount_threshold': 6}, sightings=3, places=8)",
+        )
         with self.assertRaises(TypeError) as raised:
             decode_step.passes(rows=4)
         self.assertIn(
@@ -67433,9 +67459,11 @@ def generator(**knobs):
     lower = knobs.pop("lower", None)
     if not knobs.pop("recipe", False):
         # The form with row buckets, unless the member names the mask; 4
-        # steps a run, unless it names another count.
+        # steps a run, unless it names another count; the driver that
+        # waits for the exit of a run, unless it names ahead.
         knobs.setdefault("running_rows", None)
         knobs.setdefault("steps_per_run", 4)
+        knobs.setdefault("ahead", False)
     return greedy_decode.generator(model, stop_ids=STOPS, max_new_tokens=12, pad_id=0, decoder=tiny.TinyDecoder(),
                                    lower=lower, configure=DEEP, **knobs)
 if MEMBER == "knob":
@@ -67585,9 +67613,30 @@ elif MEMBER == "step":
         alive.logical_or_(best == 3)
         token.copy_(best)
         return alive.any()
+    def gelued(x):
+        # The tanh form of GELU as its own operators behind a product: the product's kernel takes it.
+        y = torch.addmm(b1, x + table[token], w1).view(8, 1, 64)
+        h = 0.5 * y * (1.0 + torch.tanh(0.7978845608028654 * (y + 0.044715 * torch.pow(y, 3.0))))
+        best = torch.mm(torch.mm(h.view(-1, 64), w2), table.t()).argmax(-1)
+        chosen.copy_(torch.where(alive, best, 0))
+        alive.logical_and_(best != 7)
+        token.copy_(best)
+        return alive.any()
+    def gelu_read_twice(x):
+        # Something else reads the product too: the GELU stays the operators'.
+        y = torch.addmm(b1, x + table[token], w1)
+        h = 0.5 * y * (1.0 + torch.tanh(0.7978845608028654 * (y + 0.044715 * torch.pow(y, 3.0)))) + y
+        best = torch.mm(torch.mm(h, w2), table.t()).argmax(-1)
+        chosen.copy_(torch.where(alive, best, 0))
+        alive.logical_and_(best != 7)
+        token.copy_(best)
+        return alive.any()
     step = {"masked": masked, "undeclared": masked, "wide": masked, "few_columns": masked, "read": read,
-            "handed": handed, "stored": stored, "revived": revived}[how]
+            "handed": handed, "stored": stored, "revived": revived, "gelu": gelued, "gelu_off": gelued,
+            "gelu_read_twice": gelu_read_twice}[how]
     knobs = {"min_columns": 8}
+    if how == "gelu_off":
+        knobs["gelu"] = False
     if how == "wide":
         knobs["max_rows"] = 4
     if how == "few_columns":
@@ -67609,10 +67658,13 @@ elif MEMBER == "step":
             have, want = decode(fast, x), decode(step, x)
             differ += not (bool((have[0] == want[0]).all()) and bool(have[1] == want[1]))
     text = str(vm.explain(fast))
+    graphs = str(vm.explain(fast, view="fx"))
     said = {
         "wrong": differ,
         "notes": sorted({line.split("rows.Kernels: ", 1)[1] for line in text.splitlines() if "rows.Kernels: " in line}),
         "regions": sum(1 for r in vm.regions(fast) if r["state"] == "region"),
+        # Products whose kernel was asked for the GELU too (in the graphs the versions run).
+        "with_gelu": sum(1 for line in graphs.splitlines() if "vmrows.linear.default(" in line and ", True, " in line),
     }
 print(json.dumps(said))
 """
@@ -67709,6 +67761,47 @@ LIBRARY_KNOBS = {
         lambda t, s: t.assertTrue(any("stay as traced (fewer than 100 columns)" in n for n in s["notes"]), msg=str(s["notes"])),
     ),
 }  # fmt: skip
+# The driver over a GPT-2 of the transformers library (two blocks, random
+# weights) whose cache keeps a layer's keys and values in one tensor.
+JOINT_CACHE_CHILD = r"""
+import json, sys
+import torch
+import torch.vm as vm
+from transformers import GPT2Config, GPT2LMHeadModel
+from torch.vm.library import greedy_decode, plain
+torch.manual_seed(0)
+model = GPT2LMHeadModel(GPT2Config(vocab_size=96, n_positions=256, n_embd=32, n_layer=2, n_head=2)).eval()
+stops = torch.tensor([3, 7, 11, 19])
+if sys.argv[1] == "recipe":
+    # What the recipe builds where nothing is named: the joint cache and
+    # the driver that does not wait.
+    fast = greedy_decode.generator(model, stop_ids=stops, max_new_tokens=12, pad_id=0, lower=None, kernels={"min_columns": 8})
+else:
+    fast = greedy_decode.generator(model, stop_ids=stops, max_new_tokens=12, pad_id=0, lower=None, running_rows="mask",
+                                   row_buckets=(16,), kernels={"min_columns": 8}, ahead=sys.argv[1] == "ahead",
+                                   decoder=plain.Gpt2(joint_cache=True))
+shapes = [(16, 5), (5, 9), (11, 3), (1, 4), (16, 40)]
+wrong = 0
+with torch.no_grad():
+    for n in range(60):
+        batch, length = shapes[n % len(shapes)]
+        prompts = torch.randint(0, 96, (batch, length), generator=torch.Generator().manual_seed(n % 7))
+        got, want = fast(prompts), plain.Gpt2().stock(model, prompts, stops, 12, 0)
+        wrong += not (torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]))
+states = list(fast.driver._states.values())
+layers = sorted({type(layer).__name__ for st in states for layer in st.cache.layers})
+both = states[0].cache.layers[0].both
+keys, values = states[0].cache.layers[0].update(torch.zeros(16, 2, 0, 16), torch.zeros(16, 2, 0, 16))
+graphs = str(vm.explain(fast.compiled, view="fx")).splitlines()
+print(json.dumps({
+    "wrong": wrong, "stock_calls": fast.report()["stock_calls"], "layers": layers, "both": list(both.shape),
+    "views": [keys.shape == values.shape, keys.data_ptr() == both.data_ptr(), values.data_ptr() == both[:, :, :, 1].data_ptr()],
+    "regions": sorted({r["function"] for r in vm.regions(fast.compiled) if r["state"] == "region"}),
+    "ahead": fast.driver.ahead,
+}))
+"""
+
+
 # A value outside a knob's range, and the range the error names.
 LIBRARY_RANGES = {
     "steps_per_run": ({"steps_per_run": 0}, "steps_per_run is a whole number from 1 to 64; got 0"),
@@ -67757,22 +67850,142 @@ class TestVmLibraryGreedy(TestCase):
         self.assertEqual(said["regions"]["Greedy._more"][1], 3)
         self.assertEqual(said["notes"], [])
 
-    def test_the_recipe_hands_the_kernels_the_mask_by_default(self):
+    @parametrize("driver", ("ahead", "waits"))
+    def test_the_recipe_hands_the_kernels_the_mask_by_default(self, driver):
         # generator(model, ...) with no knob: one bucket of 16 rows, 8 steps
-        # a run and the kernels' pass. This decoder's products have fewer
-        # columns than the pass's stock bound, so they stay and the pass
-        # says so; the choice of the next token of each step goes in.
-        said = library_child(self, "knob", {"recipe": True})
+        # a run, the kernels' pass, and the driver that queues the next run
+        # before it reads the exit of the run before; with ahead=False the
+        # driver that waits, as the recipe was before. This decoder's products
+        # have fewer columns than the pass's stock bound, so they stay and
+        # the pass says so; the choice of the next token of each step goes
+        # in.
+        knobs = (
+            {"recipe": True} if driver == "ahead" else {"recipe": True, "ahead": False}
+        )
+        said = library_child(self, "knob", knobs)
         wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
         self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
         self.assertEqual(said["report"]["running_rows"], "mask")
         self.assertEqual(said["report"]["row_buckets"], [16])
         self.assertEqual(said["report"]["steps_per_run"], 8)
         self.assertEqual(said["report"]["states"], [[16, 64, 64, 16, 32]])
-        self.assertEqual(said["regions"]["Greedy._more"][1], 1)
         notes = " | ".join(said["notes"])
         self.assertIn("node(s) stay as traced (fewer than 256 columns)", notes)
-        self.assertIn("8 of 8 kernel(s) put in, each handed the mask", notes)
+        if driver == "ahead":
+            # The steps are regions of the function that makes them. (How
+            # many steps one of them holds is the schedule's: under this
+            # child's early one each step is a region of its own.)
+            self.assertNotIn("Greedy._more", said["regions"], msg=str(said))
+            self.assertIn("_steps_unread", said["regions"], msg=str(said))
+            self.assertIn("kernel(s) put in, each handed the mask", notes)
+        else:
+            self.assertEqual(said["regions"]["Greedy._more"][1], 1)
+            self.assertIn("8 of 8 kernel(s) put in, each handed the mask", notes)
+
+    @parametrize("steps", (1, 4, 8))
+    def test_ahead_queues_the_next_steps_before_the_exit_is_read(self, steps):
+        # ahead=True: the driver reads the exit of a run of the step
+        # function once the NEXT run is queued (the flag is the state's,
+        # written by the run). The sequences are the stock loop's for every
+        # shape, also where every row ends in the first run, where
+        # max_new_tokens is no multiple of the steps a run and where it is
+        # edited; the steps are regions of the function that makes them,
+        # not of a frame that reads their exit.
+        knobs = {
+            "running_rows": "mask",
+            "row_buckets": [16],
+            "steps_per_run": steps,
+            "ahead": True,
+            "kernels": {"min_columns": 8},
+        }
+        said = library_child(self, "knob", knobs)
+        wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertEqual(said["report"]["stock_calls"], 0, msg=str(said))
+        self.assertNotIn("Greedy._more", said["regions"], msg=str(said))
+        self.assertIn("_steps_unread", said["regions"], msg=str(said))
+        # No run is queued beyond what max_new_tokens needs.
+        report = said["report"]
+        self.assertLessEqual(
+            report["steps"], report["calls"] * (12 + steps - 1), msg=str(said)
+        )
+
+    def test_without_moves_a_batch_stays_in_its_start_bucket(self):
+        # moves=False: the row buckets are start sizes only (a batch of up
+        # to 8 prompts has a prompt pass and steps of 8 rows), nothing is
+        # read between two runs but the exit, so ahead applies.
+        knobs = {
+            "running_rows": "mask",
+            "row_buckets": [16, 8],
+            "moves": False,
+            "ahead": True,
+            "chunk_rows": 8,
+            "kernels": {"min_columns": 8},
+        }
+        said = library_child(self, "knob", knobs)
+        wrong = [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")]
+        self.assertEqual(wrong, [0, 0, 0, 0], msg=str(said))
+        self.assertEqual(said["report"]["moves"], 0, msg=str(said))
+        self.assertEqual({r[0] for r in said["report"]["states"]}, {16, 8})
+        self.assertIn("_steps_unread", said["regions"], msg=str(said))
+        self.assertEqual(
+            len([n for n in said["notes"] if "put in" in n]), 2, msg=str(said)
+        )
+        said = library_child(
+            self,
+            "knob",
+            {
+                "running_rows": "mask",
+                "row_buckets": [16, 8],
+                "moves": False,
+                "kernels": {"min_columns": 8},
+            },
+        )
+        self.assertEqual(
+            [said[k] for k in ("wrong", "wrong_5", "wrong_stop", "wrong_pad")],
+            [0, 0, 0, 0],
+            msg=str(said),
+        )
+        self.assertEqual(said["report"]["moves"], 0, msg=str(said))
+        self.assertIn("Greedy._more", said["regions"], msg=str(said))
+
+    @parametrize("driver", ("ahead", "waits", "recipe"))
+    def test_a_joint_cache_keeps_the_sequences(self, driver):
+        # plain.Gpt2(joint_cache=True): a layer's keys and values are one
+        # tensor [rows, heads, slots, 2, D], written once per update; the
+        # model's attention is handed views of it. The sequences are the
+        # stock loop's (with the library's own cache), for sizes the
+        # generator was built for and others.
+        try:
+            import transformers  # noqa: F401
+        except ImportError:
+            self.skipTest("needs the transformers library")
+        command = [sys.executable, "-c", JOINT_CACHE_CHILD, driver]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=900)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-3000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual((said["wrong"], said["stock_calls"]), (0, 0), msg=str(said))
+        self.assertEqual(said["layers"], ["JointStaticLayer"], msg=str(said))
+        self.assertEqual(said["both"][2:], [136, 2, 16], msg=str(said))
+        self.assertEqual(said["views"], [True, True, True], msg=str(said))
+        self.assertEqual(said["ahead"], driver != "waits", msg=str(said))
+
+    def test_ahead_and_moves_are_true_or_false(self):
+        from torch.vm.library import greedy, tiny
+
+        for knob in ("ahead", "moves"):
+            with self.assertRaisesRegex(ValueError, f"{knob} is True or False; got 1"):
+                greedy.Greedy(
+                    None, None, 12, 0, decoder=tiny.TinyDecoder(), **{knob: 1}
+                )
+        # With moves between buckets the driver reads how many rows run in
+        # front of every run: ahead does not apply and is off.
+        made = greedy.Greedy(None, None, 12, 0, decoder=tiny.TinyDecoder(), ahead=True)
+        self.assertFalse(made.ahead)
+        made = greedy.Greedy(
+            None, None, 12, 0, decoder=tiny.TinyDecoder(), ahead=True, moves=False
+        )
+        self.assertTrue(made.ahead)
 
     @parametrize("knob", sorted(LIBRARY_RANGES))
     def test_a_knob_out_of_its_range_raises_with_the_range(self, knob):
@@ -67872,6 +68085,9 @@ LIBRARY_STEPS = {
     "handed": r"^the graph is left as it is: a row that does not run may be read: the graph hands out \w+, which may hold a row that does not run$",
     "stored": r"^the graph is left as it is: a row that does not run may be read: \w+ writes a value that may hold a row that does not run into const_\d+, which is not declared unread$",
     "revived": r"^the graph is left as it is: a row that does not run may be read: logical_or_ writes to the mask other than by logical_and_$",
+    "gelu": r"^3 of 3 kernel\(s\) put in, each handed the mask const_\d+ of 8 rows$",
+    "gelu_off": r"^3 of 3 kernel\(s\) put in, each handed the mask const_\d+ of 8 rows$",
+    "gelu_read_twice": r"^3 of 3 kernel\(s\) put in, each handed the mask const_\d+ of 8 rows$",
 }  # fmt: skip
 
 
@@ -68019,9 +68235,11 @@ class TestVmLibraryRows(TestCase):
                 any(re.search(note, n) for n in said["notes"]), msg=str(said["notes"])
             )
         put_in = [n for n in said["notes"] if "put in" in n]
-        self.assertEqual(
-            len(put_in), int(how in ("masked", "few_columns")), msg=str(said["notes"])
-        )
+        fused = ("masked", "few_columns", "gelu", "gelu_off", "gelu_read_twice")
+        self.assertEqual(len(put_in), int(how in fused), msg=str(said["notes"]))
+        # The tanh GELU behind a product goes into the product's kernel
+        # where nothing else reads the product (and the knob is on).
+        self.assertEqual(said["with_gelu"] > 0, how == "gelu", msg=str(said))
 
 
 @unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
@@ -68517,7 +68735,7 @@ class TestVmLibraryCatalogue(TestCase):
         # name as the page lists it; a need nothing ships for says so.
         heads = [line[3:] for line in lines if line.startswith("## ")]
         self.assertEqual(heads, [heading for _, heading, _ in library.NEEDS])
-        self.assertEqual(len(heads), 7)
+        self.assertEqual(len(heads), 8)
         listed = [line.split()[0] for line in lines if re.match(r"  \S", line)]
         names = [library._short(e["name"], 2) for e in entries]
         self.assertEqual(sorted(n for n in listed if n != "-"), sorted(names))
@@ -72142,6 +72360,3066 @@ class TestVmBackInTheFirstState(TestCase):
 
 
 instantiate_parametrized_tests(TestVmBackInTheFirstState)
+
+
+OUTGROWN_PROGRAM = r"""
+import collections.abc
+import json
+import sys
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+PROGRAM = sys.argv[1]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+
+
+class Plain:
+    pass
+
+
+class Late:
+    pass
+
+
+THING = Plain()
+
+
+def asked(question):
+    # One block, and so one region, with the question inside it.
+    def inner(y):
+        return y * 3 if question() else y - 1
+
+    def outer(x):
+        return inner(x.sin() + 1).tanh().cos().exp()
+
+    return outer
+
+
+PROGRAMS = {
+    "asks_an_abc": asked(lambda: isinstance(THING, collections.abc.Sized)),
+    "asks_none": asked(lambda: isinstance(THING, Plain)),
+    "asks_of_two": asked(lambda: isinstance(THING, Plain)),
+    "registers_at_every_call": asked(lambda: isinstance(THING, collections.abc.Sized)),
+}
+KEPT = []
+
+
+def another_thing():
+    # Another object under the name, and the first one lives on: a second
+    # region beside the first, which stays one that a call may enter.
+    global THING
+    KEPT.append(THING)
+    THING = Plain()
+
+
+def main():
+    program = PROGRAMS[PROGRAM]
+    compiled = vm(program, passes=EARLY)
+    taken = torch._rust._cfg_region_shapes_taken
+    x = torch.ones(3)
+    same, held, shapes, traced = [], [], [], []
+    for call in range(60 if PROGRAM == "registers_at_every_call" else 14):
+        if PROGRAM == "registers_at_every_call":
+            if call >= 8:
+                # Another class at every call: every region the place
+                # traces is outgrown at the next call.
+                collections.abc.Container.register(type("Late", (), {}))
+        elif call == 7 and PROGRAM == "asks_of_two":
+            another_thing()
+        elif call == 7:
+            # The answer of the block's question stays what it was.
+            collections.abc.Container.register(Late)
+        before = taken()
+        same.append(bool(torch.equal(program(x), compiled(x))))
+        shapes.append(taken() - before)
+        records = [t for t in ri.traces if "outer" in t.name]
+        # The regions of the place whose reads are still held.
+        held.append(sum(t.state == "region" and t.reads is not None for t in records))
+        traced.append(len(records))
+    rows = [{k: r.get(k) for k in ("state", "variants", "runs", "misses")} for r in vm.regions(compiled) if r["function"].endswith("outer") and r["kind"] == "block"]
+    states = [(t.state, t.reads is not None, t.runs) for t in records]
+    print(json.dumps({"same": same, "held": held, "shapes": shapes, "rows": rows, "records": states, "refused": ri.stats["refused"], "traced": traced}))
+
+
+main()
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmOutgrownVariants(TestCase):
+    """A region whose trace asked ``isinstance`` or ``issubclass`` of a class
+    with ABCMeta's machinery is entered only while abc's counter of
+    registrations is what its trace read. The counter only grows, so once it
+    has moved no call enters that region again: its place lets go of it at
+    its next entry, as it lets go of a region whose object died, instead of
+    keeping it among the variants every call is looked up in. A place that
+    is left with one variant asks that one without taking the shape of the
+    call's arguments for its second index. The record of the region that
+    was let go stays a region with its runs, and the miss that found the
+    counter moved is counted on it; what its trace read is no longer held.
+    A region that asked no such class is not touched by a registration, and
+    a place with two regions that a call may enter keeps both and takes the
+    shape of every call. The regions a place let go of this way count for
+    its room as those it holds do: a place that keeps outgrowing its
+    regions (a class registered at every call) is traced as often as it may
+    hold variants, and then no more. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, program, calls=14):
+        command = [sys.executable, "-c", OUTGROWN_PROGRAM, program]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * calls, msg=str(said))
+        self.assertEqual(said["refused"], 0, msg=str(said))
+        return said
+
+    def test_a_region_the_counter_has_outgrown_leaves_its_place(self):
+        said = self.said("asks_an_abc")
+        # The regions of the place whose reads are held, behind each call:
+        # one, and two only in the call that found the counter moved and
+        # traced the place again (an import under a trace's own work moves
+        # the counter too: how many regions were traced is not said).
+        self.assertEqual(said["held"][:4], [0, 0, 0, 1], msg=str(said))
+        self.assertLessEqual(max(said["held"]), 2, msg=str(said))
+        self.assertEqual(said["held"][8:], [1] * 6, msg=str(said))
+        # No call took the shape of its arguments: one variant is asked
+        # without the second index.
+        self.assertEqual(said["shapes"], [0] * 14, msg=str(said))
+        *outgrown, last = said["records"]
+        self.assertGreaterEqual(len(outgrown), 1, msg=str(said))
+        self.assertEqual(
+            {(state, held) for state, held, _ in outgrown}, {("region", False)}
+        )
+        self.assertEqual(last[:2], ["region", True], msg=str(said))
+        (row,) = said["rows"]
+        self.assertEqual((row["state"], row["variants"]), ("region", len(outgrown) + 1))
+        self.assertEqual(row["runs"], sum(runs for _, _, runs in said["records"]))
+        misses = {"read: a class registered with an ABC": len(outgrown)}
+        self.assertEqual(row["misses"], misses, msg=str(said))
+
+    def test_a_region_that_asked_no_abc_stays(self):
+        said = self.said("asks_none")
+        self.assertEqual(said["records"], [["region", True, 10]], msg=str(said))
+        self.assertEqual(said["shapes"], [0] * 14, msg=str(said))
+        (row,) = said["rows"]
+        self.assertEqual((row["variants"], row["misses"]), (1, {}), msg=str(said))
+
+    def test_a_place_with_two_regions_takes_the_shape_of_every_call(self):
+        said = self.said("asks_of_two")
+        self.assertEqual(said["held"][7:], [2] * 7, msg=str(said))
+        self.assertEqual(said["shapes"], [0] * 8 + [1] * 6, msg=str(said))
+        self.assertEqual([r[:2] for r in said["records"]], [["region", True]] * 2)
+
+    def test_a_place_that_keeps_outgrowing_its_regions_stops_being_traced(self):
+        # A class is registered at every call from the 9th on: every region
+        # the place traces is outgrown at the next call. It is traced as
+        # often as it may hold variants, then the calls run as written: no
+        # trace in the last 20 of the 60 calls, and no region held.
+        said = self.said("registers_at_every_call", calls=60)
+        traced = said["traced"]
+        self.assertGreater(traced[-1], 2, msg=str(said))
+        self.assertLessEqual(traced[-1], 16, msg=str(said))
+        self.assertEqual(traced[-21:], [traced[-1]] * 21, msg=str(said))
+        self.assertEqual(said["held"][-1], 0, msg=str(said))
+        (row,) = said["rows"]
+        misses = {"read: a class registered with an ABC": traced[-1]}
+        self.assertEqual((row["state"], row["misses"]), ("region", misses))
+
+
+WATCHED_DICTS_PROGRAM = r"""
+import collections
+import ctypes
+import gc
+import json
+import operator
+import sys
+import threading
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+WHERE, CHANGE, SLOTS = sys.argv[1], sys.argv[2], sys.argv[3]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+A, B = torch.full((3,), 2.0), torch.full((3,), 5.0)
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+for name, n in (("PyDict_Watch", 1), ("PyDict_Unwatch", 1)):
+    getattr(api, name).restype = ctypes.c_int
+    getattr(api, name).argtypes = [ctypes.c_int, ctypes.py_object]
+for name, n in (("PyDict_SetItem", 3), ("PyDict_DelItem", 2), ("PyDict_Update", 2)):
+    getattr(api, name).restype = ctypes.c_int
+    getattr(api, name).argtypes = [ctypes.py_object] * n
+api.PyDict_Clear.restype = None
+api.PyDict_Clear.argtypes = [ctypes.py_object]
+EVENTS = []
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def own_watcher(event, changed, key, value, events=EVENTS):
+    events.append(event)
+    return 0
+
+
+def watcher_bits(d):
+    # The low bits of a dict's version tag say which watchers it is given to.
+    return ctypes.c_uint64.from_address(id(d) + 3 * ctypes.sizeof(ctypes.c_void_p)).value & 0xFF
+
+
+class Box:
+    def __init__(self, t):
+        self.t = t
+        self.u = A
+
+
+BOX, OTHER_BOX = Box(A), Box(A)
+PICK = (A, B)
+TABLE = {"u": A, "t": A}
+ORDERED = collections.OrderedDict(u=A, t=A)
+VARS = vars(BOX)
+SCALE = A
+LINEAR = torch.nn.Linear(3, 3)
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def ordered(x):
+    return ((x * ORDERED["t"]).sin().cos() + 1).tanh().exp()
+
+
+def stores_an_item(x, k):
+    # Two regions of one call with a store of the function's own between
+    # them, into the dict the second reads from.
+    y = ((x * 2).sin().cos() + 1).tanh().exp()
+    TABLE["t"] = PICK[k]
+    return ((y * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def stores_a_global(x, k):
+    global SCALE
+    y = ((x * 2).sin().cos() + 1).tanh().exp()
+    SCALE = PICK[k]
+    return ((y * SCALE).sin().cos() + 1).tanh().exp()
+
+
+def namespace(x):
+    return ((x * SCALE).sin().cos() + 1).tanh().exp()
+
+
+def instance_dict(x):
+    return ((x * VARS["t"]).sin().cos() + 1).tanh().exp()
+
+
+def module(x):
+    return (LINEAR(x).sin().cos() + 1).tanh().exp()
+
+
+program = globals()[WHERE]
+# The dict the change is made to, the key the block reads from it and what
+# is stored there.
+if WHERE in ("table", "stores_an_item"):
+    changed, key, new = TABLE, "t", B
+elif WHERE == "ordered":
+    changed, key, new = ORDERED, "t", B
+elif WHERE == "stores_a_global":
+    changed, key, new = globals(), "SCALE", B
+elif WHERE == "namespace":
+    changed, key, new = globals(), "SCALE", B
+elif WHERE == "instance_dict":
+    changed, key, new = VARS, "t", B
+elif CHANGE == "hook_added":
+    changed, key, new = LINEAR._forward_hooks, 0, lambda module, args, out: out * 2
+elif CHANGE == "hook_of_every_module":
+    changed, key, new = torch.nn.modules.module._global_forward_hooks, 0, lambda module, args, out: out * 2
+else:
+    changed, key, new = LINEAR._parameters, "weight", torch.nn.Parameter(torch.full((3, 3), 0.5))
+
+
+def put(d, k, v):
+    d[k] = v
+
+
+def put_attribute(o, v):
+    o.t = v
+
+
+def warm():
+    # Enough runs for CPython to specialize the two stores.
+    spare, box = {"t": A}, Box(A)
+    vars(box)
+    for _ in range(64):
+        put(spare, "t", A)
+        put_attribute(box, A)
+
+
+def resize(d):
+    for i in range(4096):
+        d[f"spare {i}"] = None
+    for i in range(4096):
+        del d[f"spare {i}"]
+
+
+def replace():
+    # Another dict where the block finds this one; the old one is freed
+    # where nothing else holds it, and many dicts are made behind it.
+    global TABLE, ORDERED, VARS, changed
+    if WHERE == "table":
+        TABLE = {"u": A, "t": B}
+    elif WHERE == "ordered":
+        ORDERED = collections.OrderedDict(u=A, t=B)
+    elif WHERE == "instance_dict":
+        VARS = vars(OTHER_BOX)
+        OTHER_BOX.t = B
+    else:
+        LINEAR._parameters = {"weight": new, "bias": LINEAR.bias}
+    changed = None
+    gc.collect()
+    return [{"t": A, "u": A} for _ in range(256)]
+
+
+def other_thread(work):
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+
+
+CHANGES = {
+    "store": lambda: put(changed, key, new),
+    "store_specialized": lambda: (warm(), put(changed, key, new)),
+    "store_attribute_specialized": lambda: (warm(), put_attribute(BOX, new)),
+    "store_by_operator": lambda: operator.setitem(changed, key, new),
+    "store_by_the_c_api": lambda: api.PyDict_SetItem(changed, key, new),
+    "store_by_setattr": lambda: setattr(LINEAR, "weight", new),
+    "store_by_exec": lambda: exec("SCALE = B", changed),
+    "store_by_global": lambda: exec("def f():\n    global SCALE\n    SCALE = B\nf()", changed),
+    "store_in_another_thread": lambda: other_thread(lambda: put(changed, key, new)),
+    "delete": lambda: operator.delitem(changed, key),
+    "delete_by_the_c_api": lambda: api.PyDict_DelItem(changed, key),
+    "pop": lambda: changed.pop(key),
+    "popitem": lambda: changed.popitem(),
+    "clear": lambda: changed.clear(),
+    "clear_by_the_c_api": lambda: api.PyDict_Clear(changed),
+    "clear_and_store": lambda: (changed.clear(), put(changed, key, new)),
+    "update": lambda: changed.update({key: new}),
+    "update_of_an_empty_dict": lambda: (changed.clear(), changed.update({"u": A, key: new})),
+    "update_by_the_c_api": lambda: api.PyDict_Update(changed, {key: new}),
+    "update_in_place": lambda: operator.ior(changed, {key: new}),
+    "setdefault_behind_a_pop": lambda: (changed.pop(key), changed.setdefault(key, new)),
+    "resized": lambda: resize(changed),
+    "resized_and_store": lambda: (resize(changed), put(changed, key, new)),
+    "replaced": replace,
+    "dict_of_the_instance_replaced": lambda: setattr(BOX, "__dict__", {"t": B, "u": A}),
+    "hook_added": lambda: LINEAR.register_forward_hook(new),
+    "hook_of_every_module": lambda: torch.nn.modules.module.register_module_forward_hook(new),
+    "own_watcher_and_store": lambda: (api.PyDict_Watch(OWN, changed), put(changed, key, new)),
+    "own_watcher_unwatched_and_store": lambda: (api.PyDict_Watch(OWN, changed), api.PyDict_Unwatch(OWN, changed), put(changed, key, new)),
+    "init": lambda: changed.__init__({key: new}),
+    "move_to_end": lambda: changed.move_to_end("u"),
+    "nothing": lambda: None,
+    "racing_thread": lambda: None,
+    # A watcher the engine does not know, for two calls: it watches
+    # nothing; nothing, and a dict of the block's is stored into meanwhile;
+    # it is given the dict the block reads, which is then stored into.
+    "watcher_comes_and_goes": lambda: add_own(),
+    "watcher_comes_a_store_and_goes": lambda: (add_own(), put(changed, key, new)),
+    "watcher_is_told_of_the_store_and_goes": lambda: (add_own(), api.PyDict_Watch(CAME[0], changed), put(changed, key, new)),
+}
+OWN = None
+
+
+def outcome(fn, *args):
+    try:
+        return ["value", fn(*args).tolist()]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+def reads():
+    return [t.reads for t in ri.traces if t.state == "region" and t.reads is not None]
+
+
+def racing(compiled, x):
+    # Another thread stores one of two objects under the key all the time:
+    # every call computes with one of them, and with the one that is there
+    # once the thread is over.
+    either = []
+    for value in (A, new):
+        put(changed, key, value)
+        either.append(outcome(program, x))
+    stop = threading.Event()
+
+    def flip():
+        while not stop.is_set():
+            put(changed, key, new)
+            put(changed, key, A)
+
+    sys.setswitchinterval(1e-5)
+    thread = threading.Thread(target=flip)
+    thread.start()
+    found = [outcome(compiled, x) in either for _ in range(300)]
+    stop.set()
+    thread.join()
+    put(changed, key, new)
+    found.extend(outcome(program, x) == outcome(compiled, x) for _ in range(3))
+    return found
+
+
+# (The id of a watcher that comes and goes is kept in a list: a store into
+# the module's namespace would be a change of a dict of the block's.)
+CAME = []
+
+
+def add_own():
+    CAME.append(api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p)))
+
+
+def take_every_watcher():
+    # Every watcher CPython still has (it has eight for a process).
+    try:
+        while api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p)) >= 0:
+            pass
+    except RuntimeError:
+        pass
+
+
+def main():
+    # Nothing is stored into the module's namespace between two calls: it
+    # is a dict the block's region is found through.
+    global OWN
+    if SLOTS == "own_first":
+        # A watcher of the program's own on the dict before the engine has one.
+        OWN = api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p))
+        api.PyDict_Watch(OWN, changed)
+    elif SLOTS == "none_at_all":
+        take_every_watcher()
+    elif CHANGE.startswith("own"):
+        OWN = api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p))
+    before = watcher_bits(changed)
+    compiled = vm(program, passes=EARLY)
+    x = torch.ones(3)
+    same, unread, given, told, kept, watchers = [], [], 0, 0, None, []
+    for call in range(12):
+        if call == 4 and SLOTS == "none_left":
+            # The region is traced and was not asked yet: the engine has
+            # not asked for the watcher of its entries' dicts.
+            take_every_watcher()
+        if call == 8:
+            given = watcher_bits(changed) & ~before
+            del EVENTS[:]
+            kept = CHANGES[CHANGE]()
+            told = len(EVENTS)
+        if call == 10 and CHANGE.startswith("watcher_"):
+            api.PyDict_ClearWatcher(CAME.pop())
+        # Whether a walk now would pass the watched dicts unread, per region.
+        unread.append([r.watched[1] for r in reads()])
+        if call in (7, 9, 11):
+            # The interpreter's dict watchers as the engine judges them.
+            watchers.append(list(torch._rust._entry_watchers()))
+        if WHERE.startswith("stores"):
+            # Which object the function stores, call by call.
+            k = (0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0)[call]
+            want, got = outcome(program, x, k), outcome(compiled, x, k)
+        else:
+            want, got = outcome(program, x), outcome(compiled, x)
+        same.append(want == got)
+    if CHANGE == "racing_thread":
+        same.append(all(racing(compiled, x)))
+    rows = [{k: r.get(k) for k in ("function", "state", "variants", "runs", "misses")} for r in vm.regions(compiled) if r["state"] == "region"]
+    watched = [r.watched[0] for r in reads()]
+    whys = sorted({str(r["why"])[:160] for r in vm.regions(compiled) if r["state"] not in ("region", "too small") and "called something unknown" not in str(r["why"])})
+    print(json.dumps({"whys": whys, "same": same, "unread": unread, "given": bool(given), "own_told": told, "watched": watched, "rows": rows, "watchers": watchers}))
+    if OWN is not None:
+        # (Its callback is Python code: taken away before the interpreter ends.)
+        api.PyDict_ClearWatcher(OWN)
+
+
+main()
+"""
+
+# Where the dict is that a block's region reads from, and which changes of it
+# are made there between two calls (see WATCHED_DICTS_PROGRAM's CHANGES).
+WATCHED_DICTS_STORES = (
+    "store",
+    "store_by_operator",
+    "store_by_the_c_api",
+    "store_in_another_thread",
+    "update",
+    "update_by_the_c_api",
+    "update_in_place",
+    "resized_and_store",
+)
+WATCHED_DICTS_TAKES = ("delete", "delete_by_the_c_api", "pop")
+WATCHED_DICTS_WHOLE = (
+    "store_specialized",
+    "popitem",
+    "clear",
+    "clear_by_the_c_api",
+    "clear_and_store",
+    "update_of_an_empty_dict",
+    "setdefault_behind_a_pop",
+    "init",
+    "replaced",
+)
+WATCHED_DICTS_CELLS = [
+    *(("table", c) for c in WATCHED_DICTS_STORES + WATCHED_DICTS_TAKES),
+    *(("table", c) for c in WATCHED_DICTS_WHOLE),
+    *(("namespace", c) for c in WATCHED_DICTS_STORES + WATCHED_DICTS_TAKES),
+    ("namespace", "store_by_exec"),
+    ("namespace", "store_by_global"),
+    *(("instance_dict", c) for c in ("store", "delete", "pop", "clear", "update")),
+    ("instance_dict", "store_attribute_specialized"),
+    ("instance_dict", "replaced"),
+    ("instance_dict", "resized_and_store"),
+    *(("ordered", c) for c in ("store", "delete", "pop", "popitem", "clear")),
+    ("ordered", "update"),
+    ("ordered", "replaced"),
+    ("ordered", "resized_and_store"),
+    *(("module", c) for c in ("store", "store_by_setattr", "delete", "clear")),
+    ("module", "update"),
+    ("module", "replaced"),
+    ("module", "hook_added"),
+    ("module", "hook_of_every_module"),
+]
+# Beside a dict watcher of the program's own: where it is, which change is
+# made, when the watcher is added, and how often the watcher is told.
+WATCHED_DICTS_BESIDE = [
+    ("table", "own_watcher_and_store", "plain", 1),
+    ("table", "own_watcher_unwatched_and_store", "plain", 0),
+    ("namespace", "own_watcher_and_store", "plain", 1),
+    ("instance_dict", "own_watcher_and_store", "plain", 1),
+    ("table", "store", "own_first", 1),
+    ("namespace", "store", "own_first", 1),
+    ("module", "store", "own_first", 1),
+]
+# The interpreter's dict watchers in a process that has PyTorch's and the
+# engine's and no other: the two of PyTorch's guards, the engine's watcher
+# of the tensor classes, the engine's watcher of the dicts its entries find.
+WATCHED_DICTS_KNOWN = ["known", "known", "known", "own", "none", "none", "none", "none"]
+# Changes that change nothing the block reads, or no dict at all.
+WATCHED_DICTS_QUIET = {
+    ("table", "nothing"): True,
+    ("namespace", "nothing"): True,
+    ("table", "resized"): False,
+    ("namespace", "resized"): False,
+    ("ordered", "move_to_end"): True,
+    ("instance_dict", "dict_of_the_instance_replaced"): True,
+}
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmEntryWatchedDicts(TestCase):
+    """The dicts a region's entry finds by themselves (the namespaces of
+    its code, the tables it reads items of, the parameter and hook tables
+    of a module it calls) are given to ONE dict watcher of the process, and
+    while CPython has told that watcher of nothing since a walk found each
+    of them alive and under its version tag, the entry's walk passes them
+    unread. CPython tells a watcher before every change of a watched dict
+    that takes a new tag and before the dict is freed, so nothing the walk
+    would have found is missed: a change of ANY watched dict makes the next
+    walk of every region read all its rows again.
+
+    Every change here is made between two calls (or by the function itself
+    between two of its regions) to a dict the watcher was given, and the
+    call behind it computes what eager computes: a store (by an
+    instruction, a specialized instruction, ``operator.setitem``, the C
+    API, ``setattr``, ``exec``, another thread), a delete, ``pop``,
+    ``popitem``, ``clear``, ``update`` (also of an emptied dict, which
+    CPython clones), ``|=``, ``__init__``, a dict that was resized, a dict
+    replaced where the block finds it (and freed), a hook added to a module
+    or to every module, an OrderedDict, and a thread that stores all the
+    time while the calls run.
+
+    THE SKIP IS ON ONLY WHILE EVERY DICT WATCHER OF THE INTERPRETER IS ONE
+    THE ENGINE KNOWS TO CALL NOTHING: PyTorch's two, the engine's two.
+    CPython tells the watchers before it makes a change, and a callback
+    that runs code of the program's could enter a region, or have a dict
+    given to the engine's watcher, between the telling and the change.
+    Beside a watcher of the program's own, added before the engine's or
+    behind it, no dict is given and every row is read at every walk, as
+    before there was a watcher; a watcher that comes and goes turns the
+    skip off for as long as it is there; a watched dict that is told of
+    while such a watcher is told of it too turns it off for the rest of
+    the process. Where CPython has no watcher left when the engine asks (it
+    has eight for a process), every row is read too; where none was left
+    when the engine first looked at a tensor's class, there is no region
+    at all. One program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, where, change, slots="plain", calls=12):
+        command = [sys.executable, "-c", WATCHED_DICTS_PROGRAM, where, change, slots]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * calls, msg=str(said))
+        return said
+
+    def watched(self, said):
+        # The dict that is changed was given to a watcher by the engine,
+        # every region has dicts with the watcher, and behind the region's
+        # first walk the walks before the change would pass them unread.
+        self.assertTrue(said["given"], msg=str(said))
+        self.assertTrue(said["watched"] and all(said["watched"]), msg=str(said))
+        self.assertEqual(said["unread"][4:8], [[False], [True], [True], [True]])
+        # The watchers of the process are the four the engine knows.
+        self.assertEqual(
+            said["watchers"][0],
+            [WATCHED_DICTS_KNOWN, False],
+            msg="the dict watchers of a fresh process are not the four the engine knows "
+            "(PyTorch's two, the engine's two): if PyTorch registers another, read the "
+            "new callback before trusting it (csrc/exec_ops.c, TOLD IS NOT CHANGED)",
+        )
+
+    def beside(self, said):
+        # The first region's dicts were given to the engine's watcher; the
+        # region that was traced for the store, while the other watcher was
+        # there, was given none.
+        self.assertTrue(said["given"], msg=str(said))
+        self.assertEqual(said["unread"][4:8], [[False], [True], [True], [True]])
+        self.assertEqual([bool(n) for n in said["watched"]], [True, False])
+        self.assertEqual(said["watchers"][0], [WATCHED_DICTS_KNOWN, False])
+
+    @parametrize("where,change", WATCHED_DICTS_CELLS)
+    def test_a_change_is_seen_at_the_next_call(self, where, change):
+        said = self.said(where, change)
+        self.watched(said)
+        # The watcher was told: the walk of the next call reads every row.
+        self.assertEqual(said["unread"][8], [False], msg=str(said))
+        self.assertEqual(said["watchers"][-1], [WATCHED_DICTS_KNOWN, False])
+
+    @parametrize("where,change", sorted(WATCHED_DICTS_QUIET))
+    def test_what_changes_nothing_the_block_reads(self, where, change):
+        said = self.said(where, change)
+        self.watched(said)
+        # A resize changes the dict (the watcher is told and the rows are
+        # read once more, and hold); the others change no watched dict.
+        unread = WATCHED_DICTS_QUIET[where, change]
+        self.assertEqual(said["unread"][8:], [[unread], [True], [True], [True]])
+        (row,) = said["rows"]
+        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 8, {}))
+
+    @parametrize("where,change,slots,told", WATCHED_DICTS_BESIDE)
+    def test_beside_a_watcher_of_the_programs_own_every_row_is_read(
+        self, where, change, slots, told
+    ):
+        # The program's watcher is there before the region's first walk: no
+        # dict is given to the engine's watcher, no walk would pass a row
+        # unread, and the change is seen (the program's watcher is told).
+        said = self.said(where, change, slots)
+        self.assertFalse(said["given"], msg=str(said))
+        self.assertTrue(said["watched"], msg=str(said))
+        self.assertEqual(set(said["watched"]), {0}, msg=str(said))
+        self.assertEqual({w for u in said["unread"] for w in u}, {False})
+        self.assertEqual(said["own_told"], told, msg=str(said))
+        self.assertIn("other", said["watchers"][0][0], msg=str(said))
+        (row,) = said["rows"]
+        self.assertEqual(sum(row["misses"].values()), 1, msg=str(said))
+
+    @parametrize("where", ["table", "module"])
+    def test_a_watcher_the_engine_does_not_know_comes_and_goes(self, where):
+        # It is added before the 9th call and taken away before the 11th,
+        # and watches nothing: no walk passes a row unread while it is
+        # there, and the walks do again once it is gone.
+        said = self.said(where, "watcher_comes_and_goes")
+        self.watched(said)
+        self.assertEqual(said["unread"][8:], [[False], [False], [True], [True]])
+        slots = [w[0] for w in said["watchers"]]
+        self.assertEqual(slots[0], WATCHED_DICTS_KNOWN, msg=str(said))
+        self.assertEqual(slots[1][:5], WATCHED_DICTS_KNOWN[:4] + ["other"])
+        self.assertEqual(slots[2], WATCHED_DICTS_KNOWN, msg=str(said))
+        self.assertEqual([w[1] for w in said["watchers"]], [False] * 3)
+        (row,) = said["rows"]
+        self.assertEqual((row["variants"], row["runs"], row["misses"]), (1, 8, {}))
+
+    def test_a_store_while_a_watcher_that_is_not_told_of_it_is_there(self):
+        # The dict that is stored into is the engine's alone: the store
+        # is seen at the next call (the rows are read anyway), and the
+        # walks pass the rows unread again once the watcher is gone.
+        said = self.said("table", "watcher_comes_a_store_and_goes")
+        self.beside(said)
+        self.assertEqual({w for u in said["unread"][8:10] for w in u}, {False})
+        self.assertEqual(said["unread"][11][-1], True, msg=str(said))
+        self.assertEqual([w[1] for w in said["watchers"]], [False] * 3)
+
+    def test_a_store_that_such_a_watcher_is_told_of_too(self):
+        # Its callback runs between the telling and the change, and could
+        # take itself away there: no walk passes a row unread again.
+        said = self.said("table", "watcher_is_told_of_the_store_and_goes")
+        self.beside(said)
+        self.assertEqual({w for u in said["unread"][8:] for w in u}, {False})
+        self.assertEqual(said["own_told"], 1, msg=str(said))
+        self.assertEqual([w[1] for w in said["watchers"]], [False, True, True])
+        self.assertEqual(said["watchers"][2][0], WATCHED_DICTS_KNOWN, msg=str(said))
+
+    @parametrize("where", ["table", "namespace", "module"])
+    def test_a_thread_that_stores_while_the_calls_run(self, where):
+        # 300 calls beside the thread: each computes with one of the two
+        # objects; then three with the one that is left there.
+        said = self.said(where, "racing_thread", calls=13)
+        self.watched(said)
+
+    @parametrize("where", ["stores_an_item", "stores_a_global"])
+    def test_a_store_of_the_function_between_two_of_its_regions(self, where):
+        said = self.said(where, "nothing")
+        self.assertTrue(said["given"], msg=str(said))
+        self.assertTrue(said["watched"] and all(said["watched"]), msg=str(said))
+        (row,) = (r for r in said["rows"] if r["variants"] == 2)
+        self.assertEqual(row["misses"], {"read: a namespace or a container": 4})
+
+    @parametrize(
+        "where,change",
+        [("table", "store"), ("namespace", "store"), ("module", "hook_added")],
+    )
+    def test_no_watcher_left_for_the_entries(self, where, change):
+        # Taken behind the trace and before the region's first walk.
+        said = self.said(where, change, "none_left")
+        self.assertFalse(said["given"], msg=str(said))
+        self.assertTrue(said["watched"], msg=str(said))
+        self.assertEqual(set(said["watched"]), {0}, msg=str(said))
+        (row,) = said["rows"]
+        self.assertEqual(sum(row["misses"].values()) > 0, True, msg=str(said))
+
+    def test_no_watcher_left_at_all(self):
+        said = self.said("table", "store", "none_at_all")
+        self.assertEqual((said["rows"], said["watched"]), ([], []), msg=str(said))
+        (why,) = said["whys"]
+        self.assertIn("CPython had no dict watcher left", why)
+
+
+STALE_VARIANT_PROGRAM = r"""
+import json
+import sys
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+EARLY = vm.configure(vm.DEFAULT_PASSES, regions={"at": 3, "observe": 1}, pure_calls=1)
+
+
+class Tag:
+    def __init__(self, scale):
+        self.scale = scale
+
+
+FIRST = Tag(2.0)
+TABLE = {"m": FIRST}
+
+
+def by_table(x):
+    return ((x * TABLE["m"].scale).sin().cos() + 1).tanh().exp()
+
+
+def main():
+    if MODE != "index":
+        # Every variant of the place is asked in turn, the newest first: the
+        # place does not look for a death by itself.
+        torch._rust._set_cfg_shape_index(False)
+    compiled = vm(by_table, passes=EARLY)
+    x = torch.ones(3)
+    second = Tag(5.0)
+    same, states = [], []
+    for call in range(15):
+        if call == 6:
+            # A region for the second object, traced behind the first's.
+            TABLE["m"] = second
+        if call == 8:
+            # The first is back for good: the newer region is asked first at
+            # every call from here on, and its check fails.
+            TABLE["m"] = FIRST
+        if MODE == "again" and call == 10:
+            # One call that the newer region takes: its failed checks in a
+            # row begin anew behind it.
+            TABLE["m"] = second
+        if MODE == "again" and call == 11:
+            TABLE["m"] = FIRST
+            second = None
+        if MODE != "again" and call == 10:
+            # The object the newer region expects to find dies behind its
+            # second failed check.
+            second = None
+        same.append(bool(torch.equal(by_table(x), compiled(x))))
+        records = [t for t in ri.traces if t.name.startswith("by_table:")]
+        states.append([t.state for t in records])
+    whys = [t.why for t in records]
+    print(json.dumps({"same": same, "states": states, "whys": whys}))
+
+
+main()
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmStaleVariantChecks(TestCase):
+    """A region that was traced for a state that is gone fails its check at
+    every entry of its place for as long as that state stays away, where it
+    is the newest region of the place and so the one asked first. Whether
+    an object it expects to find died (which makes it a region no call can
+    enter again, for its place to let go of) is a walk over everything its
+    trace read: that is asked at the first failed check and then where the
+    failed checks in a row have doubled (the second, the fourth, the
+    eighth), not at every one. A check that passes begins the count anew.
+    The region passes no check either way while the object it expects is
+    gone; what waits is only the moment it is told dead and let go of. A
+    place that finds its regions by its second index looks for a death by
+    itself at every entry, and lets go at the first entry behind it, as
+    before. Every call computes what eager computes. One program per
+    process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def states(self, mode):
+        # The state of the newer region's record behind each call from the
+        # one at which the older state came back (the 9th).
+        command = [sys.executable, "-c", STALE_VARIANT_PROGRAM, mode]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["same"], [True] * 15, msg=str(said))
+        self.assertEqual({states[0] for states in said["states"][3:]}, {"region"})
+        self.assertIn("no longer exists", said["whys"][1], msg=str(said))
+        return [states[1] for states in said["states"][8:]]
+
+    def test_asked_where_the_failed_checks_in_a_row_have_doubled(self):
+        # The object dies behind the second failed check: the third does
+        # not ask, the fourth does, and the entry behind it lets go.
+        found = self.states("doubling")
+        self.assertEqual(found, ["region"] * 4 + ["refused"] * 3)
+
+    def test_a_check_that_passes_begins_the_count_anew(self):
+        # Two failed checks, one that passes, and the object dies: the next
+        # failed check is a first one, and asks.
+        found = self.states("again")
+        self.assertEqual(found, ["region"] * 4 + ["refused"] * 3)
+
+    def test_a_place_with_the_second_index_looks_by_itself(self):
+        found = self.states("index")
+        self.assertEqual(found, ["region"] * 3 + ["refused"] * 4)
+
+
+WATCHED_WINDOW_PROGRAM = r"""
+# The window between CPython TELLING a dict watcher and the dict CHANGING. CPython calls the watchers of a dict BEFORE
+# the change is made, in the order of their ids. A second watcher of the program's own, added AFTER the engine's (a
+# higher id: called after the engine's), runs Python code in its callback: the compiled function is called from
+# there (MODE inside), or by another thread while the callback sleeps (MODE thread), or another thread calls it all
+# the time while the callback does a little work (MODE race: 400 stores, each compared once it has returned).
+# MODE control: the program's callback calls nothing; MODE early: as inside, the program's watcher added BEFORE the
+# engine's; MODE nested: as inside, and the callback first stores another item into the dict it is told of. WHERE: a dict under a global (table), the module's globals (namespace), a module's _parameters (module:
+# the weight replaced by setattr), a module's _forward_hooks (hook: a forward hook registered late). Every call of
+# the compiled function is compared with the function as written, called right beside it.
+import ctypes
+import json
+import sys
+import threading
+import time
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE, WHERE = sys.argv[1], sys.argv[2]
+# MODE race: how many turns of an empty loop the program's callback makes (300: a few microseconds; 20000: about a
+# third of a millisecond, a line written to a log).
+WORK = int(sys.argv[3]) if len(sys.argv) > 3 else 300
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_Watch.restype = ctypes.c_int
+api.PyDict_Watch.argtypes = [ctypes.c_int, ctypes.py_object]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+
+A, B = torch.full((3,), 2.0), torch.full((3,), 5.0)
+TABLE = {"u": A, "t": A}
+SCALE = A
+LINEAR = torch.nn.Linear(3, 3)
+NEW_WEIGHT = torch.nn.Parameter(torch.full((3, 3), 0.5))
+X = torch.ones(3)
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def namespace(x):
+    return ((x * SCALE).sin().cos() + 1).tanh().exp()
+
+
+def module(x):
+    return (LINEAR(x).sin().cos() + 1).tanh().exp()
+
+
+PROGRAM = globals()["module" if WHERE == "hook" else WHERE]
+STATE = {"armed": False, "events": 0, "inside": [], "compiled": None, "go": None, "stop": None, "own": None}
+
+
+def outcome(fn):
+    try:
+        return ["value", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def own_watcher(event, changed, key, value, state=STATE):
+    state["events"] += 1
+    if MODE == "race":
+        # A little work of the program's own (no call of the compiled function, no sleep): another thread may be
+        # given the interpreter meanwhile.
+        spun = state.get("spun")
+        before = spun[0] if spun else 0
+        for _ in range(WORK):
+            pass
+        # Whether the other thread finished a call of the compiled function while this callback ran.
+        state["callbacks"] = state.get("callbacks", 0) + 1
+        state["callbacks_with_a_call"] = state.get("callbacks_with_a_call", 0) + bool(spun and spun[0] != before)
+        return 0
+    if not state["armed"]:
+        return 0
+    state["armed"] = False
+    if MODE == "nested":
+        # (WHERE table.) The callback changes the dict it is told of, which CPython forbids: another item of it,
+        # so that the change it was told of still lands where it was to. Then it calls the compiled function.
+        TABLE["u"] = B
+    if MODE in ("inside", "early", "nested"):
+        # The dict is not changed yet: the function as written and the compiled one both see the old item.
+        state["inside"].append(outcome(PROGRAM) == outcome(state["compiled"]))
+    elif MODE == "thread":
+        state["go"].set()
+        time.sleep(0.5)
+    return 0
+
+
+def change():
+    global SCALE
+    if WHERE == "table":
+        TABLE["t"] = B
+    elif WHERE == "namespace":
+        SCALE = B
+    elif WHERE == "hook":
+        LINEAR.register_forward_hook(lambda module, args, out: out * 2)
+    else:
+        LINEAR.weight = NEW_WEIGHT
+
+
+def race(compiled, changed, own):
+    # MODE race (WHERE table): another thread calls the compiled function all the time; this thread stores one of two
+    # tensors 400 times and, behind every store (nothing in flight: the store has returned), compares the compiled
+    # function with the function as written. A difference there is a store that the region never saw.
+    stop = threading.Event()
+    spun = [0]
+    STATE["spun"] = spun
+
+    pause, idle, resume = threading.Event(), threading.Event(), threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            if pause.is_set():
+                # (The comparison is made while this thread is in no call: a call of the compiled function that
+                # another thread is in the middle of runs as written, which would hide a region that is stale.)
+                idle.set()
+                resume.wait()
+                resume.clear()
+            compiled(X)
+            spun[0] += 1
+
+    sys.setswitchinterval(1e-5)
+    thread = threading.Thread(target=spin)
+    thread.start()
+    stale, rounds = [], 400
+    for i in range(rounds):
+        TABLE["t"] = B if i % 2 == 0 else A
+        pause.set()
+        idle.wait()
+        want, got = outcome(PROGRAM), outcome(compiled)
+        if want != got:
+            stale.append(i)
+            # (Any change of a watched dict makes the next walk read every row again.)
+            TABLE["u"] = B if TABLE["u"] is A else A
+        pause.clear()
+        idle.clear()
+        resume.set()
+    stop.set()
+    resume.set()
+    thread.join()
+    print(json.dumps({"mode": MODE, "where": WHERE, "RIGHT": not stale, "stores": rounds, "stores_left_stale": len(stale), "first": stale[:5], "own_watcher_id": own, "calls_of_the_other_thread": spun[0], "callbacks": STATE.get("callbacks"), "callbacks_with_a_call_of_the_other_thread": STATE.get("callbacks_with_a_call"), "runs": sum(t.runs for t in ri.traces)}))
+
+
+def main():
+    changed = {"table": TABLE, "namespace": globals(), "module": LINEAR._parameters, "hook": LINEAR._forward_hooks}[WHERE]
+    own = None
+    if MODE == "early":
+        own = api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p))
+        STATE["own"] = own
+    compiled = vm(PROGRAM)
+    STATE["compiled"] = compiled
+    same, watched = [], []
+
+    def reads():
+        return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None]
+
+    def call():
+        watched.append(reads())
+        same.append(outcome(PROGRAM) == outcome(compiled))
+
+    for _ in range(32):
+        call()
+    runs_warm = sum(t.runs for t in ri.traces)
+    # The engine has its watcher by now (its rows were laid out at the first entry of the region).
+    if own is None:
+        own = api.PyDict_AddWatcher(ctypes.cast(own_watcher, ctypes.c_void_p))
+        STATE["own"] = own
+    api.PyDict_Watch(own, changed)
+    for _ in range(4):
+        call()
+    other_same = []
+    if MODE == "race":
+        return race(compiled, changed, own)
+    if MODE == "thread":
+        STATE["go"], STATE["stop"] = threading.Event(), threading.Event()
+
+        def other():
+            # Calls the compiled function while the main thread sits in its watcher's callback (the store is not
+            # made yet: the old item is what the function as written reads too).
+            STATE["go"].wait()
+            for _ in range(3):
+                other_same.append(outcome(PROGRAM) == outcome(compiled))
+            STATE["stop"].set()
+
+        thread = threading.Thread(target=other)
+        thread.start()
+    STATE["armed"] = True
+    before = STATE["events"]
+    change()
+    told = STATE["events"] - before
+    if MODE == "thread":
+        thread.join()
+    at = len(same)
+    for _ in range(12):
+        call()
+    rows = [{k: r.get(k) for k in ("function", "state", "variants", "runs", "misses")} for r in vm.regions(compiled) if r["state"] == "region"]
+    wrong = [i for i, s in enumerate(same) if not s]
+    print(json.dumps({"mode": MODE, "where": WHERE, "RIGHT": not wrong and all(STATE["inside"]) and all(other_same), "first_wrong_call": wrong[0] if wrong else None, "wrong_calls": len(wrong), "change_before_call": at, "own_watcher_id": own, "own_told": told, "inside": STATE["inside"], "other_thread": other_same, "runs_warm": runs_warm, "runs": sum(t.runs for t in ri.traces), "watched_before_change": watched[at - 1] if watched else None, "watched_after": watched[at : at + 3], "after": [outcome(PROGRAM), outcome(compiled)], "rows": rows}))
+
+
+def run():
+    # The program's watcher is taken away before the interpreter ends: its callback is Python code, and the
+    # namespace it watches is taken apart then.
+    try:
+        main()
+    finally:
+        if STATE["own"] is not None:
+            api.PyDict_ClearWatcher(STATE["own"])
+
+
+run()
+"""
+# The engine's watcher given inside another watcher's window.
+WATCHED_FIRST_PROGRAM = r"""
+# The engine's watcher GIVEN inside another watcher's window. CPython reads a dict's watcher bits BEFORE it calls the
+# watchers and writes the new version tag with THOSE bits when the change lands. A dict that only the program's watcher
+# has is told of a store; the program's callback runs Python; a region whose rows are not laid out yet is entered there
+# for the first time. Were the dict given to the engine's watcher there, its bit would be gone again once the store
+# lands, and no later store into that dict would be told.
+#   MODE control   the program's callback calls nothing (the region's first entry is an ordinary call behind the store)
+#        inside    the program's callback makes the region's first entry
+#        thread    another thread makes the region's first entry while the program's callback sleeps
+# Every call of the compiled function is compared with the function as written, called right beside it.
+import ctypes
+import json
+import sys
+import threading
+import time
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_Watch.restype = ctypes.c_int
+api.PyDict_Watch.argtypes = [ctypes.c_int, ctypes.py_object]
+
+A, B, C, E = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0), torch.full((3,), 9.0)
+TABLE = {"u": A, "t": A}
+X = torch.ones(3)
+PING = 0
+S = {"armed": False, "inside": [], "compiled": None, "go": None, "events": 0}
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def outcome(fn):
+    try:
+        return ["value", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+def bits(d):
+    return ctypes.c_uint64.from_address(id(d) + 3 * ctypes.sizeof(ctypes.c_void_p)).value & 0xFF
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def own(event, changed, key, value, s=S):
+    s["events"] += 1
+    if not s["armed"]:
+        return 0
+    s["armed"] = False
+    if MODE == "inside":
+        s["inside"].append(outcome(table) == outcome(s["compiled"]))
+    elif MODE == "thread":
+        s["go"].set()
+        time.sleep(0.5)
+    return 0
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+def main():
+    global PING
+    watcher = api.PyDict_AddWatcher(ctypes.cast(own, ctypes.c_void_p))
+    api.PyDict_Watch(watcher, TABLE)
+    compiled = vm(table)
+    S["compiled"] = compiled
+    same = []
+
+    def call(n=1):
+        for _ in range(n):
+            same.append(outcome(table) == outcome(compiled))
+
+    # Up to the call that traces the block's region: the region is there and was not entered yet.
+    for _ in range(80):
+        call()
+        if any(t.state == "region" for t in ri.traces):
+            break
+    made_at, runs0, watched0, bits0 = len(same), sum(t.runs for t in ri.traces), watched(), bits(TABLE)
+    other = []
+    if MODE == "thread":
+        S["go"] = threading.Event()
+
+        def work():
+            S["go"].wait()
+            for _ in range(3):
+                other.append(outcome(table) == outcome(compiled))
+
+        thread = threading.Thread(target=work)
+        thread.start()
+    S["armed"] = True
+    TABLE["t"] = B
+    if MODE == "thread":
+        thread.join()
+    bits1, watched1 = bits(TABLE), watched()
+    call(12)
+    # An ordinary store, no callback at work.
+    TABLE["t"] = C
+    call(6)
+    at_ping = len(same)
+    # Any telling of a dict the engine's watcher still has (this module's namespace) makes the next walk read.
+    PING = 1
+    call(4)
+    TABLE["t"] = E
+    call(6)
+    wrong = [i for i, s in enumerate(same) if not s]
+    rows = [{k: r.get(k) for k in ("function", "state", "variants", "runs", "misses")} for r in vm.regions(compiled) if r["state"] == "region"]
+    print(json.dumps({"mode": MODE, "RIGHT": not wrong and all(S["inside"]) and all(other), "first_wrong_call": wrong[0] if wrong else None, "wrong_calls": len(wrong), "wrong_at": wrong[:40], "calls": len(same), "region_made_behind_call": made_at, "runs_then": runs0, "store_before_call": made_at, "ping_before_call": at_ping, "inside": S["inside"], "other_thread": other, "own_id": watcher, "bits_of_the_table: before the store": bits0, "behind it": bits1, "now": bits(TABLE), "watched_then": watched0, "watched_behind_the_store": watched1, "watched_now": watched(), "runs": sum(t.runs for t in ri.traces), "rows": rows}), flush=True)
+
+
+main()
+"""
+# A watcher of the program's that runs code between the telling and the change, in many forms.
+WATCHED_WINDOWS_PROGRAM = r"""
+# A watcher of the program's own, added AFTER the engine's (a higher id: called behind it), that runs Python in its
+# callback, in many forms. Every call of a compiled function, inside a callback or outside, is compared with the function
+# as written, called right beside it. One mode per process; one JSON line (RIGHT, where the first difference is, whether a
+# walk would pass the watched rows unread at the end).
+#   MODE [N]
+#     nested_same       the callback stores ANOTHER item into the dict it is told of, calls the function, returns; the
+#                       outer store lands (two told, one landed when the walk looks)
+#     nested_no_look    the same without a call in the callback (two land between two looks), then plain stores: values,
+#                       and whether the rows are ever passed unread again
+#     nested_other      the callback stores into another watched dict that a second function reads, calls both
+#     clone             the table emptied, then update() from a fresh dict (CLONED): the function called in that window
+#     cleared           clear(): the function called in that window, then the table filled again
+#     deleted           del of the item read: the function called in that window, then the item added again
+#     gain_watcher      inside the window the dict is given to ANOTHER watcher of the program's (only the tag's bits
+#                       move), the function is called, the store lands; then the same with that watcher taken off again
+#     freed_same        a dict subclass under a list: told and landed, then dropped before any look, another one made at
+#                       its address and put there; then a store into the new one with a call in its window
+#     freed_stuck       the same, with a telling of the old dict left open (the callback wrote it) when it is dropped
+#     dies_in_callback  the callback drops the last reference to ANOTHER watched dict (freed inside the callback), puts a
+#                       new one there, calls the functions
+#     dealloc_writer    the program's callback, told that a dict is being freed, stores into it and lets go of it (it is
+#                       freed with a telling open); then many dicts are made, stores, calls
+#     over N            N watched dicts, each told from inside the callback of the one before (N stores in flight at
+#                       once, each of the item the function reads), the function called innermost; all land; calls;
+#                       then one more store with a call in its window
+#     stuck N           N dicts each left with a telling open (the callback wrote the dict it was told of), then a store
+#                       of each with a call in its window
+#     threads3          one thread stores under a callback that sleeps; two others call the function meanwhile
+#     recursive         the callback calls the function and stores into the dict again, five levels deep, calling the
+#                       function behind every inner store
+import ctypes
+import gc
+import json
+import sys
+import threading
+import time
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+N = int(sys.argv[2]) if len(sys.argv) > 2 else 8
+ADDED, MODIFIED, DELETED, CLONED, CLEARED, DEALLOCATED = range(6)
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+for name in ("PyDict_Watch", "PyDict_Unwatch"):
+    getattr(api, name).restype = ctypes.c_int
+    getattr(api, name).argtypes = [ctypes.c_int, ctypes.py_object]
+
+A, B, C = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0)
+VALUES = [torch.full((3,), 0.5 + i) for i in range(8)]
+X = torch.ones(3)
+TABLE = {"u": A, "t": A}
+OTHER = {"t": A}
+
+
+class D(dict):
+    pass
+
+
+HOLD = [D(t=A, u=A)]
+HOLD2 = [D(t=A)]
+S = {"events": [], "armed": False, "handler": None, "depth": 0, "inside": []}
+for i in range(40):
+    globals()[f"T{i}"] = {"t": A, "u": A}
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def second(x):
+    return ((x + TABLE["t"]).cos().sin() * OTHER["t"]).tanh().exp()
+
+
+def held(x):
+    return ((x * HOLD[0]["t"]).sin().cos() + 1).tanh().exp()
+
+
+def held2(x):
+    return ((x + TABLE["t"]).cos().sin() * HOLD2[0]["t"]).tanh().exp()
+
+
+exec("def many(x):\n    return ((x" + "".join(f" * T{i}['t']" for i in range(N)) + ").sin().cos() + 1).tanh().exp()\n")
+
+
+def outcome(fn):
+    try:
+        return ["value", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def own(event, changed, key, value, s=S):
+    s["events"].append(event)
+    if s["armed"] and s["handler"] is not None:
+        s["handler"](event, changed)
+    return 0
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def counting(event, changed, key, value):
+    return 0
+
+
+def add(callback):
+    return api.PyDict_AddWatcher(ctypes.cast(callback, ctypes.c_void_p))
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+class Run:
+    def __init__(self, *programs):
+        self.pairs = [(p, vm(p)) for p in programs]
+        self.same, self.unread = [], []
+
+    def call(self, n=1):
+        for _ in range(n):
+            w = watched()
+            self.unread.append(bool(w) and all(q for _, q in w))
+            for program, compiled in self.pairs:
+                self.same.append(outcome(program) == outcome(compiled))
+
+    def inside(self):
+        for program, compiled in self.pairs:
+            S["inside"].append(outcome(program) == outcome(compiled))
+
+    def watcher(self, *dicts):
+        # The engine has its watcher by now: the program's is called behind it.
+        self.call(32)
+        self.own = add(own)
+        for d in dicts:
+            api.PyDict_Watch(self.own, d)
+        self.call(4)
+
+    def done(self, **more):
+        wrong = [i for i, s in enumerate(self.same) if not s]
+        ok = not wrong and all(S["inside"]) and more.pop("also", True)
+        rows = [{k: r.get(k) for k in ("function", "state", "variants", "runs", "misses")} for _, c in self.pairs for r in vm.regions(c) if r["state"] == "region"]
+        print(json.dumps({"mode": MODE, "n": N, "RIGHT": ok, "first_wrong_call": wrong[0] if wrong else None, "wrong_calls": len(wrong), "calls": len(self.same), "inside": S["inside"], "own_id": getattr(self, "own", None), "runs": sum(t.runs for t in ri.traces), "calls_begun_with_rows_unread": sum(self.unread), "of_the_last_6": sum(self.unread[-6:]), "watched_now": watched(), **more, "rows": rows}), flush=True)
+
+
+def arm(handler):
+    S["handler"], S["armed"] = handler, True
+
+
+def once(body):
+    def handler(event, changed):
+        S["armed"] = False
+        body(event, changed)
+
+    return handler
+
+
+def nested_same(look):
+    run = Run(table)
+    run.watcher(TABLE)
+
+    def body(event, changed):
+        TABLE["u"] = C
+        if look:
+            run.inside()
+
+    arm(once(body))
+    TABLE["t"] = B
+    run.call(12)
+    for value in (A, C, B):
+        TABLE["t"] = value
+        run.call(6)
+    run.done()
+
+
+def nested_other():
+    run = Run(table, second)
+    run.watcher(TABLE, OTHER)
+
+    def body(event, changed):
+        OTHER["t"] = B
+        run.inside()
+
+    arm(once(body))
+    TABLE["t"] = B
+    run.call(12)
+    OTHER["t"] = C
+    run.call(6)
+    run.done()
+
+
+def on_event(kind):
+    run = Run(table)
+    run.watcher(TABLE)
+    seen = len(S["events"])
+
+    def handler(event, changed):
+        if event == kind:
+            S["armed"] = False
+            run.inside()
+
+    arm(handler)
+    if kind == CLONED:
+        TABLE.clear()
+        run.call(3)
+        TABLE.update({"u": A, "t": B})
+    elif kind == CLEARED:
+        TABLE.clear()
+    else:
+        del TABLE["t"]
+    events = S["events"][seen:]
+    run.call(8)
+    S["armed"] = False
+    TABLE.update({"u": A, "t": C})
+    run.call(8)
+    run.done(events=events, the_event_was_told=kind in events)
+
+
+def gain_watcher():
+    run = Run(table)
+    run.watcher(TABLE)
+    other = add(counting)
+
+    def gain(event, changed):
+        api.PyDict_Watch(other, TABLE)
+        run.inside()
+
+    def lose(event, changed):
+        api.PyDict_Unwatch(other, TABLE)
+        run.inside()
+
+    arm(once(gain))
+    TABLE["t"] = B
+    run.call(12)
+    arm(once(lose))
+    TABLE["t"] = A
+    run.call(12)
+    run.done(other_id=other)
+
+
+def freed(stuck):
+    run = Run(held)
+    run.watcher(HOLD[0])
+    if stuck:
+        arm(once(lambda event, changed: HOLD[0].__setitem__("u", C)))
+        HOLD[0]["u"] = B
+    else:
+        HOLD[0]["u"] = C
+    address = id(HOLD[0])
+    # Dropped before any look (a store into a list is no telling), and another one at its address, if CPython
+    # gives it, put where the block finds the table.
+    HOLD[0] = None
+    made, kept = None, []
+    for _ in range(4000):
+        d = D(t=B, u=A)
+        if id(d) == address:
+            made = d
+            break
+        kept.append(d)
+    del kept
+    HOLD[0] = made if made is not None else D(t=B, u=A)
+    run.call(8)
+    api.PyDict_Watch(run.own, HOLD[0])
+    arm(once(lambda event, changed: run.inside()))
+    HOLD[0]["t"] = C
+    run.call(12)
+    run.done(same_address=made is not None)
+
+
+def dies_in_callback():
+    run = Run(table, held2)
+    run.watcher(TABLE, HOLD2[0])
+
+    def body(event, changed):
+        HOLD2[0] = D(t=B)
+        gc.collect()
+        run.inside()
+
+    arm(once(body))
+    TABLE["t"] = B
+    run.call(12)
+    HOLD2[0]["t"] = C
+    run.call(6)
+    run.done()
+
+
+def dealloc_writer():
+    run = Run(held)
+    run.watcher(HOLD[0])
+    address = id(HOLD[0])
+    wrote = []
+
+    def handler(event, changed):
+        if event == DEALLOCATED and changed == address:
+            S["armed"] = False
+            d = ctypes.cast(changed, ctypes.py_object).value
+            d["t"] = C
+            wrote.append(True)
+            del d
+
+    arm(handler)
+    HOLD[0] = D(t=B, u=A)
+    S["armed"] = False
+    kept = [D(t=A, u=A) for _ in range(3000)]
+    run.call(8)
+    for value in (C, A, B):
+        HOLD[0]["t"] = value
+        run.call(6)
+    del kept
+    gc.collect()
+    run.call(6)
+    run.done(wrote=bool(wrote))
+
+
+def over():
+    tables = [globals()[f"T{i}"] for i in range(N)]
+    index = {id(d): i for i, d in enumerate(tables)}
+    run = Run(globals()["many"])
+    run.watcher(*tables)
+
+    def handler(event, changed):
+        i = index.get(changed)
+        if i is None:
+            return
+        if i + 1 < N:
+            tables[i + 1]["t"] = B
+        else:
+            S["armed"] = False
+            run.inside()
+
+    arm(handler)
+    tables[0]["u"] = C
+    S["armed"] = False
+    run.call(12)
+    arm(once(lambda event, changed: run.inside()))
+    tables[N // 2]["t"] = C
+    run.call(12)
+    for i in (0, N - 1):
+        tables[i]["t"] = VALUES[i % 8]
+        run.call(6)
+    run.done()
+
+
+def stuck():
+    tables = [globals()[f"T{i}"] for i in range(N)]
+    run = Run(globals()["many"])
+    run.watcher(*tables)
+    for d in tables:
+        arm(once(lambda event, changed, d=d: d.__setitem__("u", C)))
+        d["u"] = B
+    run.call(6)
+    for i in (0, N // 2, N - 1):
+        arm(once(lambda event, changed: run.inside()))
+        tables[i]["t"] = VALUES[i % 8]
+        run.call(8)
+    run.done()
+
+
+def threads3():
+    run = Run(table)
+    run.watcher(TABLE)
+    go = threading.Event()
+    others = []
+
+    def body(event, changed):
+        go.set()
+        time.sleep(0.4)
+
+    def work():
+        go.wait()
+        for _ in range(3):
+            others.append(outcome(table) == outcome(run.pairs[0][1]))
+
+    threads = [threading.Thread(target=work) for _ in range(2)]
+    for t in threads:
+        t.start()
+    arm(once(body))
+    TABLE["t"] = B
+    for t in threads:
+        t.join()
+    run.call(12)
+    TABLE["t"] = A
+    run.call(6)
+    run.done(other_threads=others, also=all(others) and len(others) == 6)
+
+
+def recursive():
+    run = Run(table)
+    run.watcher(TABLE)
+
+    def handler(event, changed):
+        run.inside()
+        if S["depth"] < 5:
+            S["depth"] += 1
+            TABLE["u"] = VALUES[S["depth"]]
+            S["depth"] -= 1
+            run.inside()
+
+    arm(handler)
+    TABLE["t"] = B
+    S["armed"] = False
+    run.call(12)
+    arm(handler)
+    TABLE["t"] = A
+    S["armed"] = False
+    run.call(12)
+    run.done()
+
+
+{
+    "nested_same": lambda: nested_same(True),
+    "nested_no_look": lambda: nested_same(False),
+    "nested_other": nested_other,
+    "clone": lambda: on_event(CLONED),
+    "cleared": lambda: on_event(CLEARED),
+    "deleted": lambda: on_event(DELETED),
+    "gain_watcher": gain_watcher,
+    "freed_same": lambda: freed(False),
+    "freed_stuck": lambda: freed(True),
+    "dies_in_callback": dies_in_callback,
+    "dealloc_writer": dealloc_writer,
+    "over": over,
+    "stuck": stuck,
+    "threads3": threads3,
+    "recursive": recursive,
+}[MODE]()
+"""
+# A watcher of the program's that stores into a dict that is being freed.
+WATCHED_DYING_PROGRAM = r"""
+# A watcher of the program's with a higher id than the engine's, told that a dict is being freed, stores into the dying
+# dict (through the address CPython hands it) and lets go of it again; the dict is then freed. The dying dict is alone in
+# its allocator arena (the dicts made around it are dropped first), so that CPython gives the arena back to the system
+# when it is freed. Then a store into a watched dict (a global of this module), and calls. Run under PYTHONMALLOC=debug.
+#   [K]     K dicts made on each side of the one that dies (default 60000)
+# Prints one JSON line at the end if the process is still there.
+import ctypes
+import gc
+import json
+import sys
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+K = int(sys.argv[1]) if len(sys.argv) > 1 else 60000
+DEALLOCATED = 5
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_Watch.restype = ctypes.c_int
+api.PyDict_Watch.argtypes = [ctypes.c_int, ctypes.py_object]
+
+A, B, C = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0)
+X = torch.ones(3)
+
+
+class Small(dict):
+    pass
+
+
+class Large(dict):
+    # 20,000 slots: an instance is 160 KB, which the C library takes from the system by itself and gives back
+    # when the instance is freed (K = 0 selects it; the dicts around it are then not needed).
+    __slots__ = ("__weakref__", *(f"s{i}" for i in range(20000)))
+
+
+D = Large if K == 0 else Small
+
+
+def mapped(address):
+    # Whether the address is in a mapping of the process (no allocation of this size class: the file is small).
+    with open("/proc/self/maps") as f:
+        for line in f:
+            lo, hi = (int(v, 16) for v in line.split()[0].split("-"))
+            if lo <= address < hi:
+                return True
+    return False
+
+
+HOLD = [None]
+PING = 0
+S = {"armed": False, "address": 0, "wrote": 0, "events": 0}
+REPLACEMENT = D(t=B, u=A)
+
+
+def held(x):
+    return ((x * HOLD[0]["t"]).sin().cos() + 1).tanh().exp()
+
+
+def outcome(fn):
+    try:
+        return ["value", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def own(event, changed, key, value, s=S):
+    s["events"] += 1
+    if s["armed"] and event == DEALLOCATED and changed == s["address"]:
+        s["armed"] = False
+        d = ctypes.cast(changed, ctypes.py_object).value
+        d["t"] = C
+        s["wrote"] += 1
+        del d
+    return 0
+
+
+def main():
+    global PING
+    before = [D(t=A, u=A) for _ in range(K)]
+    HOLD[0] = D(t=A, u=A)
+    after = [D(t=A, u=A) for _ in range(K)]
+    S["address"] = id(HOLD[0])
+    compiled = vm(held)
+    same = []
+    for _ in range(36):
+        same.append(outcome(held) == outcome(compiled))
+    watcher = api.PyDict_AddWatcher(ctypes.cast(own, ctypes.c_void_p))
+    api.PyDict_Watch(watcher, HOLD[0])
+    for _ in range(4):
+        same.append(outcome(held) == outcome(compiled))
+    runs = sum(t.runs for t in ri.traces)
+    del before, after
+    gc.collect()
+    S["armed"] = True
+    # The dict dies here: the engine is told (nothing kept of it), then the program's watcher stores into it.
+    HOLD[0] = REPLACEMENT
+    print(json.dumps({"the freed dict's address is still mapped": mapped(S["address"]), "wrote_into_the_dying_dict": S["wrote"]}), flush=True)
+    # The first look behind it: a store into a watched dict (this module's namespace).
+    PING = 1
+    PING = 2
+    for _ in range(12):
+        same.append(outcome(held) == outcome(compiled))
+    for value in (C, A):
+        HOLD[0]["t"] = value
+        for _ in range(4):
+            same.append(outcome(held) == outcome(compiled))
+    wrong = [i for i, s in enumerate(same) if not s]
+    watched = [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+    print(json.dumps({"RIGHT": not wrong, "first_wrong_call": wrong[0] if wrong else None, "calls": len(same), "wrote_into_the_dying_dict": S["wrote"], "own_id": watcher, "runs_before": runs, "runs": sum(t.runs for t in ri.traces), "watched_now": watched}), flush=True)
+
+
+main()
+"""
+# The life of the engine's watcher.
+WATCHED_LIFE_PROGRAM = r"""
+# The watcher's life. One mode per process; every call of the compiled function is compared with the function as
+# written, called right beside it. Prints one JSON line (RIGHT, where the first difference is).
+#   MODE
+#     fork                  a region is entered in the parent; fork; the child changes the table and calls; the parent too
+#     thread_first_trace    a second thread makes its first trace while the first thread's region is entered and the
+#                           first thread changes the table between its calls
+#     slots_taken_after     the program takes every watcher CPython has left AFTER the engine took its own, gives the
+#                           table to each of them (callbacks that only count), stores
+#     own_raises_behind     a watcher of the program's own behind the engine's whose callback raises (returns -1 with an
+#                           exception set), stores
+#     own_raises_in_front   the same with the program's watcher added before the engine's
+#     own_mutates           a watcher of the program's own behind the engine's whose callback stores ANOTHER item into
+#                           the same table (and one into another watched table)
+#     two_functions         two functions read one table; the second one's region is traced again for another reason;
+#                           then the table is changed
+#     resurrected           the table is an instance of a dict subclass with __del__ in a cycle: dropped, collected (its
+#                           weak references are cleared), brought back by __del__ with another item
+#     unwatch               C API on an id that is not the program's: PyDict_Unwatch(engine's id, table), then a store
+#     clear_watcher         C API on an id that is not the program's: PyDict_ClearWatcher(engine's id), then a store
+#     id_reused             the same, then the program adds a watcher of its own (it gets the engine's id), then a store
+import ctypes
+import gc
+import json
+import os
+import sys
+import threading
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+for name in ("PyDict_Watch", "PyDict_Unwatch"):
+    getattr(api, name).restype = ctypes.c_int
+    getattr(api, name).argtypes = [ctypes.c_int, ctypes.py_object]
+api.PyErr_SetString.restype = None
+api.PyErr_SetString.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
+A, B, C = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0)
+TABLE = {"u": A, "t": A}
+OTHER = {"t": A}
+X = torch.ones(3)
+STATE = {"events": 0, "armed": False}
+KEEP = []
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def second(x):
+    return ((x + TABLE["t"]).cos().sin() * OTHER["t"]).tanh().exp()
+
+
+def bits(d):
+    return ctypes.c_uint64.from_address(id(d) + 3 * ctypes.sizeof(ctypes.c_void_p)).value & 0xFF
+
+
+def outcome(fn, x=X):
+    try:
+        return ["value", [round(v, 6) for v in fn(x).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def counting(event, changed, key, value, state=STATE):
+    state["events"] += 1
+    return 0
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def raising(event, changed, key, value, state=STATE):
+    state["events"] += 1
+    api.PyErr_SetString(ValueError, b"the program's watcher raises")
+    return -1
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+def mutating(event, changed, key, value, state=STATE):
+    state["events"] += 1
+    if state["armed"]:
+        state["armed"] = False
+        TABLE["u"] = C
+        OTHER["t"] = B
+    return 0
+
+
+def add(callback):
+    return api.PyDict_AddWatcher(ctypes.cast(callback, ctypes.c_void_p))
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+class Run:
+    def __init__(self, *programs):
+        self.pairs = [(p, vm(p)) for p in programs]
+        self.same = []
+        self.notes = {}
+
+    def call(self, n=1):
+        for _ in range(n):
+            for program, compiled in self.pairs:
+                self.same.append(outcome(program) == outcome(compiled))
+
+    def done(self, **more):
+        wrong = [i for i, s in enumerate(self.same) if not s]
+        rows = [{k: r.get(k) for k in ("function", "state", "variants", "runs", "misses")} for _, c in self.pairs for r in vm.regions(c) if r["state"] == "region"]
+        print(json.dumps({"mode": MODE, "RIGHT": not wrong and more.pop("also", True), "first_wrong_call": wrong[0] if wrong else None, "wrong_calls": len(wrong), "calls": len(self.same), "runs": sum(t.runs for t in ri.traces), "watched": watched(), **self.notes, **more, "rows": rows}), flush=True)
+
+
+def fork():
+    run = Run(table)
+    run.call(32)
+    run.notes["watched_before_fork"] = watched()
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        TABLE["t"] = B
+        run.call(10)
+        TABLE["t"] = A
+        run.call(4)
+        os.write(w, json.dumps([run.same[32:], sum(t.runs for t in ri.traces)]).encode())
+        os.close(w)
+        sys.stdout.flush()
+        sys.exit(0)
+    os.close(w)
+    child = json.loads(os.read(r, 1 << 16).decode() or "null")
+    _, status = os.waitpid(pid, 0)
+    run.call(4)
+    TABLE["t"] = B
+    run.call(10)
+    run.done(child_same=child[0] if child else None, child_runs=child[1] if child else None, child_status=status, also=bool(child) and all(child[0]) and status == 0)
+
+
+def thread_first_trace():
+    run = Run(table)
+    run.call(32)
+    other_same = []
+    started, stop = threading.Event(), threading.Event()
+
+    def work():
+        compiled = vm(second)
+        started.set()
+        for i in range(60):
+            other_same.append(outcome(second) == outcome(compiled))
+        stop.set()
+
+    sys.setswitchinterval(1e-5)
+    thread = threading.Thread(target=work)
+    thread.start()
+    started.wait()
+    values = (B, A, C, A)
+    i = 0
+    flips = []
+    while not stop.is_set() and i < 400:
+        # (The second thread reads TABLE["t"] and OTHER["t"] too: only OTHER is left alone; a call of `second` that
+        # straddles a store of the first thread may differ from the function as written called beside it, so the
+        # first thread stores only into a key the second does not read.)
+        TABLE["u"] = values[i % 4]
+        run.call()
+        i += 1
+    thread.join()
+    for value in (B, A, C):
+        TABLE["t"] = value
+        run.call(3)
+        compiled2 = run.pairs[0][1]
+    run.done(other_thread_wrong=sum(not s for s in other_same), other_calls=len(other_same), stores=i, also=all(other_same))
+
+
+def slots_taken_after():
+    run = Run(table)
+    run.call(32)
+    ids = []
+    while True:
+        try:
+            got = add(counting)
+        except Exception:
+            got = -1
+        if got < 0:
+            break
+        ids.append(got)
+    try:
+        api.PyErr_Clear()
+    except Exception:
+        pass
+    for got in ids:
+        api.PyDict_Watch(got, TABLE)
+    run.call(4)
+    before = STATE["events"]
+    TABLE["t"] = B
+    told = STATE["events"] - before
+    run.call(10)
+    run.done(own_ids=ids, own_told=told, bits=bits(TABLE))
+
+
+def own_raises(in_front):
+    own = add(raising) if in_front else None
+    run = Run(table)
+    run.call(32)
+    if own is None:
+        own = add(raising)
+    api.PyDict_Watch(own, TABLE)
+    run.call(4)
+    before = STATE["events"]
+    TABLE["t"] = B
+    told = STATE["events"] - before
+    run.call(10)
+    TABLE["t"] = A
+    run.call(4)
+    run.done(own_id=own, own_told=told)
+
+
+def own_mutates():
+    run = Run(table, second)
+    run.call(32)
+    own = add(mutating)
+    api.PyDict_Watch(own, TABLE)
+    run.call(4)
+    STATE["armed"] = True
+    TABLE["t"] = B
+    run.call(10)
+    run.done(own_id=own, table_u_is_c=TABLE["u"] is C, other_t_is_b=OTHER["t"] is B)
+
+
+def two_functions():
+    run = Run(table, second)
+    run.call(32)
+    run.notes["watched_before"] = watched()
+    # The second function's region is traced again for a reason of its own.
+    OTHER["t"] = B
+    run.call(6)
+    run.notes["watched_mid"] = watched()
+    TABLE["t"] = B
+    run.call(8)
+    OTHER["t"] = A
+    TABLE["t"] = C
+    run.call(8)
+    run.done()
+
+
+def resurrected():
+    global TABLE
+
+    class D(dict):
+        def __del__(self):
+            # Brought back with another item: the weak references to it were cleared by the collector.
+            self["t"] = B
+            globals()["TABLE"] = self
+            KEEP.append(self)
+
+    d = D(u=A, t=A)
+    d["self"] = d
+    TABLE = d
+    del d
+    run = Run(table)
+    run.call(32)
+    run.notes["watched_before"] = watched()
+    ident = id(TABLE)
+    TABLE = {"u": A, "t": C}
+    run.call(4)
+    gc.collect()
+    back = id(TABLE) == ident
+    run.call(10)
+    TABLE["t"] = A
+    run.call(6)
+    run.done(brought_back=back)
+
+
+def misuse(what):
+    run = Run(table)
+    run.call(32)
+    run.notes["watched_before"] = watched()
+    had = bits(TABLE)
+    # The engine's watcher ids as far as the table shows them: every bit the table carries.
+    ids = [i for i in range(8) if had >> i & 1]
+    done = []
+    for i in ids:
+        if what == "unwatch":
+            done.append(api.PyDict_Unwatch(i, TABLE))
+        else:
+            done.append(api.PyDict_ClearWatcher(i))
+    own = add(counting) if what == "id_reused" else None
+    TABLE["t"] = B
+    run.call(10)
+    run.done(bits_before=had, ids=ids, returned=done, own_id=own, bits_after=bits(TABLE))
+
+
+{
+    "fork": fork,
+    "thread_first_trace": thread_first_trace,
+    "slots_taken_after": slots_taken_after,
+    "own_raises_behind": lambda: own_raises(False),
+    "own_raises_in_front": lambda: own_raises(True),
+    "own_mutates": own_mutates,
+    "two_functions": two_functions,
+    "resurrected": resurrected,
+    "unwatch": lambda: misuse("unwatch"),
+    "clear_watcher": lambda: misuse("clear_watcher"),
+    "id_reused": lambda: misuse("id_reused"),
+}[MODE]()
+"""
+# A watcher of the program's that comes and goes around a store, also from inside its own callback.
+WATCHED_CALM_PROGRAM = r"""
+# Around "calm". A second dict watcher of the program's own is added through ctypes with a Python callback; the engine
+# judges the skip ON only while every watcher slot holds a callback it knows to call nothing. These modes make the second
+# watcher come and go around a store, so that the engine could judge "calm" at a walk that runs inside the window CPython
+# leaves between telling a watcher and landing the change. Every call of the compiled function (inside a callback or
+# outside) is checked against the function as written. One mode per process. One JSON line.
+#   MODE
+#     a_cb_above a_cb_below         a second watcher told of a store and cleared from inside its own callback, then it
+#                                   calls the compiled function, then returns (id above / below the engine's)
+#     a_thread_above a_thread_below another thread clears the second watcher and calls the function while its callback
+#                                   sleeps inside the window
+#     b_cf_below b_fc_below         (id below) clear-self then call / call then clear-self
+#     b_ucf_below b_cuf_below       order of unwatch(self), clear(self), call
+#     d_eight                       every free id taken and released in turn around the engine's, then a store
+import ctypes
+import json
+import sys
+import threading
+import time
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+for nm in ("PyDict_Watch", "PyDict_Unwatch"):
+    getattr(api, nm).restype = ctypes.c_int
+    getattr(api, nm).argtypes = [ctypes.c_int, ctypes.py_object]
+CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+A, B, C = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0)
+X = torch.ones(3)
+TABLE = {"u": A, "t": A}
+S = {"n": 0, "armed": False, "inside": [], "err": []}
+KEEP = []
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def out(fn):
+    try:
+        return ["v", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+def slots():
+    f = getattr(torch._rust, "_entry_watchers", None)
+    return f() if f else None
+
+
+def engine_id():
+    s = slots()
+    return s[0].index("own") if s and "own" in s[0] else None
+
+
+def bits(d):
+    return ctypes.c_uint64.from_address(id(d) + 24).value & 0xFF
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+class Run:
+    def __init__(self):
+        self.c = vm(table)
+        self.same, self.unread = [], []
+
+    def call(self, n=1):
+        for _ in range(n):
+            w = watched()
+            self.unread.append(bool(w) and all(q for _, q in w))
+            self.same.append(out(table) == out(self.c))
+
+    def inside(self):
+        S["inside"].append(out(table) == out(self.c))
+
+    def done(self, **more):
+        wrong = [i for i, s in enumerate(self.same) if not s]
+        s = slots()
+        print(json.dumps({"mode": MODE, "RIGHT": not wrong and all(S["inside"]) and not S["err"], "wrong_calls": len(wrong), "first_wrong_call": wrong[0] if wrong else None, "wrong_at": wrong[:30], "calls": len(self.same), "inside": S["inside"], "engine_id": engine_id(), "slots": s[0] if s else None, "wild": s[1] if s else None, "unread": sum(self.unread), "bits_TABLE": bits(TABLE), "watched_now": watched(), "err": S["err"][:6], "runs": sum(t.runs for t in ri.traces), **more}), flush=True)
+
+
+def guard(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        S["err"].append(f"{getattr(fn,'__name__',fn)}: {type(e).__name__}: {e}"[:140])
+        return -1
+
+
+def add(callback):
+    return guard(api.PyDict_AddWatcher, ctypes.cast(callback, ctypes.c_void_p))
+
+
+def free_id_below(engine):
+    # Clear PyTorch's watcher at slot 0 to get an id below the engine's.
+    if engine is None or engine == 0:
+        return None
+    guard(api.PyDict_ClearWatcher, 0)
+    return 0
+
+
+def main():
+    run = Run()
+    run.call(32)
+    eng = engine_id()
+    below = "below" in MODE
+
+    # The second watcher's id: above the engine's (a fresh AddWatcher), or below (reuse PyTorch's slot 0).
+    if below:
+        wid = free_id_below(eng)
+        # Add our callback at that freed id.
+    # The second watcher's callback.
+    cleared = {"done": False}
+
+    def own_body():
+        if MODE.startswith("a_cb") or MODE in ("b_cf_below", "b_fc_below", "b_ucf_below", "b_cuf_below"):
+            steps = []
+            if MODE.startswith("a_cb"):
+                steps = ["c", "f"]
+            elif MODE == "b_cf_below":
+                steps = ["c", "f"]
+            elif MODE == "b_fc_below":
+                steps = ["f", "c"]
+            elif MODE == "b_ucf_below":
+                steps = ["u", "c", "f"]
+            elif MODE == "b_cuf_below":
+                steps = ["c", "u", "f"]
+            for st in steps:
+                if st == "c" and not cleared["done"]:
+                    guard(api.PyDict_ClearWatcher, S["wid"])
+                    cleared["done"] = True
+                elif st == "u":
+                    guard(api.PyDict_Unwatch, S["wid"], TABLE)
+                elif st == "f":
+                    run.inside()
+        elif MODE.startswith("a_thread"):
+            S["go"].set()
+            time.sleep(0.4)
+
+    @CB
+    def own(event, changed, key, value):
+        S["n"] += 1
+        if not S["armed"]:
+            return 0
+        S["armed"] = False
+        try:
+            own_body()
+        except Exception as e:
+            S["err"].append(f"cb: {type(e).__name__}: {e}"[:140])
+        return 0
+
+    KEEP.append(own)
+    if below:
+        wid = add(own)  # takes the freed low id
+    else:
+        wid = add(own)
+    S["wid"] = wid
+    guard(api.PyDict_Watch, wid, TABLE)
+    run.call(2)
+
+    if MODE.startswith("a_thread"):
+        S["go"] = threading.Event()
+        other = []
+
+        def work():
+            S["go"].wait()
+            guard(api.PyDict_ClearWatcher, S["wid"])
+            for _ in range(3):
+                other.append(out(table) == out(run.c))
+
+        th = threading.Thread(target=work)
+        th.start()
+
+    if MODE == "d_eight":
+        # Take every free id in turn, watch and unwatch the table, release, around the engine's. Never told while
+        # taken (no store); then one store.
+        taken = []
+        for _ in range(7):
+            i = add(own)
+            if i < 0:
+                break
+            guard(api.PyDict_Watch, i, TABLE)
+            taken.append(i)
+        run.call(2)
+        for i in taken:
+            guard(api.PyDict_Unwatch, i, TABLE)
+            guard(api.PyDict_ClearWatcher, i)
+        run.call(2)
+        TABLE["t"] = B
+        run.call(12)
+        run.done(taken=taken)
+        return
+
+    S["armed"] = True
+    TABLE["t"] = B
+    if MODE.startswith("a_thread"):
+        th.join()
+        run.done(other_thread=other, also=all(other) and len(other) == 3)
+        return
+    run.call(12)
+    # A second, ordinary store with no callback at work (the second watcher is gone by now in the clear modes).
+    TABLE["t"] = C
+    run.call(8)
+    run.done()
+
+
+main()
+"""
+# Dicts that carry the bit of a watcher the engine does not know.
+WATCHED_BITS_PROGRAM = r"""
+# The watchers' bits a dict's version tag carries. A dict is given to the engine's watcher only while calm AND only if it
+# carries no watcher bit outside the ids the engine knows (also of a watcher that is gone); the skip is off for good if a
+# watched dict is told of while it carries the bit of a SET unknown watcher. These modes make a dict carry such bits.
+# Every call checked against the function as written. One mode per process. One JSON line.
+#   MODE
+#     stale_bit      a table given a program watcher's bit, that watcher cleared (the bit stays, the watcher is gone),
+#                    then stores while the region reads it: must never be given to the engine, must be read every walk
+#     stale_reuse    the same, then a NEW program watcher takes the freed id (the stale bit is now a set id again)
+#     both_above     a dict given to the engine while calm, then a program watcher (id above) added and told of the
+#                    store; its callback calls the function in the window
+#     both_below     the same with the program watcher's id below the engine's
+#     other_dict     a store into dict P (watched only by a program watcher) whose callback, in the window, adds/removes
+#                    the program watcher on TABLE (a region's dict); then stores into TABLE
+import ctypes
+import json
+import os
+import sys
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+for nm in ("PyDict_Watch", "PyDict_Unwatch"):
+    getattr(api, nm).restype = ctypes.c_int
+    getattr(api, nm).argtypes = [ctypes.c_int, ctypes.py_object]
+CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+A, B, C, E = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0), torch.full((3,), 9.0)
+X = torch.ones(3)
+TABLE = {"u": A, "t": A}
+PDICT = {"k": A}
+S = {"armed": False, "inside": [], "err": []}
+KEEP = []
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def out(fn):
+    try:
+        return ["v", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+def slots():
+    f = getattr(torch._rust, "_entry_watchers", None)
+    return f() if f else None
+
+
+def eng():
+    s = slots()
+    return s[0].index("own") if s and "own" in s[0] else None
+
+
+def bits(d):
+    return ctypes.c_uint64.from_address(id(d) + 24).value & 0xFF
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+def guard(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        S["err"].append(f"{type(e).__name__}: {e}"[:120])
+        return -1
+
+
+def add(cb):
+    return guard(api.PyDict_AddWatcher, ctypes.cast(cb, ctypes.c_void_p))
+
+
+class Run:
+    def __init__(self):
+        self.c = vm(table)
+        self.same, self.unread, self.given = [], [], []
+
+    def call(self, n=1):
+        for _ in range(n):
+            w = watched()
+            self.unread.append(bool(w) and all(q for _, q in w))
+            self.given.append(w[0][0] if w else None)
+            self.same.append(out(table) == out(self.c))
+
+    def inside(self):
+        S["inside"].append(out(table) == out(self.c))
+
+    def done(self, **more):
+        wrong = [i for i, s in enumerate(self.same) if not s]
+        s = slots()
+        print(json.dumps({"mode": MODE, "RIGHT": not wrong and all(S["inside"]) and not S["err"], "wrong_calls": len(wrong), "first_wrong_call": wrong[0] if wrong else None, "wrong_at": wrong[:30], "calls": len(self.same), "inside": S["inside"], "engine_id": eng(), "slots": s[0] if s else None, "wild": s[1] if s else None, "unread": sum(self.unread), "given_seq_tail": self.given[-6:], "bits_TABLE": bits(TABLE), "watched_now": watched(), "err": S["err"][:6], "runs": sum(t.runs for t in ri.traces), **more}), flush=True)
+
+
+@CB
+def counting(event, changed, key, value):
+    return 0
+
+
+def main():
+    if MODE in ("stale_bit", "stale_reuse"):
+        # Put a program watcher's bit on TABLE BEFORE the engine ever sees it, then clear the watcher.
+        w = add(counting)
+        guard(api.PyDict_Watch, w, TABLE)
+        TABLE["t"] = A  # a store so the bit is surely in the tag
+        b0 = bits(TABLE)
+        guard(api.PyDict_ClearWatcher, w)
+        run = Run()
+        run.call(34)
+        given0 = run.given[-1]
+        if MODE == "stale_reuse":
+            w2 = add(counting)  # takes the same freed id -> the stale bit is a set id again
+            guard(api.PyDict_Watch, w2, PDICT)
+        TABLE["t"] = B
+        run.call(12)
+        TABLE["t"] = C
+        run.call(8)
+        run.done(bit_after_watch=b0, given_while_bit_present=given0)
+        return
+
+    if MODE in ("both_above", "both_below"):
+        run = Run()
+        run.call(34)  # TABLE given to the engine while calm
+        e = eng()
+        if MODE == "both_below":
+            guard(api.PyDict_ClearWatcher, 0)
+
+        def body():
+            run.inside()
+
+        @CB
+        def own(event, changed, key, value):
+            if not S["armed"]:
+                return 0
+            S["armed"] = False
+            try:
+                body()
+            except Exception as ex:
+                S["err"].append(f"cb {type(ex).__name__}: {ex}"[:120])
+            return 0
+
+        KEEP.append(own)
+        w = add(own)
+        guard(api.PyDict_Watch, w, TABLE)
+        run.call(2)
+        S["armed"] = True
+        TABLE["t"] = B
+        run.call(12)
+        TABLE["t"] = C
+        run.call(8)
+        run.done(own_id=w)
+        return
+
+    if MODE == "other_dict":
+        run = Run()
+        run.call(34)
+        e = eng()
+
+        def body():
+            # Inside the window of a store into PDICT, flip a program watcher on TABLE (a region's dict).
+            guard(api.PyDict_Watch, S["w2"], TABLE)
+            guard(api.PyDict_Unwatch, S["w2"], TABLE)
+            run.inside()
+
+        @CB
+        def own(event, changed, key, value):
+            if not S["armed"]:
+                return 0
+            S["armed"] = False
+            try:
+                body()
+            except Exception as ex:
+                S["err"].append(f"cb {type(ex).__name__}: {ex}"[:120])
+            return 0
+
+        KEEP.append(own)
+        w = add(own)
+        S["w2"] = add(counting)
+        guard(api.PyDict_Watch, w, PDICT)
+        run.call(2)
+        S["armed"] = True
+        PDICT["k"] = B
+        run.call(6)
+        TABLE["t"] = B
+        run.call(12)
+        run.done(own_id=w, other_id=S["w2"])
+        return
+
+
+main()
+# Some modes clear one of PyTorch's watcher slots, which the interpreter's teardown can hang on. The result is
+# flushed above: the interpreter is left without its shutdown.
+sys.stdout.flush()
+os._exit(0)
+"""
+# A region's first walk behind a watcher that took itself away in its callback.
+WATCHED_GONE_PROGRAM = r"""
+# A region's FIRST walk (the one that gives its dicts to the engine's watcher) made inside the window of a store, while
+# the slots look calm: the window is opened by a watcher of the program's whose id is BELOW the engine's and whose
+# callback clears itself first. CPython then writes the dict's tag back with the bits it read BEFORE the callbacks. Were
+# the dict given there, it would end unwatched while a row says it is given.
+#   MODE
+#     inside    the callback clears itself, then makes the region's first entry (first call of a fresh compiled fn)
+#     thread    the callback clears itself and wakes another thread that makes the first entry while it sleeps
+#     plain     the callback only clears itself (the first entry is an ordinary call behind the landed store): control
+# Every call checked against eager. One JSON line.
+import ctypes
+import json
+import os
+import sys
+import threading
+import time
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_ClearWatcher.restype = ctypes.c_int
+api.PyDict_ClearWatcher.argtypes = [ctypes.c_int]
+api.PyDict_Watch.restype = ctypes.c_int
+api.PyDict_Watch.argtypes = [ctypes.c_int, ctypes.py_object]
+CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+A, B, C, E = torch.full((3,), 2.0), torch.full((3,), 5.0), torch.full((3,), 7.0), torch.full((3,), 9.0)
+X = torch.ones(3)
+TABLE = {"u": A, "t": A}
+S = {"armed": False, "inside": [], "err": [], "compiled": None, "go": None}
+KEEP = []
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def out(fn):
+    try:
+        return ["v", [round(v, 6) for v in fn(X).tolist()]]
+    except Exception as e:
+        return ["raised", type(e).__name__]
+
+
+def slots():
+    f = getattr(torch._rust, "_entry_watchers", None)
+    return f() if f else None
+
+
+def eng():
+    s = slots()
+    return s[0].index("own") if s and "own" in s[0] else None
+
+
+def bits(d):
+    return ctypes.c_uint64.from_address(id(d) + 24).value & 0xFF
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+def guard(fn, *a):
+    try:
+        return fn(*a)
+    except Exception as e:
+        S["err"].append(f"{type(e).__name__}: {e}"[:120])
+        return -1
+
+
+def first_entry():
+    # The compiled function's FIRST call (its region traces and lays its rows out here).
+    for _ in range(80):
+        out(S["compiled"])
+        if any(t.state == "region" for t in ri.traces):
+            break
+
+
+def main():
+    # Warm ANOTHER function so the engine's watcher already exists and sits at its id.
+    warm = vm(lambda x: ((x + E).cos().sin() + 1).tanh().exp())
+    for _ in range(32):
+        warm(X)
+    e = eng()
+    # A program watcher BELOW the engine's id (clear PyTorch slot 0 to free id 0).
+    if e is not None and e > 0:
+        guard(api.PyDict_ClearWatcher, 0)
+
+    def body():
+        guard(api.PyDict_ClearWatcher, S["wid"])  # clear self first: the slots read as all-known at the engine's look
+        if MODE == "inside":
+            first_entry()
+        elif MODE == "thread":
+            S["go"].set()
+            time.sleep(0.4)
+
+    @CB
+    def own(event, changed, key, value):
+        if not S["armed"]:
+            return 0
+        S["armed"] = False
+        try:
+            body()
+        except Exception as ex:
+            S["err"].append(f"cb {type(ex).__name__}: {ex}"[:120])
+        return 0
+
+    KEEP.append(own)
+    wid = guard(api.PyDict_AddWatcher, ctypes.cast(own, ctypes.c_void_p))
+    S["wid"] = wid
+    guard(api.PyDict_Watch, wid, TABLE)
+
+    # The compiled fn whose FIRST entry we aim into the window.
+    S["compiled"] = vm(table)
+    same = []
+
+    def call(n=1):
+        for _ in range(n):
+            same.append(out(table) == out(S["compiled"]))
+
+    other = []
+    if MODE == "thread":
+        S["go"] = threading.Event()
+
+        def work():
+            S["go"].wait()
+            first_entry()
+            for _ in range(3):
+                other.append(out(table) == out(S["compiled"]))
+
+        th = threading.Thread(target=work)
+        th.start()
+
+    S["armed"] = True
+    bits_before = bits(TABLE)
+    TABLE["t"] = B  # told to the program watcher (id 0) first; its callback clears self and makes the first entry
+    if MODE == "thread":
+        th.join()
+    if MODE == "plain":
+        first_entry()
+    bits_after = bits(TABLE)
+    call(12)
+    # An ordinary store; if the dict was left unwatched, no walk sees it.
+    TABLE["t"] = C
+    call(12)
+    wrong = [i for i, s in enumerate(same) if not s]
+    s = slots()
+    print(json.dumps({"mode": MODE, "RIGHT": not wrong and all(S["inside"]) and all(other) and not S["err"], "wrong_calls": len(wrong), "first_wrong_call": wrong[0] if wrong else None, "wrong_at": wrong[:30], "calls": len(same), "inside": S["inside"], "other_thread": other, "engine_id": e, "own_id": wid, "slots": s[0] if s else None, "wild": s[1] if s else None, "bits_before": bits_before, "bits_after": bits_after, "bits_now": bits(TABLE), "watched_now": watched(), "err": S["err"][:6], "runs": sum(t.runs for t in ri.traces)}), flush=True)
+
+
+main()
+# A watcher that takes itself away inside its callback leaves CPython's watcher table in a state the interpreter's
+# teardown can hang on. The result is flushed above: the interpreter is left without its shutdown.
+sys.stdout.flush()
+os._exit(0)
+"""
+# A function of a known library that is no known callback, in a watcher's slot.
+WATCHED_LIBRARY_PROGRAM = r"""
+# A C function that lies inside libpython, PyTorch's library or the engine's and is NOT one of the four callbacks the
+# engine knows, registered as a dict watcher on a dict that never changes (the callback is never called). A callback is
+# known by its address, not by the library it lies in: the slot is "other" and no walk passes a row unread.
+#   MODE  libpython (PyDict_Size) | pytorch (a function of libtorch_python) | engine (the module's init function)
+# Prints one JSON line (the slot classification, the engine's calm judgment, whether a region's walk still skips).
+import ctypes
+import ctypes.util
+import json
+import os
+import sys
+
+import torch
+import torch._rust_inductor as ri
+from torch import vm
+
+MODE = sys.argv[1]
+api = ctypes.pythonapi
+api.PyDict_AddWatcher.restype = ctypes.c_int
+api.PyDict_AddWatcher.argtypes = [ctypes.c_void_p]
+api.PyDict_Watch.restype = ctypes.c_int
+api.PyDict_Watch.argtypes = [ctypes.c_int, ctypes.py_object]
+
+X = torch.ones(3)
+TABLE = {"u": torch.full((3,), 2.0), "t": torch.full((3,), 2.0)}
+THROWAWAY = {"z": 0}
+err = []
+
+
+def table(x):
+    return ((x * TABLE["t"]).sin().cos() + 1).tanh().exp()
+
+
+def slots():
+    f = getattr(torch._rust, "_entry_watchers", None)
+    return f() if f else None
+
+
+def watched():
+    return [list(t.reads.watched) for t in ri.traces if t.state == "region" and t.reads is not None and hasattr(t.reads, "watched")]
+
+
+def torch_lib():
+    d = os.path.join(os.path.dirname(torch.__file__), "lib")
+    for name in ("libtorch_python.so", "libtorch_python.dylib"):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def engine_so():
+    for m in (ri, torch._rust):
+        f = getattr(m, "__file__", None)
+        if f and f.endswith(".so"):
+            return f
+    return None
+
+
+def symbol(path, names):
+    lib = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+    for nm in names:
+        fn = getattr(lib, nm, None)
+        if fn is not None:
+            return ctypes.cast(fn, ctypes.c_void_p).value, nm
+    return None, None
+
+
+def main():
+    c = vm(table)
+    for _ in range(34):
+        c(X)
+    before = slots()
+    unread_before = all(q for _, q in watched()[0:1]) if watched() else None
+
+    if MODE == "libpython":
+        addr = ctypes.cast(api.PyDict_Size, ctypes.c_void_p).value
+        name = "PyDict_Size (libpython)"
+    elif MODE == "pytorch":
+        p = torch_lib()
+        addr, sym = symbol(p, ["THP_PyFrame_MakeAndSetFrameObject", "THPPyInterpreterFrame_New", "THP_PyObject_VirtualAlloc"]) if p else (None, None)
+        name = f"{sym} ({p})"
+    else:
+        p = engine_so()
+        addr, sym = symbol(p, ["PyInit__rust", "PyInit__rust_inductor"]) if p else (None, None)
+        name = f"{sym} ({p})"
+
+    if addr is None:
+        print(json.dumps({"mode": MODE, "RIGHT": None, "note": "could not find a symbol", "name": name}), flush=True)
+        return
+
+    wid = api.PyDict_AddWatcher(ctypes.c_void_p(addr))
+    api.PyDict_Watch(wid, THROWAWAY)  # a throwaway dict, never changed: the callback is never called
+    after = slots()
+    # A plain call of the region: does the skip stay on (pytorch/engine) or go off (libpython)?
+    for _ in range(4):
+        c(X)
+    w = watched()
+    unread_after = (bool(w) and all(q for _, q in w))
+    print(json.dumps({"mode": MODE, "RIGHT": None, "registered": name, "own_watcher_id": wid, "slots_before": before, "slots_after": after, "skip_on_before": unread_before, "skip_on_after": unread_after, "watched_now": w, "err": err}), flush=True)
+
+
+main()
+# A function that is no dict watcher sits in a watcher's slot: the interpreter's teardown would call it. The result is
+# flushed above: the interpreter is left without its shutdown.
+sys.stdout.flush()
+os._exit(0)
+"""
+# The forms of WATCHED_WINDOWS_PROGRAM, each with its number where it takes one.
+WATCHED_WINDOWS = [
+    ("nested_same",),
+    ("nested_no_look",),
+    ("nested_other",),
+    ("clone",),
+    ("cleared",),
+    ("deleted",),
+    ("gain_watcher",),
+    ("freed_same",),
+    ("freed_stuck",),
+    ("dies_in_callback",),
+    ("dealloc_writer",),
+    ("over", "8"),
+    ("over", "31"),
+    ("over", "32"),
+    ("over", "33"),
+    ("over", "40"),
+    ("stuck", "31"),
+    ("stuck", "32"),
+    ("stuck", "33"),
+    ("threads3",),
+    ("recursive",),
+]
+# The modes of WATCHED_LIFE_PROGRAM that are right. (Its `unwatch` is a stated
+# limit: PyDict_Unwatch with the engine's watcher id on a dict of a region.)
+WATCHED_LIFE = [
+    "fork",
+    "thread_first_trace",
+    "slots_taken_after",
+    "own_raises_behind",
+    "own_raises_in_front",
+    "own_mutates",
+    "two_functions",
+    "resurrected",
+    "clear_watcher",
+    "id_reused",
+]
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+@instantiate_parametrized_tests
+class TestVmEntryWatchedWindow(TestCase):
+    """CPython tells the watchers of a dict BEFORE it makes the change, in
+    the order of their ids, and writes the dict's new tag with the
+    watchers' bits it read before it called them. A watcher of the
+    program's own may run Python in its callback, or let another thread
+    run: between the telling and the change a region can be entered (its
+    walk finds the dict as it still is, which is right for that call, and
+    the change lands behind it), a dict can be given to the engine's
+    watcher (its bit is then gone when the change lands), a dying dict can
+    be stored into. So the engine's walks pass no row unread, and give no
+    dict to the engine's watcher, while any dict watcher of the interpreter
+    is one the engine does not know to call nothing: beside a watcher of
+    the program's every row is read at every walk, as before there was a
+    watcher, and every call computes what eager computes. That holds
+    where the program's callback calls the compiled function, where
+    another thread calls it while the callback sleeps or works (400
+    stores), where the region's FIRST walk is made inside the callback,
+    where the callback changes the dict it is told of (which CPython
+    forbids), empties, clones or frees dicts, gives the dict to yet
+    another watcher, has dozens of changes in flight at once or stores
+    into a dict that is being freed (under a debugging allocator); for an
+    item of a table, a global, a module's weight and a forward hook
+    registered late. It also holds where the program takes the engine's
+    watcher out of its slot or puts a watcher of its own there, where a
+    watcher takes itself away inside its own callback (above the engine's
+    id or below it) before it calls the function, and where a dict carries
+    the bit of a watcher that is gone. A callback is known by its address:
+    a function of PyTorch's library or of the engine's that is not one of
+    the four, in a watcher's slot, turns the skip off like any other. One
+    program per process."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def said(self, *arguments, program=None, env=None, right=True):
+        program = WATCHED_WINDOW_PROGRAM if program is None else program
+        command = [sys.executable, "-c", program, *arguments]
+        ran = subprocess.run(
+            command, capture_output=True, text=True, timeout=900, env=env
+        )
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        said = json.loads(ran.stdout.strip().splitlines()[-1])
+        self.assertEqual(said["RIGHT"], right, msg=str(said))
+        return said
+
+    @parametrize("where", ["table", "namespace", "module", "hook"])
+    @parametrize("mode", ["inside", "thread"])
+    def test_a_region_entered_between_the_telling_and_the_change(self, mode, where):
+        said = self.said(mode, where)
+        # The program's watcher was told of the change, the calls in the
+        # window agreed with the function as written, and so did the 12
+        # calls behind the change.
+        self.assertEqual((said["own_told"], said["wrong_calls"]), (1, 0), msg=str(said))
+        made = [True] if mode == "inside" else [True, True, True]
+        self.assertEqual(said["inside"] + said["other_thread"], made, msg=str(said))
+
+    @parametrize("mode", ["early", "control"])
+    def test_a_watcher_that_is_called_first_or_calls_nothing(self, mode):
+        said = self.said(mode, "table")
+        self.assertEqual((said["own_told"], said["wrong_calls"]), (1, 0), msg=str(said))
+
+    def test_a_callback_that_changes_the_dict_it_is_told_of(self):
+        # CPython forbids it: the dict is told of twice before either
+        # change has landed.
+        said = self.said("nested", "table")
+        self.assertEqual((said["own_told"], said["wrong_calls"]), (2, 0), msg=str(said))
+        self.assertEqual(said["inside"], [True], msg=str(said))
+
+    def test_a_thread_that_calls_all_the_time_while_the_callback_works(self):
+        said = self.said("race", "table", "20000")
+        self.assertEqual(
+            (said["stores"], said["stores_left_stale"]), (400, 0), msg=str(said)
+        )
+
+    @parametrize("mode", ["control", "inside", "thread"])
+    def test_the_first_walk_of_a_region_inside_the_window(self, mode):
+        said = self.said(mode, program=WATCHED_FIRST_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    @parametrize("form", WATCHED_WINDOWS, name_fn=lambda form: "_".join(form))
+    def test_a_callback_that_runs_code_of_the_programs(self, form):
+        said = self.said(*form, program=WATCHED_WINDOWS_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    def test_a_callback_that_stores_into_a_dict_that_is_being_freed(self):
+        # Under CPython's debugging allocator: a read of freed memory ends
+        # the process.
+        env = dict(os.environ, PYTHONMALLOC="debug")
+        said = self.said(program=WATCHED_DYING_PROGRAM, env=env)
+        self.assertEqual(said["wrote_into_the_dying_dict"], 1, msg=str(said))
+
+    @parametrize("mode", WATCHED_LIFE)
+    def test_the_life_of_the_engines_watcher(self, mode):
+        said = self.said(mode, program=WATCHED_LIFE_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    @parametrize(
+        "mode",
+        [
+            "a_cb_above",
+            "a_cb_below",
+            "a_thread_above",
+            "a_thread_below",
+            "b_cf_below",
+            "b_fc_below",
+            "b_ucf_below",
+        ],
+    )
+    def test_a_watcher_that_takes_itself_away_inside_its_callback(self, mode):
+        said = self.said(mode, program=WATCHED_CALM_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    @parametrize(
+        "mode", ["stale_bit", "stale_reuse", "both_above", "both_below", "other_dict"]
+    )
+    def test_a_dict_that_carries_the_bit_of_another_watcher(self, mode):
+        said = self.said(mode, program=WATCHED_BITS_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    @parametrize("mode", ["inside", "thread", "plain"])
+    def test_the_first_walk_behind_a_watcher_that_took_itself_away(self, mode):
+        said = self.said(mode, program=WATCHED_GONE_PROGRAM)
+        self.assertEqual(said["wrong_calls"], 0, msg=str(said))
+
+    @parametrize("mode", ["libpython", "pytorch", "engine"])
+    def test_a_callback_is_known_by_its_address_not_by_its_library(self, mode):
+        said = self.said(mode, program=WATCHED_LIBRARY_PROGRAM, right=None)
+        if "note" in said:
+            self.skipTest(said["note"])
+        known = ["known", "known", "known", "own", "none", "none", "none", "none"]
+        self.assertEqual(said["slots_before"], [known, False], msg=str(said))
+        after = known[:]
+        after[said["own_watcher_id"]] = "other"
+        self.assertEqual(said["slots_after"], [after, False], msg=str(said))
+        skip = (said["skip_on_before"], said["skip_on_after"])
+        self.assertEqual(skip, (True, False), msg=str(said))
+
+
+# Two calls of torch.vm.library.host.huge_pages in a process of its own
+# that holds 64 MB of private memory.
+LIBRARY_HOST_CHILD = r"""
+import dataclasses, json
+from torch.vm.library import host
+held = bytearray(64 << 20)
+print(json.dumps([dataclasses.asdict(host.huge_pages()) for _ in range(2)]))
+"""
+
+
+@unittest.skipUnless(CHECKS_HAS_VM, "needs the torch._rust extension")
+class TestVmLibraryHost(TestCase):
+    """torch.vm.library.host: ``huge_pages()`` asks the kernel to keep the
+    process's heap and private anonymous memory in transparent huge pages
+    and says what it did; it never raises, and where it does not apply (no
+    Linux, the kernel's setting ``never`` or not to be read, no ``madvise``,
+    a kernel that takes no range or turns the collapse down) it asks for
+    nothing and says so. A second call changes nothing that is so.
+    ``after_calls(N)`` does it once, behind the N-th call. Nothing of
+    ``torch.vm`` calls either: it is off unless a program calls it."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_it_runs_twice_and_says_what_it_did(self):
+        command = [sys.executable, "-c", LIBRARY_HOST_CHILD]
+        ran = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        self.assertEqual(ran.returncode, 0, msg=ran.stderr[-2000:])
+        reports = json.loads(ran.stdout.strip().splitlines()[-1])
+        try:
+            with open("/sys/kernel/mm/transparent_hugepage/enabled") as f:
+                setting = f.read().partition("[")[2].partition("]")[0]
+        except OSError:
+            setting = ""
+        applies = sys.platform.startswith("linux") and setting in ("madvise", "always")
+        for said in reports:
+            self.assertEqual(sorted(said), ["asked", "collapsed", "ranges", "said"])
+            self.assertEqual(said["asked"] % (2 << 20), 0, msg=str(said))
+            self.assertTrue(0 <= said["collapsed"] <= said["asked"], msg=str(said))
+            if said["ranges"]:
+                # The kernel took ranges: the 64 MB the process holds are
+                # among them.
+                self.assertTrue(applies, msg=str(said))
+                self.assertGreaterEqual(said["asked"], 32 << 20, msg=str(said))
+                self.assertTrue(said["said"].startswith("asked for "), msg=str(said))
+            else:
+                self.assertEqual(said["asked"], 0, msg=str(said))
+                self.assertTrue(said["said"].startswith("nothing was asked: "))
+        # A second call finds what the first found.
+        self.assertEqual(bool(reports[0]["ranges"]), bool(reports[1]["ranges"]))
+
+    def test_where_it_does_not_apply_it_asks_for_nothing_and_says_so(self):
+        from torch.vm.library import host
+
+        asked = []
+
+        def madvise(start, length, advice):
+            asked.append((start, length, advice))
+            return 0 if advice == 14 else -1
+
+        patch = unittest.mock.patch.object
+        with (
+            patch(host.sys, "platform", "linux"),
+            patch(host, "_ranges", lambda minimum: [(4 << 20, 6 << 20)]),
+        ):
+            for setting, said in (
+                ("never", "nothing was asked: transparent huge pages are set to never"),
+                ("", "nothing was asked: transparent huge pages are not to be read"),
+            ):
+                with patch(host, "_setting", lambda setting=setting: setting):
+                    self.assertEqual(host.huge_pages(), host.HugePages(0, 0, 0, said))
+            with patch(host, "_setting", lambda: "madvise"):
+                with patch(host, "_madvise", lambda: None):
+                    said = "nothing was asked: the C library has no madvise"
+                    self.assertEqual(host.huge_pages(), host.HugePages(0, 0, 0, said))
+                with patch(host, "_madvise", lambda: lambda *args: -1):
+                    said = "nothing was asked: the kernel took no range of the process"
+                    self.assertEqual(host.huge_pages(), host.HugePages(0, 0, 0, said))
+                # The kernel takes the advice and turns the collapse down.
+                with patch(host, "_madvise", lambda: madvise):
+                    said = "asked for 6 MB in 1 range(s); the kernel fills them in its own time"
+                    self.assertEqual(
+                        host.huge_pages(), host.HugePages(6 << 20, 0, 1, said)
+                    )
+                self.assertEqual(
+                    asked, [(4 << 20, 6 << 20, 14), (4 << 20, 6 << 20, 25)]
+                )
+                with patch(host, "_madvise", lambda: lambda *args: 0):
+                    said = "asked for 6 MB in 1 range(s); 6 MB are in huge pages now"
+                    self.assertEqual(
+                        host.huge_pages(), host.HugePages(6 << 20, 6 << 20, 1, said)
+                    )
+        with patch(host.sys, "platform", "darwin"):
+            said = "nothing was asked: darwin is not Linux"
+            self.assertEqual(host.huge_pages(), host.HugePages(0, 0, 0, said))
+
+    def test_after_calls_asks_once_behind_the_nth_call(self):
+        from torch.vm.library import host
+
+        made = []
+
+        def huge_pages(minimum):
+            made.append(minimum)
+            return host.HugePages(0, 0, 0, f"call {len(made)}")
+
+        with unittest.mock.patch.object(host, "huge_pages", huge_pages):
+            behind = host.after_calls(3, minimum=8 << 20)
+            found = [behind() for _ in range(5)]
+        self.assertEqual(found[:2], [None, None])
+        self.assertEqual({r.said for r in found[2:]}, {"call 1"})
+        self.assertIs(behind.report, found[2])
+        self.assertEqual(made, [8 << 20])
+        for after in (0, -1, True, 1.5, None):
+            with self.assertRaisesRegex(ValueError, "after is a whole number from 1"):
+                host.after_calls(after)
+
+    def test_nothing_of_torch_vm_calls_it(self):
+        # Off everywhere: no module of the package but its own (and the
+        # example that prints it) imports the module or calls its two
+        # callables.
+        root = os.path.dirname(os.path.abspath(vm.__file__))
+        own = {
+            os.path.join(root, "library", "host.py"),
+            os.path.join(root, "examples", "library_catalog.py"),
+        }
+        words = (
+            r"\bhost\.(?:huge_pages|after_calls)\(|\bimport host\b|"
+            r"library\.host import|library import [^\n]*\bhost\b"
+        )
+        named = []
+        for folder, _, files in os.walk(root):
+            for name in files:
+                path = os.path.join(folder, name)
+                if name.endswith(".py") and path not in own:
+                    with open(path, encoding="utf-8") as f:
+                        if re.search(words, f.read()):
+                            named.append(os.path.relpath(path, root))
+        self.assertEqual(named, [])
+        # (The search finds what it is for.)
+        with open(os.path.join(root, "examples", "library_catalog.py")) as f:
+            self.assertEqual(len(re.findall(words, f.read())), 5)
 
 
 if __name__ == "__main__":

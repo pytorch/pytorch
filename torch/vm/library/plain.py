@@ -27,6 +27,10 @@ return None: the caller calls the model itself.
 models: the cache is the transformers library's ``StaticCache``, a step is
 ``gpt2_logits`` on one position, a prompt chunk is ``gpt2_hidden``, and
 where the plain form does not apply the model is called as it is written.
+``Gpt2(joint_cache=True)`` keeps a layer's keys and values in ONE tensor
+([rows, heads, slots, 2, D]: a slot's key, then its value), so a layer's
+update is one write where the library's layer makes two; what the model's
+attention is handed are views of it (``joint_static_layer``).
 """
 
 from typing import Any
@@ -34,7 +38,14 @@ from typing import Any
 import torch
 
 
-__all__ = ["Gpt2", "applies", "gpt2_head", "gpt2_hidden", "gpt2_logits"]
+__all__ = [
+    "Gpt2",
+    "applies",
+    "gpt2_head",
+    "gpt2_hidden",
+    "gpt2_logits",
+    "joint_static_layer",
+]
 
 
 CATALOG = [
@@ -51,7 +62,9 @@ CATALOG = [
     {
         "name": "torch.vm.library.plain.Gpt2",
         "needs": "what the loop driver asks of a model family, for GPT-2 models of the transformers library with a StaticCache",
-        "knobs": {},
+        "knobs": {
+            "joint_cache": "a layer's keys and values in one tensor (joint_static_layer): one write per update where the library's layer makes two (False)",
+        },
         "regime": "DistilGPT2, 16 prompts of 32 tokens: the driver over this decoder returns the stock loop's sequences for 384 of 384 prompts of sizes it was built for and of sizes it was not (16 of 32 tokens, 11 of 24, 5 of 50)",
         "guard": "refuses (the driver runs the loop as written) a model in training mode, one without static-cache support, an encoder-decoder, an attention implementation other than sdpa or eager",
         "example": "library_greedy gpt2",
@@ -86,6 +99,59 @@ def _classes() -> tuple[Any, ...]:
         except ImportError:
             _CLASSES = ()
     return _CLASSES
+
+
+_JOINT: Any = None
+
+
+def joint_static_layer() -> Any:
+    """The transformers library's ``StaticLayer`` with the keys and the
+    values of the layer in one tensor, ``both`` [rows, heads, slots, 2, D]:
+    ``update`` writes the new keys and values with ONE ``index_copy_`` and
+    hands out the keys and the values as views of what it wrote (``keys``
+    and ``values`` are such views too). For layers whose keys and values
+    have one size and dtype; made at the first use (the import)."""
+    global _JOINT
+    if _JOINT is not None:
+        return _JOINT
+    from transformers.cache_utils import StaticLayer
+
+    class JointStaticLayer(StaticLayer):
+        def lazy_initialization(self, key_states, value_states):
+            if (
+                key_states.shape != value_states.shape
+                or key_states.dtype != value_states.dtype
+            ):
+                raise ValueError(
+                    "a joint layer holds keys and values of one shape and dtype"
+                )
+            self.dtype, self.device = key_states.dtype, key_states.device
+            self.batch_size, self.num_heads = key_states.shape[:2]
+            self.k_head_dim = self.v_head_dim = key_states.shape[-1]
+            shape = (
+                self.batch_size,
+                self.num_heads,
+                self.max_cache_len,
+                2,
+                self.k_head_dim,
+            )
+            self.both = torch.zeros(shape, dtype=self.dtype, device=self.device)
+            self.keys, self.values = self.both.select(3, 0), self.both.select(3, 1)
+            self.cumulative_length = self.cumulative_length.to(self.device)
+            self.is_initialized = True
+
+        def update(self, key_states, value_states, *args, **kwargs):
+            if not self.is_initialized:
+                self.lazy_initialization(key_states, value_states)
+            count = key_states.shape[-2]
+            position = torch.arange(count, device=self.device) + self.cumulative_length
+            self.cumulative_length.add_(count)
+            pair = torch.cat((key_states.unsqueeze(3), value_states.unsqueeze(3)), 3)
+            both = self.both.index_copy_(2, position, pair)
+            return both.select(3, 0), both.select(3, 1)
+
+    _JOINT = JointStaticLayer
+    return _JOINT
 
 
 def applies(model: Any, cache: Any, mask: Any) -> bool:
@@ -167,7 +233,11 @@ def _stock(model, prompts, stop_ids, max_new_tokens, pad_id):
 
 class Gpt2:
     """The decoder of ``torch.vm.library.greedy.Greedy`` for GPT-2 models
-    of the transformers library."""
+    of the transformers library. ``joint_cache``: a layer's keys and values
+    in one tensor (``joint_static_layer``)."""
+
+    def __init__(self, joint_cache: bool = False) -> None:
+        self.joint_cache = bool(joint_cache)
 
     def refuses(self, model: Any) -> str | None:
         if not _classes():
@@ -203,6 +273,13 @@ class Gpt2:
         from transformers import StaticCache
 
         cache = StaticCache(config=model.config, max_cache_len=slots)
+        if self.joint_cache:
+            joint = joint_static_layer()
+            if any(type(layer).__name__ != "StaticLayer" for layer in cache.layers):
+                raise RuntimeError("the model's cache has no static layout")
+            cache.layers = [
+                joint(max_cache_len=layer.max_cache_len) for layer in cache.layers
+            ]
         # One pass of the model as it is written: the library allocates the
         # cache's tensors at its first update.
         tokens = torch.zeros(rows, 1, dtype=torch.long, device=device)
@@ -214,11 +291,14 @@ class Gpt2:
             position_ids=tokens,
             use_cache=True,
         )
-        if any(type(layer).__name__ != "StaticLayer" for layer in cache.layers):
+        wanted = "JointStaticLayer" if self.joint_cache else "StaticLayer"
+        if any(type(layer).__name__ != wanted for layer in cache.layers):
             raise RuntimeError("the model's cache has no static layout")
         return cache
 
     def tensors(self, cache: Any) -> list[torch.Tensor]:
+        if self.joint_cache:
+            return [layer.both for layer in cache.layers]
         return [t for layer in cache.layers for t in (layer.keys, layer.values)]
 
     def seek(self, cache: Any, position: torch.Tensor) -> None:

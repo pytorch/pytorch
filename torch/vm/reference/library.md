@@ -57,3 +57,6 @@ measured for a kernel. presets.suggest(fn) names the preset to try first. `-`: n
 ## the device's constants
   kernel_times                          each kernel's time IN THE STEP of your program | timed runs of the program's calls (TORCH_VM_PROF_KERNELS=3)
   numbers                               what an entry, a replay and a launch cost HERE | python -m torch.vm numbers: under a minute, with spreads
+## the host's own time
+  host.huge_pages                       the process's heap in huge pages, for the...   | a compiled function whose entry reads thousands of objects...
+  host.after_calls                      huge_pages() once, behind the N-th call,...    | called behind every call of the compiled function

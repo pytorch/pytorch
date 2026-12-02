@@ -329,6 +329,11 @@ CLAIMS = [
         "library (plain): GPT-2's forward as one region of the step",
     ),
     (
+        "library_greedy gpt2",
+        "_steps_unread: 978 ops, 1 variant(s)",
+        "library (greedy): the steps of a run that the driver does not wait for are one region",
+    ),
+    (
         "library_greedy buckets",
         "Greedy._more: 425 ops, 3 variant(s)",
         "library (greedy): a variant of the step per row bucket",
@@ -922,7 +927,7 @@ CLAIMS = [
     ),
     (
         "library_catalog page",
-        "entries under 7 needs",
+        "entries under 8 needs",
         "SKILL, start from the library: the catalogue is by what you need",
     ),
     (
@@ -1039,6 +1044,16 @@ CLAIMS = [
         "library_catalog numbers",
         "left out without a device: 3",
         "library: without a device the numbers say what they left out",
+    ),
+    (
+        "library_catalog host",
+        "where the kernel's setting is never: asked for 0 bytes; said: nothing was asked: transparent huge pages are set to never",
+        "library (host): where transparent huge pages are off, huge_pages asks for nothing and says so",
+    ),
+    (
+        "library_catalog host",
+        "after_calls(3), a report behind each of four calls: [False, False, True, True]",
+        "library (host): after_calls(N) asks once, behind the N-th call",
     ),
     (
         "kit",

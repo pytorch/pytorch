@@ -1918,8 +1918,23 @@ def _dropped(func, why: str) -> None:
     "gone": an object it is found or checked by died; "planned": the plan
     of its code went for one made again that its place is no part of
     (exec/mod.rs, where value_reads::again is asked). Its trace is no region
-    any more, and what the trace read is let go."""
+    any more, and what the trace read is let go. "registered": abc's counter
+    of registrations is past what its trace read (exec/reads.rs `outgrown`),
+    so every check of it fails from now on; the place no longer looks it up
+    and what the trace read is let go, and its record stays as it was."""
     record = func.record
+    if why == "registered":
+        # No call can enter it again, as before the place let go of it (every
+        # check of it failed on the counter): the record says what it said
+        # then, a region with its runs and the miss that found the counter
+        # moved, which the reads counted and no longer hold.
+        if record.reads is not None:
+            n, what = record.reads.misses
+            if n:
+                key = f"read: {what}"
+                record.misses[key] = record.misses.get(key, 0) + n
+        record.reads = None
+        return
     record.state = "refused"
     record.why = _DROPPED[why]
     if why == "planned":

@@ -1,11 +1,14 @@
 """The library's loop driver for greedy decoding with early exit (torch.vm.library), on a model of two blocks,
 on the CPU. One argument:
-    mask      greedy_decode.generator(..., running_rows="mask"): the step's kernels are handed which rows run
+    mask      greedy_decode.generator(..., running_rows="mask", ahead=False): the step's kernels are handed which
+              rows run; the driver reads the exit of a run of the step function before it queues the next
     buckets   running_rows=None, row_buckets=(16, 8, 1): the rows that still run move into smaller tensors
               (both with the model's attention written out as the operators have it)
     stock     the loop as it is usually written (tiny.stock_greedy) under torch.vm
     kernels   the kernels' pass on a step of its own: put in where no finished row is read, refused where one is
-    gpt2      the driver over a GPT-2 of the transformers library (two blocks, random weights) through plain.Gpt2
+    gpt2      the recipe as it is built with nothing else named, over a GPT-2 of the transformers library (two
+              blocks, random weights): the driver queues the next run before it reads the exit of the run before
+              (ahead=True) and the cache keeps a layer's keys and values in one tensor (plain.Gpt2(joint_cache=True))
 Prints how many of 40 decodes (gpt2: 70, under the engine's own schedule) differ from the stock loop under
 eager, the region runs per call, what the driver's report says, and each region with its operators and variants.
 """
@@ -182,6 +185,7 @@ if __name__ == "__main__":
             "running_rows": "mask",
             "row_buckets": (16,),
             "kernels": {"min_columns": 8},
+            "ahead": False,
         },
         "buckets": {"running_rows": None, "row_buckets": (16, 8, 1)},
     }[which]

@@ -17,7 +17,10 @@ inputs it puts
 
 - ``rows_linear.linear`` in the place of each ``addmm(bias, x, w)`` and
   ``mm(x, w)`` of an ``x`` with one row per element of the mask and a
-  weight that is an input of the graph;
+  weight that is an input of the graph; where nothing but the tanh form
+  of GELU reads the product (through views that keep its elements, back
+  to the product's own shape), the kernel applies it too (``gelu``): one
+  launch less per such product;
 - ``rows_vocab.linear_argmax`` in the place of ``argmax(mm(x, t(w)), -1)``
   (through views that keep the scores): the next token without the scores
   being stored;
@@ -65,6 +68,7 @@ CATALOG = [
         "needs": "a step whose kernels compute only the rows of the batch that still run, as ONE region variant for every count",
         "knobs": {
             "linear": "put rows_linear.linear in the place of the products (True)",
+            "gelu": "a product that only the tanh form of GELU reads takes the GELU into its kernel (True)",
             "vocab": "put rows_vocab.linear_argmax in the place of the vocabulary's product and its argmax (True)",
             "attention": "put rows_attention.attention in the place of the attentions of one query position (True)",
             "max_rows": "a mask of more rows leaves the graph as it is, 1 to 16 (16)",
@@ -178,7 +182,114 @@ def _weight(node: Any, placeholders: set[torch.fx.Node]) -> bool:
     return not any(node in _written_by(u) for u in node.users)
 
 
-def _products(gm, rows_count, placeholders, mask, min_columns):
+_GELU_INNER = 0.7978845608028654  # sqrt(2 / pi), as the kernel has it
+
+
+def _only_user(node: Any) -> Any:
+    users = list(node.users)
+    return users[0] if len(users) == 1 else None
+
+
+def _with_constant(node: Any, target: Any, constant: float) -> Any:
+    """The operand of ``node = target(operand, constant)`` (either order),
+    else None."""
+    if not _calls(node, target) or len(node.args) != 2 or node.kwargs:
+        return None
+    a, b = node.args
+    if isinstance(a, torch.fx.Node) and type(b) is float and b == constant:
+        return a
+    if isinstance(b, torch.fx.Node) and type(a) is float and a == constant:
+        return b
+    return None
+
+
+def _gelu_behind(product: Any) -> list[Any] | None:
+    """The nodes behind ``product`` when nothing but the tanh form of GELU
+    reads it, ``0.5 * y * (1 + tanh(sqrt(2 / pi) * (y + 0.044715 * y ** 3)))``
+    as its own operators, through views that keep every element, up to the
+    node that has the product's shape again (its value is what the kernel
+    with ``gelu`` gives); else None."""
+    aten = torch.ops.aten
+    views = (aten.view.default, aten.reshape.default, aten._unsafe_view.default)
+    shape = _shape(product)
+    if shape is None:
+        return None
+    nodes, at = [], product
+    while True:
+        nxt = _only_user(at)
+        if not _calls(nxt, *views) or nxt.args[0] is not at:
+            break
+        known = _shape_of(nxt)
+        if known is None or known.numel() != at.meta["val"].numel():
+            return None
+        nodes.append(nxt)
+        at = nxt
+    users = list(at.users)
+    if len(users) != 3:
+        return None
+    half = next(
+        (u for u in users if _with_constant(u, aten.mul.Tensor, 0.5) is at), None
+    )
+    cube = next(
+        (
+            u
+            for u in users
+            if _calls(u, aten.pow.Tensor_Scalar)
+            and not u.kwargs
+            and len(u.args) == 2
+            and u.args[0] is at
+            and type(u.args[1]) in (int, float)
+            and u.args[1] == 3
+        ),
+        None,
+    )
+    inner = next(
+        (
+            u
+            for u in users
+            if _calls(u, aten.add.Tensor)
+            and not u.kwargs
+            and len(u.args) == 2
+            and at in u.args
+        ),
+        None,
+    )
+    if half is None or cube is None or inner is None or len({half, cube, inner}) != 3:
+        return None
+    scaled = _only_user(cube)
+    if _with_constant(scaled, aten.mul.Tensor, 0.044715) is not cube:
+        return None
+    if _only_user(scaled) is not inner or set(inner.args) != {at, scaled}:
+        return None
+    arg = _only_user(inner)
+    if _with_constant(arg, aten.mul.Tensor, _GELU_INNER) is not inner:
+        return None
+    tanh = _only_user(arg)
+    if not _calls(tanh, aten.tanh.default) or tanh.kwargs or tanh.args != (arg,):
+        return None
+    one = _only_user(tanh)
+    if _with_constant(one, aten.add.Tensor, 1.0) is not tanh:
+        return None
+    out = _only_user(one)
+    if not _calls(out, aten.mul.Tensor) or out.kwargs or len(out.args) != 2:
+        return None
+    if _only_user(half) is not out or set(out.args) != {half, one}:
+        return None
+    nodes += [half, cube, scaled, inner, arg, tanh, one, out]
+    at = out
+    while _shape(at) != shape:
+        nxt = _only_user(at)
+        if not _calls(nxt, *views) or nxt.args[0] is not at:
+            return None
+        known = _shape_of(nxt)
+        if known is None or known.numel() != at.meta["val"].numel():
+            return None
+        nodes.append(nxt)
+        at = nxt
+    return nodes
+
+
+def _products(gm, rows_count, placeholders, mask, min_columns, gelu=False):
     """The kernels for the products of ``gm`` (see the module), and why
     each of the others stays."""
     aten = torch.ops.aten
@@ -203,9 +314,14 @@ def _products(gm, rows_count, placeholders, mask, min_columns):
         if why is None and known[1].shape[1] < min_columns:
             why = f"fewer than {min_columns} columns"
         if why is None:
-            found.append(
-                Kernel([n], rows_linear.linear._opoverload, (x, w, bias, False, mask))
-            )
+            behind = _gelu_behind(n) if gelu else None
+            order = {m: i for i, m in enumerate(gm.graph.nodes)}
+            if behind is None:
+                nodes, args = [n], (x, w, bias, False, mask)
+            else:
+                nodes = [n, *sorted(behind, key=order.__getitem__)]
+                args = (x, w, bias, True, mask)
+            found.append(Kernel(nodes, rows_linear.linear._opoverload, args))
         else:
             left.setdefault(why, []).append(n.name)
     return found, left
@@ -431,6 +547,7 @@ class Kernels:
         attention: bool = True,
         max_rows: int = _rows.MAX_ROWS,
         min_columns: int = 256,
+        gelu: bool = True,
     ) -> None:
         if type(max_rows) is not int or not 1 <= max_rows <= _rows.MAX_ROWS:
             raise ValueError(
@@ -442,6 +559,7 @@ class Kernels:
             )
         self.linear, self.vocab = bool(linear), bool(vocab)
         self.attention = bool(attention)
+        self.gelu = bool(gelu)
         self.max_rows, self.min_columns = max_rows, min_columns
 
     def __repr__(self) -> str:
@@ -488,7 +606,9 @@ class Kernels:
             left.update(more)
         if self.linear:
             taken = {n for k in kernels for n in k.nodes}
-            found, more = _products(gm, tensor.shape[0], held, mask, self.min_columns)
+            found, more = _products(
+                gm, tensor.shape[0], held, mask, self.min_columns, self.gelu
+            )
             kernels += [k for k in found if k.nodes[0] not in taken]
             for reason, names in more.items():
                 left.setdefault(reason, []).extend(names)

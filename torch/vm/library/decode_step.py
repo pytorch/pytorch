@@ -26,7 +26,14 @@ whole step is one region. With ``cache`` it takes ``input_ids``; without,
                                             to the cache
 
 Every keyword of those passes is a keyword here, handed to each pass that
-has it (``KNOBS`` names them); an unknown one raises with the list.
+has it (``KNOBS`` names them); an unknown one raises with the list. Two
+keywords have the recipe's own default (``DEFAULTS``), the values its last
+tuning ended on: ``alone_up_to=262144`` (a product alone, the head's, goes
+to the tensor-core kernel for a few rows) and
+``config={"realize_opcount_threshold": 6}`` (Inductor computes once a
+pointwise expression of more than 6 operators that several nodes read:
+the rotary tables). A caller's value takes the place of the recipe's:
+``alone_up_to=4096, config=None`` are the passes' own defaults again.
 
 What the recipe needs, and where it says so: of the MODEL, what
 ``plain_lm.needs(model)`` lists (``plain`` and ``passes(model)`` raise with
@@ -58,6 +65,7 @@ has to stay nearer the operators leaves kernel passes out
 (``one_cuda_graph`` alone is the 1.1 / 1.5 above).
 """
 
+import copy
 import gc
 import inspect
 from collections.abc import Callable
@@ -88,6 +96,12 @@ KNOBS: dict[str, tuple[str, ...]] = {}
 for _maker in _MAKERS:
     for _name in inspect.signature(_maker).parameters:
         KNOBS[_name] = (*KNOBS.get(_name, ()), _maker.__name__)
+# The keywords the recipe hands its passes where the caller names no
+# other value: what its last tuning ended on.
+DEFAULTS: dict[str, Any] = {
+    "alone_up_to": 262144,
+    "config": {"realize_opcount_threshold": 6},
+}
 
 
 def needs(model: Any) -> list[str]:
@@ -129,7 +143,8 @@ def plain(model: Any, cache: Any = None) -> Callable:
 
 def passes(model: Any = None, **knobs: Any) -> tuple[Any, ...]:
     """The pass list of the recipe (see the module). ``model``: checked
-    with ``needs``; ``knobs``: keywords of the passes (``KNOBS``)."""
+    with ``needs``; ``knobs``: keywords of the passes (``KNOBS``), over
+    the recipe's own (``DEFAULTS``)."""
     if model is not None:
         _refuse(model)
     unknown = sorted(set(knobs) - set(KNOBS))
@@ -137,6 +152,7 @@ def passes(model: Any = None, **knobs: Any) -> tuple[Any, ...]:
         raise TypeError(
             f"decode_step.passes has no keyword {', '.join(unknown)}: its keywords are {', '.join(sorted(KNOBS))}"
         )
+    knobs = {**copy.deepcopy(DEFAULTS), **knobs}
     made = []
     for maker in _MAKERS:
         taken = inspect.signature(maker).parameters
@@ -149,14 +165,15 @@ def passes(model: Any = None, **knobs: Any) -> tuple[Any, ...]:
     )
 
 
+_KNOB_LINES = {name: f"handed to {', '.join(where)}" for name, where in KNOBS.items()}
+for _name, _value in DEFAULTS.items():
+    _KNOB_LINES[_name] += f" (the recipe's default {_value!r})"
 CATALOG = [
     {
         "name": "torch.vm.library.decode_step.passes",
         "needs": "what to try first: for the decode step of a decoder-only language model over a static cache, the pass list the last tuning ended on",
-        "knobs": {
-            name: f"handed to {', '.join(where)}" for name, where in KNOBS.items()
-        },
-        "regime": "measured on one H100, a 28-layer model of hidden size 1024 in bfloat16, 8 sequences, a cache of 128 slots: 995 to 998 us a step with a synchronization after every call (8,019 to 8,038 tokens/s; eager 229), 898 to 901 us back to back (8,880 to 8,906 tokens/s); 1,581 of 1,600 greedy tokens eager's",
+        "knobs": _KNOB_LINES,
+        "regime": "measured on one H100, a 28-layer model of hidden size 1024 in bfloat16, 8 sequences, a cache of 128 slots: 995 to 998 us a step with a synchronization after every call (8,019 to 8,038 tokens/s; eager 229), 898 to 901 us back to back (8,880 to 8,906 tokens/s); 1,581 of 1,600 greedy tokens eager's; the recipe's two defaults, measured in a tuning run: alone_up_to=262144 (4096 before) 7,896 -> 7,928 tokens/s, config={'realize_opcount_threshold': 6} (None before) +0.85%",
         "guard": "passes(model) and plain(model) raise with what plain_lm.needs(model) lists; every pass leaves what it does not cover as traced, with a row; measured by torch.vm.trial of the whole list on a 28-layer model in bfloat16 (8 entries, against a float64 run): largest error 4.7 x the operators' on the logits of 1 of 8 entries and 6.1 x on a new cache row, median 1.0: RIGHT under judge=vm.no_worse(7.0), WRONG under vm.no_worse(4.0)",
         "example": "library_decode recipe",
     },

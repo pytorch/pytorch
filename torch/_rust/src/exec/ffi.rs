@@ -111,7 +111,12 @@ unsafe extern "C" {
     pub fn tr_dict_getter(tp: *mut pyo3::ffi::PyTypeObject) -> *mut std::ffi::c_void;
     pub fn tr_dict_slot_plain(tp: *mut pyo3::ffi::PyTypeObject, name: *mut PyObject, plain: *mut std::ffi::c_void, tag: *mut std::ffi::c_uint) -> c_int;
     pub fn tr_dict_slot_now(obj: *mut PyObject, tp: *mut pyo3::ffi::PyTypeObject, tag: std::ffi::c_uint, dict: *mut *mut PyObject) -> c_int;
-    pub fn tr_holders_tagged(rows: *const HolderRow, from: isize, n: isize) -> isize;
+    pub fn tr_holders_tagged(rows: *const HolderRow, from: isize, n: isize, quiet: c_int) -> isize;
+    pub fn tr_holders_told() -> u64;
+    pub fn tr_holders_calm() -> c_int;
+    pub fn tr_holders_own(callback: *const std::ffi::c_void);
+    pub fn tr_holders_slots(out: *mut c_int) -> c_int;
+    pub fn tr_holder_watch(d: *mut PyObject) -> c_int;
     pub fn tr_view_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_proxy_dict(o: *mut PyObject) -> *mut PyObject;
     pub fn tr_ordered(o: *mut PyObject) -> c_int;

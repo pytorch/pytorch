@@ -6,6 +6,7 @@
     torch.vm.library.presets            for a KIND of workload, the pass list to try first
     python -m torch.vm kit NAME         four files for a kernel nobody wrote yet
     python -m torch.vm numbers          this machine's constants, measured now
+    torch.vm.library.host               settings of the process (huge pages); off unless called
 
 An entry is a dict with exactly the keys of ``KEYS``:
 
@@ -93,6 +94,7 @@ NEEDS = (
     ),
     ("kit", "a kernel nobody wrote yet", r"\bkit\b|template|nobody wrote"),
     ("constants", "the device's constants", r"constants|measured numbers"),
+    ("host", "the host's own time", r"host's own time|huge pages"),
 )
 # One screen.
 PAGE_LINES, PAGE_WIDTH = 70, 150

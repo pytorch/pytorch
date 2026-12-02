@@ -21,6 +21,9 @@ Run on the CPU with one argument:
     suggest                 presets.suggest on three small callables: a detector, a decode step, a plain function
     numbers                 torch.vm.library.numbers("cpu"): the keys it measures, one sentence each, what it
                             leaves out without a device (the times are this machine's and are not compared)
+    host                    torch.vm.library.host: huge_pages() twice and what its reports hold, after_calls(3)
+                            over four calls, and what it says where the kernel's setting is `never` (what it did
+                            on this machine is not compared)
 """
 
 import subprocess
@@ -346,3 +349,29 @@ if __name__ == "__main__":
 
         for line in _numbers.render(data).splitlines():
             print(f"~ {line}")
+
+    elif which == "host":
+        from unittest import mock
+
+        from torch.vm.library import host
+
+        first, second = host.huge_pages(), host.huge_pages()
+        whole = all(r.asked % host.PAGE == 0 for r in (first, second))
+        within = all(0 <= r.collapsed <= r.asked for r in (first, second))
+        print(
+            f"huge_pages() twice: two reports of {type(first).__name__}; whole huge pages asked for: {whole}; "
+            f"no more in huge pages than asked for: {within}; a sentence each: {bool(first.said and second.said)}"
+        )
+        behind = host.after_calls(3)
+        print(
+            f"after_calls(3), a report behind each of four calls: {[behind() is not None for _ in range(4)]}"
+        )
+        with (
+            mock.patch.object(host.sys, "platform", "linux"),
+            mock.patch.object(host, "_setting", lambda: "never"),
+        ):
+            off = host.huge_pages()
+        print(
+            f"where the kernel's setting is never: asked for {off.asked} bytes; said: {off.said}"
+        )
+        print(f"~ here: {first.said}")

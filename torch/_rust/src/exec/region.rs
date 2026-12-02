@@ -72,6 +72,7 @@ use crate::exec::types::Slot;
 // Variants asked at a place's entry that their own checks of the args turned
 // down (see _cfg_region_passed_over).
 static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+static SHAPES_TAKEN: AtomicU64 = AtomicU64::new(0);
 // Calls in a row in which a place traced under a new key and ran nothing,
 // after which it takes no new key.
 const MAX_BARREN: u32 = 3;
@@ -267,6 +268,14 @@ pub fn _set_cfg_regions(on: bool, after: u32, variants: usize, keys: usize) {
 #[pyfunction]
 pub fn _cfg_region_passed_over() -> u64 {
     PASSED_OVER.load(Ordering::Relaxed)
+}
+
+/// For tests: how many times a place took the shape of a call's arguments
+/// for its second index (see Variants::candidate), over all places. A place
+/// with one variant adds nothing here: that one is asked without an index.
+#[pyfunction]
+pub fn _cfg_region_shapes_taken() -> u64 {
+    SHAPES_TAKEN.load(Ordering::Relaxed)
 }
 
 /// Record the types of the args of the blocks and spans that would be
@@ -610,6 +619,15 @@ struct Table {
     watched: Vec<Pin>,
     seen: HashSet<usize>,
     unseen: bool,
+    // The facts of the variants the place let go of because abc's counter
+    // of registrations outgrew them (see reap). They count for `room` as
+    // if they were still in the place, under the key their facts give: a
+    // place that keeps outgrowing its variants (a class registered at
+    // every call) stops being traced where it would have stopped holding
+    // them, and is not traced at every call for ever. At most
+    // max_regions() per key that was traced: no variant is traced under a
+    // key that has that many.
+    outgrown: Vec<Vec<(Pos, u64)>>,
 }
 
 impl Table {
@@ -619,7 +637,16 @@ impl Table {
 
     fn key(&self, v: &Variant) -> u64 {
         // Every position of `at` is one of v's facts.
-        self.at.iter().fold(0, |h, p| mix(h, v.facts.iter().find(|f| f.0 == *p).map_or(0, |f| f.1)))
+        self.key_by(&v.facts)
+    }
+
+    fn key_by(&self, facts: &[(Pos, u64)]) -> u64 {
+        self.at.iter().fold(0, |h, p| mix(h, facts.iter().find(|f| f.0 == *p).map_or(0, |f| f.1)))
+    }
+
+    // How many variants under key k the place let go of as outgrown.
+    fn outgrown_under(&self, k: u64) -> usize {
+        self.outgrown.iter().filter(|facts| self.key_by(facts) == k).count()
     }
 
     // A variant's shapes at `shape_at`, as one number, and a call's.
@@ -676,7 +703,15 @@ impl Table {
             // brought a new key: the object is another on every call, and
             // the place is about to close (see room).
             let barren = self.barren >= MAX_BARREN;
-            self.drop_where(Variant::dead, |v| if barren && !v.ran.load(Ordering::Relaxed) { "barren" } else { "gone" });
+            self.drop_where(Variant::dead, |v| {
+                if barren && !v.ran.load(Ordering::Relaxed) {
+                    "barren"
+                } else if v.spec.reads.get().outgrown() {
+                    "registered"
+                } else {
+                    "gone"
+                }
+            });
         }
     }
 
@@ -686,9 +721,13 @@ impl Table {
         self.index();
         let py = Python::assume_attached();
         for v in dropped {
+            let why = why(&v);
+            if why == "registered" {
+                self.outgrown.push(v.facts.clone());
+            }
             // The record of its trace lets go of what the trace read. (The
             // engine's own code: no frame of the program's.)
-            let told = super::outside_executor(|| crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_dropped", (v.spec.func.clone_ref(py), why(&v)))));
+            let told = super::outside_executor(|| crate::exec::interp::module(py, "torch._rust_inductor").and_then(|m| m.call_method1("_dropped", (v.spec.func.clone_ref(py), why))));
             if let Err(e) = told {
                 e.write_unraisable(py, None);
             }
@@ -786,7 +825,10 @@ impl Variants {
         let keyed = n > 1 && !t.at.is_empty();
         if n > 1 && !t.shape_at.is_empty() && SHAPE_INDEX.load(Ordering::Relaxed) {
             let k = if keyed { *key.get_or_insert_with(|| t.key_of(args)) } else { 0 };
-            let s = *shape.get_or_insert_with(|| t.shape_of(args));
+            let s = *shape.get_or_insert_with(|| {
+                SHAPES_TAKEN.fetch_add(1, Ordering::Relaxed);
+                t.shape_of(args)
+            });
             let mut swept = vec![];
             if i == 0 && (std::mem::take(&mut t.unseen) | t.watched.iter().any(Pin::dead)) {
                 t.rewatch();
@@ -852,13 +894,21 @@ impl Variants {
         if t.all.is_empty() && t.barren >= MAX_BARREN {
             t.closed = true;
         }
+        // (The variants the place let go of as outgrown count with those
+        // it has: see Table::outgrown.)
         if t.at.is_empty() {
             // (A closed place whose variants were all dropped has no key
             // positions left, and stays as it is.)
-            return !t.closed && t.all.len() < of.max_regions();
+            return !t.closed && t.all.len() + t.outgrown.len() < of.max_regions();
         }
-        if let Some(under) = t.by_key.get(&t.key_of(args)) {
-            return under.len() < of.max_regions();
+        let k = t.key_of(args);
+        let gone = t.outgrown_under(k);
+        if let Some(under) = t.by_key.get(&k) {
+            return under.len() + gone < of.max_regions();
+        }
+        if gone > 0 {
+            // A key the place had: every variant under it was outgrown.
+            return gone < of.max_regions();
         }
         if t.closed {
             return false;
@@ -887,15 +937,19 @@ impl Variants {
             return;
         }
         let from = if t.by_key.is_empty() { 0 } else { t.all.len() - 1 };
+        let mut alone = None;
         for j in from..t.all.len() {
             let k = t.key(&t.all[j]);
             let under = t.by_key.entry(k).or_default();
             under.push(j as u32);
-            // The newest is the first under its key: a key the place didn't
-            // have.
             if j + 1 == t.all.len() && under.len() == 1 {
-                t.new_key = true;
+                alone = Some(k);
             }
+        }
+        // The newest is the first under its key: a key the place didn't
+        // have, unless variants under it were let go of as outgrown.
+        if alone.is_some_and(|k| t.outgrown_under(k) == 0) {
+            t.new_key = true;
         }
         t.reshape();
     }

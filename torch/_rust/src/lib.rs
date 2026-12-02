@@ -83,6 +83,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::_cfg_region_stats, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_set_cfg_regions, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_cfg_region_passed_over, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::region::_cfg_region_shapes_taken, m)?)?;
     m.add_function(wrap_pyfunction!(exec::foreign::_region_keep, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_region_bound, m)?)?;
     m.add_function(wrap_pyfunction!(exec::writes::_region_writes, m)?)?;
@@ -96,6 +97,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exec::region::_set_cfg_region_log, m)?)?;
     m.add_function(wrap_pyfunction!(exec::region::_cfg_region_log, m)?)?;
     m.add_function(wrap_pyfunction!(exec::reads::_entry_trims, m)?)?;
+    m.add_function(wrap_pyfunction!(exec::reads::_entry_watchers, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_spans, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pure_calls, m)?)?;
     m.add_function(wrap_pyfunction!(exec::_set_cfg_pure_callables, m)?)?;

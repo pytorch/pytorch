@@ -68,7 +68,7 @@
 //! (collections.abc.Sequence.register: the flag is what `match` reads of
 //! a class, and no region holds a `match`: test_vm_gate.py pins that).
 
-use super::ffi::{tr_names_asks_class, tr_type_immutable, tr_type_lookup, tr_type_version, tr_type_version_is, GilCell, PyDict_AddWatcher, PyDict_Watch};
+use super::ffi::{tr_names_asks_class, tr_type_immutable, tr_type_lookup, tr_type_version, tr_type_version_is, GilCell, PyDict_AddWatcher, PyDict_Watch, tr_holders_own};
 use pyo3::ffi::{self, PyObject, PyTypeObject};
 use std::collections::HashSet;
 use std::os::raw::c_int;
@@ -319,6 +319,9 @@ impl Seen {
         if had.ended.is_none() {
             // CPython has eight watchers for a process (torch's guards
             // take two); with none left the engine would not be told.
+            // (The entry's walk knows this callback by its address from
+            // here on: csrc/exec_ops.c, TOLD IS NOT CHANGED.)
+            tr_holders_own(told as *const std::ffi::c_void);
             let watcher = PyDict_AddWatcher(told);
             if watcher < 0 || had.classes.iter().any(|c| PyDict_Watch(watcher, c.dict as *mut PyObject) < 0) {
                 ffi::PyErr_Clear();

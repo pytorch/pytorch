@@ -4633,11 +4633,14 @@ class TestVmValueReads(TestCase):
     def test_float_item_the_run_needs_ends_the_region(self, device, case):
         fn, front = MODES_VALUE_NEEDED[case]
         rows = self.run_both(fn, device)
+        if torch.device(device).type != "cpu":
+            # Read from another device, it is a read as any other.
+            return self.cut(rows, front)
         # (What is behind the read has the float for an argument it branches
         # on: a variant for each value, which no call enters.)
         entered = [r for r in rows if r["state"] != "region" or r["runs"]]
         if not capture_given_up(self, entered):
-            self.cut(rows, front, needed=torch.device(device).type == "cpu")
+            self.cut(rows, front, needed=True)
 
     @isolated
     def test_training_step_that_ends_in_a_read(self, device):

@@ -67,7 +67,7 @@ RUNS = [
     *_modes("library_decode", "recipe", "plain_lm", "cache_attention", "skinny_linear", "attention_step", "layer_products", "counters",
             "one_cuda_graph"),
     *_modes("library_catalog", "page", "as_written", "convolution_inference", "decode_step", "greedy_decode", "kernels", "suggest",
-            "numbers"),
+            "numbers", "host"),
     *_modes("kit"),
 ]  # fmt: skip
 

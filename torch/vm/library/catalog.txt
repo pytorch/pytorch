@@ -212,7 +212,7 @@
             'fallback': 'handed to fuse_cache_attention, fuse_skinny_linear, fuse_attention_step, fuse_layer_products, fuse_counters',
             'max_rows': 'handed to fuse_skinny_linear',
             'group': 'handed to fuse_skinny_linear',
-            'alone_up_to': 'handed to fuse_skinny_linear',
+            'alone_up_to': "handed to fuse_skinny_linear (the recipe's default 262144)",
             'warps': 'handed to fuse_skinny_linear, fuse_layer_products',
             'block_warps': 'handed to fuse_attention_step',
             'head_dims': 'handed to fuse_attention_step',
@@ -222,12 +222,13 @@
             'fuse_residual': 'handed to fuse_layer_products',
             'at_once': 'handed to fuse_layer_products',
             'at_least': 'handed to fuse_counters',
-            'config': 'handed to one_cuda_graph',
+            'config': "handed to one_cuda_graph (the recipe's default {'realize_opcount_threshold': 6})",
             'sightings': 'handed to one_cuda_graph',
             'places': 'handed to one_cuda_graph'},
   'regime': 'measured on one H100, a 28-layer model of hidden size 1024 in bfloat16, 8 sequences, a cache of 128 slots: 995 to 998 us a step with a '
             'synchronization after every call (8,019 to 8,038 tokens/s; eager 229), 898 to 901 us back to back (8,880 to 8,906 tokens/s); 1,581 of '
-            "1,600 greedy tokens eager's",
+            "1,600 greedy tokens eager's; the recipe's two defaults, measured in a tuning run: alone_up_to=262144 (4096 before) 7,896 -> 7,928 "
+            "tokens/s, config={'realize_opcount_threshold': 6} (None before) +0.85%",
   'guard': 'passes(model) and plain(model) raise with what plain_lm.needs(model) lists; every pass leaves what it does not cover as traced, with a '
            'row; measured by torch.vm.trial of the whole list on a 28-layer model in bfloat16 (8 entries, against a float64 run): largest error 4.7 '
            "x the operators' on the logits of 1 of 8 entries and 6.1 x on a new cache row, median 1.0: RIGHT under judge=vm.no_worse(7.0), WRONG "
@@ -245,7 +246,8 @@
   'knobs': {'running_rows': "'mask': one bucket and the kernels for running rows; None: row buckets and the library's kernels ('mask')",
             'row_buckets': "the driver's row buckets ((16,) with the mask, (16, 8, 1) without)",
             'follow': 'an existing generator whose model, stop_ids, max_new_tokens and pad_id are read on every call (None)',
-            'decoder': "what the driver asks of the model's family (plain.Gpt2())",
+            'decoder': "what the driver asks of the model's family (plain.Gpt2(joint_cache=True): a layer's keys and values in one tensor; "
+                       'plain.Gpt2(): two, as before)',
             'example': 'a batch of prompts: the generator is called with it, with its first rows and with a prompt of two chunks before it is handed '
                        'out (None)',
             'warm_rounds': 'how many rounds of those calls, 1 to 64 (12)',
@@ -261,9 +263,15 @@
             'prompt_chunk': 'of greedy.Greedy (32)',
             'chunk_rows': 'of greedy.Greedy (16)',
             'length_bucket': 'of greedy.Greedy (64)',
-            'stop_bucket': 'of greedy.Greedy (16)'},
-  'regime': 'DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit: 11,788 new tokens/s by default (the mask, 8 steps a '
-            'run) against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 to 140 s',
+            'stop_bucket': 'of greedy.Greedy (16)',
+            'ahead': 'of greedy.Greedy: the next run is queued before the exit of the run before is read (True here; False: the driver waits, as '
+                     'before)',
+            'moves': 'of greedy.Greedy (True)'},
+  'regime': 'DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit; as it is built now (the mask, 8 steps a run, ahead, a '
+            "joint cache, the GELU in the product's kernel) 12,889 new tokens/s against 11,872 as it was before (ahead=False, decoder=plain.Gpt2(), "
+            "kernels={'gelu': False}), measured in a tuning run: ahead and the GELU 12,530, the joint cache 12,906 at its best; as it was before, "
+            '11,788 with the mask against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 '
+            'to 140 s',
   'guard': 'what greedy.Greedy and rows.Kernels guard; a knob out of its range raises ValueError with the range',
   'example': 'library_greedy mask'},
  {'name': 'torch.vm.library.greedy_decode.passes',
@@ -327,6 +335,8 @@
             'row_buckets': 'row counts with tensors of their own, 1 to 1024 each; running rows move into the next smaller one ((16, 8, 1))',
             'start_rows': 'no batch starts in a bucket of fewer rows, 1 to 1024 (8)',
             'running_rows': "None, or 'mask': the state's alive tensor is declared to torch.vm.library.rows (None)",
+            'moves': 'running rows move into the next smaller bucket once they fit (True); False: a batch stays where it starts',
+            'ahead': 'the next call of the step function is queued before the exit of the one before is read (one row bucket or moves=False; False)',
             'prompt_chunk': 'prompt positions per pass through the blocks; divides length_bucket; 0: one piece (32)',
             'chunk_rows': 'a state of fewer rows takes its prompts in one piece, 1 to 1024 (16)',
             'length_bucket': 'prompt lengths and numbers of new tokens are padded up to multiples of it, 1 to 4096 (64)',
@@ -336,6 +346,22 @@
   'guard': 'runs the loop as written, with the reason in report(), where the decoder refuses the model, gradients are enabled, positions would pass '
            "the model's limit or a bucket is in use; a knob out of its range raises ValueError",
   'example': 'library_greedy buckets'},
+ {'name': 'torch.vm.library.host.huge_pages',
+  'needs': "the host's own time: the process's heap in huge pages, for the reads of a compiled function's entry",
+  'knobs': {'minimum': ('the smallest range that is asked for, in bytes', 2097152)},
+  'regime': "a compiled function whose entry reads thousands of objects a call (a 28-layer model's modules, a recorded graph's inputs); measured in "
+            "a tuning run under torch.compile on that model's decode step, called once behind the 16th call: the host's time of a call 137 -> 106 "
+            'us; not measured under torch.vm; off unless called',
+  'guard': 'never raises and says what it did: nothing is asked off Linux, where transparent huge pages are set to never (or the setting cannot be '
+           'read) and without madvise; where the kernel turns MADV_COLLAPSE down (before Linux 6.1) the ranges stay asked for; resident memory grows '
+           'by what the ranges had not touched; nothing the program computes depends on it',
+  'example': 'library_catalog host'},
+ {'name': 'torch.vm.library.host.after_calls',
+  'needs': "the host's own time: huge_pages() once, behind the N-th call, when what the entry reads exists",
+  'knobs': {'after': ('the call behind which it is done, a whole number from 1', 16), 'minimum': ('handed to huge_pages', 2097152)},
+  'regime': 'called behind every call of the compiled function; one comparison a call before and after the one that asks',
+  'guard': "huge_pages()'s; its report is None until the call that asks",
+  'example': 'library_catalog host'},
  {'name': 'torch.vm.library.layer_products.fuse_layer_products',
   'needs': "kernels for a regime: a product with its norm (a layer's products fused with its gate, normalizations and residuals)",
   'knobs': {'swiglu': 'silu(a) * b of two products of one input in their launch (default True)',
@@ -378,7 +404,8 @@
   'example': 'library_greedy gpt2'},
  {'name': 'torch.vm.library.plain.Gpt2',
   'needs': 'what the loop driver asks of a model family, for GPT-2 models of the transformers library with a StaticCache',
-  'knobs': {},
+  'knobs': {'joint_cache': "a layer's keys and values in one tensor (joint_static_layer): one write per update where the library's layer makes two "
+                           '(False)'},
   'regime': "DistilGPT2, 16 prompts of 32 tokens: the driver over this decoder returns the stock loop's sequences for 384 of 384 prompts of sizes it "
             'was built for and of sizes it was not (16 of 32 tokens, 11 of 24, 5 of 50)',
   'guard': 'refuses (the driver runs the loop as written) a model in training mode, one without static-cache support, an encoder-decoder, an '
@@ -398,6 +425,7 @@
  {'name': 'torch.vm.library.rows.Kernels',
   'needs': 'a step whose kernels compute only the rows of the batch that still run, as ONE region variant for every count',
   'knobs': {'linear': 'put rows_linear.linear in the place of the products (True)',
+            'gelu': 'a product that only the tanh form of GELU reads takes the GELU into its kernel (True)',
             'vocab': "put rows_vocab.linear_argmax in the place of the vocabulary's product and its argmax (True)",
             'attention': 'put rows_attention.attention in the place of the attentions of one query position (True)',
             'max_rows': 'a mask of more rows leaves the graph as it is, 1 to 16 (16)',

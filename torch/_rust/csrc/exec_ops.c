@@ -15,9 +15,11 @@
 #define Py_BUILD_CORE_MODULE
 #include <internal/pycore_dict.h>
 #include <internal/pycore_frame.h>
+#include <internal/pycore_interp.h>
 #undef Py_BUILD_CORE
 #undef Py_BUILD_CORE_MODULE
 
+#include <dlfcn.h>
 #include <opcode.h>
 
 #if PY_VERSION_HEX < 0x030C0000 || PY_VERSION_HEX >= 0x030D0000
@@ -2821,6 +2823,259 @@ int tr_dict_slot_now(PyObject* obj, PyTypeObject* tp, unsigned int tag, PyObject
   return 1;
 }
 
+// THE HOLDERS' WATCHER. A region's entry asks thousands of dicts for their
+// version tag (the hook tables and parameter tables of every module of a
+// model), and almost never has one changed. CPython tells a dict watcher
+// (cpython/dictobject.h) before every change of a watched dict that takes
+// a new tag, and before the dict is freed (dictobject.c: every place that
+// gives a dict a new version goes through _PyDict_NotifyEvent, which calls
+// the watchers of a watched dict; dict_dealloc tells them too). The dicts
+// tr_holder_watch is handed are given to one watcher of the process. While
+// tr_holders_told() is what it was when a walk last found every watched
+// dict of a region alive and under its row's tag, none of them was changed
+// or freed since, so each still lives under that tag, and the walk passes
+// them without reading them (tr_holders_tagged, `quiet`). The count is the
+// process's: a change of ANY watched dict makes every region's next walk
+// read all its rows.
+//
+// TOLD IS NOT CHANGED. CPython tells a dict's watchers BEFORE it makes
+// the change, in the order of their ids, and it writes the dict's new tag
+// with the watchers' bits it read before it called them. A watcher whose
+// callback runs code of the program's (Python, or anything that lets
+// another thread have the interpreter) opens a window between the telling
+// and the change in which a region can be entered (its walk finds the
+// dict as it still is, and the change lands behind it, told to nobody
+// again), a dict can be given to this watcher (its bit is then lost when
+// the change lands) or a dying dict can be stored into. With watchers
+// whose callbacks are C code that calls nothing of the kind, nothing
+// runs in that window. So:
+//   THE SKIP IS ON ONLY WHILE EVERY DICT WATCHER OF THE INTERPRETER IS ONE
+//   THE ENGINE KNOWS TO CALL NOTHING (holders_known). A callback is known
+//   BY ITS ADDRESS, and four are, each read:
+//     the engine's own two: holders_event (below), at its own id, and
+//       first_seen.rs `told` (it writes down what it is told and calls
+//       nothing of CPython), which tr_holders_own is handed;
+//     PyTorch's two, torch/csrc/dynamo/guards.cpp
+//       dict_version_watch_callback (a map under a C++ lock) and
+//       dict_recursive_tag_watch_callback (lists under a C++ lock,
+//       PyDict_Unwatch of its own id, a flag): they are static there, so
+//       they are taken as the callbacks found in the slots at the
+//       engine's FIRST look (when it adds its first watcher) that lie in
+//       PyTorch's library. A callback that comes into a slot later is
+//       not known, wherever it lies.
+//   A walk passes no row unread, and notes nothing, while any other
+//   callback is in a watcher's slot or the engine's id does not hold the
+//   engine's callback; a dict is given to the watcher only while that
+//   holds and only if it carries no bit of a watcher the engine does not
+//   know, set or gone (tr_holder_watch); and a change of a watched dict
+//   that is told of while that dict carries the bit of such a watcher
+//   that is set (its callback runs in this window, and may take itself
+//   away there) turns the skip off for the rest of the process
+//   (holders_wild): the engine cannot know when that window closed.
+// If PyTorch registers another dict watcher before the engine's first
+// look, it is taken as known by where it lies: READ THE NEW CALLBACK
+// BEFORE TRUSTING IT. The test that lists a fresh process's watchers
+// (known, known, known, own) fails then, and says so.
+//
+// LIMITS. A program that calls PyDict_Unwatch with this watcher's id on a
+// dict (no API hands the id out) is told of nothing about that dict, and
+// a walk that passes it unread does not see its change. Nothing is ever
+// unwatched: a dict once given keeps the watcher's bit, and a store into
+// it calls holders_event (some nanoseconds) for as long as it lives. One
+// interpreter (a watcher belongs to the interpreter that added it; the
+// id is this file's, like its other statics).
+static uint64_t holders_told = 1;
+// The watcher's id; -1: not asked for yet; -2: CPython had none left.
+static int holders_watcher = -1;
+
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+// The watchers' bits of a version tag.
+#define HOLDERS_BITS ((uint64_t)DICT_VERSION_MASK)
+// A watched dict was told of while it carried the bit of a watcher that
+// was set and that the engine does not know.
+static int holders_wild = 0;
+// The interpreter's watchers as they were when last judged; the bits of
+// the ids whose callback is known (the engine's own among them) and of
+// those whose callback is not; and whether every one that is set is
+// known and the engine's is in its place (-1: not judged yet).
+static PyDict_WatchCallback holders_judged[DICT_MAX_WATCHERS];
+static uint64_t holders_known_bits = 0;
+static uint64_t holders_other_bits = 0;
+static int holders_all_known = -1;
+// The known callbacks beside holders_event: the engine's other one, and
+// PyTorch's as the first look found them (-1: not looked yet).
+static PyDict_WatchCallback holders_engine = NULL;
+static PyDict_WatchCallback holders_pytorch[DICT_MAX_WATCHERS];
+static int holders_pytorch_n = -1;
+
+static int holders_event(PyDict_WatchEvent event, PyObject* dict, PyObject* key, PyObject* value);
+
+// The library the code at `at` lies in, by where it is loaded (NULL: none
+// that the loader knows).
+static const void* holders_library(void* at) {
+  Dl_info info;
+  return dladdr(at, &info) != 0 ? info.dli_fbase : NULL;
+}
+
+// THE FIRST LOOK: PyTorch's watchers are the callbacks in the slots now
+// that lie in PyTorch's library. Once.
+static void holders_look(void) {
+  if (holders_pytorch_n >= 0) {
+    return;
+  }
+  PyDict_WatchCallback* now = PyInterpreterState_Get()->dict_state.watchers;
+  const void* pytorch = holders_library((void*)THP_PyFrame_MakeAndSetFrameObject);
+  holders_pytorch_n = 0;
+  for (int i = 0; i < DICT_MAX_WATCHERS; i++) {
+    if (now[i] != NULL && now[i] != holders_event && now[i] != holders_engine && pytorch != NULL && holders_library((void*)now[i]) == pytorch) {
+      holders_pytorch[holders_pytorch_n++] = now[i];
+    }
+  }
+}
+
+// Whether `at` is one of the callbacks the engine knows to call nothing.
+static int holders_knows(PyDict_WatchCallback at) {
+  if (at == holders_event || (holders_engine != NULL && at == holders_engine)) {
+    return 1;
+  }
+  for (int i = 0; i < holders_pytorch_n; i++) {
+    if (holders_pytorch[i] == at) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Whether every dict watcher of the interpreter is one the engine knows
+// to call nothing (see TOLD IS NOT CHANGED). Judged anew only when a slot
+// has another callback than at the last look. Runs no Python code.
+static int holders_known(void) {
+  holders_look();
+  PyDict_WatchCallback* now = PyInterpreterState_Get()->dict_state.watchers;
+  if (holders_all_known >= 0 && memcmp(now, holders_judged, sizeof(holders_judged)) == 0) {
+    return holders_all_known;
+  }
+  int all = holders_watcher >= 0 && now[holders_watcher] == holders_event;
+  uint64_t known = 0, other = 0;
+  for (int i = 0; i < DICT_MAX_WATCHERS; i++) {
+    if (now[i] == NULL) {
+      continue;
+    }
+    if (holders_knows(now[i])) {
+      known |= (uint64_t)1 << i;
+    } else {
+      other |= (uint64_t)1 << i;
+      all = 0;
+    }
+  }
+  memcpy(holders_judged, now, sizeof(holders_judged));
+  holders_known_bits = known;
+  holders_other_bits = other;
+  holders_all_known = all;
+  return all;
+}
+
+// Called by CPython before a watched dict changes or is freed, under the
+// GIL, also with an exception pending: it counts, looks whether a watcher
+// it does not know is told of this dict too, and calls nothing.
+static int holders_event(PyDict_WatchEvent event, PyObject* dict, PyObject* key, PyObject* value) {
+  (void)event;
+  (void)key;
+  (void)value;
+  holders_told++;
+  holders_known();
+  // (The callbacks CPython calls for this change are those of the bits
+  // the dict has now; one whose slot is empty is not called.)
+  if ((((PyDictObject*)dict)->ma_version_tag & holders_other_bits) != 0) {
+    holders_wild = 1;
+  }
+  return 0;
+}
+#endif
+
+// The engine's other dict watcher (first_seen.rs `told`), handed over
+// before it is added: known by its address from then on. The engine's
+// first look at the interpreter's watchers is made here.
+void tr_holders_own(void* callback) {
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+  holders_engine = (PyDict_WatchCallback)callback;
+  holders_look();
+#else
+  (void)callback;
+#endif
+}
+
+// How many changes of watched dicts CPython has told of so far, plus one
+// (never 0).
+uint64_t tr_holders_told(void) {
+  return holders_told;
+}
+
+// Whether a walk may pass the watched dicts unread, and note the count
+// (see TOLD IS NOT CHANGED): every dict watcher of the interpreter is one
+// the engine knows, and no watched dict was ever told of under another.
+// Runs no Python code.
+int tr_holders_calm(void) {
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+  return !holders_wild && holders_known();
+#else
+  return 0;
+#endif
+}
+
+// For tests: the interpreter's eight dict watchers, each 0 (none), 1 (the
+// engine's own, at its id), 2 (another the engine knows to call nothing)
+// or 3 (any other), and whether a watched dict was told of under one the
+// engine does not know.
+int tr_holders_slots(int* out) {
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+  holders_known();
+  for (int i = 0; i < DICT_MAX_WATCHERS; i++) {
+    PyDict_WatchCallback at = holders_judged[i];
+    out[i] = at == NULL ? 0 : (i == holders_watcher && at == holders_event) ? 1 : ((holders_known_bits >> i) & 1) ? 2 : 3;
+  }
+  return holders_wild;
+#else
+  for (int i = 0; i < 8; i++) {
+    out[i] = 0;
+  }
+  return 0;
+#endif
+}
+
+// Gives the dict d to the holders' watcher: 1 if CPython tells of its
+// changes from now on, 0 if not (no dict, no watcher left in the process,
+// or a CPython whose tags and watchers this file does not vouch for: the
+// walk then reads the row as before). Giving a dict a second time changes
+// nothing. Runs no Python code.
+int tr_holder_watch(PyObject* d) {
+#if PY_VERSION_HEX >= 0x030C0000 && PY_VERSION_HEX < 0x030D0000
+  if (holders_watcher == -1) {
+    holders_watcher = PyDict_AddWatcher(holders_event);
+    if (holders_watcher < 0) {
+      PyErr_Clear();
+      holders_watcher = -2;
+    }
+  }
+  if (holders_watcher < 0 || d == NULL || !PyDict_Check(d)) {
+    return 0;
+  }
+  // Only among watchers the engine knows, and no dict that another
+  // watcher was given (also one that is gone: see TOLD IS NOT CHANGED).
+  if (!holders_known() || (((PyDictObject*)d)->ma_version_tag & HOLDERS_BITS & ~holders_known_bits) != 0) {
+    return 0;
+  }
+  if (PyDict_Watch(holders_watcher, d) < 0) {
+    PyErr_Clear();
+    return 0;
+  }
+  return 1;
+#else
+  (void)d;
+  return 0;
+#endif
+}
+
 // One holder of what a region's trace read, as the region's entry walks
 // them (src/exec/reads.rs `Reads::rows`, which says what each field is
 // made from): a dict that passes while it has its version tag, or (how 4)
@@ -2834,17 +3089,23 @@ typedef struct {
   // The dict's version tag when what was read from it last held (0: never).
   uint64_t tag;
   uint32_t how;
-  // Read whole: an OrderedDict's order changes under one tag.
+  // Bit 0: read whole (an OrderedDict's order changes under one tag).
+  // Bit 1: the dict (how 0 or 1) is given to the holders' watcher.
   uint32_t whole;
 } tr_holder;
 
 // The place of the first of rows[from..n] that is not a dict that lives,
 // is the one its row says and has its row's tag (n: there is none): the
-// caller asks that one by itself and goes on behind it. No code of the
-// program runs, and nothing is counted or released.
-Py_ssize_t tr_holders_tagged(const tr_holder* rows, Py_ssize_t from, Py_ssize_t n) {
+// caller asks that one by itself and goes on behind it. `quiet`: no watched
+// dict was changed or freed since every watched row of these was last found
+// to be that (see the holders' watcher): those rows are that still, and are
+// not read. No code of the program runs, and nothing is counted or released.
+Py_ssize_t tr_holders_tagged(const tr_holder* rows, Py_ssize_t from, Py_ssize_t n, int quiet) {
   for (Py_ssize_t i = from; i < n; i++) {
     const tr_holder* h = &rows[i];
+    if (quiet && (h->whole & 2)) {
+      continue;
+    }
     PyObject* d = h->ref;
     if (h->how > 3) {
       return i;
@@ -2869,7 +3130,7 @@ Py_ssize_t tr_holders_tagged(const tr_holder* rows, Py_ssize_t from, Py_ssize_t 
       return i;
     }
     uint64_t tag = ((PyDictObject*)d)->ma_version_tag;
-    if (tag == 0 || tag != h->tag || (h->whole && PyODict_Check(d))) {
+    if (tag == 0 || tag != h->tag || ((h->whole & 1) && PyODict_Check(d))) {
       return i;
     }
   }

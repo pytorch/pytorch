@@ -50,11 +50,13 @@ _SOURCE = r"""
 #define NEG_INF __int_as_float(0xff800000)
 // One block per (row, head): scores of the slots the mask lets through, their softmax, the weighted sum of the
 // values. blockDim.x is a power of two. A row whose byte of `running` is 0 (masked != 0) gets zeros.
+// A slot's D elements of k (and of v) are next to each other; a (row, head)'s slots are SK elements apart (SK ==
+// D: slot after slot; more where keys and values share a tensor), rows and heads follow each other.
 extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                                              const unsigned char* __restrict__ mask, float* __restrict__ out,
                                              const unsigned char* __restrict__ running,
                                              int H, int S, int D, int q_stride_b, int mask_stride_b, int mask_stride_h, int masked,
-                                             int safe, double scale_d)
+                                             int safe, double scale_d, int SK)
 {
     extern __shared__ float sh[];
     float* qs = sh;          // the query, D
@@ -67,8 +69,8 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
     }
     const float scale = (float)scale_d;
     const float* qp = q + (long long)b * q_stride_b + (long long)h * D;
-    const float* kp = k + (long long)bh * S * D;
-    const float* vp = v + (long long)bh * S * D;
+    const float* kp = k + (long long)bh * S * SK;
+    const float* vp = v + (long long)bh * S * SK;
     const unsigned char* mp = mask + (long long)b * mask_stride_b + (long long)h * mask_stride_h;
     for (int d = tid; d < D; d += T) qs[d] = qp[d];
     __syncthreads();
@@ -76,7 +78,7 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
     for (int s = tid; s < S; s += T) {
         float score = NEG_INF;
         if (mp[s]) {
-            const float* row = kp + (long long)s * D;
+            const float* row = kp + (long long)s * SK;
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
 #ifdef DIM
             // The whole key row is requested before the first product: a thread waits for memory once, not once
@@ -156,11 +158,11 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
         float acc = 0.f;
         for (int s0 = part; s0 < reach; s0 += 32 * VP) {
             const int have = (reach - s0 + VP - 1) / VP;
-            const float* pv = vp + (long long)s0 * D + d;
+            const float* pv = vp + (long long)s0 * SK + d;
             const float* pw = w + s0;
             float val[32], wt[32];
             for (int j = 0; j < 32; j++) {
-                val[j] = j < have ? pv[(long long)j * VP * D] : 0.f;
+                val[j] = j < have ? pv[(long long)j * VP * SK] : 0.f;
                 wt[j] = j < have ? pw[j * VP] : 0.f;
             }
             for (int j = 0; j < 32; j++) acc = wt[j] != 0.f ? fmaf(wt[j], val[j], acc) : acc;
@@ -179,7 +181,7 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
         int s = 0;
         for (; s + 32 <= reach; s += 32) {
             float val[32];
-            for (int j = 0; j < 32; j++) val[j] = vp[(long long)(s + j) * D + d];
+            for (int j = 0; j < 32; j++) val[j] = vp[(long long)(s + j) * SK + d];
             for (int j = 0; j < 32; j += 2) {
                 const float e0 = w[s + j], e1 = w[s + j + 1];
                 if (e0 != 0.f) a0 = fmaf(e0, val[j], a0);
@@ -188,7 +190,7 @@ extern "C" __global__ void vm_rows_attention(const float* __restrict__ q, const 
         }
         for (; s < reach; s++) {
             const float e0 = w[s];
-            if (e0 != 0.f) a0 = fmaf(e0, vp[(long long)s * D + d], a0);
+            if (e0 != 0.f) a0 = fmaf(e0, vp[(long long)s * SK + d], a0);
         }
         out[(long long)bh * D + d] = (a0 + a1) * inv;
     }
@@ -224,12 +226,28 @@ def covers(query: Any, keys: Any, values: Any, allowed: Any) -> str | None:
     return None
 
 
+def _slots(t: torch.Tensor) -> bool:
+    """Whether ``t`` [rows, heads, slots, D] is as the kernel reads keys and
+    values: a slot's elements next to each other, the slots of a (row,
+    head) a fixed number of elements apart (a multiple of 4, at least D),
+    rows and heads one after the other."""
+    if t.is_conj() or t.is_neg():
+        return False
+    rows, heads, slots, d = t.shape
+    apart = t.stride(2) if slots > 1 else d
+    if (d > 1 and t.stride(3) != 1) or apart < d or apart % 4:
+        return False
+    if heads > 1 and t.stride(1) != slots * apart:
+        return False
+    return rows == 1 or t.stride(0) == heads * slots * apart
+
+
 def _launches(query, keys, values, allowed) -> bool:
     if not query.is_cuda or covers(query, keys, values, allowed) is not None:
         return False
     if any(t.device != query.device for t in (keys, values, allowed)):
         return False
-    if not (_rows.plain(keys) and _rows.plain(values)):
+    if not (_slots(keys) and _slots(values) and keys.stride(2) == values.stride(2)):
         return False
     if query.is_conj() or query.is_neg() or allowed.is_conj() or allowed.is_neg():
         return False
@@ -292,6 +310,7 @@ def _launch(query, keys, values, allowed, scale, safe, running):
             int(running is not None),
             int(bool(safe)),
             float(scale),
+            keys.stride(2) if slots > 1 else d,
         ],
     )
     return out

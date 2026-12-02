@@ -19,6 +19,15 @@ the rows that still run: one variant of the step region for every count.
 still run move into smaller tensors, and the library's kernels compute
 every row of a bucket: a variant per bucket. On a model the kernels do not cover (another dtype than
 float32) the first form keeps its one bucket and the library's kernels.
+
+What ``generator(model)`` builds where nothing else is named is what the
+recipe's last tuning ended on: the driver does not wait for the device
+between two runs of the step function (``ahead=True``; it applies where
+no rows move, so with the mask), a layer's keys and values are one tensor
+(``decoder=plain.Gpt2(joint_cache=True)``), and a product that only the
+tanh GELU reads takes it into its kernel (``rows.Kernels``' own default).
+The recipe as it was before: ``ahead=False, decoder=plain.Gpt2(),
+kernels={"gelu": False}``.
 """
 
 from typing import Any
@@ -38,7 +47,7 @@ CATALOG = [
             "running_rows": "'mask': one bucket and the kernels for running rows; None: row buckets and the library's kernels ('mask')",
             "row_buckets": "the driver's row buckets ((16,) with the mask, (16, 8, 1) without)",
             "follow": "an existing generator whose model, stop_ids, max_new_tokens and pad_id are read on every call (None)",
-            "decoder": "what the driver asks of the model's family (plain.Gpt2())",
+            "decoder": "what the driver asks of the model's family (plain.Gpt2(joint_cache=True): a layer's keys and values in one tensor; plain.Gpt2(): two, as before)",
             "example": "a batch of prompts: the generator is called with it, with its first rows and with a prompt of two chunks before it is handed out (None)",
             "warm_rounds": "how many rounds of those calls, 1 to 64 (12)",
             "lower": "'inductor': regions are compiled with CUDA graphs; None: they run as traced ('inductor')",
@@ -54,8 +63,10 @@ CATALOG = [
             "chunk_rows": "of greedy.Greedy (16)",
             "length_bucket": "of greedy.Greedy (64)",
             "stop_bucket": "of greedy.Greedy (16)",
+            "ahead": "of greedy.Greedy: the next run is queued before the exit of the run before is read (True here; False: the driver waits, as before)",
+            "moves": "of greedy.Greedy (True)",
         },
-        "regime": "DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit: 11,788 new tokens/s by default (the mask, 8 steps a run) against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 to 140 s",
+        "regime": "DistilGPT2 on one H100, 16 prompts of 32 tokens, up to 48 new tokens, early exit; as it is built now (the mask, 8 steps a run, ahead, a joint cache, the GELU in the product's kernel) 12,889 new tokens/s against 11,872 as it was before (ahead=False, decoder=plain.Gpt2(), kernels={'gelu': False}), measured in a tuning run: ahead and the GELU 12,530, the joint cache 12,906 at its best; as it was before, 11,788 with the mask against 8,249 with running_rows=None (two processes of one job, rounds in turn); built in 54 to 66 s against 110 to 140 s",
         "guard": "what greedy.Greedy and rows.Kernels guard; a knob out of its range raises ValueError with the range",
         "example": "library_greedy mask",
     },
@@ -164,8 +175,12 @@ def generator(
     """The compiled generator for greedy decoding with early exit (the
     knobs: CATALOG). By default the step's kernels are handed which rows
     run (``running_rows="mask"``, one bucket of 16 rows, 8 steps a run: one
-    variant of the step region); ``running_rows=None`` is the form with row
-    buckets (16, 8, 1), 4 steps a run and the library's kernels."""
+    variant of the step region), the driver queues the next run before it
+    reads the exit of the run before (``ahead=True``) and the cache keeps
+    a layer's keys and values in one tensor (``plain.Gpt2(joint_cache=
+    True)``); ``running_rows=None`` is the form with row buckets
+    (16, 8, 1), 4 steps a run and the library's kernels, where rows move
+    and the driver waits."""
     if type(warm_rounds) is not int or not 1 <= warm_rounds <= 64:
         raise ValueError(
             f"warm_rounds is a whole number from 1 to 64; got {warm_rounds!r}"
@@ -179,7 +194,8 @@ def generator(
     if decoder is None:
         from torch.vm.library import plain
 
-        decoder = plain.Gpt2()
+        decoder = plain.Gpt2(joint_cache=True)
+    knobs.setdefault("ahead", True)
     driver = greedy.Greedy(
         model,
         stop_ids,

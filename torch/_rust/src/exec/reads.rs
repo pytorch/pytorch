@@ -2889,6 +2889,19 @@ fn builtins() -> &'static Builtins {
     B.get_or_make()
 }
 
+/// For tests: the interpreter's eight dict watchers as the entry's walk
+/// judges them (csrc/exec_ops.c, TOLD IS NOT CHANGED), each "none", "own"
+/// (the engine's watcher of the dicts its entries find, at its id), "known"
+/// (another whose callback the engine knows to call nothing: PyTorch's and
+/// the engine's own) or "other"; and whether a watched dict was told of
+/// under one the engine does not know (no walk passes a dict unread again).
+#[pyfunction]
+pub fn _entry_watchers() -> (Vec<&'static str>, bool) {
+    let mut slots = [0 as std::ffi::c_int; 8];
+    let wild = unsafe { tr_holders_slots(slots.as_mut_ptr()) } != 0;
+    (slots.iter().map(|s| ["none", "own", "known", "other"][*s as usize]).collect(), wild)
+}
+
 // How often, in this process, a region's entry answered a read of an
 // object's `__dict__` where the dict is (Read::holds), and took the own
 // names of a constant as remembered (tensor_key.rs Keys::hold): for tests.
@@ -3660,6 +3673,11 @@ pub struct Reads {
     // wherever the groups change (`lost`, `pin`, `forget`): the rows point
     // at what the groups' pins hold.
     rows: GilCell<Option<Vec<HolderRow>>>,
+    // What the holders' watcher (csrc/exec_ops.c) had told of when a walk
+    // last found every row whose dict is given to it alive and under its
+    // tag (0: no such walk since the rows were made): while the watcher
+    // has told of nothing more, those rows are that still (groups_fail).
+    quiet: Cell<u64>,
     // Called before the region's function when a constant's data moved (set
     // for a lowering bound to the constants), and whether one did.
     rebind: GilCell<Option<Py<PyAny>>>,
@@ -3670,13 +3688,18 @@ pub struct Reads {
     // An entry's holder was found dead at the last check: such entries are
     // dropped at the next.
     lost: Cell<bool>,
-    // An object the entries expect to find died: no check passes again.
+    // An object the entries expect to find died, or abc's counter of
+    // registrations is past what the trace read: no check passes again.
     dead: Cell<bool>,
+    // The second of those (see `outgrown`).
+    outgrown: Cell<bool>,
     misses: Cell<u64>,
     last: Cell<&'static str>,
     // The group the last failed check failed on, looked at first: a region
     // traced for a state that is gone fails there again.
     hot: Cell<usize>,
+    // The checks that failed in a row, up to the last (see check).
+    failed: Cell<u32>,
 }
 
 unsafe impl Sync for Reads {}
@@ -3998,10 +4021,28 @@ fn expects_dead(e: &Entries) -> bool {
     expects(e).any(|(holder, value)| !holder.dead() && value.dead())
 }
 
+// Whether abc's counter of registrations is past what the trace read (the
+// trace asked about a class with ABCMeta's machinery). The counter only
+// grows (asked.rs), so `check` then fails at every later call: the region
+// can never be entered again. (u64::MAX: the counter could not be read.)
+unsafe fn outgrown(e: &Entries) -> bool {
+    e.abc.is_some_and(|was| {
+        let now = asked::token();
+        was != u64::MAX && now != u64::MAX && now > was
+    })
+}
+
 impl Reads {
     // What kind of read the last failed check failed on.
     pub fn last(&self) -> &'static str {
         self.last.get()
+    }
+
+    // Whether the region is dead because abc's counter of registrations
+    // moved past what its trace read (found at a check that failed), and
+    // not because an object died: what its place says when it drops it.
+    pub fn outgrown(&self) -> bool {
+        self.outgrown.get()
     }
 
     // The region was not entered for `why`, asked where it is entered (see
@@ -4145,12 +4186,32 @@ impl Reads {
             // (constants_fail compared every constant before it said None).
             "the class, shape, dtype, device or requires_grad of a tensor read from state"
         } else {
+            self.failed.set(0);
             return true;
         };
         self.misses.set(self.misses.get() + 1);
         MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.last.set(why);
-        if expects_dead(e) {
+        // Whether an expected object died is a walk over every entry, and
+        // a region for a state that is gone fails at every entry of its
+        // place for as long as the state stays away (a model called in
+        // training mode once, and in evaluation mode ever after): asked at
+        // the first check that fails, and then where the failed checks in a
+        // row have doubled. A region that expects a dead object passes no
+        // check either way (the entry that expects it fails); what waits is
+        // only that it is told dead and let go of. (The count saturates: a
+        // region whose checks failed 2^32 - 1 times in a row is not asked
+        // again here; its place's own look for a death still finds it.)
+        let failed = self.failed.get().saturating_add(1);
+        self.failed.set(failed);
+        if failed.is_power_of_two() && expects_dead(e) {
+            self.dead.set(true);
+        } else if outgrown(e) {
+            // No later call finds abc's counter where the trace read it:
+            // the region is as dead as one whose object died, and its place
+            // drops it at its next entry instead of keeping it among the
+            // variants every call is looked up in.
+            self.outgrown.set(true);
             self.dead.set(true);
         }
         false
@@ -4236,21 +4297,50 @@ impl Reads {
     // a dict whose tag is another or whose owner died or has another
     // dict), and `passes` is asked of that one as before. A group that
     // holds has its tag in its row from then on.
+    //
+    // A dict that the rows find by itself (counted, or by a weak reference
+    // to it: the hook and parameter tables of a model's modules, the
+    // namespaces of its code) and that the tag speaks for is given to the
+    // holders' watcher when its row is made (bit 1 of the row's `whole`).
+    // A walk that every group passes notes what the watcher had told of
+    // (`quiet`); a later walk at which it has told of nothing more passes
+    // those rows unread: none of the watched dicts of the process was
+    // changed or freed since, so each of them lives and has the tag its
+    // row had when that walk passed it. Anything told (of any region's
+    // dicts) and the next walk reads every row again, as before.
     unsafe fn groups_fail(&self, e: &Entries, passes: &dyn Fn(&Group) -> bool) -> Option<usize> {
+        if (*self.rows.get()).is_none() {
+            self.quiet.set(0);
+        }
         let rows = (*self.rows.get()).get_or_insert_with(|| {
             e.groups
                 .iter()
                 .map(|g| {
                     let (how, held, address) = g.holder.row();
-                    HolderRow { held, address, tag: g.version.get(), how: if g.kind == Holder::Dict { how } else { 4 }, whole: u32::from(g.whole.is_some()) }
+                    let dict = g.kind == Holder::Dict;
+                    // (An OrderedDict read whole is never passed by its tag.)
+                    let told = dict && how <= 1 && g.holder.live().is_some_and(|d| !d.is_null() && !(g.whole.is_some() && tr_ordered(d) != 0) && tr_holder_watch(d) != 0);
+                    HolderRow { held, address, tag: g.version.get(), how: if dict { how } else { 4 }, whole: u32::from(g.whole.is_some()) | (u32::from(told) << 1) }
                 })
                 .collect()
         });
         let n = rows.len() as isize;
+        let told = tr_holders_told();
+        // No row is passed unread, and nothing noted, beside a dict watcher
+        // the engine does not know to call nothing: such a one may run code
+        // between CPython telling of a change and making it (csrc/
+        // exec_ops.c, TOLD IS NOT CHANGED).
+        let calm = tr_holders_calm() != 0;
+        let quiet = calm && told == self.quiet.get();
         let mut i = 0;
         loop {
-            i = tr_holders_tagged(rows.as_ptr(), i, n);
+            i = tr_holders_tagged(rows.as_ptr(), i, n, std::ffi::c_int::from(quiet));
             if i >= n {
+                // Every row was read and passed with nothing told meanwhile
+                // (no code of the program runs in the walk).
+                if !quiet && calm && tr_holders_told() == told {
+                    self.quiet.set(told);
+                }
                 return None;
             }
             let g = &e.groups[i as usize];
@@ -4323,6 +4413,17 @@ impl Reads {
     #[getter]
     fn misses(&self) -> (u64, &'static str) {
         (self.misses.get(), self.last.get())
+    }
+
+    /// For tests: how many of the dicts the entry walks are given to the
+    /// holders' watcher (csrc/exec_ops.c; 0 before the first walk lays the
+    /// rows out), and whether a walk now would pass them unread: the watcher
+    /// has told of nothing since a walk found each alive and under its tag.
+    #[getter]
+    fn watched(&self) -> (usize, bool) {
+        let rows = unsafe { (*self.rows.get()).as_ref() };
+        let given = rows.map_or(0, |rows| rows.iter().filter(|r| r.whole & 2 != 0).count());
+        (given, rows.is_some() && unsafe { tr_holders_calm() != 0 && tr_holders_told() == self.quiet.get() })
     }
 
     /// Adds ``holder[key] is value`` (a dict's item) unless that item is
@@ -4923,14 +5024,17 @@ fn region_reads(py: Python<'_>, given: Vec<Bound<'_, PyAny>>) -> PyResult<(Optio
         keys: GilCell::new(Keys::default()),
         homes: GilCell::new(vec![]),
         rows: GilCell::new(None),
+        quiet: Cell::new(0),
         rebind: GilCell::new(None),
         moved: Cell::new(false),
         overlap: GilCell::new(None),
         lost: Cell::new(false),
         dead: Cell::new(false),
+        outgrown: Cell::new(false),
         misses: Cell::new(0),
         last: Cell::new(""),
         hot: Cell::new(0),
+        failed: Cell::new(0),
     };
     Ok((Some(Py::new(py, reads)?), None))
 }
