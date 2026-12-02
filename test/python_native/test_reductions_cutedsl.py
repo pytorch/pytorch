@@ -284,7 +284,7 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
 
     @parametrize("op", ["sum", "mean", "prod", "amax", "amin"])
     def test_keepdim_results_do_not_alias(self, device, op):
-        """Return fresh keepdim results, as ATen does, also below autograd (a custom_op
+        """Return fresh keepdim results, as ATen does, below autograd (a custom_op
         forward), where reshape returns a view."""
         x = torch.randn(8, 64, device=device)
         fn = getattr(torch, op)
