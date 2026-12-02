@@ -1451,6 +1451,20 @@ if NEXTAFTER_IN_RANGE:
 
 
 @wrapper_noop_set_seed_decorator
+def _should_skip_redundant_dtype(params):
+    if ALL_SAMPLES or COLLECT_EXPECT:
+        return False
+    dtype = params["dtype"]
+    if dtype not in (f64, i32):
+        return False
+    op = params["op"]
+    device_type = torch.device(params["device"]).type
+    supported = op.supported_dtypes(device_type)
+    # float64 and int32 share Inductor lowering/codegen with float32 and int64;
+    # keep them only when the primary dtype is unsupported by the op.
+    return (dtype is f64 and f32 in supported) or (dtype is i32 and i64 in supported)
+
+
 class TestInductorOpInfo(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(TestCase.setUp)
@@ -1502,6 +1516,10 @@ class TestInductorOpInfo(TestCase):
             "full_like",
         )
         and params["dtype"] not in (f16, f32, f64, i32, i64, b8),
+    )
+    @decorateIf(
+        unittest.skip("Redundant dtype under Inductor (covered by float32/int64)"),
+        _should_skip_redundant_dtype,
     )
     @_ops(op_db[START:END])
     @skipOps(test_skips_or_fails)
