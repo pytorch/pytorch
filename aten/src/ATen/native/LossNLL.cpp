@@ -516,7 +516,8 @@ static Tensor cross_entropy_loss_prob_target(
 
   if (label_smoothing > 0.0) {
     TORCH_CHECK(label_smoothing <= 1.0, "label_smoothing must be between 0.0 and 1.0. Got: ", label_smoothing);
-    target = target_ * (1 - label_smoothing) + label_smoothing / n_classes;
+    target = target_.to(c10::promoteTypes(input.scalar_type(), target_.scalar_type())) * (1 - label_smoothing) +
+        label_smoothing / n_classes;
   } else {
     target = target_;
   }

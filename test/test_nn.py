@@ -13303,7 +13303,8 @@ class TestNNDeviceType(NNTestCase):
         x = (torch.randn(64, 1000, device=device) * 4).to(dtype).requires_grad_()
         index_target = torch.randint(0, 1000, (64,), device=device)
         prob_target = torch.randn(64, 1000, device=device).softmax(1).to(dtype)
-        for target, kwargs in [(index_target, {}), (index_target, {"label_smoothing": 0.1}), (prob_target, {})]:
+        for target, kwargs in [(index_target, {}), (index_target, {"label_smoothing": 0.1}),
+                               (prob_target, {}), (prob_target, {"label_smoothing": 0.1})]:
             with torch.autocast(device, dtype=dtype):
                 loss = F.cross_entropy(x, target, **kwargs)
             grad, = torch.autograd.grad(loss, x)
