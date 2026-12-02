@@ -61,7 +61,8 @@ class TestCudaNativeMv(TestCase):
         torch.complex128,
     )
     @parametrize(
-        "layout", ("row", "column", "strided", "broadcast", "negative", "conjugate")
+        "layout",
+        ("row", "column", "offset", "strided", "broadcast", "negative", "conjugate"),
     )
     def test_aoti_dynamic_geometry(self, device, dtype, layout):
         class Model(torch.nn.Module):
@@ -73,6 +74,15 @@ class TestCudaNativeMv(TestCase):
             vector = torch.randn(k, device=device, dtype=dtype)
             if layout == "column":
                 x = x.t().contiguous().t()
+            elif layout == "offset":
+                # Misaligned column-major; the cancelling halves make the result
+                # sensitive to any change in reduction order.
+                half = k // 2
+                p = torch.randperm(half, device=device)
+                x[:, half : 2 * half] = x[:, p]
+                vector[half : 2 * half] = -vector[p]
+                storage = torch.empty(m * k + 1, device=device, dtype=dtype)
+                x = storage[1:].view(k, m).t().copy_(x)
             elif layout == "strided":
                 x = torch.randn(2 * m, 2 * k, device=device, dtype=dtype)[::2, ::2]
                 vector = torch.randn(2 * k, device=device, dtype=dtype)[::2]
@@ -87,8 +97,8 @@ class TestCudaNativeMv(TestCase):
             return x, vector
 
         torch.manual_seed(0)
-        m = torch.export.Dim("m", min=2, max=32)
-        k = torch.export.Dim("k", min=2, max=4096)
+        m = torch.export.Dim("m", min=2, max=512)
+        k = torch.export.Dim("k", min=2, max=65536)
         exported = torch.export.export(
             Model(), inputs(16, 257), dynamic_shapes=({0: m, 1: k}, {0: k})
         )
@@ -99,7 +109,13 @@ class TestCudaNativeMv(TestCase):
                 inductor_configs={"numerics": "strict"},
             )
             loaded = torch._inductor.aoti_load_package(package)
-            for rows, columns in ((8, 8), (16, 257), (31, 2048)):
+            shapes = ((8, 8), (16, 257), (31, 2048))
+            if layout != "strided":
+                # On H100, (256, 65536) row-major float32/complex64 runs split-K gemvx
+                # and (512, 4096) offset bfloat16 runs split-K gemvNSP. Strided float16
+                # at (256, 65536) runs split-K gemv2T, whose order is not reproduced.
+                shapes += ((256, 65536), (512, 4096))
+            for rows, columns in shapes:
                 x, vector = inputs(rows, columns)
                 expected = torch.mv(x, vector)
                 with NoNativeCopy():
