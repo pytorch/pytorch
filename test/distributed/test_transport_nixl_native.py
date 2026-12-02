@@ -98,11 +98,11 @@ def _cuda_worker(rank, connection):
     device = torch.device("cuda", rank % torch.cuda.device_count())
     torch.cuda.set_device(device)
     # Distinct offsets per direction catch swapped sources or destinations.
-    expected = torch.arange(1 << 20, dtype=torch.float32) + 1 - rank
+    expected = torch.arange(1 << 20, dtype=torch.int32) + 1 - rank
     with new_transport("nixl", timeout=10) as transport:
         connection.send_bytes(transport.bind())
         transport.connect(_receive(connection, timeout=30))
-        source = torch.arange(1 << 20, dtype=torch.float32, device=device) + rank
+        source = torch.arange(1 << 20, dtype=torch.int32, device=device) + rank
         vram_to_dram_source = source + 10
         host_source = source.cpu() + 20
         targets = [torch.zeros_like(source) for _ in range(3)]
