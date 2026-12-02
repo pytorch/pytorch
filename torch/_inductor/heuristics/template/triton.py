@@ -4791,7 +4791,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         return (split_k,), {"SPLIT_K": split_k}
 
     def _split_k_applies(
-        self, kernel_inputs: KernelInputs, template_kwargs: dict[str, Any]
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
     ) -> bool:
         """Whether a split-K config fits the counter region and gives every slice K work."""
         split_k = template_kwargs["SPLIT_K"]
@@ -4807,7 +4807,7 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         return (k_hint + bk - 1) // bk >= split_k
 
     def _split_k_kwargs(
-        self, kernel_inputs: KernelInputs, template_kwargs: dict[str, Any]
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
         from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
 
@@ -4844,6 +4844,8 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
         op_name: str,
         **kwargs,
     ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
         flags = _xpu_descriptor_row_major(kernel_inputs)
         if flags is None:
             return

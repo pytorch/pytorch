@@ -3154,7 +3154,7 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def _xpu_descriptor_template_device_ok(layout: Layout) -> bool:
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
     """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
     if not config.triton.enable_xpu_mm_templates:
         return False
@@ -3174,7 +3174,7 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     """Whether the XPU mm templates may take this BF16/FP16 mm.
     Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
     BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not _xpu_descriptor_template_device_ok(layout):
+    if not matrices or not _use_xpu_descriptor_template_for_layout(layout):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
 
