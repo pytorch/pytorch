@@ -4907,6 +4907,7 @@ class TestNVUniversalGemmOriginalGuardContracts(TestCase):
 
         caller = object.__new__(NVUniversalGemmCaller)
         caller.variant = GemmVariant.GEMM
+        caller.input_layout_snapshot = None
         caller._check_guarded_requirements = mock.Mock(return_value=True)
         buffer = SimpleNamespace(get_name=lambda: "cached")
         caller._cached_output_node = SimpleNamespace(data=SimpleNamespace(data=buffer))

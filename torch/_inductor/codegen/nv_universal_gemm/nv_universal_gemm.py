@@ -50,7 +50,9 @@ from torch._inductor.heuristics.template.nv_universal_gemm import (
 from torch._inductor.ir import (
     Buffer,
     ChoiceCaller,
+    fixed_layout_snapshot,
     FixedLayout,
+    FlexibleLayout,
     Layout,
     PermuteView,
     TensorBox,
@@ -529,6 +531,8 @@ class NVUniversalGemmCaller(ChoiceCaller):
         self.output_scale_node = output_scale_node
         self._kernel_layout = kernel_layout or layout
         self._cached_output_node: TensorBox | None = None
+        # the operator was chosen by supports() checks against these layouts
+        self.snapshot_input_layouts()
 
         output_buffer = Buffer(name=f"{variant.op_name}_out", layout=layout)
 
@@ -622,44 +626,43 @@ class NVUniversalGemmCaller(ChoiceCaller):
         operands = self.kernel.metadata.operands
         if self.variant == GemmVariant.GROUPED_GEMM:
             nodes = [
-                (self.input_nodes[0], operands.A, False),
-                (self.input_nodes[1], operands.B, False),
-                (self.input_nodes[2], operands.offsets, False),
+                (0, operands.A, False),
+                (1, operands.B, False),
+                (2, operands.offsets, False),
             ]
         else:
             a_idx, b_idx = (1, 0) if self.swap_ab else (0, 1)
             scaled = self.variant == GemmVariant.SCALED_GEMM
             nodes = [
-                (
-                    self.input_nodes[a_idx],
-                    operands.A.quantized if scaled else operands.A,
-                    self.swap_ab,
-                ),
-                (
-                    self.input_nodes[b_idx],
-                    operands.B.quantized if scaled else operands.B,
-                    self.swap_ab,
-                ),
+                (a_idx, operands.A.quantized if scaled else operands.A, self.swap_ab),
+                (b_idx, operands.B.quantized if scaled else operands.B, self.swap_ab),
             ]
             if scaled:
                 scale_a, scale_b = (3, 2) if self.swap_ab else (2, 3)
                 nodes.extend(
                     [
-                        (self.input_nodes[scale_a], operands.A.scale, False),
-                        (self.input_nodes[scale_b], operands.B.scale, False),
+                        (scale_a, operands.A.scale, False),
+                        (scale_b, operands.B.scale, False),
                     ]
                 )
-        for node, constraint, transpose in nodes:
+        for idx, constraint, transpose in nodes:
+            node = self.input_nodes[idx]
             if (
                 constraint.ptr_alignment_bytes >= 16
                 and node.get_name() in V.graph.unaligned_buffers
             ):
                 raise ValueError("NVGEMM operand base pointer violates alignment")
-            size, stride = list(node.get_size()), list(node.get_stride())
+            # output_node freezes a still-flexible input to its snapshot
+            layout = node.get_layout()
+            if isinstance(layout, FlexibleLayout):
+                if self.input_layout_snapshot is None:
+                    raise AssertionError("NVGEMM caller has no input layout snapshot")
+                layout = self.input_layout_snapshot[idx]
+            size, stride = list(layout.size), list(layout.stride)
             if transpose:
                 size[-2:] = reversed(size[-2:])
                 stride[-2:] = reversed(stride[-2:])
-            yield size, stride, constraint, node.get_dtype(), node.get_layout().offset
+            yield size, stride, constraint, layout.dtype, layout.offset
         yield (
             self._kernel_layout.size,
             self._kernel_layout.stride,
@@ -884,11 +887,22 @@ class NVUniversalGemmCaller(ChoiceCaller):
             return False
         return True
 
+    def is_layout_compatible(self) -> bool:
+        # The kernel takes strides at launch, so inputs frozen differently from
+        # the snapshot (e.g. padded in another node's context) still work if they
+        # meet its requirements.
+        considered_frozen = self._considered_frozen
+        try:
+            return self._check_guarded_requirements(install_guards=False)
+        finally:
+            self._considered_frozen = considered_frozen
+
     def output_node(self, *, install_guards: bool = True) -> TensorBox:
         from torch._inductor.ir import NVUniversalGemmBuffer
 
         if install_guards:
             self._check_guarded_requirements(install_guards=True)
+        self.freeze_inputs_to_snapshot()
 
         # Without memoization, each call registers a new buffer (via
         # TemplateBuffer.__init__ → V.graph.register_buffer), leaking orphan
@@ -1192,7 +1206,7 @@ def _add_nv_gemm_choices_impl(
     # Pass node dtype to handle FP4 ReinterpretView (uint8 storage viewed as float4_e2m1fn_x2).
     dummy_tensors = [
         _create_dummy_tensor_from_layout(
-            node.get_layout(), dtype_override=node.get_dtype()
+            fixed_layout_snapshot(node), dtype_override=node.get_dtype()
         )
         for node in input_nodes
     ]
@@ -1625,13 +1639,13 @@ def add_nv_universal_scaled_gemm_choices(
 
     if scale_type_a is None or scale_type_b is None:
         mat_a_hint = _create_dummy_tensor_from_layout(
-            mat_a.get_layout(), dtype_override=mat_a.get_dtype()
+            fixed_layout_snapshot(mat_a), dtype_override=mat_a.get_dtype()
         )
         mat_b_hint = _create_dummy_tensor_from_layout(
-            mat_b.get_layout(), dtype_override=mat_b.get_dtype()
+            fixed_layout_snapshot(mat_b), dtype_override=mat_b.get_dtype()
         )
-        scale_a_hint = _create_dummy_tensor_from_layout(scale_a.get_layout())
-        scale_b_hint = _create_dummy_tensor_from_layout(scale_b.get_layout())
+        scale_a_hint = _create_dummy_tensor_from_layout(fixed_layout_snapshot(scale_a))
+        scale_b_hint = _create_dummy_tensor_from_layout(fixed_layout_snapshot(scale_b))
         if (
             mat_a_hint is not None
             and mat_b_hint is not None
