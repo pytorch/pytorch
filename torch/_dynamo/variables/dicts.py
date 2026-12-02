@@ -54,6 +54,8 @@ from ..source import (
     DictGetItemSource,
     is_constant_source,
     is_from_local_source,
+    is_from_optimizer_source,
+    is_from_skip_guard_source,
     Source,
     TypeDictSource,
 )
@@ -97,6 +99,7 @@ from .hashable import (
 )
 from .object_protocol import (
     _is_method_type,
+    generic_getattr,
     generic_getitem,
     generic_hasattr_str,
     generic_is_true,
@@ -142,11 +145,18 @@ def _contains_nan(value: Any) -> bool:
     return type(value) in (float, complex) and value != value
 
 
-def _guard_nan_key(key: VariableTracker) -> None:
+def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
     if key.source and _contains_nan(_get_literal_key(key)):
-        install_guard(key.make_guard(GuardBuilder.ID_MATCH))
+        install_guard(
+            key.make_guard(GuardBuilder.ID_MATCH),
+            recompile_hint=(
+                f"`{site_orig or key.source.name}` requires a recompile: "
+                "the NaN-containing key changed identity. Distinct NaN instances can "
+                "hash differently because CPython uses object identity."
+            ),
+        )
 
 
 def pydict_check(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
@@ -588,7 +598,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def getitem_const_raise_exception_if_absent(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
-        key = self._lookup_key(tx, arg)
+        key = self._lookup_key(
+            tx,
+            arg,
+            site_orig=(
+                f"{self.source.name if self.source else 'dict'}["
+                f"{arg.source.name if arg.source else 'key'}]"
+            ),
+        )
         value = self.items.get(key)
         # The deletion marker is explicit; `isinstance` would realize lazy values.
         if value is None or type(value) is variables.DeletedVariable:
@@ -740,9 +757,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         key: VariableTracker,
         *,
+        site_orig: str | None = None,
         for_insertion: bool = False,
     ) -> HashableTracker:
-        _guard_nan_key(key)
+        _guard_nan_key(key, site_orig=site_orig)
         try:
             return HashableTracker(key) if for_insertion else self._hashable_key(key)
         except ObservedTypeError:
@@ -778,7 +796,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         item: VariableTracker,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4657-L4668
-        key = self._lookup_key(tx, item)
+        key = self._lookup_key(
+            tx,
+            item,
+            site_orig=(
+                f"{item.source.name if item.source else 'key'} in "
+                f"{self.source.name if self.source else 'dict'}"
+            ),
+        )
         value = self.items.get(key)
         contains = value is not None and type(value) is not variables.DeletedVariable
         self.install_dict_contains_guard(tx, key, key_present=contains)
@@ -891,7 +916,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         check_positional(tx, "get", len(args), 1, 2)
-        key = self._lookup_key(tx, args[0])
+        key = self._lookup_key(
+            tx,
+            args[0],
+            site_orig=(
+                f"{self.source.name if self.source else 'dict'}.get("
+                f"{args[0].source.name if args[0].source else 'key'}"
+                f"{', default' if len(args) == 2 else ''})"
+            ),
+        )
         value = self.items.get(key)
         if value is None or type(value) is variables.DeletedVariable:
             self.install_dict_contains_guard(
@@ -927,11 +960,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
         # OrderedDict.pop uses PyObject_Hash, including for an empty mapping.
+        site_orig = (
+            f"{self.source.name if self.source else 'dict'}.pop("
+            f"{args[0].source.name if args[0].source else 'key'}"
+            f"{', default' if len(args) == 2 else ''})"
+        )
         if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(args[0])
+            _guard_nan_key(args[0], site_orig=site_orig)
             key = self._hashable_key(args[0])
         else:
-            key = self._lookup_key(tx, args[0])
+            key = self._lookup_key(tx, args[0], site_orig=site_orig)
         # A __dict__ deletion marker is already absent; do not record another
         # attribute mutation (which may be forbidden inside a HOP).
         is_proxy = isinstance(self.items, SideEffectsProxyDict)
@@ -1083,7 +1121,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             generic_setitem(tx, self, args[0], value)
             return value
         self.install_dict_keys_match_guard()
-        key = self._lookup_key(tx, args[0])
+        key = self._lookup_key(
+            tx,
+            args[0],
+            site_orig=(
+                f"{self.source.name if self.source else 'dict'}.setdefault("
+                f"{args[0].source.name if args[0].source else 'key'}"
+                f"{', default' if len(args) == 2 else ''})"
+            ),
+        )
         value = self.items.get(key)
         if value is not None and type(value) is not variables.DeletedVariable:
             return value
@@ -1182,13 +1228,20 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         # value=None signals delete (CPython NULL sentinel).
         self.install_dict_keys_match_guard()
+        site_orig = (
+            f"{self.source.name if self.source else 'dict'}["
+            f"{key.source.name if key.source else 'key'}]"
+        )
+        site_orig = f"del {site_orig}" if value is None else f"{site_orig} = value"
         if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(key)
+            _guard_nan_key(key, site_orig=site_orig)
             hkey = (
                 HashableTracker(key) if value is not None else self._hashable_key(key)
             )
         else:
-            hkey = self._lookup_key(tx, key, for_insertion=value is not None)
+            hkey = self._lookup_key(
+                tx, key, site_orig=site_orig, for_insertion=value is not None
+            )
         tx.output.side_effects.mutation(self)
         if value is None:
             if isinstance(self.items, SideEffectsProxyDict) and hkey not in self.items:
@@ -1278,7 +1331,47 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         if isinstance(base := source.get_base(), ConstantSource):
             constants[base] = tx.output.nn_modules[base.source_name]
         value = tx.output.resolve_source_value(source, constants)
+        tx.output.ordered_dict_namespaces[source] = value, self
         return VariableTracker.build(tx, value, source, realize=True)
+
+    @classmethod
+    def guard_namespace_mutations(cls, tx: "InstructionTranslatorBase") -> None:
+        # A write can come through a separate input before or after looking up
+        # the namespace. Check the source relationships once tracing is complete.
+        effects = tx.output.side_effects
+        existing = (ValueMutationExisting, AttributeMutationExisting)
+        inputs = {
+            var: var.source
+            for var in effects.id_to_variable.values()
+            if isinstance(var, ConstDictVariable)
+            and var.source is not None
+            and isinstance(var.mutation_type, existing)
+        }
+        modified = {var: src for var, src in inputs.items() if effects.is_modified(var)}
+        for source, (value, owner) in tx.output.ordered_dict_namespaces.items():
+            namespace = effects.id_to_variable.get(id(value))
+            written = namespace in modified or owner in effects.store_attr_mutations
+            for var, src in (inputs if written else modified).items():
+                for other in (src, *tx.output.dict_alias_sources.get(var, ())):
+                    if source == other:
+                        continue
+                    same = var is namespace
+                    unavailable = any(
+                        is_constant_source(s)
+                        or is_from_skip_guard_source(s)
+                        or is_from_optimizer_source(s)
+                        for s in (source, other)
+                    )
+                    # Subclass attribute writes use a separate instance-state tracker.
+                    if unavailable or (same and type(owner) is not cls):
+                        cls.unsupported_instance_state("namespace aliasing")
+                    check = (
+                        GuardBuilder.DUPLICATE_INPUT
+                        if same
+                        else GuardBuilder.NOT_DUPLICATE_INPUT
+                    )
+                    guard = functools.partial(check, source_b=other)
+                    install_guard(source.make_guard(guard))
 
     tp_getset = {"__dict__": GetSet(_instance_dict, unmodeled_setter)}
 
@@ -1287,6 +1380,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
     ) -> VariableTracker | None:
         namespace = self._instance_dict(tx)
         if namespace is None:
+            return None
+        if not namespace.items:
+            namespace.install_dict_keys_match_guard()
             return None
         missing = variables.DeletedVariable()
         value = namespace.dict_get(tx, [ConstantVariable.create(name), missing], {})
@@ -1326,19 +1422,9 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         if type(self) is not OrderedDictVariable:
             return None
 
-        self._guard_copy_state(tx, "__reduce_ex__")
-        self.install_dict_order_guard(tx)
-        # Only the live iterator needs the entries, which can include symbolic values.
-        reduced = collections.OrderedDict().__reduce_ex__(args[0].as_python_constant())
-        return variables.TupleVariable(
-            [VariableTracker.build(tx, item) for item in reduced[:-1]]
-            + [OrderedDictIterator.create(self.items)]
-        )
-
-    def _guard_copy_state(self, tx: "InstructionTranslatorBase", name: str) -> None:
-        effects = tx.output.side_effects
         if self.source and not is_constant_source(self.source):
             instance_dict = AttrSource(self.source, "__dict__")
+            effects = tx.output.side_effects
             # A pending write to another input dict could alias self.__dict__
             # on a cache hit, even if the inputs did not alias during tracing.
             if tx.output.resolve_source_value(instance_dict) or any(
@@ -1348,12 +1434,21 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 and effects.is_modified(var)
                 for var in effects.id_to_variable.values()
             ):
-                self.unsupported_instance_state(f"OrderedDict.{name}")
+                self.unsupported_instance_state("OrderedDict.__reduce_ex__")
             install_guard(instance_dict.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-            return
-        ns = self._instance_dict(tx) if self.source else None
-        if (ns is not None and ns.items) or effects.has_pending_mutation(self):
-            self.unsupported_instance_state(f"OrderedDict.{name}")
+            self.install_dict_order_guard(tx)
+        else:
+            ns = self._instance_dict(tx) if self.source else None
+            pending = tx.output.side_effects.has_pending_mutation(self)
+            if pending or (ns is not None and ns.items):
+                self.unsupported_instance_state("OrderedDict.__reduce_ex__")
+
+        # Only the live iterator needs the entries, which can include symbolic values.
+        reduced = collections.OrderedDict().__reduce_ex__(args[0].as_python_constant())
+        return variables.TupleVariable(
+            [VariableTracker.build(tx, item) for item in reduced[:-1]]
+            + [OrderedDictIterator.create(self.items)]
+        )
 
     @staticmethod
     def unsupported_instance_state(operation: str) -> NoReturn:
@@ -1366,19 +1461,6 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
-
-    def call_getattr_fallback(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker | None:
-        if type(self) is OrderedDictVariable and name == "__deepcopy__":
-            self._guard_copy_state(tx, name)
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                args=[f"'collections.OrderedDict' object has no attribute '{name}'"],
-                kwargs={"name": ConstantVariable.create(name), "obj": self},
-            )
-        return super().call_getattr_fallback(tx, name)
 
     def move_to_end(
         self: "OrderedDictVariable",
@@ -1523,21 +1605,24 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/3.13/Lib/collections/__init__.py#L327-L339
         if not issubclass(other.python_type(), dict):
             return ConstantVariable.create(NotImplemented)
-        owner = (
-            other
-            if reverse and issubclass(other.python_type(), collections.OrderedDict)
-            else self
-        )
-        _check_ordered_dict_allocation(owner, "__ror__" if reverse else "__or__")
         if reverse:
-            new = cast(
-                ConstDictVariable,
-                VariableTracker.build(tx, collections.OrderedDict).call_function(
-                    tx, [other], {}
-                ),
-            )
-            ConstDictVariable.dict_update(new, tx, [self], {})
+            odict = collections.OrderedDict
+            owner = other if issubclass(other.python_type(), odict) else self
+            cls = VariableTracker.build(tx, type).call_function(tx, [owner], {})
+            if (kind := owner.python_type()) is not odict:
+                # Subclass initialization currently merges storage directly.
+                if type(kind) is not type or other.python_type() is not dict:
+                    _check_ordered_dict_allocation(owner, "__ror__")
+                for slot in ("__getitem__", "__setitem__"):
+                    method = generic_getattr(tx, cls, slot).as_python_constant()
+                    if method is not getattr(odict, slot):
+                        _check_ordered_dict_allocation(owner, "__ror__")
+            new = cls.call_function(tx, [other], {})
+            keys = generic_getattr(tx, self, "keys").call_function(tx, [], {})
+            for key in unpack_iterable(tx, keys):
+                generic_setitem(tx, new, key, generic_getitem(tx, self, key))
         else:
+            _check_ordered_dict_allocation(self, "__or__")
             new = cast(ConstDictVariable, ConstDictVariable.dict_copy(self, tx, [], {}))
             ConstDictVariable.dict_update(new, tx, [other], {})
         return new
@@ -1982,19 +2067,6 @@ class DictViewVariable(VariableTracker):
         ),
     }
 
-    def tp_getattro_impl(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> VariableTracker:
-        # View types are immutable builtins without instance attributes or lookup hooks.
-        if mro_lookup(self.python_type(), name) is NO_SUCH_SUBOBJ:
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                args=[f"'{self.python_type_name()}' object has no attribute '{name}'"],
-                kwargs={"name": ConstantVariable.create(name), "obj": self},
-            )
-        return super().tp_getattro_impl(tx, name)
-
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5741-L5765
         self.install_order_guard(tx)
@@ -2265,7 +2337,14 @@ class DictItemsVariable(DictViewVariable):
         if not isinstance(item, variables.TupleVariable) or len(item.items) != 2:
             return ConstantVariable.create(False)
         key, val = item.items
-        key_ht = self.dv_dict._lookup_key(tx, key)
+        key_ht = self.dv_dict._lookup_key(
+            tx,
+            key,
+            site_orig=(
+                f"({key.source.name if key.source else 'key'}, value) in "
+                f"{self.dv_dict.source.name if self.dv_dict.source else 'dict'}.items()"
+            ),
+        )
         stored = self.dv_dict.items.get(key_ht)
         present = stored is not None and type(stored) is not variables.DeletedVariable
         self.dv_dict.install_dict_contains_guard(tx, key_ht, key_present=present)
@@ -2344,6 +2423,8 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         else:
             value = vt.get_real_python_backed_value()
             if value is not NO_SUCH_SUBOBJ:
+                if isinstance(vt, variables.UserDefinedOrderedDictVariable):
+                    return object.__getattribute__(value, "__dict__")
                 if isinstance(vt, variables.UserDefinedObjectVariable):
                     return vt._getattr_static("__dict__")  # type: ignore[bad-return]
                 else:
