@@ -545,11 +545,11 @@ class NIXLTransport(Transport):
         remote_buffer = cast(NIXLRemoteBuffer, remote_buffer)
         storage = remote_buffer.memory_type in _STORAGE_TYPES
         if notification is not None:
+            if storage:
+                raise ValueError("storage transfers cannot carry notifications")
             self._check_notification(notification)
             if local_buffer.size() == 0:
                 raise ValueError("zero-byte transfers cannot carry notifications")
-            if storage:
-                raise ValueError("storage transfers cannot carry notifications")
         registration = local_buffer._memory._registration
         work = _NIXLWork(self, local_buffer, remote_buffer, timeout)
         if local_buffer.size() == 0:
