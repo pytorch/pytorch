@@ -78,7 +78,7 @@ class _Agent:
         self.backends[plugin] = dict(options)
 
     def get_backend_mem_types(self, plugin):
-        return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLOCK_SEG"]
+        return ["DRAM_SEG", "VRAM_SEG", "FILE_SEG", "OBJ_SEG", "BLK_SEG"]
 
     def _metadata(self, registrations):
         entries = [
@@ -295,6 +295,12 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
                 self.assertRaisesRegex(NotImplementedError, "does not support FILE"),
             ):
                 first.register_storage("FILE", 8, 64)
+            with (
+                patch.object(agent, "get_backend_mem_types", return_value=["BLK_SEG"]),
+                self.assertRaisesRegex(TypeError, "wrong type"),
+            ):
+                # Passes the plugin check: NIXL names BLOCK segments BLK_SEG.
+                first.register_storage("BLOCK", "/dev/nvme0n1", 64)
         register.assert_called_once_with([(0, 64, 7, "")], "FILE", backends=["UCX"])
         remote = storage.to_remote_buffer()
         self.assertEqual(
@@ -363,11 +369,11 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
             fd = by_path._registration.device_id
             os.fstat(fd)
             objects = [first.register_storage("OBJ", k, 64) for k in ("a", "b")]
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(FileNotFoundError, "missing"):
                 first.register_storage("FILE", file.name + ".missing", 64)
             for storage in (by_path, *objects):
                 first.unregister_storage(storage)
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, "Bad file descriptor"):
                 os.fstat(fd)
         self.assertEqual(register.call_args_list[0].args[0], [(0, 64, fd, "")])
         objects = [call.args[0][0] for call in register.call_args_list[1:]]

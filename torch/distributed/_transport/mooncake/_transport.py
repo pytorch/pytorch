@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import fcntl
 import logging
 import os
 import secrets
@@ -127,9 +126,9 @@ class MooncakeTransport(Transport):
     ``MC_TCP_BIND_ADDRESS`` and ``MOONCAKE_LOCAL_HOSTNAME``) and ``host`` is
     unused.
 
-    With TENT, :meth:`register_storage` registers local files, which Mooncake
-    reads and writes with ``O_DIRECT`` io_uring by default, so file offsets and
-    sizes must meet the file system's direct I/O alignment.
+    With TENT, :meth:`register_storage` registers local files. TENT may open
+    them with ``O_DIRECT``; file offsets and lengths should then be aligned to
+    the file system's direct I/O block size.
     """
 
     def __init__(
@@ -421,7 +420,8 @@ class MooncakeTransport(Transport):
         """Register the first ``length`` bytes of a local file.
 
         Only ``"FILE"`` is supported, with a path or a file descriptor open for
-        reading and writing, and requires the TENT engine (``MC_USE_TENT=1``).
+        reading and writing, and requires the TENT engine (``MC_USE_TENT=1`` or
+        ``MC_USE_TEV1=1``, set before constructing the transport).
         The file must hold at least ``length`` bytes. The transport holds its
         own file descriptors until it is closed, including after unregistering.
         See :meth:`Transport.register_storage`.
@@ -433,14 +433,21 @@ class MooncakeTransport(Transport):
     def _register_storage(
         self, memory_type: str, location: int | str, length: int
     ) -> MooncakeStorage:
-        if not self._tent:
-            raise NotImplementedError("Mooncake storage requires MC_USE_TENT=1")
+        if memory_type not in ("FILE", "OBJ", "BLOCK"):
+            raise ValueError("memory_type must be one of ('FILE', 'OBJ', 'BLOCK')")
         if memory_type != "FILE":
-            raise ValueError("Mooncake storage supports only FILE")
+            raise NotImplementedError("Mooncake storage supports only FILE")
+        if not self._tent:
+            raise NotImplementedError(
+                "Mooncake storage requires MC_USE_TENT=1 or MC_USE_TEV1=1 set "
+                "before constructing the transport"
+            )
         if type(length) is not int:
             raise TypeError("length must be an int")
         if length <= 0:
             raise ValueError("cannot register empty storage")
+        import fcntl
+
         if type(location) is int:
             if fcntl.fcntl(location, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
                 raise ValueError("FILE storage requires a read-write file descriptor")
@@ -449,22 +456,23 @@ class MooncakeTransport(Transport):
             fd = os.open(location, os.O_RDWR | os.O_CLOEXEC)
         else:
             raise TypeError("FILE storage requires a path or file descriptor")
-        info = os.fstat(fd)
-        error = None
-        if not stat.S_ISREG(info.st_mode):
-            error = "FILE storage must be a regular file"
-        elif info.st_size < length:
-            error = f"file holds {info.st_size} bytes, less than {length}"
-        if error is not None:
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("FILE storage must be a regular file")
+            if info.st_size < length:
+                raise ValueError(f"file holds {info.st_size} bytes, less than {length}")
+            self._storage_fds.append(fd)
+        except BaseException:
             os.close(fd)
-            raise ValueError(error)
-        self._storage_fds.append(fd)
+            raise
         # A random id keeps peers from forging descriptors for local storage.
         storage_id = secrets.randbits(63)
         while storage_id in self._storage:
             storage_id = secrets.randbits(63)
         registration = _StorageRegistration(f"/proc/self/fd/{fd}", length, storage_id)
         self._storage[storage_id] = registration
+        _live_transports.add(self)
         return MooncakeStorage(self, registration)
 
     def unregister_memory(
@@ -501,7 +509,7 @@ class MooncakeTransport(Transport):
                 k for k, value in self._registrations.items() if value is registration
             )
             del self._registrations[key]
-            if not self._registrations:
+            if not self._registrations and not self._storage:
                 _live_transports.discard(self)
 
     def unregister_storage(
@@ -525,13 +533,12 @@ class MooncakeTransport(Transport):
                 raise RuntimeError(
                     "storage has pending transfers; wait before unregistering"
                 )
-            if registration.pinned:
-                raise RuntimeError(
-                    "storage is pinned after a timed-out transfer; Mooncake may "
-                    "still be accessing it"
-                )
+            # A pinned storage's fd stays open until close, so Mooncake may keep
+            # accessing the file but never a reused descriptor.
             registration.active = False
             del self._storage[registration.storage_id]
+            if not self._registrations and not self._storage:
+                _live_transports.discard(self)
 
     def _storage_of(self, remote_buffer: RemoteBuffer) -> _StorageRegistration | None:
         if not self._is_storage(remote_buffer):
@@ -613,6 +620,8 @@ class MooncakeTransport(Transport):
         self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
         storage = self._storage_of(remote_buffer)
         notify = None
+        if notification is not None and storage is not None:
+            raise ValueError("storage transfers cannot carry notifications")
         if notification is not None:
             self._check_notification(notification)
             if local_buffer.size() == 0:

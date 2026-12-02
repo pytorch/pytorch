@@ -194,6 +194,8 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         super().setUp()
         register_transport("mooncake", MooncakeTransport, replace=True)
         self.addCleanup(_mooncake._pinned_registrations.clear)
+        self.addCleanup(_Engine._by_port.clear)
+        self.addCleanup(_Engine._by_name.clear)
         # The fake engine models the classic engine unless a test enables TENT.
         env = patch.dict(os.environ)
         env.start()
@@ -624,8 +626,8 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         self.assertEqual(os.pread(file.fileno(), 4, half), bytes(range(4)))
 
         fd = os.dup(file.fileno())
+        self.addCleanup(os.close, fd)
         by_fd = transport.register_storage("FILE", fd, half)
-        os.close(fd)
         transport.read(destination_view[:half], by_fd.to_remote_buffer())
         self.assertEqual(destination[:half], source[half:])
         # Targets stay unique after unregistering: Mooncake caches a file
@@ -634,11 +636,12 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         transport.unregister_storage(by_fd)
         renewed = transport.register_storage("FILE", file.name, half)
         self.assertNotEqual(renewed._registration.path, old_path)
+        os.stat(old_path)
         transport.unregister_storage(renewed)
 
         with self.assertRaisesRegex(ValueError, "registered storage"):
             transport.write(source_view[:8], replace(remote, address=size - 4))
-        with self.assertRaisesRegex(NotImplementedError, "notifications"):
+        with self.assertRaisesRegex(ValueError, "storage transfers cannot carry"):
             transport.write(source_view, remote, notification=b"done")
         with self.assertRaisesRegex(NotImplementedError, "notifications"):
             transport.wait_notifications(timeout=0)
@@ -664,12 +667,16 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         with self.assertRaisesRegex(NotImplementedError, "MC_USE_TENT"):
             self._new_transport().register_storage("FILE", file.name, 16)
         transport = self._tent_transport()
-        with self.assertRaisesRegex(ValueError, "only FILE"):
+        with self.assertRaisesRegex(ValueError, "memory_type"):
+            self._new_transport().register_storage("FOO", file.name, 16)
+        with self.assertRaisesRegex(NotImplementedError, "only FILE"):
             transport.register_storage("OBJ", "key", 16)
         with self.assertRaisesRegex(ValueError, "less than"):
             transport.register_storage("FILE", file.name, 17)
-        with self.assertRaises(IsADirectoryError):
+        with self.assertRaisesRegex(IsADirectoryError, "Is a directory"):
             transport.register_storage("FILE", tempfile.gettempdir(), 16)
+        with self.assertRaisesRegex(ValueError, "must be a regular file"):
+            transport.register_storage("FILE", os.devnull, 16)
         with self.assertRaisesRegex(ValueError, "empty"):
             transport.register_storage("FILE", file.name, 0)
         with self.assertRaisesRegex(TypeError, "length"):
@@ -702,12 +709,20 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         transport = self._tent_transport()
         file = self._temp_file(16)
         storage = transport.register_storage("FILE", file.name, 16)
+        remote = storage.to_remote_buffer()
         view = transport.register_memory(torch.zeros(16, dtype=torch.uint8)).to_view()
         with patch.object(_Engine, "transfer_check_status", return_value=-2):
             with self.assertRaisesRegex(RuntimeError, "pinned"):
-                transport.write(view, storage.to_remote_buffer())
-        with self.assertRaisesRegex(RuntimeError, "pinned"):
-            transport.unregister_storage(storage)
+                transport.write(view, remote)
+        with self.assertRaisesRegex(RuntimeError, "storage is pinned"):
+            transport.write(view, remote)
+        fd = int(storage._registration.path.rsplit("/", 1)[1])
+        transport.unregister_storage(storage)
+        self.assertEqual(transport._storage, {})
+        # The descriptor stays open until close, so it is never reused.
+        os.fstat(fd)
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            transport.write(view, remote)
 
     def test_close_releases_storage(self):
         transport = self._tent_transport()
@@ -717,7 +732,7 @@ class TestMooncakeTransport(TransportTestMixin, TestCase):
         transport.close()
         self.assertFalse(storage._registration.active)
         self.assertEqual(transport._storage, {})
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(OSError, "Bad file descriptor"):
             os.fstat(fd)
 
     def test_send_notification_wait_honors_timeout(self):
