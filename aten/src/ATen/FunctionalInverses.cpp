@@ -413,8 +413,7 @@ Tensor FunctionalInverses::unfold_inverse(const Tensor& base, const Tensor& muta
       // unfold_backward() is not a view op, so it is safe to use here (at the cost of an extra copy).
       // On its own it matches the autograd formula: elements of base that no window covers come out
       // as 0, and elements covered by several windows are summed. NeverView mode sums the overlaps;
-      // ViewOrScatterInverse mode rejects them below. The gapped case further down restores the
-      // uncovered elements.
+      // ViewOrScatterInverse mode rejects them below. For disjoint windows, restore any uncovered elements.
       TORCH_CHECK(
         !(inverse_return_mode == InverseReturnMode::ViewOrScatterInverse && size > step),
         "While executing unfold, functionalization encountered a tensor being mutated that has internal overlap. \
@@ -422,21 +421,37 @@ When using torch.compile (or running functionalization directly), this is banned
 as the behavior is not well defined. Consider cloning the tensor before mutating it, \
 or removing the mutation from your model."
           );
+      if (size == 0 || base.sym_numel().maybe_as_int() == 0) {
+        // No element was written. Keep the empty update in the graph so its gradient is defined.
+        return at::where(
+            at::zeros({}, base.options().dtype(at::kBool)),
+            mutated_view.sum(base.scalar_type()),
+            base);
+      }
       if (base.dim() > 0 && size <= step) {
         // The windows are disjoint. If they leave gaps, keep the elements of base that no window covers.
         const auto dim = at::maybe_wrap_dim(dimension, base.dim());
         const auto num_windows = mutated_view.sym_size(dim);
         const auto dim_size = base.sym_size(dim);
         if (TORCH_GUARD_OR_TRUE((num_windows * size).sym_ne(dim_size))) {
+          if (!TORCH_STATICALLY_KNOWN_TRUE(base.sym_numel().sym_ne(0))) {
+            // When the element count is unknown, the window geometry also gives a valid mask.
+            const auto mask = at::unfold_backward_symint(
+                at::ones_like(mutated_view, at::kBool), base.sym_sizes(), dimension, size, step);
+            const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
+            return at::where(mask, scattered, base);
+          }
           // Index i along dim is covered iff it falls in the first `size` slots of one of the windows.
           const auto idx = at::arange(dim_size, base.options().dtype(at::kLong));
-          const auto covered = at::logical_and(idx.remainder(step).lt(size), idx.lt(num_windows * step));
+          const auto before_end = idx.lt(num_windows * step);
+          const auto covered = at::logical_and(idx.remainder(step).lt(size), before_end);
           std::vector<c10::SymInt> mask_shape(base.dim(), 1);
           mask_shape[dim] = dim_size;
-          return at::where(
-              covered.view_symint(mask_shape),
-              at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step),
-              base);
+          const auto scattered = at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
+          const auto mask = inverse_return_mode == InverseReturnMode::NeverView
+              ? at::view_copy_symint(covered, mask_shape)
+              : covered.view_symint(mask_shape);
+          return at::where(mask, scattered, base);
         }
       }
       return at::unfold_backward_symint(mutated_view, base.sym_sizes(), dimension, size, step);
