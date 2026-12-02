@@ -39,20 +39,18 @@ from torch._inductor.virtualized import V
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch.profiler import kineto_available
 from torch.testing import FileCheck
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     IS_LINUX,
     MI300_ARCH,
     skipIfRocmArch,
     TEST_XPU,
-    xfailIf,
 )
 from torch.testing._internal.inductor_utils import (
-    GPU_TYPE,
-    HAS_GPU,
     IS_H100,
     MockExternalTemplateBuffer,
     patch_lowering,
-    requires_gpu,
     requires_triton,
 )
 
@@ -87,6 +85,8 @@ def patches(fn):
 
 
 class TestAlgorithmSelectorChoiceTypes(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @staticmethod
     def _tensor_meta(device):
         return TensorMeta(
@@ -186,12 +186,10 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertEqual(len({eager, automatic, required, differently_unrolled}), 4)
         self.assertEqual(cpu, eager)
 
-    # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
-    @xfailIf(TEST_XPU)
     def test_benchmark_request_restores_serialized_cudagraph_policy(self):
         import pickle
 
-        tensor_meta = self._tensor_meta(GPU_TYPE)
+        tensor_meta = self._tensor_meta("cuda")
         with config.patch(
             max_autotune=True,
             autotune_cudagraph_benchmarking=True,
@@ -212,7 +210,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
 
     def test_benchmark_request_finds_gpu_after_cpu_auxiliary_input(self):
         cpu_meta = self._tensor_meta("cpu")
-        gpu_meta = self._tensor_meta(GPU_TYPE)
+        gpu_meta = self._tensor_meta("cuda")
 
         with config.patch(
             max_autotune=True,
@@ -220,7 +218,15 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         ):
             request = BenchmarkRequest("kernel", [cpu_meta], gpu_meta, ())
 
-        self.assertEqual(request.config_cudagraph_benchmarking, GPU_TYPE == "cuda")
+        self.assertTrue(request.config_cudagraph_benchmarking)
+
+        with config.patch(
+            max_autotune=True,
+            autotune_cudagraph_benchmarking=True,
+        ):
+            request = BenchmarkRequest("kernel", [cpu_meta], cpu_meta, ())
+
+        self.assertFalse(request.config_cudagraph_benchmarking)
 
     def test_benchmark_request_preserves_explicit_device_without_metadata(self):
         with config.patch(
@@ -238,8 +244,6 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
 
         self.assertTrue(request.config_cudagraph_benchmarking)
 
-    # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
-    @xfailIf(TEST_XPU)
     def test_benchmark_request_uses_automatic_cudagraph_policy(self):
         class FakeBenchmarkRequest(BenchmarkRequest):
             def do_bench(self, fn, *input_tensors, out=None):
@@ -248,7 +252,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             def do_bench_with_cudagraphs(self, fn, *input_tensors, out=None):
                 return 1.0
 
-        tensor_meta = self._tensor_meta(GPU_TYPE)
+        tensor_meta = self._tensor_meta("cuda")
         with config.patch(
             max_autotune=True,
             autotune_cudagraph_benchmarking=True,
@@ -374,10 +378,12 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertEqual(run_method.call_args_list[1].args[-1].value, 22)
 
 
-class TestSelectAlgorithm(TestCase):
+class TestBaseCase(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     def setUp(self):
         super().setUp()
-        if not is_big_gpu():
+        if not is_big_gpu(torch.device(self.device_type)):
             return self.skipTest("Need a big GPU to run max_autotune=True")
         # Clear preprocessing functions to ensure clean state
         select_algorithm.clear_preprocessing_fns()
@@ -387,16 +393,20 @@ class TestSelectAlgorithm(TestCase):
         V.choices_handler = None
         select_algorithm.clear_preprocessing_fns()
 
+
+class TestSelectAlgorithm(TestBaseCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @patches
-    def test_linear_relu(self):
+    def test_linear_relu(self, device):
         @torch.compile
         def foo(input, weight, bias):
             return F.relu(F.linear(input, weight, bias))
 
         foo(
-            torch.randn(64, 32, device=GPU_TYPE),
-            torch.randn(16, 32, device=GPU_TYPE),
-            torch.randn(1, 16, device=GPU_TYPE),
+            torch.randn(64, 32, device=device),
+            torch.randn(16, 32, device=device),
+            torch.randn(1, 16, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
@@ -406,15 +416,15 @@ class TestSelectAlgorithm(TestCase):
         # only happens if we select a triton template (and not aten).
 
     @patches
-    def test_addmm(self):
+    def test_addmm(self, device):
         @torch.compile
         def foo(input, weight, bias):
             return torch.addmm(bias, input, weight)
 
         inps = (
-            torch.randn(20, 33, device=GPU_TYPE),
-            torch.randn(33, 16, device=GPU_TYPE),
-            torch.randn(20, 16, device=GPU_TYPE),
+            torch.randn(20, 33, device=device),
+            torch.randn(33, 16, device=device),
+            torch.randn(20, 16, device=device),
         )
 
         foo(*inps)
@@ -422,7 +432,7 @@ class TestSelectAlgorithm(TestCase):
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_preprocessing_single_choice(self):
+    def test_preprocessing_single_choice(self, device):
         # pass a list to the preprocessing function to assert that it was
         # actually called
         func_called = [False]
@@ -441,9 +451,9 @@ class TestSelectAlgorithm(TestCase):
             return torch.addmm(bias, input, weight)
 
         inps = (
-            torch.randn(20, 33, device=GPU_TYPE),
-            torch.randn(33, 16, device=GPU_TYPE),
-            torch.randn(20, 16, device=GPU_TYPE),
+            torch.randn(20, 33, device=device),
+            torch.randn(33, 16, device=device),
+            torch.randn(20, 16, device=device),
         )
 
         foo(*inps)
@@ -455,15 +465,15 @@ class TestSelectAlgorithm(TestCase):
 
     @patch.object(select_algorithm, "VERIFY", dict(atol=5e-2, rtol=5e-2))
     @patches
-    def test_addmm_fp16(self):
+    def test_addmm_fp16(self, device):
         @torch.compile
         def foo(input, weight, bias):
             return torch.addmm(bias, input, weight)
 
         inps = (
-            torch.randn(2, 320, device=GPU_TYPE, dtype=torch.half),
-            torch.randn(320, 320, device=GPU_TYPE, dtype=torch.half).t(),
-            torch.empty(320, device=GPU_TYPE, dtype=torch.half),
+            torch.randn(2, 320, device=device, dtype=torch.half),
+            torch.randn(320, 320, device=device, dtype=torch.half).t(),
+            torch.empty(320, device=device, dtype=torch.half),
         )
 
         foo(*inps)
@@ -472,61 +482,61 @@ class TestSelectAlgorithm(TestCase):
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm(self):
+    def test_mm(self, device):
         @torch.compile
         def foo(a, b):
             return torch.mm(a, b)
 
         foo(
-            torch.randn(8, 32, device=GPU_TYPE),
-            torch.randn(32, 8, device=GPU_TYPE),
+            torch.randn(8, 32, device=device),
+            torch.randn(32, 8, device=device),
         )
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test__int_mm(self):
+    def test__int_mm(self, device):
         @torch.compile
         def foo(a, b):
             return torch._int_mm(a, b)
 
         foo(
-            torch.randint(-10, 10, (64, 32), device=GPU_TYPE, dtype=torch.int8),
-            torch.randint(-10, 10, (32, 64), device=GPU_TYPE, dtype=torch.int8),
+            torch.randint(-10, 10, (64, 32), device=device, dtype=torch.int8),
+            torch.randint(-10, 10, (32, 64), device=device, dtype=torch.int8),
         )
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_skip(self):
+    def test_mm_skip(self, device):
         @torch.compile
         def foo(a, b):
             return torch.mm(a, b)
 
         foo(
-            torch.randn(8, 32, device=GPU_TYPE, dtype=torch.float64),
-            torch.randn(32, 8, device=GPU_TYPE, dtype=torch.float64),
+            torch.randn(8, 32, device=device, dtype=torch.float64),
+            torch.randn(32, 8, device=device, dtype=torch.float64),
         )
         # float64 not supported by tl.dot()
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 0)
 
     @patches
-    def test_bmm(self):
+    def test_bmm(self, device):
         @torch.compile
         def foo(a, b):
             return torch.bmm(a, b)
 
         foo(
-            torch.randn(2, 8, 32, device=GPU_TYPE),
-            torch.randn(2, 32, 8, device=GPU_TYPE),
+            torch.randn(2, 8, 32, device=device),
+            torch.randn(2, 32, 8, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_bmm_small_m(self):
+    def test_bmm_small_m(self, device):
         # Verify BMM works when M < BLOCK_M. The triton_bmm template's
         # tl.max_contiguous/tl.multiple_of hints must be guarded by
         # M >= BLOCK_M to avoid out-of-bounds vectorized loads (see #179267).
@@ -536,151 +546,114 @@ class TestSelectAlgorithm(TestCase):
 
         # M=2 is smaller than any BLOCK_M autotuning config (typically >= 16)
         foo(
-            torch.randn(4, 2, 64, device=GPU_TYPE),
-            torch.randn(4, 64, 32, device=GPU_TYPE),
+            torch.randn(4, 2, 64, device=device),
+            torch.randn(4, 64, 32, device=device),
         )
         if not torch.version.hip:
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_not_even_k(self):
+    def test_mm_not_even_k(self, device):
         @torch.compile
         def foo(a, b):
             return torch.mm(a, b)
 
         foo(
-            torch.randn(11, 22, device=GPU_TYPE),
-            torch.randn(22, 33, device=GPU_TYPE),
+            torch.randn(11, 22, device=device),
+            torch.randn(22, 33, device=device),
         )
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_baddbmm(self):
+    def test_baddbmm(self, device):
         @torch.compile
         def foo(a, b, c):
             return torch.baddbmm(c, a, b)
 
         foo(
-            torch.randn(2, 8, 32, device=GPU_TYPE),
-            torch.randn(2, 32, 8, device=GPU_TYPE),
-            torch.randn(2, 1, 8, device=GPU_TYPE),
+            torch.randn(2, 8, 32, device=device),
+            torch.randn(2, 32, 8, device=device),
+            torch.randn(2, 1, 8, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_plus_mm(self):
+    def test_mm_plus_mm(self, device):
         @torch.compile
         def foo(a, b, c, d):
             return (a @ b) + (c @ d)
 
         foo(
-            torch.randn(32, 32, device=GPU_TYPE),
-            torch.randn(32, 32, device=GPU_TYPE),
-            torch.randn(32, 32, device=GPU_TYPE),
-            torch.randn(32, 32, device=GPU_TYPE),
+            torch.randn(32, 32, device=device),
+            torch.randn(32, 32, device=device),
+            torch.randn(32, 32, device=device),
+            torch.randn(32, 32, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_plus_mm2(self):
+    def test_mm_plus_mm2(self, device):
         @torch.compile
         def foo(a, b, c, d):
             return (a @ b) + (c @ d)
 
         foo(
-            torch.randn(512, 512, device=GPU_TYPE),
-            torch.randn(512, 512, device=GPU_TYPE),
-            torch.randn(512, 512, device=GPU_TYPE),
-            torch.randn(512, 512, device=GPU_TYPE),
+            torch.randn(512, 512, device=device),
+            torch.randn(512, 512, device=device),
+            torch.randn(512, 512, device=device),
+            torch.randn(512, 512, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_plus_mm3(self):
+    def test_mm_plus_mm3(self, device):
         @torch.compile
         def foo(a, b, c, d):
             return (a @ b) + (c @ d)
 
         foo(
-            torch.randn(512, 32, device=GPU_TYPE),
-            torch.randn(32, 8, device=GPU_TYPE),
-            torch.randn(512, 32, device=GPU_TYPE),
-            torch.randn(32, 8, device=GPU_TYPE),
+            torch.randn(512, 32, device=device),
+            torch.randn(32, 8, device=device),
+            torch.randn(512, 32, device=device),
+            torch.randn(32, 8, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
     @patches
-    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
-    def test_mm_plus_mm_xpu_ascending_k_loop(self):
-        # Regression: triton-xpu miscompiles descending-K loops
-        # (range(K1, 0, -BLOCK_K)) when the K loop runs more than one iteration,
-        # so XPU must render both mm_plus_mm K loops ascending.
-        def foo(a, b, c, d):
-            return (a @ b) + (c @ d)
-
-        a = torch.randn(512, 512, device=GPU_TYPE)
-        b = torch.randn(512, 512, device=GPU_TYPE)
-        c = torch.randn(512, 512, device=GPU_TYPE)
-        d = torch.randn(512, 512, device=GPU_TYPE)
-        _, code = run_and_get_code(torch.compile(foo), a, b, c, d)
-        code = code[0]
-        # K1 is the mm_plus_mm template's K variable (plain mm uses K), so its
-        # presence proves the fused template was selected and that it ascended.
-        self.assertIn("tl.cdiv(K1, BLOCK_K)", code)
-        FileCheck().check_not("range(K1, 0, -").run(code)
-
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
-    @patches
-    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
-    def test_bmm_xpu_ascending_k_loop(self):
-        # Same regression guard for bmm (also used by baddbmm). K=512 keeps the
-        # K loop multi-iteration for every admissible BLOCK_K (< 128).
-        def foo(a, b):
-            return torch.bmm(a, b)
-
-        a = torch.randn(2, 128, 512, device=GPU_TYPE)
-        b = torch.randn(2, 512, 128, device=GPU_TYPE)
-        _, code = run_and_get_code(torch.compile(foo), a, b)
-        code = code[0]
-        self.assertIn("triton_tem_fused_bmm", code)
-        FileCheck().check_not("range(K, 0, -").run(code)
-
-    @patches
-    def test_mm_dup_args(self):
+    def test_mm_dup_args(self, device):
         @torch.compile
         def foo(a):
             return torch.mm(a, a)
 
-        foo(torch.randn(32, 32, device=GPU_TYPE))
+        foo(torch.randn(32, 32, device=device))
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_dup_args_view(self):
+    def test_mm_dup_args_view(self, device):
         @torch.compile
         def foo(a):
             q = a[:32, :]
             k = a[32:, :]
             return torch.mm(q, k.transpose(0, 1))
 
-        foo(torch.randn(64, 64, device=GPU_TYPE))
+        foo(torch.randn(64, 64, device=device))
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @unittest.skipIf(IS_H100, "Fails on H100, see #143412")
     @expectedFailureDynamicWrapper
     @patches
-    def test_convolution1(self):
+    def test_convolution1(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -696,9 +669,9 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(2, 33, 34, 41, device=GPU_TYPE),
-            torch.randn(34, 33, 3, 3, device=GPU_TYPE),
-            torch.randn(34, device=GPU_TYPE),
+            torch.randn(2, 33, 34, 41, device=device),
+            torch.randn(34, 33, 3, 3, device=device),
+            torch.randn(34, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
@@ -706,7 +679,7 @@ class TestSelectAlgorithm(TestCase):
 
     @patches
     @torch._inductor.config.patch(max_autotune_conv_backends="ATEN,TRITON")
-    def test_non_1x1_convolution_caps_template_warps(self):
+    def test_non_1x1_convolution_caps_template_warps(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -740,9 +713,9 @@ class TestSelectAlgorithm(TestCase):
                 recorded_conv_choices.append((kwargs["UNROLL"], kwargs["num_warps"]))
             return maybe_append_choice(template, choices, **kwargs)
 
-        x = torch.randn(2, 33, 34, 41, device=GPU_TYPE)
-        w = torch.randn(34, 33, 3, 3, device=GPU_TYPE)
-        b = torch.randn(34, device=GPU_TYPE)
+        x = torch.randn(2, 33, 34, 41, device=device)
+        w = torch.randn(34, 33, 3, 3, device=device)
+        b = torch.randn(34, device=device)
 
         with (
             V.set_choices_handler(EightWarpConvChoice()),
@@ -767,7 +740,7 @@ class TestSelectAlgorithm(TestCase):
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_mm_dropout(self):
+    def test_mm_dropout(self, device):
         @torch.compile
         def fn(x1, x2, seed):
             mm_4 = torch.ops.aten.mm.default(x2, x1)
@@ -779,7 +752,7 @@ class TestSelectAlgorithm(TestCase):
         # autotuner's internal VERIFY path. Max abs diff 0.0625 (= 2^-4),
         # max rel diff 2^-10 (fp16 mantissa LSB). Benign; expand tolerance
         # to match the existing XPU pattern.
-        if GPU_TYPE == "xpu" or torch.version.hip:
+        if torch.device(device).type == "xpu" or torch.version.hip:
             patcher = patch.object(
                 select_algorithm, "VERIFY", dict(atol=1e-3, rtol=1e-3)
             )
@@ -788,11 +761,11 @@ class TestSelectAlgorithm(TestCase):
         # sizes picked so triton autotuning wins
         _, (code,) = run_and_get_code(
             fn,
-            torch.randn(512, 1024, dtype=torch.float16, device=GPU_TYPE),
-            torch.randn(384, 512, dtype=torch.float16, device=GPU_TYPE),
-            torch.tensor(12345, device=GPU_TYPE),
+            torch.randn(512, 1024, dtype=torch.float16, device=device),
+            torch.randn(384, 512, dtype=torch.float16, device=device),
+            torch.tensor(12345, device=device),
         )
-        if GPU_TYPE == "cuda" and not torch.version.hip:
+        if torch.device(device).type == "cuda" and not torch.version.hip:
             self.assertEqual(code.count("triton_helpers.rand4x"), 0)
             self.assertEqual(code.count("tl.rand("), 1)
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
@@ -800,7 +773,7 @@ class TestSelectAlgorithm(TestCase):
 
     @patches
     @torch._inductor.config.patch(conv_1x1_as_mm=False)
-    def test_convolution2(self):
+    def test_convolution2(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -816,9 +789,9 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(1, 33, 16, 16, device=GPU_TYPE),
-            torch.randn(34, 33, 1, 1, device=GPU_TYPE),
-            torch.randn(34, device=GPU_TYPE),
+            torch.randn(1, 33, 16, 16, device=device),
+            torch.randn(34, 33, 1, 1, device=device),
+            torch.randn(34, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
@@ -826,7 +799,7 @@ class TestSelectAlgorithm(TestCase):
 
     @patches
     @torch._inductor.config.patch(conv_1x1_as_mm=True)
-    def test_convolution_as_mm(self):
+    def test_convolution_as_mm(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -842,9 +815,9 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(2, 33, 16, 16, device=GPU_TYPE),
-            torch.randn(34, 33, 1, 1, device=GPU_TYPE),
-            torch.randn(34, device=GPU_TYPE),
+            torch.randn(2, 33, 16, 16, device=device),
+            torch.randn(34, 33, 1, 1, device=device),
+            torch.randn(34, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
@@ -854,19 +827,20 @@ class TestSelectAlgorithm(TestCase):
     @torch._inductor.config.patch(
         {"conv_1x1_as_mm": True, "max_autotune_gemm_backends": "TRITON"}
     )
-    def test_convolution_as_mm_triton_only(self):
+    def test_convolution_as_mm_triton_only(self, device):
         # To convert the 1x1 conv to matmul, x is converted to a channels last
         # tensor and the channels dimension is permuted to be innermost. This
         # prologue should not be fused with the matmul since the prologue writes
         # discontiguously, whilst the mm template currently only supports reading
         # the input contiguously.
         #
-        # Before the change associated with this PR, fusion would occur because the actual kernel
-        # input nodes (which don't include views e.g. permute) would be passed to the
-        # `TritonTemplateCaller` rather than the input nodes that include views.
-        # For example after x is converted to channels last, its layout is shape @ stride
-        # [2, 33, 16, 16] @ [8432, 1, 528, 33], or [2, 33, 256] @ [8432, 1, 33], and the
-        # prologue writes this value discontiguously.
+        # Before the change associated with this PR, fusion would occur because
+        # the actual kernel input nodes (which don't include views e.g. permute)
+        # would be passed to the `TritonTemplateCaller` rather than the input
+        # nodes that include views.
+        # For example after x is converted to channels last, its layout is
+        # shape @ stride [2, 33, 16, 16] @ [8432, 1, 528, 33], or [2, 33, 256] @
+        # [8432, 1, 33], and the prologue writes this value discontiguously.
         # After the permute, the mm template fixes the layout to [512, 33] @ [33, 1] and
         # reads the input contiguously. If the kernel input node for x is passed to the
         # `TritonTemplateCaller`, then the scheduler will fuse the prologue since the
@@ -886,9 +860,9 @@ class TestSelectAlgorithm(TestCase):
                 groups=1,
             )
 
-        x = torch.randn(2, 33, 16, 16, device=GPU_TYPE)
-        w = torch.randn(34, 33, 1, 1, device=GPU_TYPE)
-        b = torch.randn(34, device=GPU_TYPE)
+        x = torch.randn(2, 33, 16, 16, device=device)
+        w = torch.randn(34, 33, 1, 1, device=device)
+        b = torch.randn(34, device=device)
 
         class SingleMMConfigChoice(InductorChoices):
             def get_template_configs(
@@ -915,7 +889,7 @@ class TestSelectAlgorithm(TestCase):
 
     @patches
     @torch._inductor.config.patch(conv_1x1_as_mm=False)
-    def test_convolution2_group(self):
+    def test_convolution2_group(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -931,16 +905,16 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(1, 32, 16, 16, device=GPU_TYPE),
-            torch.randn(32, 1, 3, 3, device=GPU_TYPE),
-            torch.randn(32, device=GPU_TYPE),
+            torch.randn(1, 32, 16, 16, device=device),
+            torch.randn(32, 1, 3, 3, device=device),
+            torch.randn(32, device=device),
         )
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_convolution_depthwise_conv1d(self):
+    def test_convolution_depthwise_conv1d(self, device):
         @torch.compile
         def foo(x, w, b):
             return aten.convolution(
@@ -956,15 +930,15 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(2, 128, 202, device=GPU_TYPE),
-            torch.randn(128, 1, 9, device=GPU_TYPE),
-            torch.randn(128, device=GPU_TYPE),
+            torch.randn(2, 128, 202, device=device),
+            torch.randn(128, 1, 9, device=device),
+            torch.randn(128, device=device),
         )
         if not torch.version.hip:
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @patches
-    def test_convolution_depthwise_conv1d_no_bias(self):
+    def test_convolution_depthwise_conv1d_no_bias(self, device):
         @torch.compile
         def foo(x, w):
             return aten.convolution(
@@ -980,11 +954,15 @@ class TestSelectAlgorithm(TestCase):
             )
 
         foo(
-            torch.randn(4, 64, 100, device=GPU_TYPE),
-            torch.randn(64, 1, 3, device=GPU_TYPE),
+            torch.randn(4, 64, 100, device=device),
+            torch.randn(64, 1, 3, device=device),
         )
         if not torch.version.hip:
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
+
+
+class TestSelectAlgorithmGeneric(TestCase):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_TritonTemplateCaller_str(self):
         """
@@ -1010,7 +988,50 @@ class TestSelectAlgorithm(TestCase):
         self.assertEqual(caller_str, f"TritonTemplateCaller({module_path}, extra)")
 
 
+class TestSelectAlgorithmOnlyXPU(TestBaseCase):
+    hw_classification = HardwareClassification.XPU
+
+    @unittest.skipUnless(TEST_XPU, "XPU only")
+    @patches
+    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
+    def test_mm_plus_mm_xpu_ascending_k_loop(self):
+        # Regression: triton-xpu miscompiles descending-K loops
+        # (range(K1, 0, -BLOCK_K)) when the K loop runs more than one iteration,
+        # so XPU must render both mm_plus_mm K loops ascending.
+        def foo(a, b, c, d):
+            return (a @ b) + (c @ d)
+
+        a = torch.randn(512, 512, device="xpu")
+        b = torch.randn(512, 512, device="xpu")
+        c = torch.randn(512, 512, device="xpu")
+        d = torch.randn(512, 512, device="xpu")
+        _, code = run_and_get_code(torch.compile(foo), a, b, c, d)
+        code = code[0]
+        # K1 is the mm_plus_mm template's K variable (plain mm uses K), so its
+        # presence proves the fused template was selected and that it ascended.
+        self.assertIn("tl.cdiv(K1, BLOCK_K)", code)
+        FileCheck().check_not("range(K1, 0, -").run(code)
+
+    @unittest.skipUnless(TEST_XPU, "XPU only")
+    @patches
+    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
+    def test_bmm_xpu_ascending_k_loop(self):
+        # Same regression guard for bmm (also used by baddbmm). K=512 keeps the
+        # K loop multi-iteration for every admissible BLOCK_K (< 128).
+        def foo(a, b):
+            return torch.bmm(a, b)
+
+        a = torch.randn(2, 128, 512, device="xpu")
+        b = torch.randn(2, 512, 128, device="xpu")
+        _, code = run_and_get_code(torch.compile(foo), a, b)
+        code = code[0]
+        self.assertIn("triton_tem_fused_bmm", code)
+        FileCheck().check_not("range(K, 0, -").run(code)
+
+
 class TestSelectAlgorithmCleanup(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_benchmark_only_clears_matching_precompile_cache_entry(self):
         """
         Autotune cleanup should release only the closure for the active site.
@@ -1071,10 +1092,12 @@ class TestSelectAlgorithmCleanup(TestCase):
 
 
 class TestExternKernelCaller(TestCase):
-    def test_extern_cudagraph_benchmark_rotates_selected_inputs(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_extern_cudagraph_benchmark_rotates_selected_inputs(self, device):
         from torch._inductor.runtime.benchmarking import benchmarker
 
-        input_meta, output_meta = self._mm_tensor_metas()
+        input_meta, output_meta = self._mm_tensor_metas(device)
         request = ExternKernelGPUBenchmarkRequest(
             kernel_name="mm",
             input_tensor_meta=input_meta,
@@ -1130,10 +1153,10 @@ class TestExternKernelCaller(TestCase):
             self.assertEqual(run_fn.call_count, 2)
         device_interface.synchronize.assert_called_once()
 
-    @requires_gpu()
+    @requires_triton()
     @patches
     @torch._inductor.config.patch(max_autotune_gemm_backends="ATEN")
-    def test_extern_kernel_tensor_meta_failure(self):
+    def test_extern_kernel_tensor_meta_failure(self, device):
         """
         Test that when TensorMeta.from_irnodes fails during ExternKernelCaller
         initialization, a warning is logged with the correct message.
@@ -1143,8 +1166,8 @@ class TestExternKernelCaller(TestCase):
         def fn(a, b):
             return torch.mm(a, b)
 
-        a = torch.randn(64, 64, device=GPU_TYPE)
-        b = torch.randn(64, 64, device=GPU_TYPE)
+        a = torch.randn(64, 64, device=device)
+        b = torch.randn(64, 64, device=device)
         benchmark_device_types = []
         original_init = ExternKernelGPUBenchmarkRequest.__init__
 
@@ -1174,7 +1197,10 @@ class TestExternKernelCaller(TestCase):
                 in message
                 for message in log_context.output
             ),
-            lambda msg: f"{msg}\nExpected warning message not found in logs: {log_context.output}",
+            lambda msg: (
+                f"{msg}\nExpected warning message not found in logs: "
+                f"{log_context.output}"
+            ),
         )
 
         expected = torch.mm(a, b)
@@ -1185,7 +1211,7 @@ class TestExternKernelCaller(TestCase):
         )
 
     @patches
-    def test_extern_kernel_caller_hash_key_deduplication(self):
+    def test_extern_kernel_caller_hash_key_deduplication(self, device):
         def fn(a, b, c, d):
             # Two identical matmuls with same shapes
             result1 = torch.mm(a, b)
@@ -1194,10 +1220,10 @@ class TestExternKernelCaller(TestCase):
 
         # Use identical shapes for all tensors
         shape = (64, 64)
-        a = torch.randn(*shape, device=GPU_TYPE)
-        b = torch.randn(*shape, device=GPU_TYPE)
-        c = torch.randn(*shape, device=GPU_TYPE)
-        d = torch.randn(*shape, device=GPU_TYPE)
+        a = torch.randn(*shape, device=device)
+        b = torch.randn(*shape, device=device)
+        c = torch.randn(*shape, device=device)
+        d = torch.randn(*shape, device=device)
 
         compiled_fn = torch.compile(fn)
         result = compiled_fn(a, b, c, d)
@@ -1217,13 +1243,13 @@ class TestExternKernelCaller(TestCase):
     # per test. https://github.com/triton-lang/triton/issues/11696
     @skipIfRocmArch(MI300_ARCH)
     @patches
-    def test_extern_kernel_benchmark_valid_timing(self):
+    def test_extern_kernel_benchmark_valid_timing(self, device):
         def fn(a, b):
             return torch.mm(a, b)
 
         # Use larger matrices to ensure measurable timing
-        a = torch.randn(256, 256, device=GPU_TYPE)
-        b = torch.randn(256, 256, device=GPU_TYPE)
+        a = torch.randn(256, 256, device=device)
+        b = torch.randn(256, 256, device=device)
 
         compiled_fn = torch.compile(fn, mode="max-autotune-no-cudagraphs")
         result = compiled_fn(a, b)
@@ -1234,17 +1260,17 @@ class TestExternKernelCaller(TestCase):
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
-    def _mm_tensor_metas(self):
+    def _mm_tensor_metas(self, device):
         input_meta = [
             TensorMeta(
-                device=torch.device(GPU_TYPE),
+                device=torch.device(device),
                 dtype=torch.float32,
                 sizes=(64, 64),
                 strides=(64, 1),
                 offset=0,
             ),
             TensorMeta(
-                device=torch.device(GPU_TYPE),
+                device=torch.device(device),
                 dtype=torch.float32,
                 sizes=(64, 64),
                 strides=(64, 1),
@@ -1252,7 +1278,7 @@ class TestExternKernelCaller(TestCase):
             ),
         ]
         output_meta = TensorMeta(
-            device=torch.device(GPU_TYPE),
+            device=torch.device(device),
             dtype=torch.float32,
             sizes=(64, 64),
             strides=(64, 1),
@@ -1260,8 +1286,8 @@ class TestExternKernelCaller(TestCase):
         )
         return input_meta, output_meta
 
-    @requires_gpu()
-    def test_extern_kernel_benchmark_request_variations(self):
+    @requires_triton()
+    def test_extern_kernel_benchmark_request_variations(self, device):
         """
         Test that ExternKernelBenchmarkRequest.benchmark behaves correctly across
         different configurations:
@@ -1272,7 +1298,7 @@ class TestExternKernelCaller(TestCase):
         The profile_bandwidth_with_do_bench_using_profiling variation lives in
         test_extern_kernel_benchmark_request_with_profiling, which needs Kineto.
         """
-        input_meta, output_meta = self._mm_tensor_metas()
+        input_meta, output_meta = self._mm_tensor_metas(device)
 
         # Test 1: has_out_variant=True with out=None and len(args)==0
         # This should call super().benchmark() which creates tensors from metadata
@@ -1289,7 +1315,8 @@ class TestExternKernelCaller(TestCase):
         self.assertGreaterEqual(timing, 0.0)
 
         # Test 2: has_out_variant=False with out=None and len(args)==0
-        # When has_out_variant=False but len(args)==0, it should still call super().benchmark()
+        # When has_out_variant=False but len(args)==0, it should still call
+        # super().benchmark()
         request_no_out_variant = ExternKernelGPUBenchmarkRequest(
             kernel_name="mm",
             input_tensor_meta=input_meta,
@@ -1304,9 +1331,9 @@ class TestExternKernelCaller(TestCase):
 
         # Test 3: has_out_variant=False with args provided
         # This should execute the non-out-variant path: call algo(*args) and copy result
-        a = torch.randn(64, 64, device=GPU_TYPE)
-        b = torch.randn(64, 64, device=GPU_TYPE)
-        out = torch.empty(64, 64, device=GPU_TYPE)
+        a = torch.randn(64, 64, device=device)
+        b = torch.randn(64, 64, device=device)
+        out = torch.empty(64, 64, device=device)
 
         request_with_args = ExternKernelGPUBenchmarkRequest(
             kernel_name="mm",
@@ -1323,9 +1350,9 @@ class TestExternKernelCaller(TestCase):
         expected = torch.mm(a, b)
         torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
 
-    @requires_gpu()
+    @requires_triton()
     @unittest.skipIf(not kineto_available(), "Kineto is required")
-    def test_extern_kernel_benchmark_request_with_profiling(self):
+    def test_extern_kernel_benchmark_request_with_profiling(self, device):
         """
         ExternKernelBenchmarkRequest.benchmark with
         profile_bandwidth_with_do_bench_using_profiling enabled, has_out_variant=False
@@ -1335,12 +1362,12 @@ class TestExternKernelCaller(TestCase):
         the profiler, so a build without Kineto falls back to the legacy profiler and
         cannot run this path.
         """
-        input_meta, output_meta = self._mm_tensor_metas()
+        input_meta, output_meta = self._mm_tensor_metas(device)
 
         with config.patch(profile_bandwidth_with_do_bench_using_profiling=True):
-            a = torch.randn(64, 64, device=GPU_TYPE)
-            b = torch.randn(64, 64, device=GPU_TYPE)
-            out = torch.empty(64, 64, device=GPU_TYPE)
+            a = torch.randn(64, 64, device=device)
+            b = torch.randn(64, 64, device=device)
+            out = torch.empty(64, 64, device=device)
 
             request_profiling = ExternKernelGPUBenchmarkRequest(
                 kernel_name="mm",
@@ -1356,13 +1383,15 @@ class TestExternKernelCaller(TestCase):
 
 
 class TestDtypeViewAutotuning(TestCase):
-    @requires_gpu()
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @requires_triton()
     @unittest.skipIf(
         not hasattr(torch, "float4_e2m1fn_x2"),
         "float4_e2m1fn_x2 dtype not available",
     )
     @patches
-    def test_benchmark_example_value_preserves_dtype_view(self):
+    def test_benchmark_example_value_preserves_dtype_view(self, device):
         """
         Verify that benchmark_example_value preserves the dtype when the IR
         node is a dtype view (e.g. uint8 storage viewed as float4_e2m1fn_x2).
@@ -1370,7 +1399,7 @@ class TestDtypeViewAutotuning(TestCase):
         from torch._inductor import ir
 
         m, k = 256, 2048
-        device = torch.device(GPU_TYPE)
+        device = torch.device(device)
 
         # We need a V.graph context for benchmark_example_value.
         # Compile a trivial function to set up V.graph, then call the
@@ -1416,13 +1445,18 @@ class TestDtypeViewAutotuning(TestCase):
         self.assertEqual(
             captured_results["example_dtype"],
             torch.float4_e2m1fn_x2,
-            lambda msg: f"{msg}\nbenchmark_example_value should preserve float4_e2m1fn_x2 dtype "
-            f"after unwrapping the view, but got {captured_results['example_dtype']}",
+            lambda msg: (
+                f"{msg}\nbenchmark_example_value should preserve "
+                f"float4_e2m1fn_x2 dtype after unwrapping the view, but got "
+                f"{captured_results['example_dtype']}"
+            ),
         )
         self.assertEqual(captured_results["example_shape"], (m, k))
 
 
 class TestGetInputsStorageSizeCheck(TestCase):
+    hw_classification = HardwareClassification.CPU
+
     def test_get_inputs_realloc_with_undersized_base(self):
         """
         Regression test: get_inputs compared storage size in bytes against
@@ -1504,6 +1538,7 @@ class TestGetInputsStorageSizeCheck(TestCase):
 
 
 class TestGetInputsAddmmBias(TestCase):
+    hw_classification = HardwareClassification.CPU
     """
     Aten addmm benchmarks the original 1D bias while the Triton template
     benchmarks the bias expanded to [M, N], so get_inputs recovers the former
@@ -1580,6 +1615,8 @@ class TestGetInputsAddmmBias(TestCase):
 
 
 class TestTemplateRender(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @staticmethod
     def _template_kernel_has_atomic_add(code):
         template_kernels = code.split("@triton.jit\n")
@@ -1590,7 +1627,7 @@ class TestTemplateRender(TestCase):
         )
 
     @requires_triton()
-    def test_jit_lines_preserves_hip_options(self):
+    def test_jit_lines_preserves_hip_options(self, device):
         kernel = unittest.mock.MagicMock()
         kernel.use_jit = False
         kernel.args.python_argdefs.return_value = ([], [], [], [])
@@ -1627,10 +1664,9 @@ class TestTemplateRender(TestCase):
             },
         )
 
-    @requires_gpu()
     @requires_triton()
     @config.patch(cuda_backend="triton")
-    def test_finalized_subclass_hooks(self):
+    def test_finalized_subclass_hooks(self, device):
         """
         Tests that all registered triton template hooks have been finalized,
         especially in the case that the hooks are finalized manually by the
@@ -1712,8 +1748,8 @@ class TestTemplateRender(TestCase):
             def add(a, b):
                 return a + b
 
-            a = torch.zeros((XBLOCK,), device=GPU_TYPE)
-            b = torch.zeros((XBLOCK,), device=GPU_TYPE)
+            a = torch.zeros((XBLOCK,), device=device)
+            b = torch.zeros((XBLOCK,), device=device)
 
             _result, kernels = run_and_get_kernels(add, a, b)
             if len(kernels) != 1:
@@ -1724,46 +1760,10 @@ class TestTemplateRender(TestCase):
                 kernels[0]
             )
 
-    def test_subgraph_nodes_participate_in_template_index_dtype(self):
-        """Covers implicit template buffers that are not explicit arguments."""
-        import sympy
-
-        from torch._inductor import ir
-        from torch._inductor.dependencies import MemoryDep, ReadWrites
-        from torch._inductor.select_algorithm import template_subgraph_index_dtype_nodes
-        from torch._inductor.virtualized import V
-        from torch.utils._ordered_set import OrderedSet
-
-        large_capture = ir.Buffer(
-            name="large_capture",
-            layout=FixedLayout(torch.device("cpu"), torch.float32, [2**31 + 1]),
-        )
-
-        class FakeSubgraph:
-            def get_read_writes(self):
-                return ReadWrites(
-                    reads=OrderedSet(
-                        [MemoryDep("large_capture", sympy.Integer(0), (), ())]
-                    ),
-                    writes=OrderedSet(),
-                    index_exprs=OrderedSet(),
-                )
-
-        class FakeGraph:
-            def try_get_buffer(self, name):
-                return large_capture if name == "large_capture" else None
-
-        with V.set_graph_handler(FakeGraph()):
-            self.assertEqual(
-                template_subgraph_index_dtype_nodes([FakeSubgraph()]),
-                (large_capture,),
-            )
-
-    @requires_gpu()
     @requires_triton()
     @config.patch(cuda_backend="triton")
     @unittest.skipIf(TEST_XPU, "https://github.com/pytorch/pytorch/issues/179959")
-    def test_external_template_prologue_epilogue_fusion(self):
+    def test_external_template_prologue_epilogue_fusion(self, device):
         """
         Tests prologue fusion, epilogue fusion, and extra inputs through the
         ExternalTritonTemplateKernel render()-based path.
@@ -1888,9 +1888,9 @@ class TestTemplateRender(TestCase):
                 # Use * for bias so it doesn't trigger add_override again
                 return torch.relu(a + torch.sigmoid(b)) * bias
 
-            a = torch.randn(32, device=GPU_TYPE)
-            b = torch.randn(32, device=GPU_TYPE)
-            bias = torch.randn(32, device=GPU_TYPE)
+            a = torch.randn(32, device=device)
+            b = torch.randn(32, device=device)
+            bias = torch.randn(32, device=device)
 
             result, (code,) = run_and_get_code(f, a, b, bias)
             expected = torch.relu(a + torch.sigmoid(b)) * bias
@@ -1984,11 +1984,10 @@ class TestTemplateRender(TestCase):
         self.assertIsInstance(boxes[0].data, ir.StorageBox)
         self.assertIsInstance(boxes[0].data.data, ir.MultiOutput)
 
-    @requires_gpu()
     @requires_triton()
     @config.patch(cuda_backend="triton")
     @unittest.skipIf(TEST_XPU, "https://github.com/pytorch/pytorch/issues/179959")
-    def test_external_multi_output_template_output_returned_and_reused(self):
+    def test_external_multi_output_template_output_returned_and_reused(self, device):
         """A multi-output template's output that the graph returns and also
         uses again lowers. GraphLowering.run_node reads result.data.data for
         such a node, which failed on a bare TensorBox(MultiOutput) with
@@ -2001,8 +2000,8 @@ class TestTemplateRender(TestCase):
                 out = a + b
                 return out, out * 2
 
-            a = torch.randn(32, device=GPU_TYPE)
-            b = torch.randn(32, device=GPU_TYPE)
+            a = torch.randn(32, device=device)
+            b = torch.randn(32, device=device)
             (out, doubled), (code,) = run_and_get_code(f, a, b)
 
         torch.testing.assert_close(out, a + b)
@@ -2012,11 +2011,10 @@ class TestTemplateRender(TestCase):
         self.assertEqual(code.count("@triton.jit"), 2)
         self._check_multi_output_boxes(boxes)
 
-    @requires_gpu()
     @requires_triton()
     @config.patch(cuda_backend="triton")
     @unittest.skipIf(TEST_XPU, "https://github.com/pytorch/pytorch/issues/179959")
-    def test_external_multi_output_template_output_returned_directly(self):
+    def test_external_multi_output_template_output_returned_directly(self, device):
         """A multi-output template's output that the graph returns is the
         template's own buffer. A bare TensorBox(MultiOutput) was not seen as
         realized, so ExternKernel.realize_input copied it with an extra
@@ -2028,8 +2026,8 @@ class TestTemplateRender(TestCase):
             def f(a, b):
                 return a + b
 
-            a = torch.randn(32, device=GPU_TYPE)
-            b = torch.randn(32, device=GPU_TYPE)
+            a = torch.randn(32, device=device)
+            b = torch.randn(32, device=device)
             out, (code,) = run_and_get_code(f, a, b)
 
         torch.testing.assert_close(out, a + b)
@@ -2045,20 +2043,19 @@ class TestTemplateRender(TestCase):
             "max_autotune_gemm_backends": "TRITON",
         }
     )
-    @requires_gpu()
     @requires_triton()
     @patches
-    def test_template_atomic_add_epilogue_fusion(self):
+    def test_template_atomic_add_epilogue_fusion(self, device):
         from torch._inductor.utils import run_and_get_code
 
         def fn(a, b, index, out):
             mm = torch.matmul(a, b)
             return out.index_add_(0, index, mm)
 
-        a = torch.randn(64, 64, device=GPU_TYPE)
-        b = torch.randn(64, 64, device=GPU_TYPE)
-        index = torch.arange(64, device=GPU_TYPE) // 2
-        out = torch.randn(32, 64, device=GPU_TYPE)
+        a = torch.randn(64, 64, device=device)
+        b = torch.randn(64, 64, device=device)
+        index = torch.arange(64, device=device) // 2
+        out = torch.randn(32, 64, device=device)
 
         expected = fn(a, b, index, out.clone())
         opt_fn = torch.compile(fn, mode="max-autotune-no-cudagraphs")
@@ -2074,20 +2071,19 @@ class TestTemplateRender(TestCase):
             "max_autotune_gemm_backends": "TRITON",
         }
     )
-    @requires_gpu()
     @requires_triton()
     @patches
-    def test_template_atomic_add_epilogue_fusion_disabled(self):
+    def test_template_atomic_add_epilogue_fusion_disabled(self, device):
         from torch._inductor.utils import run_and_get_code
 
         def fn(a, b, index, out):
             mm = torch.matmul(a, b)
             return out.index_add_(0, index, mm)
 
-        a = torch.randn(64, 64, device=GPU_TYPE)
-        b = torch.randn(64, 64, device=GPU_TYPE)
-        index = torch.arange(64, device=GPU_TYPE) // 2
-        out = torch.randn(32, 64, device=GPU_TYPE)
+        a = torch.randn(64, 64, device=device)
+        b = torch.randn(64, 64, device=device)
+        index = torch.arange(64, device=device) // 2
+        out = torch.randn(32, 64, device=device)
 
         expected = fn(a, b, index, out.clone())
         opt_fn = torch.compile(fn, mode="max-autotune-no-cudagraphs")
@@ -2098,6 +2094,59 @@ class TestTemplateRender(TestCase):
         self.assertFalse(self._template_kernel_has_atomic_add(code))
 
 
+class TestTemplateRenderOnlyCPU(TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    def test_subgraph_nodes_participate_in_template_index_dtype(self):
+        """Covers implicit template buffers that are not explicit arguments."""
+        import sympy
+
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep, ReadWrites
+        from torch._inductor.select_algorithm import template_subgraph_index_dtype_nodes
+        from torch._inductor.virtualized import V
+        from torch.utils._ordered_set import OrderedSet
+
+        large_capture = ir.Buffer(
+            name="large_capture",
+            layout=FixedLayout(torch.device("cpu"), torch.float32, [2**31 + 1]),
+        )
+
+        class FakeSubgraph:
+            def get_read_writes(self):
+                return ReadWrites(
+                    reads=OrderedSet(
+                        [MemoryDep("large_capture", sympy.Integer(0), (), ())]
+                    ),
+                    writes=OrderedSet(),
+                    index_exprs=OrderedSet(),
+                )
+
+        class FakeGraph:
+            def try_get_buffer(self, name):
+                return large_capture if name == "large_capture" else None
+
+        with V.set_graph_handler(FakeGraph()):
+            self.assertEqual(
+                template_subgraph_index_dtype_nodes([FakeSubgraph()]),
+                (large_capture,),
+            )
+
+
+instantiate_device_type_tests(
+    TestSelectAlgorithm, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestExternKernelCaller, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestDtypeViewAutotuning, globals(), except_for="cpu", allow_xpu=True
+)
+instantiate_device_type_tests(
+    TestTemplateRender, globals(), except_for="cpu", allow_xpu=True
+)
+
+
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and is_big_gpu():
+    if IS_LINUX:
         run_tests()
