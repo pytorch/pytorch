@@ -15,4 +15,13 @@ C10_EXPORT bool can_use_mem_efficient_attention(sdp_params const& params, bool d
 C10_EXPORT bool can_use_cudnn_attention(sdp_params const& params, bool debug);
 C10_EXPORT bool is_cudnn_attention_decode_disabled();
 
+#ifdef USE_ROCM
+// gfx120x encodes grid.y/z in 16 bits, which caps batch size and num_heads.
+// HIP rejects larger grids in hipLaunchKernel but not in the
+// hipModuleLaunchKernel used by AOTriton and CK. Other ROCm archs have no
+// such limit despite hipDeviceProp_t::maxGridSize reporting 65535.
+constexpr int64_t kGfx120xMaxGridYZ = 65536;
+bool is_gfx120x();
+#endif
+
 } // namespace sdp
