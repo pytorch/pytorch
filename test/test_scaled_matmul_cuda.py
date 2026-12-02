@@ -3812,6 +3812,13 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
     hw_classification = HardwareClassification.CUDA
 
     @skipIfRocm
+    # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead.
+    # Keep above @parametrize: expectedFailure marks the function in place, so below it leaks into other variants.
+    @decorateIf(
+        unittest.expectedFailure,
+        lambda p: IS_WINDOWS and p['recipe'] == ScalingType.RowWise
+        and (p['grouped'] or not (IS_SM90 and _get_torch_cuda_version() >= (12, 9))),
+    )
     @parametrize("recipe", [ScalingType.TensorWise, ScalingType.RowWise])
     @parametrize("swizzle", [None, SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4,
                             [SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_MN_K4]])
@@ -3824,10 +3831,6 @@ class TestFP8MatmulCudaOnly(TestCase, _TestFP8MatmulMixin):
                 self.skipTest("requires grouped support for this scaling recipe")
         elif not PLATFORM_SUPPORTS_FP8:
             self.skipTest(f8_msg)
-        # The row-wise CUTLASS kernels are compiled out on Windows; only SM90 with cuBLAS >= 12.9 uses cuBLASLt instead
-        cublaslt_rowwise = IS_SM90 and _get_torch_cuda_version() >= (12, 9)
-        if recipe == ScalingType.RowWise and IS_WINDOWS and (grouped or not cublaslt_rowwise):
-            self.skipTest("Windows doesn't support row-wise scaling")
         shape = (2, 16, 32) if grouped else (16, 32)
         a = torch.ones(shape, device=device, dtype=torch.float8_e4m3fn)
         if recipe == ScalingType.TensorWise:
