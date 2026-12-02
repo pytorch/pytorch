@@ -1123,8 +1123,8 @@ class FSDPParamGroup:
         pending = len(starts) - (bool(starts) and starts[-1] == len(order))
         if module_start in starts and pending <= 1:
             return
-        for target in reversed(order[prev_start:module_start]):
-            self._prefetch_unshard(target, "backward")
+        for idx in range(module_start - 1, prev_start - 1, -1):
+            self._prefetch_unshard(order[idx], "backward")
 
     @staticmethod
     def _prefetch_unshard(
