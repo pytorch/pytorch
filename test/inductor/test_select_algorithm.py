@@ -374,7 +374,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         self.assertEqual(run_method.call_args_list[1].args[-1].value, 22)
 
 
-class TestSelectAlgorithm(TestCase):
+class TestBaseCase(TestCase):
     def setUp(self):
         super().setUp()
         if not is_big_gpu():
@@ -387,6 +387,8 @@ class TestSelectAlgorithm(TestCase):
         V.choices_handler = None
         select_algorithm.clear_preprocessing_fns()
 
+
+class TestSelectAlgorithm(TestBaseCase):
     @patches
     def test_linear_relu(self):
         @torch.compile
@@ -617,43 +619,6 @@ class TestSelectAlgorithm(TestCase):
         # Autotuning checks correctness of each version
         if not torch.version.hip:  # autotuning is not guaranteed to run on ROCm
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
-
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
-    @patches
-    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
-    def test_mm_plus_mm_xpu_ascending_k_loop(self):
-        # Regression: triton-xpu miscompiles descending-K loops
-        # (range(K1, 0, -BLOCK_K)) when the K loop runs more than one iteration,
-        # so XPU must render both mm_plus_mm K loops ascending.
-        def foo(a, b, c, d):
-            return (a @ b) + (c @ d)
-
-        a = torch.randn(512, 512, device=GPU_TYPE)
-        b = torch.randn(512, 512, device=GPU_TYPE)
-        c = torch.randn(512, 512, device=GPU_TYPE)
-        d = torch.randn(512, 512, device=GPU_TYPE)
-        _, code = run_and_get_code(torch.compile(foo), a, b, c, d)
-        code = code[0]
-        # K1 is the mm_plus_mm template's K variable (plain mm uses K), so its
-        # presence proves the fused template was selected and that it ascended.
-        self.assertIn("tl.cdiv(K1, BLOCK_K)", code)
-        FileCheck().check_not("range(K1, 0, -").run(code)
-
-    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
-    @patches
-    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
-    def test_bmm_xpu_ascending_k_loop(self):
-        # Same regression guard for bmm (also used by baddbmm). K=512 keeps the
-        # K loop multi-iteration for every admissible BLOCK_K (< 128).
-        def foo(a, b):
-            return torch.bmm(a, b)
-
-        a = torch.randn(2, 128, 512, device=GPU_TYPE)
-        b = torch.randn(2, 512, 128, device=GPU_TYPE)
-        _, code = run_and_get_code(torch.compile(foo), a, b)
-        code = code[0]
-        self.assertIn("triton_tem_fused_bmm", code)
-        FileCheck().check_not("range(K, 0, -").run(code)
 
     @patches
     def test_mm_dup_args(self):
@@ -1008,6 +973,45 @@ class TestSelectAlgorithm(TestCase):
         )
         caller_str = str(caller)
         self.assertEqual(caller_str, f"TritonTemplateCaller({module_path}, extra)")
+
+
+class TestSelectAlgorithmOnlyXPU(TestBaseCase):
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
+    @patches
+    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
+    def test_mm_plus_mm_xpu_ascending_k_loop(self):
+        # Regression: triton-xpu miscompiles descending-K loops
+        # (range(K1, 0, -BLOCK_K)) when the K loop runs more than one iteration,
+        # so XPU must render both mm_plus_mm K loops ascending.
+        def foo(a, b, c, d):
+            return (a @ b) + (c @ d)
+
+        a = torch.randn(512, 512, device=GPU_TYPE)
+        b = torch.randn(512, 512, device=GPU_TYPE)
+        c = torch.randn(512, 512, device=GPU_TYPE)
+        d = torch.randn(512, 512, device=GPU_TYPE)
+        _, code = run_and_get_code(torch.compile(foo), a, b, c, d)
+        code = code[0]
+        # K1 is the mm_plus_mm template's K variable (plain mm uses K), so its
+        # presence proves the fused template was selected and that it ascended.
+        self.assertIn("tl.cdiv(K1, BLOCK_K)", code)
+        FileCheck().check_not("range(K1, 0, -").run(code)
+
+    @unittest.skipIf(GPU_TYPE != "xpu", "XPU only")
+    @patches
+    @inductor_config.patch(max_autotune_gemm_backends="TRITON")
+    def test_bmm_xpu_ascending_k_loop(self):
+        # Same regression guard for bmm (also used by baddbmm). K=512 keeps the
+        # K loop multi-iteration for every admissible BLOCK_K (< 128).
+        def foo(a, b):
+            return torch.bmm(a, b)
+
+        a = torch.randn(2, 128, 512, device=GPU_TYPE)
+        b = torch.randn(2, 512, 128, device=GPU_TYPE)
+        _, code = run_and_get_code(torch.compile(foo), a, b)
+        code = code[0]
+        self.assertIn("triton_tem_fused_bmm", code)
+        FileCheck().check_not("range(K, 0, -").run(code)
 
 
 class TestSelectAlgorithmCleanup(TestCase):
@@ -1724,41 +1728,6 @@ class TestTemplateRender(TestCase):
                 kernels[0]
             )
 
-    def test_subgraph_nodes_participate_in_template_index_dtype(self):
-        """Covers implicit template buffers that are not explicit arguments."""
-        import sympy
-
-        from torch._inductor import ir
-        from torch._inductor.dependencies import MemoryDep, ReadWrites
-        from torch._inductor.select_algorithm import template_subgraph_index_dtype_nodes
-        from torch._inductor.virtualized import V
-        from torch.utils._ordered_set import OrderedSet
-
-        large_capture = ir.Buffer(
-            name="large_capture",
-            layout=FixedLayout(torch.device("cpu"), torch.float32, [2**31 + 1]),
-        )
-
-        class FakeSubgraph:
-            def get_read_writes(self):
-                return ReadWrites(
-                    reads=OrderedSet(
-                        [MemoryDep("large_capture", sympy.Integer(0), (), ())]
-                    ),
-                    writes=OrderedSet(),
-                    index_exprs=OrderedSet(),
-                )
-
-        class FakeGraph:
-            def try_get_buffer(self, name):
-                return large_capture if name == "large_capture" else None
-
-        with V.set_graph_handler(FakeGraph()):
-            self.assertEqual(
-                template_subgraph_index_dtype_nodes([FakeSubgraph()]),
-                (large_capture,),
-            )
-
     @requires_gpu()
     @requires_triton()
     @config.patch(cuda_backend="triton")
@@ -2096,6 +2065,43 @@ class TestTemplateRender(TestCase):
         self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
         self.assertIn("tl.atomic_add", code)
         self.assertFalse(self._template_kernel_has_atomic_add(code))
+
+
+class TestTemplateRenderOnlyCPU(TestCase):
+    def test_subgraph_nodes_participate_in_template_index_dtype(self):
+        """Covers implicit template buffers that are not explicit arguments."""
+        import sympy
+
+        from torch._inductor import ir
+        from torch._inductor.dependencies import MemoryDep, ReadWrites
+        from torch._inductor.select_algorithm import template_subgraph_index_dtype_nodes
+        from torch._inductor.virtualized import V
+        from torch.utils._ordered_set import OrderedSet
+
+        large_capture = ir.Buffer(
+            name="large_capture",
+            layout=FixedLayout(torch.device("cpu"), torch.float32, [2**31 + 1]),
+        )
+
+        class FakeSubgraph:
+            def get_read_writes(self):
+                return ReadWrites(
+                    reads=OrderedSet(
+                        [MemoryDep("large_capture", sympy.Integer(0), (), ())]
+                    ),
+                    writes=OrderedSet(),
+                    index_exprs=OrderedSet(),
+                )
+
+        class FakeGraph:
+            def try_get_buffer(self, name):
+                return large_capture if name == "large_capture" else None
+
+        with V.set_graph_handler(FakeGraph()):
+            self.assertEqual(
+                template_subgraph_index_dtype_nodes([FakeSubgraph()]),
+                (large_capture,),
+            )
 
 
 if __name__ == "__main__":
