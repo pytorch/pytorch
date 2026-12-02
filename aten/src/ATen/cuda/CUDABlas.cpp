@@ -381,40 +381,28 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
-  // On Blackwell+, fake a larger n when querying heuristics to avoid poor
-  // choices for skinny GEMMs. The launch below still uses the real descriptors.
-#ifndef USE_ROCM
-  const bool sm120_skinny_bf16 =
-      std::is_same_v<Dtype, at::BFloat16> &&
-      std::is_same_v<C_Dtype, at::BFloat16> &&
-      num_batches == 0 && is_sm120_skinny_gemm(m, n);
   const bool lie_to_cublaslt =
-      mask == CUBLASLT_REDUCTION_SCHEME_NONE &&
-      ((n == 1 && at::cuda::getCurrentDeviceProperties()->major >= 10) ||
-       sm120_skinny_bf16);
-#else
-  const bool sm120_skinny_bf16 = false;
-  const bool lie_to_cublaslt = false;
-#endif
+      mask == CUBLASLT_REDUCTION_SCHEME_NONE && n == 1 &&
+      at::cuda::getCurrentDeviceProperties()->major >= 10;
   if (lie_to_cublaslt) {
-     const auto fake_n = sm120_skinny_bf16 ? 8 : 2;
-     const auto fake_ldb = std::max<int64_t>(ldb, fake_n);
-     const auto fake_ldc = std::max<int64_t>(ldc, fake_n);
-     CuBlasLtMatrixLayout FakeBdesc(abType, k, fake_n, fake_ldb, opb == CUBLAS_OP_T);
-     CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
-     if (num_batches > 1) {
-       int num_batches_as_int = static_cast<int>(num_batches);
-       FakeBdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
-       FakeCdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
-       FakeBdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
-       FakeCdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
-     }
-
-     TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+    constexpr int64_t fake_n = 2;
+    const auto fake_ldb = std::max<int64_t>(ldb, fake_n);
+    const auto fake_ldc = std::max<int64_t>(ldc, fake_n);
+    CuBlasLtMatrixLayout FakeBdesc(
+        abType, k, fake_n, fake_ldb, opb == CUBLAS_OP_T);
+    CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
+    if (num_batches > 1) {
+      int num_batches_as_int = static_cast<int>(num_batches);
+      FakeBdesc.setAttribute(
+          CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
+      FakeCdesc.setAttribute(
+          CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
+      FakeBdesc.setAttribute(
+          CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
+      FakeCdesc.setAttribute(
+          CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
+    }
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
         ltHandle,
         computeDesc.descriptor(),
         Adesc.descriptor(),
@@ -1415,8 +1403,7 @@ void gemm_internal<at::BFloat16>(CUDABLAS_GEMM_ARGTYPES(at::BFloat16))
     preferred = at::globalContext().blasDefaultBackend();
   }
 #endif
-  // gemm_internal receives cuBLAS dimensions: m=N and n=M for F.linear.
-  if (preferred == BlasBackend::Cublaslt || is_sm120_skinny_gemm(m, n)) {
+  if (preferred == BlasBackend::Cublaslt) {
     gemm_internal_cublaslt<at::BFloat16>(CUDABLAS_GEMM_ARGS(at::BFloat16));
   }
   else {
@@ -1650,6 +1637,7 @@ bool gemm_and_bias(
 #ifndef USE_ROCM
   at::Half halpha_val;
   at::Half hbeta_val;
+  uint32_t mask = -1;
 #endif
   if constexpr (std::is_same_v<Dtype, at::Half>) {
 #ifndef USE_ROCM
@@ -1666,7 +1654,7 @@ bool gemm_and_bias(
     auto fp16_reduction = at::globalContext().allowFP16ReductionCuBLAS();
     if (fp16_reduction !=
         at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
-      uint32_t mask =
+      mask =
           fp16_reduction ==
                   at::CuBLASReductionOption::DisallowReducedPrecisionAllowSplitK
               ? (CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
@@ -1679,7 +1667,7 @@ bool gemm_and_bias(
     auto bf16_reduction = at::globalContext().allowBF16ReductionCuBLAS();
     if (bf16_reduction !=
         at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
-      uint32_t mask =
+      mask =
           bf16_reduction ==
                   at::CuBLASReductionOption::DisallowReducedPrecisionAllowSplitK
               ? (CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
@@ -1749,17 +1737,46 @@ bool gemm_and_bias(
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
   cublasLtHandle_t ltHandle = at::cuda::getCurrentCUDABlasLtHandle();
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-      ltHandle,
-      computeDesc.descriptor(),
-      Adesc.descriptor(),
-      Bdesc.descriptor(),
-      Cdesc.descriptor(),
-      Ddesc_raw,
-      preference.descriptor(),
-      1,
-      &heuristicResult,
-      &returnedResult));
+#ifndef USE_ROCM
+  const bool sm120_skinny_bf16 =
+      std::is_same_v<Dtype, at::BFloat16> &&
+      std::is_same_v<C_Dtype, at::BFloat16> && !bias &&
+      activation == GEMMAndBiasActivationEpilogue::None && c_ptr == nullptr &&
+      mask == CUBLASLT_REDUCTION_SCHEME_NONE &&
+      is_sm120_skinny_gemm(m, n);
+  if (sm120_skinny_bf16) {
+    constexpr int64_t fake_n = 8;
+    const auto fake_ldb = std::max<int64_t>(mat2_ld, fake_n);
+    const auto fake_ldc = std::max<int64_t>(result_ld, fake_n);
+    CuBlasLtMatrixLayout FakeBdesc(
+        abType, k, fake_n, fake_ldb, transpose_mat2);
+    CuBlasLtMatrixLayout FakeCdesc(cType, m, fake_n, fake_ldc);
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        computeDesc.descriptor(),
+        Adesc.descriptor(),
+        FakeBdesc.descriptor(),
+        FakeCdesc.descriptor(),
+        FakeCdesc.descriptor(),
+        preference.descriptor(),
+        1,
+        &heuristicResult,
+        &returnedResult));
+  } else
+#endif
+  {
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        computeDesc.descriptor(),
+        Adesc.descriptor(),
+        Bdesc.descriptor(),
+        Cdesc.descriptor(),
+        Ddesc_raw,
+        preference.descriptor(),
+        1,
+        &heuristicResult,
+        &returnedResult));
+  }
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
