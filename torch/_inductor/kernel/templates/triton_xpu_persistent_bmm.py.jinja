@@ -103,11 +103,14 @@
         # accumulator has to be rank-promoted before the store. Two details are
         # load-bearing for the XPU block-store lowering, both verified on bmm
         # 80x381x640@80x640x1280 at 128,256,64:
-        #   - cast to the output dtype *before* reshaping. reshape-then-cast drops
-        #     from 4 block stores to 36-75 scatter stores (+5%).
+        #   - cast to the bmm output dtype *before* reshaping (using OUT_DTYPE
+        #     rather than out_ptr0.dtype.element_ty, which fails when an
+        #     epilogue renames or retypes the final output buffer).
+        #     reshape-then-cast drops from 4 block stores to 36-75 scatter
+        #     stores (+5%).
         #   - use reshape, never acc[None, :, :] or tl.broadcast_to; expand_dims
         #     and broadcast values are not recognized either (+10%).
-        acc = acc.to(out_ptr0.dtype.element_ty).reshape(1, BLOCK_M, BLOCK_N)
+        acc = acc.to(OUT_DTYPE).reshape(1, BLOCK_M, BLOCK_N)
         {{store_output(("batch", "rm", "rn"), "acc", indent_width=8, val_shape=("1", "BLOCK_M", "BLOCK_N"), block_indexing=True)}}
         {%- else %}
 
