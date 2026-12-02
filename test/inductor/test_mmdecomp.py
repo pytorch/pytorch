@@ -593,6 +593,4 @@ instantiate_parametrized_tests(TestDecompOnlyCpu)
 
 
 if __name__ == "__main__":
-    # We don't support torch.compile() on Windows
-    if not IS_WINDOWS:
-        run_tests()
+    run_tests()

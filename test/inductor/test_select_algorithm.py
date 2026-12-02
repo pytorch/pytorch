@@ -2411,5 +2411,5 @@ instantiate_parametrized_tests(TestSmallBmmTemplate)
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU and is_big_gpu():
+    if HAS_GPU and is_big_gpu():
         run_tests()
