@@ -1092,8 +1092,8 @@ class FSDPParamGroup:
         if prev_last.modules is self.modules:
             return
         prev_start = max(0, module_start - (prev_last._param_group_index + 1))
-        for target in reversed(order[prev_start:module_start]):
-            self._prefetch_unshard(target, "backward")
+        for idx in range(module_start - 1, prev_start - 1, -1):
+            self._prefetch_unshard(order[idx], "backward")
 
     @staticmethod
     def _prefetch_unshard(
