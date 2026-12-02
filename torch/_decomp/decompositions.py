@@ -5,7 +5,6 @@ import itertools
 import math
 import numbers
 import operator
-import struct
 import sys
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -1279,40 +1278,15 @@ def unfold_backward(
 
 
 @register_decomposition(aten.logit_backward.default)
+@pw_cast_for_opmath
 def logit_backward(
     grad_output: Tensor, self: Tensor, eps: float | None = None
 ) -> Tensor:
-    dtype = torch.result_type(grad_output, self)
-    hi = None
-    if self.device.type == "cuda":
-        # TensorIterator loads operands in the common dtype, then the kernel converts
-        # eps to opmath and computes 1 - eps there.
-        grad_output, self = grad_output.to(dtype), self.to(dtype)
-        if eps is not None and utils.get_computation_dtype(dtype) == torch.float32:
-            eps = struct.unpack("f", struct.pack("f", eps))[0]
-            hi = struct.unpack("f", struct.pack("f", 1.0 - eps))[0]
-    elif eps is not None and eps < 0:
-        limits = torch.finfo(dtype)
-        if eps >= -(limits.tiny * limits.eps / 2):
-            eps = 0.0
-    return _logit_backward(grad_output, self, eps, hi)
-
-
-@pw_cast_for_opmath
-def _logit_backward(
-    grad_output: Tensor,
-    self: Tensor,
-    eps: float | None = None,
-    hi: float | None = None,
-) -> Tensor:
-    if eps is not None and not eps < 0:
+    if eps is not None:
         lo = eps
-        hi = 1.0 - lo if hi is None else hi
-        inside = torch.logical_and(self >= lo, self <= hi)
-        if self.device.type == "cuda":
-            inside = ~((self < lo) | (self > hi))
+        hi = 1.0 - lo
         return torch.where(
-            inside,
+            torch.logical_and(self >= lo, self <= hi),
             grad_output / (self * (1.0 - self)),
             0.0,
         )
