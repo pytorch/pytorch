@@ -816,11 +816,12 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         from torch._dynamo.trace_rules import (
+            _as_posix_path,
             BUILTIN_INLINE_WHEN_CALLED,
             is_ngb_suppressed_inline,
         )
 
-        filename = self.get_filename()
+        filename = _as_posix_path(self.get_filename())
         if any(filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED):
             return False
         if is_ngb_suppressed_inline(filename):
