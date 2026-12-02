@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     e4m3_type,
     instantiate_device_type_tests,
     largeTensorTest,
+    preserves_device_selection,
     requires_capabilities,
     skipCPUIf,
     skipCUDAIf,
@@ -355,11 +356,13 @@ class TestFlexDecoding(InductorTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @classmethod
+    @preserves_device_selection
     def setUpClass(cls):
         super().setUpClass()
         if cls.device_type == "xpu":
             torch._C._set_onednn_allow_tf32(True)
 
+    @preserves_device_selection
     def setUp(self):
         super().setUp()
         self.test_inference_only = False
@@ -2513,18 +2516,22 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
     # own device via DeviceInterface, not from ambient backend state.
     def test_split_k_queries_kernel_device(self):
         calls = []
+        interface_calls = []
 
         class FakeInterface:
             def get_multi_processor_count(self, device=None):
                 calls.append(device)
                 return 80
 
-        device = torch.device("cpu")
-        with patch.object(
-            flex_decoding, "get_interface_for_device", lambda _: FakeInterface()
-        ):
+        def fake_interface(device):
+            interface_calls.append(device)
+            return FakeInterface()
+
+        device = torch.device("cpu", 1)
+        with patch.object(flex_decoding, "get_interface_for_device", fake_interface):
             split_k = get_split_k(2, 4, 128, device)
 
+        self.assertEqual(interface_calls, [device])
         self.assertEqual(calls, [device])
         self.assertEqual(split_k, 80 // (2 * 4) * 2)
 
