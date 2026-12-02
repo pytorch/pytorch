@@ -947,6 +947,13 @@ static void upsample_bilinear2d_out_cuda_template(
   });
 }
 
+// The channels_last kernels need C >= 4 and a CL-contiguous grad_input.
+bool nhwc_eligible(const Tensor& grad_output, const Tensor& grad_input) {
+  return grad_output.suggest_memory_format() == at::MemoryFormat::ChannelsLast &&
+      grad_input.size(1) >= 4 &&
+      grad_input.is_contiguous(at::MemoryFormat::ChannelsLast);
+}
+
 #ifdef USE_ROCM
 // Contributions per grad_input address, 4 * o_numel / i_numel, between which
 // the NHWC gather beats zero-fill plus atomic scatter on channels_last.
@@ -991,11 +998,8 @@ NhwcGatherBounds nhwc_gather_bounds(at::ScalarType dtype) {
   return {0, 0};
 }
 
-// Same channels_last condition as the scatter's use_nhwc, then the window.
 bool use_nhwc_gather(const Tensor& grad_output, const Tensor& grad_input) {
-  if (grad_output.suggest_memory_format() != at::MemoryFormat::ChannelsLast ||
-      grad_input.size(1) < 4 ||
-      !grad_input.is_contiguous(at::MemoryFormat::ChannelsLast)) {
+  if (!nhwc_eligible(grad_output, grad_input)) {
     return false;
   }
   const NhwcGatherBounds bounds = nhwc_gather_bounds(grad_output.scalar_type());
@@ -1117,11 +1121,7 @@ static void upsample_bilinear2d_backward_out_cuda_template(
     return;
   }
 
-  const auto memory_format = grad_output_.suggest_memory_format();
-  // Selects the channels_last scatter below. On ROCm, use_nhwc_gather() checks
-  // the same condition.
-  const bool use_nhwc = memory_format == at::MemoryFormat::ChannelsLast &&
-      channels >= 4 && grad_input.is_contiguous(memory_format);
+  const bool use_nhwc = nhwc_eligible(grad_output_, grad_input);
 
   // initialization to zero is required here. As we launch one thread per output
   // element, and atomicAdd to input gradient. Given a sparse sampling case, our
