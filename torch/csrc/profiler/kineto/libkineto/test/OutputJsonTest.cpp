@@ -454,8 +454,8 @@ TEST(OutputJsonTest, MemoryLoggerReplaysOverheadInfo) {
   const auto data = nlohmann::json::parse(readFile(traceFile.path()));
   std::optional<std::string> laneName;
   for (const auto& event : data["traceEvents"]) {
-    if (event.value("name", "") == "process_name" &&
-        event.contains("pid") && event["pid"] == -1) {
+    if (event.value("name", "") == "process_name" && event.contains("pid") &&
+        event["pid"] == -1) {
       laneName = event.at("args").at("name").get<std::string>();
     }
   }
