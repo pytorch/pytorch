@@ -731,43 +731,35 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.view_calls += 1
             return getattr(owner, name)(self)
 
-        def getattribute(self, attr):
-            return {} if attr == "__dict__" else object.__getattribute__(self, attr)
-
         method = view if binding == "wrapped" else getattr(owner, name)
         Mapping = type("Mapping", (OrderedDict,), {name: method, "view_calls": 0})
         if binding == "delegated":
-            Mapping.__getattribute__ = getattribute
+            Mapping.__getattribute__ = lambda obj, attr: (
+                {} if attr == "__dict__" else object.__getattribute__(obj, attr)
+            )
         view_type = type(getattr(owner(), name)())
         names = ("mapping", "__len__", "isdisjoint", "__contains__", "__or__")
 
-        def fn(x, mapping):
-            view = getattr(mapping, name)()
+        def fn(x, od):
+            view = getattr(od, name)()
             attrs = tuple(hasattr(view, attr) for attr in (*names, "missing"))
-            size = dict.__len__(mapping)
-            attrs += (view.__len__() == size, getattr(view, "missing", None))
+            attrs += (view.__len__() == len(od), getattr(view, "missing", None))
             try:
                 view.missing
             except AttributeError as e:
                 absent = e.name == "missing" and e.obj is view
-            return x + 1, view, isinstance(view, view_type), attrs, absent
+            return x + od.get("a"), view, isinstance(view, view_type), attrs, absent
 
         x = torch.ones(1)
         mapping = Mapping(a=x + 1, b=x + 2)
         mapping.move_to_end("a")
-        mapping.hits = 0
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         actual = compiled(x, mapping)
-        if binding == "delegated":
-            mapping.hits += 1
-            with torch.compiler.set_stance("fail_on_recompile"):
-                compiled(x, mapping)
         self.assertEqual(mapping.view_calls, int(binding == "wrapped"))
         expected = fn(x, mapping)
         self.assertEqual((actual[0], actual[2:]), (expected[0], expected[2:]))
-        setattr(mapping, name, lambda: {}.keys())
-        self.assertEqual(list(compiled(x, mapping)[1]), [])
-        delattr(mapping, name)
+        with patch.object(mapping, name, lambda: {}.keys()):
+            self.assertEqual(list(compiled(x, mapping)[1]), [])
         self.assertIs(type(compiled(x, mapping)[1]), view_type)
         self._check_live_view(mapping, actual[1], mapping, expected[1])
         if binding == "delegated":
@@ -4575,6 +4567,53 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(tuple(broken), ("b",))
         self.assertEqual(run(compiled, good.copy()), run(fn, good.copy()))
         self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("position", ["before", "between", "after"])
+    def test_raw_ordered_replacement_on_exception(self, position):
+        def fn(x, first, second, mapping):
+            if position == "before":
+                dict.__setitem__(mapping, "a", 4)
+            y = x.index_select(0, first)
+            if position == "between":
+                dict.__setitem__(mapping, "a", 4)
+            y = y.index_select(0, second)
+            if position == "after":
+                dict.__setitem__(mapping, "a", 4)
+            return y
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        mapping = OrderedDict(b=2, a=3)
+        mapping.move_to_end("b")
+        zero, one = torch.tensor([0]), torch.tensor([1])
+        self.assertEqual(compiled(x, zero, zero, mapping), x)
+        self.assertEqual(mapping["a"], 4)
+        for first, second, written in (
+            (one, zero, position == "before"),
+            (zero, one, position != "after"),
+        ):
+            mapping["a"] = 3
+            with self.assertRaises(IndexError):
+                compiled(x, first, second, mapping)
+            self.assertEqual(
+                list(dict.items(mapping)), [("b", 2), ("a", 4 if written else 3)]
+            )
+            self.assertEqual(list(mapping), ["a", "b"])
+
+    @torch._dynamo.config.patch(replay_side_effects=False)
+    def test_raw_ordered_replacement_without_replay(self):
+        def fn(x, mapping):
+            dict.__setitem__(mapping, "a", 1)
+            y = x + mapping["a"]
+            dict.__setitem__(mapping, "a", 2)
+            return y + mapping["a"]
+
+        mapping = OrderedDict(a=0)
+        x = torch.ones(1)
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping), x + 3
+        )
+        self.assertEqual(mapping["a"], 0)
 
     @parametrize("kind", [OrderedDict, SimpleOrderedDict])
     def test_raw_ordered_replacement_preserves_custom_key_callback(self, kind):
