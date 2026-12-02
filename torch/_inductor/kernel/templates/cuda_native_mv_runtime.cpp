@@ -46,6 +46,7 @@ struct CudaNativeMvContext {
     const auto& grid = std::get<1>(*primary);
     const auto& block = std::get<2>(*primary);
     auto partition = std::get<4>(*primary);
+    if (name.find("gemvNSP_kernel") != std::string::npos) partition = {4, 1, 0};
     const bool split = std::any_of(plan.begin(), plan.end(), [](const auto& launch) {
       return std::get<0>(launch).find("splitKreduce") != std::string::npos;
     });
@@ -61,8 +62,6 @@ struct CudaNativeMvContext {
       tile_k = std::stoll(tiles[3]);
       KIND = split ? 5 : 4;
       if (split) CTAS = grid[0] * grid[1] * grid[2] / ((M + tile_m - 1) / tile_m);
-    } else if (split) {
-      KIND = 3; CTAS = grid[2]; ACTIVE_THREADS = block[1];
     } else if (name.find("gemvx") != std::string::npos) {
       std::regex flags("Lb([01])E");
       std::vector<int> values;
@@ -70,10 +69,13 @@ struct CudaNativeMvContext {
            i != std::sregex_iterator(); ++i) values.push_back(std::stoi((*i)[1]));
       AOTI_TORCH_CHECK(values.size() >= 3, "Missing native GEMV layout flags");
       ACTIVE_THREADS = values[2] ? block[0] : block[1];
+      if (split) { KIND = 3; CTAS = grid[2]; }
+    } else if (split) {
+      KIND = 3; CTAS = grid[2]; ACTIVE_THREADS = block[1];
     } else if (name.find("gemv2N_kernel") != std::string::npos) {
       ACTIVE_THREADS = 1;
     } else if (name.find("gemvNSP_kernel") != std::string::npos) {
-      ACTIVE_THREADS = block[1]; partition = {4, 1, 0};
+      ACTIVE_THREADS = block[1];
     } else {
       AOTI_TORCH_CHECK(K == 1, "Unknown native GEMV reduction geometry");
     }
