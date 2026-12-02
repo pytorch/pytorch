@@ -4335,6 +4335,18 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         with self.assertRaisesRegex(ValueError, "Expected a batch of 2D affine matrices of shape Nx2x3"):
             F.affine_grid(theta.repeat(1, 1, 2), size, align_corners=False)
 
+        # non-positive batch/channel dims must always raise, even when a
+        # unit-size spatial dim would otherwise take the warning branch
+        for bad_size in ([0, 1, 1, 2], [1, 0, 1, 2], [-1, 1, 1, 2]):
+            with self.assertRaisesRegex(
+                ValueError, "Expected non-zero, positive output size"
+            ):
+                F.affine_grid(theta, torch.Size(bad_size), align_corners=False)
+            with self.assertRaisesRegex(
+                ValueError, "Expected non-zero, positive output size"
+            ):
+                F.affine_grid(theta, torch.Size(bad_size), align_corners=True)
+
         # 3D affine
         theta = torch.empty(1, 3, 4, dtype=torch.double)
         size = torch.Size([1, 1, 2, 2, 2])
