@@ -85,8 +85,8 @@ class AbstractFaultToleranceTest:
 
     def _init_reconfigurable_pg(self):
         self.store = self._create_store()
-        if self.device_type == "cuda":
-            torch.cuda.set_device(self.rank)
+        if self.device_type != "cpu":
+            torch.get_device_module(self.device_type).set_device(self.rank)
         dist.init_process_group(
             self.backend_name,
             world_size=self.world_size,
