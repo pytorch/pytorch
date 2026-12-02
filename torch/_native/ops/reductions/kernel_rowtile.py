@@ -607,10 +607,11 @@ def itree_combine_plan(
     if not tile_n:
         # Narrow blocks pay off only for the staged combine; the global-memory chain keeps 128.
         rpb = _MULTIROW_ROWS_PER_BLOCK
-    # The fold reads only the partition count, so ragged and whole splits of one
-    # partition count share a combine plan and its kernel; slots 2 and 4 repeat 1 and 3.
-    # Uniform counts need whole partitions and were decided above from the real split;
-    # TileReduce's count == last check sees it only on the stage-one split plan.
+    # Without uniform counts the fold reads only the number of partitions (split[0]),
+    # so ragged and whole splits of one partition count share a combine plan and its
+    # kernel; slots 2 and 4 repeat 1 and 3. Uniform counts need whole partitions and
+    # were decided above from the real split; TileReduce's count == last check sees it
+    # only on the stage-one split plan.
     bte, chunk = itree.split[1], itree.split[3]
     return _ItreePlan(
         "combine",
