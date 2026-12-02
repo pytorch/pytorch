@@ -122,6 +122,70 @@ class HookDictionaryTests(torch._dynamo.test_case.TestCase):
         opt = torch._dynamo.optimize(counter, nopython=True, guard_export_fn=record)
         return opt(fn), counter
 
+    @parametrize("mapping_type", [dict, OrderedDict])
+    @parametrize("populated", [False, True])
+    @parametrize("mutation", ["attr", "content"])
+    def test_hook_subclass_operations(self, mapping_type, populated, mutation):
+        Hooks = type("Hooks", (mapping_type,), {"marker": 3})
+
+        def fn(x, module):
+            hooks = module._forward_hooks
+            if mutation == "attr":
+                previous = hooks.marker
+                hooks.marker = x + 2
+                return module(x) + previous, hooks.marker
+            hooks[1] = hook_arity
+            return module(x) + 1, hooks[1] is hook_arity
+
+        compiled, counter = self.compile_counted(fn)
+
+        def run(call, marker):
+            module = torch.nn.Identity()
+            hooks = module._forward_hooks = Hooks.fromkeys(
+                (1,) if populated else (), identity_forward_hook
+            )
+            hooks.marker = marker
+            return call(torch.ones(1), module), hooks.marker, hooks.get(1) is hook_arity
+
+        for marker in (2, 2, 1):
+            self.assertEqual(run(compiled, marker), run(fn, marker))
+        self.assertEqual(counter.frame_count, 1 if mutation == "content" else 2)
+
+    @parametrize("kind", [dict, OrderedDict])
+    @parametrize("spoof", [False, True])
+    @parametrize("method", ["__len__", "__bool__"])
+    @parametrize("backward", [False, True])
+    def test_empty_hook_subclass_truth_protocol(self, kind, spoof, method, backward):
+        class Meta(type):
+            __hash__ = type.__hash__
+
+            def __eq__(cls, rhs):
+                return cls is rhs or (spoof and (rhs is dict or rhs is OrderedDict))
+
+        class Hooks(kind, metaclass=Meta):
+            def items(self):
+                return [(1, add_two)]
+
+            def values(self):
+                return [lambda module, grads: (3 * grads[0],)]
+
+        setattr(Hooks, method, lambda self: True)
+        module = torch.nn.Identity()
+        field = "_backward_pre_hooks" if backward else "_forward_hooks"
+        x = torch.ones(1, requires_grad=backward)
+        with torch._dynamo.config.patch(
+            skip_nnmodule_hook_guards=not backward, compiled_autograd=backward
+        ):
+            compiled, counter = self.compile_counted(lambda x, m: m(x))
+            cases = (({}, 1), (Hooks(), 3)) if backward else ((Hooks(), 3),)
+            for hooks, expected in cases:
+                setattr(module, field, hooks)
+                actual = compiled(x, module)
+                if backward:
+                    (actual,) = torch.autograd.grad(actual.sum(), x)
+                self.assertEqual(actual, x * expected)
+            self.assertEqual(counter.frame_count, len(cases))
+
     def test_always_call_hook(self):
         opt, cnt = self.compile_counted(lambda x, module: module(x))
         x = torch.ones(1)
