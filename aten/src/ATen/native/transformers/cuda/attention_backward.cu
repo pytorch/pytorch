@@ -1123,7 +1123,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> _scaled_dot_product_e
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{}, Tensor{});
   }
 #ifdef USE_ROCM
-  constexpr int64_t MAX_BATCH_SIZE = (1LL << 16) - 1;
+  // AOTriton/CK put batch in grid.z.
+  const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
   int64_t batch_size = query.size(0);
 
   if (batch_size > MAX_BATCH_SIZE) {

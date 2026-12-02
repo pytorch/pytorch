@@ -2401,18 +2401,18 @@ class TestSDPAFailureModes(NNTestCase):
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @unittest.skipIf(not TEST_WITH_ROCM, "CUDA chunks launches without splitting the RNG state")
     def test_mem_eff_attention_fail_with_batch_size_geq_65536_error(self, device):
-        query = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
-        key = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
-        value = torch.rand([2**16, 2, 2, 8], device=device, dtype=torch.float16)
+        # HIP may report a grid.z limit of 65536 rather than CUDA's 65535.
+        query = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
+        key = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
+        value = torch.rand([2**16 + 1, 2, 2, 8], device=device, dtype=torch.float16)
         error_str = (r"Efficient attention cannot produce valid seed and offset outputs when "
-                     r"the batch size exceeds \(65535\)\.")
+                     r"the batch size exceeds \(6553[56]\)\.")
         with self.assertRaisesRegex(RuntimeError, error_str):
             torch._scaled_dot_product_efficient_attention(query, key, value,
                                                           attn_bias=None, compute_log_sumexp=True,
                                                           dropout_p=0.01)
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @parametrize("batch,heads,kv_heads,with_bias,dropout_p,backend", [
@@ -2431,6 +2431,8 @@ class TestSDPAFailureModes(NNTestCase):
     def test_sdpa_large_batch_or_heads(self, device, dtype, batch, heads, kv_heads, with_bias, dropout_p, backend):
         if dtype == torch.bfloat16 and not SM80OrLater:
             self.skipTest("bfloat16 requires SM80 or later")
+        if TEST_WITH_ROCM and backend is not None:
+            self.skipTest("ROCm efficient attention declines oversized heads, and oversized batch with dropout")
         seq_len, head_dim = 4, 8
         query = torch.randn(batch, heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
         key = torch.randn(batch, kv_heads, seq_len, head_dim, device=device, dtype=dtype, requires_grad=True)
@@ -2469,15 +2471,25 @@ class TestSDPAFailureModes(NNTestCase):
         check_out_and_grad(*zip(golden, low_precision, actual))
 
     @onlyCUDA
-    @skipIfRocm
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Does not support Flash Attention")
-    @parametrize("batch,heads", [(65536, 1), (1, 65536)])
+    @parametrize("batch,heads", [(2**16 + 1, 1), (1, 2**16 + 1)])
     def test_flash_attention_rejects_large_grid(self, device, batch, heads):
         query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
         with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
             with self.assertWarnsRegex(UserWarning, "Flash attention does not support batch size or num_heads"):
                 with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                     F.scaled_dot_product_attention(query, query, query)
+
+    @onlyCUDA
+    @unittest.skipIf(not TEST_WITH_ROCM, "CUDA chunks oversized grids instead of declining")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")
+    @parametrize("batch,heads,dropout_p", [(1, 2**16 + 1, 0.0), (2**16 + 1, 1, 0.5)])
+    def test_mem_eff_attention_rejects_large_grid_rocm(self, device, batch, heads, dropout_p):
+        query = torch.randn(batch, heads, 4, 8, device=device, dtype=torch.float16)
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            with self.assertWarnsRegex(UserWarning, "Efficient attention on ROCm does not support num_heads"):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    F.scaled_dot_product_attention(query, query, query, dropout_p=dropout_p)
 
     @onlyAccelerator
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support Efficient Attention")

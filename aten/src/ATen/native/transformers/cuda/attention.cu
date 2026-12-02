@@ -1343,7 +1343,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> _scaled_dot_product_efficient_attenti
   // Used for tracking usage statistics
   C10_LOG_API_USAGE_ONCE("torch.sdpa.mem_efficient_attention");
 #ifdef USE_ROCM
-  constexpr int64_t MAX_BATCH_SIZE = (1LL << 16) - 1;
+  // AOTriton/CK put batch in grid.z.
+  const int64_t MAX_BATCH_SIZE = at::cuda::getCurrentDeviceProperties()->maxGridSize[2];
   int64_t batch_size = query.size(0);
 
   if (batch_size > MAX_BATCH_SIZE) {

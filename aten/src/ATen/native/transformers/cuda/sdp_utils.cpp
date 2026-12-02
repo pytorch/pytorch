@@ -699,10 +699,11 @@ bool check_cudnn_dropout(sdp_params const& params, bool debug) {
   return true;
 }
 
-#ifndef USE_ROCM
 bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
   // Flash forward and backward auxiliary kernels put batch/heads in grid.y/z.
-  constexpr int64_t max_grid_size = 65535;
+  // CUDA caps these at 65535; HIP reports its own limits.
+  const auto* dprops = at::cuda::getCurrentDeviceProperties();
+  const int64_t max_grid_size = std::min(dprops->maxGridSize[1], dprops->maxGridSize[2]);
   const auto batch_size = params.query.sym_size(0);
   const auto num_heads = params.query.sym_size(1);
   if (!(TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_grid_size)) &&
@@ -712,6 +713,28 @@ bool check_flash_attention_grid_size(sdp_params const& params, bool debug) {
           "Flash attention does not support batch size or num_heads greater than ",
           max_grid_size,
           ". Got batch size: ", batch_size, ", num_heads: ", num_heads);
+    }
+    return false;
+  }
+  return true;
+}
+
+#ifdef USE_ROCM
+bool check_mem_efficient_grid_size_rocm(sdp_params const& params, bool debug) {
+  // AOTriton/CK put batch/heads in grid.z/y. Only batch is chunked by
+  // _scaled_dot_product_efficient_attention, and only without dropout.
+  const auto* dprops = at::cuda::getCurrentDeviceProperties();
+  const int64_t max_heads = dprops->maxGridSize[1];
+  const int64_t max_batch_size = dprops->maxGridSize[2];
+  const auto batch_size = params.query.sym_size(0);
+  const auto num_heads = params.query.sym_size(1);
+  if (!(TORCH_GUARD_OR_FALSE(num_heads.sym_le(max_heads)) &&
+        (params.dropout == 0.0 || TORCH_GUARD_OR_FALSE(batch_size.sym_le(max_batch_size))))) {
+    if (debug) {
+      TORCH_WARN(
+          "Efficient attention on ROCm does not support num_heads greater than ", max_heads,
+          ", or batch size greater than ", max_batch_size, " with dropout. Got batch size: ",
+          batch_size, ", num_heads: ", num_heads, ", dropout: ", params.dropout);
     }
     return false;
   }
@@ -1228,9 +1251,7 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
   if (has_only_dense_inputs(params)) {
     constexpr auto dense_constraints = std::to_array<bool (*)(sdp_params const&, bool)>({
         check_batch_size_and_num_heads_dense<backend_supports_grouped_query_attention, true, true /*supports_mqa*/>,
-#ifndef USE_ROCM
         check_flash_attention_grid_size,
-#endif
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim=*/>});
     for (auto& constraint : dense_constraints) {
@@ -1304,6 +1325,9 @@ bool can_use_mem_efficient_attention(sdp_params const& params, bool debug) {
         check_nonzero_sequence_lengths_dense,
         check_last_dim_stride_equals_1_dense<false /*ignore_singleton_dim=*/>,
         check_num_heads,
+#ifdef USE_ROCM
+        check_mem_efficient_grid_size_rocm,
+#endif
         check_data_ptr_alignment_mem_efficient});
     for (auto& constraint : dense_constraints) {
       if (!constraint(params, debug)) {
